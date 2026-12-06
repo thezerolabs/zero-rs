@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use zr_core::record::RecordView;
 use zr_core::{
@@ -38,6 +39,27 @@ pub trait Follower: Send {
     /// The last position this follower will never need to read again. The
     /// log may be released up to here as far as this follower is concerned.
     fn settled(&self) -> Lsn;
+
+    /// Whether work this follower handed over is still on its way, such as
+    /// a write of its view in flight: a later step takes it in, whether or
+    /// not the log grows. A step that only finds such work unfinished did
+    /// nothing, and says so. The thread that runs the follower waits for it
+    /// with [`Follower::wait`] when it has nothing else to do.
+    ///
+    /// The default is false.
+    fn in_flight(&self) -> bool {
+        false
+    }
+
+    /// Waits, for `timeout` at most, until the work in flight may have
+    /// landed, and is woken sooner by whatever wakes the thread when it
+    /// rests. It may return early, and says nothing of the outcome: the next
+    /// step takes it in. Called only on the thread that steps the follower.
+    ///
+    /// The default returns at once: nothing is in flight.
+    fn wait(&mut self, timeout: Duration) {
+        let _ = timeout;
+    }
 }
 
 /// Runs `visit` over up to `max` records from `from`, carrying an engine

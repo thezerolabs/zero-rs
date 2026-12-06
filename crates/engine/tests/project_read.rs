@@ -9,7 +9,7 @@ use zr_core::{
     Log, LogError, LogReader, Lsn, Projection, StoreError, Timestamp, ViewBatch, ViewRead,
     ViewReader, ViewStore,
 };
-use zr_io::{SimClock, SimDisk};
+use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::{FileViewStore, MemViewStore};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Fact, Ledger};
@@ -81,6 +81,18 @@ fn catch_up(follower: &mut dyn Follower) {
 fn take_one(left: &AtomicU32) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
+}
+
+/// A disk in memory whose writes are done as soon as they are begun, so
+/// that a map view's write in the background ends at the step that began
+/// it: the clock of these tests never moves.
+fn quick_disk() -> SimDisk {
+    let disk = SimDisk::new(16, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk
 }
 
 // ---- projections
@@ -465,7 +477,7 @@ fn two_deposits_in_one_step_count_two_in_a_view_kept_in_memory() {
 
 #[test]
 fn two_deposits_in_one_step_count_two_in_the_map_view() {
-    let disk = SimDisk::new(16, SimClock::new(0));
+    let disk = quick_disk();
     let view = FileViewStore::new(disk.dir("view")).unwrap();
     let store = SharedView::new(Box::new(view));
     assert_eq!(count_two_deposits(&store, counted), Some(b"2".to_vec()));
@@ -483,7 +495,7 @@ fn a_count_read_through_a_reader_taken_where_the_view_is_made_loses_one_of_two_d
     // was for a projection that still reads around it: both deposits read
     // the count as committed before the step, and the second puts back the
     // same number as the first.
-    let disk = SimDisk::new(16, SimClock::new(0));
+    let disk = quick_disk();
     let stores: [Box<dyn ViewStore>; 2] = [
         Box::new(MemViewStore::new()),
         Box::new(FileViewStore::new(disk.dir("view")).unwrap()),

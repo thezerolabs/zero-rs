@@ -2256,13 +2256,17 @@ fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
     held
 }
 
-/// The follower of a view holds its store while it commits a batch, which
-/// writes a record and syncs it. Reads of the view do not wait for that.
+/// The follower of a view holds its store while it hands a batch over, which
+/// begins the write of a record and its sync. Reads of the view do not wait
+/// for that.
 #[test]
 fn a_view_can_be_read_while_its_follower_syncs() {
     let disk = disk();
     let held = read_while_the_follower_waits(&disk, ViewConfig::default());
-    assert_eq!(held, 2, "a commit is one write and one sync");
+    assert_eq!(
+        held, 1,
+        "a batch handed over is one write and sync, begun together"
+    );
 }
 
 /// A commit that compacts first writes and syncs a whole base file and a new

@@ -415,6 +415,15 @@ pub struct ViewConfig {
     /// is given back ([`Submitted::Full`]), unless the store holds nothing:
     /// a batch is always taken then. Default 8 MiB.
     pub max_pending_bytes: usize,
+    /// The most entries, puts and deletes, that one call applies to the map
+    /// of batches whose write and sync are done, an empty batch counting as
+    /// one. A batch is applied whole, so one that holds more is applied
+    /// alone. The rest are applied by the calls that follow, and until then
+    /// they are neither read nor counted durable, as if their write were
+    /// still on its way. It bounds how long [`ViewStore::poll_durable`]
+    /// keeps its thread, and the map's write lock, however large the group
+    /// whose write is done. Default 2,048.
+    pub max_apply_entries: usize,
 }
 
 impl Default for ViewConfig {
@@ -428,6 +437,7 @@ impl Default for ViewConfig {
             scan_page_bytes: 64 * 1024,
             compact_step_bytes: 1024 * 1024,
             max_pending_bytes: 8 * 1024 * 1024,
+            max_apply_entries: 2048,
         }
     }
 }
@@ -1437,6 +1447,23 @@ enum Phase {
     Apply,
 }
 
+/// What one call of `submit` or `poll_durable` did, in the tests: the work
+/// that bounds how long the call keeps its thread.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    /// The entries applied to the map, an empty batch counting as one.
+    applied: usize,
+    /// The bytes of the records encoded.
+    encoded: usize,
+    /// The bytes compaction wrote to a base file: a part copied from the
+    /// map, or a whole base file written in one step.
+    compacted: u64,
+    /// Whether the map was read to write a file while a batch whose write
+    /// was done waited to be applied.
+    read_behind: bool,
+}
+
 /// Times the parts of each commit in the tests of this crate, and is
 /// nothing otherwise.
 #[derive(Default)]
@@ -1513,9 +1540,17 @@ pub struct FileViewStore {
     flying: Vec<Pending>,
     /// Where the journal ends once the write in flight is done.
     flying_end: u64,
-    /// The size of the batches in `waiting` and `flying`, as
+    /// The batches of groups whose write and sync are done and that are not
+    /// yet applied, oldest first. Nothing that reads the map to write a
+    /// file, the move off a retired journal or a step of compaction, runs
+    /// while one is here.
+    done: VecDeque<Pending>,
+    /// The size of the batches in `waiting`, `flying` and `done`, as
     /// `max_pending_bytes` counts them.
     held: usize,
+    /// What the last call of `submit` or `poll_durable` did, in the tests.
+    #[cfg(test)]
+    work: Work,
     /// Where the last commit spent its time, in the tests.
     marks: Marks,
 }
@@ -1619,7 +1654,10 @@ impl FileViewStore {
             waiting: VecDeque::new(),
             flying: Vec::new(),
             flying_end: 0,
+            done: VecDeque::new(),
             held: 0,
+            #[cfg(test)]
+            work: Work::default(),
             marks: Marks::default(),
         })
     }
@@ -1831,13 +1869,24 @@ impl FileViewStore {
         Ok(size as usize)
     }
 
-    /// The checkpoint of the newest batch taken: the last one waiting or
-    /// being written, or else the map's.
+    /// The checkpoint of the newest batch taken: the last one waiting, being
+    /// written or waiting to be applied, or else the map's.
     fn newest_taken(&self) -> u64 {
-        match self.waiting.back().or(self.flying.last()) {
+        match self
+            .waiting
+            .back()
+            .or(self.flying.last())
+            .or(self.done.back())
+        {
             Some(pending) => pending.checkpoint,
             None => read(&self.state).checkpoint,
         }
+    }
+
+    /// Whether the store holds batches taken by `submit` that are not yet
+    /// durable and applied.
+    fn holds_taken(&self) -> bool {
+        !self.waiting.is_empty() || !self.flying.is_empty() || !self.done.is_empty()
     }
 
     /// Sends the batches that wait out as one group, if no write is in
@@ -1977,7 +2026,7 @@ impl ViewStore for FileViewStore {
         if self.failed {
             return Err(stopped("view"));
         }
-        if !self.flying.is_empty() {
+        if self.holds_taken() {
             let newest = self.newest_taken();
             if checkpoint.0 < newest {
                 return Err(StoreError::Invalid(format!(
@@ -3534,6 +3583,173 @@ mod tests {
             }
             drop(store);
             let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    /// Submits `batch` at `checkpoint`, which the store must take.
+    fn take(store: &mut FileViewStore, batch: ViewBatch, checkpoint: u64) {
+        match store.submit(batch, Lsn(checkpoint)) {
+            Ok(Submitted::Taken) => {}
+            Ok(Submitted::Full(_)) => panic!("the batch at {checkpoint} was given back"),
+            Err(e) => panic!("the batch at {checkpoint} was refused: {e}"),
+        }
+    }
+
+    /// Everything a reader shows, with its checkpoint, read under one hold
+    /// of the read lock.
+    fn shown(store: &FileViewStore) -> (u64, BTreeMap<Vec<u8>, Vec<u8>>) {
+        let state = read(&store.state);
+        (state.checkpoint, state.entries.clone())
+    }
+
+    #[test]
+    fn a_poll_applies_whole_batches_up_to_its_limit_and_compacts_only_once_every_batch_written_is_applied()
+     {
+        use zr_base::Rng;
+        let (mut partial, mut generations) = (0, 0);
+        for seed in 0..48u64 {
+            let clock = SimClock::new(0);
+            let disk = SimDisk::new(seed, clock.clone());
+            let config = ViewConfig {
+                max_apply_entries: 8,
+                compact_min_bytes: 600,
+                compact_ratio: 1,
+                compact_step_bytes: [0, 300, 5000][(seed % 3) as usize],
+                ..ViewConfig::default()
+            };
+            let mut store = FileViewStore::open(disk.dir("view"), config.clone()).unwrap();
+            let mut rng = Rng::new(seed);
+            let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            // What the view holds at each checkpoint.
+            let mut states = BTreeMap::from([(0u64, model.clone())]);
+            let mut checkpoint = 0u64;
+            for round in 0..10 {
+                // One batch goes out alone; those after it wait, and go out
+                // as one group of up to a hundred entries.
+                for _ in 0..rng.range(1, 25) {
+                    let mut batch = ViewBatch::new();
+                    for _ in 0..rng.below(5) {
+                        let key = format!("k{:02}", rng.below(30)).into_bytes();
+                        let value = format!("v{}", rng.below(1000)).into_bytes();
+                        model.insert(key.clone(), value.clone());
+                        batch.put(key, value);
+                    }
+                    for _ in 0..rng.below(2) {
+                        let key = format!("k{:02}", rng.below(30)).into_bytes();
+                        model.remove(&key);
+                        batch.delete(key);
+                    }
+                    checkpoint += 1;
+                    states.insert(checkpoint, model.clone());
+                    take(&mut store, batch, checkpoint);
+                    assert!(store.work.applied <= config.max_apply_entries);
+                    assert!(
+                        !store.work.read_behind,
+                        "seed {seed}: the map was read behind"
+                    );
+                }
+                let mut polls = 0;
+                while store.holds_taken() {
+                    polls += 1;
+                    assert!(polls < 1000, "seed {seed}, round {round}: never applied");
+                    clock.advance(1_000_000_000);
+                    store.poll_durable().unwrap();
+                    let work = store.work;
+                    assert!(
+                        work.applied <= config.max_apply_entries,
+                        "seed {seed}, round {round}: one poll applied {} entries",
+                        work.applied
+                    );
+                    assert!(
+                        !work.read_behind,
+                        "seed {seed}, round {round}: the map was read to write a file while a \
+                         batch whose write was done waited to be applied"
+                    );
+                    assert!(
+                        work.compacted
+                            <= config.compact_step_bytes.max(1) + work.encoded as u64 + 1024,
+                        "seed {seed}, round {round}: one poll compacted {} bytes",
+                        work.compacted
+                    );
+                    if !store.done.is_empty() {
+                        partial += 1;
+                    }
+                    // Whatever a reader shows is the view at a checkpoint:
+                    // every batch whole, or none of it.
+                    let (at, entries) = shown(&store);
+                    assert!(
+                        states[&at] == entries,
+                        "seed {seed}, round {round}: the view at checkpoint {at} is not whole"
+                    );
+                }
+                assert_eq!(store.checkpoint(), Lsn(checkpoint));
+            }
+            generations += store.generation();
+            disk.crash();
+            drop(store);
+            let store = FileViewStore::open(disk.dir("view"), config).unwrap();
+            assert_eq!(store.checkpoint(), Lsn(checkpoint), "seed {seed}");
+            assert!(
+                shown(&store).1 == model,
+                "seed {seed}: replayed, the view differs"
+            );
+        }
+        assert!(
+            partial > 0,
+            "no poll left batches whose write was done to the next"
+        );
+        assert!(generations > 0, "nothing was compacted");
+    }
+
+    #[test]
+    fn a_commit_or_a_compaction_while_batches_whose_write_is_done_wait_to_be_applied_keeps_them() {
+        for compacting in [false, true] {
+            let clock = SimClock::new(0);
+            let disk = SimDisk::new(5, clock.clone());
+            let config = ViewConfig {
+                max_apply_entries: 1,
+                ..ViewConfig::default()
+            };
+            let mut store = FileViewStore::open(disk.dir("view"), config.clone()).unwrap();
+            for checkpoint in 1..=6u64 {
+                take(
+                    &mut store,
+                    batch(&[(&format!("k{checkpoint}"), "v")], &[]),
+                    checkpoint,
+                );
+            }
+            // The first batch's write is done and it is applied; the five
+            // after it go out together.
+            clock.advance(1_000_000_000);
+            store.poll_durable().unwrap();
+            assert_eq!(store.checkpoint(), Lsn(1));
+            // Their write is done, and one of them is applied.
+            clock.advance(1_000_000_000);
+            store.poll_durable().unwrap();
+            assert_eq!(store.checkpoint(), Lsn(2));
+            assert_eq!(
+                store.done.len(),
+                4,
+                "four batches written wait to be applied"
+            );
+            let mut want: Vec<(String, String)> = (1..=6)
+                .map(|n| (format!("k{n}"), "v".to_string()))
+                .collect();
+            let at = if compacting {
+                store.compact().unwrap();
+                6
+            } else {
+                store.commit(&batch(&[("k7", "v")], &[]), Lsn(7)).unwrap();
+                want.push(("k7".to_string(), "v".to_string()));
+                7
+            };
+            assert_eq!(store.checkpoint(), Lsn(at));
+            assert_eq!(entries(&store), want);
+            disk.crash();
+            drop(store);
+            let store = FileViewStore::open(disk.dir("view"), config).unwrap();
+            assert_eq!(store.checkpoint(), Lsn(at), "compacting: {compacting}");
+            assert_eq!(entries(&store), want, "compacting: {compacting}");
         }
     }
 }
