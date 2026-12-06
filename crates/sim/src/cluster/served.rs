@@ -12,8 +12,8 @@
 //! idempotency key; queries of a balance or of the total; and
 //! subscriptions to two of the accounts. A refusal that names the primary
 //! sends the next request there; a command whose outcome is unknown goes
-//! again with its key; a subscription that ended resumes after the last
-//! item its subscriber got.
+//! again with its key; a subscription that ended resumes after the mark of
+//! the last item its subscriber got.
 //!
 //! What clients are told is checked as it comes out (Early, Answers,
 //! Stopped) and against the log the group settles on (Lost, Duplicate,
@@ -28,14 +28,17 @@ use zr_base::Rng;
 use zr_base::crc::crc32c_append;
 use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
 use zr_core::record::{RecordView, put_var};
-use zr_core::{App, IdemKey, LogReader, Lsn, Nanos, QueryCtx, Refusal, RefusalCode, Timestamp};
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, Fact as MarkFact, Follow, IdemKey, LogReader, Lsn, Mark,
+    Nanos, Next, PartitionId, Place, QueryCtx, Refusal, RefusalCode, Timer, Timestamp,
+};
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
     Replica as Standby,
 };
 use zr_io::SimDisk;
 use zr_testkit::Ledger;
-use zr_testkit::ledger::{Answer, Command, Query};
+use zr_testkit::ledger::{Answer, Balance, Command, Fact as LedgerFact, Query, Rejection, State};
 use zr_wal::batch::batch_records;
 
 use super::history::{Batch, ClusterRule, History};
@@ -77,8 +80,8 @@ pub struct ServedCounts {
     pub items: u64,
     /// Of those, the items a catch-up delivered.
     pub caught_up: u64,
-    /// Subscriptions resumed after the last item their subscriber got, on
-    /// a replica other than the one that ended them.
+    /// Subscriptions resumed after the mark of the last item their subscriber
+    /// got, on a replica other than the one that ended them.
     pub resumed: u64,
     /// Engines built on a primary.
     pub promotions: u64,
@@ -99,10 +102,93 @@ pub struct ServedCounts {
     pub states: u64,
 }
 
+/// Reference ledger wrapped so even deposits of at least 2 record and publish
+/// two facts with the same total balance, exercising intra-record numbering and
+/// mark resumes across failovers.
+#[derive(Clone, Copy, Default)]
+struct ServedLedger(Ledger);
+
+impl App for ServedLedger {
+    type Command = Command;
+    type Query = Query;
+    type Fact = LedgerFact;
+    type Reply = Balance;
+    type Answer = Answer;
+    type Rejection = Rejection;
+    type State = State;
+
+    fn init(&self, partition: PartitionId) -> State {
+        self.0.init(partition)
+    }
+
+    fn decide(
+        &self,
+        state: &State,
+        command: &Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<LedgerFact>,
+    ) -> Result<Balance, Rejection> {
+        if let Command::Deposit(amount) = command
+            && *amount >= 2
+            && *amount % 2 == 0
+        {
+            let balance = state.balance(ctx.key);
+            let Some(after) = balance.checked_add(*amount) else {
+                return Err(Rejection::Refused("the balance would overflow".into()));
+            };
+            let half = *amount / 2;
+            facts.push(LedgerFact::Deposited(half));
+            facts.push(LedgerFact::Deposited(*amount - half));
+            return Ok(Balance(after));
+        }
+        self.0.decide(state, command, ctx, facts)
+    }
+
+    fn apply(&self, state: &mut State, fact: &LedgerFact, ctx: &mut ApplyCtx<'_>) {
+        self.0.apply(state, fact, ctx);
+    }
+
+    fn query(&self, state: &State, query: &Query, ctx: &QueryCtx<'_>) -> Answer {
+        self.0.query(state, query, ctx)
+    }
+
+    fn publish(&self, fact: &LedgerFact, out: &mut Vec<u8>) -> bool {
+        self.0.publish(fact, out)
+    }
+
+    fn on_timer(&self, state: &State, timer: &Timer) -> Option<Command> {
+        self.0.on_timer(state, timer)
+    }
+
+    fn encode_fact(&self, fact: &LedgerFact, out: &mut Vec<u8>) {
+        self.0.encode_fact(fact, out);
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<LedgerFact, CodecError> {
+        self.0.decode_fact(bytes)
+    }
+
+    fn encode_reply(&self, reply: &Balance, out: &mut Vec<u8>) {
+        self.0.encode_reply(reply, out);
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<Balance, CodecError> {
+        self.0.decode_reply(bytes)
+    }
+
+    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
+        self.0.snapshot(state, out)
+    }
+
+    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
+        self.0.restore(partition, bytes)
+    }
+}
+
 /// What runs beside one replica while it is up.
 struct Host {
-    member: Member<Ledger, u64>,
-    standby: Standby<Ledger>,
+    member: Member<ServedLedger, u64>,
+    standby: Standby<ServedLedger>,
     open: OpenReader,
     /// The catch-ups of the engine, while the replica has one.
     catch_up: Option<CatchUpFollower<u64>>,
@@ -138,10 +224,12 @@ struct Client {
     subscribed: Option<u64>,
     /// Where a follower's first subscription started.
     first: Option<Lsn>,
-    /// The position of the last item a follower got, or where its first
+    /// The place of the last item a follower got, or where its first
     /// subscription started.
-    last: Option<Lsn>,
-    /// Whether the follower's next subscription resumes after `last`.
+    last: Option<Place>,
+    /// Tracks the follower's resume mark and run token across failovers.
+    follow: Follow,
+    /// Whether the follower's next subscription resumes after `follow.mark()`.
     resume: bool,
     /// The replica whose engine ended the follower's last subscription.
     ended_at: Option<usize>,
@@ -170,7 +258,7 @@ pub(crate) enum What {
     },
     Subscribe {
         key: Vec<u8>,
-        after: Option<Lsn>,
+        after: Option<Mark>,
     },
 }
 
@@ -221,7 +309,7 @@ struct Got {
     client: usize,
     token: u64,
     key: Bytes,
-    position: Lsn,
+    place: Place,
     body: Bytes,
 }
 
@@ -235,7 +323,7 @@ struct Copy {
 
 /// The engine side of a served group.
 pub(crate) struct Served {
-    app: Arc<Ledger>,
+    app: Arc<ServedLedger>,
     cfg: EngineConfig,
     rng: Rng,
     files: Vec<SnapshotFiles>,
@@ -271,7 +359,7 @@ pub(crate) struct Served {
 }
 
 /// The position an outcome carries, if it carries one.
-fn position(outcome: &Outcome<Ledger>) -> Option<Lsn> {
+fn position(outcome: &Outcome<ServedLedger>) -> Option<Lsn> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
@@ -330,6 +418,7 @@ impl Served {
                 subscribed: None,
                 first: None,
                 last: None,
+                follow: Follow::new(),
                 resume: false,
                 ended_at: None,
             })
@@ -339,7 +428,7 @@ impl Served {
             .map(|d| SnapshotFiles::new(d.clone(), CLUSTER_SNAP_DIR.to_string()))
             .collect();
         Served {
-            app: Arc::new(Ledger),
+            app: Arc::new(ServedLedger(Ledger)),
             cfg: EngineConfig::default(),
             rng,
             quorum: (n - 1) / 2 + 1,
@@ -415,7 +504,7 @@ impl Served {
         c
     }
 
-    fn core(&self) -> Core<Ledger> {
+    fn core(&self) -> Core<ServedLedger> {
         Core::new(
             self.app.clone(),
             self.cfg.partition,
@@ -435,7 +524,7 @@ impl Served {
         i: usize,
         open: &OpenReader,
         point: &ReadPoint,
-    ) -> Result<Standby<Ledger>, String> {
+    ) -> Result<Standby<ServedLedger>, String> {
         let mut store = self.files[i].open().map_err(|e| e.to_string())?;
         let mut core = match store.latest().map_err(|e| e.to_string())? {
             Some((lsn, bytes)) => Core::restore(
@@ -758,7 +847,7 @@ impl Served {
         let mut got = Vec::new();
         for _ in 0..4 {
             let worked = follower.step(&*app, &mut |token, key, place, body| {
-                got.push((*token, key.clone(), place.lsn(), body.clone()));
+                got.push((*token, key.clone(), place, body.clone()));
                 Delivery::Taken
             });
             if !worked {
@@ -772,9 +861,9 @@ impl Served {
         while let Some((id, through, how)) = follower.take_done() {
             engine.caught_up(id, through, how);
         }
-        for (token, key, position, body) in got {
+        for (token, key, place, body) in got {
             self.counts.caught_up += 1;
-            self.item(i, token, key, position, body, replica, protocol);
+            self.item(i, token, key, place, body, replica, protocol);
         }
         self.drain(i, replica, protocol, false);
     }
@@ -801,7 +890,7 @@ impl Served {
             }
             match outcome {
                 Outcome::Push { key, place, body } => {
-                    self.item(i, token, key, place.lsn(), body, replica, protocol)
+                    self.item(i, token, key, place, body, replica, protocol)
                 }
                 outcome => self.released(i, token, outcome, replica, protocol),
             }
@@ -921,11 +1010,12 @@ impl Served {
         i: usize,
         token: u64,
         key: Bytes,
-        position: Lsn,
+        place: Place,
         body: Bytes,
         replica: &Replica,
         protocol: &mut History,
     ) {
+        let position = place.lsn();
         self.check_early(i, token, "an item", position, replica, protocol);
         self.counts.items += 1;
         let Some(c) = self
@@ -937,27 +1027,28 @@ impl Served {
             return protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
                 format!(
-                    "replica {i} sent an item at {position} for {token}, which is no subscription in place there"
+                    "replica {i} sent an item at {place:?} for {token}, which is no subscription in place there"
                 ),
             );
         };
         let client = &mut self.clients[c];
         if let Some(last) = client.last
-            && position <= last
+            && place <= last
         {
             protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
                 format!(
-                    "subscription {token} got an item at {position} after one at {last}, from replica {i}"
+                    "subscription {token} got an item at {place:?} after one at {last:?}, from replica {i}"
                 ),
             );
         }
-        client.last = Some(position);
+        client.last = Some(place);
+        client.follow.push(place);
         self.got.push(Got {
             client: c,
             token,
             key,
-            position,
+            place,
             body,
         });
     }
@@ -988,7 +1079,7 @@ impl Served {
         &mut self,
         i: usize,
         token: u64,
-        outcome: Outcome<Ledger>,
+        outcome: Outcome<ServedLedger>,
         replica: &Replica,
         protocol: &mut History,
     ) {
@@ -1032,7 +1123,12 @@ impl Served {
                 }
                 let client = &mut self.clients[c];
                 client.subscribed = None;
-                client.resume = client.last.is_some();
+                client.resume = match &outcome {
+                    Outcome::Lagged { position, .. } => {
+                        matches!(client.follow.lagged(*position), Next::ResumeAfter(_))
+                    }
+                    _ => client.follow.mark().is_some(),
+                };
                 client.ended_at = Some(i);
             }
             return;
@@ -1142,13 +1238,13 @@ impl Served {
                 });
             }
             (What::Subscribe { after, .. }, Outcome::Subscribed { mark }) => {
-                let position = mark.position();
                 let resumed = after.is_some();
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
+                    client.follow.subscribed(mark);
                     if !resumed {
-                        client.first = Some(position.lsn);
-                        client.last = Some(position.lsn);
+                        client.first = Some(mark.lsn());
+                        client.last = Some(mark.place);
                     } else if client.ended_at != Some(i) {
                         self.counts.resumed += 1;
                     }
@@ -1302,7 +1398,11 @@ impl Served {
             Does::Follows(k) if client.subscribed.is_none() && self.rng.chance(1, 4) => {
                 What::Subscribe {
                     key: FOLLOWED[k].to_vec(),
-                    after: if client.resume { client.last } else { None },
+                    after: if client.resume {
+                        client.follow.mark()
+                    } else {
+                        None
+                    },
                 }
             }
             Does::Follows(_) => return None,
@@ -1422,15 +1522,7 @@ impl Served {
                     .query(replica, now, token, &caller, None, query, out);
             }
             What::Subscribe { key, after } => match after {
-                Some(after) => host.member.subscribe_after(
-                    replica,
-                    token,
-                    &key,
-                    zr_core::Position {
-                        partition: 0,
-                        lsn: after,
-                    },
-                ),
+                Some(after) => host.member.subscribe_after(replica, token, &key, after),
                 None => host.member.subscribe(token, &key),
             },
         }
@@ -1570,29 +1662,47 @@ impl Served {
             }
         }
 
-        // Every item is one its record published, and every follower got
-        // every item for its account from where it first subscribed to the
-        // last item it got, across every failover.
+        // Every item is one its record published at (position, fact), and every
+        // follower got every item for its account from where it first
+        // subscribed to the last item it got, across every failover.
         let app = self.app.clone();
-        let publishes = |p: Lsn, key: &[u8]| -> Option<Vec<u8>> {
-            let view = RecordView::parse(at(p)?).ok()?;
+        let publishes = |p: Lsn, key: &[u8]| -> Vec<(MarkFact, Vec<u8>)> {
+            let Some(raw) = at(p) else {
+                return Vec::new();
+            };
+            let Ok(view) = RecordView::parse(raw) else {
+                return Vec::new();
+            };
             if view.key != key {
-                return None;
+                return Vec::new();
             }
-            view.facts().find_map(|bytes| {
+            let mut items = Vec::new();
+            for (idx, bytes) in view.facts().enumerate() {
+                let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
+                    break;
+                };
+                let Ok(fact) = app.decode_fact(bytes) else {
+                    break;
+                };
                 let mut body = Vec::new();
-                let fact = app.decode_fact(bytes).ok()?;
-                app.publish(&fact, &mut body).then_some(body)
-            })
+                if app.publish(&fact, &mut body) {
+                    items.push((fact_id, body));
+                }
+            }
+            items
         };
         for g in &self.got {
             self.counts.records += 1;
-            if publishes(g.position, &g.key).as_deref() != Some(&g.body[..]) {
+            let expected = publishes(g.place.lsn(), &g.key);
+            let matched = expected
+                .iter()
+                .any(|(f, b)| *f == g.place.fact() && b.as_slice() == &g.body[..]);
+            if !matched {
                 protocol.broke(
                     ClusterRule::Engine(Rule::Answers),
                     format!(
-                        "subscription {} got an item at {} that the settled log does not publish there",
-                        g.token, g.position
+                        "subscription {} got an item at {:?} that the settled log does not publish there",
+                        g.token, g.place
                     ),
                 );
             }
@@ -1601,27 +1711,31 @@ impl Served {
             let (Does::Follows(k), Some(first)) = (client.does, client.first) else {
                 continue;
             };
-            let got: BTreeSet<Lsn> = self
+            let got: BTreeSet<(Lsn, MarkFact)> = self
                 .got
                 .iter()
                 .filter(|g| g.client == c)
-                .map(|g| g.position)
+                .map(|g| (g.place.lsn(), g.place.fact()))
                 .collect();
             let Some(&upto) = got.last() else {
                 continue;
             };
-            let missed: Vec<Lsn> = (first.0 + 1..=upto.0)
-                .map(Lsn)
-                .filter(|p| !got.contains(p))
-                .filter(|&p| publishes(p, FOLLOWED[k]).is_some())
-                .collect();
-            if let Some(p) = missed.first() {
+            let mut missed = Vec::new();
+            for lsn in (first.0 + 1..=upto.0.0).map(Lsn) {
+                for (fact_id, _) in publishes(lsn, FOLLOWED[k]) {
+                    if (lsn, fact_id) <= upto && !got.contains(&(lsn, fact_id)) {
+                        missed.push((lsn, fact_id));
+                    }
+                }
+            }
+            if let Some((p, f)) = missed.first() {
                 protocol.broke(
                     ClusterRule::Engine(Rule::Answers),
                     format!(
-                        "the follower of {:?} missed {} item(s) between {first} and {upto}, the first at {p}",
+                        "the follower of {:?} missed {} item(s) between {first} and {:?}, the first at ({p}, {f:?})",
                         String::from_utf8_lossy(FOLLOWED[k]),
-                        missed.len()
+                        missed.len(),
+                        upto
                     ),
                 );
             }
