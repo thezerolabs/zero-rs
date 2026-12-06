@@ -1283,12 +1283,17 @@ fn a_replica_that_stopped_with_its_log_nearly_full_lets_it_go_once_started_again
         sink.open.store(true, Ordering::SeqCst);
     }
     let nodes = start_all(&sinks, false);
+    // Each deposit waits until every sink has taken the one before. A node
+    // that falls further behind than its peers' logs reach back is brought up
+    // to them with a snapshot, and its sink, which cannot catch up from a log
+    // the snapshot replaced, is left failing (D380): under a heavy load one
+    // node can fall that far behind while the other two go on without it.
     for i in 29..=96u64 {
         assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+        wait_until("every sink to take the deposit", || {
+            sinks.iter().all(|sink| lock(&sink.taken).len() as u64 >= i)
+        });
     }
-    wait_until("every sink to take every deposit", || {
-        sinks.iter().all(|sink| lock(&sink.taken).len() >= 96)
-    });
     for node in nodes.into_iter().flatten() {
         node.shutdown();
     }
