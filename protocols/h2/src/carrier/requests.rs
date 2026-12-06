@@ -3,6 +3,7 @@
 //! tunnel.
 
 use bytes::{Bytes, BytesMut};
+use zr_core::Nanos;
 use zr_gateway::{Charge, Dispatch};
 use zr_http::{HttpHandler, HttpResponse, body_limit_within, count_too_large};
 
@@ -25,6 +26,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         id: u32,
         end_stream: bool,
         action: Action,
+        started: Nanos,
         block: &[u8],
         gateway: &mut dyn Dispatch,
     ) {
@@ -42,7 +44,9 @@ impl<H: HttpHandler> H2Carrier<H> {
             );
         } else {
             match action {
-                Action::Request => self.on_request(id, end_stream, too_large, &mut fields, gateway),
+                Action::Request => {
+                    self.on_request(id, end_stream, too_large, started, &mut fields, gateway)
+                }
                 Action::Trailers => self.on_trailers(id, too_large, &mut fields, gateway),
                 Action::Discard => {
                     if end_stream {
@@ -82,6 +86,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         id: u32,
         end_stream: bool,
         too_large: bool,
+        started: Nanos,
         fields: &mut Vec<(Bytes, Bytes)>,
         gateway: &mut dyn Dispatch,
     ) {
@@ -89,7 +94,11 @@ impl<H: HttpHandler> H2Carrier<H> {
             // A shutdown began while the block was arriving.
             return;
         }
-        let mut stream = Stream::new(i64::from(self.peer_window), i64::from(self.local_window));
+        let mut stream = Stream::new(
+            i64::from(self.peer_window),
+            i64::from(self.local_window),
+            started,
+        );
         if end_stream {
             stream.recv = Recv::Ended;
         }

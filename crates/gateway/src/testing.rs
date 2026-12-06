@@ -476,6 +476,8 @@ pub struct Recorder {
     /// Who `judge_caller` says the sender of a message it lets through is:
     /// no one is said unless a test sets one.
     pub caller: Option<crate::carrier::Judged>,
+    /// Start times passed to [`Dispatch::request_finished`].
+    pub finished: Vec<zr_core::Nanos>,
 }
 
 impl Recorder {
@@ -543,6 +545,10 @@ impl Dispatch for Recorder {
     ) -> Result<Option<crate::carrier::Judged>, Refusal> {
         self.judge(message)?;
         Ok(self.caller.clone())
+    }
+
+    fn request_finished(&mut self, started: zr_core::Nanos) {
+        self.finished.push(started);
     }
 }
 

@@ -430,7 +430,7 @@ impl<H: HttpHandler> H2Carrier<H> {
 
     /// Makes frames of what the streams have to send, and writes what the
     /// connection takes. Returns false if the connection failed.
-    pub(super) fn send(&mut self, conn: &mut dyn Connection) -> bool {
+    pub(super) fn send(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
         loop {
             // The streams take turns, one frame each, so that none waits
             // behind the whole of another's response.
@@ -460,6 +460,13 @@ impl<H: HttpHandler> H2Carrier<H> {
                 } else {
                     self.settings_acks -= 1;
                 }
+            }
+            while let Some(&(end, started)) = self.done_frames.front() {
+                if end > self.written {
+                    break;
+                }
+                self.done_frames.pop_front();
+                gateway.request_finished(started);
             }
             if let Some(pace) = &mut self.stall
                 && !pace.expired(self.now)
@@ -633,6 +640,9 @@ impl<H: HttpHandler> H2Carrier<H> {
             return;
         }
         if ended {
+            let started = stream.started;
+            self.done_frames
+                .push_back((self.written + self.backlog() as u64, started));
             self.finish_stream(id);
             return;
         }

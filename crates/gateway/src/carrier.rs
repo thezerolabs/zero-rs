@@ -171,6 +171,13 @@ pub trait Dispatch {
     fn judge_caller(&mut self, message: Message) -> Result<Option<Judged>, Refusal> {
         self.judge(message).map(|()| None)
     }
+
+    /// Records that a request whose first byte arrived at `started` (in the
+    /// connection's monotonic nanoseconds) has had the last byte of its answer
+    /// handed to the connection. The default ignores it.
+    fn request_finished(&mut self, started: Nanos) {
+        let _ = started;
+    }
 }
 
 /// Who the gateway's checks found the sender of a judged message to be:

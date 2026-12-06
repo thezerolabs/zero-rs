@@ -195,12 +195,14 @@ struct Stream {
     /// last looked at. What it has sent since counts for a stream that
     /// waits for the connection and not for a window of its own.
     mark: u64,
+    /// When the first byte of the request's opening HEADERS frame arrived.
+    started: Nanos,
     /// What is taken from the server's budget for what the stream holds.
     charge: Charge,
 }
 
 impl Stream {
-    fn new(send_window: i64, recv_window: i64) -> Stream {
+    fn new(send_window: i64, recv_window: i64, started: Nanos) -> Stream {
         Stream {
             recv: Recv::Body,
             sending: Sending::Nothing,
@@ -219,6 +221,7 @@ impl Stream {
             turn: Turn::None,
             pace: None,
             mark: 0,
+            started,
             charge: Charge::new(),
         }
     }
@@ -308,6 +311,7 @@ struct Block {
     action: Action,
     fragment: Vec<u8>,
     deadline: Nanos,
+    started: Nanos,
 }
 
 /// HTTP/2 on one connection.
@@ -328,6 +332,10 @@ pub struct H2Carrier<H: HttpHandler> {
 
     /// Bytes read that do not make a whole frame yet.
     inbuf: Vec<u8>,
+    /// When the first byte currently sitting in `inbuf` arrived.
+    inbuf_at: Option<Nanos>,
+    /// When the first byte of the frame being handled arrived.
+    frame_at: Nanos,
     /// The stream may have bytes: it has not said `Blocked` since the last
     /// `Readable`.
     readable: bool,
@@ -354,6 +362,9 @@ pub struct H2Carrier<H: HttpHandler> {
     /// Where each acknowledgement in `out` ends, counted as `written` is,
     /// and whether it answers a PING rather than a SETTINGS frame.
     acks: VecDeque<(u64, bool)>,
+    /// Where each completed response in `out` ends (counted as `written` is),
+    /// paired with when its request's first byte arrived.
+    done_frames: VecDeque<(u64, Nanos)>,
     ping_acks: usize,
     settings_acks: usize,
     encoder: hpack::Encoder,
@@ -455,6 +466,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             started: false,
             stopping: false,
             inbuf: Vec::new(),
+            inbuf_at: None,
+            frame_at: 0,
             readable: true,
             early: false,
             preface_seen: 0,
@@ -467,6 +480,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             write_blocked: false,
             written: 0,
             acks: VecDeque::new(),
+            done_frames: VecDeque::new(),
             ping_acks: 0,
             settings_acks: 0,
             encoder: hpack::Encoder::new(),
@@ -769,6 +783,7 @@ impl<H: HttpHandler> H2Carrier<H> {
     fn close_after_output(&mut self) {
         self.phase = Phase::Closing;
         self.inbuf = Vec::new();
+        self.inbuf_at = None;
         self.block = None;
         self.handshake_deadline = None;
         self.idle_deadline = None;
@@ -806,6 +821,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.phase = Phase::Done;
         self.stopping = false;
         self.inbuf = Vec::new();
+        self.inbuf_at = None;
         self.block = None;
         self.fields = Vec::new();
         self.spare = Vec::new();
@@ -813,6 +829,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.out_pos = 0;
         self.block_out = Vec::new();
         self.acks = VecDeque::new();
+        self.done_frames = VecDeque::new();
         self.streams = BTreeMap::new();
         self.ready = VecDeque::new();
         self.stalled = Vec::new();
@@ -838,7 +855,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             if self.phase == Phase::Done {
                 return;
             }
-            if !self.send(conn) {
+            if !self.send(conn, gateway) {
                 self.give_up(conn, gateway, b"write failed");
                 return;
             }

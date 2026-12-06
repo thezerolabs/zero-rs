@@ -175,6 +175,8 @@ struct Exchange {
     out: VecDeque<Bytes>,
     /// The number of bytes in `out`.
     pending: usize,
+    /// When the first byte arrived on this request stream.
+    started: Option<Nanos>,
     /// What is taken from the server's budget for what the stream holds.
     charge: Charge,
 }
@@ -202,6 +204,7 @@ impl Exchange {
             send: Send::Idle,
             out: VecDeque::new(),
             pending: 0,
+            started: None,
             charge: Charge::new(),
         }
     }
@@ -845,11 +848,15 @@ impl<H: HttpHandler> H3Carrier<H> {
                 // again would never end.
                 Ok(Read::Blocked) | Ok(Read::Data(0)) => break,
                 Ok(Read::Data(n)) => {
+                    x.started.get_or_insert(self.now);
                     let n = n.min(buf.len());
                     self.request_bytes(conn, gateway, id, &buf[..n])?;
                     self.input_moved(id, n);
                 }
-                Ok(Read::End) => return self.request_end(conn, gateway, id),
+                Ok(Read::End) => {
+                    x.started.get_or_insert(self.now);
+                    return self.request_end(conn, gateway, id);
+                }
                 Err(StreamError::Reset(_)) => {
                     self.peer_reset(conn, gateway, id);
                     return Ok(());
@@ -1609,12 +1616,21 @@ impl<H: HttpHandler> H3Carrier<H> {
             return;
         }
         let reading = x.recv != Recv::Closed;
-        if let Err(StreamError::Stopped(code)) = conn.finish(stream) {
-            // The client does not want the end of the response either.
-            if !self.count_reset(conn, gateway) {
-                return;
+        let started = x.started.take();
+        match conn.finish(stream) {
+            Ok(()) => {
+                if let Some(started) = started {
+                    gateway.request_finished(started);
+                }
             }
-            conn.reset(stream, code);
+            Err(StreamError::Stopped(code)) => {
+                // The client does not want the end of the response either.
+                if !self.count_reset(conn, gateway) {
+                    return;
+                }
+                conn.reset(stream, code);
+            }
+            Err(_) => {}
         }
         if reading {
             conn.stop(stream, H3_NO_ERROR);

@@ -206,8 +206,14 @@ pub struct SmtpCarrier {
     credential: Bytes,
     /// Bytes read and not yet handled, kept while reading is held back.
     carry: Vec<u8>,
+    /// When the bytes currently in `carry` were read from the connection.
+    carry_at: Option<Nanos>,
     /// Whether the bytes in `carry` arrived as early data.
     carry_early: bool,
+    /// When the first byte of the current command line or mail body was read.
+    request_at: Option<Nanos>,
+    /// Start time of the request whose reply is waiting in `out`.
+    response_at: Option<Nanos>,
     /// The stream may have bytes: it has not said `Blocked` since the last
     /// `Readable`.
     readable: bool,
@@ -281,7 +287,10 @@ impl SmtpCarrier {
             phase: Phase::Greeting,
             started: false,
             carry: Vec::new(),
+            carry_at: None,
             carry_early: false,
+            request_at: None,
+            response_at: None,
             readable: true,
             out: Outbox::default(),
             helo: None,
@@ -347,7 +356,7 @@ impl SmtpCarrier {
         // of a turn mostly finds nothing (D214).
         let mut buf = None;
         loop {
-            if self.phase == Phase::Done || !self.flush(conn, now) {
+            if self.phase == Phase::Done || !self.flush(conn, gateway, now) {
                 return;
             }
             if self.phase == Phase::Closing {
@@ -384,11 +393,15 @@ impl SmtpCarrier {
         }
         if !self.carry.is_empty() {
             let mut data = std::mem::take(&mut self.carry);
+            let read_at = self.carry_at.unwrap_or(now);
             let early = self.carry_early;
-            let used = self.consume(&data, early, conn, gateway, now);
+            let used = self.consume(&data, read_at, early, conn, gateway, now);
             if used < data.len() && self.keeps_input() {
                 data.drain(..used);
                 self.carry = data;
+                self.carry_at = Some(read_at);
+            } else {
+                self.carry_at = None;
             }
             return true;
         }
@@ -400,9 +413,10 @@ impl SmtpCarrier {
             Ok(Read::Data(n)) if n > 0 => {
                 let n = n.min(buf.len());
                 let early = conn.in_early_data();
-                let used = self.consume(&buf[..n], early, conn, gateway, now);
+                let used = self.consume(&buf[..n], now, early, conn, gateway, now);
                 if used < n && self.keeps_input() {
                     self.carry.extend_from_slice(&buf[used..n]);
+                    self.carry_at = Some(now);
                     self.carry_early = early;
                 }
                 true
@@ -431,6 +445,7 @@ impl SmtpCarrier {
     fn consume(
         &mut self,
         data: &[u8],
+        read_at: Nanos,
         early: bool,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
@@ -443,6 +458,9 @@ impl SmtpCarrier {
             if self.phase == Phase::Data {
                 let (read, ended) = self.unstuffer.feed(&data[used..], &mut self.body);
                 used += read;
+                if read > 0 && self.request_at.is_none() {
+                    self.request_at = Some(read_at);
+                }
                 // A command line buys no time, and mail data only what it
                 // is worth at the minimum rate.
                 self.input
@@ -452,19 +470,22 @@ impl SmtpCarrier {
                 } else if self.body.excess() > self.config.oversize_margin {
                     // Too far past the limit to go on reading for an end
                     // that may never come.
-                    self.say(conn, reply::TOO_BIG, now);
+                    self.say(conn, gateway, reply::TOO_BIG, now);
                     self.close();
                 }
                 continue;
             }
             let (read, end) = self.lines.feed(&data[used..]);
             used += read;
+            if read > 0 && self.request_at.is_none() {
+                self.request_at = Some(read_at);
+            }
             if end.is_some() {
                 self.commands = self.commands.saturating_add(1);
                 if self.commands > self.config.max_commands {
                     self.lines.take();
                     self.exchange = None;
-                    self.part(conn, "Too many commands in one session", now);
+                    self.part(conn, gateway, "Too many commands in one session", now);
                     continue;
                 }
             }
@@ -472,7 +493,7 @@ impl SmtpCarrier {
                 Some(LineEnd::Complete) => {
                     let line = self.lines.take();
                     if line.len() + 2 > self.longest(&line) {
-                        self.too_long(conn, now);
+                        self.too_long(conn, gateway, now);
                     } else {
                         self.on_line(&line, conn, gateway, now);
                     }
@@ -480,7 +501,7 @@ impl SmtpCarrier {
                 }
                 Some(LineEnd::TooLong) => {
                     self.lines.take();
-                    self.too_long(conn, now);
+                    self.too_long(conn, gateway, now);
                 }
                 None => {}
             }
@@ -515,11 +536,11 @@ impl SmtpCarrier {
 
     /// Turns down a line that is too long. A response to AUTH that is too
     /// long ends the exchange.
-    fn too_long(&mut self, conn: &mut dyn Connection, now: Nanos) {
+    fn too_long(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         if self.exchange.take().is_some() {
-            self.fail(conn, reply::AUTH_LINE_TOO_LONG, now);
+            self.fail(conn, gateway, reply::AUTH_LINE_TOO_LONG, now);
         } else {
-            self.fail(conn, reply::LINE_TOO_LONG, now);
+            self.fail(conn, gateway, reply::LINE_TOO_LONG, now);
         }
     }
 
@@ -535,7 +556,7 @@ impl SmtpCarrier {
             Some(Exchange::Response(mechanism)) => {
                 return self.on_auth_response(mechanism, line, false, conn, gateway, now);
             }
-            Some(Exchange::Failing) => return self.on_auth_failing(line, conn, now),
+            Some(Exchange::Failing) => return self.on_auth_failing(line, conn, gateway, now),
             None => {}
         }
         let offers = Offers {
@@ -556,14 +577,14 @@ impl SmtpCarrier {
                     CommandError::UnknownParameter => reply::UNKNOWN_PARAMETER,
                     CommandError::UnknownMechanism => reply::UNKNOWN_MECHANISM,
                 };
-                return self.fail(conn, reply, now);
+                return self.fail(conn, gateway, reply, now);
             }
         };
         match command {
             Command::Helo(name) => {
                 self.hello(name);
                 let reply = format!("250 {}\r\n", self.host);
-                self.say(conn, reply.as_bytes(), now);
+                self.say(conn, gateway, reply.as_bytes(), now);
             }
             Command::Ehlo(name) => {
                 self.hello(name);
@@ -587,36 +608,36 @@ impl SmtpCarrier {
                      250 ENHANCEDSTATUSCODES\r\n",
                     self.host, self.config.max_message_size
                 );
-                self.say(conn, reply.as_bytes(), now);
+                self.say(conn, gateway, reply.as_bytes(), now);
             }
             Command::Mail { from, size } => {
                 let limit = self.config.max_message_size as u64;
                 if self.helo.is_none() || self.from.is_some() {
-                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                    self.fail(conn, gateway, reply::BAD_SEQUENCE, now);
                 } else if self.messages >= self.config.max_messages {
-                    self.part(conn, "Too many messages in one session", now);
+                    self.part(conn, gateway, "Too many messages in one session", now);
                 } else if size.is_some_and(|size| size > limit) {
-                    self.say(conn, reply::TOO_BIG, now);
+                    self.say(conn, gateway, reply::TOO_BIG, now);
                 } else {
                     // Copied, so that it outlives the line it came in.
                     self.from = Some(Bytes::copy_from_slice(from));
-                    self.say(conn, reply::SENDER_OK, now);
+                    self.say(conn, gateway, reply::SENDER_OK, now);
                 }
             }
             Command::Rcpt(to) => {
                 if self.from.is_none() {
-                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                    self.fail(conn, gateway, reply::BAD_SEQUENCE, now);
                 } else if self.to.len() >= self.config.max_recipients {
                     // The recipients before this one stay, and the client
                     // sends the rest in another message.
-                    self.say(conn, reply::TOO_MANY_RECIPIENTS, now);
+                    self.say(conn, gateway, reply::TOO_MANY_RECIPIENTS, now);
                 } else {
                     // Copied, so that it outlives the line it came in.
                     let to = Bytes::copy_from_slice(to);
                     match self.judge_recipient(&to, gateway) {
                         Ok(()) => {
                             self.to.push(to);
-                            self.say(conn, reply::RECIPIENT_OK, now);
+                            self.say(conn, gateway, reply::RECIPIENT_OK, now);
                         }
                         // The recipients before this one stay. A refused
                         // one counts as an error, so that a client cannot
@@ -624,57 +645,57 @@ impl SmtpCarrier {
                         Err(refusal) => {
                             let authenticated = !self.credential.is_empty();
                             let reply = reply::recipient_refused(&refusal, authenticated);
-                            self.fail(conn, reply.as_bytes(), now);
+                            self.fail(conn, gateway, reply.as_bytes(), now);
                         }
                     }
                 }
             }
             Command::Data => {
                 if self.from.is_none() || self.to.is_empty() {
-                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                    self.fail(conn, gateway, reply::BAD_SEQUENCE, now);
                 } else {
                     self.body = Body::new(self.config.max_message_size);
                     self.unstuffer = Unstuffer::new(self.config.max_data_line);
                     self.phase = Phase::Data;
                     self.messages += 1;
-                    self.say(conn, reply::START_INPUT, now);
+                    self.say(conn, gateway, reply::START_INPUT, now);
                 }
             }
             Command::Rset => {
                 self.reset();
-                self.say(conn, reply::OK, now);
+                self.say(conn, gateway, reply::OK, now);
             }
-            Command::Noop => self.say(conn, reply::OK, now),
-            Command::Vrfy => self.say(conn, reply::CANNOT_VERIFY, now),
+            Command::Noop => self.say(conn, gateway, reply::OK, now),
+            Command::Vrfy => self.say(conn, gateway, reply::CANNOT_VERIFY, now),
             // AUTH comes after HELO or EHLO, outside a mail transaction, and
             // once a credential is taken there is no other (RFC 4954).
             Command::Auth(..)
                 if self.helo.is_none() || self.from.is_some() || !self.credential.is_empty() =>
             {
-                self.fail(conn, reply::BAD_SEQUENCE, now);
+                self.fail(conn, gateway, reply::BAD_SEQUENCE, now);
             }
             Command::Auth(mechanism, Some(response)) => {
                 self.on_auth_response(mechanism, response, true, conn, gateway, now);
             }
             Command::Auth(mechanism, None) => {
                 self.exchange = Some(Exchange::Response(mechanism));
-                self.say(conn, reply::AUTH_GO_AHEAD, now);
+                self.say(conn, gateway, reply::AUTH_GO_AHEAD, now);
             }
             // TLS starts once, and not in the middle of a message.
             Command::StartTls if self.upgraded || self.from.is_some() => {
-                self.fail(conn, reply::BAD_SEQUENCE, now);
+                self.fail(conn, gateway, reply::BAD_SEQUENCE, now);
             }
             Command::StartTls => {
                 // Nothing after this line is read until TLS is running.
                 self.phase = Phase::StartingTls;
-                self.say(conn, reply::TLS_READY, now);
+                self.say(conn, gateway, reply::TLS_READY, now);
             }
             Command::Quit => {
                 let reply = format!(
                     "221 2.0.0 {} Service closing transmission channel\r\n",
                     self.host
                 );
-                self.say(conn, reply.as_bytes(), now);
+                self.say(conn, gateway, reply.as_bytes(), now);
                 self.close();
             }
         }
@@ -719,40 +740,46 @@ impl SmtpCarrier {
                 match gateway.judge(ask) {
                     Ok(()) => {
                         self.credential = credential;
-                        self.say(conn, reply::AUTH_TAKEN, now);
+                        self.say(conn, gateway, reply::AUTH_TAKEN, now);
                     }
                     // Nothing is said of why: what a check says of a
                     // credential is not for whoever is guessing one.
                     Err(refusal) if reply::may_pass(refusal.code) => {
-                        self.fail(conn, reply::AUTH_TEMPORARY, now);
+                        self.fail(conn, gateway, reply::AUTH_TEMPORARY, now);
                     }
                     // A bearer token's error goes in a challenge, as one of
                     // the wrong form does below.
                     Err(_) if mechanism.reports_errors() => {
                         self.exchange = Some(Exchange::Failing);
-                        self.say(conn, reply::AUTH_BEARER_REFUSED, now);
+                        self.say(conn, gateway, reply::AUTH_BEARER_REFUSED, now);
                     }
-                    Err(_) => self.fail(conn, reply::AUTH_INVALID, now),
+                    Err(_) => self.fail(conn, gateway, reply::AUTH_INVALID, now),
                 }
             }
             // The error goes in a challenge, and the exchange fails once
             // the client has answered it (RFC 7628 section 3.2.3).
             Err(AuthError::Invalid) if mechanism.reports_errors() => {
                 self.exchange = Some(Exchange::Failing);
-                self.say(conn, reply::AUTH_BEARER_ERROR, now);
+                self.say(conn, gateway, reply::AUTH_BEARER_ERROR, now);
             }
-            Err(error) => self.fail(conn, auth_failure(error), now),
+            Err(error) => self.fail(conn, gateway, auth_failure(error), now),
         }
     }
 
     /// Ends an exchange whose response was answered with an error. The
     /// client's answer is not looked at beyond what RFC 4954 asks: a `*`
     /// gives up, and a line that is not base64 is answered as such.
-    fn on_auth_failing(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
+    fn on_auth_failing(
+        &mut self,
+        line: &[u8],
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         let error = auth::decode(line, false)
             .err()
             .unwrap_or(AuthError::Invalid);
-        self.fail(conn, auth_failure(error), now);
+        self.fail(conn, gateway, auth_failure(error), now);
     }
 
     /// Turns the connection into TLS, now that the answer to STARTTLS has
@@ -778,7 +805,9 @@ impl SmtpCarrier {
         self.exchange = None;
         self.credential = Bytes::new();
         self.carry = Vec::new();
+        self.carry_at = None;
         self.carry_early = false;
+        self.request_at = None;
         self.lines = LineReader::new(self.longest_any());
         self.readable = true;
         self.listen(now);
@@ -804,14 +833,14 @@ impl SmtpCarrier {
         let body = std::mem::replace(&mut self.body, Body::new(0));
         let content = match body.into_content() {
             Ok(content) => content,
-            Err(Dropped::TooBig) => return self.turn_down(conn, reply::TOO_BIG, now),
+            Err(Dropped::TooBig) => return self.turn_down(conn, gateway, reply::TOO_BIG, now),
             Err(Dropped::BareLineEnding) => {
-                return self.turn_down(conn, reply::BARE_LINE_ENDING, now);
+                return self.turn_down(conn, gateway, reply::BARE_LINE_ENDING, now);
             }
             Err(Dropped::LongLine) => {
-                return self.turn_down(conn, reply::DATA_LINE_TOO_LONG, now);
+                return self.turn_down(conn, gateway, reply::DATA_LINE_TOO_LONG, now);
             }
-            Err(Dropped::NoRoom) => return self.turn_down(conn, reply::NO_ROOM, now),
+            Err(Dropped::NoRoom) => return self.turn_down(conn, gateway, reply::NO_ROOM, now),
         };
         let request = self.next_request();
         // The mail is stored as any blob is: the gateway's checks see the
@@ -825,7 +854,7 @@ impl SmtpCarrier {
                 self.phase = Phase::Storing;
                 self.waiting = request;
             }
-            Err(refusal) => self.turn_down(conn, reply::refused(&refusal).as_bytes(), now),
+            Err(refusal) => self.turn_down(conn, gateway, reply::refused(&refusal).as_bytes(), now),
         }
     }
 
@@ -857,80 +886,115 @@ impl SmtpCarrier {
                 self.phase = Phase::Deciding;
                 self.waiting = request;
             }
-            Err(refusal) => self.turn_down(conn, reply::refused(&refusal).as_bytes(), now),
+            Err(refusal) => self.turn_down(conn, gateway, reply::refused(&refusal).as_bytes(), now),
         }
     }
 
     /// Ends a message with its reply, whatever the outcome, and goes back
     /// to waiting for commands. The next message starts with MAIL.
-    fn conclude(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+    fn conclude(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        reply: &[u8],
+        now: Nanos,
+    ) {
         self.reset();
         self.phase = Phase::Command;
-        self.say(conn, reply, now);
+        self.say(conn, gateway, reply, now);
     }
 
     /// Ends a message that is not accepted with its reply, and counts it as
     /// an error of the session: the client sent a whole message for
     /// nothing, whatever the reason. A client that has had too many errors
     /// is told so after the reply, and the connection ends (DX11656).
-    fn turn_down(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
-        self.conclude(conn, reply, now);
+    fn turn_down(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        reply: &[u8],
+        now: Nanos,
+    ) {
+        self.conclude(conn, gateway, reply, now);
         if self.errors < self.config.max_errors {
             self.errors += 1;
         } else {
-            self.part(conn, "Too many errors", now);
+            self.part(conn, gateway, "Too many errors", now);
         }
     }
 
     /// Turns a command down. A client that has had too many errors is told
     /// so instead, and the connection ends.
-    fn fail(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+    fn fail(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        reply: &[u8],
+        now: Nanos,
+    ) {
         if self.errors < self.config.max_errors {
             self.errors += 1;
-            return self.say(conn, reply, now);
+            return self.say(conn, gateway, reply, now);
         }
-        self.part(conn, "Too many errors", now);
+        self.part(conn, gateway, "Too many errors", now);
     }
 
     /// Tells the client that the session is over because it has passed one
     /// of its bounds, and ends the connection once it has been told.
-    fn part(&mut self, conn: &mut dyn Connection, why: &str, now: Nanos) {
+    fn part(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        why: &str,
+        now: Nanos,
+    ) {
         let reply = format!(
             "421 4.7.0 {} {why}, closing transmission channel\r\n",
             self.host
         );
-        self.say(conn, reply.as_bytes(), now);
+        self.say(conn, gateway, reply.as_bytes(), now);
         self.close();
     }
 
     /// Tells the client that the service is closing, and ends the
     /// connection once it has been told. Whatever the client was in the
     /// middle of is dropped.
-    fn leave(&mut self, conn: &mut dyn Connection, now: Nanos) {
+    fn leave(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        self.request_at = None;
         let reply = format!(
             "421 4.3.2 {} Service not available, closing transmission channel\r\n",
             self.host
         );
-        self.say(conn, reply.as_bytes(), now);
+        self.say(conn, gateway, reply.as_bytes(), now);
         self.close();
     }
 
     /// Sends the greeting and starts waiting for commands.
-    fn greet(&mut self, conn: &mut dyn Connection, now: Nanos) {
+    fn greet(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        self.request_at = None;
         self.phase = Phase::Command;
         let greeting = format!("220 {} ESMTP Service ready\r\n", self.host);
-        self.say(conn, greeting.as_bytes(), now);
+        self.say(conn, gateway, greeting.as_bytes(), now);
     }
 
     /// Sends a reply. The client's time to send its next command starts
     /// here.
-    fn say(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+    fn say(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        reply: &[u8],
+        now: Nanos,
+    ) {
         if self.phase == Phase::Done {
             return;
         }
+        if let Some(started) = self.request_at.take() {
+            self.response_at = Some(started);
+        }
         self.listen(now);
         match self.out.send(conn, reply, MAX_PENDING_OUTPUT) {
-            Ok(taken) => self.note_output(taken, now),
+            Ok(taken) => self.note_output(taken, gateway, now),
             Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
             Err(SendError::Failed) => self.abandon(conn, b"write failed"),
         }
@@ -938,10 +1002,10 @@ impl SmtpCarrier {
 
     /// Writes queued output. Returns false if the connection failed, in
     /// which case the carrier is finished.
-    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+    fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) -> bool {
         match self.out.flush(conn) {
             Ok(taken) => {
-                self.note_output(taken, now);
+                self.note_output(taken, gateway, now);
                 true
             }
             Err(_) => {
@@ -959,9 +1023,12 @@ impl SmtpCarrier {
 
     /// Keeps the deadline for stalled output in step with the queue, of
     /// which the connection has just taken `taken` bytes.
-    fn note_output(&mut self, taken: usize, now: Nanos) {
+    fn note_output(&mut self, taken: usize, gateway: &mut dyn Dispatch, now: Nanos) {
         let grace = self.config.write_timeout;
         if self.out.pending() == 0 {
+            if let Some(started) = self.response_at.take() {
+                gateway.request_finished(started);
+            }
             if self.stall.take().is_some() {
                 // The client has only now been given its reply in full.
                 self.listen(now);
@@ -974,8 +1041,8 @@ impl SmtpCarrier {
     }
 
     /// Acts on the deadlines that have passed.
-    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
-        if self.phase == Phase::Done || !self.flush(conn, now) {
+    fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done || !self.flush(conn, gateway, now) {
             return;
         }
         if self.stall.is_some_and(|stall| stall.expired(now)) {
@@ -991,16 +1058,17 @@ impl SmtpCarrier {
             Phase::Upgrading => return self.abandon(conn, b"TLS did not start in time"),
             _ => {}
         }
+        self.request_at = None;
         if !self.input.expired(now) {
             // The client is in time, and the session has lasted as long as
             // it may.
-            return self.part(conn, "Session has lasted too long", now);
+            return self.part(conn, gateway, "Session has lasted too long", now);
         }
         let reply = format!(
             "421 4.4.2 {} Timeout, closing transmission channel\r\n",
             self.host
         );
-        self.say(conn, reply.as_bytes(), now);
+        self.say(conn, gateway, reply.as_bytes(), now);
         self.close();
     }
 
@@ -1016,6 +1084,8 @@ impl SmtpCarrier {
         if self.phase != Phase::Done {
             self.phase = Phase::Closing;
             self.carry = Vec::new();
+            self.carry_at = None;
+            self.request_at = None;
             self.reset();
         }
     }
@@ -1057,6 +1127,9 @@ impl SmtpCarrier {
         self.exchange = None;
         self.credential = Bytes::new();
         self.carry = Vec::new();
+        self.carry_at = None;
+        self.request_at = None;
+        self.response_at = None;
         self.out = Outbox::default();
         self.helo = None;
         self.from = None;
@@ -1096,7 +1169,7 @@ impl Carrier for SmtpCarrier {
                 // said on it.
                 self.readable = false;
             } else {
-                self.greet(conn, now);
+                self.greet(conn, gateway, now);
             }
         }
         while self.phase != Phase::Done {
@@ -1116,7 +1189,7 @@ impl Carrier for SmtpCarrier {
                 ConnEvent::Opened { stream, .. } if stream == StreamId::SINGLE => {
                     self.readable = true;
                     if self.phase == Phase::Greeting {
-                        self.greet(conn, now);
+                        self.greet(conn, gateway, now);
                     }
                 }
                 // SMTP runs on one stream. Others are turned away.
@@ -1142,7 +1215,7 @@ impl Carrier for SmtpCarrier {
                 _ => {}
             }
         }
-        self.expire(conn, now);
+        self.expire(conn, gateway, now);
         self.pump(conn, gateway, now);
         self.charge_held(conn, gateway);
     }
@@ -1164,25 +1237,25 @@ impl Carrier for SmtpCarrier {
                 self.on_stored(blob, conn, gateway, now);
             }
             (Phase::Deciding, Reply::Accepted { position, .. }) => {
-                self.conclude(conn, reply::accepted(position).as_bytes(), now);
+                self.conclude(conn, gateway, reply::accepted(position).as_bytes(), now);
             }
             (Phase::Deciding, Reply::Rejected { body }) => {
-                self.turn_down(conn, reply::rejected(&body).as_bytes(), now);
+                self.turn_down(conn, gateway, reply::rejected(&body).as_bytes(), now);
             }
             (_, Reply::Refused(refusal)) => {
-                self.turn_down(conn, reply::refused(&refusal).as_bytes(), now);
+                self.turn_down(conn, gateway, reply::refused(&refusal).as_bytes(), now);
             }
             // Not an answer to what was asked. The client is told to try
             // again; the idempotency key keeps a second try from being
             // applied twice.
-            _ => self.turn_down(conn, reply::LOCAL_ERROR, now),
+            _ => self.turn_down(conn, gateway, reply::LOCAL_ERROR, now),
         }
         // The message a shutdown waited for has its reply.
         if self.leaving && self.phase == Phase::Command {
-            self.leave(conn, now);
+            self.leave(conn, gateway, now);
         }
         // So has the one a session waited for whose time ran out meanwhile.
-        self.expire(conn, now);
+        self.expire(conn, gateway, now);
         self.pump(conn, gateway, now);
         self.charge_held(conn, gateway);
     }
@@ -1231,7 +1304,7 @@ impl Carrier for SmtpCarrier {
             Phase::Greeting | Phase::Command | Phase::Data => {
                 // Said in place of the greeting, if there has been none.
                 self.started = true;
-                self.leave(conn, now);
+                self.leave(conn, gateway, now);
                 self.pump(conn, gateway, now);
                 self.charge_held(conn, gateway);
                 true

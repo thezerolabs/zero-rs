@@ -128,6 +128,13 @@ pub struct H1Carrier<H: HttpHandler> {
     started: bool,
     /// Part of a request head has arrived.
     head_started: bool,
+    /// When the oldest unread request byte currently in `inbuf` arrived.
+    buf_at: Option<Nanos>,
+    /// When the first byte of the request being read or handled arrived.
+    request_at: Option<Nanos>,
+    /// Start timestamp of the response whose final byte has been queued into
+    /// `out` and is waiting to be handed to the connection.
+    response_at: Option<Nanos>,
     /// When the head, the body or the idle wait runs out. The bytes of a
     /// head or a body that arrive move it on by the time they are worth at
     /// the minimum rate; nothing moves the idle wait (DX11753).
@@ -170,6 +177,9 @@ impl<H: HttpHandler> H1Carrier<H> {
             peer_end: false,
             started: false,
             head_started: false,
+            buf_at: None,
+            request_at: None,
+            response_at: None,
             deadline: None,
             stall: None,
             bounded: false,
@@ -177,6 +187,13 @@ impl<H: HttpHandler> H1Carrier<H> {
             date: None,
             charge: Charge::new(),
         }
+    }
+
+    /// Sets the arrival time of the first request byte when bytes were read
+    /// before the carrier was constructed (for example during protocol sniff).
+    pub fn with_first_byte(mut self, at: Nanos) -> Self {
+        self.buf_at = Some(at);
+        self
     }
 
     /// The handler.
@@ -208,7 +225,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             if self.phase == Phase::Done {
                 return;
             }
-            if !self.flush(conn, now) {
+            if !self.flush(conn, gateway, now) {
                 self.abandon(conn, gateway, b"write failed");
                 return;
             }
@@ -224,7 +241,7 @@ impl<H: HttpHandler> H1Carrier<H> {
                 }
                 Phase::Body => self.advance_body(conn, gateway, now, &mut buf),
                 Phase::Tunnel => self.advance_tunnel(conn, gateway, now, &mut buf),
-                Phase::Streaming => self.watch_streaming(conn, gateway, &mut buf),
+                Phase::Streaming => self.watch_streaming(conn, gateway, now, &mut buf),
                 Phase::Closing => {
                     if self.out.is_empty() {
                         // An error here means the connection is already gone.
@@ -275,12 +292,16 @@ impl<H: HttpHandler> H1Carrier<H> {
         now: Nanos,
         buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
-        if !self.head_started {
+        if !self.head_started && !self.inbuf.is_empty() {
             self.skip_empty_lines();
+            if self.inbuf.is_empty() {
+                self.buf_at = None;
+            }
         }
         if !self.inbuf.is_empty() {
             if !self.head_started {
                 self.head_started = true;
+                self.request_at = self.buf_at.take().or(Some(now));
                 self.deadline = Some(Pace::start(now, self.config.head_timeout));
             }
             // Parsing starts over each time, so it is tried only when a line
@@ -293,6 +314,9 @@ impl<H: HttpHandler> H1Carrier<H> {
                 match parse::parse_head(&mut self.inbuf, max_head, max_headers, secure) {
                     Ok(Some(head)) => {
                         self.scanned = 0;
+                        if !self.inbuf.is_empty() {
+                            self.buf_at = Some(now);
+                        }
                         self.begin(head, conn, gateway, now);
                         return true;
                     }
@@ -316,7 +340,11 @@ impl<H: HttpHandler> H1Carrier<H> {
         let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
         match self.read(conn, buf) {
             Fill::Data(n) => {
+                let was_empty = self.inbuf.is_empty();
                 self.inbuf.extend_from_slice(&buf[..n]);
+                if was_empty && self.buf_at.is_none() {
+                    self.buf_at = Some(now);
+                }
                 if self.head_started {
                     self.note_input(n, self.config.head_timeout, now);
                 }
@@ -365,6 +393,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
+        now: Nanos,
         buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         if self.inbuf.len() >= self.config.max_head_bytes {
@@ -374,7 +403,11 @@ impl<H: HttpHandler> H1Carrier<H> {
         let room = (self.config.max_head_bytes - self.inbuf.len()).min(READ_CHUNK);
         match self.read(conn, &mut buf[..room]) {
             Fill::Data(n) => {
+                let was_empty = self.inbuf.is_empty();
                 self.inbuf.extend_from_slice(&buf[..n]);
+                if was_empty && self.buf_at.is_none() {
+                    self.buf_at = Some(now);
+                }
                 true
             }
             Fill::End => {
@@ -557,6 +590,11 @@ impl<H: HttpHandler> H1Carrier<H> {
             }
         };
         if complete {
+            if self.inbuf.is_empty() {
+                self.buf_at = None;
+            } else {
+                self.buf_at.get_or_insert(now);
+            }
             let Incoming { request, body, .. } = incoming;
             self.dispatch(request, body.freeze(), conn, gateway, now);
             return true;
@@ -739,18 +777,23 @@ impl<H: HttpHandler> H1Carrier<H> {
             match (out, self.phase) {
                 (HttpOut::Response { response, .. }, Phase::Handling) => {
                     self.send_response(response, gateway);
+                    self.response_at = self.request_at.take();
                     self.end_exchange(now);
                 }
                 (HttpOut::Head { response, .. }, Phase::Handling) => {
                     self.send_head(response, gateway);
                 }
-                (HttpOut::Tunnel { response, .. }, Phase::Handling) => self.send_tunnel(response),
+                (HttpOut::Tunnel { response, .. }, Phase::Handling) => {
+                    self.send_tunnel(response);
+                    self.response_at = self.request_at.take();
+                }
                 (HttpOut::Data { data, .. }, Phase::Streaming) => self.send_piece(data),
                 (HttpOut::Data { data, .. }, Phase::Tunnel) => self.queue(data),
                 (HttpOut::End { .. }, Phase::Streaming) => {
                     if self.exchange.chunked {
                         self.queue(Bytes::from_static(b"0\r\n\r\n"));
                     }
+                    self.response_at = self.request_at.take();
                     self.end_exchange(now);
                 }
                 (HttpOut::End { .. }, Phase::Tunnel) => self.phase = Phase::Closing,
@@ -904,6 +947,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             head.push(b'\n');
         }
         self.queue(head.into());
+        self.response_at = self.request_at.take();
         self.incoming = None;
         self.deadline = None;
         self.phase = Phase::Closing;
@@ -975,7 +1019,7 @@ impl<H: HttpHandler> H1Carrier<H> {
 
     /// Writes as much queued output as the connection takes. Returns false
     /// if the connection failed.
-    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+    fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) -> bool {
         let mut taken = 0;
         while !self.write_blocked {
             let Some(front) = self.out.front_mut() else {
@@ -995,6 +1039,11 @@ impl<H: HttpHandler> H1Carrier<H> {
                 }
                 Err(_) => return false,
             }
+        }
+        if self.out.is_empty()
+            && let Some(started) = self.response_at.take()
+        {
+            gateway.request_finished(started);
         }
         self.note_output(taken, now);
         true
@@ -1029,7 +1078,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         if self.phase == Phase::Done {
             return;
         }
-        if !self.flush(conn, now) {
+        if !self.flush(conn, gateway, now) {
             self.abandon(conn, gateway, b"write failed");
             return;
         }
@@ -1084,6 +1133,9 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.out = VecDeque::new();
         self.pending = 0;
         self.inbuf = BytesMut::new();
+        self.buf_at = None;
+        self.request_at = None;
+        self.response_at = None;
         self.incoming = None;
         self.deadline = None;
         self.stall = None;

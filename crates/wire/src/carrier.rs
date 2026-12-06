@@ -1,6 +1,6 @@
 //! The server side of the native protocol: a carrier for one connection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 use zr_core::{Nanos, Refusal, RefusalCode, RoutingHash};
@@ -37,6 +37,9 @@ const READ_CHUNK: usize = 16 * 1024;
 /// next to nothing, whatever it once sent, and one whose replies fit in it
 /// allocates nothing from one to the next (DX14101).
 const KEEP_OUTPUT: usize = 1024;
+
+/// The most stamp entries kept in the overflow queues once emptied.
+const KEEP_STAMPS: usize = 64;
 
 /// The most an `OUTBOUND_BATCH` the carrier gathers may be, as the value of
 /// its length field, unless the batch frame limit is lower.
@@ -230,11 +233,24 @@ pub struct WireCarrier {
     /// Input that was read while reading had to stop, from `kept_from` on.
     kept: Vec<u8>,
     kept_from: usize,
+    /// When the bytes currently in `kept` were first read from the connection.
+    kept_at: Option<Nanos>,
     /// Whether the kept input may have arrived as early data.
     kept_early: bool,
+    /// When the first byte of the frame currently in `decoder` was read.
+    frame_at: Option<Nanos>,
     /// Output the connection has not taken yet, from `sent` on.
     out: Vec<u8>,
     sent: usize,
+    /// Bytes passed to `conn.write` since `out` was last empty.
+    written: u64,
+    /// Arrival times of in-flight requests, with a single-slot inline fast path.
+    one_flight: Option<(RequestId, Nanos)>,
+    more_flight: VecDeque<(RequestId, Nanos)>,
+    /// Output byte watermarks (`written` offset after the reply's last byte)
+    /// and request start times for answers queued in `out`.
+    one_out: Option<(u64, Nanos)>,
+    more_out: VecDeque<(u64, Nanos)>,
     /// The connection took less than it was offered and has not yet said
     /// that it can take more.
     write_blocked: bool,
@@ -293,9 +309,16 @@ impl WireCarrier {
             peer_end: false,
             kept: Vec::new(),
             kept_from: 0,
+            kept_at: None,
             kept_early: false,
+            frame_at: None,
             out: Vec::new(),
             sent: 0,
+            written: 0,
+            one_flight: None,
+            more_flight: VecDeque::new(),
+            one_out: None,
+            more_out: VecDeque::new(),
             write_blocked: false,
             in_flight: 0,
             subs: BTreeMap::new(),
@@ -381,12 +404,23 @@ impl WireCarrier {
         detail: &str,
         now: Nanos,
     ) {
+        self.go_away_with(conn, None, code, detail, now);
+    }
+
+    fn go_away_with(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: Option<&mut dyn Dispatch>,
+        code: RefusalCode,
+        detail: &str,
+        now: Nanos,
+    ) {
         if self.phase == Phase::Done {
             return;
         }
         self.start(conn, now);
         self.begin_closing(code, detail, now);
-        self.send(conn, now);
+        self.send(conn, gateway, now);
     }
 
     /// Notes the time of the first call and what kind of transport this is.
@@ -422,7 +456,8 @@ impl WireCarrier {
         // Zeroing it costs more than copying a small request, and the last
         // read of a turn mostly finds nothing.
         let mut buf = None;
-        while self.send(conn, now) && self.take_input(conn, gateway, now, &mut buf) {}
+        while self.send(conn, Some(gateway), now) && self.take_input(conn, gateway, now, &mut buf) {
+        }
         self.charge_held(conn, gateway, now);
         self.settle(conn, now);
     }
@@ -443,7 +478,7 @@ impl WireCarrier {
             return;
         }
         self.begin_closing(RefusalCode::Overloaded, SHORT_OF_MEMORY, now);
-        self.send(conn, now);
+        self.send(conn, Some(gateway), now);
         if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
             self.abandon(conn, SHORT_OF_MEMORY.as_bytes());
         }
@@ -451,11 +486,16 @@ impl WireCarrier {
 
     /// Sends what is queued, and ends the stream if the carrier is closing
     /// and nothing is left. Returns whether frames are still being read.
-    fn send(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+    fn send(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: Option<&mut dyn Dispatch>,
+        now: Nanos,
+    ) -> bool {
         if self.phase == Phase::Done {
             return false;
         }
-        if self.flush(conn, now).is_err() {
+        if self.flush(conn, gateway, now).is_err() {
             self.abandon(conn, b"write failed");
             return false;
         }
@@ -470,7 +510,12 @@ impl WireCarrier {
 
     /// Offers queued output to the connection. An error means the stream can
     /// no longer be written to.
-    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> Result<(), StreamError> {
+    fn flush(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: Option<&mut dyn Dispatch>,
+        now: Nanos,
+    ) -> Result<(), StreamError> {
         // What is offered may be taken in part, and what is left moves, so
         // nothing queued from here on is gathered into it.
         self.joinable = None;
@@ -479,9 +524,12 @@ impl WireCarrier {
             let offered = self.out.len() - self.sent;
             moved = conn.write(STREAM, &self.out[self.sent..])?.min(offered);
             self.sent += moved;
+            self.written = self.written.saturating_add(moved as u64);
             self.write_blocked = moved < offered;
         }
         if self.sent == self.out.len() {
+            self.drain_out_done(true, gateway);
+            self.written = 0;
             if self.out.capacity() > KEEP_OUTPUT {
                 // The whole block goes back, for the next buffer that
                 // grows to take as it is. Shrunk in place it would leave
@@ -493,6 +541,9 @@ impl WireCarrier {
             self.sent = 0;
             self.stall = None;
         } else {
+            if moved > 0 {
+                self.drain_out_done(false, gateway);
+            }
             if self.sent >= self.out.len() - self.sent {
                 // What was sent is at least as much as what is left, so
                 // moving the rest to the front costs no more than sending
@@ -553,12 +604,15 @@ impl WireCarrier {
             } else {
                 let kept = std::mem::take(&mut self.kept);
                 let from = self.kept_from;
-                let used = self.ingest(&kept[from..], self.kept_early, conn, gateway, now);
+                let read_at = self.kept_at.unwrap_or(now);
+                let used = self.ingest(&kept[from..], self.kept_early, read_at, conn, gateway, now);
                 if from + used < kept.len() && self.reading() {
                     self.kept = kept;
                     self.kept_from = from + used;
+                    self.kept_at = Some(read_at);
                 } else {
                     self.kept_from = 0;
+                    self.kept_at = None;
                 }
                 return true;
             }
@@ -573,10 +627,10 @@ impl WireCarrier {
                 let early = conn.in_early_data();
                 let used = match pings_only {
                     true => 0,
-                    false => self.ingest(&buf[..n], early, conn, gateway, now),
+                    false => self.ingest(&buf[..n], early, now, conn, gateway, now),
                 };
                 if used < n && self.reading() {
-                    self.keep(&buf[used..n], early);
+                    self.keep(&buf[used..n], early, now);
                 }
                 true
             }
@@ -636,32 +690,36 @@ impl WireCarrier {
         if self.kept_from == self.kept.len() {
             self.kept.clear();
             self.kept_from = 0;
+            self.kept_at = None;
         }
-        self.on_frame(ping, self.kept_early, gateway, now);
+        self.on_frame(ping, self.kept_early, now, gateway, now);
     }
 
     /// Keeps bytes that were read and not taken, behind what is kept
     /// already. `early` says whether they may be early data, and the bytes
     /// kept are taken to be if any of them may be.
-    fn keep(&mut self, bytes: &[u8], early: bool) {
+    fn keep(&mut self, bytes: &[u8], early: bool, now: Nanos) {
         if self.kept_from < self.kept.len() {
             self.kept.drain(..self.kept_from);
             self.kept_early |= early;
+            self.kept_at.get_or_insert(now);
         } else {
             self.kept.clear();
             self.kept_early = early;
+            self.kept_at = Some(now);
         }
         self.kept_from = 0;
         self.kept.extend_from_slice(bytes);
     }
 
-    /// Works through `data`, which was read while `early` said whether it
-    /// may be early data. Returns how many bytes were used. Fewer than all
-    /// are used only when reading has to wait.
+    /// Works through `data`, which was read at `read_at` while `early` said
+    /// whether it may be early data. Returns how many bytes were used. Fewer
+    /// than all are used only when reading has to wait.
     fn ingest(
         &mut self,
         data: &[u8],
         early: bool,
+        read_at: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -690,20 +748,32 @@ impl WireCarrier {
                     let offered = input.len();
                     match self.decoder.decode_item(&mut input) {
                         Ok(Some(item)) => {
+                            let started = self.frame_at.take().unwrap_or(read_at);
                             // The next frame starts with a time of its own.
                             self.arriving = None;
                             match item {
-                                Item::Frame(frame) => self.on_frame(frame, early, gateway, now),
+                                Item::Frame(frame) => {
+                                    self.on_frame(frame, early, started, gateway, now)
+                                }
                                 Item::Oversize {
                                     kind,
                                     len,
                                     max,
                                     head,
-                                } => self.on_oversize(kind, len, max, &head, gateway, now),
+                                } => self.on_oversize(kind, len, max, &head, started, gateway, now),
                             }
                         }
-                        Ok(None) => self.note_arriving(offered - input.len(), now),
-                        Err(error) => self.fail(&error, now),
+                        Ok(None) => {
+                            let moved = offered - input.len();
+                            if moved > 0 && self.frame_at.is_none() {
+                                self.frame_at = Some(read_at);
+                            }
+                            self.note_arriving(moved, now);
+                        }
+                        Err(error) => {
+                            self.frame_at = None;
+                            self.fail(&error, now);
+                        }
                     }
                 }
                 Phase::Closing | Phase::Done => break,
@@ -731,7 +801,14 @@ impl WireCarrier {
     }
 
     /// Acts on one frame from the client.
-    fn on_frame(&mut self, frame: Frame, early: bool, gateway: &mut dyn Dispatch, now: Nanos) {
+    fn on_frame(
+        &mut self,
+        frame: Frame,
+        early: bool,
+        started: Nanos,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         // A frame starts the idle clock afresh: see `settle`.
         self.idle_at = None;
         let first = std::mem::replace(&mut self.first_frame, false);
@@ -746,7 +823,7 @@ impl WireCarrier {
         let frame = match frame::receive(frame, &self.limits, self.promises) {
             Ok(Received::Frame(frame)) => frame,
             Ok(Received::Message(message)) => {
-                self.take(message, early, None, gateway);
+                self.take(message, early, None, started, gateway);
                 return;
             }
             Ok(Received::Batch {
@@ -760,7 +837,7 @@ impl WireCarrier {
                 }
                 let mut shared = SharedCredential::new(credential);
                 for message in messages {
-                    self.take(message, early, Some(&mut shared), gateway);
+                    self.take(message, early, Some(&mut shared), started, gateway);
                 }
                 return;
             }
@@ -782,18 +859,22 @@ impl WireCarrier {
                     self.refuse_ending(
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                        started,
                         gateway,
                     );
                     return;
                 }
-                if self.refuse_id_in_use(request, gateway) {
+                if self.refuse_id_in_use(request, started, gateway) {
                     return;
                 }
                 let mut ask = Message::store_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.store_blob(ask, data) {
-                    Ok(()) => self.in_flight += 1,
-                    Err(refusal) => self.refuse(request, refusal),
+                    Ok(()) => {
+                        self.in_flight += 1;
+                        self.note_in_flight(request, started);
+                    }
+                    Err(refusal) => self.refuse(request, refusal, started),
                 }
             }
             ClientFrame::LoadBlob {
@@ -806,18 +887,22 @@ impl WireCarrier {
                     self.refuse_ending(
                         request,
                         Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                        started,
                         gateway,
                     );
                     return;
                 }
-                if self.refuse_id_in_use(request, gateway) {
+                if self.refuse_id_in_use(request, started, gateway) {
                     return;
                 }
                 let mut ask = Message::load_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.load_blob(ask, blob) {
-                    Ok(()) => self.in_flight += 1,
-                    Err(refusal) => self.refuse(request, refusal),
+                    Ok(()) => {
+                        self.in_flight += 1;
+                        self.note_in_flight(request, started);
+                    }
+                    Err(refusal) => self.refuse(request, refusal, started),
                 }
             }
             ClientFrame::Ping(body) => {
@@ -882,10 +967,11 @@ impl WireCarrier {
         message: Taken,
         early: bool,
         shared: Option<&mut SharedCredential>,
+        started: Nanos,
         gateway: &mut dyn Dispatch,
     ) {
         match message {
-            Ok(message) => self.take_message(message, early, shared, gateway),
+            Ok(message) => self.take_message(message, early, shared, started, gateway),
             Err(request) => {
                 // As for any request, its id is noted. Under the id of a
                 // subscription it may be the unsubscribe, which the carrier
@@ -895,7 +981,7 @@ impl WireCarrier {
                     RefusalCode::BadMessage,
                     "the message is of a kind, or carries a flag, that this server does not know",
                 );
-                self.refuse_ending(request, refusal, gateway);
+                self.refuse_ending(request, refusal, started, gateway);
             }
         }
     }
@@ -905,12 +991,14 @@ impl WireCarrier {
     /// its body. If its request id cannot be read from that, the connection
     /// ends as it did before such frames were refused alone. A refusal under
     /// the id of a subscription ends it.
+    #[allow(clippy::too_many_arguments)]
     fn on_oversize(
         &mut self,
         kind: u8,
         len: usize,
         max: usize,
         head: &[u8],
+        started: Nanos,
         gateway: &mut dyn Dispatch,
         now: Nanos,
     ) {
@@ -934,9 +1022,9 @@ impl WireCarrier {
         let detail = format!("the request is {len} bytes, over the limit of {max}");
         let refusal = Refusal::new(RefusalCode::TooLarge, detail);
         if unsubscribe {
-            self.refuse_ending(request, refusal, gateway);
-        } else if !self.refuse_id_in_use(request, gateway) {
-            self.refuse(request, refusal);
+            self.refuse_ending(request, refusal, started, gateway);
+        } else if !self.refuse_id_in_use(request, started, gateway) {
+            self.refuse(request, refusal, started);
         }
     }
 
@@ -949,6 +1037,7 @@ impl WireCarrier {
         mut message: Message,
         early: bool,
         shared: Option<&mut SharedCredential>,
+        started: Nanos,
         gateway: &mut dyn Dispatch,
     ) {
         message.early = early;
@@ -959,11 +1048,12 @@ impl WireCarrier {
             self.refuse_ending(
                 request,
                 Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN),
+                started,
                 gateway,
             );
             return;
         }
-        if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, gateway) {
+        if kind != Kind::Unsubscribe && self.refuse_id_in_use(request, started, gateway) {
             return;
         }
         if self.promises
@@ -972,7 +1062,7 @@ impl WireCarrier {
             // It was read whole, so it is refused alone. A refusal of an
             // unsubscribe ends its subscription.
             let refusal = Refusal::new(RefusalCode::BadMessage, error.0);
-            self.refuse_ending(request, refusal, gateway);
+            self.refuse_ending(request, refusal, started, gateway);
             return;
         }
         if kind == Kind::Subscribe && !new_id {
@@ -980,7 +1070,7 @@ impl WireCarrier {
                 RefusalCode::BadMessage,
                 "the request id of a subscribe must be greater than every request id sent before it",
             );
-            self.refuse(request, refusal);
+            self.refuse(request, refusal, started);
             return;
         }
         if kind == Kind::Subscribe && self.subs.len() >= self.config.max_subscriptions {
@@ -988,7 +1078,11 @@ impl WireCarrier {
                 "the connection already has {} subscriptions, the most allowed",
                 self.subs.len()
             );
-            self.refuse(request, Refusal::new(RefusalCode::RateLimited, detail));
+            self.refuse(
+                request,
+                Refusal::new(RefusalCode::RateLimited, detail),
+                started,
+            );
             return;
         }
         let taken = match shared {
@@ -998,6 +1092,7 @@ impl WireCarrier {
         match taken {
             Ok(()) => {
                 self.in_flight += 1;
+                self.note_in_flight(request, started);
                 match kind {
                     Kind::Subscribe => {
                         let sub = Sub {
@@ -1015,9 +1110,9 @@ impl WireCarrier {
                 }
             }
             Err(refusal) if kind == Kind::Unsubscribe => {
-                self.refuse_ending(request, refusal, gateway);
+                self.refuse_ending(request, refusal, started, gateway);
             }
-            Err(refusal) => self.refuse(request, refusal),
+            Err(refusal) => self.refuse(request, refusal, started),
         }
     }
 
@@ -1030,11 +1125,17 @@ impl WireCarrier {
     /// any other request sent under the id. The subscription ends here and
     /// in the gateway, which tells the backend, so that the client and the
     /// server agree that it has ended (DX11906).
-    fn refuse_ending(&mut self, request: RequestId, refusal: Refusal, gateway: &mut dyn Dispatch) {
+    fn refuse_ending(
+        &mut self,
+        request: RequestId,
+        refusal: Refusal,
+        started: Nanos,
+        gateway: &mut dyn Dispatch,
+    ) {
         if self.subs.remove(&request).is_some() {
             gateway.drop_subscription(request);
         }
-        self.refuse(request, refusal);
+        self.refuse(request, refusal, started);
     }
 
     /// Refuses a request sent under the id of a subscription the carrier
@@ -1043,7 +1144,12 @@ impl WireCarrier {
     /// about the subscription. Only its unsubscribe may be sent under it
     /// (DX11001). The refusal goes under that id, so it ends the
     /// subscription (DX11906).
-    fn refuse_id_in_use(&mut self, request: RequestId, gateway: &mut dyn Dispatch) -> bool {
+    fn refuse_id_in_use(
+        &mut self,
+        request: RequestId,
+        started: Nanos,
+        gateway: &mut dyn Dispatch,
+    ) -> bool {
         if !self.subs.contains_key(&request) {
             return false;
         }
@@ -1051,7 +1157,7 @@ impl WireCarrier {
             RefusalCode::BadMessage,
             "this request id is already in use for a subscription",
         );
-        self.refuse_ending(request, refusal, gateway);
+        self.refuse_ending(request, refusal, started, gateway);
         true
     }
 
@@ -1071,12 +1177,13 @@ impl WireCarrier {
     }
 
     /// Queues the answer to a request the gateway would not take.
-    fn refuse(&mut self, request: RequestId, refusal: Refusal) {
+    fn refuse(&mut self, request: RequestId, refusal: Refusal, started: Nanos) {
         self.queue(&Outbound {
             request,
             reply: Reply::Refused(refusal),
             promised: None,
         });
+        self.note_out_done(started);
     }
 
     /// Queues a reply as a frame. A reply too large for a frame goes out in
@@ -1184,6 +1291,11 @@ impl WireCarrier {
                 self.batch_entries,
             )
         {
+            let batch_start = self.written.saturating_add((start - self.sent) as u64);
+            let batch_end = self
+                .written
+                .saturating_add((self.out.len() - self.sent) as u64);
+            self.bump_out_done(batch_start, batch_end);
             self.joinable = Some(Joinable {
                 start,
                 end: self.out.len(),
@@ -1196,14 +1308,95 @@ impl WireCarrier {
         });
     }
 
-    /// Keeps count of requests and subscriptions as a reply goes out.
+    fn note_in_flight(&mut self, request: RequestId, started: Nanos) {
+        if self.one_flight.is_none() && self.more_flight.is_empty() {
+            self.one_flight = Some((request, started));
+        } else {
+            if let Some(first) = self.one_flight.take() {
+                self.more_flight.push_back(first);
+            }
+            self.more_flight.push_back((request, started));
+        }
+    }
+
+    fn take_in_flight(&mut self, request: RequestId) -> Option<Nanos> {
+        if let Some((id, started)) = self.one_flight
+            && id == request
+        {
+            self.one_flight = None;
+            return Some(started);
+        }
+        let pos = self.more_flight.iter().position(|&(id, _)| id == request)?;
+        let (_, started) = self.more_flight.remove(pos)?;
+        if self.more_flight.is_empty() && self.more_flight.capacity() > KEEP_STAMPS {
+            self.more_flight = VecDeque::new();
+        }
+        Some(started)
+    }
+
+    fn note_out_done(&mut self, started: Nanos) {
+        let end = self
+            .written
+            .saturating_add((self.out.len() - self.sent) as u64);
+        if self.one_out.is_none() && self.more_out.is_empty() {
+            self.one_out = Some((end, started));
+        } else {
+            if let Some(first) = self.one_out.take() {
+                self.more_out.push_back(first);
+            }
+            self.more_out.push_back((end, started));
+        }
+    }
+
+    fn bump_out_done(&mut self, batch_start: u64, batch_end: u64) {
+        if let Some((end, _)) = &mut self.one_out {
+            if *end > batch_start {
+                *end = batch_end;
+            }
+            return;
+        }
+        for (end, _) in self.more_out.iter_mut().rev() {
+            if *end > batch_start {
+                *end = batch_end;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn drain_out_done(&mut self, all: bool, mut gateway: Option<&mut dyn Dispatch>) {
+        if let Some((end, started)) = self.one_out {
+            if all || end <= self.written {
+                self.one_out = None;
+                if let Some(gateway) = gateway {
+                    gateway.request_finished(started);
+                }
+            }
+            return;
+        }
+        while let Some(&(end, started)) = self.more_out.front() {
+            if !all && end > self.written {
+                break;
+            }
+            self.more_out.pop_front();
+            if let Some(gateway) = &mut gateway {
+                gateway.request_finished(started);
+            }
+        }
+        if self.more_out.is_empty() && self.more_out.capacity() > KEEP_STAMPS {
+            self.more_out = VecDeque::new();
+        }
+    }
+
+    /// Keeps count of requests and subscriptions as a reply goes out, and
+    /// reports whether the reply answers a tracked in-flight request.
     ///
     /// A subscription ends here on what ends it in the gateway, so that the
     /// two count the same (DX11002).
-    fn account(&mut self, outbound: &Outbound) {
+    fn account(&mut self, outbound: &Outbound) -> bool {
         let request = outbound.request;
         match &outbound.reply {
-            Reply::Push { .. } => {}
+            Reply::Push { .. } => false,
             Reply::Subscribed { .. } => {
                 // The subscribe has been answered. From here on it counts as
                 // a subscription and no longer as a request. An answer that
@@ -1213,6 +1406,7 @@ impl WireCarrier {
                 if let Some(sub) = self.subs.get_mut(&request) {
                     sub.open = true;
                 }
+                true
             }
             Reply::Unsubscribed => {
                 // The answer to an unsubscribe, and the end of the
@@ -1223,6 +1417,7 @@ impl WireCarrier {
                     self.subs.remove(&request);
                 }
                 self.release();
+                true
             }
             Reply::Lagged { .. } => {
                 // The gateway dropped the subscription. No request asked
@@ -1230,6 +1425,9 @@ impl WireCarrier {
                 // was still waiting.
                 if self.subs.remove(&request).is_some_and(|sub| !sub.open) {
                     self.release();
+                    true
+                } else {
+                    false
                 }
             }
             Reply::Refused(_) => {
@@ -1249,6 +1447,9 @@ impl WireCarrier {
                 );
                 if !ended_by_server {
                     self.release();
+                    true
+                } else {
+                    false
                 }
             }
             Reply::Accepted { .. }
@@ -1259,7 +1460,10 @@ impl WireCarrier {
             | Reply::Blob { .. }
             | Reply::Durable { .. }
             | Reply::Boundaries { .. }
-            | Reply::Withheld { .. } => self.release(),
+            | Reply::Withheld { .. } => {
+                self.release();
+                true
+            }
         }
     }
 
@@ -1403,6 +1607,10 @@ impl WireCarrier {
         self.arriving = None;
         self.kept = Vec::new();
         self.kept_from = 0;
+        self.kept_at = None;
+        self.frame_at = None;
+        self.one_flight = None;
+        self.more_flight.clear();
         self.decoder = decoder(self.limits);
     }
 
@@ -1426,8 +1634,15 @@ impl WireCarrier {
         self.charge.shrink(0);
         self.out = Vec::new();
         self.sent = 0;
+        self.written = 0;
         self.kept = Vec::new();
         self.kept_from = 0;
+        self.kept_at = None;
+        self.frame_at = None;
+        self.one_flight = None;
+        self.more_flight = VecDeque::new();
+        self.one_out = None;
+        self.more_out = VecDeque::new();
         self.decoder = decoder(self.limits);
         self.subs = BTreeMap::new();
         self.in_flight = 0;
@@ -1496,7 +1711,8 @@ impl Carrier for WireCarrier {
         if !matches!(self.phase, Phase::Open | Phase::Draining) {
             return;
         }
-        self.account(&out);
+        let answered = self.account(&out);
+        let started = answered.then(|| self.take_in_flight(out.request)).flatten();
         let push = matches!(out.reply, Reply::Push { .. });
         if push {
             let max = self.max_out;
@@ -1513,6 +1729,9 @@ impl Carrier for WireCarrier {
             }
         } else {
             self.queue(&out);
+            if let Some(started) = started {
+                self.note_out_done(started);
+            }
         }
         if self.phase == Phase::Draining && self.in_flight == 0 {
             self.begin_closing(RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
@@ -1578,10 +1797,22 @@ impl Carrier for WireCarrier {
         match self.phase {
             Phase::Done | Phase::Closing | Phase::Draining => {}
             Phase::Preface => {
-                self.go_away(conn, RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+                self.go_away_with(
+                    conn,
+                    Some(gateway),
+                    RefusalCode::ShuttingDown,
+                    SHUTTING_DOWN,
+                    now,
+                );
             }
             Phase::Open if self.in_flight == 0 => {
-                self.go_away(conn, RefusalCode::ShuttingDown, SHUTTING_DOWN, now);
+                self.go_away_with(
+                    conn,
+                    Some(gateway),
+                    RefusalCode::ShuttingDown,
+                    SHUTTING_DOWN,
+                    now,
+                );
             }
             Phase::Open => {
                 self.phase = Phase::Draining;
@@ -1668,5 +1899,59 @@ mod tests {
             carrier.drive(&mut server, &mut gateway, NOW);
             assert_eq!(carrier.out.capacity(), kept);
         }
+    }
+
+    #[test]
+    fn request_finished_tracks_first_byte_and_waits_for_output_flush() {
+        let (mut carrier, mut client, mut server, mut gateway) = open();
+        let mut msg_frame = Vec::new();
+        frame::put_message(
+            &mut msg_frame,
+            &Message::query(7, "balance", "acct", Bytes::new()),
+            4096,
+        )
+        .unwrap();
+        let split = 3;
+
+        // First bytes arrive at NOW + 10; remainder arrives at NOW + 50.
+        client.write_all(STREAM, &msg_frame[..split]);
+        carrier.drive(&mut server, &mut gateway, NOW + 10);
+        assert!(gateway.messages.is_empty());
+        assert!(gateway.finished.is_empty());
+
+        client.write_all(STREAM, &msg_frame[split..]);
+        carrier.drive(&mut server, &mut gateway, NOW + 50);
+        assert_eq!(gateway.messages.len(), 1);
+        assert!(gateway.finished.is_empty());
+
+        // Deliver a reply larger than MemConn's buffer so write backpressure defers completion.
+        carrier.deliver(&mut server, &mut gateway, answer(7, 128 * 1024), NOW + 80);
+        assert!(carrier.pending_output() > 0);
+        assert!(gateway.finished.is_empty());
+
+        // An unsolicited Push does not emit a finished request stamp.
+        let push = Outbound {
+            request: 99,
+            reply: Reply::Push {
+                topic: Bytes::from_static(b"acct"),
+                position: Position {
+                    partition: 0,
+                    lsn: Lsn(1),
+                },
+                body: Bytes::from_static(b"hi"),
+            },
+            promised: None,
+        };
+        carrier.deliver(&mut server, &mut gateway, push, NOW + 90);
+
+        for step in 0..64 {
+            let _ = client.read_available(STREAM).expect("read failed");
+            carrier.drive(&mut server, &mut gateway, NOW + 100 + step);
+            if carrier.pending_output() == 0 {
+                break;
+            }
+        }
+        assert_eq!(carrier.pending_output(), 0);
+        assert_eq!(gateway.finished, [NOW + 10]);
     }
 }

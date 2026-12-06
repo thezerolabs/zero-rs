@@ -323,6 +323,8 @@ struct PendingSuback {
     codes: Vec<u8>,
     /// How many slots are waiting.
     waiting: usize,
+    /// When the first byte of the SUBSCRIBE packet was read.
+    started: Nanos,
 }
 
 /// MQTT 3.1.1 on one connection, as a server.
@@ -337,12 +339,21 @@ pub struct MqttCarrier {
     /// `drive` has been called at least once.
     started: bool,
     decoder: Decoder,
+    /// When the first byte of the packet currently in `decoder` was read.
+    packet_at: Option<Nanos>,
     /// Bytes read and not yet decoded, kept while reading is held back.
     carry: Vec<u8>,
+    /// When the bytes currently in `carry` were read from the connection.
+    carry_at: Option<Nanos>,
     /// The stream may have bytes: it has not said `Blocked` since the last
     /// `Readable`.
     readable: bool,
     out: Outbox,
+    /// Bytes taken by the connection since `out` was last empty.
+    written: u64,
+    /// Output byte watermarks (`written` offset after the ack's last byte)
+    /// and request start times for answers waiting in `out`.
+    out_done: VecDeque<(u64, Nanos)>,
     /// Where packets are encoded before they are sent.
     scratch: Vec<u8>,
     /// The password of the CONNECT, stamped on every message.
@@ -365,8 +376,8 @@ pub struct MqttCarrier {
     /// How many request ids have been handed out.
     requests: u64,
     /// QoS 1 publishes the gateway has not answered, with their packet
-    /// identifiers.
-    inflight: BTreeMap<RequestId, u16>,
+    /// identifiers and first-byte arrival times.
+    inflight: BTreeMap<RequestId, (u16, Nanos)>,
     /// Every subscription the gateway may still know about.
     subscriptions: BTreeMap<RequestId, Subscription>,
     /// The subscriptions the client counts as its own, by routing key.
@@ -409,9 +420,13 @@ impl MqttCarrier {
             config,
             phase: Phase::Connecting,
             started: false,
+            packet_at: None,
             carry: Vec::new(),
+            carry_at: None,
             readable: true,
             out: Outbox::default(),
+            written: 0,
+            out_done: VecDeque::new(),
             scratch: Vec::new(),
             credential: Bytes::new(),
             keep_alive: 0,
@@ -480,7 +495,7 @@ impl MqttCarrier {
         // of a turn mostly finds nothing (D214).
         let mut buf = None;
         loop {
-            if self.phase == Phase::Done || !self.flush(conn, now) {
+            if self.phase == Phase::Done || !self.flush(conn, gateway, now) {
                 return;
             }
             if self.phase == Phase::Closing {
@@ -520,10 +535,14 @@ impl MqttCarrier {
         }
         if !self.carry.is_empty() {
             let mut data = std::mem::take(&mut self.carry);
-            let used = self.consume(&data, conn, gateway, now);
+            let read_at = self.carry_at.unwrap_or(now);
+            let used = self.consume(&data, read_at, conn, gateway, now);
             if used < data.len() && self.reading() {
                 data.drain(..used);
                 self.carry = data;
+                self.carry_at = Some(read_at);
+            } else {
+                self.carry_at = None;
             }
             return true;
         }
@@ -535,9 +554,10 @@ impl MqttCarrier {
             Ok(Read::Data(n)) if n > 0 => {
                 let n = n.min(buf.len());
                 self.last_heard = now;
-                let used = self.consume(&buf[..n], conn, gateway, now);
+                let used = self.consume(&buf[..n], now, conn, gateway, now);
                 if used < n && self.reading() {
                     self.carry.extend_from_slice(&buf[used..n]);
+                    self.carry_at = Some(now);
                 }
                 true
             }
@@ -565,6 +585,7 @@ impl MqttCarrier {
     fn consume(
         &mut self,
         data: &[u8],
+        read_at: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -592,17 +613,25 @@ impl MqttCarrier {
                 Ok((n, packet)) => {
                     used += n;
                     unfinished += n;
+                    if n > 0 && self.packet_at.is_none() {
+                        self.packet_at = Some(read_at);
+                    }
                     if let Some(packet) = packet {
+                        let started = self.packet_at.take().unwrap_or(read_at);
                         // The next packet starts with a time of its own.
                         unfinished = 0;
                         self.arriving = None;
-                        self.on_packet(packet, conn, gateway, now);
+                        self.on_packet(packet, started, conn, gateway, now);
                     }
                 }
                 Err(DecodeError::UnsupportedLevel) if self.phase == Phase::Connecting => {
-                    self.refuse(ReturnCode::UnacceptableProtocolVersion, conn, now);
+                    self.packet_at = None;
+                    self.refuse(ReturnCode::UnacceptableProtocolVersion, conn, gateway, now);
                 }
-                Err(e) => self.abandon(conn, e.to_string().as_bytes()),
+                Err(e) => {
+                    self.packet_at = None;
+                    self.abandon(conn, e.to_string().as_bytes());
+                }
             }
         }
         self.note_input(unfinished, now);
@@ -626,6 +655,7 @@ impl MqttCarrier {
     fn on_packet(
         &mut self,
         packet: Packet,
+        started: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -636,12 +666,14 @@ impl MqttCarrier {
             }
             (Phase::Connecting, _) => self.abandon(conn, NOT_CONNECT),
             (_, Packet::Connect(_)) => self.abandon(conn, b"second CONNECT"),
-            (_, Packet::Publish(publish)) => self.on_publish(publish, conn, gateway, now),
-            (_, Packet::Subscribe(subscribe)) => self.on_subscribe(subscribe, conn, gateway, now),
-            (_, Packet::Unsubscribe(unsubscribe)) => {
-                self.on_unsubscribe(unsubscribe, conn, gateway, now)
+            (_, Packet::Publish(publish)) => self.on_publish(publish, started, conn, gateway, now),
+            (_, Packet::Subscribe(subscribe)) => {
+                self.on_subscribe(subscribe, started, conn, gateway, now)
             }
-            (_, Packet::Pingreq) => self.send(&Packet::Pingresp, conn, now),
+            (_, Packet::Unsubscribe(unsubscribe)) => {
+                self.on_unsubscribe(unsubscribe, started, conn, gateway, now)
+            }
+            (_, Packet::Pingreq) => self.send(&Packet::Pingresp, conn, gateway, now),
             (_, Packet::Disconnect) => self.phase = Phase::Closing,
             (_, Packet::Puback { packet_id }) => self.on_puback(packet_id),
             (
@@ -659,11 +691,11 @@ impl MqttCarrier {
         now: Nanos,
     ) {
         if connect.will.is_some() {
-            return self.refuse(ReturnCode::NotAuthorized, conn, now);
+            return self.refuse(ReturnCode::NotAuthorized, conn, gateway, now);
         }
         // A client that wants its session kept must say who it is.
         if connect.client_id.is_empty() && !connect.clean_session {
-            return self.refuse(ReturnCode::IdentifierRejected, conn, now);
+            return self.refuse(ReturnCode::IdentifierRejected, conn, gateway, now);
         }
         let password = connect.password.unwrap_or_default();
         // The password is kept for as long as the connection lives, to be
@@ -672,7 +704,7 @@ impl MqttCarrier {
         // may come back (DX11608).
         let held = self.holds().saturating_add(password.len());
         if !self.charge.hold(gateway.budget(), held) {
-            return self.refuse(ReturnCode::ServerUnavailable, conn, now);
+            return self.refuse(ReturnCode::ServerUnavailable, conn, gateway, now);
         }
         // Who the gateway's checks found the client to be, once they have
         // been asked.
@@ -680,14 +712,14 @@ impl MqttCarrier {
         if self.config.require_credential {
             // A client with no password has presented nothing to judge.
             if password.is_empty() {
-                return self.refuse(ReturnCode::BadUserNameOrPassword, conn, now);
+                return self.refuse(ReturnCode::BadUserNameOrPassword, conn, gateway, now);
             }
             // Judged before any copy of it is made: one the gateway finds
             // too long is never kept. The checks see it as they will see
             // it on every message that follows (DX11606).
             match judge_connect(&password, conn, gateway) {
                 Ok(caller) => judged = Some(caller),
-                Err(refusal) => return self.refuse(connack_for(refusal.code), conn, now),
+                Err(refusal) => return self.refuse(connack_for(refusal.code), conn, gateway, now),
             }
         }
         self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
@@ -719,14 +751,16 @@ impl MqttCarrier {
                         match judge_connect(&password, conn, gateway) {
                             Ok(caller) => judged = Some(caller),
                             Err(refusal) => {
-                                return self.refuse(connack_for(refusal.code), conn, now);
+                                return self.refuse(connack_for(refusal.code), conn, gateway, now);
                             }
                         }
                     }
                     Err(Unclaimed::LongIdentifier) => {
-                        return self.refuse(ReturnCode::IdentifierRejected, conn, now);
+                        return self.refuse(ReturnCode::IdentifierRejected, conn, gateway, now);
                     }
-                    Err(_) => return self.refuse(ReturnCode::ServerUnavailable, conn, now),
+                    Err(_) => {
+                        return self.refuse(ReturnCode::ServerUnavailable, conn, gateway, now);
+                    }
                 }
             };
             let Claimed {
@@ -747,7 +781,7 @@ impl MqttCarrier {
                 {
                     claim.lose();
                 }
-                return self.refuse(ReturnCode::ServerUnavailable, conn, now);
+                return self.refuse(ReturnCode::ServerUnavailable, conn, gateway, now);
             }
             session_present = present;
         } else {
@@ -758,7 +792,7 @@ impl MqttCarrier {
             session_present,
             code: ReturnCode::Accepted,
         };
-        self.send(&Packet::Connack(connack), conn, now);
+        self.send(&Packet::Connack(connack), conn, gateway, now);
     }
 
     /// Makes the subscriptions of a kept session again, each to push what
@@ -797,13 +831,20 @@ impl MqttCarrier {
     }
 
     /// Answers CONNECT with a refusal and ends the connection.
-    fn refuse(&mut self, code: ReturnCode, conn: &mut dyn Connection, now: Nanos) {
+    fn refuse(
+        &mut self,
+        code: ReturnCode,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         self.send(
             &Packet::Connack(Connack {
                 session_present: false,
                 code,
             }),
             conn,
+            gateway,
             now,
         );
         if self.phase != Phase::Done {
@@ -814,6 +855,7 @@ impl MqttCarrier {
     fn on_publish(
         &mut self,
         publish: Publish,
+        started: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -824,7 +866,7 @@ impl MqttCarrier {
         if let Some(id) = publish.packet_id {
             // A repeat of a publish that is still being handled. The PUBACK
             // of the first answers both.
-            if self.inflight.values().any(|&waiting| waiting == id) {
+            if self.inflight.values().any(|&(waiting, _)| waiting == id) {
                 return;
             }
         }
@@ -847,7 +889,7 @@ impl MqttCarrier {
         match gateway.submit(self.stamp(message, conn.in_early_data())) {
             Ok(()) => {
                 if let Some(id) = publish.packet_id {
-                    self.inflight.insert(request, id);
+                    self.inflight.insert(request, (id, started));
                 }
             }
             Err(refusal) if never_succeeds(refusal.code) => self.abandon(conn, b"message refused"),
@@ -873,6 +915,8 @@ impl MqttCarrier {
         }
         self.phase = Phase::Draining;
         self.carry = Vec::new();
+        self.carry_at = None;
+        self.packet_at = None;
         self.arriving = None;
         self.drained();
     }
@@ -887,6 +931,7 @@ impl MqttCarrier {
     fn on_subscribe(
         &mut self,
         subscribe: Subscribe,
+        started: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -946,7 +991,13 @@ impl MqttCarrier {
         }
         let packet_id = subscribe.packet_id;
         if waiting == 0 {
-            self.send(&Packet::Suback(Suback { packet_id, codes }), conn, now);
+            self.send_answer(
+                &Packet::Suback(Suback { packet_id, codes }),
+                started,
+                conn,
+                gateway,
+                now,
+            );
         } else {
             self.subacks.insert(
                 suback,
@@ -954,6 +1005,7 @@ impl MqttCarrier {
                     packet_id,
                     codes,
                     waiting,
+                    started,
                 },
             );
         }
@@ -962,6 +1014,7 @@ impl MqttCarrier {
     fn on_unsubscribe(
         &mut self,
         unsubscribe: Unsubscribe,
+        started: Nanos,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -991,11 +1044,13 @@ impl MqttCarrier {
                 claim.unsubscribed(&key);
             }
         }
-        self.send(
+        self.send_answer(
             &Packet::Unsuback {
                 packet_id: unsubscribe.packet_id,
             },
+            started,
             conn,
+            gateway,
             now,
         );
     }
@@ -1035,9 +1090,10 @@ impl MqttCarrier {
         request: RequestId,
         reply: Reply,
         conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
         now: Nanos,
     ) {
-        let Some(&packet_id) = self.inflight.get(&request) else {
+        let Some(&(packet_id, started)) = self.inflight.get(&request) else {
             return;
         };
         if !reply.is_final() {
@@ -1048,7 +1104,7 @@ impl MqttCarrier {
             // The message was handled. MQTT 3.1.1 cannot say that a command
             // was rejected, so a rejection is acknowledged like a success.
             Reply::Accepted { .. } | Reply::Rejected { .. } | Reply::Signalled => {
-                self.send(&Packet::Puback { packet_id }, conn, now);
+                self.send_answer(&Packet::Puback { packet_id }, started, conn, gateway, now);
             }
             Reply::Refused(refusal) if never_succeeds(refusal.code) => {
                 self.abandon(conn, b"message refused");
@@ -1118,11 +1174,11 @@ impl MqttCarrier {
                 if cancelled || !made {
                     self.end_subscription(request, key, conn, gateway);
                 }
-                self.resolve(waiters, made, conn, now);
+                self.resolve(waiters, made, conn, gateway, now);
             }
             Reply::Push { position, body, .. } => {
                 if matches!(subscription.state, SubState::Active) {
-                    self.push(request, position, &body, conn, now);
+                    self.push(request, position, &body, conn, gateway, now);
                 }
             }
             // Anything else ends the subscription.
@@ -1175,7 +1231,7 @@ impl MqttCarrier {
                     }
                     SubState::Pending { waiters, .. } => {
                         self.forget_key(&key, request);
-                        self.resolve(waiters, false, conn, now);
+                        self.resolve(waiters, false, conn, gateway, now);
                     }
                     // The client thinks it is subscribed and no longer is.
                     // MQTT 3.1.1 cannot tell it, so the connection ends. A
@@ -1262,7 +1318,14 @@ impl MqttCarrier {
 
     /// Gives SUBACK slots their outcome, and sends each SUBACK that is
     /// complete with it.
-    fn resolve(&mut self, waiters: Vec<Waiter>, made: bool, conn: &mut dyn Connection, now: Nanos) {
+    fn resolve(
+        &mut self,
+        waiters: Vec<Waiter>,
+        made: bool,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         for waiter in waiters {
             let Some(pending) = self.subacks.get_mut(&waiter.suback) else {
                 continue;
@@ -1275,10 +1338,19 @@ impl MqttCarrier {
                 continue;
             }
             if let Some(PendingSuback {
-                packet_id, codes, ..
+                packet_id,
+                codes,
+                started,
+                ..
             }) = self.subacks.remove(&waiter.suback)
             {
-                self.send(&Packet::Suback(Suback { packet_id, codes }), conn, now);
+                self.send_answer(
+                    &Packet::Suback(Suback { packet_id, codes }),
+                    started,
+                    conn,
+                    gateway,
+                    now,
+                );
             }
         }
     }
@@ -1293,6 +1365,7 @@ impl MqttCarrier {
         position: Position,
         body: &[u8],
         conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
         now: Nanos,
     ) {
         let qos1 = self
@@ -1333,7 +1406,7 @@ impl MqttCarrier {
         let mut head = std::mem::take(&mut self.scratch);
         head.clear();
         match codec::encode_publish_head(&topic, packet_id, false, false, body.len(), &mut head) {
-            Ok(()) => self.write(conn, &[&head[..], body], now),
+            Ok(()) => self.write(conn, gateway, &[&head[..], body], None, now),
             // Too long for any MQTT packet. Closing shows the client that it
             // missed something; dropping the push would hide it.
             Err(_) => self.abandon(conn, b"push cannot be sent"),
@@ -1354,11 +1427,40 @@ impl MqttCarrier {
     }
 
     /// Sends a packet to the client.
-    fn send(&mut self, packet: &Packet, conn: &mut dyn Connection, now: Nanos) {
+    fn send(
+        &mut self,
+        packet: &Packet,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        self.send_packet(packet, None, conn, gateway, now);
+    }
+
+    /// Sends an acknowledgement for a request whose first byte was read at `started`.
+    fn send_answer(
+        &mut self,
+        packet: &Packet,
+        started: Nanos,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        self.send_packet(packet, Some(started), conn, gateway, now);
+    }
+
+    fn send_packet(
+        &mut self,
+        packet: &Packet,
+        answer: Option<Nanos>,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         match codec::encode(packet, &mut bytes) {
-            Ok(()) => self.write(conn, &[&bytes[..]], now),
+            Ok(()) => self.write(conn, gateway, &[&bytes[..]], answer, now),
             Err(_) => self.abandon(conn, b"packet cannot be sent"),
         }
         if bytes.capacity() <= KEEP_CAPACITY {
@@ -1367,12 +1469,39 @@ impl MqttCarrier {
     }
 
     /// Hands bytes to the connection, or queues what it does not take.
-    fn write(&mut self, conn: &mut dyn Connection, parts: &[&[u8]], now: Nanos) {
+    fn write(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        parts: &[&[u8]],
+        answer: Option<Nanos>,
+        now: Nanos,
+    ) {
         if self.phase == Phase::Done {
             return;
         }
+        let end = answer.map(|_| {
+            let total: usize = parts.iter().map(|part| part.len()).sum();
+            self.written
+                .saturating_add(self.out.pending() as u64)
+                .saturating_add(total as u64)
+        });
         match self.out.send(conn, parts, self.config.max_pending_output) {
-            Ok(moved) => self.note_output(moved, now),
+            Ok(moved) => {
+                self.written = self.written.saturating_add(moved as u64);
+                self.drain_finished(gateway);
+                if let (Some(started), Some(end)) = (answer, end) {
+                    if self.out.pending() == 0 || end <= self.written {
+                        gateway.request_finished(started);
+                    } else {
+                        self.out_done.push_back((end, started));
+                    }
+                }
+                if self.out.pending() == 0 {
+                    self.written = 0;
+                }
+                self.note_output(moved, now);
+            }
             Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
             Err(SendError::Failed) => self.abandon(conn, b"write failed"),
         }
@@ -1380,9 +1509,14 @@ impl MqttCarrier {
 
     /// Writes queued output. Returns false if the connection failed, in
     /// which case the carrier is finished.
-    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+    fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) -> bool {
         match self.out.flush(conn) {
             Ok(moved) => {
+                self.written = self.written.saturating_add(moved as u64);
+                self.drain_finished(gateway);
+                if self.out.pending() == 0 {
+                    self.written = 0;
+                }
                 self.note_output(moved, now);
                 true
             }
@@ -1390,6 +1524,20 @@ impl MqttCarrier {
                 self.abandon(conn, b"write failed");
                 false
             }
+        }
+    }
+
+    fn drain_finished(&mut self, gateway: &mut dyn Dispatch) {
+        let empty = self.out.pending() == 0;
+        while let Some(&(end, started)) = self.out_done.front() {
+            if !empty && end > self.written {
+                break;
+            }
+            self.out_done.pop_front();
+            gateway.request_finished(started);
+        }
+        if self.out_done.is_empty() && self.out_done.capacity() > 64 {
+            self.out_done = VecDeque::new();
         }
     }
 
@@ -1410,8 +1558,8 @@ impl MqttCarrier {
     }
 
     /// Acts on the deadlines that have passed.
-    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
-        if self.phase == Phase::Done || !self.flush(conn, now) {
+    fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done || !self.flush(conn, gateway, now) {
             return;
         }
         if self.stall.is_some_and(|pace| pace.expired(now)) {
@@ -1478,8 +1626,12 @@ impl MqttCarrier {
     fn finished(&mut self) {
         self.phase = Phase::Done;
         self.decoder = Decoder::new(0);
+        self.packet_at = None;
         self.out = Outbox::default();
+        self.written = 0;
+        self.out_done = VecDeque::new();
         self.carry = Vec::new();
+        self.carry_at = None;
         self.scratch = Vec::new();
         self.credential = Bytes::new();
         self.stall = None;
@@ -1558,7 +1710,7 @@ impl Carrier for MqttCarrier {
                 return;
             }
         }
-        self.expire(conn, now);
+        self.expire(conn, gateway, now);
         self.pump(conn, gateway, now);
         self.charge_held(conn, gateway);
     }
@@ -1581,7 +1733,7 @@ impl Carrier for MqttCarrier {
         let was_paused = self.paused();
         match out.request & KIND_MASK {
             KIND_QOS0 => self.on_qos0_reply(out.reply, conn),
-            KIND_QOS1 => self.on_qos1_reply(out.request, out.reply, conn, now),
+            KIND_QOS1 => self.on_qos1_reply(out.request, out.reply, conn, gateway, now),
             KIND_SUBSCRIPTION => {
                 self.on_subscription_reply(out.request, out.reply, conn, gateway, now)
             }

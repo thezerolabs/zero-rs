@@ -46,8 +46,9 @@ impl<H: HttpHandler> H2Carrier<H> {
         // be longer than MAX_FRAME_SIZE, so the buffer stays small.
         if self.inbuf.is_empty() {
             let used = self.frames(bytes, gateway);
-            if self.reading() {
+            if self.reading() && used < bytes.len() {
                 self.inbuf.extend_from_slice(&bytes[used..]);
+                self.inbuf_at = Some(self.now);
             }
         } else {
             let mut buffer = std::mem::take(&mut self.inbuf);
@@ -56,6 +57,11 @@ impl<H: HttpHandler> H2Carrier<H> {
             if self.reading() && used < buffer.len() {
                 buffer.drain(..used);
                 self.inbuf = buffer;
+                if used > 0 {
+                    self.inbuf_at = Some(self.now);
+                }
+            } else {
+                self.inbuf_at = None;
             }
         }
     }
@@ -79,6 +85,11 @@ impl<H: HttpHandler> H2Carrier<H> {
             let end = used + HEADER_LEN + header.length;
             let Some(payload) = bytes.get(used + HEADER_LEN..end) else {
                 break;
+            };
+            self.frame_at = if used == 0 {
+                self.inbuf_at.take().unwrap_or(self.now)
+            } else {
+                self.now
             };
             self.frame(header, payload, gateway);
             used = end;
@@ -262,7 +273,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             if !fragment.is_empty() {
                 self.empty_frames = 0;
             }
-            self.finish_block(id, end_stream, action, fragment, gateway);
+            self.finish_block(id, end_stream, action, self.frame_at, fragment, gateway);
             return;
         }
         if !fragment.is_empty() {
@@ -279,6 +290,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             action,
             fragment: buffer,
             deadline: self.now.saturating_add(self.config.stream_timeout),
+            started: self.frame_at,
         });
     }
 
@@ -377,6 +389,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             block.stream,
             block.end_stream,
             block.action,
+            block.started,
             &block.fragment,
             gateway,
         );
