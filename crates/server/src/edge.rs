@@ -14,7 +14,7 @@
 //! (see [`Steer`]).
 
 use std::any::Any;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,17 +30,18 @@ use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
     Budget, Carrier, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
-    Outbound, Transport,
+    Outbound, Transport, VerifiedName,
 };
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
 use zr_h3::H3Carrier;
-use zr_h3::error::H3_EXCESSIVE_LOAD;
+use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR};
 use zr_io::Clock;
 use zr_mqtt::MqttCarrier;
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
-use zr_transport::{ByteLink, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
+use zr_transport::pki_types::CertificateDer;
+use zr_transport::{ByteLink, ClientCerts, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
 use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
 
@@ -56,6 +57,10 @@ use crate::udp::{Reads, Turn};
 
 /// The poll token of the waker.
 pub(crate) const WAKER: Token = Token(usize::MAX);
+
+/// Why a connection whose client's certificate a reload no longer trusts
+/// is closed, as an HTTP/3 peer is told.
+const UNTRUSTED: &[u8] = b"the client's certificate is no longer trusted";
 /// The most the loop sleeps without a reason to wake.
 const MAX_WAIT: Duration = Duration::from_millis(100);
 /// How many times one connection is served in a row before others get a
@@ -340,6 +345,14 @@ struct Edge<A: App> {
     counts: EdgeCounts,
     /// What it last published.
     published: EdgeCounts,
+    /// How many times what client certificates are checked against had
+    /// been replaced, as the edge last saw: read once a turn.
+    trusted_at: u64,
+    /// The connections that were setting up TLS, on a listener that asks
+    /// for a client certificate, when that count last changed. Their
+    /// certificate may have been checked against what was replaced, so
+    /// each is checked again once its handshake ends.
+    recheck_later: HashSet<u64>,
 }
 
 /// The body of an edge thread: runs the edge until the server stops, and
@@ -421,6 +434,7 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
     };
     let accepting = vec![false; listeners.len()];
     let sources = Sources::new(shared.config.max_connections_per_address);
+    let trusted_at = shared.certificates.trusted();
     let mut edge = Edge {
         poll,
         listeners,
@@ -450,6 +464,8 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         web: Arc::new(WebTally::new()),
         counts: EdgeCounts::default(),
         published: EdgeCounts::default(),
+        trusted_at,
+        recheck_later: HashSet::new(),
     };
     let events = Events::with_capacity(1024);
     // The edge's working space for reads, through which the bytes of every
@@ -592,6 +608,7 @@ impl<A: App> Edge<A> {
             }
             self.deliver_outcomes(now);
             self.fire_timers(now);
+            self.recheck_trust(now);
             self.serve_ready(now);
             self.serve_quic(now);
             self.publish(now);
@@ -1009,12 +1026,36 @@ impl<A: App> Edge<A> {
                     conn.held.push_back(event);
                     match decided {
                         Some(true) => {
-                            let info = conn.link.info().clone();
+                            let mut info = conn.link.info().clone();
+                            // Whether the client proved a certificate, and
+                            // its name, which the handshake checked, are
+                            // read once and kept for the gateway and the
+                            // carrier. Only a listener that asks for one
+                            // can have one.
+                            let certs = self.shared.recheck[conn.listener].as_ref();
+                            if certs.is_some() {
+                                info.client_certificate = conn.link.client_chain().is_some();
+                            }
+                            info.verified_name =
+                                taken_name(&self.shared, conn.link.verified_name()).map(Arc::new);
                             *conn.state.info_mut() = info.clone();
-                            // The name of the client's certificate, which the
-                            // handshake checked, is read once and kept for
-                            // the gateway.
-                            conn.state.set_verified_name(conn.link.verified_name());
+                            // A certificate checked before a reload whose
+                            // sweep came while the handshake went on is
+                            // checked again now, against what replaced it.
+                            let untrusted = !self.recheck_later.is_empty()
+                                && self.recheck_later.remove(&id)
+                                && certs
+                                    .zip(conn.link.client_chain())
+                                    .is_some_and(|(certs, chain)| !certs.trusts(chain));
+                            if untrusted {
+                                conn.link.close(0, UNTRUSTED);
+                                conn.phase = Phase::Closing;
+                                self.counts.closed_untrusted += 1;
+                                self.shared
+                                    .certificates
+                                    .note_untrusted(untrusted_line(self.index, &info));
+                                break;
+                            }
                             #[cfg(test)]
                             self.shared
                                 .faults
@@ -1160,6 +1201,104 @@ impl<A: App> Edge<A> {
             if let Some((_, mut listener)) = slot.take() {
                 let _ = self.poll.registry().deregister(&mut listener);
             }
+        }
+    }
+
+    /// Checks again the client certificates of the connections on the
+    /// listeners that ask for one, once a reload has replaced what they are
+    /// checked against, and closes those it no longer trusts. Otherwise it
+    /// costs one load a turn, and nothing for each connection or what it
+    /// carries.
+    ///
+    /// Each certificate is checked once, however many connections gave it.
+    /// A connection still setting up TLS is noted, and checked once its
+    /// handshake ends.
+    fn recheck_trust(&mut self, now: Nanos) {
+        let trusted = self.shared.certificates.trusted();
+        if trusted == self.trusted_at {
+            return;
+        }
+        self.trusted_at = trusted;
+        self.recheck_later.clear();
+        let linger = self.shared.config.linger.as_nanos() as u64;
+        // What each certificate checked came to, by the roots it was
+        // checked against and the chain.
+        let mut checked: HashMap<(usize, Vec<CertificateDer<'static>>), bool> = HashMap::new();
+        let mut verdict = |certs: &Arc<ClientCerts>, chain: &[CertificateDer<'static>]| {
+            *checked
+                .entry((Arc::as_ptr(certs) as usize, chain.to_vec()))
+                .or_insert_with(|| certs.trusts(chain))
+        };
+        let mut gone = Vec::new();
+        for id in self.conns.keys() {
+            match self.conns.get_mut(id) {
+                Some(Entry::Tcp(conn)) => {
+                    let Some(certs) = &self.shared.recheck[conn.listener] else {
+                        continue;
+                    };
+                    if conn.closing {
+                        continue;
+                    }
+                    match conn.phase {
+                        Phase::Handshake(_) | Phase::Upgrading(_) => {
+                            self.recheck_later.insert(id);
+                            continue;
+                        }
+                        Phase::Running(_) => {}
+                        Phase::Sniff(_) | Phase::Closing => continue,
+                    }
+                    let Some(chain) = conn.link.client_chain() else {
+                        continue;
+                    };
+                    if verdict(certs, chain) {
+                        continue;
+                    }
+                    conn.closing = true;
+                    conn.uncharge_buffers();
+                    conn.link.close(0, UNTRUSTED);
+                    conn.hard_deadline = Some(now + linger);
+                    if !conn.queued {
+                        conn.queued = true;
+                        self.ready.push(id);
+                    }
+                    self.counts.closed_untrusted += 1;
+                    let line = untrusted_line(self.index, conn.state.info());
+                    self.shared.certificates.note_untrusted(line);
+                }
+                Some(Entry::Quic(q)) => {
+                    let side = &mut self.quic[q.side];
+                    let Some(certs) = &self.shared.recheck[side.index] else {
+                        continue;
+                    };
+                    if q.closing {
+                        continue;
+                    }
+                    if !q.counted {
+                        self.recheck_later.insert(id);
+                        continue;
+                    }
+                    let Some(conn) = side.endpoint.conn(q.handle) else {
+                        continue;
+                    };
+                    let Some(chain) = conn.client_chain() else {
+                        continue;
+                    };
+                    if verdict(certs, &chain) {
+                        continue;
+                    }
+                    conn.close(H3_NO_ERROR, UNTRUSTED);
+                    self.counts.closed_untrusted += 1;
+                    let line = untrusted_line(self.index, q.state.info());
+                    self.shared.certificates.note_untrusted(line);
+                    gone.push(id);
+                }
+                None => {}
+            }
+        }
+        // Removing one tells its client once, with the code it was closed
+        // with.
+        for id in gone {
+            self.remove_quic(id);
         }
     }
 
@@ -1415,6 +1554,8 @@ impl<A: App> Edge<A> {
             return;
         }
         let mut refused = false;
+        let mut untrusted = false;
+        let listener = self.quic[q.side].index;
         if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
             // Once its handshake is through, the client has proved the
             // address its packets come from, and the connection is counted
@@ -1424,8 +1565,23 @@ impl<A: App> Edge<A> {
                 q.counted = true;
                 // The name of the client's certificate, which the handshake
                 // checked, is read once and kept for the gateway, before
-                // the carrier sees a request that is not early data.
-                q.state.set_verified_name(conn.verified_name());
+                // the carrier sees a request that is not early data. The
+                // carrier was made before the handshake, so a certificate
+                // is no credential on the operator's path over HTTP/3.
+                q.state
+                    .set_verified_name(taken_name(&self.shared, conn.verified_name()));
+                // As over TCP, one checked before a reload whose sweep came
+                // while the handshake went on is checked again. Only then
+                // is its chain copied out of the connection.
+                if !self.recheck_later.is_empty() && self.recheck_later.remove(&id) {
+                    untrusted = self.shared.recheck[listener]
+                        .as_ref()
+                        .zip(conn.client_chain())
+                        .is_some_and(|(certs, chain)| !certs.trusts(&chain));
+                }
+                if untrusted {
+                    conn.close(H3_NO_ERROR, UNTRUSTED);
+                }
                 #[cfg(test)]
                 self.shared
                     .faults
@@ -1433,15 +1589,20 @@ impl<A: App> Edge<A> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(q.state.verified_name().cloned());
-                match self.sources.admit(conn.info().peer.ip()) {
-                    Ok(source) => q.source = source,
-                    Err(Full) => {
-                        conn.close(H3_EXCESSIVE_LOAD, b"too many connections from this address");
-                        refused = true;
+                if !untrusted {
+                    match self.sources.admit(conn.info().peer.ip()) {
+                        Ok(source) => q.source = source,
+                        Err(Full) => {
+                            conn.close(
+                                H3_EXCESSIVE_LOAD,
+                                b"too many connections from this address",
+                            );
+                            refused = true;
+                        }
                     }
                 }
             }
-            if !refused {
+            if !refused && !untrusted {
                 let before = mark(&self.gateway, &self.web);
                 q.carrier.drive(
                     conn,
@@ -1451,6 +1612,13 @@ impl<A: App> Edge<A> {
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(Some(Label::H3), before, after);
             }
+        }
+        if untrusted {
+            self.counts.closed_untrusted += 1;
+            let line = untrusted_line(self.index, q.state.info());
+            self.shared.certificates.note_untrusted(line);
+            self.remove_quic(id);
+            return;
         }
         if refused {
             // Removing it tells the client once, with the code it was
@@ -1592,6 +1760,28 @@ fn to_send<A: App>(
 
 /// Makes the carrier for an HTTP/3 connection made through listener
 /// `listener`, by its place in the configuration.
+/// The name of a client's certificate as the gateway is given it: a common
+/// name only where the server is told to take one.
+fn taken_name(shared: &Shared, name: Option<VerifiedName>) -> Option<VerifiedName> {
+    name.filter(|name| {
+        shared.config.client_common_name || !matches!(name, VerifiedName::CommonName(_))
+    })
+}
+
+/// What is noted of a connection closed because its client's certificate
+/// is no longer trusted.
+fn untrusted_line(edge: usize, info: &ConnInfo) -> String {
+    let name = info.verified_name.as_deref().map_or_else(
+        || "a certificate with no name".to_string(),
+        ToString::to_string,
+    );
+    format!(
+        "edge {edge}: the connection from {} was closed: its client certificate, {name}, is \
+         no longer trusted",
+        info.peer
+    )
+}
+
 fn make_h3_carrier(
     shared: &Shared,
     web: &Arc<WebTally>,

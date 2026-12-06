@@ -616,6 +616,24 @@ impl QuicConn {
         self.connected
     }
 
+    /// The certificates the client proved itself with, its own first, on
+    /// a connection a client made to this endpoint once the handshake is
+    /// through; `None` if it sent none. The protocol library hands them
+    /// over as a copy, so a host asks for them only when it checks them
+    /// again, as [`ByteLink::client_chain`](crate::ByteLink::client_chain)
+    /// says.
+    pub fn client_chain(&self) -> Option<Vec<rustls::pki_types::CertificateDer<'static>>> {
+        if !self.server || !self.connected {
+            return None;
+        }
+        let chain = self.inner.crypto_session().peer_identity()?;
+        chain
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .ok()
+            .map(|chain| *chain)
+            .filter(|chain| !chain.is_empty())
+    }
+
     /// Takes in what the protocol library has to report. Returns whether
     /// there was anything.
     fn absorb(&mut self) -> bool {

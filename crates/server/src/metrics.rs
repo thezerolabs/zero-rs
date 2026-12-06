@@ -14,6 +14,7 @@ use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::PartitionStats;
 
+use crate::admin::Certificates;
 use crate::stats::{EdgeBlock, EdgeCounts, Label};
 
 /// The content type of the text format, version 0.0.4.
@@ -24,6 +25,8 @@ pub(crate) struct MetricsBinding {
     partitions: Box<dyn Fn() -> Vec<PartitionStats> + Send + Sync>,
     edges: Arc<[CachePadded<EdgeBlock>]>,
     budget: Budget,
+    /// The certificates in use, for when they and their lists end.
+    certificates: Arc<Certificates>,
 }
 
 impl MetricsBinding {
@@ -31,12 +34,108 @@ impl MetricsBinding {
         partitions: impl Fn() -> Vec<PartitionStats> + Send + Sync + 'static,
         edges: Arc<[CachePadded<EdgeBlock>]>,
         budget: Budget,
+        certificates: Arc<Certificates>,
     ) -> MetricsBinding {
         MetricsBinding {
             partitions: Box::new(partitions),
             edges,
             budget,
+            certificates,
         }
+    }
+
+    /// When the certificates and lists in use end, read now.
+    fn tls_times(&self) -> TlsTimes {
+        let certificates = &self.certificates;
+        let peer = certificates.peer();
+        TlsTimes {
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            ends: [
+                (
+                    "public",
+                    certificates.public().map(|certs| certs.not_after()),
+                ),
+                ("peer", peer.map(|peer| peer.not_after())),
+            ]
+            .into_iter()
+            .filter_map(|(scope, end)| Some((scope, end?)))
+            .collect(),
+            next_updates: [
+                (
+                    "clients",
+                    certificates.clients().and_then(|c| c.next_update()),
+                ),
+                ("peer", peer.and_then(|peer| peer.next_update())),
+            ]
+            .into_iter()
+            .filter_map(|(scope, next)| Some((scope, next?)))
+            .collect(),
+            peer_closed: peer.map(|peer| peer.closed_untrusted()),
+        }
+    }
+}
+
+/// When the certificates and revocation lists in use end, and how many
+/// links to the group a reload closed, for one scrape.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TlsTimes {
+    /// Now, in seconds since the Unix epoch.
+    pub(crate) now: u64,
+    /// When the certificate of each scope in use ends, in seconds since
+    /// the Unix epoch: `public`, the server's own, and `peer`, the links'.
+    pub(crate) ends: Vec<(&'static str, u64)>,
+    /// The earliest next update of the lists of each scope that has lists:
+    /// `clients`, those of the client roots, and `peer`, the links'.
+    pub(crate) next_updates: Vec<(&'static str, u64)>,
+    /// How many links a reload closed because their peer's certificate was
+    /// no longer trusted; `None` without links.
+    pub(crate) peer_closed: Option<u64>,
+}
+
+/// Writes the families of [`TlsTimes`]. The days a certificate has left
+/// and the seconds to a list's next update are less than none once it has
+/// ended, or once a stale list is taken.
+pub(crate) fn render_tls(out: &mut String, tls: &TlsTimes) {
+    if !tls.ends.is_empty() {
+        header(
+            out,
+            "zr_tls_certificate_days_left",
+            GAUGE,
+            "Days until the certificate in use ends.",
+        );
+        for &(scope, end) in &tls.ends {
+            let left = (end as f64 - tls.now as f64) / 86_400.0;
+            let _ = writeln!(
+                out,
+                "zr_tls_certificate_days_left{{scope=\"{scope}\"}} {left:.3}"
+            );
+        }
+    }
+    if !tls.next_updates.is_empty() {
+        header(
+            out,
+            "zr_tls_crl_next_update_seconds",
+            GAUGE,
+            "Seconds until the earliest next update of the revocation lists in use.",
+        );
+        for &(scope, next) in &tls.next_updates {
+            let left = i128::from(next) - i128::from(tls.now);
+            let _ = writeln!(
+                out,
+                "zr_tls_crl_next_update_seconds{{scope=\"{scope}\"}} {left}"
+            );
+        }
+    }
+    if let Some(closed) = tls.peer_closed {
+        header(
+            out,
+            "zr_peer_links_closed_untrusted_total",
+            COUNTER,
+            "Links to the group a reload closed: their peer's certificate was no longer trusted.",
+        );
+        let _ = writeln!(out, "zr_peer_links_closed_untrusted_total {closed}");
     }
 }
 
@@ -63,11 +162,13 @@ impl HttpBinding for MetricsBinding {
             limit: self.budget.limit(),
             refused: self.budget.refused(),
         };
+        let mut text = render(&partitions, &edges, memory);
+        render_tls(&mut text, &self.tls_times());
         Step::Respond(
             HttpResponse::new(200)
                 .header("content-type", CONTENT_TYPE)
                 .header("cache-control", "no-store")
-                .body(render(&partitions, &edges, memory)),
+                .body(text),
         )
     }
 

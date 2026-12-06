@@ -4,10 +4,11 @@
 //! ```text
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] health
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
-//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] reload-tls
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
+//!        [--client-crls FILE] [--peer-crls FILE] reload-tls
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] health
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] stats
-//! zr-ctl --tls --roots FILE [--server-name NAME] [...] reload-tls
+//! zr-ctl --tls --roots FILE [--server-name NAME] [--cert FILE --key FILE] [...] reload-tls
 //! ```
 //!
 //! * `health` asks for `GET /healthz`, which every HTTP listener of a
@@ -28,7 +29,17 @@
 //!   done, then says how it went: the certificates were reloaded, nothing
 //!   changed because the files hold those in use, or the reload was refused
 //!   because a file did not read or check, and then the server keeps those
-//!   in use and the message says which file and why.
+//!   in use and the message says which file and why. `--client-crls` and
+//!   `--peer-crls` name files of revocation lists, on the server's machine,
+//!   that the server reads from then on for the client roots and for the
+//!   links to its group: so a server started without lists can be given
+//!   some.
+//!
+//! The operator's path asks for a credential on every request, and
+//! `zr-ctl` gives it there and nowhere else: the operator's header, and
+//! either the token in the file `--token-file` names, sent as a bearer
+//! token, or, over TLS, the client certificate and key that `--cert` and
+//! `--key` name, which the server checks against its admin roots.
 //!
 //! `--addr` names the listener: `127.0.0.1:8080` unless given, with or
 //! without `http://` in front. `--timeout` bounds the whole exchange: 5
@@ -67,6 +78,7 @@
 //! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. For `reload-tls`: the reload was refused, and the server keeps the certificates it had. |
 //! | 2 | The command line is wrong, or the file of roots it names cannot be used. |
 //! | 3 | No answer: the server could not be reached, did not answer in time, did not pass the checks of TLS, answered something other than what was asked for, or does not serve `/metrics` or `/admin/reload-tls` on that listener. |
+//! | 4 | The operator's path refused the credential, or was given none. |
 //!
 //! [`run`] is the whole program, so that it can be run against a live
 //! server without starting a process.
@@ -94,6 +106,8 @@ const REFUSED: i32 = 1;
 const USAGE: i32 = 2;
 /// The exit status when no answer could be had.
 const NO_ANSWER: i32 = 3;
+/// The exit status when the operator's path refused the credential.
+const CREDENTIAL: i32 = 4;
 
 /// The listener asked unless `--addr` says otherwise.
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
@@ -108,6 +122,9 @@ const MAX_DEPTH: usize = 32;
 
 /// The operator's path that has a server read its certificates again.
 const RELOAD_TLS: &str = "/admin/reload-tls";
+/// The header every request on the operator's path carries, which a page
+/// in a browser cannot send to another site without asking it first.
+const OPERATOR_HEADER: &str = "x-zr-admin: 1\r\n";
 /// The longest pause between two looks at whether a reload is done.
 const MAX_PAUSE: Duration = Duration::from_millis(100);
 
@@ -117,10 +134,13 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 
 #[cfg(feature = "tls")]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
-                          [--tls --roots FILE [--server-name NAME]] <health|stats|reload-tls>";
+                          [--tls --roots FILE [--server-name NAME] [--cert FILE --key FILE]] \
+                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
+                          <health|stats|reload-tls>";
 #[cfg(not(feature = "tls"))]
-const USAGE_LINE: &str =
-    "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats|reload-tls>";
+const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
+                          [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
+                          <health|stats|reload-tls>";
 
 /// What help says before the usage line.
 const HELP_HEAD: &str = "zr-ctl: asks a running zero-rs server how it is, or has it read its \
@@ -138,6 +158,11 @@ const HELP_OPTIONS: &str = "
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given
   --json         write the answer as JSON
+  --token-file   a file that holds the operator's token, which reload-tls
+                 sends as its credential
+  --client-crls  for reload-tls: a file of revocation lists, on the server's
+                 machine, for the client roots, read from then on
+  --peer-crls    for reload-tls: the same for the links to the server's group
 ";
 
 /// What help says of TLS.
@@ -147,6 +172,9 @@ const HELP_TLS: &str = "\
   --roots        a PEM file of the certificates the server's own must chain to
   --server-name  the name the server's certificate must be valid for: the host
                  in --addr unless given
+  --cert --key   PEM files of a client certificate and its key, presented to
+                 a server that asks for one: the operator's, for reload-tls
+                 on a listener that checks the admin roots
 ";
 #[cfg(not(feature = "tls"))]
 const HELP_TLS: &str = "
@@ -156,8 +184,8 @@ This zr-ctl was built without TLS: it asks plain HTTP listeners only.
 /// What help says last.
 const HELP_EXIT: &str = "
 exit status: 0 answered and well; 1 a partition has stopped or a follower is
-failing, or the reload was refused; 2 a wrong command line, or roots that
-cannot be used; 3 no answer
+failing, or the reload was refused; 2 a wrong command line, or files that
+cannot be used; 3 no answer; 4 the credential was refused
 ";
 
 /// Runs `zr-ctl` with `args`, the command line without the program's name.
@@ -192,10 +220,24 @@ where
             return USAGE;
         }
     };
+    let token = match options.token() {
+        Ok(token) => token,
+        Err(why) => {
+            let _ = writeln!(err, "zr-ctl: {why}");
+            return USAGE;
+        }
+    };
     let answered = match options.command {
         Command::Health => health(&options, &link),
         Command::Stats => stats(&options, &link),
-        Command::ReloadTls => reload_tls(&options, &link),
+        Command::ReloadTls => match reload_tls(&options, &link, token.as_deref()) {
+            Err(Refused(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return CREDENTIAL;
+            }
+            Err(Failed(why)) => Err(why),
+            Ok(answer) => Ok(answer),
+        },
     };
     match answered {
         Ok((text, status)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
@@ -220,6 +262,12 @@ struct Options {
     timeout: Duration,
     json: bool,
     command: Command,
+    /// The file that holds the operator's token, if one was named.
+    token_file: Option<String>,
+    /// The files of revocation lists `reload-tls` names, for the client
+    /// roots and for the links to the group.
+    client_crls: Option<String>,
+    peer_crls: Option<String>,
     /// What asking over TLS takes, if the listener is to be asked so.
     #[cfg(feature = "tls")]
     tls: Option<TlsOptions>,
@@ -247,6 +295,9 @@ struct TlsOptions {
     roots: String,
     /// The name the server's certificate is checked against.
     name: ServerName<'static>,
+    /// The files of the client certificate and of its key to present, if
+    /// any were named.
+    identity: Option<(String, String)>,
 }
 
 /// How a listener is asked: as it is, or over TLS with settings made ready.
@@ -268,6 +319,11 @@ impl Options {
         let mut tls = false;
         let mut roots = None;
         let mut server_name = None;
+        let mut token_file = None;
+        let mut cert = None;
+        let mut key = None;
+        let mut client_crls = None;
+        let mut peer_crls = None;
         let mut command = None;
         while let Some(arg) = args.next() {
             // `--name=value` is taken as well as `--name value`.
@@ -283,9 +339,11 @@ impl Options {
                 "--timeout" => timeout = seconds(&value(name, inline, &mut args)?)?,
                 "--roots" => roots = Some(value(name, inline, &mut args)?),
                 "--server-name" => server_name = Some(value(name, inline, &mut args)?),
-                "--token-file" | "--cert" | "--key" | "--client-crls" | "--peer-crls" => {
-                    value(name, inline, &mut args)?;
-                }
+                "--token-file" => token_file = Some(value(name, inline, &mut args)?),
+                "--cert" => cert = Some(value(name, inline, &mut args)?),
+                "--key" => key = Some(value(name, inline, &mut args)?),
+                "--client-crls" => client_crls = Some(value(name, inline, &mut args)?),
+                "--peer-crls" => peer_crls = Some(value(name, inline, &mut args)?),
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
                 "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),
@@ -294,10 +352,19 @@ impl Options {
         }
         let command = command.ok_or("say what to ask: health, stats or reload-tls")?;
         let (addr, scheme) = listener(&addr)?;
+        if command != Command::ReloadTls && (client_crls.is_some() || peer_crls.is_some()) {
+            return Err("--client-crls and --peer-crls are for reload-tls".to_string());
+        }
         // A build without TLS says so to anything that asks for it, before
         // it finds fault with how it was asked.
         #[cfg(not(feature = "tls"))]
-        if tls || scheme == Some(Scheme::Https) || roots.is_some() || server_name.is_some() {
+        if tls
+            || scheme == Some(Scheme::Https)
+            || roots.is_some()
+            || server_name.is_some()
+            || cert.is_some()
+            || key.is_some()
+        {
             return Err(
                 "this zr-ctl was built without TLS, so it cannot ask a listener that speaks it"
                     .to_string(),
@@ -311,12 +378,16 @@ impl Options {
         }
         let tls = tls || scheme == Some(Scheme::Https);
         // Roots that are named and then not used would let a plain exchange
-        // pass for a checked one.
-        if !tls && (roots.is_some() || server_name.is_some()) {
+        // pass for a checked one, and a certificate would not be presented.
+        if !tls && (roots.is_some() || server_name.is_some() || cert.is_some() || key.is_some()) {
             let option = if roots.is_some() {
                 "--roots"
-            } else {
+            } else if server_name.is_some() {
                 "--server-name"
+            } else if cert.is_some() {
+                "--cert"
+            } else {
+                "--key"
             };
             return Err(format!(
                 "{option} is for a listener that speaks TLS: say --tls as well"
@@ -335,7 +406,18 @@ impl Options {
                      --server-name"
                 )
             })?;
-            Some(TlsOptions { roots, name })
+            let identity = match (cert, key) {
+                (Some(cert), Some(key)) => Some((cert, key)),
+                (None, None) => None,
+                _ => {
+                    return Err("--cert and --key are given together, or not at all".to_string());
+                }
+            };
+            Some(TlsOptions {
+                roots,
+                name,
+                identity,
+            })
         } else {
             None
         };
@@ -344,9 +426,34 @@ impl Options {
             timeout,
             json,
             command,
+            token_file,
+            client_crls,
+            peer_crls,
             #[cfg(feature = "tls")]
             tls,
         }))
+    }
+
+    /// The operator's token, read from the file `--token-file` names, with
+    /// the line break that ends it, if one does, taken off; `None` when no
+    /// file was named.
+    fn token(&self) -> Result<Option<String>, String> {
+        let Some(file) = &self.token_file else {
+            return Ok(None);
+        };
+        let text =
+            std::fs::read_to_string(file).map_err(|e| format!("--token-file {file}: {e}"))?;
+        let token = text.strip_suffix('\n').unwrap_or(&text);
+        let token = token.strip_suffix('\r').unwrap_or(token);
+        // It goes into a header: anything but visible characters could end
+        // the header and begin another.
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(format!(
+                "--token-file {file}: the token must be one line of visible ASCII characters, \
+                 with no space"
+            ));
+        }
+        Ok(Some(token.to_string()))
     }
 
     /// Makes ready what asking the listener takes. For one that speaks TLS
@@ -354,7 +461,11 @@ impl Options {
     fn link(&self) -> Result<Link, String> {
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
-            let settings = crate::tls::settings(read_roots(&tls.roots)?, HTTP_1_1)
+            let identity = match &tls.identity {
+                Some((cert, key)) => Some(read_identity(cert, key)?),
+                None => None,
+            };
+            let settings = crate::tls::settings_as(read_roots(&tls.roots)?, HTTP_1_1, identity)
                 .map_err(|e| format!("TLS could not be set up: {e}"))?;
             return Ok(Link::Tls {
                 settings,
@@ -385,6 +496,23 @@ fn read_roots(file: &str) -> Result<rustls::RootCertStore, String> {
         ));
     }
     Ok(roots)
+}
+
+/// The client certificate chain in the PEM file `cert`, and its key in the
+/// PEM file `key`.
+#[cfg(feature = "tls")]
+fn read_identity(cert: &str, key: &str) -> Result<crate::tls::Identity, String> {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let chain = CertificateDer::pem_file_iter(cert)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("--cert {cert}: {e}"))?;
+    if chain.is_empty() {
+        return Err(format!("--cert {cert}: no certificate in it"));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("--key {key}: {e}"))?;
+    Ok((chain, key))
 }
 
 /// The host of a listener given as `host:port`, without the brackets an
@@ -531,22 +659,96 @@ fn stats(options: &Options, link: &Link) -> Result<(String, i32), String> {
     Ok((out, OK))
 }
 
+/// Why the operator's path was not answered as asked.
+enum NotDone {
+    /// It refused the credential, or was given none.
+    Refused(String),
+    /// Anything else: no answer, or not the one asked for.
+    Failed(String),
+}
+
+use NotDone::{Failed, Refused};
+
+impl From<String> for NotDone {
+    fn from(why: String) -> NotDone {
+        Failed(why)
+    }
+}
+
+impl From<&str> for NotDone {
+    fn from(why: &str) -> NotDone {
+        Failed(why.to_string())
+    }
+}
+
+/// Says that the operator's path refused what it was asked with, if it
+/// did: 401 for a credential it did not take, 403 for a request it does
+/// not take from anyone.
+fn refused(method: &str, addr: &str, response: &Response) -> Option<NotDone> {
+    if !matches!(response.status, 401 | 403) {
+        return None;
+    }
+    Some(Refused(format!(
+        "{} refused the credential: give the operator's token with --token-file, or over TLS \
+         its client certificate with --cert and --key",
+        unexpected(method, addr, RELOAD_TLS, response)
+    )))
+}
+
+/// `value` percent-encoded for a query, so that the server reads it back
+/// as it is.
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// Has the server read its certificates' files again, and waits until it
-/// has, or until the time given is up.
-fn reload_tls(options: &Options, link: &Link) -> Result<(String, i32), String> {
+/// has, or until the time given is up. `token` is the operator's, sent as
+/// its credential where there is one.
+fn reload_tls(
+    options: &Options,
+    link: &Link,
+    token: Option<&str>,
+) -> Result<(String, i32), NotDone> {
     let addr = &options.addr;
     let timeout = options.timeout;
     let deadline = Instant::now() + timeout;
-    let asked = exchange(addr, "POST", RELOAD_TLS, timeout, deadline, link)?;
+    let mut headers = OPERATOR_HEADER.to_string();
+    if let Some(token) = token {
+        let _ = write!(headers, "authorization: Bearer {token}\r\n");
+    }
+    let mut post = RELOAD_TLS.to_string();
+    let files = [
+        ("client-crls", &options.client_crls),
+        ("peer-crls", &options.peer_crls),
+    ];
+    for (name, file) in files {
+        let Some(file) = file else {
+            continue;
+        };
+        let mark = if post.contains('?') { '&' } else { '?' };
+        let _ = write!(post, "{mark}{name}={}", query_value(file));
+    }
+    let asked = exchange(addr, "POST", &post, &headers, timeout, deadline, link)?;
     match asked.status {
         202 => {}
         404 => {
-            return Err(format!(
+            return Err(Failed(format!(
                 "{addr} does not serve {RELOAD_TLS}: a server serves it only on the listeners \
                  named in its admin_listeners"
-            ));
+            )));
         }
-        _ => return Err(unexpected("POST", addr, RELOAD_TLS, &asked)),
+        _ => {
+            return Err(refused("POST", addr, &asked)
+                .unwrap_or_else(|| Failed(unexpected("POST", addr, RELOAD_TLS, &asked))));
+        }
     }
     let number = report_of(&asked)
         .ok()
@@ -554,9 +756,10 @@ fn reload_tls(options: &Options, link: &Link) -> Result<(String, i32), String> {
         .ok_or_else(|| format!("{addr} did not say which reload it took the request for"))?;
     let mut pause = Duration::from_millis(5);
     loop {
-        let seen = exchange(addr, "GET", RELOAD_TLS, timeout, deadline, link)?;
+        let seen = exchange(addr, "GET", RELOAD_TLS, &headers, timeout, deadline, link)?;
         if seen.status != 200 {
-            return Err(unexpected("GET", addr, RELOAD_TLS, &seen));
+            return Err(refused("GET", addr, &seen)
+                .unwrap_or_else(|| Failed(unexpected("GET", addr, RELOAD_TLS, &seen))));
         }
         let report = report_of(&seen)?;
         let done = count_at(&report, "done").ok_or("the reload's report has no number done")?;
@@ -587,10 +790,10 @@ fn reload_tls(options: &Options, link: &Link) -> Result<(String, i32), String> {
                     REFUSED,
                 ),
                 other => {
-                    return Err(format!(
+                    return Err(Failed(format!(
                         "the reload's report says {:?}, which is not understood",
                         one_line(other)
-                    ));
+                    )));
                 }
             };
             let mut out = if options.json {
@@ -601,8 +804,11 @@ fn reload_tls(options: &Options, link: &Link) -> Result<(String, i32), String> {
             out.push('\n');
             return Ok((out, code));
         }
-        let wait = left(deadline)
-            .ok_or_else(|| format!("{addr} did not finish reload {number} within {timeout:?}"))?;
+        let wait = left(deadline).ok_or_else(|| {
+            Failed(format!(
+                "{addr} did not finish reload {number} within {timeout:?}"
+            ))
+        })?;
         std::thread::sleep(pause.min(wait));
         pause = (pause * 2).min(MAX_PAUSE);
     }
@@ -651,17 +857,27 @@ struct Response {
 /// reads the answer. The whole exchange takes at most `timeout`, the TLS
 /// handshake included where there is one.
 fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Response, String> {
-    exchange(addr, "GET", path, timeout, Instant::now() + timeout, link)
+    exchange(
+        addr,
+        "GET",
+        path,
+        "",
+        timeout,
+        Instant::now() + timeout,
+        link,
+    )
 }
 
-/// Sends `addr` one request, `method` `path` without a body, on a
-/// connection of its own, and reads the answer, by `deadline`, the TLS
-/// handshake included where there is one. `timeout` is the time the
-/// command was given, for what it says when the deadline passes.
+/// Sends `addr` one request, `method` `path` without a body, with the
+/// header lines `headers` too, on a connection of its own, and reads the
+/// answer, by `deadline`, the TLS handshake included where there is one.
+/// `timeout` is the time the command was given, for what it says when the
+/// deadline passes.
 fn exchange(
     addr: &str,
     method: &str,
     path: &str,
+    headers: &str,
     timeout: Duration,
     deadline: Instant,
     link: &Link,
@@ -693,7 +909,7 @@ fn exchange(
     };
     let request = format!(
         "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
-         {length}connection: close\r\n\r\n",
+         {headers}{length}connection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
     let mut unsent = request.as_bytes();

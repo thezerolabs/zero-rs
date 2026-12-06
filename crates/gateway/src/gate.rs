@@ -32,6 +32,7 @@
 //! the carrier, and nothing is queued.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
@@ -107,9 +108,23 @@ pub struct Limits {
     /// The largest blob, in bytes.
     pub max_blob: usize,
     /// The most requests one connection may have waiting for an answer.
+    ///
+    /// A connection counts what waits in 32 bits: this and
+    /// [`Limits::max_subscriptions`] together, since an unsubscribe is
+    /// taken past this limit, may be no more than `u32::MAX`.
     pub max_in_flight: usize,
     /// The most subscriptions one connection may hold.
     pub max_subscriptions: usize,
+}
+
+impl Limits {
+    /// Whether a connection's count of what waits fits in 32 bits:
+    /// `max_in_flight + max_subscriptions` is no more than `u32::MAX`.
+    pub fn counts_in_32_bits(&self) -> bool {
+        self.max_in_flight
+            .checked_add(self.max_subscriptions)
+            .is_some_and(|most| most <= u32::MAX as usize)
+    }
 }
 
 impl Default for Limits {
@@ -224,21 +239,15 @@ pub struct ConnState {
     /// The highest request id the connection has sent, whatever became of
     /// the request: see [`ConnState::sent`].
     highest: Option<RequestId>,
-    in_flight: usize,
+    /// How many of its requests wait for an answer: at most
+    /// `max_in_flight + max_subscriptions`, which [`Gateway::new`] holds
+    /// to 32 bits.
+    in_flight: u32,
     closed: bool,
     /// What is taken from the server's budget for the keys of the
     /// subscriptions.
     held: Charge,
-    /// The name of the certificate the client proved at the handshake,
-    /// behind one thin pointer: every connection held pays eight bytes for
-    /// it, and only one whose client proved a name pays for the name.
-    verified_name: Option<Box<ProvedName>>,
 }
-
-/// The name of the certificate a client proved, boxed apart from its
-/// connection's state.
-#[derive(Debug)]
-struct ProvedName(VerifiedName);
 
 impl ConnState {
     /// The state of a new connection.
@@ -250,7 +259,6 @@ impl ConnState {
             in_flight: 0,
             closed: false,
             held: Charge::new(),
-            verified_name: None,
         }
     }
 
@@ -304,7 +312,7 @@ impl ConnState {
 
     /// How many of its requests are waiting for an answer.
     pub fn in_flight(&self) -> usize {
-        self.in_flight
+        self.in_flight as usize
     }
 
     /// Whether the connection has been closed.
@@ -314,16 +322,18 @@ impl ConnState {
 
     /// The name of the certificate the client proved at the handshake, as
     /// [`Connection::verified_name`](crate::Connection::verified_name) gave
-    /// it; `None` if it proved none.
+    /// it; `None` if it proved none. It is the connection's
+    /// [`ConnInfo::verified_name`], which checks see too.
     pub fn verified_name(&self) -> Option<&VerifiedName> {
-        self.verified_name.as_deref().map(|name| &name.0)
+        self.info.verified_name.as_deref()
     }
 
-    /// Notes the name of the certificate the client proved. The host calls
-    /// it once, when the handshake ends, with what the connection's
+    /// Notes the name of the certificate the client proved, in the
+    /// connection's [`ConnInfo::verified_name`]. The host calls it once,
+    /// when the handshake ends, with what the connection's
     /// [`Connection::verified_name`](crate::Connection::verified_name) says.
     pub fn set_verified_name(&mut self, name: Option<VerifiedName>) {
-        self.verified_name = name.map(|name| Box::new(ProvedName(name)));
+        self.info.verified_name = name.map(Arc::new);
     }
 }
 
@@ -341,7 +351,18 @@ pub struct Gateway<B: Backend> {
 impl<B: Backend> Gateway<B> {
     /// A gateway in front of `backend`, with no budget for what connections
     /// hold: see [`Gateway::with_budget`].
+    ///
+    /// # Panics
+    ///
+    /// If `limits.max_in_flight + limits.max_subscriptions` is more than
+    /// `u32::MAX`, past what a connection counts in.
     pub fn new(backend: B, checks: Checks, limits: Limits) -> Gateway<B> {
+        assert!(
+            limits.counts_in_32_bits(),
+            "max_in_flight {} and max_subscriptions {} together are past u32::MAX",
+            limits.max_in_flight,
+            limits.max_subscriptions
+        );
         Gateway {
             backend,
             checks,
@@ -643,7 +664,7 @@ impl<B: Backend> Gateway<B> {
         // An unsubscribe is taken even from a connection at its limit, since
         // it can only reduce work. At most one can wait per subscription, so
         // the count stays under `max_in_flight + max_subscriptions`.
-        if ending.is_none() && state.in_flight >= self.limits.max_in_flight {
+        if ending.is_none() && state.in_flight as usize >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             let mut refusal = Refusal::overloaded(1);
             refusal.detail = format!(
@@ -757,7 +778,7 @@ impl<B: Backend> Gateway<B> {
             self.stats.bookkeeping += 1;
             return Err(id_in_use());
         }
-        if state.in_flight >= self.limits.max_in_flight {
+        if state.in_flight as usize >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             return Err(Refusal::overloaded(1));
         }

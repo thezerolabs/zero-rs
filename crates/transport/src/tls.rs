@@ -207,8 +207,9 @@ impl From<Vec<CertificateRevocationListDer<'static>>> for Crls {
 /// With `crls` empty, no certificate is looked up on a list. Otherwise the
 /// client's own certificate is, not the authorities between it and a root,
 /// and one whose authority has no list among `crls` is refused, since
-/// whether it was revoked cannot be told. A list is taken past the date it
-/// gives for the next one.
+/// whether it was revoked cannot be told. The lists are checked first, as
+/// [`check_crls`] says, and a handshake checked against a list past its
+/// next update is refused unless [`Crls::allow_stale`] says otherwise.
 ///
 /// It is built with the provider the [crate documentation](crate) describes.
 pub fn mutual_server_config(
@@ -219,7 +220,14 @@ pub fn mutual_server_config(
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     let provider = provider();
-    let clients = client_verifier(Arc::new(client_roots), crls.into().lists, &provider)?;
+    let crls = crls.into();
+    check_lists(
+        &client_roots.roots,
+        &crls,
+        &provider.signature_verification_algorithms,
+        unix_now(),
+    )?;
+    let clients = client_verifier(Arc::new(client_roots), crls, &provider)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
@@ -250,14 +258,14 @@ pub fn mutual_client_config(
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
     let provider = provider();
-    let servers = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        Arc::new(roots),
-        provider.clone(),
-    )
-    .with_crls(crls.into().lists)
-    .only_check_end_entity_revocation()
-    .build()
-    .map_err(|err| TransportError::Config(err.to_string()))?;
+    let crls = crls.into();
+    check_lists(
+        &roots.roots,
+        &crls,
+        &provider.signature_verification_algorithms,
+        unix_now(),
+    )?;
+    let servers = server_verifier(Arc::new(roots), crls, &provider)?;
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
@@ -277,23 +285,40 @@ pub fn mutual_client_config(
 /// [`ServerCerts::replace`].
 pub struct CertTable {
     default: Arc<CertifiedKey>,
-    names: HashMap<String, Arc<CertifiedKey>>,
+    /// When the first of the default chain's certificates ends, in seconds
+    /// since the Unix epoch.
+    default_ends: i64,
+    names: HashMap<String, (Arc<CertifiedKey>, i64)>,
 }
 
 impl CertTable {
     /// A table that gives every client `cert_chain`, the end entity's
     /// certificate first, proved with `key`.
     ///
-    /// Fails if the chain is empty, if the key cannot be read, or if it is
-    /// not the key of the certificate.
+    /// Fails if the chain is empty, if the key cannot be read, if it is not
+    /// the key of the certificate, or if a certificate of the chain has
+    /// expired or is not valid yet: no client would take it.
     pub fn new(
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<CertTable, TransportError> {
+        let (default, default_ends) = certified(cert_chain, key)?;
         Ok(CertTable {
-            default: certified(cert_chain, key)?,
+            default,
+            default_ends,
             names: HashMap::new(),
         })
+    }
+
+    /// When the first of the table's certificates to end stops being valid,
+    /// in seconds since the Unix epoch.
+    pub fn not_after(&self) -> u64 {
+        let ends = self
+            .names
+            .values()
+            .map(|(_, ends)| *ends)
+            .fold(self.default_ends, i64::min);
+        u64::try_from(ends).unwrap_or(0)
     }
 
     /// Gives `cert_chain` and `key` to a client that asks for `name`, a DNS
@@ -318,12 +343,13 @@ impl CertTable {
         let dns = DnsName::try_from(name)
             .map_err(|_| refused("not a DNS name".into()))?
             .to_lowercase_owned();
-        let certified = certified(cert_chain, key)?;
+        let (certified, ends) = certified(cert_chain, key)?;
         let end_entity = certified.end_entity_cert().map_err(config_error)?;
         let parsed = ParsedCertificate::try_from(end_entity).map_err(config_error)?;
         verify_server_name(&parsed, &ServerName::DnsName(dns.clone()))
             .map_err(|e| refused(format!("the certificate is not for it: {e}")))?;
-        self.names.insert(dns.as_ref().to_string(), certified);
+        self.names
+            .insert(dns.as_ref().to_string(), (certified, ends));
         Ok(())
     }
 }
@@ -337,16 +363,18 @@ impl fmt::Debug for CertTable {
 }
 
 /// Reads `key` and pairs it with `cert_chain`, refusing a key that is not
-/// the certificate's.
+/// the certificate's and a chain that is out of date. Gives when the first
+/// of its certificates ends, in seconds since the Unix epoch.
 fn certified(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-) -> Result<Arc<CertifiedKey>, TransportError> {
+) -> Result<(Arc<CertifiedKey>, i64), TransportError> {
     if cert_chain.is_empty() {
         return Err(TransportError::Config("no certificate was given".into()));
     }
+    let ends = in_date(&cert_chain, unix_now())?;
     let certified = CertifiedKey::from_der(cert_chain, key, &provider()).map_err(config_error)?;
-    Ok(Arc::new(certified))
+    Ok((Arc::new(certified), ends))
 }
 
 /// The certificates of a server, which can be replaced while it runs: the
@@ -360,12 +388,15 @@ fn certified(
 pub struct ServerCerts {
     table: RwLock<Arc<CertTable>>,
     lookups: AtomicU64,
+    /// What [`CertTable::not_after`] gave for the table in use.
+    not_after: AtomicU64,
 }
 
 impl ServerCerts {
     /// Certificates that start with `table`.
     pub fn new(table: CertTable) -> ServerCerts {
         ServerCerts {
+            not_after: AtomicU64::new(table.not_after()),
             table: RwLock::new(Arc::new(table)),
             lookups: AtomicU64::new(0),
         }
@@ -374,6 +405,7 @@ impl ServerCerts {
     /// Gives the handshakes that begin from now on `table`. The table was
     /// built and checked before this call, which only swaps it in.
     pub fn replace(&self, table: CertTable) {
+        self.not_after.store(table.not_after(), Ordering::Relaxed);
         let table = Arc::new(table);
         let old = std::mem::replace(
             &mut *self.table.write().unwrap_or_else(PoisonError::into_inner),
@@ -390,7 +422,7 @@ impl ServerCerts {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         name.and_then(|name| table.names.get(name))
-            .unwrap_or(&table.default)
+            .map_or(&table.default, |(certified, _)| certified)
             .clone()
     }
 
@@ -400,10 +432,10 @@ impl ServerCerts {
         self.lookups.load(Ordering::Relaxed)
     }
 
-    /// When the first of the table's certificates to end stops being valid,
-    /// in seconds since the Unix epoch.
+    /// When the first of the certificates of the table in use to end stops
+    /// being valid, in seconds since the Unix epoch.
     pub fn not_after(&self) -> u64 {
-        0
+        self.not_after.load(Ordering::Relaxed)
     }
 }
 
@@ -444,54 +476,87 @@ pub enum ClientAuth {
 /// [`ClientCerts::replace`] changes what the handshakes that begin after it
 /// check against.
 pub struct ClientCerts {
-    verifier: RwLock<Arc<dyn ClientCertVerifier>>,
+    checks: RwLock<Arc<Checks>>,
     /// What the signatures of a handshake are checked with: the provider's,
     /// which a replacement does not change.
     algorithms: WebPkiSupportedAlgorithms,
     lookups: AtomicU64,
+    rechecks: AtomicU64,
+    generation: AtomicU64,
+}
+
+/// What a client's certificate is checked with, built whole before it is
+/// put in place.
+struct Checks {
+    verifier: Arc<dyn ClientCertVerifier>,
+    /// The earliest next update among the lists, in seconds since the Unix
+    /// epoch.
+    next_update: Option<u64>,
 }
 
 impl ClientCerts {
     /// Checks against the authorities `roots` and their revocation lists
     /// `crls`, which are looked up as [`mutual_server_config`] says.
     ///
-    /// Fails if there is no root, or if a root or a list cannot be read.
+    /// Fails if there is no root, if a root or a list cannot be read, or if
+    /// the lists fail the checks [`check_crls`] makes: each from a root and
+    /// signed with its key, one for every root once there is one, and none
+    /// stale unless [`Crls::allow_stale`] allows it.
     pub fn new(
         roots: Vec<CertificateDer<'static>>,
         crls: impl Into<Crls>,
     ) -> Result<ClientCerts, TransportError> {
         let provider = provider();
+        let crls = crls.into();
         let mut store = rustls::RootCertStore::empty();
         for root in roots {
             store.add(root).map_err(config_error)?;
         }
+        let next_update = check_lists(
+            &store.roots,
+            &crls,
+            &provider.signature_verification_algorithms,
+            unix_now(),
+        )?
+        .map(|at| u64::try_from(at).unwrap_or(0));
+        let verifier = client_verifier(Arc::new(store), crls, &provider)?;
         Ok(ClientCerts {
-            verifier: RwLock::new(client_verifier(
-                Arc::new(store),
-                crls.into().lists,
-                &provider,
-            )?),
+            checks: RwLock::new(Arc::new(Checks {
+                verifier,
+                next_update,
+            })),
             algorithms: provider.signature_verification_algorithms,
             lookups: AtomicU64::new(0),
+            rechecks: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         })
     }
 
     /// Checks the certificates of the handshakes that begin from now on as
     /// `other` does. `other` was built and checked before this call, which
-    /// only swaps it in.
+    /// only swaps it in, and then counts one more generation, so that a
+    /// host that sees the new count checks its connections again with what
+    /// replaced the old.
     pub fn replace(&self, other: ClientCerts) {
-        let verifier = other
-            .verifier
+        let checks = other
+            .checks
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         let old = std::mem::replace(
-            &mut *self
-                .verifier
-                .write()
-                .unwrap_or_else(PoisonError::into_inner),
-            verifier,
+            &mut *self.checks.write().unwrap_or_else(PoisonError::into_inner),
+            checks,
         );
         drop(old);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// What certificates are checked with now. The lock is held only to
+    /// take it, not while it checks.
+    fn checks(&self) -> Arc<Checks> {
+        self.checks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The verifier for a configuration of [`server_config_from`]: it asks
@@ -517,24 +582,33 @@ impl ClientCerts {
     /// check of the roots and lists in use now. A host asks it of the
     /// connections it holds when they are replaced.
     pub fn trusts(&self, chain: &[CertificateDer<'_>]) -> bool {
-        let _ = chain;
-        true
+        self.rechecks.fetch_add(1, Ordering::Relaxed);
+        let Some((own, intermediates)) = chain.split_first() else {
+            return false;
+        };
+        self.checks()
+            .verifier
+            .verify_client_cert(own, intermediates, UnixTime::now())
+            .is_ok()
     }
 
     /// How many times [`ClientCerts::trusts`] was asked.
     pub fn rechecks(&self) -> u64 {
-        0
+        self.rechecks.load(Ordering::Relaxed)
     }
 
-    /// How many times the roots and lists were replaced.
+    /// How many times the roots and lists were replaced. A host compares it
+    /// with the count it last saw to learn that it should check its
+    /// connections again; once it sees a new count, [`ClientCerts::trusts`]
+    /// checks with what replaced the old.
     pub fn generation(&self) -> u64 {
-        0
+        self.generation.load(Ordering::Acquire)
     }
 
     /// The earliest date the lists in use give for their next update, in
     /// seconds since the Unix epoch; `None` without lists.
     pub fn next_update(&self) -> Option<u64> {
-        None
+        self.checks().next_update
     }
 }
 
@@ -542,6 +616,7 @@ impl fmt::Debug for ClientCerts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientCerts")
             .field("lookups", &self.lookups())
+            .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
 }
@@ -569,14 +644,10 @@ impl ClientCertVerifier for Asking {
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         self.certs.lookups.fetch_add(1, Ordering::Relaxed);
-        // The lock is held only to take the verifier, not while it checks.
-        let verifier = self
-            .certs
+        self.certs
+            .checks()
             .verifier
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        verifier.verify_client_cert(end_entity, intermediates, now)
+            .verify_client_cert(end_entity, intermediates, now)
     }
 
     fn verify_tls12_signature(
@@ -603,17 +674,99 @@ impl ClientCertVerifier for Asking {
 }
 
 /// The verifier of clients' certificates that chain to `roots`, looking up
-/// the client's own certificate on `crls`, if there are any.
+/// the client's own certificate on the lists of `crls`, if there are any,
+/// and refusing it once a list it is looked up in is past its next update,
+/// unless stale lists are allowed.
 fn client_verifier(
     roots: Arc<rustls::RootCertStore>,
-    crls: Vec<CertificateRevocationListDer<'static>>,
+    crls: Crls,
     provider: &Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ClientCertVerifier>, TransportError> {
-    WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
-        .with_crls(crls)
-        .only_check_end_entity_revocation()
+    let builder = WebPkiClientVerifier::builder_with_provider(roots, provider.clone())
+        .with_crls(crls.lists)
+        .only_check_end_entity_revocation();
+    let builder = match crls.allow_stale {
+        true => builder,
+        false => builder.enforce_revocation_expiration(),
+    };
+    builder
         .build()
         .map_err(|err| TransportError::Config(err.to_string()))
+}
+
+/// The verifier of servers' certificates that chain to `roots`, looking up
+/// a server's own certificate on the lists of `crls` as [`client_verifier`]
+/// looks up a client's.
+fn server_verifier(
+    roots: Arc<rustls::RootCertStore>,
+    crls: Crls,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<rustls::client::WebPkiServerVerifier>, TransportError> {
+    let builder =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+            .with_crls(crls.lists)
+            .only_check_end_entity_revocation();
+    let builder = match crls.allow_stale {
+        true => builder,
+        false => builder.enforce_revocation_expiration(),
+    };
+    builder
+        .build()
+        .map_err(|err| TransportError::Config(err.to_string()))
+}
+
+/// Checks revocation lists against the roots `roots`, as the
+/// configurations of this module check them before they are built, and
+/// gives the earliest date among the lists for the next update, in seconds
+/// since the Unix epoch; `None` without lists.
+///
+/// Each list must be issued by one of the roots and signed with its key,
+/// since only the list of a certificate's own authority is looked up: a
+/// list of an authority between a root and the certificates is not taken.
+/// Once there is a list, every root must have one, or each certificate it
+/// issued would be refused. A list past its next update is refused unless
+/// [`Crls::allow_stale`] says otherwise.
+pub fn check_crls(
+    roots: &rustls::RootCertStore,
+    crls: &Crls,
+) -> Result<Option<u64>, TransportError> {
+    let provider = provider();
+    let earliest = check_lists(
+        &roots.roots,
+        crls,
+        &provider.signature_verification_algorithms,
+        unix_now(),
+    )?;
+    Ok(earliest.map(|at| u64::try_from(at).unwrap_or(0)))
+}
+
+/// The verifiers a host checks the certificates of the connections it holds
+/// with again, when what it trusts is replaced: one for clients and one for
+/// servers, built as the configurations of [`mutual_server_config`] and
+/// [`mutual_client_config`] build theirs.
+pub fn mutual_verifiers(
+    roots: rustls::RootCertStore,
+    crls: impl Into<Crls>,
+) -> Result<
+    (
+        Arc<dyn ClientCertVerifier>,
+        Arc<rustls::client::WebPkiServerVerifier>,
+    ),
+    TransportError,
+> {
+    let provider = provider();
+    let crls = crls.into();
+    check_lists(
+        &roots.roots,
+        &crls,
+        &provider.signature_verification_algorithms,
+        unix_now(),
+    )?;
+    let roots = Arc::new(roots);
+    Ok((
+        client_verifier(roots.clone(), crls.clone(), &provider)?,
+        server_verifier(roots, crls, &provider)?,
+    ))
 }
 
 /// Builds a server's TLS configuration that presents the certificates of
@@ -911,6 +1064,10 @@ macro_rules! tls_link {
             fn buffered(&mut self) -> usize {
                 self.tls.buffered()
             }
+
+            fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
+                self.tls.client_chain()
+            }
         }
 
         impl Connection for $link {
@@ -1074,6 +1231,15 @@ impl Tls {
             rustls::Connection::Server(conn) if self.connected => {
                 certificate_name(conn.peer_certificates()?.first()?)
             }
+            _ => None,
+        }
+    }
+
+    /// The certificates the client proved itself with, on the server side
+    /// once the handshake is through.
+    fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
+        match &self.conn {
+            rustls::Connection::Server(conn) if self.connected => conn.peer_certificates(),
             _ => None,
         }
     }
@@ -1525,62 +1691,174 @@ impl Tls {
     }
 }
 
-/// The name a certificate gives its subject: the first email address, DNS
-/// name or URI among its subject alternative names, or, if it lists none,
-/// the first common name of its subject. `None` if it has neither, or if
-/// the name is not text without control characters.
+/// The name a certificate gives its subject. A certificate with the subject
+/// alternative name extension is known by that alone: its first email
+/// address, DNS name or URI, of that kind, and no name if it lists none of
+/// them. One without the extension is known by the first common name of its
+/// subject, which a host takes only when it is told to. `None` too if the
+/// name is not text without control characters.
 ///
 /// It reads the DER of a certificate that the handshake has already parsed
 /// and checked, and reads it again with no trust in it: each length is
 /// checked against what is there, and anything it does not expect ends
 /// the reading with `None`.
 pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<VerifiedName> {
-    certificate_text(cert).map(VerifiedName::Dns)
+    let tbs = der::tbs(cert)?;
+    match tbs.extensions.map(der::alternative_name) {
+        Some(Some(alternative)) => alternative,
+        _ => der::common_name(tbs.subject).map(VerifiedName::CommonName),
+    }
 }
 
-fn certificate_text(cert: &CertificateDer<'_>) -> Option<String> {
-    // The certificate is the part to be signed, then the signature's
-    // algorithm and the signature.
-    let (tag, signed) = der::Elements(der::inside(cert, der::SEQUENCE)?).next()?;
-    if tag != der::SEQUENCE {
-        return None;
-    }
-    let mut tbs = der::Elements(signed);
-    let (mut tag, _) = tbs.next()?;
-    if tag == der::VERSION {
-        (tag, _) = tbs.next()?;
-    }
-    // The serial number, then the signature's algorithm, the issuer and
-    // the validity.
-    if tag != der::INTEGER {
-        return None;
-    }
-    for _ in 0..3 {
-        tbs.next()?;
-    }
-    let (tag, subject) = tbs.next()?;
-    if tag != der::SEQUENCE {
-        return None;
-    }
-    // The subject's public key, then the optional fields.
-    tbs.next()?;
-    let alternative = tbs
-        .find(|(tag, _)| *tag == der::EXTENSIONS)
-        .and_then(|(_, extensions)| der::alternative_name(extensions));
-    alternative.or_else(|| der::common_name(subject))
+/// Seconds since the Unix epoch now.
+fn unix_now() -> i64 {
+    i64::try_from(UnixTime::now().as_secs()).unwrap_or(i64::MAX)
 }
 
-/// The little of DER that [`certificate_name`] reads.
+/// `seconds` since the Unix epoch as a date and time in UTC, to name it in
+/// an error.
+fn utc(seconds: i64) -> String {
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (y, m, d) = der::civil_from_days(days);
+    let (hour, minute, second) = (of_day / 3600, of_day / 60 % 60, of_day % 60);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+/// Refuses a chain one of whose certificates has expired, or is not valid
+/// yet, at `now`, in seconds since the Unix epoch, or whose dates cannot be
+/// read. Gives the earliest end among them.
+fn in_date(chain: &[CertificateDer<'_>], now: i64) -> Result<i64, TransportError> {
+    let mut ends = i64::MAX;
+    for (at, cert) in chain.iter().enumerate() {
+        let which = match at {
+            0 => "the certificate".to_string(),
+            _ => format!("certificate {} of the chain", at + 1),
+        };
+        let refused = |why: String| TransportError::Config(format!("{which} {why}"));
+        let Some((from, until)) = der::tbs(cert).and_then(|tbs| der::validity(tbs.validity)) else {
+            return Err(refused("has dates that cannot be read".into()));
+        };
+        if now > until {
+            return Err(refused(format!("expired on {}", utc(until))));
+        }
+        if now < from {
+            return Err(refused(format!("is not valid until {}", utc(from))));
+        }
+        ends = ends.min(until);
+    }
+    Ok(ends)
+}
+
+/// Checks revocation lists against the roots `roots` before anything is
+/// built with them, and gives the earliest next update among them; `None`
+/// without lists.
+///
+/// Each list must be issued by one of the roots, and signed with its key:
+/// a list from any other authority would leave the certificates it is
+/// meant for refused, since only a certificate's own authority's list is
+/// looked up. Once there is a list, every root must have one, or each
+/// certificate it issued would be refused for want of a list to look it
+/// up in. A list past its next update is refused, unless stale lists are
+/// allowed.
+fn check_lists(
+    roots: &[rustls::pki_types::TrustAnchor<'_>],
+    crls: &Crls,
+    algorithms: &WebPkiSupportedAlgorithms,
+    now: i64,
+) -> Result<Option<i64>, TransportError> {
+    if crls.lists.is_empty() {
+        return Ok(None);
+    }
+    let mut covered = vec![false; roots.len()];
+    let mut earliest = i64::MAX;
+    for (at, list) in crls.lists.iter().enumerate() {
+        let refused = |why: &str| {
+            TransportError::Config(format!(
+                "revocation list {} of {}: {why}",
+                at + 1,
+                crls.lists.len()
+            ))
+        };
+        let read = der::revocation_list(list).ok_or_else(|| refused("it cannot be read"))?;
+        let mut named = false;
+        let mut signed = None;
+        for (index, root) in roots.iter().enumerate() {
+            if root.subject.as_ref() != read.issuer {
+                continue;
+            }
+            named = true;
+            if signed_by(&read, root.subject_public_key_info.as_ref(), algorithms) {
+                signed = Some(index);
+                break;
+            }
+        }
+        match (named, signed) {
+            (false, _) => {
+                return Err(refused(
+                    "its issuer is none of the roots; a list must come from a root",
+                ));
+            }
+            (true, None) => {
+                return Err(refused(
+                    "it is in a root's name and not signed with that root's key",
+                ));
+            }
+            (true, Some(index)) => covered[index] = true,
+        }
+        if now >= read.next_update && !crls.allow_stale {
+            return Err(refused(&format!(
+                "it is stale: its next update was due on {}; stale lists are refused unless \
+                 they are allowed",
+                utc(read.next_update)
+            )));
+        }
+        earliest = earliest.min(read.next_update);
+    }
+    if let Some(at) = covered.iter().position(|covered| !covered) {
+        return Err(TransportError::Config(format!(
+            "root {} of {} has no revocation list, and other roots have one: every certificate \
+             it issued would be refused",
+            at + 1,
+            roots.len()
+        )));
+    }
+    Ok(Some(earliest))
+}
+
+/// Whether the list `read` is signed with the key whose public key info,
+/// without its outer tag and length, is `key_info`, by one of `algorithms`.
+fn signed_by(
+    read: &der::List<'_>,
+    key_info: &[u8],
+    algorithms: &WebPkiSupportedAlgorithms,
+) -> bool {
+    let Some((key_algorithm, key)) = der::public_key(key_info) else {
+        return false;
+    };
+    algorithms.all.iter().any(|algorithm| {
+        algorithm.public_key_alg_id().as_ref() == key_algorithm
+            && algorithm.signature_alg_id().as_ref() == read.algorithm
+            && algorithm
+                .verify_signature(key, read.signed, read.signature)
+                .is_ok()
+    })
+}
+
+/// The little of DER that [`certificate_name`], [`in_date`] and
+/// [`check_lists`] read.
 mod der {
-    pub(super) const INTEGER: u8 = 0x02;
-    pub(super) const SEQUENCE: u8 = 0x30;
+    use zr_gateway::VerifiedName;
+
+    const INTEGER: u8 = 0x02;
+    const SEQUENCE: u8 = 0x30;
     const BOOLEAN: u8 = 0x01;
+    const BIT_STRING: u8 = 0x03;
     const OCTET_STRING: u8 = 0x04;
     const OBJECT_ID: u8 = 0x06;
     const SET: u8 = 0x31;
     /// A certificate's version and its extensions, tagged in context.
-    pub(super) const VERSION: u8 = 0xa0;
-    pub(super) const EXTENSIONS: u8 = 0xa3;
+    const VERSION: u8 = 0xa0;
+    const EXTENSIONS: u8 = 0xa3;
     /// The alternative names taken as a name: an email address, a DNS name
     /// and a URI.
     const EMAIL: u8 = 0x81;
@@ -1590,6 +1868,9 @@ mod der {
     const UTF8_STRING: u8 = 0x0c;
     const PRINTABLE_STRING: u8 = 0x13;
     const IA5_STRING: u8 = 0x16;
+    /// The two ways a date is written.
+    const UTC_TIME: u8 = 0x17;
+    const GENERALIZED_TIME: u8 = 0x18;
     /// The subject alternative name extension, 2.5.29.17.
     const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
     /// The common name attribute, 2.5.4.3.
@@ -1622,7 +1903,7 @@ mod der {
     }
 
     /// The contents of `input` if it is one element tagged `tag`.
-    pub(super) fn inside(input: &[u8], tag: u8) -> Option<&[u8]> {
+    fn inside(input: &[u8], tag: u8) -> Option<&[u8]> {
         match element(input)? {
             (found, contents, []) if found == tag => Some(contents),
             _ => None,
@@ -1631,7 +1912,7 @@ mod der {
 
     /// The elements one after another, each as its tag and its contents,
     /// until the input ends or one does not read.
-    pub(super) struct Elements<'a>(pub(super) &'a [u8]);
+    struct Elements<'a>(&'a [u8]);
 
     impl<'a> Iterator for Elements<'a> {
         type Item = (u8, &'a [u8]);
@@ -1643,28 +1924,266 @@ mod der {
         }
     }
 
-    /// The first email address, DNS name or URI of the subject alternative
-    /// name extension among `extensions`.
-    pub(super) fn alternative_name(extensions: &[u8]) -> Option<String> {
-        for (tag, extension) in Elements(inside(extensions, SEQUENCE)?) {
+    /// The parts of a certificate's signed part that are read, each as its
+    /// contents.
+    pub(super) struct Tbs<'a> {
+        pub(super) validity: &'a [u8],
+        pub(super) subject: &'a [u8],
+        pub(super) extensions: Option<&'a [u8]>,
+    }
+
+    /// The signed part of the certificate `cert`.
+    pub(super) fn tbs(cert: &[u8]) -> Option<Tbs<'_>> {
+        // The certificate is the part to be signed, then the signature's
+        // algorithm and the signature.
+        let (tag, signed) = Elements(inside(cert, SEQUENCE)?).next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let mut fields = Elements(signed);
+        let (mut tag, _) = fields.next()?;
+        if tag == VERSION {
+            (tag, _) = fields.next()?;
+        }
+        // The serial number, then the signature's algorithm and the issuer.
+        if tag != INTEGER {
+            return None;
+        }
+        fields.next()?;
+        fields.next()?;
+        let (tag, validity) = fields.next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let (tag, subject) = fields.next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        // The subject's public key, then the optional fields.
+        fields.next()?;
+        let extensions = fields
+            .find(|(tag, _)| *tag == EXTENSIONS)
+            .map(|(_, extensions)| extensions);
+        Some(Tbs {
+            validity,
+            subject,
+            extensions,
+        })
+    }
+
+    /// A certificate's validity: its first and its last second, in seconds
+    /// since the Unix epoch.
+    pub(super) fn validity(validity: &[u8]) -> Option<(i64, i64)> {
+        let mut dates = Elements(validity);
+        let (tag, from) = dates.next()?;
+        let from = time(tag, from)?;
+        let (tag, until) = dates.next()?;
+        let until = time(tag, until)?;
+        dates.0.is_empty().then_some((from, until))
+    }
+
+    /// A date written as a UTC time or a generalized time, in UTC, to the
+    /// second, as certificates and revocation lists write them, in seconds
+    /// since the Unix epoch.
+    fn time(tag: u8, text: &[u8]) -> Option<i64> {
+        let number = |digits: &[u8]| {
+            digits.iter().try_fold(0i64, |sum, &digit| {
+                digit
+                    .is_ascii_digit()
+                    .then(|| sum * 10 + i64::from(digit - b'0'))
+            })
+        };
+        let (year, rest) = match (tag, text.len()) {
+            // Two digits of the year: 50 and above are of the 1900s.
+            (UTC_TIME, 13) => {
+                let year = number(&text[..2])?;
+                (
+                    if year >= 50 { 1900 + year } else { 2000 + year },
+                    &text[2..],
+                )
+            }
+            (GENERALIZED_TIME, 15) => (number(&text[..4])?, &text[4..]),
+            _ => return None,
+        };
+        if rest[10] != b'Z' {
+            return None;
+        }
+        let month = number(&rest[0..2])?;
+        let day = number(&rest[2..4])?;
+        let (hour, minute, second) = (
+            number(&rest[4..6])?,
+            number(&rest[6..8])?,
+            number(&rest[8..10])?,
+        );
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+    }
+
+    /// Days from 1970-01-01 to `y`-`m`-`d` of the civil calendar, counted
+    /// in eras of 400 years from 0000-03-01.
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let year_of_era = y - era * 400;
+        let day_of_year = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        era * 146_097 + day_of_era - 719_468
+    }
+
+    /// The civil date `days` after 1970-01-01: the year, the month and the
+    /// day.
+    pub(super) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+        let days = days + 719_468;
+        let era = days.div_euclid(146_097);
+        let day_of_era = days - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let shifted = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+        let month = if shifted < 10 {
+            shifted + 3
+        } else {
+            shifted - 9
+        };
+        let year = year_of_era + era * 400;
+        (if month <= 2 { year + 1 } else { year }, month, day)
+    }
+
+    /// What is checked of a revocation list before it is used.
+    pub(super) struct List<'a> {
+        /// The part that is signed, whole, with its tag and length.
+        pub(super) signed: &'a [u8],
+        /// The contents of its issuer's name.
+        pub(super) issuer: &'a [u8],
+        /// The date it gives for the next list, in seconds since the Unix
+        /// epoch.
+        pub(super) next_update: i64,
+        /// The contents of its signature's algorithm identifier.
+        pub(super) algorithm: &'a [u8],
+        /// The signature.
+        pub(super) signature: &'a [u8],
+    }
+
+    /// The parts of the revocation list `list` that are checked. A list
+    /// without a next update is not read: its freshness cannot be told.
+    pub(super) fn revocation_list(list: &[u8]) -> Option<List<'_>> {
+        let body = inside(list, SEQUENCE)?;
+        let (tag, tbs, rest) = element(body)?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let signed = &body[..body.len() - rest.len()];
+        let mut parts = Elements(rest);
+        let (tag, algorithm) = parts.next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let (tag, bits) = parts.next()?;
+        if tag != BIT_STRING || !parts.0.is_empty() {
+            return None;
+        }
+        let (&0, signature) = bits.split_first()? else {
+            return None;
+        };
+        // The version, if any, then the signature's algorithm, the issuer,
+        // this update and the next.
+        let mut fields = Elements(tbs);
+        let (mut tag, _) = fields.next()?;
+        if tag == INTEGER {
+            (tag, _) = fields.next()?;
+        }
+        if tag != SEQUENCE {
+            return None;
+        }
+        let (tag, issuer) = fields.next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let (tag, this_update) = fields.next()?;
+        time(tag, this_update)?;
+        let (tag, next_update) = fields.next()?;
+        let next_update = time(tag, next_update)?;
+        Some(List {
+            signed,
+            issuer,
+            next_update,
+            algorithm,
+            signature,
+        })
+    }
+
+    /// A subject public key info, given without its outer tag and length:
+    /// the contents of its algorithm identifier, and the key.
+    pub(super) fn public_key(info: &[u8]) -> Option<(&[u8], &[u8])> {
+        let mut parts = Elements(info);
+        let (tag, algorithm) = parts.next()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let (tag, bits) = parts.next()?;
+        if tag != BIT_STRING || !parts.0.is_empty() {
+            return None;
+        }
+        match bits.split_first()? {
+            (&0, key) => Some((algorithm, key)),
+            _ => None,
+        }
+    }
+
+    /// The name the subject alternative name extension among `extensions`
+    /// gives: its first email address, DNS name or URI, of that kind.
+    /// `None` if there is no such extension; `Some(None)` if it lists none
+    /// of those, or the extensions cannot be read.
+    pub(super) fn alternative_name(extensions: &[u8]) -> Option<Option<VerifiedName>> {
+        let Some(list) = inside(extensions, SEQUENCE) else {
+            return Some(None);
+        };
+        for (tag, extension) in Elements(list) {
             if tag != SEQUENCE {
-                return None;
+                return Some(None);
             }
             let mut parts = Elements(extension);
-            let (tag, id) = parts.next()?;
-            if tag != OBJECT_ID || id != SUBJECT_ALT_NAME {
+            let Some((OBJECT_ID, id)) = parts.next() else {
+                return Some(None);
+            };
+            if id != SUBJECT_ALT_NAME {
                 continue;
             }
-            let (mut tag, mut value) = parts.next()?;
+            let Some((mut tag, mut value)) = parts.next() else {
+                return Some(None);
+            };
             if tag == BOOLEAN {
-                (tag, value) = parts.next()?;
+                let Some(next) = parts.next() else {
+                    return Some(None);
+                };
+                (tag, value) = next;
             }
             if tag != OCTET_STRING {
-                return None;
+                return Some(None);
             }
-            return Elements(inside(value, SEQUENCE)?)
-                .filter(|(tag, _)| matches!(*tag, EMAIL | DNS | URI))
-                .find_map(|(_, name)| text(name));
+            let Some(names) = inside(value, SEQUENCE) else {
+                return Some(None);
+            };
+            return Some(Elements(names).find_map(|(tag, name)| {
+                let kind = match tag {
+                    EMAIL => VerifiedName::Email,
+                    DNS => VerifiedName::Dns,
+                    URI => VerifiedName::Uri,
+                    _ => return None,
+                };
+                text(name).map(kind)
+            }));
         }
         None
     }

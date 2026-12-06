@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
 use crate::is_timeout;
@@ -51,14 +51,33 @@ const IDLE_READS: usize = 64;
 /// out before the handshake ends can be sent again by someone else, and a
 /// client's first bytes carry its credential (DX11403).
 pub(crate) fn settings(roots: RootCertStore, alpn: &[u8]) -> io::Result<Arc<ClientConfig>> {
+    settings_as(roots, alpn, None)
+}
+
+/// A client's own certificate chain and its key, which it presents when the
+/// server asks for one.
+pub(crate) type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+/// The settings of [`settings`], presenting `identity`, where one is given,
+/// to a server that asks for a client certificate.
+pub(crate) fn settings_as(
+    roots: RootCertStore,
+    alpn: &[u8],
+    identity: Option<Identity>,
+) -> io::Result<Arc<ClientConfig>> {
     let provider = CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut config = match identity {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(tls_error)?,
+        None => builder.with_no_client_auth(),
+    };
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
 }

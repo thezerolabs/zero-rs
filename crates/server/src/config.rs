@@ -14,7 +14,7 @@ use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
-use zr_transport::{CertTable, ClientAuth, ClientCerts, LinkLimits, QuicConfig};
+use zr_transport::{CertTable, ClientAuth, ClientCerts, Crls, LinkLimits, QuicConfig};
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
 
@@ -105,9 +105,17 @@ struct Clients {
 }
 
 impl Clients {
-    /// Whether they hold the same roots and lists, wherever they came from.
+    /// Whether they hold the same roots and lists, and take stale lists
+    /// alike, wherever they came from.
     fn same(&self, other: &Clients) -> bool {
-        self.roots == other.roots && self.crls == other.crls
+        self.roots == other.roots
+            && self.crls == other.crls
+            && self.allow_stale == other.allow_stale
+    }
+
+    /// The lists, with whether stale ones are taken.
+    fn crls(&self) -> Crls {
+        Crls::new(self.crls.clone()).allow_stale(self.allow_stale)
     }
 }
 
@@ -227,8 +235,11 @@ impl TlsSettings {
     /// refuses it at the handshake if it is on one. With lists, a client
     /// whose authority has none among them is refused too, since whether
     /// its certificate was revoked cannot be told; only the client's own
-    /// certificate is looked up, and a list is taken past the date it gives
-    /// for the next one. These replace any lists given before.
+    /// certificate is looked up. Each list must be issued by one of the
+    /// client roots and signed with its key, and once there are lists,
+    /// every root must have one; a list past the date it gives for the
+    /// next one is refused unless [`TlsSettings::allow_stale_crls`] allows
+    /// it. These replace any lists given before.
     pub fn with_client_crls(
         mut self,
         crls: Vec<CertificateRevocationListDer<'static>>,
@@ -262,7 +273,7 @@ impl TlsSettings {
     }
 
     /// Checks the client certificates of the operator's path, on the HTTPS
-    /// and HTTP/3 listeners of [`ServerConfig::admin_listeners`], against
+    /// listeners of [`ServerConfig::admin_listeners`], against
     /// the authorities `roots`, which are apart from the roots of the
     /// public listeners: a client whose certificate chains to one of them
     /// may ask for what the path changes. These replace any given before.
@@ -302,6 +313,7 @@ impl TlsSettings {
             || self.names.iter().any(|named| named.files.is_some())
             || self.clients.roots_file.is_some()
             || self.clients.crls_file.is_some()
+            || self.admin.roots_file.is_some()
     }
 
     /// The same settings with every part that was read from files read
@@ -322,6 +334,9 @@ impl TlsSettings {
         if let Some(crls) = &self.clients.crls_file {
             again.clients.crls = read_crls(crls)?;
         }
+        if let Some(roots) = &self.admin.roots_file {
+            again.admin.roots = read_roots(roots)?;
+        }
         Ok(again)
     }
 
@@ -341,8 +356,39 @@ impl TlsSettings {
                     .into(),
             ));
         }
-        ClientCerts::new(self.clients.roots.clone(), self.clients.crls.clone())
+        ClientCerts::new(self.clients.roots.clone(), self.clients.crls())
             .map_err(|e| ServerError::Tls(format!("the client roots: {e}")))
+    }
+
+    /// Whether the settings have roots for the client certificates of the
+    /// operator's path.
+    pub(crate) fn has_admin_roots(&self) -> bool {
+        !self.admin.roots.is_empty()
+    }
+
+    /// Whether `other` checks the client certificates of the operator's
+    /// path against the same roots, wherever they came from.
+    pub(crate) fn same_admin_roots(&self, other: &TlsSettings) -> bool {
+        self.admin.same(&other.admin)
+    }
+
+    /// What the client certificates of the operator's path are checked
+    /// against, built and checked; `None` without admin roots.
+    pub(crate) fn admin_certs(&self) -> Result<Option<ClientCerts>, ServerError> {
+        if self.admin.roots.is_empty() {
+            return Ok(None);
+        }
+        ClientCerts::new(self.admin.roots.clone(), Crls::default())
+            .map(Some)
+            .map_err(|e| ServerError::Tls(format!("the admin roots: {e}")))
+    }
+
+    /// The files the client lists are read from, which a reload reads
+    /// again, in place of the lists given before.
+    pub(crate) fn set_client_crls_file(&mut self, crls: &Path) -> Result<(), ServerError> {
+        self.clients.crls = read_crls(crls)?;
+        self.clients.crls_file = Some(crls.to_path_buf());
+        Ok(())
     }
 
     /// Whether `other` holds the same certificates and keys for the same
@@ -504,6 +550,20 @@ impl AdminToken {
             token.pop();
         }
         AdminToken::new(token)
+    }
+
+    /// Whether `given` is this token, in a time that depends on the lengths
+    /// alone: every byte of the longer is looked at, whichever differ.
+    pub(crate) fn matches(&self, given: &[u8]) -> bool {
+        let token: &[u8] = &self.0;
+        let longest = token.len().max(given.len());
+        let mut differ = u8::from(token.len() != given.len());
+        for i in 0..longest {
+            let a = token.get(i).copied().unwrap_or(0);
+            let b = given.get(i).copied().unwrap_or(0);
+            differ |= a ^ b;
+        }
+        std::hint::black_box(differ) == 0
     }
 }
 
@@ -790,13 +850,20 @@ pub struct ServerConfig {
     /// reload was done last and how it went. `zr-ctl reload-tls` asks
     /// there. Only HTTP, HTTPS and HTTP/3 listeners can.
     ///
-    /// None does by default, and the path asks for no credential: name only
-    /// a listener that only the operator can reach, such as one bound to a
-    /// private address or the loopback, as for
-    /// [`ServerConfig::metrics_listeners`]. A `POST` there carries nothing,
-    /// so whoever reaches it can only have the server read the files it was
-    /// told to read; a `GET` tells why the last reload was refused, file
-    /// names included. See also
+    /// None does by default. Every request to the path needs a credential:
+    /// the token of [`ServerConfig::admin_token`], or, on an HTTPS
+    /// listener, a client certificate that chains to the admin roots
+    /// ([`TlsSettings::with_admin_roots`]); without one the answer is `401`.
+    /// A `POST` needs the header `x-zr-admin` as well, and a request with
+    /// an `Origin` header is refused, so that a page in a browser cannot
+    /// send one: both are answered `403`. A server with admin listeners
+    /// and neither a token nor admin roots on an HTTPS one does
+    /// not start, and an admin listener cannot be one of
+    /// [`ServerConfig::client_auth`]. A `POST` may name new files for the
+    /// revocation lists, `?client-crls=<path>` and `?peer-crls=<path>`,
+    /// paths on the server, read with the rest. A `GET` tells why the last
+    /// reload was refused, file names included. Name a listener only the
+    /// operator can reach all the same. See also
     /// [`ServerBuilder::listen_with_admin`](crate::ServerBuilder::listen_with_admin).
     ///
     /// [`Server::reload_tls_files`]: crate::Server::reload_tls_files
@@ -884,7 +951,20 @@ impl ServerConfig {
     /// a client would be sent off for a request the gateway takes, so a
     /// server with such settings does not start, and the error names the
     /// two settings that disagree.
+    ///
+    /// Whatever the listeners speak, `limits.max_in_flight` and
+    /// `limits.max_subscriptions` together may be no more than `u32::MAX`,
+    /// what a connection counts its waiting requests in.
     pub fn check_limits(&self) -> Result<(), ServerError> {
+        if !self.limits.counts_in_32_bits() {
+            return Err(ServerError::Config(format!(
+                "limits.max_in_flight {} and limits.max_subscriptions {} together are more \
+                 than {}, the most a connection counts",
+                self.limits.max_in_flight,
+                self.limits.max_subscriptions,
+                u32::MAX
+            )));
+        }
         let native = self
             .listeners
             .iter()

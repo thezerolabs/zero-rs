@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
@@ -15,7 +16,7 @@ use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::SystemClock;
 use zr_runtime::Runtime;
-use zr_transport::{ClientAuth, QuicEndpoint, QuicGroup, ServerCerts, rustls};
+use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
 use crate::admin::{Admin, AdminBinding, Certificates};
@@ -66,6 +67,15 @@ pub(crate) struct Shared {
     /// configuration: [`ServerConfig::origin_policy`] unless
     /// [`ServerConfig::listener_origin_policies`] names the listener.
     pub(crate) policies: Vec<Arc<zr_web::OriginPolicy>>,
+    /// The certificates in use, and how many times a reload has replaced
+    /// what client certificates are checked against.
+    pub(crate) certificates: Arc<Certificates>,
+    /// What the client certificates of each listener's connections are
+    /// checked against, by its place in the configuration: the client
+    /// roots for those in [`ServerConfig::client_auth`], the admin roots
+    /// for the HTTPS listeners of the operator's path, `None` for the
+    /// rest. A reload's sweep checks only these again.
+    pub(crate) recheck: Box<[Option<Arc<ClientCerts>>]>,
     /// What a test of this crate has switched on.
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -287,6 +297,30 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             }
         }
         let policies = origin_policies(&config)?;
+        // Every request on the operator's path needs a credential: the
+        // token, or, over HTTPS, a client certificate of the admin roots.
+        // A listener that cannot ask for either has no way to tell the
+        // operator from anyone else, and the server does not start.
+        let admin_roots = config
+            .tls
+            .as_ref()
+            .is_some_and(TlsSettings::has_admin_roots);
+        for &at in &config.admin_listeners {
+            let protocol = config.listeners[at].protocol;
+            if config.client_auth.iter().any(|&(was, _)| was == at) {
+                return Err(ServerError::Config(format!(
+                    "listener {at} serves the operator's path, which checks the admin roots, \
+                     not those of client_auth: give the operator a listener of its own"
+                )));
+            }
+            if config.admin_token.is_none() && !(admin_roots && protocol == Protocol::Https) {
+                return Err(ServerError::Config(format!(
+                    "listener {at} serves the operator's path ({:?}) and has no credential to \
+                     ask for: give admin_token, or admin roots on an HTTPS listener",
+                    protocol
+                )));
+            }
+        }
         for (i, &(at, _)) in config.client_auth.iter().enumerate() {
             match config.listeners.get(at) {
                 None => {
@@ -364,6 +398,29 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             Some(tls) if !config.client_auth.is_empty() => Some(Arc::new(tls.client_certs()?)),
             _ => None,
         };
+        // The HTTPS listeners of the operator's path ask for a client
+        // certificate of the admin roots, where there are some, and take a
+        // connection without one, which then needs the token.
+        let admin_certs = match &config.tls {
+            Some(tls) => tls.admin_certs()?.map(Arc::new),
+            None => None,
+        };
+        let admin_https = |at: usize| {
+            config.admin_listeners.contains(&at)
+                && config.listeners[at].protocol == Protocol::Https
+                && admin_certs.is_some()
+        };
+        let recheck: Box<[Option<Arc<ClientCerts>>]> = (0..config.listeners.len())
+            .map(|at| {
+                if config.client_auth.iter().any(|&(was, _)| was == at) {
+                    clients.clone()
+                } else if admin_https(at) {
+                    admin_certs.clone()
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
         // and it takes early data, which the gateway lets through only for
@@ -378,8 +435,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         const HTTPS: &[&[u8]] = &[b"h2", b"http/1.1", zr_wire::ALPN];
         const H3: &[&[u8]] = &[b"h3"];
         // Each configuration made, by the listeners' kind and what they ask
-        // of their clients.
-        type Asks = (Protocol, Option<ClientAuth>);
+        // of their clients, and whether they check the admin roots.
+        type Asks = (Protocol, Option<ClientAuth>, bool);
         let mut made: Vec<(Asks, Arc<rustls::ServerConfig>)> = Vec::new();
         let mut tls = Vec::with_capacity(config.listeners.len());
         for (at, listener) in config.listeners.iter().enumerate() {
@@ -401,14 +458,18 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .iter()
                 .find(|&&(was, _)| was == at)
                 .map(|&(_, auth)| auth);
-            let key = (kind, auth);
+            let admin = admin_https(at);
+            let key = (kind, auth, admin);
             if let Some((_, made)) = made.iter().find(|(made, _)| *made == key) {
                 tls.push(Some(made.clone()));
                 continue;
             }
-            let verifier = auth
-                .zip(clients.as_ref())
-                .map(|(auth, clients)| clients.verifier(auth));
+            let verifier = match admin_certs.as_ref().filter(|_| admin) {
+                Some(admin) => Some(admin.verifier(ClientAuth::Optional)),
+                None => auth
+                    .zip(clients.as_ref())
+                    .map(|(auth, clients)| clients.verifier(auth)),
+            };
             let built = zr_transport::server_config_from(certs.clone(), verifier, alpn, early)
                 .map_err(|e| ServerError::Tls(e.to_string()))?;
             made.push((key, built.clone()));
@@ -429,6 +490,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let certificates = Arc::new(Certificates::new(
             public,
             clients,
+            admin_certs,
             config.tls.clone(),
             self.peer.take(),
         ));
@@ -463,15 +525,21 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .filter_map(|partition| handle.stats_snapshot(partition))
                     .collect()
             };
-            let metrics = MetricsBinding::new(partitions, edge_stats.clone(), budget.clone());
+            let metrics = MetricsBinding::new(
+                partitions,
+                edge_stats.clone(),
+                budget.clone(),
+                certificates.clone(),
+            );
             Arc::new(metrics) as Arc<dyn HttpBinding>
         });
         // Nor for the operator's path, and then no admin thread is started.
         let admin = (!config.admin_listeners.is_empty())
             .then(|| Arc::new(Admin::new(certificates.clone())));
-        let admin_binding = admin
-            .as_ref()
-            .map(|admin| Arc::new(AdminBinding::new(admin.clone())) as Arc<dyn HttpBinding>);
+        let admin_binding = admin.as_ref().map(|admin| {
+            let binding = AdminBinding::new(admin.clone(), config.admin_token.clone());
+            Arc::new(binding) as Arc<dyn HttpBinding>
+        });
         let mut made: [Option<Arc<Router>>; 4] = Default::default();
         let routers = (0..config.listeners.len())
             .map(|at| {
@@ -495,6 +563,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             share: config.share(),
             health: edge_health,
             policies,
+            certificates: certificates.clone(),
+            recheck,
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -533,6 +603,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // Every edge's thread holds the wakers of all of them: one that
         // dies may have to stop the others.
         let wakers: Arc<[Arc<Waker>]> = wakers.into();
+        // A reload that replaces what client certificates are checked
+        // against wakes them all, to check their connections again.
+        certificates.wake_edges(wakers.clone());
 
         let mut server = Server {
             shared: shared.clone(),
@@ -776,7 +849,15 @@ impl Server {
     /// Gives the handshakes of HTTPS, HTTP/3, SMTPS and STARTTLS that begin
     /// from now on the certificates of `tls`, and, on the listeners that ask
     /// for a client certificate, its client roots and revocation lists.
-    /// Connections already made keep what they were given. Returns whether
+    /// Connections already made keep their server certificate. Where the
+    /// client roots, their lists or the admin roots change, each edge then
+    /// checks again the client certificate of every connection on those
+    /// listeners, once for each certificate, and closes the connections it
+    /// no longer trusts: each is counted in
+    /// [`EdgeStats::closed_untrusted`], and why is kept in
+    /// [`Server::last_untrusted`]. A connection still in its handshake is
+    /// checked once the handshake ends. Nothing is checked again for each
+    /// request. Returns whether
     /// anything changed: settings that hold the certificates, keys, roots
     /// and lists in use change nothing. A server with a listener that asks
     /// for a client certificate refuses settings without client roots.
@@ -797,12 +878,16 @@ impl Server {
 
     /// Gives the links to the group that are made from now on `peer`: the
     /// node's certificate, the group's authority and its revocation lists.
-    /// Links already made go on. `peer` must be for the same replica of the
+    /// Where the authority or the lists change, each open link's peer
+    /// certificate is checked again, and a link no longer trusted is closed
+    /// ([`PeerTls::closed_untrusted`], [`PeerTls::last_untrusted`]); the
+    /// others go on. `peer` must be for the same replica of the
     /// same group as the [`PeerTls`] given to [`ServerBuilder::peer_tls`],
     /// and the links must have been made with that one or a clone of it.
     /// Returns whether anything changed. `peer` was checked when it was
-    /// made, so nothing here can fail but a `peer` for another replica, or
-    /// a server given no [`PeerTls`].
+    /// made, so nothing here can fail but a `peer` for another replica, a
+    /// server given no [`PeerTls`], or one whose [`PeerTls`] the links were
+    /// not made with.
     pub fn reload_peer_tls(&self, peer: PeerTls) -> Result<bool, ServerError> {
         self.certificates.reload_peer(peer)
     }
@@ -819,7 +904,16 @@ impl Server {
     /// [`ServerConfig::admin_listeners`], asks for the same, done on the
     /// server's admin thread.
     pub fn reload_tls_files(&self) -> Result<bool, ServerError> {
-        self.certificates.reload_files()
+        self.certificates.reload_files(None, None)
+    }
+
+    /// Why the last few connections closed by a reload were closed, oldest
+    /// first: whose client certificate was no longer trusted, on which
+    /// edge, from which address. The server writes no log; this is what it
+    /// keeps instead. The links to the group keep their own,
+    /// [`PeerTls::last_untrusted`].
+    pub fn last_untrusted(&self) -> Vec<String> {
+        self.certificates.last_untrusted()
     }
 
     /// The faults a test can switch on.
@@ -856,10 +950,14 @@ impl Server {
     }
 
     fn stop(&mut self) {
+        let began = Instant::now();
         self.shared.stop.store(true, Ordering::SeqCst);
-        if let Some((admin, thread)) = self.admin.take() {
+        // The admin thread is told to stop now, and waited for last, and
+        // no longer than the grace: a reload it is reading files for may
+        // take longer, and is then left to end on its own.
+        let admin = self.admin.take();
+        if let Some((admin, _)) = &admin {
             admin.stop();
-            let _ = thread.join();
         }
         for waker in &self.wakers {
             let _ = waker.wake();
@@ -877,6 +975,11 @@ impl Server {
                     health.dead = Some("the edge's thread panicked as it ended".to_string());
                 }
             }
+        }
+        if let Some((admin, thread)) = admin
+            && admin.wait_gone(began + self.shared.config.shutdown_grace)
+        {
+            let _ = thread.join();
         }
     }
 }
