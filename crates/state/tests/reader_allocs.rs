@@ -165,7 +165,10 @@ fn taking_a_view_and_reading_through_it_allocates_nothing() {
     }
     let allocations = ALLOCATOR.stop();
     assert_eq!(allocations, 0, "taking views and reading allocated");
-    assert_eq!(readers.stats().handed_back, 4);
+    // Each hold is kept, its views gone, until the next publish lets it
+    // go; the newest one's is kept still.
+    let stats = readers.stats();
+    assert_eq!((stats.made, stats.handed_back, stats.holds), (4, 3, 1));
 
     // The same through the kernel's versions of the store in memory, made
     // before the count starts: the publisher makes one for each version.

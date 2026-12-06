@@ -171,9 +171,12 @@ fn the_next_check_is_due_only_while_a_view_is_held() {
     );
     world.advance(Duration::from_millis(20));
     assert_eq!(world.readers.next_check(), Some(Duration::ZERO));
-    // Past its time, the hold is revoked at the next look, and nothing is
-    // due after it.
+    // Its view let go, the hold is kept for the next view, and nothing is
+    // due until it passes half its time, when it is let go.
     drop(view);
+    world.housekeep();
+    let half = VIEW_HOLD / 2 - Duration::from_millis(24);
+    assert_eq!(world.readers.next_check(), Some(half));
     world.advance(VIEW_HOLD);
     world.housekeep();
     assert_eq!(

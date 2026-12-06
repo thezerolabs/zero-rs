@@ -420,3 +420,112 @@ fn a_view_taken_late_in_a_holds_time_gets_a_hold_of_its_own() {
     drop((early, same));
     assert_eq!(world.readers.stats().holds, 1);
 }
+
+#[test]
+fn a_lone_reader_keeps_its_hold_until_the_version_moves() {
+    let mut world = World::new();
+    world.standby.fill(0..4);
+    let first = world.publish();
+
+    // A screen that reads at each step and lets its view go: one hold for
+    // the version, kept while no view names it.
+    for _ in 0..10 {
+        let view = world.reader.view().unwrap();
+        assert_eq!(read_at(&view).unwrap(), first);
+    }
+    let stats = world.readers.stats();
+    assert_eq!(stats.made, 1, "{stats:?}");
+    assert_eq!(stats.holds, 1, "{stats:?}");
+    assert_eq!(stats.handed_back, 0, "{stats:?}");
+
+    // The store publishes past it: the hold no view names is let go at
+    // that publish, and the next view makes one hold of the new version.
+    world.standby.mark();
+    let second = world.publish();
+    assert_eq!(world.standby.drops(first), 1);
+    let stats = world.readers.stats();
+    assert_eq!((stats.holds, stats.handed_back), (0, 1), "{stats:?}");
+    for _ in 0..10 {
+        let view = world.reader.view().unwrap();
+        assert_eq!(read_at(&view).unwrap(), second);
+    }
+    assert_eq!(world.readers.stats().made, 2);
+
+    // A view still named when the store publishes keeps the hold to its
+    // own last drop, which retires it.
+    let held = world.reader.view().unwrap();
+    world.standby.mark();
+    let third = world.publish();
+    assert_eq!(world.standby.drops(second), 0);
+    assert_eq!(read_at(&held).unwrap(), second);
+    drop(held);
+    assert_eq!(world.standby.drops(second), 1);
+    assert_eq!(world.reader.view().unwrap().position(), third);
+    assert_eq!(world.readers.stats().made, 3);
+
+    // Past half its time the idle hold is let go too, so that no view is
+    // given a hold late in its time; the next view makes its own.
+    world.advance(VIEW_HOLD / 2 + Duration::from_millis(1));
+    world.housekeep();
+    let stats = world.readers.stats();
+    assert_eq!((stats.holds, stats.revoked_time), (0, 0), "{stats:?}");
+    let late = world.reader.view().unwrap();
+    assert_eq!(late.deadline(), world.now() + VIEW_HOLD.as_nanos() as u64);
+    assert_eq!(world.readers.stats().made, 4);
+    assert_eq!(world.readers.stats().stalls, 0);
+}
+
+#[test]
+fn a_hold_no_view_names_gives_its_slot_to_a_reader_that_finds_every_slot_taken() {
+    let mut world = World::with(World::settings(1));
+    world.standby.fill(0..4);
+    let checkpoint = world.publish_checkpoint();
+    world.standby.mark();
+    let fresh = world.publish();
+    drop(world.reader.view().unwrap());
+    assert_eq!(world.readers.stats().holds, 1);
+
+    // The one slot keeps the newest version for a view that is gone; a
+    // view of the checkpoint takes it over.
+    let scan = world.reader.checkpoint_view(false).unwrap();
+    assert_eq!(read_at(&scan).unwrap(), checkpoint);
+    assert_eq!(world.standby.drops(fresh), 0, "the store still keeps it");
+    let stats = world.readers.stats();
+    assert_eq!((stats.made, stats.holds, stats.handed_back), (2, 1, 1));
+
+    // While the scan holds the slot, a view of the newest is refused; once
+    // it is let go, the newest takes the slot back.
+    assert_eq!(world.reader.view().unwrap_err(), ReadError::Overloaded);
+    drop(scan);
+    let view = world.reader.view().unwrap();
+    assert_eq!(read_at(&view).unwrap(), fresh);
+    let stats = world.readers.stats();
+    assert_eq!((stats.made, stats.refused_full), (3, 1), "{stats:?}");
+}
+
+#[test]
+fn a_hold_no_view_names_gives_its_slot_back_past_its_time_and_at_the_close() {
+    let mut world = World::with(World::settings(1));
+    world.standby.fill(0..4);
+    let at = world.publish();
+    drop(world.reader.view().unwrap());
+    assert_eq!(world.readers.stats().holds, 1);
+
+    // The store slept past the whole time of the hold no view names: its
+    // next look lets it go and gives its slot back.
+    world.advance(VIEW_HOLD + Duration::from_millis(1));
+    world.housekeep();
+    let stats = world.readers.stats();
+    assert_eq!((stats.holds, stats.handed_back), (0, 1), "{stats:?}");
+    let view = world.reader.view().unwrap();
+    assert_eq!(read_at(&view).unwrap(), at);
+    assert_eq!(world.readers.stats().made, 2);
+    drop(view);
+
+    // Closing the store lets the kept hold go as well.
+    assert_eq!(world.readers.stats().holds, 1);
+    world.readers.close();
+    let stats = world.readers.stats();
+    assert_eq!((stats.holds, stats.handed_back), (0, 2), "{stats:?}");
+    assert_eq!(expired(world.reader.view()).reason, ExpiredReason::Closed);
+}

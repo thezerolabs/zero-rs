@@ -13,14 +13,14 @@
 
 #[cfg(not(all(test, loom)))]
 mod types {
-    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-    pub(crate) use std::sync::{Arc, Mutex, RwLock};
+    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+    pub(crate) use std::sync::{Arc, Condvar, Mutex, RwLock};
 }
 
 #[cfg(all(test, loom))]
 mod types {
-    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-    pub(crate) use loom::sync::{Arc, Mutex, RwLock};
+    pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+    pub(crate) use loom::sync::{Arc, Condvar, Mutex, RwLock};
 }
 
 pub(crate) use types::*;

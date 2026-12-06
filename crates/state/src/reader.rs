@@ -80,7 +80,7 @@ use zr_core::{
 };
 use zr_io::Clock;
 
-use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Mutex, Ordering, RwLock};
+use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Condvar, Mutex, Ordering, RwLock, fence};
 
 // ---- What a version tells its readers.
 
@@ -369,6 +369,11 @@ const CLAIM: u64 = 1 << 51;
 /// Why the hold was revoked, set with the mark in one step.
 const REASON_SHIFT: u32 = 52;
 const REASONS: u64 = 3 << REASON_SHIFT;
+/// The hold is no longer the one for new views: the store has published
+/// past its version, or it is past half its time. Its last view retires
+/// it. A hold without the bit is kept when its last view goes, for the
+/// next view of the same version.
+const STALE: u64 = 1 << 54;
 
 fn calls(word: u64) -> u64 {
     word & CALLS
@@ -500,14 +505,15 @@ impl Hold {
         }
     }
 
-    /// Takes one view away; the last view of a hold that is not revoked
-    /// revokes it, and the last view of any hold frees the slot once its
-    /// version is back.
+    /// Takes one view away. The last view of a stale hold that is not
+    /// revoked retires it; the last view of a hold that is neither keeps it,
+    /// idle, for the next view of its version; and the last view of a
+    /// revoked hold frees the slot once its version is back.
     fn drop_view(&self) {
         let mut word = self.word.load(Ordering::Relaxed);
         let before = loop {
             let mut next = word - VIEW;
-            if views(word) == 1 && word & MARK == 0 {
+            if views(word) == 1 && word & MARK == 0 && word & STALE != 0 {
                 next |= MARK;
             }
             match self
@@ -522,6 +528,12 @@ impl Hold {
             return;
         }
         if before & MARK == 0 {
+            if before & STALE == 0 {
+                // Kept, idle: the store marks it stale when it publishes
+                // past its version, and the reader that then pins it to
+                // look retires it as it lets go.
+                return;
+            }
             // This view set the mark, and was the last. No call is in
             // flight, since a call is made through a view; were one, it
             // would hand the version back as it left.
@@ -676,17 +688,18 @@ struct Shared {
     /// The position of the newest version, 0 before the first.
     newest_position: AtomicU64,
     /// The readers waiting for a position, the room they wait in, and the
-    /// thread that publishes, which a reader that starts to wait wakes. The
-    /// wait blocks a thread, so its lock is the standard library's, never a
-    /// model's: the models do not wait.
+    /// thread that publishes, which a reader that starts to wait wakes. In
+    /// the models the room and its condition are loom's, so that a wake
+    /// that is lost shows as a reader that waits for good.
     waiting: AtomicU64,
-    room: std::sync::Mutex<()>,
-    moved: std::sync::Condvar,
+    room: Mutex<()>,
+    moved: Condvar,
     publisher: std::sync::OnceLock<std::thread::Thread>,
     scans: AtomicU64,
     revoked_time: AtomicU64,
     revoked_budget: AtomicU64,
     refused_full: AtomicU64,
+    made: AtomicU64,
 }
 
 impl Shared {
@@ -727,14 +740,17 @@ impl Shared {
         let deadline = Instant::now().checked_add(timeout);
         let mut room = self.room.lock().unwrap_or_else(PoisonError::into_inner);
         // Counted before the position is looked at, and the store looks at
-        // the count after it moves the position, both in one total order:
-        // either this sees the position, or the store sees the count and
-        // takes the room, which this holds until it waits.
-        self.waiting.fetch_add(1, Ordering::SeqCst);
+        // the count after it moves the position, each across a fence of one
+        // total order: either this sees the position, or the store sees the
+        // count and takes the room, which this holds until it waits. The
+        // fences, not accesses marked sequentially consistent, are what
+        // loom checks the order of.
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
         if let Some(publisher) = self.publisher.get() {
             publisher.unpark();
         }
-        while self.newest_position.load(Ordering::SeqCst) < at.0
+        while self.newest_position.load(Ordering::Acquire) < at.0
             && !self.closed.load(Ordering::SeqCst)
         {
             let left = deadline.map_or(Duration::from_secs(3_600), |deadline| {
@@ -749,7 +765,7 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Revokes `hold` if `due` says so, asked once of the hold as it looks,
@@ -769,6 +785,48 @@ impl Shared {
         let revoked = due(hold) && hold.revoke(why);
         drop(pinned);
         revoked
+    }
+
+    /// Pins the hold `current` names for `kind` with a view, and marks it
+    /// stale if it keeps a version older than generation `newest`. The
+    /// caller lets the pin go with [`Hold::drop_view`] once it holds no
+    /// lock: if no other view names the hold, that retires it.
+    fn pin_stale(&self, kind: Kind, newest: u64) -> Option<&Hold> {
+        let named = self.current[kind as usize].load(Ordering::Acquire);
+        if named == 0 {
+            return None;
+        }
+        let hold = &self.holds[(named & SLOT_MASK) as usize];
+        if !hold.add_view() {
+            return None;
+        }
+        // The slot may have been freed and taken again since `current` was
+        // read; the view keeps it now, and only a hold of this kind, of an
+        // older version, is marked.
+        if hold.generation.load(Ordering::Relaxed) < newest
+            && hold.kind.load(Ordering::Relaxed) == kind as u8
+        {
+            hold.word.fetch_or(STALE, Ordering::Relaxed);
+        }
+        Some(&**hold)
+    }
+
+    /// Retires every hold that no view names, for a reader that found every
+    /// slot taken. Returns whether there was one.
+    fn retire_idle(&self) -> bool {
+        let mut any = false;
+        for hold in self.holds.iter() {
+            let word = hold.word.load(Ordering::Relaxed);
+            if word & LIVE == 0 || word & MARK != 0 || views(word) != 0 {
+                continue;
+            }
+            if hold.add_view() {
+                hold.word.fetch_or(STALE, Ordering::Relaxed);
+                hold.drop_view();
+                any = true;
+            }
+        }
+        any
     }
 }
 
@@ -812,13 +870,14 @@ impl Readers {
                 closed: AtomicBool::new(false),
                 newest_position: AtomicU64::new(0),
                 waiting: AtomicU64::new(0),
-                room: std::sync::Mutex::new(()),
-                moved: std::sync::Condvar::new(),
+                room: Mutex::new(()),
+                moved: Condvar::new(),
                 publisher: std::sync::OnceLock::new(),
                 scans: AtomicU64::new(0),
                 revoked_time: AtomicU64::new(0),
                 revoked_budget: AtomicU64::new(0),
                 refused_full: AtomicU64::new(0),
+                made: AtomicU64::new(0),
             }),
         }
     }
@@ -863,12 +922,32 @@ impl Readers {
         s.generation(kind).store(generation, Ordering::Release);
         if kind == Kind::Fresh {
             s.newest_replaced.store(replaced, Ordering::Relaxed);
-            s.newest_position.store(position.0, Ordering::SeqCst);
+            s.newest_position.store(position.0, Ordering::Release);
         }
+        // The holds new views were given are stale now. Each is pinned and
+        // marked under the lock, so that a reader making a hold of the old
+        // version either named it before, and it is marked here, or looks
+        // at the cell after, and marks its own; each is let go after the
+        // lock, and a hold no view names is retired then.
+        let pinned = match kind {
+            Kind::Fresh => [s.pin_stale(Kind::Fresh, generation), None],
+            Kind::Checkpoint | Kind::Export => [
+                s.pin_stale(Kind::Checkpoint, generation),
+                s.pin_stale(Kind::Export, generation),
+            ],
+        };
         drop(cell);
         drop(old);
-        if kind == Kind::Fresh && s.waiting.load(Ordering::SeqCst) > 0 {
-            s.wake();
+        for hold in pinned.into_iter().flatten() {
+            hold.drop_view();
+        }
+        if kind == Kind::Fresh {
+            // Pairs with the waiting reader's fence (see `wait_for`). A store
+            // marked sequentially consistent cost the same full barrier.
+            fence(Ordering::SeqCst);
+            if s.waiting.load(Ordering::Relaxed) > 0 {
+                s.wake();
+            }
         }
         s.dirty.store(true, Ordering::Relaxed);
         self.housekeep(now);
@@ -911,8 +990,22 @@ impl Readers {
             let left = hold.deadline.load(Ordering::Relaxed).saturating_sub(now);
             if left < s.hold_time(kind) / 2 {
                 // Clearing only sends the next view to the slow path; if
-                // another hold is named by now, it stays.
-                let _ = current.compare_exchange(named, 0, Ordering::AcqRel, Ordering::Relaxed);
+                // another hold is named by now, it stays. The hold, pinned
+                // first, is marked stale if it is still the one named, and
+                // retired as the pin goes if no view names it.
+                let pinned = hold.add_view();
+                if current
+                    .compare_exchange(named, 0, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                    && pinned
+                    && hold.generation.load(Ordering::Relaxed) == named >> SLOT_BITS
+                    && hold.kind.load(Ordering::Relaxed) == kind as u8
+                {
+                    hold.word.fetch_or(STALE, Ordering::Relaxed);
+                }
+                if pinned {
+                    hold.drop_view();
+                }
             }
         }
         let mut revoked = 0;
@@ -952,7 +1045,7 @@ impl Readers {
     /// Whether a reader waits for a position the store has not published:
     /// the store publishes sooner while one does.
     pub fn waiting(&self) -> bool {
-        self.shared.waiting.load(Ordering::SeqCst) > 0
+        self.shared.waiting.load(Ordering::Relaxed) > 0
     }
 
     /// Names the thread that publishes. A reader that starts to wait for a
@@ -964,24 +1057,44 @@ impl Readers {
 
     /// How long until the housekeeping step should look at the slots again
     /// though nothing is published: what is left of `view_check` since it
-    /// last looked, while a hold that is not revoked lives. `None` while
-    /// none does: the store may then sleep until it next publishes. It
-    /// looks at every slot, so the store asks it before it sleeps, not at
-    /// each turn.
+    /// last looked, while a view names a hold that is not revoked; else,
+    /// while a hold no view names lives, until the first passes half its
+    /// time, when it is let go. `None` while no hold lives: the store may
+    /// then sleep until it next publishes. It looks at every slot, so the
+    /// store asks it before it sleeps, not at each turn.
+    ///
+    /// A view taken of a hold no view named, while the store sleeps, has
+    /// its deadline past that hold's half time, so the store wakes before
+    /// the view's time is up.
     pub fn next_check(&self) -> Option<Duration> {
         let s = &*self.shared;
-        let held = s.holds.iter().any(|hold| {
-            let word = hold.word.load(Ordering::Relaxed);
-            word & LIVE != 0 && word & MARK == 0
-        });
-        if !held {
-            return None;
-        }
-        let due = s
+        let checked = s
             .last_scan
             .load(Ordering::Relaxed)
             .saturating_add(s.view_check);
-        Some(Duration::from_nanos(due.saturating_sub(s.clock.now())))
+        let mut due: Option<Nanos> = None;
+        for hold in s.holds.iter() {
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE == 0 || word & MARK != 0 {
+                continue;
+            }
+            let at = if views(word) == 0 {
+                let kind = match hold.kind.load(Ordering::Relaxed) {
+                    0 => Kind::Fresh,
+                    1 => Kind::Checkpoint,
+                    _ => Kind::Export,
+                };
+                let half = s.hold_time(kind) / 2;
+                hold.deadline
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(half)
+                    .max(checked)
+            } else {
+                checked
+            };
+            due = Some(due.map_or(at, |due| due.min(at)));
+        }
+        due.map(|due| Duration::from_nanos(due.saturating_sub(s.clock.now())))
     }
 
     /// Revokes every view and lets go of the store's versions. Every later
@@ -1044,6 +1157,10 @@ pub struct ReaderStats {
     pub revoked_budget: u64,
     /// Views refused because every slot held a version.
     pub refused_full: u64,
+    /// Holds made. A view of a version a hold keeps, even one that no view
+    /// names, is given that hold: holds are made as the version moves, or a
+    /// hold passes half its time, not at each view.
+    pub made: u64,
     /// Versions handed back.
     pub handed_back: u64,
     /// Holds live now.
@@ -1075,7 +1192,10 @@ impl Reader {
     ///
     /// Taking a view while the newest version has not moved copies a
     /// reference to the hold that keeps it; otherwise a new hold takes a
-    /// free slot. It never allocates.
+    /// free slot. A hold is kept when its last view goes, until the store
+    /// publishes past its version or it passes half its time, so a reader
+    /// that takes a view at each step and lets it go makes a hold for each
+    /// version, not for each view. It never allocates.
     pub fn view(&self) -> Result<View, ReadError> {
         self.take(Kind::Fresh)
     }
@@ -1102,7 +1222,7 @@ impl Reader {
     /// calling thread, which is never the partition's.
     pub fn wait(&self, at: Lsn, timeout: Duration) -> Result<View, ReadError> {
         let s = &*self.shared;
-        if s.newest_position.load(Ordering::SeqCst) < at.0 {
+        if s.newest_position.load(Ordering::Acquire) < at.0 {
             s.wait_for(at, timeout);
         }
         let view = self.view()?;
@@ -1168,23 +1288,44 @@ impl Reader {
             }
         }
         let slots = s.holds.len();
-        let start = s.hint.load(Ordering::Relaxed) as usize % slots;
-        for step in 0..slots {
-            let index = (start + step) % slots;
-            let hold = &s.holds[index];
-            if hold
-                .word
-                .compare_exchange(0, CLAIM, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                let deadline = s.clock.now().saturating_add(s.hold_time(kind));
-                hold.set_up(&published, kind, deadline);
-                s.hint.store((index + 1) as u64, Ordering::Relaxed);
-                current.store(
-                    (published.generation << SLOT_BITS) | index as u64,
-                    Ordering::Release,
-                );
-                return Ok(view_of(hold));
+        // Twice at most: the second time after the holds no view names gave
+        // their slots up.
+        for round in 0..2 {
+            let start = s.hint.load(Ordering::Relaxed) as usize % slots;
+            for step in 0..slots {
+                let index = (start + step) % slots;
+                let hold = &s.holds[index];
+                if hold
+                    .word
+                    .compare_exchange(0, CLAIM, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let deadline = s.clock.now().saturating_add(s.hold_time(kind));
+                    hold.set_up(&published, kind, deadline);
+                    s.hint.store((index + 1) as u64, Ordering::Relaxed);
+                    current.store(
+                        (published.generation << SLOT_BITS) | index as u64,
+                        Ordering::Release,
+                    );
+                    s.made.fetch_add(1, Ordering::Relaxed);
+                    // The store may have published past this version since
+                    // it was copied out, and looked at `current` before the
+                    // hold was named there; under the cell's lock, either it
+                    // saw the hold and marked it, or this sees its version.
+                    let moved = s
+                        .cell(kind)
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .is_none_or(|newest| newest.generation != published.generation);
+                    if moved {
+                        hold.word.fetch_or(STALE, Ordering::Relaxed);
+                    }
+                    return Ok(view_of(hold));
+                }
+            }
+            if round == 1 || !s.retire_idle() {
+                break;
             }
         }
         s.refused_full.fetch_add(1, Ordering::Relaxed);
@@ -1194,7 +1335,7 @@ impl Reader {
     /// The position of the newest version published, or zero before the
     /// first.
     pub fn newest(&self) -> Lsn {
-        Lsn(self.shared.newest_position.load(Ordering::SeqCst))
+        Lsn(self.shared.newest_position.load(Ordering::Acquire))
     }
 
     /// The readers' counters, read at once.
@@ -1206,6 +1347,7 @@ impl Reader {
             revoked_time: s.revoked_time.load(Ordering::Relaxed),
             revoked_budget: s.revoked_budget.load(Ordering::Relaxed),
             refused_full: s.refused_full.load(Ordering::Relaxed),
+            made: s.made.load(Ordering::Relaxed),
             ..ReaderStats::default()
         };
         for hold in s.holds.iter() {
@@ -1383,7 +1525,9 @@ impl fmt::Debug for View {
 /// the range once a page. `splits` and `estimate` walk the range, since the
 /// kernel's versions keep no counts by key. `replaced` is the store's own
 /// count of the bytes it stopped sharing, so the readers' memory budget
-/// revokes the views that keep the most of them.
+/// revokes the oldest views once that count has grown by more than the
+/// budget since their versions: a bound on what they keep, which grows
+/// with the nodes each step writes (see the store's own documentation).
 pub struct TablesVersion {
     version: std::sync::Arc<dyn StateVersion>,
     kinds: std::sync::Arc<[(TableId, TableKind)]>,

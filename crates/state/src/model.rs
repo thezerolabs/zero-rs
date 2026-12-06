@@ -286,9 +286,13 @@ mod hold_model {
             }
             assert_eq!(first.drops(), 1, "the first version was let go");
             let stats = readers.stats();
-            assert_eq!(stats.holds, 0, "a slot was never freed");
+            // A hold of the newest version that no view names is kept for
+            // the next view; no other may be left.
+            assert!(stats.holds <= 1, "a slot was never freed: {stats:?}");
+            assert_eq!(stats.held_bytes, 0, "{stats:?}");
             assert_eq!(stats.stalls, 0);
             readers.close();
+            assert_eq!(readers.stats().holds, 0);
             assert_eq!(second.drops(), 1);
         });
     }
@@ -319,8 +323,102 @@ mod hold_model {
             first.join().unwrap();
             second.join().unwrap();
             let stats = readers.stats();
-            assert_eq!(stats.holds, 0);
             assert_eq!(stats.stalls, 0);
+            readers.close();
+            assert_eq!(readers.stats().holds, 0);
+            assert_eq!((fresh.drops(), checkpoint.drops()), (1, 1));
+        });
+    }
+
+    #[test]
+    fn a_lone_readers_kept_hold_is_let_go_when_the_store_publishes_past_it() {
+        check(|| {
+            let (readers, reader) = readers(2);
+            let first = Counts::new();
+            let second = Counts::new();
+            publish(&readers, first.version(1));
+
+            // Each view is let go at once: the hold is kept, idle, between
+            // them while its version is the newest.
+            let caller = thread::spawn(move || {
+                let early = reader.view().unwrap().position();
+                let late = reader.view().unwrap().position();
+                assert!(early <= late, "{early:?} then {late:?}");
+                reader
+            });
+            let store = {
+                let readers = readers.clone();
+                let second = second.clone();
+                thread::spawn(move || publish(&readers, second.version(2)))
+            };
+            let reader = caller.join().unwrap();
+            store.join().unwrap();
+
+            // No hold of the first version is left once the store has
+            // published past it, whichever came first.
+            assert_eq!(first.drops(), 1, "a hold kept the first version");
+            let stats = readers.stats();
+            assert!(stats.holds <= 1, "{stats:?}");
+            assert!(stats.made <= 2, "{stats:?}");
+            assert_eq!(stats.stalls, 0);
+            readers.close();
+            assert_eq!(second.drops(), 1);
+            drop(reader);
+        });
+    }
+}
+
+mod wait_model {
+    use super::*;
+
+    /// loom's timed wait never times out: a wake that is lost leaves the
+    /// reader waiting for good, which loom reports.
+    #[test]
+    fn a_reader_waiting_for_a_position_is_woken_by_the_publish_that_reaches_it() {
+        check(|| {
+            let (readers, reader) = readers(2);
+            publish(&readers, Counts::new().version(1));
+            let second = Counts::new();
+
+            let waiter = thread::spawn(move || {
+                let view = reader.wait(Lsn(2), Duration::from_secs(3_600));
+                view.map(|view| view.position())
+            });
+            let store = {
+                let readers = readers.clone();
+                let second = second.clone();
+                thread::spawn(move || publish(&readers, second.version(2)))
+            };
+            store.join().unwrap();
+            assert_eq!(waiter.join().unwrap(), Ok(Lsn(2)));
+            assert!(!readers.waiting());
+            readers.close();
+            assert_eq!(second.drops(), 1);
+        });
+    }
+
+    #[test]
+    fn a_reader_waiting_is_woken_by_the_store_closing() {
+        check(|| {
+            let (readers, reader) = readers(2);
+            publish(&readers, Counts::new().version(1));
+
+            let waiter = thread::spawn(move || {
+                reader
+                    .wait(Lsn(2), Duration::from_secs(3_600))
+                    .map(|view| view.position())
+            });
+            let closer = {
+                let readers = readers.clone();
+                thread::spawn(move || readers.close())
+            };
+            closer.join().unwrap();
+            match waiter.join().unwrap() {
+                Err(ReadError::Expired(expired)) => {
+                    assert_eq!(expired.reason, ExpiredReason::Closed)
+                }
+                other => panic!("{other:?}"),
+            }
         });
     }
 }
