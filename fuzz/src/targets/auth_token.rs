@@ -15,19 +15,23 @@
 //! - claims, issued by the key set and checked against a token written here
 //!   from the format, then checked, and checked again with one character
 //!   changed, which must fail.
+//!
+//! The format is version 1 with the claims added after zero-rs 0.2: an
+//! issue time, a token id and an audience, each announced by its flag.
 
 use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
-use zr_auth::{Claims, Keys, TokenError, issue, verify};
+use zr_auth::{Claims, Keys, TokenError, TokenId, issue, verify};
 use zr_core::Timestamp;
 
 use crate::input::{Input, Script};
 use crate::work::{Linear, counted};
 
-/// What one verification may allocate: the principal and the tenant.
+/// What one verification may allocate: the principal, the tenant and the
+/// audience.
 const VERIFY_ALLOCATIONS: Linear = Linear {
-    base: 2,
+    base: 3,
     per_unit: 0,
 };
 
@@ -41,10 +45,15 @@ const UNKNOWN: u32 = 9;
 const VERSION: u8 = 1;
 const FLAG_TENANT: u8 = 1;
 const FLAG_NOT_BEFORE: u8 = 2;
+const FLAG_ISSUED_AT: u8 = 4;
+const FLAG_ID: u8 = 8;
+const FLAG_AUDIENCE: u8 = 16;
+const FLAGS: u8 = FLAG_TENANT | FLAG_NOT_BEFORE | FLAG_ISSUED_AT | FLAG_ID | FLAG_AUDIENCE;
+const TOKEN_ID_LEN: usize = 16;
 const TAG_LEN: usize = 32;
 const MIN_BODY_LEN: usize = 16;
 const MIN_TOKEN_LEN: usize = 64;
-const MAX_TOKEN_LEN: usize = 755;
+const MAX_TOKEN_LEN: usize = 1_128;
 
 /// The key set, once with each key current.
 fn key_sets() -> &'static [Keys; 2] {
@@ -109,19 +118,51 @@ fn claims(input: &mut Input<'_>, wall: u64) {
         claims = with;
         tenant = Some(named);
     }
+    let issued_at = (flags & FLAG_ISSUED_AT != 0).then(|| input.u64());
+    if let Some(issued_at) = issued_at {
+        claims = claims.with_issued_at(Timestamp(issued_at));
+    }
+    let id = (flags & FLAG_ID != 0).then(|| {
+        let mut id = [0u8; TOKEN_ID_LEN];
+        let given = input.take(TOKEN_ID_LEN);
+        id[..given.len()].copy_from_slice(given);
+        id
+    });
+    if let Some(id) = id {
+        claims = claims.with_id(TokenId::new(id));
+    }
+    let mut audience = None;
+    if flags & FLAG_AUDIENCE != 0 {
+        let named = input.piece();
+        let Ok(with) = claims.clone().with_audience(named) else {
+            return;
+        };
+        claims = with;
+        audience = Some(named);
+    }
     let token = issue(&key_sets()[at], &claims);
     let mut body = vec![VERSION];
     body.extend_from_slice(&KEYS[at].0.to_be_bytes());
-    body.push(flags & (FLAG_TENANT | FLAG_NOT_BEFORE));
+    body.push(flags & FLAGS);
     body.extend_from_slice(&expires.to_be_bytes());
     if let Some(not_before) = not_before {
         body.extend_from_slice(&not_before.to_be_bytes());
+    }
+    if let Some(issued_at) = issued_at {
+        body.extend_from_slice(&issued_at.to_be_bytes());
+    }
+    if let Some(id) = id {
+        body.extend_from_slice(&id);
     }
     body.push(principal.len() as u8);
     body.extend_from_slice(principal);
     if let Some(tenant) = tenant {
         body.push(tenant.len() as u8);
         body.extend_from_slice(tenant);
+    }
+    if let Some(audience) = audience {
+        body.push(audience.len() as u8);
+        body.extend_from_slice(audience);
     }
     assert_eq!(
         token.as_bytes(),
@@ -169,6 +210,21 @@ fn check(token: &[u8], wall: u64) -> bool {
                 read.not_before.map(Timestamp),
                 "the not-before time of {shown:?}"
             );
+            assert_eq!(
+                claims.issued_at(),
+                read.issued_at.map(Timestamp),
+                "the issue time of {shown:?}"
+            );
+            assert_eq!(
+                claims.id().map(|id| *id.as_bytes()),
+                read.id,
+                "the id of {shown:?}"
+            );
+            assert_eq!(
+                claims.audience(),
+                read.audience.as_deref(),
+                "the audience of {shown:?}"
+            );
             let at = KEYS
                 .iter()
                 .position(|&(id, _)| id == read.key)
@@ -198,11 +254,16 @@ struct Read {
     tenant: Option<Vec<u8>>,
     expires: u64,
     not_before: Option<u64>,
+    issued_at: Option<u64>,
+    id: Option<[u8; TOKEN_ID_LEN]>,
+    audience: Option<Vec<u8>>,
 }
 
 /// What verifying `token` at `wall` should give, in the order the token
 /// module documents: the length of the text, its base64url, the version and
-/// key id, the signature, the body, then the times.
+/// key id, the signature, the body, then the times: the expiry, the
+/// not-before time and the issue time. The audience and the id are read,
+/// not judged.
 fn model(token: &[u8], wall: u64) -> Result<Read, TokenError> {
     if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len()) {
         return Err(TokenError::Malformed);
@@ -229,6 +290,9 @@ fn model(token: &[u8], wall: u64) -> Result<Read, TokenError> {
     }
     if read.not_before.is_some_and(|not_before| wall < not_before) {
         return Err(TokenError::NotYetValid);
+    }
+    if read.issued_at.is_some_and(|issued_at| wall < issued_at) {
+        return Err(TokenError::IssuedLater);
     }
     Ok(read)
 }
@@ -261,18 +325,34 @@ impl<'a> Rest<'a> {
 /// the format does not name, and nothing after.
 fn parse(key: u32, body: &[u8]) -> Option<Read> {
     let flags = body[5];
-    if flags & !(FLAG_TENANT | FLAG_NOT_BEFORE) != 0 {
+    if flags & !FLAGS != 0 {
         return None;
     }
+    let has = |flag: u8| flags & flag != 0;
     let mut rest = Rest(&body[6..]);
     let expires = rest.u64()?;
-    let not_before = if flags & FLAG_NOT_BEFORE != 0 {
+    let not_before = if has(FLAG_NOT_BEFORE) {
         Some(rest.u64()?)
     } else {
         None
     };
+    let issued_at = if has(FLAG_ISSUED_AT) {
+        Some(rest.u64()?)
+    } else {
+        None
+    };
+    let id = if has(FLAG_ID) {
+        Some(rest.take(TOKEN_ID_LEN)?.try_into().ok()?)
+    } else {
+        None
+    };
     let principal = rest.text()?;
-    let tenant = if flags & FLAG_TENANT != 0 {
+    let tenant = if has(FLAG_TENANT) {
+        Some(rest.text()?)
+    } else {
+        None
+    };
+    let audience = if has(FLAG_AUDIENCE) {
         Some(rest.text()?)
     } else {
         None
@@ -286,6 +366,9 @@ fn parse(key: u32, body: &[u8]) -> Option<Read> {
         tenant,
         expires,
         not_before,
+        issued_at,
+        id,
+        audience,
     })
 }
 
@@ -362,8 +445,9 @@ fn signed(secret: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 /// The seeds: tokens of each shape, checked before, within and after their
-/// times; signed bodies one detail away from sound; and texts that are not
-/// base64url.
+/// times; signed bodies one detail away from sound; texts that are not
+/// base64url; and tokens with every claim, checked before, within and after
+/// their times.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     let claims = |at: u8, flags: u8, wall: u64| {
@@ -375,6 +459,15 @@ pub fn seeds() -> Vec<Vec<u8>> {
         }
         if flags & FLAG_TENANT != 0 {
             script.piece(b"acme");
+        }
+        if flags & FLAG_ISSUED_AT != 0 {
+            script.u64(1_200);
+        }
+        if flags & FLAG_ID != 0 {
+            script.raw(b"sixteen byte id!");
+        }
+        if flags & FLAG_AUDIENCE != 0 {
+            script.piece(b"mail.example");
         }
         // The character changed, and by how much.
         script.byte(40).byte(5);
@@ -396,7 +489,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let bodies = [
         body(1, 0, b"\x05alice"),
         body(7, 3, b"\0\0\0\0\0\0\x03\xe8\x05alice\x04acme"),
-        body(1, 4, b"\x05alice"),
+        body(1, 32, b"\x05alice"),
         body(1, 0, b"\0\0"),
         body(1, 0, b"\x05alice!"),
         body(1, 1, b"\x05alice"),
@@ -416,7 +509,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
         }
     }
     let good = signed(KEYS[0].1, &bodies[0]);
-    let mut texts = vec![good.clone(), good[..63].to_vec(), vec![b'A'; 756]];
+    let mut texts = vec![
+        good.clone(),
+        good[..63].to_vec(),
+        vec![b'A'; MAX_TOKEN_LEN + 1],
+    ];
     let mut padded = good.clone();
     padded.push(b'=');
     texts.push(padded);
@@ -425,6 +522,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
     texts.push(plus);
     for text in texts {
         seeds.push(Script::new().byte(0).u64(1_500).raw(&text).build());
+    }
+    for wall in [999, 1_100, 1_200, 1_999, 2_000] {
+        for flags in [FLAG_ISSUED_AT | FLAG_ID | FLAG_AUDIENCE, FLAGS] {
+            seeds.push(claims(1, flags, wall));
+        }
     }
     seeds
 }
@@ -479,6 +581,41 @@ mod tests {
         }
     }
 
+    /// A token with every claim reads back whole, here as in the crate, and
+    /// both refuse it before its issue time, its not-before time and from
+    /// its expiry on, each for that reason.
+    #[test]
+    fn a_token_with_every_claim_reads_back_whole() {
+        let claims = Claims::new(&b"alice"[..], Timestamp(2_000))
+            .and_then(|claims| claims.with_tenant(&b"acme"[..]))
+            .and_then(|claims| claims.with_audience(&b"mail.example"[..]))
+            .expect("claims within their lengths")
+            .with_not_before(Timestamp(1_000))
+            .with_issued_at(Timestamp(1_200))
+            .with_id(TokenId::new(*b"sixteen byte id!"));
+        let token = issue(&key_sets()[0], &claims);
+        for (wall, expected) in [
+            (999, Err(TokenError::NotYetValid)),
+            (1_100, Err(TokenError::IssuedLater)),
+            (1_200, Ok(())),
+            (1_999, Ok(())),
+            (2_000, Err(TokenError::Expired)),
+        ] {
+            let read = model(token.as_bytes(), wall);
+            assert_eq!(
+                read.as_ref().map(|_| ()).map_err(|e| *e),
+                expected,
+                "at {wall}"
+            );
+            assert_eq!(check(token.as_bytes(), wall), expected.is_ok());
+            if let Ok(read) = read {
+                assert_eq!(read.issued_at, Some(1_200));
+                assert_eq!(read.id.as_ref(), Some(b"sixteen byte id!"));
+                assert_eq!(read.audience.as_deref(), Some(&b"mail.example"[..]));
+            }
+        }
+    }
+
     /// The base64url here is RFC 4648's: its test vectors, with the padding
     /// left off, and one text for each string.
     #[test]
@@ -508,6 +645,7 @@ mod tests {
         assert_eq!(MIN_TOKEN_LEN, zr_auth::token::MIN_TOKEN_LEN);
         assert_eq!(MAX_TOKEN_LEN, zr_auth::token::MAX_TOKEN_LEN);
         assert_eq!(TAG_LEN, zr_auth::token::TAG_LEN);
+        assert_eq!(TOKEN_ID_LEN, zr_auth::token::TOKEN_ID_LEN);
         assert_eq!(VERSION, zr_auth::token::VERSION);
     }
 }
