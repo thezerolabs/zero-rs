@@ -22,7 +22,10 @@ use zr_io::Dir;
 
 use crate::block::Op;
 use crate::cache::BlockCache;
-use crate::erase::{self, EraseAction, KeyRange};
+use crate::erase::{self, EraseAction, KeyRange, RunKeyInput};
+
+/// A single live `(key, value)` row returned by a run-list scan.
+pub type ScanRow = (Vec<u8>, Vec<u8>);
 use crate::footer::{Counts, Footer, TableRange};
 use crate::format::{BOUNDARY_MAX, COUNTER_LANES_MAX, FileId, FormatError, Settings, table_of};
 use crate::index::IndexBlock;
@@ -97,7 +100,7 @@ fn hints_from_dir(footer: &Footer) -> Vec<CutHint> {
         return Vec::new();
     }
     let step = n.div_ceil(MAX_CUT_HINTS);
-    let mut out = Vec::with_capacity(n.min(MAX_CUT_HINTS));
+    let mut out: Vec<CutHint> = Vec::with_capacity(n.min(MAX_CUT_HINTS));
     let mut cum_blocks = 0u64;
     for (i, d) in footer.index.iter().enumerate() {
         cum_blocks += u64::from(d.entries);
@@ -320,6 +323,10 @@ impl RunGroup {
     /// Builds a run sorted by `first_key`.
     pub fn new(mut files: Vec<FileMeta>, appended_table: Option<u16>) -> RunGroup {
         files.sort_by(|a, b| a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id)));
+        debug_assert!(
+            files.windows(2).all(|w| !w[0].overlaps_file(&w[1])),
+            "RunGroup files must be strictly disjoint"
+        );
         RunGroup {
             files,
             appended_table,
@@ -649,7 +656,7 @@ impl RunList {
         settings: &Settings,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RunError> {
+    ) -> Result<Vec<ScanRow>, RunError> {
         if let Some(hi) = to
             && from >= hi
         {
@@ -808,7 +815,6 @@ impl RunList {
         let mut range_idx = vec![0usize; sources.len()];
         let mut out = Vec::new();
         let mut same_key: Vec<HeapItem> = Vec::new();
-        let mut run_inputs: Vec<(Option<(Op, &[u8])>, bool)> = Vec::new();
 
         while let Some(first) = heap.pop() {
             let key = first.key.clone();
@@ -821,7 +827,7 @@ impl RunList {
             let lanes = table_of(&key)
                 .and_then(|t| settings.table(t))
                 .map_or(0, |t| usize::from(t.kind));
-            run_inputs.clear();
+            let mut run_inputs: Vec<RunKeyInput<'_>> = Vec::with_capacity(same_key.len() + 2);
             let mut sk = 0usize;
             for (rank, src) in sources.iter().enumerate() {
                 let pt = if sk < same_key.len() && same_key[sk].rank == rank {
@@ -842,6 +848,7 @@ impl RunList {
                 }
             }
             let (resolved, _) = erase::resolve_key(lanes, true, false, &run_inputs);
+            drop(run_inputs);
             if let Some((Op::Put | Op::Add, val)) = resolved {
                 out.push((key, val));
             }
@@ -868,7 +875,7 @@ impl RunList {
         settings: &Settings,
         from: &[u8],
         to: Option<&[u8]>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RunError> {
+    ) -> Result<Vec<ScanRow>, RunError> {
         let mut rows = self.scan_forward(source, settings, from, to)?;
         rows.reverse();
         Ok(rows)
@@ -1121,7 +1128,6 @@ struct PendingCut {
 struct InflightCut {
     target: FileMeta,
     level: u8,
-    merge_owner: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1289,7 +1295,7 @@ impl Levels {
 
         // Level 0: each file is its own flushed run, newest id first.
         let mut l0: Vec<FileMeta> = matched.iter().filter(|f| f.level == 0).cloned().collect();
-        l0.sort_by(|a, b| b.id.cmp(&a.id));
+        l0.sort_by_key(|a| std::cmp::Reverse(a.id));
         for f in l0 {
             let g = RunGroup::single(f, None);
             levels[0].push(LevelSlot::Run(g.clone()));
@@ -2054,29 +2060,34 @@ impl Levels {
         emitted
     }
 
+    fn is_merge_final_scheduled(&self, merge_id: u64) -> bool {
+        self.logical_merges
+            .iter()
+            .any(|m| m.id == merge_id && m.final_scheduled)
+    }
+
     fn can_plan_boundary(&self, entry: &BoundaryEntry) -> bool {
         let has_ranges = entry.flushed.as_ref().is_some_and(|f| !f.ranges.is_empty());
 
         // If this boundary carries range deletions, wait for all already-scheduled pieces so we
         // know exact file ids to drop or cut with zero timing divergence.
-        if has_ranges
-            && (!self.inflight_cuts.is_empty()
-                || !self.uninstalled_pieces.is_empty()
-                || self.has_any_pending_logical_run())
-        {
+        if has_ranges && (!self.inflight_cuts.is_empty() || !self.uninstalled_pieces.is_empty()) {
             return false;
         }
 
-        // Wait for any pending merge targeting the last level (its exact output changes `V`).
+        // Wait for any finalized merge targeting the last level whose pieces are still installing
+        // (its exact realized output changes `V`). Open merges still scheduling pieces across
+        // boundaries must never block boundary planning.
         if self.logical_levels[usize::from(self.last_level)]
             .iter()
             .any(|r| {
                 matches!(
                     r,
                     LogicalRun::Pending {
+                        merge_id,
                         dst_is_last: true,
                         ..
-                    }
+                    } if self.is_merge_final_scheduled(*merge_id)
                 )
             })
         {
@@ -2111,11 +2122,12 @@ impl Levels {
                         Some(tid) => *app_counts.entry(tid).or_default() += 1,
                     },
                     LogicalRun::Pending {
+                        merge_id,
                         upper_bound_bytes,
                         appended_tables,
                         has_normal,
                         ..
-                    } => {
+                    } if self.is_merge_final_scheduled(*merge_id) => {
                         has_pending = true;
                         if *has_normal {
                             normal_upper = normal_upper.saturating_add(*upper_bound_bytes);
@@ -2124,6 +2136,7 @@ impl Levels {
                             *app_counts.entry(tid).or_default() += 1;
                         }
                     }
+                    LogicalRun::Pending { .. } => {}
                 }
             }
             if has_pending {
@@ -2136,12 +2149,6 @@ impl Levels {
             }
         }
         true
-    }
-
-    fn has_any_pending_logical_run(&self) -> bool {
-        self.logical_levels
-            .iter()
-            .any(|lvl| lvl.iter().any(|r| matches!(r, LogicalRun::Pending { .. })))
     }
 
     fn last_level_normal_bytes(&self) -> u64 {
@@ -2274,10 +2281,7 @@ impl Levels {
 
         // 3. Emit range-deletion cut pieces first (up to MAX_PIECES_PER_BOUNDARY = 255), NOT
         //    throttled by the 16x flush budget so quiet checkpoints still finish erasures promptly.
-        while next_job <= MAX_PIECES_PER_BOUNDARY {
-            let Some(cut) = self.pending_cuts.pop_front() else {
-                break;
-            };
+        while let Some(cut) = self.pending_cuts.pop_front() {
             let id = Piece {
                 boundary,
                 job: next_job,
@@ -2299,7 +2303,6 @@ impl Levels {
                 InflightCut {
                     target: cut.target,
                     level: cut.level,
-                    merge_owner: cut.merge_owner,
                 },
             );
             self.uncompleted_pieces.insert(id, planned.clone());
@@ -2324,10 +2327,7 @@ impl Levels {
         let mut spent = 0u64;
         let mut merge_pieces_chosen = 0usize;
 
-        while next_job <= MAX_PIECES_PER_BOUNDARY {
-            let Some(m_idx) = self.next_open_merge_index() else {
-                break;
-            };
+        while let Some(m_idx) = self.next_open_merge_index() {
             let (
                 cut,
                 merge_id,
@@ -2707,9 +2707,10 @@ impl Levels {
                 matches!(
                     r,
                     LogicalRun::Pending {
+                        merge_id,
                         has_normal: true,
                         ..
-                    }
+                    } if self.is_merge_final_scheduled(*merge_id)
                 )
             });
             if has_pending_here {
@@ -3074,7 +3075,7 @@ fn pack_runs(mut files: Vec<FileMeta>, appended_table: Option<u16>) -> Vec<RunGr
     }
     // Newest files first by id; pack non-overlapping files into disjoint runs while keeping
     // chronological order between overlapping runs.
-    files.sort_by(|a, b| b.id.cmp(&a.id));
+    files.sort_by_key(|a| std::cmp::Reverse(a.id));
     let mut groups: Vec<Vec<FileMeta>> = Vec::new();
     for f in files {
         let mut placed = false;

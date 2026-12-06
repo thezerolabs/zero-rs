@@ -304,11 +304,16 @@ pub struct CutOutcome {
     pub entries_dropped: u64,
 }
 
+/// One run's contribution when resolving a single key: its optional point entry and whether a
+/// range deletion in that same run covers the key.
+pub(crate) type RunKeyInput<'a> = (Option<(Op, &'a [u8])>, bool);
+
 /// Rewrites `run` (read via `blocks`) into a single new file `out_id` at `level`, removing every
 /// point entry covered by `erased` and subtracting `erased` from `run`'s own range deletions.
 ///
 /// Streams data blocks one at a time via [`Run::cursor`]. Returns `built: None` when nothing
 /// survives.
+#[allow(clippy::too_many_arguments)]
 pub fn cut_run(
     run: &Run,
     blocks: &(impl Blocks + ?Sized),
@@ -395,7 +400,7 @@ pub(crate) fn resolve_key(
     lanes: usize,
     drop_tombstones: bool,
     covered_by_retained_range: bool,
-    runs: &[(Option<(Op, &[u8])>, bool)],
+    runs: &[RunKeyInput<'_>],
 ) -> (Option<(Op, Vec<u8>)>, u64) {
     let total_entries = runs.iter().filter(|(e, _)| e.is_some()).count() as u64;
     let mut acc: Option<[i128; 4]> = None;

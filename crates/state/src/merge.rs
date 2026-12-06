@@ -27,7 +27,10 @@ use zr_io::{Clock, Dir, File};
 
 use crate::block::Op;
 use crate::cache::BlockCache;
-use crate::erase::{self, KeyRange, RangeCursor};
+use crate::erase::{self, KeyRange, RangeCursor, RunKeyInput};
+
+type PinnedBlocks = Vec<(u32, Arc<[u8]>)>;
+type SchedRank = (bool, u64, u64, u32, Piece);
 use crate::format::{FileId, FormatError, INDEX_MAX, Parity, Settings, table_of};
 use crate::levels::{
     FileMeta, PieceKind, PieceOutput, PieceStats, PlannedPiece, RunGroup, RunSource,
@@ -37,7 +40,7 @@ use crate::listing::Piece;
 use crate::parity::{self, Layout};
 use crate::rule;
 use crate::run::{
-    Blocks, BuiltRun, FileBlocks, OwnedEntry, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter,
+    Blocks, FileBlocks, OwnedEntry, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter,
 };
 
 /// Chunk size used for write pacing (1 MiB).
@@ -833,10 +836,12 @@ struct PieceFileEmitter<'a, 's> {
     open: Option<(RunBuilder<'s>, u16)>,
     retained_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     next_range: usize,
+    moved_starts: Vec<Vec<u8>>,
+    next_moved: usize,
     adopted: &'a [FileMeta],
     writer: RunWriter,
     written: Vec<FileMeta>,
-    pending_pinned: HashMap<FileId, Vec<(u32, Arc<[u8]>)>>,
+    pending_pinned: HashMap<FileId, PinnedBlocks>,
     stats: PieceStats,
     opts: &'a MergeOptions<'a>,
 }
@@ -923,16 +928,62 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
         self.drain_checked()
     }
 
+    fn attach_ranges_before(&mut self, table: u16, limit: &[u8]) -> Result<(), RunError> {
+        while self.next_range < self.retained_ranges.len() {
+            let rt = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(u16::MAX);
+            if rt != table || self.retained_ranges[self.next_range].0.as_slice() >= limit {
+                break;
+            }
+            if self.open.is_none() {
+                self.open_new(table)?;
+            }
+            if self.retained_ranges[self.next_range].1.as_slice() <= limit {
+                let (s, e) = self.retained_ranges[self.next_range].clone();
+                self.open.as_mut().expect("opened").0.add_range(&s, &e)?;
+                self.next_range += 1;
+            } else {
+                let s = self.retained_ranges[self.next_range].0.clone();
+                self.open.as_mut().expect("opened").0.add_range(&s, limit)?;
+                self.retained_ranges[self.next_range].0 = limit.to_vec();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the current output file whenever a moved input file falls strictly between earlier
+    /// output items and `next_key`, so no written file's `[first_key, last_key]` span ever
+    /// straddles a moved file in the same [`RunGroup`].
+    fn flush_if_crossed_moved(&mut self, table: u16, next_key: &[u8]) -> Result<(), RunError> {
+        while self.next_moved < self.moved_starts.len()
+            && self.moved_starts[self.next_moved].as_slice() <= next_key
+        {
+            let cut_at = self.moved_starts[self.next_moved].clone();
+            if self.dst_level > 0 {
+                let cur_t = self.open.as_ref().map_or(table, |(_, t)| *t);
+                self.attach_ranges_before(cur_t, &cut_at)?;
+            }
+            if self.open.as_ref().is_some_and(|(b, _)| !b.is_empty()) {
+                self.flush_open(false)?;
+            }
+            self.next_moved += 1;
+        }
+        Ok(())
+    }
+
     fn attach_remaining_ranges_for_table(&mut self, table: u16) -> Result<(), RunError> {
         while self.next_range < self.retained_ranges.len() {
             let rt = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(u16::MAX);
             if rt != table {
                 break;
             }
-            let (s, e) = &self.retained_ranges[self.next_range];
-            if let Some((ref mut b, _)) = self.open {
-                b.add_range(s, e)?;
+            let s_key = self.retained_ranges[self.next_range].0.clone();
+            self.flush_if_crossed_moved(table, &s_key)?;
+            if self.open.is_none() {
+                self.open_new(table)?;
             }
+            let (s, e) = &self.retained_ranges[self.next_range];
+            self.open.as_mut().expect("opened").0.add_range(s, e)?;
             self.next_range += 1;
         }
         Ok(())
@@ -986,28 +1037,18 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
             }
         }
 
-        // 3. Cut within the same table at `cut_bytes` (splitting any range crossing `key`).
+        // 3. Never let a written file's span straddle an unwritten moved file.
+        self.flush_if_crossed_moved(table, key)?;
+
+        // 4. Cut within the same table at `cut_bytes` (logical key + value bytes, splitting any
+        //    retained range crossing `key`).
         if self.dst_level > 0
-            && let Some((ref mut b, _)) = self.open
-            && !b.is_empty()
-            && b.data_bytes() >= self.cut_bytes
+            && self
+                .open
+                .as_ref()
+                .is_some_and(|(b, _)| !b.is_empty() && b.logical_bytes() >= self.cut_bytes)
         {
-            while self.next_range < self.retained_ranges.len() {
-                let rt = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(u16::MAX);
-                if rt != table || self.retained_ranges[self.next_range].0.as_slice() >= key {
-                    break;
-                }
-                if self.retained_ranges[self.next_range].1.as_slice() <= key {
-                    let (s, e) = &self.retained_ranges[self.next_range];
-                    b.add_range(s, e)?;
-                    self.next_range += 1;
-                } else {
-                    let s = self.retained_ranges[self.next_range].0.clone();
-                    b.add_range(&s, key)?;
-                    self.retained_ranges[self.next_range].0 = key.to_vec();
-                    break;
-                }
-            }
+            self.attach_ranges_before(table, key)?;
             self.flush_open(false)?;
         }
 
@@ -1332,6 +1373,9 @@ fn execute_merge_piece(
         }
     }
 
+    let mut moved_starts: Vec<Vec<u8>> = moved.iter().map(|f| f.first_key.clone()).collect();
+    moved_starts.sort_unstable();
+
     let mut emitter = PieceFileEmitter {
         piece,
         dst_level,
@@ -1346,6 +1390,8 @@ fn execute_merge_piece(
         open: None,
         retained_ranges: retained_ranges.clone(),
         next_range: 0,
+        moved_starts,
+        next_moved: 0,
         adopted: &adopted,
         writer: RunWriter::new(dir.clone(), reads),
         written: Vec::new(),
@@ -1360,7 +1406,6 @@ fn execute_merge_piece(
     let mut retained_rc = RangeCursor::new(&retained_ranges);
     let mut erased_rc = RangeCursor::new(&erased_clean);
     let mut same_key: Vec<HeapItem> = Vec::with_capacity(streams.len());
-    let mut run_inputs: Vec<(Option<(Op, &[u8])>, bool)> = Vec::with_capacity(streams.len());
     let mut app_counts: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let mut total_entries_read = 0u64;
 
@@ -1389,7 +1434,7 @@ fn execute_merge_piece(
                 e.1 += n_seen;
             }
         } else {
-            run_inputs.clear();
+            let mut run_inputs: Vec<RunKeyInput<'_>> = Vec::with_capacity(same_key.len() + 2);
             let mut sk = 0usize;
             for (rank, s) in streams.iter_mut().enumerate() {
                 let pt = if sk < same_key.len() && same_key[sk].rank == rank {
@@ -1406,6 +1451,7 @@ fn execute_merge_piece(
             }
             let (resolved, cancelled) =
                 erase::resolve_key(lanes, drop_tombstones, covered_retained, &run_inputs);
+            drop(run_inputs);
             if is_appended {
                 let e = app_counts.entry(tid).or_default();
                 e.0 += n_seen;
@@ -1665,7 +1711,7 @@ impl DeviceScheduler {
         }
         let total_held = self.total_held_bytes();
         let rr = self.rr_cursor;
-        let mut best: Option<((bool, u64, u64, u32, Piece), (PartitionId, Piece))> = None;
+        let mut best: Option<(SchedRank, (PartitionId, Piece))> = None;
 
         for (&(part, pid), piece) in &self.queued {
             if !self.is_eligible(part, piece, total_held) {
@@ -1877,7 +1923,11 @@ impl MergePool {
                                 return;
                             }
                             if let Some((part, piece)) = st.scheduler.pop_next(now) {
-                                let Some(entry) = st.partitions.get(&part) else {
+                                let Some((dir, settings)) = st
+                                    .partitions
+                                    .get(&part)
+                                    .map(|e| (e.dir.clone(), e.settings.clone()))
+                                else {
                                     st.scheduler.mark_finished(part, piece.id);
                                     continue;
                                 };
@@ -1885,7 +1935,7 @@ impl MergePool {
                                 if st.busy > st.peak_busy {
                                     st.peak_busy = st.busy;
                                 }
-                                break (part, piece, entry.dir.clone(), entry.settings.clone());
+                                break (part, piece, dir, settings);
                             }
                             st = wake
                                 .wait_timeout(st, Duration::from_millis(5))
@@ -2134,12 +2184,13 @@ mod tests {
         assert!(h.begin(0));
         assert!(h.is_held(5_000_000_000));
         assert!(!h.is_held(10_000_000_000));
-        // Cannot re-enter inside the same 60 s window.
+        // Cannot re-enter inside the same 60 s window (at 60 s, [0, 10 s] is still in [0, 60 s]).
         assert!(!h.begin(20_000_000_000));
-        // After 60 s, budget renews.
-        assert!(h.begin(60_000_000_000));
-        assert!(h.is_held(65_000_000_000));
-        h.end(65_000_000_000);
-        assert_eq!(h.remaining_budget(65_000_000_000), 5_000_000_000);
+        assert!(!h.begin(60_000_000_000));
+        // At 70 s, [0, 10 s] has completely rolled out of [10 s, 70 s]; full 10 s budget renews.
+        assert!(h.begin(70_000_000_000));
+        assert!(h.is_held(75_000_000_000));
+        h.end(75_000_000_000);
+        assert_eq!(h.remaining_budget(75_000_000_000), 5_000_000_000);
     }
 }

@@ -209,10 +209,15 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
     }
     let catalogue: Vec<u16> = cat_set.into_iter().collect();
 
-    // Collect deterministic (key, delta_bytes) points strictly above `start`.
+    // Collect deterministic (key, delta_bytes) points strictly above `start`. Include each
+    // file's `first_key` with delta 0 so piece cuts land cleanly between disjoint files rather
+    // than clipping the inclusive `last_key` of the preceding file.
     let mut raw: Vec<(&[u8], u64)> = Vec::new();
     let mut residual_at_start: u64 = 0;
     for f in &active {
+        if start.is_none_or(|s| f.first_key.as_slice() > s) {
+            raw.push((f.first_key.as_slice(), 0));
+        }
         if f.cut_hints.is_empty() {
             if start.is_none_or(|s| f.last_key.as_slice() > s) {
                 raw.push((f.last_key.as_slice(), f.len));
@@ -286,9 +291,40 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
         Some((cut, estimate_files(bytes, file_cut, tc)))
     };
 
+    // A cut at `k` splits a file `f` if `f` has keys both strictly below `k` and at/above `k`.
+    // When `prev_key` would split a file that is completely disjoint from every peer (e.g. growing
+    // time-ordered runs), step back to the latest clean gap `prev_clean_key` so that file moves
+    // down unwritten instead of being sliced in half.
+    let crosses = |f: &&FileMeta, k: &[u8]| -> bool {
+        f.first_key.as_slice() < k
+            && (f.last_key.as_slice() > k || (!f.last_key_exclusive && f.last_key.as_slice() == k))
+    };
+    let is_clean_gap = |k: &[u8]| -> bool { !active.iter().any(|f| crosses(f, k)) };
+    let splits_disjoint_file = |k: &[u8]| -> bool {
+        active.iter().enumerate().any(|(i, f)| {
+            crosses(f, k)
+                && active
+                    .iter()
+                    .enumerate()
+                    .all(|(j, g)| i == j || !f.overlaps_file(g))
+        })
+    };
+
     let mut acc_bytes = residual_at_start;
     let mut prev_key: Option<&[u8]> = None;
     let mut prev_bytes: u64 = residual_at_start;
+    let mut prev_clean_key: Option<&[u8]> = None;
+    let mut prev_clean_bytes: u64 = residual_at_start;
+
+    let choose_prev = |pk: &[u8], pb: u64, pck: Option<&[u8]>, pcb: u64| {
+        if let Some(ck) = pck
+            && splits_disjoint_file(pk)
+        {
+            (ck.to_vec(), pcb)
+        } else {
+            (pk.to_vec(), pb)
+        }
+    };
 
     for (key, delta) in &points {
         let next_bytes = acc_bytes.saturating_add(*delta);
@@ -316,11 +352,12 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
                 }
             }
             if let Some(pk) = prev_key {
-                let tc = count_tables(&catalogue, start_table, Some(pk));
+                let (ck, cb) = choose_prev(pk, prev_bytes, prev_clean_key, prev_clean_bytes);
+                let tc = count_tables(&catalogue, start_table, Some(&ck));
                 return PieceCut {
-                    end: Some(pk.to_vec()),
-                    estimated_bytes: prev_bytes,
-                    estimated_files: estimate_files(prev_bytes, file_cut, tc),
+                    end: Some(ck),
+                    estimated_bytes: cb,
+                    estimated_files: estimate_files(cb, file_cut, tc),
                 };
             }
         }
@@ -328,20 +365,27 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
         if next_bytes > piece_bytes
             && let Some(pk) = prev_key
         {
-            let tc = count_tables(&catalogue, start_table, Some(pk));
+            let (ck, cb) = choose_prev(pk, prev_bytes, prev_clean_key, prev_clean_bytes);
+            let tc = count_tables(&catalogue, start_table, Some(&ck));
             return PieceCut {
-                end: Some(pk.to_vec()),
-                estimated_bytes: prev_bytes,
-                estimated_files: estimate_files(prev_bytes, file_cut, tc),
+                end: Some(ck),
+                estimated_bytes: cb,
+                estimated_files: estimate_files(cb, file_cut, tc),
             };
         }
 
         acc_bytes = next_bytes;
-        // Avoid setting a trailing cut equal to `max_last` when `max_last` is exclusive (nothing
-        // lies at or above it) or when `key == max_last` is the only remaining point.
-        if *key < max_last || (!max_excl && *key == max_last && acc_bytes > piece_bytes) {
+        // Avoid setting an empty leading cut (acc_bytes == 0) or a trailing cut equal to
+        // `max_last` when `max_last` is exclusive (nothing lies at or above it).
+        if acc_bytes > 0
+            && (*key < max_last || (!max_excl && *key == max_last && acc_bytes > piece_bytes))
+        {
             prev_key = Some(*key);
             prev_bytes = acc_bytes;
+            if is_clean_gap(key) {
+                prev_clean_key = Some(*key);
+                prev_clean_bytes = acc_bytes;
+            }
         }
     }
 
@@ -480,8 +524,10 @@ mod tests {
 
     #[test]
     fn cut_next_piece_respects_4000_table_catalogue_limit() {
-        let mut settings = Settings::default();
-        settings.tables = (1..=5_000).map(TableSettings::records).collect();
+        let settings = Settings {
+            tables: (1..=5_000).map(TableSettings::records).collect(),
+            ..Settings::default()
+        };
         let f = dummy_file(1, key(1, 0), key(5_000, 0), 1024 * 1024, Vec::new());
         let cut1 = cut_next_piece(&[&f], None, &settings);
         let end1 = cut1.end.expect("5000 tables must split");
