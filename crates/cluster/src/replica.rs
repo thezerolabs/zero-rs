@@ -1875,13 +1875,14 @@ impl Replica {
     /// request for a snapshot keeps the log again for an election timeout,
     /// though the slot's clock of progress runs on.
     ///
-    /// A request for a snapshot at its length, which this replica knows
-    /// from the first chunk it read for the peer, is what the peer sends
-    /// while it installs the snapshot: it asks for nothing new, and yet a
-    /// live slot takes each as progress, since the install moves on where no
-    /// request shows it. Once the peer has asked for that snapshot below its
-    /// length again, its install having failed, none of its requests for
-    /// that snapshot is progress any more: it may still make a newer one's.
+    /// A request for a snapshot past its length, which this replica knows
+    /// from the first chunk it read for the peer, names its length: only
+    /// bytes not asked for before are progress, and there are none past the
+    /// end. So the requests at the length that a peer sends while it
+    /// installs the snapshot are progress once, at the first: an install
+    /// moves no request on, and a hold kept for one gives way, counted, a
+    /// hold timeout after that first request, where the room for a peer is
+    /// 0 as elsewhere.
     fn hold_for(&mut self, now: Nanos, peer: u16, pos: u64, ask: Ask, mark: (u64, u64)) {
         let j = peer as usize;
         if peer == self.cfg.replica || j >= self.slots.len() {
@@ -1900,17 +1901,13 @@ impl Replica {
             Slot::GaveWay { marks, .. } => (None, marks, None),
         };
         let mut mark = mark;
-        let (mut installs, mut again) = (false, false);
         if ask == Ask::Snapshot
             && let Some(Some((lsn, total))) = self.snap_sent.get(j).copied()
             && lsn == mark.0
         {
             mark.1 = mark.1.min(total);
-            installs = mark.1 == total;
-            again = !installs && marks[k].is_some_and(|m| m.0 == lsn && m.1 >= total);
         }
-        let progress = marks[k].is_none_or(|m| mark > m)
-            || (installs && live.is_some() && marks[k] == Some(mark));
+        let progress = marks[k].is_none_or(|m| mark > m);
         let snapshot = if ask == Ask::Snapshot {
             Some(now)
         } else {
@@ -1923,11 +1920,7 @@ impl Replica {
             return;
         }
         let sets = ask == Ask::Batch && self.cfg.catch_up_room_in_force() > 0;
-        marks[k] = if again {
-            Some((mark.0, u64::MAX))
-        } else {
-            marks[k].max(Some(mark))
-        };
+        marks[k] = marks[k].max(Some(mark));
         self.slots[j] = match (self.slots[j], live) {
             (Slot::GaveWay { .. }, _) if !progress => Slot::GaveWay { heard: now, marks },
             (_, Some((need, moved))) => Slot::Live {
@@ -4484,11 +4477,14 @@ impl Replica {
             return;
         };
         if t.installing {
-            // The store syncs and checks the whole file, which can take
-            // longer than the source keeps its log for a silent peer: the
-            // source is asked at the snapshot's length each request timeout,
-            // which keeps its log after the base and reads nothing. Its
-            // answers, if any, are not taken while the install runs.
+            // The store syncs and checks the whole file. Meanwhile the
+            // source is asked at the snapshot's length each request
+            // timeout, for which it reads nothing: the peer is heard, and
+            // the source keeps its log after the base until a hold timeout
+            // after the first such request, when the hold gives way,
+            // counted, rather than ending unseen as for a silent peer. Only
+            // bytes not asked for before keep a hold longer. Its answers,
+            // if any, are not taken while the install runs.
             if let Some(id) = t.id
                 && t.asked.is_none_or(|(_, at)| now >= at + timeout)
             {

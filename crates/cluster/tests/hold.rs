@@ -1041,64 +1041,129 @@ fn reads_a_snapshot(g: &Group, i: usize) -> bool {
         .any(|op| matches!(op, DiskOp::SnapRead { .. }))
 }
 
+/// Peer `b` asks replica `p` for its snapshot at `at`, of `len` bytes, a
+/// window of `window` bytes at a time, and the replica reads each window
+/// for it. Then, as the peer does while it installs the snapshot, it asks
+/// at the snapshot's length, and again every `every` milliseconds: the
+/// replica reads nothing for those, and keeps its log after the snapshot's
+/// base until a hold timeout after the first of them. They name nothing
+/// new, as an install moves no request on: then the hold gives way,
+/// counted, though the peer asked again just before, and the log is
+/// released past the base.
+fn installs_for_longer_than_a_hold_timeout(
+    g: &mut Group,
+    p: usize,
+    b: usize,
+    at: u64,
+    len: u64,
+    window: u64,
+    every: usize,
+) {
+    let from = |offset: u64| Body::SnapRequest {
+        snap_lsn: at,
+        offset,
+    };
+    let mut offset = 0;
+    while offset < len {
+        ask(g, p, b, from(offset));
+        assert!(reads_a_snapshot(g, p));
+        g.exchange();
+        offset += window;
+    }
+    assert_eq!(hold(g, p, b), Some(at));
+    ask(g, p, b, from(len));
+    assert!(
+        !reads_a_snapshot(g, p),
+        "it read for a request at the length"
+    );
+    let first = g.now;
+    while g.now + (every as u64 + 100) * MS < first + HOLD {
+        g.run(every);
+        ask(g, p, b, from(len));
+        assert!(
+            !reads_a_snapshot(g, p),
+            "it read for a request at the length"
+        );
+        let since = (g.now - first) / MS;
+        assert_eq!(
+            release(g, p),
+            at,
+            "{since} ms after the first request at the length, the log was released past the snapshot"
+        );
+        assert_eq!(hold(g, p, b), Some(at));
+    }
+    g.run(((first + HOLD - g.now) / MS) as usize + 1);
+    ask(g, p, b, from(len));
+    assert!(
+        release(g, p) > at,
+        "requests at the snapshot's length kept the log past a hold timeout after the first"
+    );
+    assert_eq!(hold(g, p, b), None);
+    assert_eq!(yielded(g, p), 1);
+}
+
 #[test]
-fn a_request_at_a_snapshots_total_keeps_the_hold_while_its_peer_installs_and_no_longer_once_the_peer_has_asked_for_that_snapshot_below_its_total_again()
+fn requests_at_a_snapshots_length_while_its_peer_installs_read_nothing_and_keep_the_hold_until_a_hold_timeout_after_the_first()
  {
     let (mut g, p, _, b) = with_a_peer_away(222, chunks_of_64, 40);
     let at = g.replica(p).head().0 - 20;
     g.nodes[p].store.save_snapshot(at, &[0x5a; 2_000]);
     g.call(p, |r, _, _| r.snapshot_saved(Lsn(at)));
-    let from = |offset: u64| Body::SnapRequest {
-        snap_lsn: at,
-        offset,
-    };
-    // The peer takes the snapshot a window of four chunks at a time, and
-    // the replica reads each window for it.
-    for k in 0..8 {
-        ask(&mut g, p, b, from(k * 4 * 64));
-        assert!(reads_a_snapshot(&g, p));
-        g.exchange();
-    }
-    assert_eq!(hold(&g, p, b), Some(at));
-    // While the peer installs it, it asks at the total once a second, for
-    // two hold timeouts and more: the replica reads nothing for it, and keeps
-    // its log after the snapshot's base.
+    // Windows of four chunks of 64 bytes; requests at the length once a
+    // second.
+    installs_for_longer_than_a_hold_timeout(&mut g, p, b, at, 2_000, 4 * 64, 1_000);
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_requests_at_a_snapshots_length_while_its_peer_installs_keep_the_log_until_a_hold_timeout_after_the_first()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(231, eight_and_two, 2);
+    assert_eq!(g.config(p).catch_up_room_in_force(), 0);
+    // The primary's log starts at a snapshot of 1,000 bytes, and three
+    // batches follow it.
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    // Windows of four chunks of 16 bytes; requests at the length every
+    // 400 ms, within an election timeout of the last, so the log is kept
+    // while a pipeline fits until the hold gives way.
+    installs_for_longer_than_a_hold_timeout(&mut g, p, b, at, 1_000, 4 * 16, 400);
+}
+
+#[test]
+fn where_the_room_for_a_peer_is_zero_a_peer_whose_requests_for_its_snapshot_move_on_keeps_the_log_after_its_base_past_a_hold_timeout()
+ {
+    let (mut g, p, _, b) = with_a_peer_away(230, eight_and_two, 2);
+    assert_eq!(g.config(p).catch_up_room_in_force(), 0);
+    // The primary's log starts at a snapshot of 1,000 bytes, and three
+    // batches follow it.
+    let at = g.replica(p).head().0;
+    release_to(&mut g, p, at);
+    g.commit_batches(3);
+    // Every 400 ms, within an election timeout of the last, the peer asks
+    // for the snapshot a chunk of 16 bytes further on, for two hold
+    // timeouts: each request names bytes not asked for before, and the log
+    // is kept after the snapshot's base all along.
     let start = g.now;
-    let mut last = g.now;
+    let mut k = 0;
     while g.now < start + 2 * HOLD {
-        g.run(1_000);
-        ask(&mut g, p, b, from(2_000));
-        assert!(
-            !reads_a_snapshot(&g, p),
-            "it read for a request at the total"
-        );
-        last = g.now;
+        let body = Body::SnapRequest {
+            snap_lsn: at,
+            offset: k * 16,
+        };
+        ask(&mut g, p, b, body);
+        k += 1;
         let since = (g.now - start) / MS;
         assert_eq!(
             release(&mut g, p),
             at,
-            "{since} ms into the install, the log was released past the snapshot"
+            "{since} ms after the first request, the log was released past the snapshot"
         );
+        assert_eq!(hold(&g, p, b), Some(at));
+        g.run(400);
     }
-    // The install failed, and the peer asks for the snapshot from its start
-    // again. Its requests at the total after that are not progress: a hold
-    // timeout after its last request at the total before it, the hold gives
-    // way, counted.
-    ask(&mut g, p, b, from(0));
-    assert!(reads_a_snapshot(&g, p));
-    g.exchange();
-    while g.now + 1_000 * MS < last + HOLD {
-        g.run(1_000);
-        ask(&mut g, p, b, from(2_000));
-        assert_eq!(release(&mut g, p), at);
-    }
-    g.run(((last + HOLD - g.now) / MS) as usize + 1);
-    ask(&mut g, p, b, from(2_000));
-    assert!(
-        release(&mut g, p) > at,
-        "the log is kept by requests at the total of a snapshot its peer asked for again from the start"
-    );
-    assert_eq!(yielded(&g, p), 1);
+    assert!(k * 16 < 1_000, "the requests reached the snapshot's end");
+    assert_eq!(yielded(&g, p), 0);
 }
 
 /// How many of the messages recorded replica `from` sent replica `to` that
@@ -1252,11 +1317,12 @@ fn a_released_from_another_peer_starts_its_snapshot_when_the_source_answers_with
 }
 
 #[test]
-fn a_source_keeps_its_log_for_a_backup_that_takes_long_to_install() {
+fn a_source_keeps_its_log_for_a_backup_that_installs_until_a_hold_timeout_after_it_asked_at_the_snapshots_length_and_then_gives_way_counted()
+ {
     let (mut g, p, s, b) = with_a_peer_away(224, chunks_of_64, 20);
     // The replicas that are up save a snapshot at their head and release
     // their logs behind it: the backup that comes back can only take a
-    // snapshot. Its store's install takes longer than two hold timeouts.
+    // snapshot. Its store's install takes longer than a hold timeout.
     let at = g.replica(p).head().0;
     for i in [p, s] {
         release_to(&mut g, i, at);
@@ -1279,14 +1345,19 @@ fn a_source_keeps_its_log_for_a_backup_that_takes_long_to_install() {
         .find(|&i| hold(&g, i, b) == Some(at))
         .expect("a replica keeps its log after the snapshot for the backup");
     // A batch is committed each second, and the replicas that are up each
-    // save a snapshot at their head and release their logs behind it: the
-    // source keeps its log after the snapshot the backup installs.
+    // save a snapshot at their head and release their logs behind it. The
+    // backup asks its source at the snapshot's length each request timeout
+    // from the time its install begins: the source keeps its log after the
+    // snapshot for a hold timeout after the first of those requests.
     let start = g.now;
-    while g.now < start + 2 * HOLD {
+    let step = |g: &mut Group| {
         g.run(1_000);
         g.commit_batches(1);
         let head = g.replica(p).head().0;
-        snapshot_and_release(&mut g, &[p, s], head, 1_000);
+        snapshot_and_release(g, &[p, s], head, 1_000);
+    };
+    while g.now + 1_500 * MS < start + HOLD {
+        step(&mut g);
         let since = (g.now - start) / MS;
         assert_eq!(
             g.replica(source).base().0,
@@ -1295,16 +1366,29 @@ fn a_source_keeps_its_log_for_a_backup_that_takes_long_to_install() {
         );
         assert_eq!(hold(&g, source, b), Some(at));
     }
-    // The install completes, and the backup catches up through it: one
-    // install, no transfer begun again, no hold given way.
+    // Those requests name nothing new, as an install moves no request on:
+    // a hold timeout after the first, the hold gives way, counted, though
+    // the backup still asks, and the source releases its log past the
+    // snapshot.
+    while g.now < start + HOLD + 1_500 * MS {
+        step(&mut g);
+    }
+    assert!(
+        g.replica(source).base().0 > at,
+        "the source kept its log for an install a hold timeout after its first request at the snapshot's length"
+    );
+    assert_eq!(hold(&g, source, b), None);
+    assert_eq!(yielded(&g, source), 1);
+    // The install completes. What follows the snapshot is released, and
+    // the backup catches up through a newer snapshot.
     g.nodes[b].store.install_waits = false;
     assert!(
-        g.run_until(10_000, |g| g.settled()),
+        g.run_until(20_000, |g| g.settled()),
         "the backup did not catch up"
     );
-    assert_eq!(g.nodes[b].installed, vec![Lsn(at)]);
-    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
-    assert_eq!(yielded(&g, source), 0);
+    let installed = &g.nodes[b].installed;
+    assert_eq!(installed.first(), Some(&Lsn(at)), "installed {installed:?}");
+    assert!(installed.len() >= 2, "installed {installed:?}");
 }
 
 #[test]
