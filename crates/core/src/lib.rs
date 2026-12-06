@@ -19,7 +19,10 @@ mod store;
 
 pub use app::{App, ApplyCtx, DecideCtx, Hooks, QueryCtx, Timer, TimerOps};
 pub use error::{CodecError, LogError, Refusal, RefusalCode, RefusalRow, SinkError, StoreError};
-pub use ids::{IdemKey, Lsn, Nanos, PartitionId, Position, Timestamp, hash64, partition_of};
+pub use ids::{
+    IdemKey, Lsn, Nanos, PartitionId, Position, RoutingSeed, Timestamp, hash64, partition_of,
+    siphash13, siphash24_128,
+};
 pub use log::{Log, LogHalt, LogReader, Promise, Records, Release};
 pub use placement::NodeId;
 pub use scrub::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
