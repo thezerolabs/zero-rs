@@ -192,7 +192,7 @@ impl ViewHold {
             .history
             .iter()
             .map(|&(s, e)| e.saturating_sub(s.max(cutoff)))
-            .sum();
+            .fold(0u64, u64::saturating_add);
         if let Some(since) = self.active_since {
             total = total.saturating_add(now.saturating_sub(since.max(cutoff)));
         }
@@ -240,7 +240,7 @@ impl ViewHold {
                 .history
                 .iter()
                 .map(|&(s, e)| e.saturating_sub(s.max(cutoff)))
-                .sum();
+                .fold(0u64, u64::saturating_add);
             let rem = VIEW_HOLD_MAX_NS.saturating_sub(prior);
             let expiry = since.saturating_add(rem).min(now);
             if expiry > since {
@@ -453,6 +453,9 @@ pub enum Adoption {
     Complete(Vec<FileMeta>),
 }
 
+/// Hard upper bound on a single run file loaded into memory during crash prefix adoption (512 MiB).
+const MAX_ADOPT_FILE_BYTES: u64 = 512 << 20;
+
 /// Inspects `dir` for whole files `FileId(piece.boundary, piece.job, 0), 1, ...` whose frame,
 /// parity, trailer, and footer match `expected_level`, `expected_inputs` (sorted ascending), and
 /// `range`.
@@ -466,6 +469,11 @@ pub fn inspect_adoption(
     reads: Reads,
 ) -> Result<Adoption, RunError> {
     let bs = settings.block_size as usize;
+    let base = settings.table_bytes.max(settings.piece_bytes);
+    let max_len = base
+        .saturating_add(base / 4)
+        .saturating_add(64 << 20)
+        .min(MAX_ADOPT_FILE_BYTES);
     let mut adopted: Vec<FileMeta> = Vec::new();
     let mut prev_last: Option<(Vec<u8>, bool)> = None;
 
@@ -481,11 +489,17 @@ pub fn inspect_adoption(
         let Ok(len) = file.len() else {
             break;
         };
+        if len > max_len {
+            break;
+        }
+        let Ok(len_usize) = usize::try_from(len) else {
+            break;
+        };
         let Ok(layout) = Layout::for_file(len, bs, settings.parity) else {
             break;
         };
         // Read whole file and check frames, parity, and trailer before trusting it.
-        let mut image = vec![0u8; len as usize];
+        let mut image = vec![0u8; len_usize];
         if crate::run::read_exact(&*file, 0, &mut image, reads).is_err() {
             break;
         }
@@ -640,21 +654,33 @@ impl OpenFileCursor {
                 let key = crate::block::large_key(&self.block_buf)?;
                 let vlen = crate::block::get32(&self.block_buf, crate::block::HEADER + 3) as usize;
                 let n = crate::block::large_blocks(bs, key.len(), vlen);
-                if self.slot as usize + n > footer.data_blocks as usize {
+                let end_slot = usize::try_from(self.slot)
+                    .ok()
+                    .and_then(|s| s.checked_add(n));
+                if end_slot.is_none_or(|e| e > footer.data_blocks as usize) {
                     return Err(FormatError::Damaged {
                         what: "a large entry",
                         why: "its blocks run past the file's data",
                     }
                     .into());
                 }
-                let mut all = vec![0u8; n * bs];
+                let Some(total_bytes) = n.checked_mul(bs) else {
+                    return Err(FormatError::Damaged {
+                        what: "a large entry",
+                        why: "its blocks run past the file's data",
+                    }
+                    .into());
+                };
+                let mut all = vec![0u8; total_bytes];
                 all[..bs].copy_from_slice(&self.block_buf);
                 if n > 1 {
                     blocks.read(self.slot + 1, &mut all[bs..])?;
                     self.bytes_read += ((n - 1) * bs) as u64;
                 }
                 let large = crate::block::read_large(&all, bs, footer.id, self.slot)?;
-                self.next_slot = self.slot + n as u32;
+                self.next_slot = self
+                    .slot
+                    .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
                 self.entries.push(OwnedEntry {
                     op: large.op,
                     key: large.key,
@@ -951,9 +977,33 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
         Ok(())
     }
 
-    /// Closes the current output file whenever a moved input file falls strictly between earlier
-    /// output items and `next_key`, so no written file's `[first_key, last_key]` span ever
-    /// straddles a moved file in the same [`RunGroup`].
+    fn attach_all_ranges_before(&mut self, limit: &[u8]) -> Result<(), RunError> {
+        while self.next_range < self.retained_ranges.len() {
+            if self.retained_ranges[self.next_range].0.as_slice() >= limit {
+                break;
+            }
+            if self.open.is_none() {
+                let t = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(0);
+                self.open_new(t)?;
+            }
+            if self.retained_ranges[self.next_range].1.as_slice() <= limit {
+                let (s, e) = self.retained_ranges[self.next_range].clone();
+                self.open.as_mut().expect("opened").0.add_range(&s, &e)?;
+                self.next_range += 1;
+            } else {
+                let s = self.retained_ranges[self.next_range].0.clone();
+                self.open.as_mut().expect("opened").0.add_range(&s, limit)?;
+                self.retained_ranges[self.next_range].0 = limit.to_vec();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the current output file whenever a moved input file (or cross-table touching range
+    /// boundary at level 0) falls strictly between earlier output items and `next_key`, so no
+    /// written file's `[first_key, last_key]` span ever straddles a moved file in the same
+    /// [`RunGroup`].
     fn flush_if_crossed_moved(&mut self, table: u16, next_key: &[u8]) -> Result<(), RunError> {
         while self.next_moved < self.moved_starts.len()
             && self.moved_starts[self.next_moved].as_slice() <= next_key
@@ -962,6 +1012,8 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
             if self.dst_level > 0 {
                 let cur_t = self.open.as_ref().map_or(table, |(_, t)| *t);
                 self.attach_ranges_before(cur_t, &cut_at)?;
+            } else {
+                self.attach_all_ranges_before(&cut_at)?;
             }
             if self.open.as_ref().is_some_and(|(b, _)| !b.is_empty()) {
                 self.flush_open(false)?;
@@ -1062,16 +1114,16 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
 
     fn finish(mut self) -> Result<(Vec<FileMeta>, PieceStats), RunError> {
         if self.dst_level == 0 {
-            if self.open.is_none() && self.next_range < self.retained_ranges.len() {
-                let t = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(0);
-                self.open_new(t)?;
-            }
-            if let Some((ref mut b, _)) = self.open {
-                while self.next_range < self.retained_ranges.len() {
-                    let (s, e) = &self.retained_ranges[self.next_range];
-                    b.add_range(s, e)?;
-                    self.next_range += 1;
+            while self.next_range < self.retained_ranges.len() {
+                let s_key = self.retained_ranges[self.next_range].0.clone();
+                self.flush_if_crossed_moved(0, &s_key)?;
+                if self.open.is_none() {
+                    let t = table_of(&self.retained_ranges[self.next_range].0).unwrap_or(0);
+                    self.open_new(t)?;
                 }
+                let (s, e) = &self.retained_ranges[self.next_range];
+                self.open.as_mut().expect("opened").0.add_range(s, e)?;
+                self.next_range += 1;
             }
             self.flush_open(true)?;
         } else {
@@ -1254,9 +1306,10 @@ fn execute_merge_piece(
     reads: Reads,
     opts: &MergeOptions<'_>,
 ) -> Result<PieceOutput, RunError> {
+    let drop_tombstones = opts.drop_tombstones.unwrap_or(bottommost);
     let erased_clean = erase::coalesce(erased.to_vec());
     let (moved_raw, to_merge) =
-        rule::partition_moved_inputs(inputs, range, dst_level, bottommost, &erased_clean);
+        rule::partition_moved_inputs(inputs, range, dst_level, drop_tombstones, &erased_clean);
     let moved: Vec<FileMeta> = moved_raw
         .into_iter()
         .map(|f| f.at_level(dst_level))
@@ -1310,7 +1363,6 @@ fn execute_merge_piece(
     let hint_bytes: u64 = to_merge
         .iter()
         .fold(0u64, |acc, f| acc.saturating_add(f.len));
-    let drop_tombstones = opts.drop_tombstones.unwrap_or(bottommost);
 
     // Build one streaming run per input RunGroup in strict newest-to-oldest order.
     let mut streams: Vec<StreamRun<'_>> = Vec::new();
@@ -1374,7 +1426,15 @@ fn execute_merge_piece(
     }
 
     let mut moved_starts: Vec<Vec<u8>> = moved.iter().map(|f| f.first_key.clone()).collect();
+    if dst_level == 0 {
+        for w in retained_ranges.windows(2) {
+            if w[0].1 == w[1].0 {
+                moved_starts.push(w[1].0.clone());
+            }
+        }
+    }
     moved_starts.sort_unstable();
+    moved_starts.dedup();
 
     let mut emitter = PieceFileEmitter {
         piece,
@@ -1502,6 +1562,14 @@ fn execute_merge_piece(
 /// Identifies a partition registered on a shared store device scheduler or pool.
 pub type PartitionId = u64;
 
+#[derive(Clone, Copy, Debug)]
+struct InflightMeta {
+    merge_seq: Option<(u64, u32)>,
+    estimated_bytes: u64,
+    /// Target worker count when this piece was dispatched.
+    dispatched_threads: usize,
+}
+
 /// Sans-IO priority and bound scheduler shared across all partitions on one store device.
 ///
 /// Enforces:
@@ -1512,8 +1580,9 @@ pub type PartitionId = u64;
 ///    merge strictly the lowest piece sequence not yet started (so pieces start in key order).
 /// 5. The two early-piece bounds:
 ///    - window bound: `seq < lowest_uninstalled + bound_threads`, and
-///    - held-output bound: `total_held_bytes <= bound_threads * piece_bytes`, unless
-///      `seq == lowest_uninstalled` (which installs immediately on completion).
+///    - held-output bound: `total_held_bytes + inflight_non_lowest_bytes + piece.estimated_bytes
+///      <= bound_threads * piece_bytes`, unless `seq == lowest_uninstalled` (which installs
+///      immediately on completion).
 #[derive(Debug)]
 pub struct DeviceScheduler {
     threads: usize,
@@ -1523,12 +1592,12 @@ pub struct DeviceScheduler {
     view_hold: ViewHold,
     sweep_holds: HashMap<PartitionId, SweepHold>,
     queued: BTreeMap<(PartitionId, Piece), PlannedPiece>,
-    in_flight: HashSet<(PartitionId, Piece)>,
+    in_flight: HashMap<(PartitionId, Piece), InflightMeta>,
+    /// Merge pieces finished executing but not yet installed (`(merge_id, seq, dispatched_threads)`).
+    finished_uninstalled: HashMap<(PartitionId, Piece), (u64, u32, usize)>,
     lowest_uninstalled: HashMap<(PartitionId, u64), u32>,
     held_bytes_by_partition: HashMap<PartitionId, u64>,
     rr_cursor: PartitionId,
-    /// Pieces still running/held that were started under a higher previous thread count.
-    old_count_inflight: usize,
 }
 
 impl DeviceScheduler {
@@ -1543,12 +1612,34 @@ impl DeviceScheduler {
             view_hold: ViewHold::new(),
             sweep_holds: HashMap::new(),
             queued: BTreeMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
+            finished_uninstalled: HashMap::new(),
             lowest_uninstalled: HashMap::new(),
             held_bytes_by_partition: HashMap::new(),
             rr_cursor: 0,
-            old_count_inflight: 0,
         }
+    }
+
+    fn recompute_bound_threads(&mut self) {
+        let max_inflight = self
+            .in_flight
+            .values()
+            .map(|m| m.dispatched_threads)
+            .max()
+            .unwrap_or(0);
+        let max_held = self
+            .finished_uninstalled
+            .values()
+            .map(|&(_, _, dt)| dt)
+            .max()
+            .unwrap_or(0);
+        self.bound_threads = self.threads.max(max_inflight).max(max_held);
+    }
+
+    fn is_seq_installed(&self, partition: PartitionId, mid: u64, seq: u32) -> bool {
+        self.lowest_uninstalled
+            .get(&(partition, mid))
+            .is_none_or(|&lo| seq < lo)
     }
 
     /// Current worker thread count.
@@ -1574,19 +1665,27 @@ impl DeviceScheduler {
             .fold(0u64, |a, &b| a.saturating_add(b))
     }
 
-    /// Lowers or raises the target worker count; when lowered, keeps `bound_threads` at the old
-    /// count until already-started pieces drain.
+    /// Estimated bytes of already-dispatched non-lowest merge pieces currently executing.
+    pub fn inflight_non_lowest_bytes(&self) -> u64 {
+        self.in_flight
+            .iter()
+            .filter_map(|(&(part, _), meta)| {
+                let (mid, seq) = meta.merge_seq?;
+                let lowest = self
+                    .lowest_uninstalled
+                    .get(&(part, mid))
+                    .copied()
+                    .unwrap_or(seq);
+                (seq > lowest).then_some(meta.estimated_bytes)
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Lowers or raises the target worker count; when lowered, keeps `bound_threads` at the
+    /// highest worker count under which any still-uninstalled piece was dispatched.
     pub fn set_threads(&mut self, new_threads: usize) {
-        let new_t = new_threads.max(1);
-        if new_t < self.threads {
-            self.old_count_inflight = self.in_flight.len();
-            if self.old_count_inflight == 0 {
-                self.bound_threads = new_t;
-            }
-        } else {
-            self.bound_threads = self.bound_threads.max(new_t);
-        }
-        self.threads = new_t;
+        self.threads = new_threads.max(1);
+        self.recompute_bound_threads();
     }
 
     /// Marks that a flush or flush read-back is active on the device (prioritized ahead of merge
@@ -1647,17 +1746,70 @@ impl DeviceScheduler {
                     self.lowest_uninstalled.remove(&(partition, mid));
                 }
             }
+            self.finished_uninstalled.retain(|&(p, _), &mut (m, s, _)| {
+                !(p == partition && m == mid && lowest.is_none_or(|lo| s < lo))
+            });
+            self.recompute_bound_threads();
         }
     }
 
     /// Marks `(partition, piece)` finished (no longer executing on a worker).
+    ///
+    /// Merge pieces that finished early and are still held awaiting installation keep their
+    /// dispatch thread count alive until [`DeviceScheduler::update_partition_state`] advances
+    /// `lowest_uninstalled` past their sequence number (or finalizes the merge).
     pub fn mark_finished(&mut self, partition: PartitionId, piece: Piece) {
-        if self.in_flight.remove(&(partition, piece)) && self.old_count_inflight > 0 {
-            self.old_count_inflight -= 1;
-            if self.old_count_inflight == 0 {
-                self.bound_threads = self.threads;
+        if let Some(meta) = self.in_flight.remove(&(partition, piece)) {
+            if let Some((mid, seq)) = meta.merge_seq
+                && !self.is_seq_installed(partition, mid, seq)
+            {
+                self.finished_uninstalled
+                    .insert((partition, piece), (mid, seq, meta.dispatched_threads));
             }
+            self.recompute_bound_threads();
         }
+    }
+
+    /// Drops an in-flight piece that will never run or install (e.g. an unregistered partition).
+    fn discard_inflight(&mut self, partition: PartitionId, piece: Piece) {
+        if let Some(meta) = self.in_flight.remove(&(partition, piece)) {
+            if let Some((mid, seq)) = meta.merge_seq
+                && self.lowest_uninstalled.get(&(partition, mid)) == Some(&seq)
+            {
+                let next_queued = self
+                    .queued
+                    .iter()
+                    .filter(|(&(p, _), _)| p == partition)
+                    .filter_map(|(_, other)| other.merge_seq())
+                    .filter_map(|(m, s)| (m == mid && s > seq).then_some(s))
+                    .min();
+                let next_inflight = self
+                    .in_flight
+                    .iter()
+                    .filter(|(&(p, _), _)| p == partition)
+                    .filter_map(|(_, m)| m.merge_seq)
+                    .filter_map(|(mm, s)| (mm == mid && s > seq).then_some(s))
+                    .min();
+                match (next_queued, next_inflight) {
+                    (Some(a), Some(b)) => {
+                        self.lowest_uninstalled.insert((partition, mid), a.min(b));
+                    }
+                    (Some(a), None) | (None, Some(a)) => {
+                        self.lowest_uninstalled.insert((partition, mid), a);
+                    }
+                    (None, None) => {
+                        self.lowest_uninstalled.remove(&(partition, mid));
+                    }
+                }
+            }
+            self.recompute_bound_threads();
+        }
+    }
+
+    fn active_view_hold_remaining(&mut self, now: Nanos) -> Option<Nanos> {
+        self.view_hold
+            .is_held(now)
+            .then(|| self.view_hold.remaining_budget(now))
     }
 
     /// Whether any piece is queued or currently running.
@@ -1698,18 +1850,21 @@ impl DeviceScheduler {
         if has_lower_queued {
             return false;
         }
-        let window_limit = lowest.saturating_add(self.threads as u32);
+        let window_limit =
+            lowest.saturating_add(u32::try_from(self.bound_threads).unwrap_or(u32::MAX));
         if seq >= window_limit {
             return false;
         }
-        total_held <= self.held_bytes_limit()
+        total_held.saturating_add(piece.estimated_bytes) <= self.held_bytes_limit()
     }
 
     fn peek_next_key(&mut self, now: Nanos) -> Option<(PartitionId, Piece)> {
         if self.active_flushes > 0 || self.view_hold.is_held(now) || self.queued.is_empty() {
             return None;
         }
-        let total_held = self.total_held_bytes();
+        let total_held = self
+            .total_held_bytes()
+            .saturating_add(self.inflight_non_lowest_bytes());
         let rr = self.rr_cursor;
         let mut best: Option<(SchedRank, (PartitionId, Piece))> = None;
 
@@ -1736,7 +1891,14 @@ impl DeviceScheduler {
     pub fn pop_next(&mut self, now: Nanos) -> Option<(PartitionId, PlannedPiece)> {
         let key = self.peek_next_key(now)?;
         let piece = self.queued.remove(&key)?;
-        self.in_flight.insert(key);
+        self.in_flight.insert(
+            key,
+            InflightMeta {
+                merge_seq: piece.merge_seq(),
+                estimated_bytes: piece.estimated_bytes,
+                dispatched_threads: self.threads,
+            },
+        );
         self.rr_cursor = key.0;
         Some((key.0, piece))
     }
@@ -1853,6 +2015,19 @@ impl MergePool {
     /// Thread affinity and priority setup errors are counted in [`DeviceStats`] and never cause
     /// startup to fail.
     pub fn start(config: MergePoolConfig, on_complete: CompleteFn) -> io::Result<MergePool> {
+        Self::start_with_spawn(config, on_complete, |name, task| {
+            zr_io::thread::spawn(name, None, task)
+        })
+    }
+
+    fn start_with_spawn<F>(
+        config: MergePoolConfig,
+        on_complete: CompleteFn,
+        mut spawn_fn: F,
+    ) -> io::Result<MergePool>
+    where
+        F: FnMut(&str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+    {
         let threads = config.threads.max(1);
         let now = config.clock.now();
         let inner = Arc::new(Mutex::new(PoolInner {
@@ -1884,100 +2059,151 @@ impl MergePool {
 
         let mut workers = Vec::with_capacity(threads);
         for i in 0..threads {
-            let inner = inner.clone();
-            let wake = wake.clone();
-            let idle = idle.clone();
-            let counters = counters.clone();
-            let pacer = pacer.clone();
-            let clock = config.clock.clone();
-            let cache = config.cache.clone();
-            let on_complete = on_complete.clone();
-            let lower_priority = config.lower_priority.clone();
-            let executor = executor.clone();
-            let started = started.clone();
-            let reads = config.reads;
-            let adopt_existing = config.adopt_existing;
-            let name = format!("state-merge-{i}");
+            let spawn_res = {
+                let inner = inner.clone();
+                let wake = wake.clone();
+                let idle = idle.clone();
+                let counters = counters.clone();
+                let pacer = pacer.clone();
+                let clock = config.clock.clone();
+                let cache = config.cache.clone();
+                let on_complete = on_complete.clone();
+                let lower_priority = config.lower_priority.clone();
+                let executor = executor.clone();
+                let started = started.clone();
+                let reads = config.reads;
+                let adopt_existing = config.adopt_existing;
+                let name = format!("state-merge-{i}");
 
-            let handle = zr_io::thread::spawn(&name, None, move || {
-                if let Some(want) = expected_cores
-                    && let Some(actual) = zr_io::thread::allowed_cores()
-                    && actual != want
-                {
-                    counters.merge_affinity_unset.fetch_add(1, AtomOrd::Relaxed);
-                }
-                if let Some(ref lower) = lower_priority
-                    && lower().is_err()
-                {
-                    counters.merge_priority_unset.fetch_add(1, AtomOrd::Relaxed);
-                }
-                started.fetch_add(1, AtomOrd::Release);
+                spawn_fn(
+                    &name,
+                    Box::new(move || {
+                        if let Some(want) = expected_cores
+                            && let Some(actual) = zr_io::thread::allowed_cores()
+                            && actual != want
+                        {
+                            counters.merge_affinity_unset.fetch_add(1, AtomOrd::Relaxed);
+                        }
+                        if let Some(ref lower) = lower_priority
+                            && lower().is_err()
+                        {
+                            counters.merge_priority_unset.fetch_add(1, AtomOrd::Relaxed);
+                        }
+                        started.fetch_add(1, AtomOrd::Release);
 
-                loop {
-                    let job = {
-                        let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
+                            let job = {
+                                let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    let now = clock.now();
+                                    st.account(now);
+                                    if st.stopped {
+                                        return;
+                                    }
+                                    if let Some((part, piece)) = st.scheduler.pop_next(now) {
+                                        let Some((dir, settings)) = st
+                                            .partitions
+                                            .get(&part)
+                                            .map(|e| (e.dir.clone(), e.settings.clone()))
+                                        else {
+                                            st.scheduler.discard_inflight(part, piece.id);
+                                            if !st.scheduler.has_work() && st.busy == 0 {
+                                                idle.notify_all();
+                                            }
+                                            continue;
+                                        };
+                                        st.busy += 1;
+                                        if st.busy > st.peak_busy {
+                                            st.peak_busy = st.busy;
+                                        }
+                                        break (part, piece, dir, settings);
+                                    }
+                                    if !st.scheduler.queued.is_empty()
+                                        && let Some(rem_ns) =
+                                            st.scheduler.active_view_hold_remaining(now)
+                                    {
+                                        let wait_dur = Duration::from_nanos(rem_ns)
+                                            .min(Duration::from_millis(5));
+                                        st = wake
+                                            .wait_timeout(st, wait_dur)
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .0;
+                                    } else {
+                                        st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                                    }
+                                }
+                            };
+
+                            // Lock is NOT held across any read, write, sync, or piece execution.
+                            let (part, piece, dir, settings) = job;
+                            let pid = piece.id;
+                            let pace_sleep = |dur: Duration| {
+                                let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
+                                let deadline = std::time::Instant::now().checked_add(dur);
+                                while !st.stopped {
+                                    match deadline {
+                                        Some(dl) => {
+                                            let now = std::time::Instant::now();
+                                            if now >= dl {
+                                                break;
+                                            }
+                                            st = wake
+                                                .wait_timeout(st, dl - now)
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .0;
+                                        }
+                                        None => {
+                                            st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                                        }
+                                    }
+                                }
+                            };
+                            let opts = MergeOptions {
+                                drop_tombstones: None,
+                                counters: Some(&counters),
+                                cache: cache.as_deref(),
+                                pacer: Some((&pacer, &*clock)),
+                                sleep: Some(&pace_sleep),
+                                adopt_existing,
+                            };
+                            let res = executor(dir, &piece, &settings, reads, &opts);
+
+                            // Invoke completion callback outside the lock, then release slot and wake
+                            // waiting workers.
+                            on_complete(part, res);
+
+                            let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
                             let now = clock.now();
                             st.account(now);
-                            if st.stopped {
-                                return;
+                            st.busy = st.busy.saturating_sub(1);
+                            st.pieces_completed += 1;
+                            st.scheduler.mark_finished(part, pid);
+                            let held = st.scheduler.total_held_bytes();
+                            if held > st.held_peak {
+                                st.held_peak = held;
                             }
-                            if let Some((part, piece)) = st.scheduler.pop_next(now) {
-                                let Some((dir, settings)) = st
-                                    .partitions
-                                    .get(&part)
-                                    .map(|e| (e.dir.clone(), e.settings.clone()))
-                                else {
-                                    st.scheduler.mark_finished(part, piece.id);
-                                    continue;
-                                };
-                                st.busy += 1;
-                                if st.busy > st.peak_busy {
-                                    st.peak_busy = st.busy;
-                                }
-                                break (part, piece, dir, settings);
+                            wake.notify_all();
+                            if !st.scheduler.has_work() && st.busy == 0 {
+                                idle.notify_all();
                             }
-                            st = wake
-                                .wait_timeout(st, Duration::from_millis(5))
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0;
                         }
-                    };
-
-                    // Lock is NOT held across any read, write, sync, or piece execution.
-                    let (part, piece, dir, settings) = job;
-                    let pid = piece.id;
-                    let opts = MergeOptions {
-                        drop_tombstones: None,
-                        counters: Some(&counters),
-                        cache: cache.as_deref(),
-                        pacer: Some((&pacer, &*clock)),
-                        sleep: None,
-                        adopt_existing,
-                    };
-                    let res = executor(dir, &piece, &settings, reads, &opts);
-
-                    // Deliver result before releasing `in_flight`? Invoke callback outside lock,
-                    // then release slot and wake waiting workers.
-                    on_complete(part, res);
-
-                    let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = clock.now();
-                    st.account(now);
-                    st.busy = st.busy.saturating_sub(1);
-                    st.pieces_completed += 1;
-                    st.scheduler.mark_finished(part, pid);
-                    let held = st.scheduler.total_held_bytes();
-                    if held > st.held_peak {
-                        st.held_peak = held;
+                    }),
+                )
+            };
+            match spawn_res {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    {
+                        let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stopped = true;
+                        wake.notify_all();
                     }
-                    wake.notify_all();
-                    if !st.scheduler.has_work() && st.busy == 0 {
-                        idle.notify_all();
+                    for h in workers.drain(..) {
+                        let _ = h.join();
                     }
+                    return Err(err);
                 }
-            })?;
-            workers.push(handle);
+            }
         }
 
         Ok(MergePool {
@@ -2192,5 +2418,82 @@ mod tests {
         assert!(h.is_held(75_000_000_000));
         h.end(75_000_000_000);
         assert_eq!(h.remaining_budget(75_000_000_000), 5_000_000_000);
+    }
+
+    #[test]
+    fn partial_worker_spawn_failure_joins_earlier_workers() {
+        use std::sync::atomic::AtomicBool;
+        let exited = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut count = 0usize;
+        let cfg = MergePoolConfig {
+            threads: 4,
+            bound_reason: BoundReason::None,
+            piece_bytes: 4096,
+            write_rate_bps: 0,
+            reads: Reads::ThroughCache,
+            shared_cores: None,
+            lower_priority: None,
+            cache: None,
+            clock: Arc::new(zr_io::SimClock::new(0)),
+            adopt_existing: false,
+            executor: None,
+        };
+        let res = MergePool::start_with_spawn(cfg, Arc::new(|_, _| {}), |name, task| {
+            let idx = count;
+            count += 1;
+            if idx == 2 {
+                failed.store(true, AtomOrd::SeqCst);
+                return Err(io::Error::other("injected spawn error"));
+            }
+            let exited = exited.clone();
+            zr_io::thread::spawn(name, None, move || {
+                task();
+                exited.fetch_add(1, AtomOrd::SeqCst);
+            })
+        });
+        assert!(res.is_err());
+        assert!(failed.load(AtomOrd::SeqCst));
+        assert_eq!(
+            exited.load(AtomOrd::SeqCst),
+            2,
+            "earlier workers must be stopped and joined before returning Err"
+        );
+    }
+
+    #[test]
+    fn window_limit_saturates_above_u32_max_threads() {
+        let dummy = |job: u8, seq: u32| PlannedPiece {
+            id: Piece { boundary: 1, job },
+            estimated_bytes: 0,
+            kind: PieceKind::Merge {
+                merge_id: 1,
+                seq,
+                started_boundary: 1,
+                src_level: 0,
+                dst_level: 1,
+                last_level: false,
+                bottommost: false,
+                is_sweep: false,
+                input_runs: Vec::new(),
+                inputs: Vec::new(),
+                erased: Vec::new(),
+                range: KeyRange::all(),
+                is_final: seq == 1,
+                appended_table: None,
+            },
+        };
+        #[cfg(target_pointer_width = "64")]
+        let huge_threads = (u32::MAX as usize) + 2;
+        #[cfg(not(target_pointer_width = "64"))]
+        let huge_threads = usize::MAX;
+        let mut sched = DeviceScheduler::new(huge_threads, 1);
+        sched.enqueue(1, dummy(1, 0));
+        sched.enqueue(1, dummy(2, 1));
+        assert!(sched.pop_next(0).is_some());
+        assert!(
+            sched.pop_next(0).is_some(),
+            "seq 1 must not be blocked by truncating threads to u32"
+        );
     }
 }
