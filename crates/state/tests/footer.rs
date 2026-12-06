@@ -287,3 +287,22 @@ fn the_footer_hash_is_sha256_of_index_and_footer() {
         ]
     );
 }
+
+#[test]
+fn footer_allows_earlier_job_at_same_boundary_and_rejects_same_or_later_job() {
+    let mut good = sample(4, 2);
+    good.inputs.push(FileId::new(1234, 0, 0).unwrap());
+    assert_eq!(reread(&good).unwrap(), good);
+
+    let mut same_job = good.clone();
+    same_job.inputs.push(FileId::new(1234, 3, 0).unwrap());
+    assert!(reread(&same_job).is_err());
+
+    let mut later_job = good.clone();
+    later_job.inputs.push(FileId::new(1234, 4, 0).unwrap());
+    assert!(reread(&later_job).is_err());
+
+    let mut later_boundary = good;
+    later_boundary.inputs.push(FileId::new(1235, 0, 0).unwrap());
+    assert!(reread(&later_boundary).is_err());
+}

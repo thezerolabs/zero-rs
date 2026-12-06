@@ -291,8 +291,8 @@ impl Footer {
         for _ in 0..n_inputs {
             let input =
                 FileId::from_u64(r.u64()?).map_err(|_| damaged("an input names no boundary"))?;
-            if input.boundary() >= id.boundary() {
-                return Err(damaged("an input is not from an earlier boundary"));
+            if (input.boundary(), input.job()) >= (id.boundary(), id.job()) {
+                return Err(damaged("an input is not from an earlier job"));
             }
             if inputs.last().is_some_and(|&l| l >= input) {
                 return Err(damaged("its inputs are not in ascending order"));

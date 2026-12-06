@@ -515,7 +515,7 @@ pub fn xor_into(dst: &mut [u8], src: &[u8]) {
 }
 
 /// Multiplies every byte of `buf` by 2 in GF(2^8), polynomial 0x11D.
-fn times_two(buf: &mut [u8]) {
+pub(crate) fn times_two(buf: &mut [u8]) {
     let (chunks, rest) = buf.as_chunks_mut::<8>();
     for c in chunks {
         let v = u64::from_ne_bytes(*c);

@@ -64,7 +64,12 @@ pub enum Reads {
 /// again, [`READ_TRIES`] times in all, and its error is returned after the last; a read the
 /// file cannot make at all ([`io::ErrorKind::Unsupported`]) is not made again. A file that
 /// ends first is an error.
-fn read_exact(file: &dyn File, offset: u64, buf: &mut [u8], reads: Reads) -> io::Result<()> {
+pub(crate) fn read_exact(
+    file: &dyn File,
+    offset: u64,
+    buf: &mut [u8],
+    reads: Reads,
+) -> io::Result<()> {
     let mut done = 0;
     let mut failed = 0;
     while done < buf.len() {

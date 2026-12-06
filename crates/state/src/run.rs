@@ -37,6 +37,7 @@ use crate::parity::{self, Layout};
 
 mod file;
 
+pub(crate) use file::read_exact;
 pub use file::{Checked, FileBlocks, READ_TRIES, Reads, RunWriter, repair};
 
 /// The most data blocks one filter part covers.
@@ -115,19 +116,36 @@ pub struct BuiltRun {
     pub pinned: Vec<(u32, Arc<[u8]>)>,
 }
 
+impl BuiltRun {
+    /// The SHA-256 hash of this file's index and footer blocks, as recorded in a checkpoint seal.
+    pub fn footer_hash(&self) -> [u8; 32] {
+        let bs = self.layout.block_size();
+        let from = self.footer.first_index_slot() as usize * bs;
+        let to = self.layout.content() as usize * bs;
+        crate::footer::footer_hash(&self.image[from..to])
+    }
+}
+
 fn refused(what: &'static str, why: &'static str) -> FormatError {
     FormatError::Refused { what, why }
 }
 
 impl<'s> RunBuilder<'s> {
-    /// A builder of the run `spec` under the store's `settings`.
+    /// A builder of the run `spec` under the store's `settings`, reserving the default 68 MiB
+    /// buffer.
     pub fn new(spec: RunSpec, settings: &'s Settings) -> RunBuilder<'s> {
+        RunBuilder::with_capacity(spec, settings, 68 << 20)
+    }
+
+    /// A builder of the run `spec` under the store's `settings`, reserving `capacity` bytes for
+    /// its image buffer.
+    pub fn with_capacity(spec: RunSpec, settings: &'s Settings, capacity: usize) -> RunBuilder<'s> {
         let bs = settings.block_size as usize;
         RunBuilder {
             spec,
             settings,
             bs,
-            image: Vec::with_capacity(68 << 20),
+            image: Vec::with_capacity(capacity),
             data: DataBlockBuilder::new(bs),
             open: false,
             open_last: Vec::new(),
@@ -140,6 +158,36 @@ impl<'s> RunBuilder<'s> {
             tables: Vec::new(),
             most_a_block: block::body_len(bs) / (block::ENTRY_HEADER + 2 + 2),
         }
+    }
+
+    /// Sets whether this file is marked as the last file its job writes.
+    pub fn set_last(&mut self, last: bool) {
+        self.spec.last = last;
+    }
+
+    /// Whether neither point entries nor range deletions have been added yet.
+    pub fn is_empty(&self) -> bool {
+        self.counts.entries == 0 && self.counts.ranges == 0
+    }
+
+    /// The bytes of data blocks allocated so far (including any open block).
+    pub fn data_bytes(&self) -> u64 {
+        self.image.len() as u64
+    }
+
+    /// The sum of key and value bytes of point entries added so far.
+    pub fn logical_bytes(&self) -> u64 {
+        self.counts.key_bytes + self.counts.value_bytes
+    }
+
+    /// The range deletions added so far, in key order.
+    pub fn ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.ranges
+    }
+
+    /// The id this builder is writing under.
+    pub fn id(&self) -> FileId {
+        self.spec.id
     }
 
     fn slots(&self) -> u32 {
@@ -696,6 +744,15 @@ impl Run {
     /// Its range deletions, in key order.
     pub fn ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
         &self.ranges
+    }
+
+    /// Reads the index and footer blocks from `blocks` and computes their SHA-256 hash.
+    pub fn footer_hash(&self, blocks: &(impl Blocks + ?Sized)) -> Result<[u8; 32], RunError> {
+        let first = self.footer.first_index_slot();
+        let count = self.layout.content() - first;
+        let mut buf = vec![0u8; count as usize * self.bs()];
+        blocks.read(first, &mut buf)?;
+        Ok(crate::footer::footer_hash(&buf))
     }
 
     fn id(&self) -> FileId {

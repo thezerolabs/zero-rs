@@ -651,3 +651,36 @@ fn a_run_is_the_same_bytes_from_the_same_entries() {
         assert!(body[used..].iter().all(|&b| b == 0));
     }
 }
+
+#[test]
+fn run_builder_with_capacity_and_footer_hash_match_opened_run() {
+    let s = settings(Parity::OneInSixteen);
+    let mut sp = spec(7, false);
+    sp.last = false;
+    let mut b = RunBuilder::with_capacity(sp, &s, 0);
+    assert!(b.is_empty());
+    assert_eq!(b.data_bytes(), 0);
+    assert_eq!(b.logical_bytes(), 0);
+    b.add(Op::Put, &key(1, 10), b"hello").unwrap();
+    b.add_range(&key(1, 20), &key(1, 30)).unwrap();
+    assert!(!b.is_empty());
+    assert!(b.data_bytes() >= BS as u64);
+    assert_eq!(b.logical_bytes(), (key(1, 10).len() + 5) as u64);
+    assert_eq!(b.ranges().len(), 1);
+    b.set_last(true);
+    let built = b.finish().unwrap();
+    assert!(built.footer.last);
+    let img = Image {
+        bytes: &built.image,
+        block_size: BS,
+    };
+    let opened = Run::open(
+        &img,
+        built.footer.id,
+        built.image.len() as u64,
+        BS,
+        Parity::OneInSixteen,
+    )
+    .unwrap();
+    assert_eq!(built.footer_hash(), opened.footer_hash(&img).unwrap());
+}
