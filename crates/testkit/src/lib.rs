@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clock;
 pub mod inbox;
 pub mod ledger;
 pub mod log;
@@ -13,6 +14,7 @@ pub mod shelf;
 pub mod state;
 pub mod stores;
 
+pub use clock::HeldClock;
 pub use inbox::Inbox;
 pub use ledger::Ledger;
 pub use log::{MemLog, check_log, check_log_on_disk};

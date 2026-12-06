@@ -16,10 +16,10 @@ use zr_core::{
     Lsn, PartitionId, Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore,
     StoreError, Timestamp, ViewBatch,
 };
-use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_io::{Clock, Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::{FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
-use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+use zr_testkit::{HeldClock, MemLog};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -786,6 +786,55 @@ fn a_reminder_comes_due_without_anyone_asking() {
         set.elapsed()
     );
     assert_eq!(answer(handle.query("alice", Query::Reminded).wait()), 1);
+}
+
+#[test]
+fn a_reminder_set_by_a_command_sent_after_its_partition_read_the_time_does_not_come_early() {
+    // The partition's thread reads the time and is then held up, as a busy
+    // machine can hold it up, while the command that sets the reminder is
+    // sent. The command is decided at a time no earlier than it was sent,
+    // so its reminder is not due before then and its wait.
+    let clock = HeldClock::new(SimClock::new(1_000_000_000));
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .clock(Arc::new(clock.clone()))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    assert_eq!(answer(handle.query("alice", Query::Reminded).wait()), 0);
+    clock.hold_next("zr-part-0");
+    assert!(clock.wait_held(LONG), "the partition never read the time");
+    clock.sim().advance(5_000_000);
+    let sent = clock.sim().wall();
+    let set = handle.command(
+        "alice",
+        Command::Remind {
+            id: 1,
+            after: 30_000_000,
+            note: b"tea".to_vec(),
+        },
+    );
+    clock.release();
+    accepted(set.wait());
+
+    // A nanosecond before it is due, it has not come: not in the turn that
+    // answers the first query, nor in the one that answers the second.
+    clock.sim().advance(30_000_000 - 1);
+    for _ in 0..2 {
+        assert_eq!(
+            answer(handle.query("alice", Query::Reminded).wait()),
+            0,
+            "the reminder came before its time: sent at {}, it came by {}, before {}",
+            sent.0,
+            clock.sim().wall().0,
+            sent.0 + 30_000_000
+        );
+    }
+    clock.sim().advance(1);
+    wait_for("the reminder to come when it is due", || {
+        answer(handle.query("alice", Query::Reminded).wait()) == 1
+    });
+    runtime.shutdown();
 }
 
 fn poll_n<A: App>(port: &mut EdgePort<A>, n: usize) -> Vec<EdgeEvent<A>> {
