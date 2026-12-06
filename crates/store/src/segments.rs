@@ -184,6 +184,13 @@ pub struct SegmentCounters {
     /// The steps the start took before it reported: 0 when it found the
     /// log as a store that ran whole leaves it.
     pub start_steps: u64,
+    /// Batches currently held in the park outside the segments.
+    pub park_entries: u64,
+    /// Total file bytes of the batches currently held in the park.
+    pub park_bytes: u64,
+    /// Appends completed since the oldest batch currently in the park
+    /// entered it, or 0 when the park is empty.
+    pub park_oldest_age: u64,
 }
 
 /// Where one batch lies in its segment.
@@ -6080,28 +6087,280 @@ mod tests {
         assert_eq!(parked_bytes(&disk, 4), Some(park::entry(Some(&four))));
     }
 
-    /// While the park holds a batch, a release and a cut are refused, with
-    /// nothing changed, and the store stops.
+    /// `Truncate` drains chaining parked entries at or below `after` whole,
+    /// empties parked entries above `after` highest first (so every crash
+    /// leaves a prefix and a failed sync never revives one), and cuts the
+    /// segments only once the parked entries above `after` are durable-gone.
     #[test]
-    fn a_release_or_a_cut_is_refused_while_the_park_holds_a_batch() {
+    fn a_truncate_drains_chaining_parked_batches_and_cuts_above_highest_first() {
+        // Case 1: drain all chaining parked entries at the head (declare case).
         let disk = formatted(1660);
-        let (mut store, _, _) = boot(&disk);
-        let frames = append(&mut store, 4, b"segments");
-        drop(store);
-        let (seven, _) = frame(7, 0x7, b"parked");
-        park_at(&disk, 7, Some(&seven));
-        disk.crash();
-        for op in [DiskOp::Release { upto: 2 }, DiskOp::Truncate { after: 2 }] {
-            let (mut store, _, _) = boot(&disk);
-            assert_eq!(store.run(op), DiskDone::Failed);
-            assert!(store.stopped());
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 6, b"drain");
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        assert!(parked_bytes(&disk, 3).is_some());
+        assert_eq!(store.run(DiskOp::Truncate { after: 6 }), DiskDone::Done);
+        for first in 3..=6 {
+            assert_eq!(parked_bytes(&disk, first), None);
+        }
+        assert_eq!(store.counters().park_entries, 0);
+        assert_eq!(store.counters().park_bytes, 0);
+        assert_eq!(store.counters().park_oldest_age, 0);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+
+        // Case 2: drain 3..=4 and truncate 5..=6 (highest first) across stops.
+        let setup_mid = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 6, b"cut");
+            assert_eq!(
+                store.run(DiskOp::Remove { first: 2, last: 2 }),
+                DiskDone::Done
+            );
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first: 2,
+                    frame: frames[1].clone(),
+                }),
+                DiskDone::Done
+            );
             drop(store);
             disk.crash();
+            (disk, frames)
+        };
+        for stop in 0.. {
+            let (disk, frames) = setup_mid(1711);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let mut pending = store.begin(DiskOp::Truncate { after: 4 });
+            let mut finished = false;
+            for _ in 0..stop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "stop {stop}");
+                    finished = true;
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            let len = found.batches.len();
+            assert!((4..=6).contains(&len), "stop {stop}: len {len}");
+            assert_eq!(report(&found), want(&frames[..len]), "stop {stop}");
+            if finished {
+                assert_eq!(len, 4, "final stop {stop}");
+                for first in 3..=6 {
+                    assert_eq!(parked_bytes(&disk, first), None, "stop {stop}");
+                }
+                break;
+            }
         }
-        let (_, found, _) = boot(&disk);
-        let mut wanted = want(&frames);
-        wanted.extend(want(&[seven]));
-        assert_eq!(report(&found), wanted);
+
+        // Case 3: truncate below segments' end removes parked entries before
+        // cutting segments, so every crash leaves a prefix.
+        for stop in 0.. {
+            let disk = formatted(1712);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 6, b"below");
+            assert_eq!(
+                store.run(DiskOp::Remove { first: 4, last: 4 }),
+                DiskDone::Done
+            );
+            let mut pending = store.begin(DiskOp::Truncate { after: 2 });
+            let mut finished = false;
+            for _ in 0..stop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "stop {stop}");
+                    finished = true;
+                    break;
+                }
+                if pending.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot_n(&disk, 12);
+            let got: Vec<u64> = found.batches.iter().map(|b| b.first).collect();
+            let valid = [
+                vec![1, 2],
+                vec![1, 2, 3],
+                vec![1, 2, 3, 5],
+                vec![1, 2, 3, 5, 6],
+            ];
+            assert!(valid.contains(&got), "stop {stop}: non-prefix {got:?}");
+            if finished {
+                assert_eq!(got, vec![1, 2]);
+                assert_eq!(report(&found), want(&frames[..2]));
+                break;
+            }
+        }
+
+        // Case 4: failed park directory sync on Truncate never revives a batch.
+        for seed in 1713..1717 {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 2, b"seg");
+            drop(store);
+            for at in [5, 6] {
+                let (f, _) = frame(at, at, b"parked");
+                park_at(&disk, at, Some(&f));
+            }
+            disk.crash();
+            let (mut store, _, _) = boot(&disk);
+            disk.fail_next_dir_syncs_in(PARKED, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Failed);
+            drop(store);
+            disk.crash();
+            let (_, b1, _) = boot(&disk);
+            let seen: Vec<u64> = b1.batches.iter().map(|b| b.first).collect();
+            assert_eq!(seen, vec![1, 2], "seed {seed}");
+            disk.crash();
+            let (_, b2, _) = boot(&disk);
+            let again: Vec<u64> = b2.batches.iter().map(|b| b.first).collect();
+            assert_eq!(again, seen, "seed {seed}");
+        }
+    }
+
+    /// `Release` across segments and park removes released entries emptied
+    /// lowest first, renames a headerless parked run spanning `upto` to
+    /// `upto + 1`, and never revives a removed batch after a failed sync.
+    #[test]
+    fn a_release_across_segments_and_park_renames_a_spanning_run_and_empties_leftovers() {
+        let setup = |seed: u64| {
+            let disk = formatted(seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 2, b"seg");
+            drop(store);
+            let (four, _) = frame(4, 0x4, b"four");
+            let (nine, _) = frame(9, 0x9, b"nine");
+            park_at(&disk, 4, Some(&four));
+            park_at(&disk, 5, None);
+            park_at(&disk, 9, Some(&nine));
+            disk.crash();
+            let (mut store, _, _) = boot(&disk);
+            assert_eq!(store.run(DiskOp::Superblock(based(6, 0x6))), DiskDone::Done);
+            (disk, store, nine)
+        };
+        for stop in 0.. {
+            let (disk, mut store, nine) = setup(1718);
+            let mut pending = store.begin(DiskOp::Release { upto: 6 });
+            let mut finished = false;
+            for _ in 0..stop {
+                if let Some(done) = store.step(&mut pending) {
+                    assert_eq!(done, DiskDone::Done, "stop {stop}");
+                    finished = true;
+                    break;
+                }
+            }
+            drop(store);
+            disk.crash();
+            let (mut after, found, _) = boot(&disk);
+            assert_eq!(
+                found_as(&found),
+                vec![(7, false, false), (9, true, true)],
+                "stop {stop}"
+            );
+            assert_eq!(parked_bytes(&disk, 4), None, "stop {stop}");
+            assert_eq!(parked_bytes(&disk, 5), None, "stop {stop}");
+            assert_eq!(
+                parked_bytes(&disk, 7),
+                Some(park::entry(None)),
+                "stop {stop}"
+            );
+            assert_eq!(
+                after.run(DiskOp::Read { first: 9 }),
+                DiskDone::Read(Some(nine)),
+                "stop {stop}"
+            );
+            if finished {
+                break;
+            }
+        }
+        // Failed park directory sync on Release never revives emptied leftovers.
+        let disk = formatted(1719);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 2, b"seg");
+        drop(store);
+        let (four, _) = frame(4, 0x4, b"four");
+        let (seven, _) = frame(7, 0x7, b"seven");
+        park_at(&disk, 4, Some(&four));
+        park_at(&disk, 7, Some(&seven));
+        disk.crash();
+        let (mut store, _, _) = boot(&disk);
+        assert_eq!(store.run(DiskOp::Superblock(based(5, 0x5))), DiskDone::Done);
+        disk.fail_next_dir_syncs_in(PARKED, 1);
+        assert_eq!(store.run(DiskOp::Release { upto: 5 }), DiskDone::Failed);
+        drop(store);
+        disk.crash();
+        let (_, b1, _) = boot(&disk);
+        assert_eq!(found_as(&b1), vec![(7, true, true)]);
+        disk.crash();
+        let (_, b2, _) = boot(&disk);
+        assert_eq!(found_as(&b2), vec![(7, true, true)]);
+    }
+
+    /// The store's counters report the park's current entry count, total
+    /// file bytes, and oldest entry age in appends, resetting to zero once
+    /// drained.
+    #[test]
+    fn segment_counters_track_park_entries_bytes_and_oldest_age() {
+        let disk = formatted(1720);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"gauge");
+        assert_eq!(store.counters().park_entries, 0);
+        assert_eq!(store.counters().park_bytes, 0);
+        assert_eq!(store.counters().park_oldest_age, 0);
+        assert_eq!(
+            store.run(DiskOp::Remove { first: 2, last: 2 }),
+            DiskDone::Done
+        );
+        let expected_bytes = (512 + frames[2].len() as u64) + (512 + frames[3].len() as u64);
+        assert_eq!(store.counters().park_entries, 2);
+        assert_eq!(store.counters().park_bytes, expected_bytes);
+        assert_eq!(store.counters().park_oldest_age, 0);
+        // Append batch 2 at the segments' end: age grows by 1.
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(store.counters().park_entries, 2);
+        assert_eq!(store.counters().park_oldest_age, 1);
+        // Append batch 5 into the park: entry count and bytes grow, oldest age grows to 2.
+        let (five, _) = frame(5, check_batch(&frames[3]).unwrap().hash(), b"five");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 5,
+                frame: five.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(store.counters().park_entries, 3);
+        assert_eq!(
+            store.counters().park_bytes,
+            expected_bytes + 512 + five.len() as u64
+        );
+        assert_eq!(store.counters().park_oldest_age, 2);
+        // Draining resets all three gauge fields to zero.
+        assert_eq!(store.run(DiskOp::Truncate { after: 5 }), DiskDone::Done);
+        assert_eq!(store.counters().park_entries, 0);
+        assert_eq!(store.counters().park_bytes, 0);
+        assert_eq!(store.counters().park_oldest_age, 0);
     }
 
     /// A parked run without a header that spans the base keeps its bytes

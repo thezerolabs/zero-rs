@@ -627,6 +627,9 @@ fn add_stored(sum: &mut SegmentCounters, c: &SegmentCounters) {
     sum.prepared += c.prepared;
     sum.append_syncs += c.append_syncs;
     sum.start_steps += c.start_steps;
+    sum.park_entries += c.park_entries;
+    sum.park_bytes += c.park_bytes;
+    sum.park_oldest_age = sum.park_oldest_age.max(c.park_oldest_age);
 }
 
 /// A replicated group in simulation.
