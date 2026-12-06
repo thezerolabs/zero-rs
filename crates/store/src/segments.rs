@@ -874,7 +874,7 @@ enum Job {
         /// The step issued and not yet durable.
         at: usize,
         after: After,
-        then: Then,
+        then: Option<Box<Then>>,
     },
     Read {
         first: u64,
@@ -985,6 +985,10 @@ fn mark(shape: Shape, seq: u64, at: u32, end: u32, through: u64, hash: u64, open
 
 /// What a start gives: the store, what it found and what it did about it.
 type Started = (SegmentStore, Boot, BootStats);
+
+/// The disk steps to write a segment tail into the park, and the park entries
+/// to publish once those steps are durable.
+type ParkedTail = (Vec<Io>, Vec<(u64, park::Parked)>);
 
 /// One replica's store, while the replica runs.
 pub struct SegmentStore {
@@ -2131,7 +2135,7 @@ impl SegmentStore {
             ios,
             at: 0,
             after,
-            then,
+            then: (!matches!(then, Then::None)).then(|| Box::new(then)),
         })
     }
 
@@ -2334,7 +2338,7 @@ impl SegmentStore {
 
     /// Plans writing `tail` into the park and syncing each file and the park
     /// directory. Skips any batch already held in the park with a header.
-    fn park_tail(&self, tail: &[(u64, Batch)]) -> io::Result<(Vec<Io>, Vec<(u64, park::Parked)>)> {
+    fn park_tail(&self, tail: &[(u64, Batch)]) -> io::Result<ParkedTail> {
         let mut ios = Vec::with_capacity(tail.len() + 1);
         let mut parked = Vec::with_capacity(tail.len());
         for &(seq, batch) in tail {
@@ -3655,7 +3659,7 @@ impl SegmentStore {
                     }
                 }
                 let mut done_after = std::mem::replace(after, After::Nothing);
-                let mut next_then = std::mem::replace(then, Then::None);
+                let mut next_then = then.take().map_or(Then::None, |boxed| *boxed);
                 loop {
                     self.finish(done_after);
                     let Some((more, more_after, more_then)) = self.continue_with(next_then)? else {
@@ -3667,7 +3671,7 @@ impl SegmentStore {
                         *ios = more;
                         *at = 0;
                         *after = more_after;
-                        *then = more_then;
+                        *then = (!matches!(more_then, Then::None)).then(|| Box::new(more_then));
                         return Ok(None);
                     }
                     done_after = more_after;
@@ -6621,7 +6625,7 @@ mod tests {
         let (_, at, units) = place(&store, 2);
         drop(store);
         for unit in [at, at + units] {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(1), u64::from(unit) * UNIT + 8, 0x01));
         }
         park_at(&disk, 2, Some(&two));
         park_at(&disk, 5, None);
@@ -6716,10 +6720,10 @@ mod tests {
             let (s6, a6, u6) = place(&store, 6);
             drop(store);
             // Corrupt batch 5's frame header, keeping its covering mark's copy.
-            assert!(disk.corrupt(LOG, &segment_file(s5), a5 * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(s5), u64::from(a5) * UNIT + 8, 0x01));
             // Corrupt batch 6's frame and covering mark, leaving it headerless.
             for unit in [a6, a6 + u6] {
-                assert!(disk.corrupt(LOG, &segment_file(s6), unit * UNIT + 8, 0x01));
+                assert!(disk.corrupt(LOG, &segment_file(s6), u64::from(unit) * UNIT + 8, 0x01));
             }
             disk.crash();
             (disk, frames)
@@ -7005,7 +7009,7 @@ mod tests {
         let (_, a3, u3) = place(&store, 3);
         drop(store);
         for unit in [a2, a2 + u2, a3, a3 + u3] {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(1), u64::from(unit) * UNIT + 8, 0x01));
         }
         disk.crash();
         let (mut store, found, _) = boot_n(&disk, 24);
@@ -7248,7 +7252,7 @@ mod tests {
             let (s2, a2, u2) = place(&store, 2);
             drop(store);
             for unit in [a2, a2 + u2] {
-                assert!(disk.corrupt(LOG, &segment_file(s2), unit * UNIT + 8, 0x01));
+                assert!(disk.corrupt(LOG, &segment_file(s2), u64::from(unit) * UNIT + 8, 0x01));
             }
             disk.crash();
             (disk, frames)
@@ -7625,7 +7629,7 @@ mod tests {
         let (_, a2, u2) = place(&store, 2);
         drop(store);
         for unit in [a2, a2 + u2] {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            assert!(disk.corrupt(LOG, &segment_file(1), u64::from(unit) * UNIT + 8, 0x01));
         }
         park_at(&disk, 2, Some(&frames[1]));
         park_at(&disk, 3, Some(&three));
