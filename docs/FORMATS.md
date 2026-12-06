@@ -19,15 +19,15 @@ the code named in its row; this page does not repeat it.
 | A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
 | Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp` | 1: `ZRSS` | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
 | Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | `crates/store/src/snapshot.rs` |
-| A partition's snapshot | the payload of a snapshot file | 2: `ZRSNAP\0` and 2 | writes, reads | writes, reads | `crates/engine/src/part.rs` |
-| Record | the payload of a log record | 1, its first byte | writes, reads | writes, reads | `crates/core/src/record.rs` |
+| A partition's snapshot | the payload of a snapshot file | 2 and 3: `ZRSNAP\0` and the version; 3 while the partition remembers an idempotency key with its scope | writes and reads 2, refuses 3 | writes, reads both | `crates/engine/src/part.rs` |
+| Record | the payload of a log record | 1 and 2, its first byte; 2 for a command with an idempotency key and its scope | writes, reads 1 | writes, reads both | `crates/core/src/record.rs` |
 | View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | writes, reads | `crates/store/src/view.rs` |
 | View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
 | Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp` | 1: `ZRBL` | writes, reads | writes, reads | `crates/blob/src/file.rs` |
 | Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
 | Pin mark | `pinned-<partition>.lsn`, `pinned-<partition>.tmp` | 1: `ZRPN` | none | writes, reads | `crates/blob/src/file.rs` |
 | Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | `crates/blob/src/file.rs` |
-| JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp` | none | writes, reads its newest file's header | the same | `ext/sinks/src/jsonl.rs` |
+| JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in this version every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export this version has opened | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
 | Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1, its first byte | writes, reads | writes, reads | `ext/seal/src/envelope.rs` |
 | Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
 
@@ -82,14 +82,19 @@ segment to that size. Every new segment is made at the size the log is
 opened with. The largest batch is what a segment of that size holds, and
 segments of different sizes live in one log.
 
-The close record `closed` is written by a close in order and removed by the
-next open, before its first append. This version empties the record and
-syncs it before it removes it, so that a removal a failed sync of the
-directory loses brings back no record. Its layout is the same in 0.2 and in
-this version, whatever the format of the segments (D201, D295). In this
-version it also marks how far the log reached: everything up to its last
-position was durable when it was written, so a log whose segments end below
-it is refused, where 0.2 opens it short.
+The close record `closed` is written by a close in order. 0.2 removes it at
+the next open. This version removes it before anything is next written to
+the log: at the open if the open writes (after a crash, say, or to prepare
+a segment), and otherwise at the first append, before its batch. So an open
+that has nothing else to write, and then appends nothing or is refused by a
+later check, leaves it as it was, and a close with nothing appended keeps
+it when it holds what that close would write. This version empties the
+record and syncs it before it removes it, so that a removal a failed sync
+of the directory loses brings back no record. Its layout is the same in 0.2
+and in this version, whatever the format of the segments (D201, D295). In
+this version it also marks how far the log reached: everything up to its
+last position was durable when it was written, so a log whose segments end
+below it is refused, where 0.2 opens it short.
 
 ## What an open refuses, and what to do
 
@@ -144,8 +149,20 @@ writes any of it (D317).
 
 A snapshot file is version 1 in 0.2 and in this version. The empty mark
 `snap-<P>.unsynced`, which stands beside a snapshot whose name a crash may
-undo, is new in this version; 0.2 does not look at it. The payload of a
-partition's snapshot is version 2 in both, and only version 2 is read.
+undo, is new in this version; 0.2 does not look at it.
+
+The payload of a partition's snapshot is version 2 in 0.2. This version
+writes version 3 while the partition remembers an idempotency key with its
+scope, which every command with a key leaves while `EngineConfig::idem_scope`
+is on, as it is by default, and version 2 otherwise; it reads both, and
+refuses a payload of any other version with the version it has and the
+versions it reads. 0.2 refuses version 3 with "not a snapshot of this
+version", which names neither version.
+
+A record is version 1 in 0.2. This version writes version 2 for a command
+with an idempotency key while `idem_scope` is on, and version 1 for every
+other, and reads both. 0.2 never meets a record of version 2 in a log: such
+records are only in segments of format 3, which it refuses first.
 
 A view's journal is version 1 in both. A view's base is version 1 when a
 compaction is done in one step, in 0.2 and in this version, and version 2
@@ -165,8 +182,52 @@ at any of them.
 
 A JSON Lines file has no version. Its first line is a header that lists
 each partition's last position delivered before the file, and every other
-line is one committed record. It is the same in 0.2 and in this version.
+line is one committed record. In this version every line, the header
+too, ends with the member `crc32c`. Files without it, as 0.2 writes them,
+are read as they are, and when the sink opens on one it begins the next
+file at once, rather than add to it. 0.2 reads its newest file's header at
+a start, so it refuses an export once this version has opened it: "does not
+begin with a header this sink wrote".
 
 The sealed envelope is version 1 in both: the version byte, a key id, a
 nonce, the ciphertext and a tag, with the version, the kind of item and the
 key id as additional authenticated data.
+
+## Tested against 0.2
+
+`crates/zero-rs/tests/fixtures/0.2.0/` holds a data directory that zero-rs
+0.2.0 wrote, with every store it can write: logs released from their start,
+snapshots, map views with a compacted journal, blobs of one and of several
+chunks, and a JSON Lines export. `crates/zero-rs/tests/upgrade_0_2.rs`
+opens a copy with this version on every commit: it reads every record back,
+checks every answer against what 0.2.0 answered, writes to it, and opens it
+again. `make.sh` beside the fixtures builds 0.2.0 from its tag, offline,
+and with `against` has it read three directories this version leaves: one
+upgraded from the fixtures, the fixtures as this version leaves them when
+it opens them and stops with nothing appended and no snapshot taken at the
+stop, and one written from nothing. It reads each store on its own, and
+then opens the directory with a runtime of 0.2.0. The nightly run
+(`scripts/nightly.sh upgrade`) does this. What 0.2.0 does with each store
+of a directory this version wrote to:
+
+| Format | 0.2.0 on a directory this version wrote to |
+|---|---|
+| Partition count | reads it |
+| Log segment of format 3 | refuses the log: "segment N has a damaged header" |
+| A partition's snapshot, 2 | reads it, and it agrees |
+| A partition's snapshot, 3 | refuses it: "not a snapshot of this version" |
+| View journal, view base of version 1 | reads them, and they agree |
+| Blob file | reads it, and it agrees |
+| JSON Lines export | refuses it, its newest file being one this version began |
+
+Opened and stopped that way, the fixtures are as 0.2.0 left them, byte
+for byte, but for the export: this version adds its lock file and begins a
+new file of it, with its header alone. 0.2.0 then opens the log, reads the
+snapshots and the views, and its runtime answers every balance as before
+(D294); it refuses the export, whose newest file is the one this version
+began.
+
+Not exercised: a view base of version 2, and the close record, since the
+open of the log fails first. A record of version 2 cannot be reached: every
+record this version writes lies in a segment of format 3, which 0.2
+refuses.

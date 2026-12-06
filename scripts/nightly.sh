@@ -30,7 +30,10 @@
 # Needs what scripts/miri.sh and scripts/fuzz.sh need: the pinned nightly toolchain with Miri and
 # rust-src, and cargo-fuzz. The models of the queues need nothing but the stable toolchain: the
 # flag in the step's line is what builds them. It changes how every crate is built, so they are
-# built into a directory of their own (target/loom), apart from every other build.
+# built into a directory of their own (target/loom), apart from every other build. The step upgrade
+# needs the tag v0.2.0 in the repository's git and every crate of the tag's Cargo.lock in cargo's
+# cache: it builds 0.2.0 offline (crates/zero-rs/tests/fixtures/0.2.0/make.sh), and fails if a crate
+# is missing.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${NIGHTLY_LOGS:-$root/target/nightly}"
@@ -49,11 +52,12 @@ soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zer
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
 conformance  scripts/conformance/run.sh selftest && scripts/conformance/run.sh
+upgrade  rm -rf target/nightly/upgrade/tag && mkdir -p target/nightly/upgrade/tag && git archive v0.2.0 | tar -x -C target/nightly/upgrade/tag && sh crates/zero-rs/tests/fixtures/0.2.0/make.sh against target/nightly/upgrade/tag target/nightly/upgrade .
 EOF
 }
 # Steps that wait for what they would run. Each becomes a line above once it is in the repository:
 #   a test of 100,000 connections held at once
-#   the upgrade tests, and the tests of nodes of two versions in one group
+#   the tests of nodes of two versions in one group
 #   a dependency audit (cargo deny check)
 #   the public API compared with the last release's
 

@@ -567,6 +567,28 @@ and may release the log past facts whose staged blobs this version had not
 pinned yet; when this version runs on the data again, it keeps every staged
 blob for good, so none of those is lost.
 
+### Data directories of zero-rs 0.2
+
+A data directory that zero-rs 0.2.0 wrote, with any of the stores it writes
+(the log, snapshots, map views, blobs and a JSON Lines export), opens with
+this version and answers what 0.2.0 answered: each balance at its position,
+each view entry and checkpoint, each blob's bytes, the export's positions,
+and each command remembered by its idempotency key as a duplicate, with its
+first reply and position. This version then writes to it, and opens it
+again. `crates/zero-rs/tests/upgrade_0_2.rs` checks this on every commit
+against a directory 0.2.0 itself wrote.
+
+A view journal, a view base, a snapshot file, a partition's snapshot or a
+blob file of a later version is refused with the version it has. When the
+logs were closed in order with their next segment prepared, and no
+temporary file of a write cut short is left, the refusal changes nothing in
+the directory but what a JSON Lines export adds when it opens: its lock
+file, and, when its newest file has no checksums, a new file begun with its
+header. `crates/zero-rs/tests/upgrade_0_2.rs` compares the directory 0.2.0
+left byte for byte before and after each of these refusals. An open with
+recovery or preparation to do, after a crash or with no segment prepared,
+writes before the later stores are checked.
+
 ## What is not promised
 
 - **A runtime built without `Builder::group` is one node:** a disk that is
@@ -619,3 +641,18 @@ blob for good, so none of those is lost.
   partition, the one that owns its routing key.
 - **Latency figures are measurements, not promises.** They depend on the
   machine, the disk and the load. `zr-bench` measures them on yours.
+- **Going back to 0.2 after this version has opened a data directory.**
+  0.2 refuses the log from the first append on, a snapshot taken while the
+  partition remembers an idempotency key with its scope, and an export once
+  this version has opened it. After an open with nothing appended and no
+  snapshot taken at the stop, the directory is as 0.2 left it but for the
+  export, and 0.2 opens the log and answers as before. With the default
+  settings, it reads
+  the partition count, the views, the blobs and the snapshots of version 2
+  as this version wrote them: the nightly run has 0.2.0 read what this
+  version writes and compare, store by store. What it does with blobs kept
+  under tenant-keyed names or staged is under "Stores written by zero-rs
+  0.2". It cannot run on a directory this version has written to.
+- **A group with a member that runs 0.2.** 0.2 has no groups: it cannot be
+  a member of one, and nothing is promised of a group in which any node
+  runs 0.2.
