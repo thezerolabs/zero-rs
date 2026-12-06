@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn random_and_damaged_frames_never_panic_and_what_is_accepted_is_written_back_the_same() {
-        let mut rng = Rng::new(0x0b10_b5ee_d5);
+        let mut rng = Rng::new(0x000b_10b5_eed5);
         let (mut whole, mut damaged_taken, mut random_taken) = (0u32, 0u32, 0u32);
         for _ in 0..20_000 {
             // A message as a replica would send it.
