@@ -311,7 +311,10 @@ mod tests {
             });
             let there = other.join().expect("the other thread counts");
             assert_eq!(here, 0, "the count here, which allocated nothing");
-            assert_eq!(there, 6, "the other thread's count: five boxes and a vector");
+            assert_eq!(
+                there, 6,
+                "the other thread's count: five boxes and a vector"
+            );
         });
     }
 
