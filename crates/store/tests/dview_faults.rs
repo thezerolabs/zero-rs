@@ -1656,50 +1656,59 @@ fn crash_run<B: BackUnderTest>(
                 if let Some(text) = store.damage() {
                     panic!("{what}: the store opened as damaged: {text}");
                 }
-                let had_doubt = in_doubt.is_some();
-                let (found, was_in_doubt) =
-                    settle(read_back(&store, &what), acked, in_doubt.take(), &what);
-                acked = found;
-                if let Some(tally) = tally.as_deref_mut() {
-                    if was_in_doubt {
-                        tally.in_doubt_survived += 1;
-                    } else if had_doubt {
-                        tally.in_doubt_lost += 1;
+                if steps.crashed() {
+                    // `begin_prepare` inside `Journal::open` can trip the crash
+                    // hook without being polled yet; treat the round as crashed
+                    // during open rather than reading through a dead handle.
+                    if let Some(tally) = tally.as_deref_mut() {
+                        tally.crashed_while_opening += 1;
                     }
-                }
-                for _ in 0..COMMITS_PER_ROUND {
-                    let (batch, checkpoint) = next_batch(&mut rng, &acked);
-                    match store.commit(&batch, Lsn(checkpoint)) {
-                        Ok(()) => acked.apply(&batch, checkpoint),
-                        Err(e) => {
+                } else {
+                    let had_doubt = in_doubt.is_some();
+                    let (found, was_in_doubt) =
+                        settle(read_back(&store, &what), acked, in_doubt.take(), &what);
+                    acked = found;
+                    if let Some(tally) = tally.as_deref_mut() {
+                        if was_in_doubt {
+                            tally.in_doubt_survived += 1;
+                        } else if had_doubt {
+                            tally.in_doubt_lost += 1;
+                        }
+                    }
+                    for _ in 0..COMMITS_PER_ROUND {
+                        let (batch, checkpoint) = next_batch(&mut rng, &acked);
+                        match store.commit(&batch, Lsn(checkpoint)) {
+                            Ok(()) => acked.apply(&batch, checkpoint),
+                            Err(e) => {
+                                assert!(
+                                    steps.crashed(),
+                                    "{what}: a commit failed without a crash: {e}"
+                                );
+                                let mut next = acked.clone();
+                                next.apply(&batch, checkpoint);
+                                in_doubt = Some(next);
+                                break;
+                            }
+                        }
+                        if stepping.below(3) == 0
+                            && let Err(e) = store.step()
+                        {
                             assert!(
                                 steps.crashed(),
-                                "{what}: a commit failed without a crash: {e}"
+                                "{what}: a step failed without a crash: {e}"
                             );
-                            let mut next = acked.clone();
-                            next.apply(&batch, checkpoint);
-                            in_doubt = Some(next);
                             break;
                         }
                     }
-                    if stepping.below(3) == 0
-                        && let Err(e) = store.step()
-                    {
+                    if !steps.crashed() {
                         assert!(
-                            steps.crashed(),
-                            "{what}: a step failed without a crash: {e}"
+                            read_back(&store, &what) == acked,
+                            "{what}: the store answers with something other than the acknowledged batches"
                         );
-                        break;
                     }
-                }
-                if !steps.crashed() {
-                    assert!(
-                        read_back(&store, &what) == acked,
-                        "{what}: the store answers with something other than the acknowledged batches"
-                    );
-                }
-                if let Some(tally) = tally.as_deref_mut() {
-                    tally.count(&store);
+                    if let Some(tally) = tally.as_deref_mut() {
+                        tally.count(&store);
+                    }
                 }
             }
         }
