@@ -35,7 +35,7 @@ const COMMITS_PER_ROUND: usize = 14;
 /// unless `ZR_SIM_SEEDS` asks for more. They are fewer than the others:
 /// with segments of 128 MiB every open reads as much, and a run opens the
 /// store seventeen times. `ZR_SIM_SEEDS=300` runs all of [`SEEDS`] with
-/// those settings.
+/// those settings, as the nightly run does (scripts/nightly.sh).
 const DEFAULT_SEEDS: u64 = 30;
 /// The parts those runs are split into, which the harness runs side by
 /// side.

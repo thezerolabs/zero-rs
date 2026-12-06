@@ -19,6 +19,14 @@
 #                           serving an application (default 240)
 #   NIGHTLY_LOOM_BOUND      how often a schedule of a model of the queues may take a thread off
 #                           the processor while it could still run (default 3)
+#   NIGHTLY_DVIEW_SEEDS     the seeds of the crashes of the store's view under its default
+#                           settings, of which the gate runs 30 (default 300, all there are)
+#   NIGHTLY_HOPS_REQUESTS   the requests of the count of a group client's hops, of which the gate
+#                           sends 200 (default 1000)
+#
+# The dview and hops steps are the full sets of two tests whose gate runs a part. They keep the
+# debug assertions and overflow checks of the gate's build. dview builds the workspace's crates at
+# opt-level 1, so that its 300 seeds take minutes rather than most of an hour.
 #
 # The output of each step goes to target/nightly/<step>.log (NIGHTLY_LOGS). A step that fails
 # prints the lines of its log that say what failed, what each test that failed printed (its panic
@@ -42,6 +50,8 @@ soak_seeds="${NIGHTLY_SOAK_SEEDS:-20000}"
 soak_steps="${NIGHTLY_SOAK_STEPS:-600}"
 cluster_seeds="${NIGHTLY_CLUSTER_SEEDS:-240}"
 loom_bound="${NIGHTLY_LOOM_BOUND:-3}"
+dview_seeds="${NIGHTLY_DVIEW_SEEDS:-300}"
+hops_requests="${NIGHTLY_HOPS_REQUESTS:-1000}"
 
 steps() {
   cat << 'EOF'
@@ -51,6 +61,8 @@ fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
+dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
+hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --test group_hops -- --nocapture
 conformance  scripts/conformance/run.sh selftest && scripts/conformance/run.sh
 upgrade  rm -rf target/nightly/upgrade/tag && mkdir -p target/nightly/upgrade/tag && git archive v0.2.0 | tar -x -C target/nightly/upgrade/tag && sh crates/zero-rs/tests/fixtures/0.2.0/make.sh against target/nightly/upgrade/tag target/nightly/upgrade .
 EOF

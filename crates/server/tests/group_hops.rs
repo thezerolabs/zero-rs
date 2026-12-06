@@ -20,8 +20,27 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// The partitions of each node.
 const PARTITIONS: u32 = 4;
 
-/// The requests the client sends.
-const REQUESTS: usize = 1_000;
+/// The requests the client sends in every run of the tests. They go to the
+/// partitions in turn, so each class of request the test has is met fifty
+/// times: a request to each of the four partitions, coming after one to
+/// another partition, whichever node is that partition's primary.
+/// `ZR_GROUP_HOPS_REQUESTS` asks for another number; the nightly run asks
+/// for 1,000 (scripts/nightly.sh).
+const REQUESTS: usize = 200;
+
+/// The requests to send: [`REQUESTS`], or what `ZR_GROUP_HOPS_REQUESTS`
+/// asks for. A value that is not a number above zero fails the test rather
+/// than run another number than the one asked for.
+fn requests() -> usize {
+    match std::env::var("ZR_GROUP_HOPS_REQUESTS") {
+        Err(std::env::VarError::NotPresent) => REQUESTS,
+        Ok(text) => match text.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => panic!("ZR_GROUP_HOPS_REQUESTS={text:?} is not a number of requests above zero"),
+        },
+        Err(e) => panic!("ZR_GROUP_HOPS_REQUESTS: {e}"),
+    }
+}
 
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
@@ -92,6 +111,7 @@ fn primary_of(addrs: &[SocketAddr], key: &str) -> usize {
 
 #[test]
 fn a_group_client_counts_its_hops_over_the_keys_of_every_partition() {
+    let requests = requests();
     let (nodes, addrs) = group();
     // A key of each partition, as the nodes place keys.
     let handle = nodes[0].runtime.handle();
@@ -111,7 +131,7 @@ fn a_group_client_counts_its_hops_over_the_keys_of_every_partition() {
     let mut client = GroupClient::new(addrs.clone());
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     let (mut accepted, mut refused) = (0, 0);
-    for n in 0..REQUESTS {
+    for n in 0..requests {
         let key = keys[n % keys.len()].clone();
         match client.command("deposit", key, "1").unwrap() {
             Reply::Accepted { .. } => accepted += 1,
@@ -126,14 +146,14 @@ fn a_group_client_counts_its_hops_over_the_keys_of_every_partition() {
     // primary is elsewhere, while the primaries stay where they are.
     let remembered = before.iter().filter(|&&node| node != 0).count();
     println!(
-        "group hops: {hops} over {REQUESTS} requests ({:.3} a request), {accepted} accepted, \
+        "group hops: {hops} over {requests} requests ({:.3} a request), {accepted} accepted, \
          {refused} refused; primaries by partition before {before:?}, after {after:?}; a node \
          for each partition would have made {remembered}",
-        hops as f64 / REQUESTS as f64
+        hops as f64 / requests as f64
     );
-    assert_eq!(accepted + refused, REQUESTS);
+    assert_eq!(accepted + refused, requests);
     // At most one hop a request, by the rule of one hop.
-    assert!(hops <= REQUESTS as u64, "{hops}");
+    assert!(hops <= requests as u64, "{hops}");
     for node in nodes {
         node.stop();
     }
