@@ -82,6 +82,13 @@ pub(crate) struct PartShared<A: App> {
     /// nothing more on the disk, even within the turn that call was in.
     /// Unset for a replica of a group, whose disk thread reads `left`.
     pub(crate) halt: OnceLock<LogHalt>,
+    /// A shutdown gave up waiting for the thread that runs the partition's
+    /// followers, and left it running: once the call it is held in
+    /// returns, it does no more for the partition. It releases none of the
+    /// log and takes no snapshot; the partition's own log is halted as
+    /// well, where it can be, so that a release it is held in removes
+    /// nothing more.
+    pub(crate) followers_left: AtomicBool,
     /// The submissions of the log's rings entered again, and the time paused
     /// for them in nanoseconds, as the thread that writes the log last
     /// published them. Written when they change, which is rare.
@@ -90,7 +97,9 @@ pub(crate) struct PartShared<A: App> {
 }
 
 impl<A: App> PartShared<A> {
-    pub(crate) fn new(tx: mpsc::Sender<Request<A>>) -> PartShared<A> {
+    /// The partition that `tx` sends to, its writes watched through
+    /// `stall`.
+    pub(crate) fn new(tx: mpsc::Sender<Request<A>>, stall: Stall) -> PartShared<A> {
         PartShared {
             tx,
             sleeping: AtomicU8::new(AWAKE),
@@ -107,9 +116,10 @@ impl<A: App> PartShared<A> {
             tables: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
-            stall: Stall::new(),
+            stall,
             left: AtomicBool::new(false),
             halt: OnceLock::new(),
+            followers_left: AtomicBool::new(false),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
         }
@@ -137,6 +147,12 @@ impl<A: App> PartShared<A> {
     /// Whether a shutdown left the thread that writes the log running.
     pub(crate) fn is_left(&self) -> bool {
         self.left.load(Ordering::SeqCst)
+    }
+
+    /// Whether a shutdown left the thread of the partition's followers
+    /// running.
+    pub(crate) fn are_followers_left(&self) -> bool {
+        self.followers_left.load(Ordering::SeqCst)
     }
 
     /// Records why the partition stopped. A thread left running at shutdown
@@ -1243,7 +1259,7 @@ mod tests {
     #[test]
     fn what_the_rings_entered_again_reaches_the_partitions_counters() {
         let (tx, _rx) = mpsc::channel(4);
-        let part = PartShared::<Ledger>::new(tx);
+        let part = PartShared::<Ledger>::new(tx, Stall::new());
         let mut seen = zr_io::Resubmits::default();
         part.note_resubmits(&mut seen);
         assert_eq!(part.snapshot().resubmits, 0);

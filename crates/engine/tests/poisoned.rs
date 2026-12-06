@@ -211,6 +211,7 @@ const CALLS: &[(&str, &str)] = &[
     ("next_timer", "reads"),
     ("stats", "reads"),
     ("held", "reads"),
+    ("append_stamp", "reads"),
     ("halt", "stops"),
     ("step_down", "stops"),
     ("command", "refused"),

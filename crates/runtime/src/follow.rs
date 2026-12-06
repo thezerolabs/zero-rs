@@ -345,9 +345,19 @@ impl<A: App> PartFollowers<A> {
         }
     }
 
+    /// Whether a shutdown left this thread running. Once the call it was
+    /// held in has returned, it does no more for the partition: it steps
+    /// no follower, releases none of the log, and takes no snapshot.
+    fn left_at_shutdown(&self, shared: &Shared<A>) -> bool {
+        shared.parts[self.partition as usize].are_followers_left()
+    }
+
     /// One bounded round of work for every follower of the partition.
     /// Returns whether any of them got further.
     fn step(&mut self, shared: &Shared<A>, now: Instant) -> bool {
+        if self.left_at_shutdown(shared) {
+            return false;
+        }
         let mut progress = false;
         let mut failed = false;
         match guarded(|| self.restart(shared)) {
@@ -387,6 +397,9 @@ impl<A: App> PartFollowers<A> {
             self.waits.resize(self.others.len(), Backoff::default());
         }
         for at in 0..self.others.len() {
+            if self.left_at_shutdown(shared) {
+                break;
+            }
             if self.waits[at].waits(now) {
                 continue;
             }
@@ -421,6 +434,9 @@ impl<A: App> PartFollowers<A> {
 
     /// Lets the log drop what no follower needs any more.
     fn release(&mut self, shared: &Shared<A>) {
+        if self.left_at_shutdown(shared) {
+            return;
+        }
         let Some(replica) = &mut self.replica else {
             return;
         };
@@ -440,6 +456,11 @@ impl<A: App> PartFollowers<A> {
             return;
         }
         let result = replica.release(others).map(|()| true);
+        if self.left_at_shutdown(shared) {
+            // A release that the halt ended is not told of: health says
+            // already that the thread was left.
+            return;
+        }
         self.note(shared, "log release", &result);
         if result.is_ok() {
             self.released = upto;
@@ -452,6 +473,9 @@ impl<A: App> PartFollowers<A> {
         // A follower that failed and waits to try again holds up no
         // subscriber.
         let mut progress = self.catch_up(shared);
+        if self.left_at_shutdown(shared) {
+            return progress;
+        }
         if !stopping && self.retry_at.is_some_and(|at| now < at) {
             self.scrub(shared, stopping);
             return progress;
@@ -506,9 +530,10 @@ impl<A: App> PartFollowers<A> {
     }
 
     /// The last thing a follower does: a snapshot of where it has got to, so
-    /// that the next start has little to replay.
+    /// that the next start has little to replay. A thread a shutdown left
+    /// running takes none.
     fn finish(&mut self, shared: &Shared<A>) {
-        if !shared.cfg.snapshot_on_shutdown {
+        if !shared.cfg.snapshot_on_shutdown || self.left_at_shutdown(shared) {
             return;
         }
         // A copy that the application panicked in is not saved: the next

@@ -144,7 +144,11 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         out.push_str(&waited.as_millis().to_string());
         out.push('}');
     }
-    out.push_str("],\"followers\":[");
+    // The threads a shutdown left running that have not ended: each holds
+    // the storage until it does.
+    out.push_str("],\"left_running\":");
+    out.push_str(&health.left_running.to_string());
+    out.push_str(",\"followers\":[");
     for (i, (partition, follower, error)) in health.followers.iter().enumerate() {
         if i > 0 {
             out.push(',');

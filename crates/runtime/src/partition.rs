@@ -325,31 +325,36 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         worked
     }
 
-    /// Stamps the time a write-and-sync of the log began, and clears the
-    /// stamp when it has ended, for the watch outside this thread. Called
-    /// once a turn, the turns of a shutdown's wait included: a turn that
-    /// begins no write and ends none reads three of the engine's fields and
-    /// compares, and stores nothing. A write that begins as the one before
-    /// ends is stamped anew, once.
+    /// Stamps the time a write-and-sync of the log began, for the watch
+    /// outside this thread. The engine clears the stamp as it collects the
+    /// write's end, before the hooks told of it run, so that a hook that
+    /// holds the thread does not keep a write that has ended listed as
+    /// stalled ([`Engine::append_stamp`](zr_engine::Engine::append_stamp)).
+    /// Called once a turn, the turns of a shutdown's wait included: a turn
+    /// that begins no write reads three of the engine's fields and
+    /// compares, and stores nothing. A write is known by the position after
+    /// the last append completed, which no two writes share, so that one
+    /// that begins as the one before ends is stamped anew, once.
     ///
     /// A stopped engine has no write it waits for: one that failed has
-    /// ended. A shutdown that gave up on a write halts the engine and takes
-    /// no more turns, so that write stays stamped, as it is still
-    /// outstanding.
+    /// ended. An engine that stopped with a write it had not collected has
+    /// not cleared the stamp, and it is cleared here. A shutdown that gave
+    /// up on a write halts the engine and takes no more turns, so that write
+    /// stays stamped, as it is still outstanding.
     fn note_write(&mut self) {
         let engine = &self.engine;
         let writing = if engine.is_appending() && !engine.is_stopped() {
-            engine.durable().0 + 1
+            engine.settled().0 + 1
         } else {
             0
         };
         if writing != self.stamped {
             self.stamped = writing;
             let stall = &self.shared.parts[self.id as usize].stall;
-            if writing == 0 {
-                stall.end();
-            } else {
+            if writing != 0 {
                 stall.begin(Instant::now());
+            } else if engine.is_stopped() {
+                stall.end();
             }
         }
     }

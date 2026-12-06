@@ -6,8 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use zr_base::CachePadded;
 use zr_core::record::{GROUP_RECORD_MAX, RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
@@ -693,6 +695,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
+    /// Cleared as each append ends ([`Engine::append_stamp`]).
+    stamp: Arc<CachePadded<AtomicU64>>,
     /// The change of the group's members whose record is not durable yet.
     /// While there is one, `building` holds what was decided after it, and
     /// waits for it.
@@ -897,6 +901,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             durable,
             building: Records::new(),
             flying: None,
+            stamp: Arc::default(),
             change: None,
             gather,
             ready: VecDeque::new(),
@@ -1087,6 +1092,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Whether an append is on its way to the log.
     pub fn is_appending(&self) -> bool {
         self.flying.is_some()
+    }
+
+    /// A cell the engine stores 0 in as soon as it collects the end of an
+    /// append, whatever its outcome, before it does anything else with it:
+    /// before what waits for the append is released, and before the hooks
+    /// told of it run. It stores nothing else there. Whoever begins the
+    /// engine's writes may mark the cell as an append begins, for a thread
+    /// that watches the disk from outside: a mark it reads is then that of
+    /// an append still outstanding, even while a hook holds the thread
+    /// that runs the engine. The cell has a line of its own; the cost is a
+    /// store to it for each append.
+    pub fn append_stamp(&self) -> Arc<CachePadded<AtomicU64>> {
+        self.stamp.clone()
     }
 
     /// Waits until the append in flight may have completed, or until
@@ -2054,7 +2072,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         let mut progress = false;
         if let Some(last) = self.flying {
-            match self.log.poll_append() {
+            let polled = self.log.poll_append();
+            if polled.is_some() {
+                self.stamp.store(0, Ordering::Relaxed);
+            }
+            match polled {
                 None => {}
                 Some(Ok(lsn)) if lsn == last => {
                     self.flying = None;

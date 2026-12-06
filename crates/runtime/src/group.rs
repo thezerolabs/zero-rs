@@ -1966,7 +1966,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     let mut inboxes = Vec::new();
     for o in &opened {
         let (tx, rx) = mpsc::channel(cfg.request_queue);
-        let part = PartShared::new(tx);
+        let part = PartShared::new(tx, Stall::new());
         let inbox = Arc::new(GroupInbox::new(
             group.inbox,
             group.inbox_bytes,

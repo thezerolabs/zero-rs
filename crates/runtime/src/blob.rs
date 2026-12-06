@@ -132,6 +132,9 @@ const SWEEP_BATCH: usize = 1024;
 struct Sleeper {
     sleeping: AtomicBool,
     thread: OnceLock<Thread>,
+    /// A shutdown left the worker running: once the call it is held in
+    /// returns, it answers the job it was doing and takes no other.
+    left: AtomicBool,
 }
 
 /// What callers need to reach the workers.
@@ -450,6 +453,20 @@ impl BlobShared {
         self.working.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Worker `index` was left running by a shutdown: health says so,
+    /// among the workers out of service, as it does for the other threads
+    /// left.
+    pub(crate) fn left_running(&self, index: usize) {
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                index,
+                "left running at shutdown: it had not ended within the grace and the margin"
+                    .to_string(),
+            ));
+    }
+
     /// Worker `index`'s scrub of the store panicked: health says so, and
     /// the worker goes on with its jobs.
     fn scrub_failed(&self, index: usize, text: String) {
@@ -725,6 +742,30 @@ fn work<A: App>(
     }
 }
 
+/// Tells worker `index` that a shutdown has left it running, and refuses
+/// the jobs still queued: the workers that ended closed the queue as they
+/// did, and one left would take them once its call returns. From then on
+/// the worker takes no other job, and neither sweeps nor scrubs.
+pub(crate) fn leave<A: App>(shared: &Shared<A>, index: usize) {
+    let Some(pool) = shared.blobs.as_ref() else {
+        return;
+    };
+    if let Some(worker) = pool.workers.get(index) {
+        worker.left.store(true, Ordering::SeqCst);
+    }
+    close(shared, pool);
+}
+
+/// Closes the queue, and refuses what is still in it: the runtime is
+/// shutting down.
+fn close<A: App>(shared: &Shared<A>, pool: &BlobShared) {
+    let shutting_down = || Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
+    pool.receiver().close(|job| {
+        pool.taken(&job);
+        refuse(shared, job, shutting_down())
+    });
+}
+
 /// The loop of worker `index`, with its own handle onto the store. Ends
 /// when the runtime stops its workers. The first worker also sweeps.
 pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<dyn BlobStore>) {
@@ -769,12 +810,15 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         pool.failed(index, said);
         *failed = Some(text);
     };
+    // A worker a shutdown left running does nothing more once the call it
+    // was held in has returned and its job is answered.
+    let left = || me.left.load(Ordering::SeqCst);
     loop {
         loop {
             // A worker without a store leaves the jobs to those that have
             // one. With none left it refuses them.
             let serves = failed.is_none() || pool.working.load(Ordering::SeqCst) == 0;
-            if !serves {
+            if !serves || left() {
                 break;
             }
             let Some(job) = pool.pop() else { break };
@@ -791,6 +835,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
                 continue;
             }
             answer.give(&shared);
+            if left() {
+                break;
+            }
             if sweeps && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due)) {
                 give_up(&mut failed, text);
             }
@@ -798,7 +845,7 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
                 scrub_step(&mut scrub);
             }
         }
-        if shared.workers_stop.load(Ordering::SeqCst) {
+        if shared.workers_stop.load(Ordering::SeqCst) || left() {
             break;
         }
         if sweeps
@@ -834,11 +881,7 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     }
     // The first worker to stop closes the queue. Whatever is still queued is
     // answered, not dropped; the other workers finish the job in hand.
-    let shutting_down = || Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
-    pool.receiver().close(|job| {
-        pool.taken(&job);
-        refuse(&shared, job, shutting_down())
-    });
+    close(&shared, pool);
 }
 
 #[cfg(test)]

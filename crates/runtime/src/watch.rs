@@ -3,19 +3,25 @@
 //! A write-and-sync that the device never answers holds up its partition:
 //! the thread that waits for it cannot say so, and nothing it waits for is
 //! acknowledged. The thread that waits for the disk (a partition's own, or
-//! a replica's disk thread) stamps the time a write-and-sync began and
-//! clears the stamp when it ends; a thread of the runtime's own reads the
-//! stamps a few times a second and marks a partition stalled once its write
-//! has been outstanding for [`stall_after`](crate::RuntimeConfig::stall_after),
+//! a replica's disk thread) stamps the time a write-and-sync began, and the
+//! stamp is cleared as soon as it ends: on a partition's own thread by the
+//! engine, as it collects the end of the append and before the hooks told
+//! of it run ([`Engine::append_stamp`](zr_engine::Engine::append_stamp)),
+//! so that a hook that holds the thread does not keep a write that has
+//! ended listed. A thread of the runtime's own reads the stamps a few times
+//! a second and marks a partition stalled once its write has been
+//! outstanding for [`stall_after`](crate::RuntimeConfig::stall_after),
 //! counting each such write once. Health lists the partitions marked, with
-//! how long each has waited.
+//! how long each has waited, and leaves out at once one whose write has
+//! ended.
 //!
 //! Nothing is retried and nothing is answered early: the watch only tells.
 //! The cost on the command path is the stamp: a reading of the clock
 //! (`Instant::now()`) as a write-and-sync begins and two stores to a line of
-//! its own for each write, and in a turn that begins or ends none, one
-//! compare. A replica's disk thread reads the clock for each operation
-//! anyway, for its counts, and the stamp reuses that reading.
+//! its own for each write, one as it begins and one as it ends, and in a
+//! turn that begins none, one compare. A replica's disk thread reads the
+//! clock for each operation anyway, for its counts, and the stamp reuses
+//! that reading.
 //!
 //! What is stamped is a write-and-sync of the log, and nothing else: a
 //! partition's appends and the operations of a replica that write and sync
@@ -73,13 +79,14 @@ fn since(stamp: u64, now: Instant) -> Duration {
 ///
 /// Each half has a line of its own (`CachePadded`, 128 bytes on the
 /// machines this runs on): the first is written only by the thread that
-/// waits for the disk, twice for each write-and-sync, and read by the watch
-/// once a tick; the second is written only by the watch, when what it finds
-/// changes. No edge and no sender writes either.
+/// waits for the disk, twice for each write-and-sync (once by its engine,
+/// on a partition's own thread), and read by the watch once a tick; the
+/// second is written only by the watch, when what it finds changes. No edge
+/// and no sender writes either.
 pub(crate) struct Stall {
     /// The stamp of the time the write-and-sync outstanding began; 0 while
     /// none is.
-    since: CachePadded<AtomicU64>,
+    since: Arc<CachePadded<AtomicU64>>,
     found: CachePadded<Found>,
 }
 
@@ -97,10 +104,17 @@ struct Found {
 
 impl Stall {
     pub(crate) fn new() -> Stall {
+        Stall::over(Arc::default())
+    }
+
+    /// A watch on the stamp in `since`, a cell that the engine that writes
+    /// the log also clears as each write ends
+    /// ([`Engine::append_stamp`](zr_engine::Engine::append_stamp)).
+    pub(crate) fn over(since: Arc<CachePadded<AtomicU64>>) -> Stall {
         // Before any write can be stamped.
         let _ = epoch();
         Stall {
-            since: CachePadded::default(),
+            since,
             found: CachePadded::default(),
         }
     }

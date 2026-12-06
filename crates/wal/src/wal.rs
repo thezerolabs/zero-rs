@@ -97,6 +97,13 @@ impl Shared {
     /// segment back, below others that are gone for good. It comes back
     /// empty, which the open takes for a released segment; it never comes
     /// back whole with a hole after it (DX11322).
+    ///
+    /// A log halted meanwhile, from another thread too, is left as it is
+    /// from then on: the halt is read before each segment is touched and
+    /// again before its file is removed, so that a release held in a sync
+    /// by a disk that stalls removes nothing once it returns, and syncs no
+    /// directory. The segment it emptied stays, empty, which the next open
+    /// puts right.
     pub(crate) fn release_before(&self, lsn: Lsn) -> Result<(), LogError> {
         let mut stopped = self
             .release_stopped
@@ -108,16 +115,15 @@ impl Shared {
                  the log releases nothing more until it is opened again",
             )));
         }
-        if self.halted.load(Ordering::Acquire) {
-            // A release writes and syncs files of the log, and a log that
-            // has stopped is left as it is.
-            return Err(LogError::Io(io::Error::other(
-                "the log has stopped: it releases nothing until it is opened again",
-            )));
-        }
         let mut removed = false;
         let mut failed = None;
         loop {
+            if self.halted.load(Ordering::Acquire) {
+                // A release writes and syncs files of the log, and a log
+                // that has stopped is left as it is.
+                failed = Some(halted_error());
+                break;
+            }
             // Out of the list before its file is touched: a reader that
             // meets the end of the file where records were then finds the
             // segment gone as well, and reports the position as released,
@@ -161,6 +167,12 @@ impl Shared {
                 failed = Some(e);
                 break;
             }
+            if self.halted.load(Ordering::Acquire) {
+                // Halted while the file was synced: out of the log, empty,
+                // and still there.
+                failed = Some(halted_error());
+                break;
+            }
             match self.dir.remove(&name) {
                 Ok(()) => removed = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -172,7 +184,7 @@ impl Shared {
                 }
             }
         }
-        if removed {
+        if removed && !self.halted.load(Ordering::Acquire) {
             // When this fails the removals are in doubt and nothing else
             // is: a segment that comes back is empty.
             if let Err(e) = self.dir.sync() {
@@ -184,6 +196,11 @@ impl Shared {
             None => Ok(()),
         }
     }
+}
+
+/// What a release of a log that has stopped fails with.
+fn halted_error() -> io::Error {
+    io::Error::other("the log has stopped: it releases nothing until it is opened again")
 }
 
 /// The segment being written.

@@ -13,7 +13,10 @@
 //!
 //! * `health` asks for `GET /healthz`, which every HTTP listener of a
 //!   server answers, and says whether every partition is serving, which
-//!   have stopped and why, and which followers are failing.
+//!   have stopped and why, which are stalled and how long their write has
+//!   waited, which followers are failing, which blob workers are out of
+//!   service, and how many threads a shutdown left running still hold the
+//!   storage.
 //! * `stats` asks for `GET /metrics`, which a server answers only on the
 //!   listeners named in its `metrics_listeners`, and shows the counters it
 //!   finds there: those of each partition, those of each edge thread, and
@@ -74,8 +77,8 @@
 //!
 //! | Status | Meaning |
 //! |---|---|
-//! | 0 | The server answered. For `health`: every partition is serving and no follower is failing. |
-//! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. For `reload-tls`: the reload was refused, and the server keeps the certificates it had. |
+//! | 0 | The server answered. For `health`: the server says it is well: every partition is serving, none is stalled, no follower is failing, and no thread a shutdown left is running. |
+//! | 1 | The server answered `health` and says it is not well: a partition has stopped or is stalled, a follower is failing, a blob worker is out of service, or a thread a shutdown left is running. For `reload-tls`: the reload was refused, and the server keeps the certificates it had. |
 //! | 2 | The command line is wrong, or the file of roots it names cannot be used. |
 //! | 3 | No answer: the server could not be reached, did not answer in time, did not pass the checks of TLS, answered something other than what was asked for, or does not serve `/metrics` or `/admin/reload-tls` on that listener. |
 //! | 4 | The operator's path refused the credential, or was given none. |
@@ -593,8 +596,11 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
     Ok((out, code))
 }
 
-/// Says what a health report holds, one line for the whole and one for
-/// each partition stopped or stalled and each follower failing.
+/// Says what a health report holds: one line for the whole, one for each
+/// partition stopped or stalled, each follower failing and each blob worker
+/// out of service, and one for the threads a shutdown left running, if any are.
+/// A blob worker is given by number only, as the report gives it: whether
+/// its store panicked or a shutdown left it, the runtime's own health says.
 fn describe(report: &Json, status: &str, out: &mut String) {
     let partitions = number_at(report, "partitions");
     let noun = if partitions == "1" {
@@ -638,6 +644,26 @@ fn describe(report: &Json, status: &str, out: &mut String) {
             number_at(failing, "partition"),
             text_at(failing, "follower"),
             text_at(failing, "error")
+        );
+    }
+    for worker in report
+        .get("blob_workers")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let number = worker.as_number().unwrap_or("?");
+        let _ = writeln!(out, "  blob worker {number} is out of service");
+    }
+    let left = number_at(report, "left_running");
+    if left != "?" && left != "0" {
+        let (threads, hold) = if left == "1" {
+            ("thread", "holds")
+        } else {
+            ("threads", "hold")
+        };
+        let _ = writeln!(
+            out,
+            "  {left} {threads} left running at shutdown still {hold} the storage"
         );
     }
 }

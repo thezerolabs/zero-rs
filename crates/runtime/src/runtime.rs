@@ -34,6 +34,7 @@ use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
 use crate::stream::Subscription;
+use crate::watch::Stall;
 
 pub(crate) type MakeView<A> =
     Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
@@ -582,7 +583,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             queues.push(rx);
         }
 
-        let parts: Vec<PartShared<A>> = senders.into_iter().map(PartShared::new).collect();
+        // Each partition's stall is watched through its engine's stamp,
+        // which the engine clears as each write ends.
+        let parts: Vec<PartShared<A>> = senders
+            .into_iter()
+            .zip(&engines)
+            .map(|(tx, engine)| PartShared::new(tx, Stall::over(engine.append_stamp())))
+            .collect();
         for (part, damage) in parts.iter().zip(covered) {
             if let Some(damage) = damage {
                 part.scrub.count_damage(damage);
@@ -973,32 +980,44 @@ impl<A: App> Runtime<A> {
     /// does not answer, say) is left running, and [`Handle::health`] says
     /// so: a partition's thread or a replica's disk thread lists its
     /// partition as stopped, with the reason; a follower thread lists
-    /// itself as failing for each partition it follows; and
-    /// [`Health::left_running`] counts the threads left that have not ended
-    /// yet. What is left of such a thread:
+    /// itself as failing for each partition it follows; a blob worker lists
+    /// itself in [`Health::blob_workers`]; and [`Health::left_running`]
+    /// counts the threads left that have not ended yet. What is left of
+    /// such a thread:
     ///
     /// - The call it waits in is not taken back. A write the disk holds may
-    ///   still land, and nothing that waits for it is acknowledged.
-    /// - The thread that writes a partition's log (the partition's own, or
-    ///   a replica's disk thread) starts no other operation on it: a
+    ///   still land, and nothing that waits for it is acknowledged; a
+    ///   snapshot, a view's file or a blob that was being written may be
+    ///   written whole.
+    /// - Once that call returns it starts nothing more on the storage. The
+    ///   thread that writes a partition's log (the partition's own, or a
+    ///   replica's disk thread) starts no other operation on it: a
     ///   partition's own log is halted
     ///   ([`Log::halt_handle`](zr_core::Log::halt_handle)), so that the
     ///   partition, once the call it is held in returns (the disk's or the
     ///   application's, a hook say), writes nothing more, not even a batch
     ///   it had built; and a replica's disk thread ends the operation it is
-    ///   in and runs none of those queued behind it. A log of a
+    ///   in and runs none of those queued behind it. A follower thread
+    ///   releases none of the log and takes no snapshot, and the logs of
+    ///   the partitions it follows are halted too: a release it is held in,
+    ///   in the sync of a segment it has emptied say, removes no segment
+    ///   once the sync returns, whether or not the partition's own thread
+    ///   was left. A blob worker begins no other blob, and the blobs still
+    ///   queued are refused by the shutdown, with
+    ///   [`ShuttingDown`](zr_core::RefusalCode::ShuttingDown). A log of a
     ///   [`Storage`] of your own that gives no halt handle is stopped only
-    ///   between the calls the partition makes on it. Another thread left
-    ///   (a follower, a blob worker) may still write its own files: a
-    ///   view's, a snapshot, a blob.
+    ///   between the calls made on it.
     /// - It may still call the application's code as it ends: hooks, the
     ///   ends of subscriptions, sinks, views, and an edge's
     ///   [`Notify`](crate::Notify).
     /// - It holds the storage's lock ([`Storage::lock`]) until it ends, so
     ///   a runtime started on the same storage meanwhile, in this process or
     ///   another, is refused with [`RuntimeError::StorageInUse`] and never
-    ///   has its files written over. Once `left_running` reads 0, no thread
-    ///   of this runtime holds the storage.
+    ///   has its files written over. The threads are counted as they are
+    ///   left, at the end of the shutdown: once `shutdown` has returned, or
+    ///   the runtime has been dropped, a `left_running` of 0 says that no
+    ///   thread of this runtime holds the storage. Before then it reads 0
+    ///   while a thread the shutdown is about to leave still runs.
     ///
     /// Such a thread ends when what it waits for does, or with the process.
     pub fn shutdown(mut self) {
@@ -1091,18 +1110,41 @@ fn partition_thread(name: &str) -> Option<(usize, &'static str)> {
         .or_else(|| number("zr-disk-").map(|p| (p, "its disk thread")))
 }
 
+/// The partitions whose followers the follower thread numbered `thread`
+/// runs.
+fn followed<A: App>(shared: &Shared<A>, thread: usize) -> impl Iterator<Item = usize> {
+    (thread..shared.parts.len()).step_by(shared.follower_threads.max(1))
+}
+
+/// Halts the partition's own log, where it can be halted from another
+/// thread.
+fn halt<A: App>(part: &PartShared<A>) {
+    if let Some(halt) = part.halt.get() {
+        halt.halt();
+    }
+}
+
 /// Leaves a thread running that has not ended by the shutdown's deadline,
-/// and says so in health. The thread of a partition, or its disk thread, is
-/// told first that it is left, and a partition's own log is halted: the
-/// call it is in is the last it makes of the disk. One that ended meanwhile
-/// is joined, and not told of.
+/// and says so in health. The thread is told first that it is left, so
+/// that the call it is in is the last it makes of the storage: the thread
+/// of a partition, or its disk thread, with the partition's own log
+/// halted; a follower thread, with the logs of the partitions it follows
+/// halted; a blob worker, with the blobs still queued refused. One that
+/// ended meanwhile is joined, and not told of.
 fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
     let name = thread.name();
+    let number = |prefix: &str| name.strip_prefix(prefix)?.parse::<usize>().ok();
     if let Some(part) = partition_thread(&name).and_then(|(p, _)| shared.parts.get(p)) {
         part.left.store(true, Ordering::SeqCst);
-        if let Some(halt) = part.halt.get() {
-            halt.halt();
+        halt(part);
+    } else if let Some(follower) = number("zr-follow-") {
+        for partition in followed(shared, follower) {
+            let part = &shared.parts[partition];
+            part.followers_left.store(true, Ordering::SeqCst);
+            halt(part);
         }
+    } else if let Some(worker) = number("zr-blobs-") {
+        blob::leave(shared, worker);
     }
     if thread.leave() {
         report_left(shared, &name);
@@ -1112,7 +1154,8 @@ fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
 /// Says in health that the thread called `name` was left running at
 /// shutdown: for a partition's thread or a replica's disk thread, as the
 /// partition's stop, after the reason it gave if it gave one; for a
-/// follower thread, as a failing follower of each partition it follows.
+/// follower thread, as a failing follower of each partition it follows;
+/// for a blob worker, among the blob workers out of service.
 /// A stop the partition reports later is told after this, not over it
 /// ([`PartShared::report_stop`](crate::shared::PartShared::report_stop)):
 /// both are written under the same lock.
@@ -1136,12 +1179,11 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
         });
         part.stopped.store(true, Ordering::SeqCst);
     } else if let Some(thread) = number("zr-follow-") {
-        let threads = shared.follower_threads.max(1);
         let mut errors = shared
             .follower_errors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for partition in (thread..shared.parts.len()).step_by(threads) {
+        for partition in followed(shared, thread) {
             errors.push((
                 partition as PartitionId,
                 "follower thread".to_string(),
@@ -1149,6 +1191,10 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
                     .to_string(),
             ));
         }
+    } else if let Some(worker) = number("zr-blobs-")
+        && let Some(blobs) = &shared.blobs
+    {
+        blobs.left_running(worker);
     }
 }
 
@@ -1332,10 +1378,11 @@ pub struct Health {
     /// The error of the last sweep of staged blobs, if it failed. Sweeps
     /// are tried again.
     pub sweep_error: Option<String>,
-    /// The blob workers whose blob store panicked: the worker's number and
-    /// what the panic said. Such a worker does not use its store again
-    /// until the process is restarted; the others go on. With none left,
-    /// every blob request is refused.
+    /// The blob workers whose blob store panicked, or that a shutdown left
+    /// running ([`Runtime::shutdown`]): the worker's number and what the
+    /// panic said, or that it was left. A worker whose store panicked does
+    /// not use its store again until the process is restarted; the others
+    /// go on. With none left, every blob request is refused.
     pub blob_workers: Vec<(usize, String)>,
     /// The settings the system refused at start, each named as in
     /// [`RuntimeConfig`] with why: the runtime runs without them. A
@@ -1371,17 +1418,21 @@ pub struct Health {
     /// than [`stall_after`](RuntimeConfig::stall_after), each with how long
     /// it has waited. A partition is listed within a quarter of
     /// `stall_after` past it (at most a quarter second), and leaves the list
-    /// once the write ends, as it does when the write fails, or once the
-    /// partition's log is dropped. Meanwhile nothing is retried and nothing
+    /// as soon as the write ends, however it ends, even while a hook told of
+    /// it holds the partition's thread, or once the partition's log is
+    /// dropped. Meanwhile nothing is retried and nothing
     /// that waits for the write is acknowledged: a disk that never answers
     /// keeps its partition here, through a shutdown too, until the thread
     /// left waiting for it ends. Each stall is counted once in
     /// [`PartitionStats::stalls`](crate::PartitionStats::stalls).
     pub stalled: Vec<(PartitionId, Duration)>,
     /// The threads a shutdown left running that have not ended yet
-    /// ([`Runtime::shutdown`]). Each holds the storage until it ends; at 0
-    /// none does, and the storage can be opened again. Each takes itself off
-    /// as it ends, after it has let go of the storage.
+    /// ([`Runtime::shutdown`]). They are counted as they are left, at the
+    /// end of the shutdown: until `shutdown` has returned, or the runtime
+    /// has been dropped, this reads 0 even while a thread the shutdown is
+    /// about to leave still runs. From then on each holds the storage until
+    /// it ends; at 0 none does, and the storage can be opened again. Each
+    /// takes itself off as it ends, after it has let go of the storage.
     pub left_running: usize,
     /// For an application with tables: each partition that has spent time
     /// within a minute of a breach of a record's limits, with the breaches

@@ -7,9 +7,11 @@
 //! past the shutdown, until it ends: no other runtime, in this process or
 //! another, opens the storage meanwhile and has its files written over.
 //!
-//! The threads left running are counted, and each takes itself off the
-//! count as it ends, once it has let go of its hold: a count of none says
-//! that no thread of the runtime holds the storage any more.
+//! The threads left running are counted as the shutdown leaves them, at its
+//! end, and each takes itself off the count as it ends, once it has let go
+//! of its hold. So once the shutdown has returned, a count of none says that
+//! no thread of the runtime holds the storage any more; before then the
+//! count is none while the threads it is about to leave still run.
 
 use std::io;
 use std::sync::Arc;
