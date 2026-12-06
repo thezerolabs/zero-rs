@@ -1779,14 +1779,14 @@ impl DeviceScheduler {
                 let next_queued = self
                     .queued
                     .iter()
-                    .filter(|(&(p, _), _)| p == partition)
+                    .filter(|((p, _), _)| *p == partition)
                     .filter_map(|(_, other)| other.merge_seq())
                     .filter_map(|(m, s)| (m == mid && s > seq).then_some(s))
                     .min();
                 let next_inflight = self
                     .in_flight
                     .iter()
-                    .filter(|(&(p, _), _)| p == partition)
+                    .filter(|((p, _), _)| *p == partition)
                     .filter_map(|(_, m)| m.merge_seq)
                     .filter_map(|(mm, s)| (mm == mid && s > seq).then_some(s))
                     .min();

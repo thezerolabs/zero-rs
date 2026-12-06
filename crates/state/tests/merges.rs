@@ -3380,6 +3380,16 @@ fn execute_merge_piece_dst0_moved_touching_ranges_and_drop_override() {
         &[(key(1, 70), Op::Put, b"old-70".to_vec())],
         &[],
     );
+    let r1_t2 = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(7, 0, 0).unwrap(),
+        0,
+        5,
+        5,
+        &[(key(2, 20), Op::Put, b"old-t2".to_vec())],
+        &[],
+    );
     let piece = PlannedPiece {
         id: Piece {
             boundary: 7,
@@ -3398,11 +3408,24 @@ fn execute_merge_piece_dst0_moved_touching_ranges_and_drop_override() {
             input_runs: vec![
                 RunGroup::new(vec![r0_left.clone(), r0_right.clone(), r0_t2.clone()], None),
                 RunGroup::new(
-                    vec![r1_left.clone(), r1_mid.clone(), r1_right.clone()],
+                    vec![
+                        r1_left.clone(),
+                        r1_mid.clone(),
+                        r1_right.clone(),
+                        r1_t2.clone(),
+                    ],
                     None,
                 ),
             ],
-            inputs: vec![r0_left, r0_right, r0_t2, r1_left, r1_mid.clone(), r1_right],
+            inputs: vec![
+                r0_left,
+                r0_right,
+                r0_t2,
+                r1_left,
+                r1_mid.clone(),
+                r1_right,
+                r1_t2,
+            ],
             erased: Vec::new(),
             range: KeyRange::all(),
             is_final: true,
