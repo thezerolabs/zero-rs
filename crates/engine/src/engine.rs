@@ -15,15 +15,15 @@ use zr_core::record::{
     GROUP_RECORD_MAX, RecordView, RecordWriter, put_group_record, put_system_record, put_var,
 };
 use zr_core::{
-    App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, Promise,
-    QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, StateVersion, TableId, TableSpec,
-    Timer, TimerPlan, Timestamp, limits,
+    App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
+    PartitionId, Place, Position, Promise, QueryCtx, ReadSet, Records, Refusal, RefusalCode,
+    Release, StateVersion, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::gather::Gather;
-use crate::idem::Place;
+use crate::idem::Place as IdemPlace;
 use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
@@ -313,10 +313,11 @@ pub enum Outcome<A: App> {
     /// The signal was passed on to the key's subscribers.
     Signalled,
     /// The subscription is in place. Everything published for the key after
-    /// this position follows as [`Outcome::Push`], for the same token.
+    /// this mark follows as [`Outcome::Push`], for the same token.
     Subscribed {
-        /// The position the subscription starts after.
-        position: Position,
+        /// The mark the subscription starts after, with its run token when the
+        /// engine carries one.
+        mark: Mark,
     },
     /// The subscription has ended at the subscriber's request.
     Unsubscribed,
@@ -324,9 +325,9 @@ pub enum Outcome<A: App> {
     Push {
         /// The key it was published for.
         key: Bytes,
-        /// The position of the record behind it, or the position current
-        /// when a signal was passed on.
-        position: Position,
+        /// The record position and fact index of the item, or
+        /// [`Fact::WHOLE`](zr_core::Fact::WHOLE) for a signal.
+        place: Place,
         /// The item: what `App::publish` wrote, or a signal's payload.
         body: Bytes,
     },
@@ -389,6 +390,24 @@ impl<A: App> Outcome<A> {
             _ => None,
         }
     }
+
+    /// Folds this outcome into `follow`. For [`Outcome::Lagged`], returns
+    /// [`Next::ResumeAfter`] if at least one push came since the last
+    /// `Subscribed`, and [`Next::ReadState`] otherwise.
+    pub fn follow(&self, follow: &mut Follow) -> Option<Next> {
+        match self {
+            Outcome::Subscribed { mark } => {
+                follow.subscribed(*mark);
+                None
+            }
+            Outcome::Push { place, .. } => {
+                follow.push(*place);
+                None
+            }
+            Outcome::Lagged { position, .. } => Some(follow.lagged(*position)),
+            _ => None,
+        }
+    }
 }
 
 impl<A: App> fmt::Debug for Outcome<A>
@@ -416,19 +435,14 @@ where
                 .field("answer", answer)
                 .finish(),
             Outcome::Signalled => f.write_str("Signalled"),
-            Outcome::Subscribed { position } => f
-                .debug_struct("Subscribed")
-                .field("position", position)
-                .finish(),
+            Outcome::Subscribed { mark } => {
+                f.debug_struct("Subscribed").field("mark", mark).finish()
+            }
             Outcome::Unsubscribed => f.write_str("Unsubscribed"),
-            Outcome::Push {
-                key,
-                position,
-                body,
-            } => f
+            Outcome::Push { key, place, body } => f
                 .debug_struct("Push")
                 .field("key", key)
-                .field("position", position)
+                .field("place", place)
                 .field("body", body)
                 .finish(),
             Outcome::Lagged { key, position } => f
@@ -479,16 +493,16 @@ where
                 },
             ) => p1 == p2 && a1 == a2,
             (Signalled, Signalled) | (Unsubscribed, Unsubscribed) => true,
-            (Subscribed { position: p1 }, Subscribed { position: p2 }) => p1 == p2,
+            (Subscribed { mark: m1 }, Subscribed { mark: m2 }) => m1 == m2,
             (
                 Push {
                     key: k1,
-                    position: p1,
+                    place: p1,
                     body: b1,
                 },
                 Push {
                     key: k2,
-                    position: p2,
+                    place: p2,
                     body: b2,
                 },
             ) => k1 == k2 && p1 == p2 && b1 == b2,
@@ -961,6 +975,12 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     body: Vec<u8>,
     buf_trim: BufferTrim,
     timer_plan: TimerPlan,
+    /// The published items of the most recent record that had subscribers, so
+    /// a resume inside the last assigned record in this run is served without
+    /// waiting for durability.
+    last_lsn: Lsn,
+    last_key: Vec<u8>,
+    last_items: Vec<(Fact, Bytes)>,
     lagging: Vec<T>,
     stats: EngineStats,
     /// For an application with tables: the engine's table, its loads and
@@ -1142,6 +1162,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             body: Vec::new(),
             buf_trim: BufferTrim::default(),
             timer_plan: TimerPlan::new(),
+            last_lsn: Lsn::ZERO,
+            last_key: Vec::new(),
+            last_items: Vec::new(),
             lagging: Vec::new(),
             stats: EngineStats::default(),
             cfg,
@@ -1516,7 +1539,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Answers a repeat of a command already decided, found at `place`,
     /// with its stored reply, released at the point `at` names. Hands the
     /// token back when there is no such command.
-    fn repeat(&mut self, token: T, key: &[u8], place: Place, at: Point) -> Option<T> {
+    fn repeat(&mut self, token: T, key: &[u8], place: IdemPlace, at: Point) -> Option<T> {
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
         let Some(entry) = self.core.idem.get_at(place, key, scope, self.core.applied) else {
             return Some(token);
@@ -1874,7 +1897,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     fn pass_on(&mut self, token: T, key: &[u8], payload: Bytes) {
         self.stats.signals += 1;
         let position = self.position();
-        self.push_to_subscribers(key, position, payload);
+        self.push_to_subscribers(key, Place::whole(position), payload);
         self.hold(token, Outcome::Signalled);
     }
 
@@ -1913,48 +1936,80 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
         };
         let position = self.position();
-        self.hold_at(at, token, Outcome::Subscribed { position });
+        let mark = Mark::whole(position);
+        self.hold_at(at, token, Outcome::Subscribed { mark });
     }
 
     /// Subscribes `token` to what is published for `key` after `after`, a
-    /// position of this partition: everything published for the key since,
-    /// in the order it was decided and once each, then everything published
-    /// from now on, as `Push` outcomes for the same token.
+    /// [`Mark`] (or [`Position`]) of this partition: first the items of the
+    /// facts after the mark's fact in its record, then those of every later
+    /// record, then everything published from now on, as `Push` outcomes for
+    /// the same token.
     ///
     /// What came before now is read from the log, but not here: once the
     /// `Subscribed` comes out, [`Engine::take_catch_up`] hands the reading
     /// out for a [`CatchUpFollower`](crate::CatchUpFollower) on another
     /// thread, and the items published meanwhile wait for it to report with
-    /// [`Engine::caught_up`]. Only records that are durable are read.
+    /// [`Engine::caught_up`]. Only records that are durable are read. A
+    /// resume inside the last assigned record of this run is served directly
+    /// from the items published for it.
     ///
-    /// A position the log no longer holds the records after (D48) gets a
+    /// A mark the log no longer holds the needed records for (D48) gets a
     /// `Subscribed` and then at once `Lagged`, at the first position the log
-    /// holds. A position the partition has not reached is refused, once
-    /// every record decided before it is durable, and so is (at once) a
-    /// token already subscribed to the key. Over `max_catching_up`
-    /// catch-ups at once, the subscribe is refused as overloaded.
+    /// holds. A mark naming another partition or a position the partition has
+    /// not reached is refused, once every record decided before it is durable,
+    /// and so is (at once) a token already subscribed to the key, or a mark
+    /// with a fact at position zero. Over `max_catching_up` catch-ups at once,
+    /// the subscribe is refused as overloaded.
     ///
-    /// A record that publishes several items gives each its position, so a
-    /// subscriber that resumes after a position gets none of that record's
-    /// items again. Signals are not in the log and are not caught up on.
-    pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
+    /// A record that publishes several items gives each its fact's index, so a
+    /// subscriber that resumes after a whole-record mark gets none of that
+    /// record's items again. Signals carry [`Fact::WHOLE`], are not in the log
+    /// and are not caught up on.
+    pub fn subscribe_after(&mut self, token: T, key: &[u8], after: impl Into<Mark>) {
         self.subscribe_after_with(token, key, after, Promise::Durable);
     }
 
-    /// Subscribes after a position, as [`Engine::subscribe_after`] does,
+    /// Subscribes after a mark, as [`Engine::subscribe_after`] does,
     /// read at the point `promise` names, as [`Engine::subscribe_with`]
     /// says. The history is read from the log as far as it is durable.
-    pub fn subscribe_after_with(&mut self, token: T, key: &[u8], after: Lsn, promise: Promise) {
+    pub fn subscribe_after_with(
+        &mut self,
+        token: T,
+        key: &[u8],
+        after: impl Into<Mark>,
+        promise: Promise,
+    ) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        if after > self.assigned {
+        let mark = after.into();
+        if mark.fact().is_untold() {
+            return self.refuse(
+                token,
+                Refusal::new(
+                    RefusalCode::BadMessage,
+                    "a mark must name a fact or the whole record",
+                ),
+            );
+        }
+        if mark.lsn() == Lsn::ZERO && !mark.fact().is_whole() {
+            return self.refuse(
+                token,
+                Refusal::new(
+                    RefusalCode::BadMessage,
+                    "a mark with a fact at position zero names no record",
+                ),
+            );
+        }
+        let partition = self.cfg.partition;
+        if mark.partition() != partition || mark.lsn() > self.assigned {
             // As the gateway refuses a position of another partition, and
             // held as the query's refusal is.
             return self.refuse_held(token, Refusal::no_such_position());
         }
-        if after == self.assigned {
+        if mark.lsn() == self.assigned && mark.fact().is_whole() {
             return self.subscribe_with(token, key, promise);
         }
         if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
@@ -1963,17 +2018,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
             );
         }
-        let partition = self.cfg.partition;
-        let position = Position {
-            partition,
-            lsn: after,
+        let position = mark.position();
+        let skip = (!mark.fact().is_whole()).then_some(mark.fact());
+        let first_needed = if skip.is_some() {
+            mark.lsn()
+        } else {
+            mark.lsn().next()
         };
         let at = Point::of(promise);
         let gate = self.gate();
         let first = self.log.first();
-        if after.next() < first {
+        if first_needed < first {
             // The records after it are gone (D48).
-            self.hold_at(at, token.clone(), Outcome::Subscribed { position });
+            self.hold_at(at, token.clone(), Outcome::Subscribed { mark });
             self.stats.lagged += 1;
             self.push_held(
                 at,
@@ -1990,6 +2047,58 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             );
             return;
         }
+        if let Some(asked_fact) = skip
+            && mark.lsn() == self.assigned
+            && self.last_lsn == mark.lsn()
+            && self.last_key.as_slice() == key
+        {
+            if self.subscriptions() >= self.cfg.max_subscriptions {
+                return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+            }
+            let reply_mark = Mark::new(mark.place, None);
+            self.hold_at(at, token.clone(), Outcome::Subscribed { mark: reply_mark });
+            let remaining = self
+                .last_items
+                .iter()
+                .filter(|(fi, _)| *fi > asked_fact)
+                .count();
+            let topic = Bytes::copy_from_slice(key);
+            if self.pushes + remaining > self.cfg.max_pushes {
+                self.stats.lagged += 1;
+                self.push_held(
+                    at,
+                    gate,
+                    Class::Notice,
+                    token,
+                    Outcome::Lagged {
+                        key: topic,
+                        position,
+                    },
+                );
+                return;
+            }
+            for i in 0..self.last_items.len() {
+                let fi = self.last_items[i].0;
+                if fi > asked_fact {
+                    let body = self.last_items[i].1.clone();
+                    self.pushes += 1;
+                    self.stats.pushes += 1;
+                    self.push_held(
+                        at,
+                        gate,
+                        Class::Push,
+                        token.clone(),
+                        Outcome::Push {
+                            key: topic.clone(),
+                            place: Place::new(position, fi),
+                            body,
+                        },
+                    );
+                }
+            }
+            self.subs_at(at).add(key, token, gate);
+            return;
+        }
         if self.subscriptions() >= self.cfg.max_subscriptions
             || self.jobs.len() >= self.cfg.max_catching_up
         {
@@ -2000,20 +2109,26 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, self.key_sub_limit_refusal());
         }
         let key = Bytes::copy_from_slice(key);
-        let id = self
-            .jobs
-            .add(Job::new(token.clone(), key, after, self.assigned, gate));
+        let id = self.jobs.add(Job::new(
+            token.clone(),
+            key,
+            mark.lsn(),
+            skip,
+            self.assigned,
+            gate,
+        ));
         if at == Point::Settled {
             self.mem_jobs.push(id);
         }
         self.waiting += 1;
         self.taken += 1;
+        let reply_mark = Mark::new(mark.place, None);
         self.push_held(
             at,
             gate,
             Class::CatchUp(id),
             token,
-            Outcome::Subscribed { position },
+            Outcome::Subscribed { mark: reply_mark },
         );
     }
 
@@ -2102,9 +2217,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             let token = job.token.clone();
             let key = job.key.clone();
             let stop = job.stop.clone();
-            let (after, mark) = (job.after, job.part_mark);
+            let (after, skip, mark) = (job.after, job.skip, job.part_mark);
             let part = if history {
-                Part::Log { after, mark }
+                Part::Log { after, mark, skip }
             } else {
                 Part::Items {
                     mark,
@@ -2919,7 +3034,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     fn write_record(
         &mut self,
         key: &[u8],
-        idem: Option<Place>,
+        idem: Option<IdemPlace>,
         timer: Option<u64>,
         tenant: &[u8],
     ) -> Result<Lsn, (Cause, Refusal)> {
@@ -2981,7 +3096,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 Some(_) if idem_scope => {
                     RecordWriter::begin_scoped(out, now, scoped, timer, key, reply)
                 }
-                _ => RecordWriter::begin(out, now, idem.map(Place::key), timer, key, reply),
+                _ => RecordWriter::begin(out, now, idem.map(IdemPlace::key), timer, key, reply),
             };
             // Each fact is encoded into a buffer of its own, emptied first,
             // and only then appended to the record. Whatever the encoder does
@@ -3096,7 +3211,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         &mut self,
         lsn: Lsn,
         key: &[u8],
-        idem: Option<Place>,
+        idem: Option<IdemPlace>,
         timer: Option<u64>,
         (from, to): (usize, usize),
         tenant: &[u8],
@@ -3270,13 +3385,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         {
             return;
         }
+        self.last_lsn = position.lsn;
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key);
+        self.last_items.clear();
         let facts = std::mem::take(&mut self.facts);
-        for fact in &facts {
+        for (idx, fact) in facts.iter().enumerate() {
+            let fact_id = Fact::index(idx as u32);
             self.body.clear();
             if self.core.app.publish(fact, &mut self.body) {
                 self.buf_trim.note_body(self.body.len());
                 let body = Bytes::copy_from_slice(&self.body);
-                self.push_to_subscribers(key, position, body);
+                self.last_items.push((fact_id, body.clone()));
+                self.push_to_subscribers(key, Place::new(position, fact_id), body);
             }
         }
         self.facts = facts;
@@ -3286,14 +3407,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// subscription to `key` that is catching up. Who gets it is settled
     /// here, at the moment it is produced. A subscriber there is no room for
     /// is told it lagged and removed.
-    fn push_to_subscribers(&mut self, key: &[u8], position: Position, body: Bytes) {
+    fn push_to_subscribers(&mut self, key: &[u8], place: Place, body: Bytes) {
         let gate = self.gate();
         if self.jobs.has_key(key) {
             let mut over = std::mem::take(&mut self.over);
             self.jobs.park(
                 key,
                 gate,
-                position,
+                place,
                 &body,
                 self.cfg.max_parked,
                 self.cfg.max_parked_bytes,
@@ -3334,7 +3455,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     token: token.clone(),
                     outcome: Outcome::Push {
                         key: topic.clone(),
-                        position,
+                        place,
                         body: body.clone(),
                     },
                 });
@@ -3349,7 +3470,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         token,
                         Outcome::Lagged {
                             key: topic.clone(),
-                            position,
+                            position: place.position(),
                         },
                     );
                 }
@@ -3479,7 +3600,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 job.token.clone(),
                 Outcome::Push {
                     key: job.key.clone(),
-                    position: parked.position,
+                    place: parked.place,
                     body: parked.body,
                 },
             );
@@ -3649,6 +3770,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if self.stopped.is_some() {
             return;
         }
+        self.last_lsn = Lsn::ZERO;
+        self.last_key.clear();
+        self.last_items.clear();
         let stopped = || refusal.clone();
         // What is ready reveals nothing past the point it waits for, and
         // comes out as it is.
@@ -4570,6 +4694,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 t.last_writes = 0;
             }
         }
+        self.last_lsn = Lsn::ZERO;
+        self.last_key.clear();
+        self.last_items.clear();
         self.tables.as_deref_mut().expect(TABLES).wait = None;
         Ok(())
     }
@@ -5848,5 +5975,12 @@ mod tests {
             "steady window shrunk below its 80 KiB peak: {}",
             e.buffer_bytes()
         );
+    }
+
+    #[test]
+    fn every_struct_a_command_or_a_push_moves_is_its_size_at_base() {
+        assert_eq!(std::mem::size_of::<Outcome<Ledger>>(), 96);
+        assert_eq!(std::mem::size_of::<crate::catchup::Parked>(), 56);
+        assert_eq!(std::mem::size_of::<Held<Ledger, u64>>(), 136);
     }
 }

@@ -251,7 +251,14 @@ fn every_request_counts_as_taken_once_the_engine_holds_its_answer() {
 
     // A subscription that resumes from the log, and an unsubscribe that
     // waits until its follower has stopped.
-    e.subscribe_after(7, b"a", Lsn(0));
+    e.subscribe_after(
+        7,
+        b"a",
+        zr_core::Position {
+            partition: 0,
+            lsn: Lsn(0),
+        },
+    );
     one_more(&e, &mut taken, "a subscribe that resumes from the log");
     assert_eq!(settle(&mut e).len(), 1);
     assert!(e.take_catch_up().is_some());

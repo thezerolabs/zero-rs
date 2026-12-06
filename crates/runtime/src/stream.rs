@@ -380,10 +380,10 @@ mod tests {
     fn push(n: u64) -> Outcome<Ledger> {
         Outcome::Push {
             key: Bytes::from_static(b"k"),
-            position: Position {
+            place: zr_core::Place::whole(Position {
                 lsn: Lsn(n),
                 ..Position::default()
-            },
+            }),
             body: Bytes::new(),
         }
     }
@@ -391,7 +391,7 @@ mod tests {
     /// The number of item `n`, or `None` for any other outcome.
     fn number(item: Option<Outcome<Ledger>>) -> Option<u64> {
         match item {
-            Some(Outcome::Push { position, .. }) => Some(position.lsn.0),
+            Some(Outcome::Push { place, .. }) => Some(place.lsn().0),
             _ => None,
         }
     }

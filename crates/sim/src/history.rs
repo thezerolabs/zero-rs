@@ -180,9 +180,9 @@ fn position<A: App>(outcome: &Outcome<A>) -> Option<Lsn> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
-        | Outcome::Subscribed { position }
-        | Outcome::Push { position, .. }
         | Outcome::Lagged { position, .. } => Some(position.lsn),
+        Outcome::Subscribed { mark } => Some(mark.lsn()),
+        Outcome::Push { place, .. } => Some(place.lsn()),
         _ => None,
     }
 }

@@ -81,9 +81,9 @@ fn position(outcome: &Outcome<Ledger>) -> Option<u64> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
-        | Outcome::Subscribed { position }
-        | Outcome::Push { position, .. }
         | Outcome::Lagged { position, .. } => Some(position.lsn.0),
+        Outcome::Subscribed { mark } => Some(mark.lsn().0),
+        Outcome::Push { place, .. } => Some(place.lsn().0),
         _ => None,
     }
 }

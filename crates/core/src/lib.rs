@@ -11,6 +11,7 @@ mod app;
 mod error;
 mod ids;
 mod log;
+pub mod mark;
 pub mod placement;
 pub mod record;
 mod scrub;
@@ -24,6 +25,7 @@ pub use ids::{
     RoutingSeed, Timestamp, hash64, partition_of, siphash13, siphash24_128,
 };
 pub use log::{Log, LogHalt, LogReader, Promise, Records, Release};
+pub use mark::{Fact, Follow, Mark, Next, Place, Run, RunKind};
 pub use placement::NodeId;
 pub use scrub::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
 pub use state::{

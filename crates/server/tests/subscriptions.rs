@@ -148,15 +148,13 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
                 body: encoded(|out| Ledger.encode_answer(&answer, out)),
             },
             Outcome::Signalled => Reply::Signalled,
-            Outcome::Subscribed { position } => Reply::Subscribed { position },
+            Outcome::Subscribed { mark } => Reply::Subscribed {
+                position: mark.position(),
+            },
             Outcome::Unsubscribed => Reply::Unsubscribed,
-            Outcome::Push {
-                key,
-                position,
-                body,
-            } => Reply::Push {
+            Outcome::Push { key, place, body } => Reply::Push {
                 topic: key,
-                position,
+                position: place.position(),
                 body,
             },
             Outcome::Lagged { key, position } => Reply::Lagged {

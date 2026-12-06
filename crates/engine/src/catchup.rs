@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use zr_core::record::RecordView;
-use zr_core::{App, LogError, LogReader, Lsn, PartitionId, Position};
+use zr_core::{App, CodecError, Fact, LogError, LogReader, Lsn, PartitionId, Place, Position};
 
 use crate::error::EngineError;
 use crate::follow::read_records;
@@ -72,8 +72,14 @@ impl<T> CatchUp<T> {
 
 /// What one part holds.
 pub(crate) enum Part {
-    /// The records after `after`, up to `mark`, read from the log.
-    Log { after: Lsn, mark: Lsn },
+    /// The records after `after`, up to `mark`, read from the log. When `skip`
+    /// is `Some(fact)`, items at `after.next()` whose fact is `<= fact` are
+    /// skipped.
+    Log {
+        after: Lsn,
+        mark: Lsn,
+        skip: Option<Fact>,
+    },
     /// Items published for the key, everything up to `mark` that came
     /// after the parts before.
     Items { mark: Lsn, items: Vec<Parked> },
@@ -115,7 +121,7 @@ pub enum Delivery {
 pub(crate) struct Parked {
     /// The position that must be durable before it may go out.
     pub(crate) gate: Lsn,
-    pub(crate) position: Position,
+    pub(crate) place: Place,
     pub(crate) body: Bytes,
 }
 
@@ -128,8 +134,12 @@ const PARKED_COST: usize = std::mem::size_of::<Parked>();
 pub(crate) struct Job<T> {
     pub(crate) token: T,
     pub(crate) key: Bytes,
-    /// The position it asked to start after.
+    /// The position the log read starts after (`asked - 1` when `skip` is set,
+    /// otherwise `asked`).
     pub(crate) after: Lsn,
+    /// When resuming inside a record, facts at `after.next()` up to and
+    /// including this fact are skipped.
+    pub(crate) skip: Option<Fact>,
     /// The last record of its history.
     pub(crate) mark: Lsn,
     /// The gate of its `Subscribed`.
@@ -163,11 +173,25 @@ pub(crate) struct Job<T> {
 }
 
 impl<T> Job<T> {
-    pub(crate) fn new(token: T, key: Bytes, after: Lsn, mark: Lsn, gate: Lsn) -> Job<T> {
+    pub(crate) fn new(
+        token: T,
+        key: Bytes,
+        asked: Lsn,
+        skip: Option<Fact>,
+        mark: Lsn,
+        gate: Lsn,
+    ) -> Job<T> {
+        let after = if skip.is_some() {
+            debug_assert!(asked.0 > 0);
+            Lsn(asked.0 - 1)
+        } else {
+            asked
+        };
         Job {
             token,
             key,
             after,
+            skip,
             mark,
             gate,
             stop: Arc::new(AtomicBool::new(false)),
@@ -175,7 +199,7 @@ impl<T> Job<T> {
             running: false,
             parts: 0,
             part_mark: after,
-            sent: after,
+            sent: asked,
             parked: VecDeque::new(),
             bytes: 0,
             lagged: false,
@@ -295,7 +319,7 @@ impl<T: PartialEq> Jobs<T> {
         &mut self,
         key: &[u8],
         gate: Lsn,
-        position: Position,
+        place: Place,
         body: &Bytes,
         max_items: usize,
         max_bytes: usize,
@@ -324,7 +348,7 @@ impl<T: PartialEq> Jobs<T> {
             job.bytes += cost;
             job.parked.push_back(Parked {
                 gate,
-                position,
+                place,
                 body: body.clone(),
             });
         }
@@ -336,6 +360,7 @@ struct Item {
     /// The position that must be durable before it may go out.
     gate: Lsn,
     lsn: Lsn,
+    fact: Fact,
     body: Bytes,
 }
 
@@ -350,6 +375,8 @@ struct Running<T> {
     /// read.
     next: Lsn,
     mark: Lsn,
+    /// When set, items at `lsn` with `fact <= upto` are skipped.
+    skip: Option<(Lsn, Fact)>,
     /// Read or handed over, and not yet taken by the subscriber.
     pending: VecDeque<Item>,
     /// The position of the last item the subscriber took.
@@ -360,6 +387,12 @@ impl<T> Running<T> {
     /// Whether it needs the next records and can take them.
     fn wants_more(&self) -> bool {
         self.pending.is_empty() && self.next <= self.mark
+    }
+
+    /// Whether an item at `(lsn, fact)` falls at or before the asked mark.
+    fn skips(&self, lsn: Lsn, fact: Fact) -> bool {
+        self.skip
+            .is_some_and(|(at, upto)| lsn == at && fact <= upto)
     }
 
     /// The position after which nothing published for the key has been
@@ -402,7 +435,7 @@ pub struct CatchUpFollower<T> {
     /// damaged, until the driver takes them for health.
     damage: Option<(Lsn, String)>,
     body: Vec<u8>,
-    items: Vec<Bytes>,
+    items: Vec<(Fact, Bytes)>,
 }
 
 impl<T> CatchUpFollower<T> {
@@ -440,18 +473,22 @@ impl<T> CatchUpFollower<T> {
             stop,
             part,
         } = catch_up;
-        let (next, mark, pending) = match part {
-            Part::Log { after, mark } => (after.next(), mark, VecDeque::new()),
+        let (next, mark, skip, pending) = match part {
+            Part::Log { after, mark, skip } => {
+                let first = after.next();
+                (first, mark, skip.map(|fact| (first, fact)), VecDeque::new())
+            }
             Part::Items { mark, items } => {
                 let pending = items
                     .into_iter()
                     .map(|parked| Item {
                         gate: parked.gate,
-                        lsn: parked.position.lsn,
+                        lsn: parked.place.lsn(),
+                        fact: parked.place.fact(),
                         body: parked.body,
                     })
                     .collect();
-                (mark.next(), mark, pending)
+                (mark.next(), mark, None, pending)
             }
         };
         self.jobs.push(Running {
@@ -462,6 +499,7 @@ impl<T> CatchUpFollower<T> {
             stop,
             next,
             mark,
+            skip,
             pending,
             sent: Lsn::ZERO,
         });
@@ -538,12 +576,11 @@ impl<T> CatchUpFollower<T> {
     /// One bounded round of work: offers each subscriber what it has for it
     /// until the subscriber has no room, and reads one batch for the
     /// catch-ups whose turn it is. `deliver` offers one item, with the key
-    /// and the position it was published at. Returns whether anything
-    /// happened.
+    /// and the place it was published at. Returns whether anything happened.
     pub fn step<A: App>(
         &mut self,
         app: &A,
-        deliver: &mut dyn FnMut(&T, &Bytes, Position, &Bytes) -> Delivery,
+        deliver: &mut dyn FnMut(&T, &Bytes, Place, &Bytes) -> Delivery,
     ) -> bool {
         if self.jobs.is_empty() {
             return false;
@@ -562,7 +599,7 @@ impl<T> CatchUpFollower<T> {
     fn hand_out(
         &mut self,
         durable: Lsn,
-        deliver: &mut dyn FnMut(&T, &Bytes, Position, &Bytes) -> Delivery,
+        deliver: &mut dyn FnMut(&T, &Bytes, Place, &Bytes) -> Delivery,
     ) -> bool {
         let mut progress = false;
         let mut at = 0;
@@ -576,11 +613,14 @@ impl<T> CatchUpFollower<T> {
                     if item.gate > durable {
                         break;
                     }
-                    let position = Position {
-                        partition: job.partition,
-                        lsn: item.lsn,
-                    };
-                    match deliver(&job.token, &job.key, position, &item.body) {
+                    let place = Place::new(
+                        Position {
+                            partition: job.partition,
+                            lsn: item.lsn,
+                        },
+                        item.fact,
+                    );
+                    match deliver(&job.token, &job.key, place, &item.body) {
                         Delivery::Taken => {
                             job.sent = job.sent.max(item.lsn);
                             job.pending.pop_front();
@@ -688,22 +728,33 @@ impl<T> CatchUpFollower<T> {
                     .any(|&k| jobs[k].next <= lsn && lsn <= jobs[k].mark)
             {
                 items.clear();
-                for bytes in view.facts() {
+                for (idx, bytes) in view.facts().enumerate() {
                     let fact = app
                         .decode_fact(bytes)
                         .map_err(|error| EngineError::Record { lsn, error })?;
+                    let index = u32::try_from(idx)
+                        .ok()
+                        .and_then(Fact::try_index)
+                        .ok_or_else(|| EngineError::Record {
+                            lsn,
+                            error: CodecError::new("record fact index out of range"),
+                        })?;
                     body.clear();
                     if app.publish(&fact, body) {
-                        items.push(Bytes::copy_from_slice(body));
+                        items.push((index, Bytes::copy_from_slice(body)));
                     }
                 }
                 for &k in ks {
                     let job = &mut jobs[k];
                     if job.next <= lsn && lsn <= job.mark {
-                        for item in items.iter() {
+                        for (fact, item) in items.iter() {
+                            if job.skips(lsn, *fact) {
+                                continue;
+                            }
                             job.pending.push_back(Item {
                                 gate: Lsn::ZERO,
                                 lsn,
+                                fact: *fact,
                                 body: item.clone(),
                             });
                         }

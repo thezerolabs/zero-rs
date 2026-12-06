@@ -275,9 +275,9 @@ fn position(outcome: &Outcome<Ledger>) -> Option<Lsn> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
-        | Outcome::Subscribed { position }
-        | Outcome::Push { position, .. }
         | Outcome::Lagged { position, .. } => Some(position.lsn),
+        Outcome::Subscribed { mark } => Some(mark.lsn()),
+        Outcome::Push { place, .. } => Some(place.lsn()),
         _ => None,
     }
 }
@@ -757,8 +757,8 @@ impl Served {
         }
         let mut got = Vec::new();
         for _ in 0..4 {
-            let worked = follower.step(&*app, &mut |token, key, position, body| {
-                got.push((*token, key.clone(), position.lsn, body.clone()));
+            let worked = follower.step(&*app, &mut |token, key, place, body| {
+                got.push((*token, key.clone(), place.lsn(), body.clone()));
                 Delivery::Taken
             });
             if !worked {
@@ -800,11 +800,9 @@ impl Served {
                 );
             }
             match outcome {
-                Outcome::Push {
-                    key,
-                    position,
-                    body,
-                } => self.item(i, token, key, position.lsn, body, replica, protocol),
+                Outcome::Push { key, place, body } => {
+                    self.item(i, token, key, place.lsn(), body, replica, protocol)
+                }
                 outcome => self.released(i, token, outcome, replica, protocol),
             }
         }
@@ -1143,7 +1141,8 @@ impl Served {
                     invoked: a.invoked,
                 });
             }
-            (What::Subscribe { after, .. }, Outcome::Subscribed { position }) => {
+            (What::Subscribe { after, .. }, Outcome::Subscribed { mark }) => {
+                let position = mark.position();
                 let resumed = after.is_some();
                 if let Some(c) = c {
                     let client = &mut self.clients[c];

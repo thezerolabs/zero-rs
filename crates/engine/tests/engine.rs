@@ -53,7 +53,15 @@ fn duplicate(lsn: u64, balance: u64) -> Out {
 fn push(key: &'static [u8], lsn: u64, body: &'static [u8]) -> Out {
     Outcome::Push {
         key: Bytes::from_static(key),
-        position: pos(lsn),
+        place: zr_core::Place::index(pos(lsn), 0),
+        body: Bytes::from_static(body),
+    }
+}
+
+fn signal_push(key: &'static [u8], lsn: u64, body: &'static [u8]) -> Out {
+    Outcome::Push {
+        key: Bytes::from_static(key),
+        place: zr_core::Place::whole(pos(lsn)),
         body: Bytes::from_static(body),
     }
 }
@@ -166,8 +174,13 @@ fn everything_that_could_reveal_an_undurable_fact_waits_with_it() {
                 })
             ),
             (4, accepted(1, 5)),
-            (5, Outcome::Subscribed { position: pos(1) }),
-            (5, push(b"a", 1, b"hi")),
+            (
+                5,
+                Outcome::Subscribed {
+                    mark: zr_core::Mark::whole(pos(1))
+                }
+            ),
+            (5, signal_push(b"a", 1, b"hi")),
             (6, Outcome::Signalled),
             (5, Outcome::Unsubscribed),
             (
@@ -1191,7 +1204,7 @@ fn a_subscriber_gets_what_is_published_for_its_key_once_it_is_durable() {
         drain(&mut e),
         vec![
             (100, Outcome::Unsubscribed),
-            (101, push(b"a", 3, b"ping")),
+            (101, signal_push(b"a", 3, b"ping")),
             (4, Outcome::Signalled)
         ]
     );
@@ -1221,7 +1234,12 @@ fn a_subscriber_never_gets_an_item_from_before_it_subscribed() {
         settle(&mut e),
         vec![
             (1, accepted(1, 5)),
-            (100, Outcome::Subscribed { position: pos(1) }),
+            (
+                100,
+                Outcome::Subscribed {
+                    mark: zr_core::Mark::whole(pos(1))
+                }
+            ),
             (2, accepted(2, 6)),
             (100, push(b"a", 2, b"deposited 1")),
         ]

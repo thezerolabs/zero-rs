@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
 use bytes::Bytes;
-use zr_core::{App, Lsn, Position};
+use zr_core::{App, Lsn, Place};
 use zr_engine::{CatchUp, CaughtUp, Delivery, Outcome};
 
 use crate::edge::EdgeEvent;
@@ -99,13 +99,13 @@ pub(crate) fn deliver<A: App>(
     shared: &Shared<A>,
     stamped: &Stamped<A>,
     key: &Bytes,
-    position: Position,
+    place: Place,
     body: &Bytes,
     touched: &mut Vec<u32>,
 ) -> Delivery {
     let outcome = || Outcome::Push {
         key: key.clone(),
-        position,
+        place,
         body: body.clone(),
     };
     match &stamped.token {

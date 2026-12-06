@@ -1984,12 +1984,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             Token::Slot { tx, .. } => tx.fill(outcome),
             Token::Stream(tx) => match tx.stream.offer(outcome) {
                 Offer::Taken => {}
-                Offer::Full(Outcome::Push { key, position, .. }) => {
+                Offer::Full(Outcome::Push { key, place, .. }) => {
                     if let Some(engine) = self.member.engine_mut() {
                         engine.drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                     }
                     self.publish();
-                    tx.stream.end(Outcome::Lagged { key, position });
+                    tx.stream.end(Outcome::Lagged {
+                        key,
+                        position: place.position(),
+                    });
                 }
                 Offer::Gone(Outcome::Push { key, .. }) => {
                     if let Some(engine) = self.member.engine_mut() {
@@ -2032,12 +2035,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         outcome,
                     }) {
                         let EdgeEvent::Outcome {
-                            outcome: Outcome::Push { key, position, .. },
+                            outcome: Outcome::Push { key, place, .. },
                             ..
                         } = event
                         else {
                             return;
                         };
+                        let position = place.position();
                         // The subscription ends here, and the items the
                         // engine holds for it go, so that nothing follows
                         // the one that was lost.

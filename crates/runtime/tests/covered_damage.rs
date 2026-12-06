@@ -644,7 +644,7 @@ fn to_its_end(subscription: &mut Subscription<Ledger>) -> (Vec<u64>, Outcome<Led
     let mut items = Vec::new();
     loop {
         match subscription.recv_timeout(LONG) {
-            Ok(Some(Outcome::Push { position, .. })) => items.push(position.lsn.0),
+            Ok(Some(Outcome::Push { place, .. })) => items.push(place.lsn().0),
             Ok(Some(end)) => {
                 assert!(matches!(subscription.recv_timeout(LONG), Ok(None)));
                 return (items, end);
@@ -686,7 +686,7 @@ fn a_resume_from_before_damage_in_the_log_ends_at_the_damage_each_time_and_healt
     let mut subscription = handle.subscribe_after("account-1", at(0));
     assert!(matches!(
         subscription.recv_timeout(LONG),
-        Ok(Some(Outcome::Subscribed { position })) if position == at(0)
+        Ok(Some(Outcome::Subscribed { mark })) if mark.position() == at(0)
     ));
     let (items, end) = to_its_end(&mut subscription);
     // Every item before the damage, once each and in order, then the end,
@@ -703,7 +703,7 @@ fn a_resume_from_before_damage_in_the_log_ends_at_the_damage_each_time_and_healt
         let mut again = handle.subscribe_after("account-1", at(after));
         assert!(matches!(
             again.recv_timeout(LONG),
-            Ok(Some(Outcome::Subscribed { position })) if position == at(after)
+            Ok(Some(Outcome::Subscribed { mark })) if mark.position() == at(after)
         ));
         let (items, end) = to_its_end(&mut again);
         assert_eq!(items, Vec::<u64>::new());

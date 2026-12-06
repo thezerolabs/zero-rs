@@ -541,7 +541,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             Request::Subscribe { to, key, after } => {
                 let stamped = Stamped::plain(to);
                 match after {
-                    Some(after) => self.engine.subscribe_after(stamped, &key, after),
+                    Some(after) => self.engine.subscribe_after(
+                        stamped,
+                        &key,
+                        zr_core::Position {
+                            partition: self.engine.partition(),
+                            lsn: after,
+                        },
+                    ),
                     None => self.engine.subscribe(stamped, &key),
                 }
             }
@@ -589,7 +596,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             Token::Slot { tx, .. } => tx.fill(outcome),
             Token::Stream(tx) => match tx.stream.offer(outcome) {
                 Offer::Taken => {}
-                Offer::Full(Outcome::Push { key, position, .. }) => {
+                Offer::Full(Outcome::Push { key, place, .. }) => {
                     // The subscriber is not reading. End the subscription
                     // rather than hold more for it; the stream takes nothing
                     // after its last item, so no later item slips through.
@@ -597,7 +604,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         .drop_subscription(&Stamped::plain(Token::Stream(tx.clone())), &key);
                     // The subscriber who hears of it sees it counted.
                     self.publish();
-                    tx.stream.end(Outcome::Lagged { key, position });
+                    tx.stream.end(Outcome::Lagged {
+                        key,
+                        position: place.position(),
+                    });
                 }
                 Offer::Gone(Outcome::Push { key, .. }) => {
                     self.engine
@@ -640,12 +650,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         outcome,
                     }) {
                         let EdgeEvent::Outcome {
-                            outcome: Outcome::Push { key, position, .. },
+                            outcome: Outcome::Push { key, place, .. },
                             ..
                         } = event
                         else {
                             return;
                         };
+                        let position = place.position();
                         // The edge is not keeping up. The subscription ends
                         // here, and the items the engine holds for it go,
                         // so that nothing follows the one that was lost.

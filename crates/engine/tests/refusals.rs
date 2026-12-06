@@ -228,7 +228,14 @@ fn a_refusal_that_rests_on_records_not_yet_durable_waits_for_them() {
     e.command(5, &a, None, Command::Pad(800));
     // After a position past the last one taken, the fourth.
     e.query(6, &a, Some(Lsn(4)), Query::Balance);
-    e.subscribe_after(7, b"a", Lsn(4));
+    e.subscribe_after(
+        7,
+        b"a",
+        zr_core::Position {
+            partition: 0,
+            lsn: Lsn(4),
+        },
+    );
     let early = drain(&mut e);
     assert!(
         early.is_empty(),
@@ -276,7 +283,14 @@ fn a_refusal_that_rests_on_records_a_failed_append_loses_is_told_only_that_the_p
     e.command(4, &a, None, Command::Pad(300));
     e.command(5, &a, None, Command::Pad(800));
     e.query(6, &a, Some(Lsn(4)), Query::Balance);
-    e.subscribe_after(7, b"a", Lsn(4));
+    e.subscribe_after(
+        7,
+        b"a",
+        zr_core::Position {
+            partition: 0,
+            lsn: Lsn(4),
+        },
+    );
     let mut out = drain(&mut e);
     log.hold(false);
     e.tick();
@@ -315,7 +329,14 @@ fn a_refusal_that_rests_on_durable_records_alone_waits_for_nothing() {
     log.hold(true);
     e.command(2, &a, None, Command::Pad(2_000));
     e.query(3, &a, Some(Lsn(2)), Query::Balance);
-    e.subscribe_after(4, b"a", Lsn(2));
+    e.subscribe_after(
+        4,
+        b"a",
+        zr_core::Position {
+            partition: 0,
+            lsn: Lsn(2),
+        },
+    );
     let out = drain(&mut e);
     let tokens: Vec<u64> = out.iter().map(|(token, _)| *token).collect();
     assert_eq!(tokens, [2, 3, 4], "{out:?}");

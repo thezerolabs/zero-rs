@@ -99,14 +99,14 @@ fn deposit(handle: &Handle<Ledger>, key: &str, amounts: impl Iterator<Item = u64
 /// which must say `after`.
 fn items(subscription: &mut Subscription<Ledger>, after: u64, count: usize) -> Vec<(u64, String)> {
     match subscription.recv_timeout(LONG) {
-        Ok(Some(Outcome::Subscribed { position })) => assert_eq!(position, at(after)),
+        Ok(Some(Outcome::Subscribed { mark })) => assert_eq!(mark.position(), at(after)),
         other => panic!("expected the subscription to be in place, got {other:?}"),
     }
     let mut items = Vec::new();
     while items.len() < count {
         match subscription.recv_timeout(LONG) {
-            Ok(Some(Outcome::Push { position, body, .. })) => {
-                items.push((position.lsn.0, String::from_utf8(body.to_vec()).unwrap()))
+            Ok(Some(Outcome::Push { place, body, .. })) => {
+                items.push((place.lsn().0, String::from_utf8(body.to_vec()).unwrap()))
             }
             other => panic!(
                 "expected an item, got {other:?} after {} items",
@@ -153,12 +153,13 @@ fn follow(
         );
         match subscription.recv_timeout(Duration::from_millis(20)) {
             Err(_) => continue,
-            Ok(Some(Outcome::Subscribed { position })) => match seen {
-                None => after = Some(position.lsn.0),
+            Ok(Some(Outcome::Subscribed { mark })) => match seen {
+                None => after = Some(mark.lsn().0),
                 // One made again after a lag starts where the last left off.
-                Some(seen) => assert_eq!(position.lsn.0, seen),
+                Some(seen) => assert_eq!(mark.lsn().0, seen),
             },
-            Ok(Some(Outcome::Push { position, body, .. })) => {
+            Ok(Some(Outcome::Push { place, body, .. })) => {
+                let position = place.position();
                 let seen = seen.expect("an item comes after the subscription is in place");
                 assert!(
                     position.lsn.0 > seen,
@@ -341,8 +342,11 @@ fn a_resume_reads_its_history_from_the_files_of_the_log() {
         // Then what is published from now on, and nothing in between.
         let lsn = deposit(&handle, "alice", std::iter::once(7))[0];
         match subscription.recv_timeout(LONG) {
-            Ok(Some(Outcome::Push { position, body, .. })) => {
-                assert_eq!((position, &body[..]), (at(lsn), &b"deposited 7"[..]))
+            Ok(Some(Outcome::Push { place, body, .. })) => {
+                assert_eq!(
+                    (place.position(), &body[..]),
+                    (at(lsn), &b"deposited 7"[..])
+                )
             }
             other => panic!("expected the live item, got {other:?}"),
         }
@@ -376,7 +380,7 @@ fn a_position_the_log_has_released_ends_the_subscription_at_once_with_lagged() {
 
     let mut released = handle.subscribe_after(account(3), at(1));
     match released.recv() {
-        Some(Outcome::Subscribed { position }) => assert_eq!(position, at(1)),
+        Some(Outcome::Subscribed { mark }) => assert_eq!(mark.position(), at(1)),
         other => panic!("expected the subscription to be in place, got {other:?}"),
     }
     // At once, and at the first position the log still holds.
@@ -396,7 +400,9 @@ fn a_position_the_log_has_released_ends_the_subscription_at_once_with_lagged() {
     let (position, balance) = answer(handle.query(account(3), Query::Balance).wait());
     assert!(position.lsn.0 >= first);
     let mut again = handle.subscribe_after(account(3), position);
-    assert!(matches!(again.recv(), Some(Outcome::Subscribed { position: p }) if p == position));
+    assert!(
+        matches!(again.recv(), Some(Outcome::Subscribed { mark }) if mark.position() == position)
+    );
     let (_, after) = accepted(handle.command(account(3), Command::Deposit(5)).wait());
     assert_eq!(after, balance + 5);
     match again.recv_timeout(LONG) {
@@ -474,7 +480,9 @@ fn a_position_from_another_partition_or_not_yet_reached_is_refused() {
 
     // The position itself is fine: there is nothing after it yet.
     let mut here = handle.subscribe_after(key.as_str(), position);
-    assert!(matches!(here.recv(), Some(Outcome::Subscribed { position: p }) if p == position));
+    assert!(
+        matches!(here.recv(), Some(Outcome::Subscribed { mark }) if mark.position() == position)
+    );
     runtime.shutdown();
 }
 
@@ -519,19 +527,19 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
     // meanwhile come after it.
     port.subscribe_after(1, 100, alice(), Lsn::ZERO).unwrap();
     assert!(
-        matches!(next(&mut port), (1, 100, Outcome::Subscribed { position }) if position == at(0))
+        matches!(next(&mut port), (1, 100, Outcome::Subscribed { mark }) if mark.position() == at(0))
     );
     let mut got = Vec::new();
     for _ in 0..10 {
         match next(&mut port) {
-            (1, 100, Outcome::Push { position, body, .. }) => got.push((position.lsn.0, body)),
+            (1, 100, Outcome::Push { place, body, .. }) => got.push((place.lsn().0, body)),
             (conn, request, other) => panic!("unexpected {other:?} for {conn}/{request}"),
         }
     }
     positions.extend(deposit(&handle, "alice", 501..=520));
     while got.len() < 520 {
         match next(&mut port) {
-            (1, 100, Outcome::Push { position, body, .. }) => got.push((position.lsn.0, body)),
+            (1, 100, Outcome::Push { place, body, .. }) => got.push((place.lsn().0, body)),
             (conn, request, other) => panic!("unexpected {other:?} for {conn}/{request}"),
         }
     }

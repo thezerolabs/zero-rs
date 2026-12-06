@@ -86,8 +86,15 @@ pub trait App: Send + Sync + Sized + 'static {
     /// for that key: write the item to `out` and return `true`, or return
     /// `false` to send nothing for this fact, which is the default.
     ///
-    /// Called only when the key has subscribers. The item is sent once the
-    /// fact is durable.
+    /// Called only when the key has subscribers, once for each fact of a
+    /// record, in the order the record holds them. The item is sent once the
+    /// fact is durable (under relaxed durability, at once) and is numbered by
+    /// the fact's index in the record, whatever `publish` returns for the
+    /// other facts. It is called again on the same fact, decoded from the log,
+    /// whenever a subscriber catches up, on whichever replica serves it, after
+    /// a restart and under a later version of the application. So it must
+    /// depend on the fact alone and give the same item each time for one
+    /// version of the application.
     fn publish(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) -> bool {
         false
     }

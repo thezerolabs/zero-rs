@@ -422,7 +422,7 @@ fn a_default_subscribers_pushes_notices_and_catch_up_wait_for_the_durable_point(
     // One push has room and one subscriber is told it lagged; then a
     // subscriber catches up from the start.
     deposit(&mut e, 1, b"a", 5);
-    e.subscribe_after(52, b"a", Lsn::ZERO);
+    e.subscribe_after(52, b"a", pos(0));
     run(&mut e);
     assert_eq!(e.settled(), Lsn(1));
     assert!(
@@ -436,7 +436,7 @@ fn a_default_subscribers_pushes_notices_and_catch_up_wait_for_the_durable_point(
     assert_eq!(out.len(), 4, "{out:?}");
     assert_eq!(out[0], (1, accepted(1, 5), durable(1)));
     assert!(
-        matches!(&out[1], (50, Outcome::Push { position, .. }, r) if *position == pos(1) && *r == durable(1)),
+        matches!(&out[1], (50, Outcome::Push { place, .. }, r) if place.position() == pos(1) && *r == durable(1)),
         "{out:?}"
     );
     assert!(
@@ -444,7 +444,7 @@ fn a_default_subscribers_pushes_notices_and_catch_up_wait_for_the_durable_point(
         "{out:?}"
     );
     assert!(
-        matches!(&out[3], (52, Outcome::Subscribed { position }, r) if *position == pos(0) && *r == durable(1)),
+        matches!(&out[3], (52, Outcome::Subscribed { mark }, r) if mark.position() == pos(0) && *r == durable(1)),
         "{out:?}"
     );
 }
@@ -776,7 +776,13 @@ fn a_replicated_answer_is_released_at_the_memory_point_and_says_replicated() {
         released(&mut e),
         vec![
             (2, answer(1, 5), replicated(0)),
-            (3, Outcome::Subscribed { position: pos(1) }, replicated(0)),
+            (
+                3,
+                Outcome::Subscribed {
+                    mark: zr_core::Mark::whole(pos(1))
+                },
+                replicated(0)
+            ),
         ]
     );
     e.command_with(4, &a, None, Command::Deposit(7), Promise::Replicated);
@@ -785,7 +791,7 @@ fn a_replicated_answer_is_released_at_the_memory_point_and_says_replicated() {
     assert_eq!(out.len(), 2, "{out:?}");
     assert_eq!(out[0], (4, accepted(2, 12), replicated(0)));
     assert!(
-        matches!(&out[1], (3, Outcome::Push { position, .. }, r) if *position == pos(2) && *r == replicated(0)),
+        matches!(&out[1], (3, Outcome::Push { place, .. }, r) if place.position() == pos(2) && *r == replicated(0)),
         "{out:?}"
     );
 }
@@ -882,7 +888,7 @@ fn with_the_mode_off_a_request_for_replicated_is_answered_durably() {
         Promise::Replicated,
     );
     e.query_with(3, &a, None, Query::Balance, Promise::Replicated);
-    e.subscribe_after_with(4, b"a", Lsn::ZERO, Promise::Replicated);
+    e.subscribe_after_with(4, b"a", pos(0), Promise::Replicated);
     run(&mut e);
     e.command_with(
         5,
@@ -1066,7 +1072,7 @@ fn a_replicated_answer_is_not_held_behind_an_earlier_durable_one() {
 /// What a test compares of an outcome for a subscriber.
 fn item(outcome: &Out) -> (u64, Vec<u8>) {
     match outcome {
-        Outcome::Push { position, body, .. } => (position.lsn.0, body.to_vec()),
+        Outcome::Push { place, body, .. } => (place.lsn().0, body.to_vec()),
         Outcome::Unsubscribed => (0, b"unsubscribed".to_vec()),
         other => panic!("not an item for a subscriber: {other:?}"),
     }

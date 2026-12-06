@@ -273,12 +273,12 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.query(11, &a, None, 0);
     e.signal(12, b"a", Bytes::from_static(b"s"));
     e.subscribe(13, b"a");
-    e.subscribe_after(14, b"a", Lsn(0));
+    e.subscribe_after(14, b"a", zr_core::Position::default());
     e.unsubscribe(15, b"a");
     e.command_with(16, &a, None, 1, Promise::Replicated);
     e.query_with(17, &a, None, 0, Promise::Replicated);
     e.subscribe_with(18, b"a", Promise::Replicated);
-    e.subscribe_after_with(19, b"a", Lsn(0), Promise::Replicated);
+    e.subscribe_after_with(19, b"a", zr_core::Position::default(), Promise::Replicated);
     assert!(!e.tick());
     let out = drain(e);
     for token in 10..=19 {

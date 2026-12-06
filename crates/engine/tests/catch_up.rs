@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_core::{Log, LogError, LogReader, Lsn, Position, RefusalCode};
+use zr_core::{Log, LogError, LogReader, Lsn, Mark, Place, Position, RefusalCode};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Ledger};
 
@@ -240,7 +240,7 @@ impl Rig {
         let Rig {
             f, got, full, gone, ..
         } = self;
-        let progress = f.step(&Ledger, &mut |token, key, position, body| {
+        let progress = f.step(&Ledger, &mut |token, key, place, body| {
             if gone.contains(token) {
                 return Delivery::Gone;
             }
@@ -249,7 +249,7 @@ impl Rig {
             }
             got.entry(*token).or_default().push(Outcome::Push {
                 key: key.clone(),
-                position,
+                place,
                 body: body.clone(),
             });
             Delivery::Taken
@@ -313,7 +313,7 @@ impl Rig {
         assert_eq!(
             got.first(),
             Some(&Outcome::Subscribed {
-                position: pos(after.0)
+                mark: Mark::whole(pos(after.0))
             }),
             "subscriber {token} is told first that it is subscribed"
         );
@@ -322,11 +322,11 @@ impl Rig {
             match outcome {
                 Outcome::Push {
                     key: k,
-                    position,
+                    place,
                     body,
                 } => {
                     assert_eq!(&k[..], key, "subscriber {token} gets only its key");
-                    items.push((position.lsn, body.clone()));
+                    items.push((place.lsn(), body.clone()));
                 }
                 other => panic!("subscriber {token} got {other:?} where items were due"),
             }
@@ -368,7 +368,7 @@ impl Rig {
 
 fn subscribed(after: u64) -> Out {
     Outcome::Subscribed {
-        position: pos(after),
+        mark: Mark::whole(pos(after)),
     }
 }
 
@@ -416,7 +416,7 @@ fn subscribers_that_resume_get_every_item_after_their_position_once_and_in_order
                     _ => tail,
                 };
                 for after in [from, Lsn(rng.below(tail.0 + 1))] {
-                    rig.e.subscribe_after(token, key, after);
+                    rig.e.subscribe_after(token, key, pos(after.0));
                     subscribers.push((token, key.clone(), after));
                     token += 1;
                 }
@@ -466,7 +466,7 @@ fn a_resume_from_the_first_position_reads_the_whole_history() {
     rig.write(b"a", 5);
     rig.write(b"b", 3);
     rig.write(b"a", 2);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.settle();
     rig.write(b"a", 1);
     rig.settle();
@@ -478,7 +478,7 @@ fn a_resume_from_the_first_position_reads_the_whole_history() {
 fn a_resume_from_the_last_position_is_an_ordinary_subscription() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 3);
-    rig.e.subscribe_after(1, b"a", Lsn(3));
+    rig.e.subscribe_after(1, b"a", pos(3));
     rig.partition();
     assert!(rig.handed.is_empty(), "there is no history to read");
     rig.write(b"a", 2);
@@ -491,7 +491,7 @@ fn a_resume_from_the_last_position_is_an_ordinary_subscription() {
 fn a_position_the_partition_has_not_reached_is_refused() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 3);
-    rig.e.subscribe_after(1, b"a", Lsn(4));
+    rig.e.subscribe_after(1, b"a", pos(4));
     rig.settle();
     assert_eq!(rig.got(1).len(), 1);
     assert!(refused(&rig.got(1)[0], RefusalCode::BadMessage));
@@ -503,9 +503,9 @@ fn a_subscriber_that_already_has_the_key_is_refused_a_second_resume() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 3);
     rig.e.subscribe(1, b"a");
-    rig.e.subscribe_after(1, b"a", Lsn(1));
-    rig.e.subscribe_after(2, b"a", Lsn(1));
-    rig.e.subscribe_after(2, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(1));
+    rig.e.subscribe_after(2, b"a", pos(1));
+    rig.e.subscribe_after(2, b"a", pos(0));
     rig.settle();
     // A refusal waits for nothing, so it comes out first.
     assert_eq!(rig.got(1).len(), 2);
@@ -525,7 +525,7 @@ fn the_subscribed_comes_out_before_the_history_is_handed_out() {
     rig.log.hold(true);
     rig.deposit(b"a", 7);
     rig.partition();
-    rig.e.subscribe_after(1, b"a", Lsn(1));
+    rig.e.subscribe_after(1, b"a", pos(1));
     for _ in 0..10 {
         rig.partition();
         rig.follower();
@@ -550,7 +550,7 @@ fn under_relaxed_durability_the_history_is_read_only_once_it_is_durable() {
     rig.log.hold(true);
     rig.deposit(b"a", 7);
     rig.partition();
-    rig.e.subscribe_after(1, b"a", Lsn(1));
+    rig.e.subscribe_after(1, b"a", pos(1));
     for _ in 0..10 {
         rig.partition();
         rig.follower();
@@ -561,12 +561,12 @@ fn under_relaxed_durability_the_history_is_read_only_once_it_is_durable() {
             subscribed(1),
             Outcome::Push {
                 key: Bytes::from_static(b"a"),
-                position: pos(2),
+                place: Place::index(pos(2), 0),
                 body: Bytes::from_static(b"deposited 1"),
             },
             Outcome::Push {
                 key: Bytes::from_static(b"a"),
-                position: pos(3),
+                place: Place::index(pos(3), 0),
                 body: Bytes::from_static(b"deposited 1"),
             },
         ][..],
@@ -585,7 +585,7 @@ fn catch_ups_that_need_the_same_records_share_one_read() {
     }
     let before = rig.reads.load(Ordering::Relaxed);
     for k in 0..10u8 {
-        rig.e.subscribe_after(u64::from(k) + 1, &[b'k', k], Lsn(0));
+        rig.e.subscribe_after(u64::from(k) + 1, &[b'k', k], pos(0));
     }
     rig.settle();
     for k in 0..10u8 {
@@ -603,8 +603,8 @@ fn catch_ups_that_need_the_same_records_share_one_read() {
 fn a_subscriber_with_no_room_holds_up_only_its_own_catch_up() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 600);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
-    rig.e.subscribe_after(2, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
+    rig.e.subscribe_after(2, b"a", pos(0));
     rig.full.insert(1);
     for _ in 0..50 {
         rig.partition();
@@ -628,7 +628,7 @@ fn a_subscriber_with_no_room_holds_up_only_its_own_catch_up() {
 fn items_published_during_the_catch_up_follow_the_history() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     assert_eq!(rig.handed.len(), 1);
     // Written before the follower has read a thing.
@@ -645,7 +645,7 @@ fn items_published_during_the_catch_up_follow_the_history() {
 fn many_items_published_during_the_catch_up_are_handed_over_in_passes() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     // More than are joined at once, for the first part and the next.
     rig.write(b"a", SPLICE_MAX as u64 + 6);
@@ -670,7 +670,7 @@ fn many_items_published_during_the_catch_up_are_handed_over_in_passes() {
 fn a_catch_up_that_never_gets_close_enough_lags_after_the_last_pass() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     let mut parts = 0;
     while !rig.handed.is_empty() {
@@ -689,10 +689,10 @@ fn a_catch_up_that_never_gets_close_enough_lags_after_the_last_pass() {
     let items = &got[1..got.len() - 1];
     assert_eq!(items.len() as u64, position.lsn.0);
     for (at, item) in items.iter().enumerate() {
-        let Outcome::Push { position, .. } = item else {
+        let Outcome::Push { place, .. } = item else {
             panic!("{item:?}");
         };
-        assert_eq!(position.lsn, Lsn(at as u64 + 1));
+        assert_eq!(place.lsn(), Lsn(at as u64 + 1));
     }
     assert!(position.lsn < rig.e.assigned());
     let count = got.len();
@@ -710,7 +710,7 @@ fn more_items_than_can_be_parked_end_the_catch_up_with_lagged() {
         ..EngineConfig::default()
     });
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(4));
+    rig.e.subscribe_after(1, b"a", pos(4));
     rig.partition();
     assert_eq!(rig.handed.len(), 1);
     // The follower hands over the history and reports, but before the
@@ -733,7 +733,7 @@ fn more_items_than_can_be_parked_end_the_catch_up_with_lagged() {
     rig.log.hold(true);
     rig.deposit(b"a", 1);
     rig.partition();
-    rig.e.subscribe_after(2, b"a", Lsn(4));
+    rig.e.subscribe_after(2, b"a", pos(4));
     assert_eq!(rig.e.stats().subscriptions, 1);
     for _ in 0..9 {
         rig.deposit(b"a", 1);
@@ -752,8 +752,8 @@ fn the_bound_on_parked_bytes_holds_over_all_catch_ups() {
         ..EngineConfig::default()
     });
     rig.write(b"a", 4);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
-    rig.e.subscribe_after(2, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
+    rig.e.subscribe_after(2, b"a", pos(0));
     rig.partition();
     for _ in 0..20 {
         rig.deposit(b"a", 1);
@@ -776,7 +776,7 @@ fn a_position_the_log_has_released_ends_the_subscription_at_once_with_lagged() {
     rig.write(b"a", 100);
     rig.log.reopen().release_before(Lsn(50)).unwrap();
     assert_eq!(rig.log.reopen().first(), Lsn(50));
-    rig.e.subscribe_after(1, b"a", Lsn(10));
+    rig.e.subscribe_after(1, b"a", pos(10));
     rig.partition();
     assert!(rig.handed.is_empty(), "nothing is read");
     assert_eq!(rig.got(1), &[subscribed(10), lagged(b"a", 50)][..]);
@@ -784,7 +784,7 @@ fn a_position_the_log_has_released_ends_the_subscription_at_once_with_lagged() {
     assert_eq!(rig.e.stats().lagged, 1);
 
     // The last position released but one is still caught up from.
-    rig.e.subscribe_after(2, b"a", Lsn(49));
+    rig.e.subscribe_after(2, b"a", pos(49));
     rig.settle();
     rig.check_resumed(2, b"a", Lsn(49));
 }
@@ -800,7 +800,7 @@ fn a_resume_from_a_released_position_cut_short_by_a_stop_gets_its_refusal_and_no
     rig.e
         .command(7, &Caller::key(b"a"), None, Command::Deposit(1));
     rig.partition();
-    rig.e.subscribe_after(1, b"a", Lsn(10));
+    rig.e.subscribe_after(1, b"a", pos(10));
     rig.e.halt("stopped by the test");
     rig.partition();
     // The subscription was never in place: its subscriber is refused, and
@@ -816,7 +816,7 @@ fn a_resume_from_a_released_position_cut_short_by_a_stop_gets_its_refusal_and_no
 fn a_history_released_while_it_is_read_ends_with_lagged() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 1000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     rig.follower();
     rig.follower();
@@ -834,7 +834,7 @@ fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_end
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 40);
     rig.damaged.store(17, Ordering::Relaxed);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.settle();
     let got = rig.got(1);
     assert!(got.len() >= 2, "{got:?}");
@@ -848,7 +848,7 @@ fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_end
     let items: Vec<Lsn> = got[1..got.len() - 1]
         .iter()
         .map(|outcome| match outcome {
-            Outcome::Push { position, .. } => position.lsn,
+            Outcome::Push { place, .. } => place.lsn(),
             other => panic!("an item was due, not {other:?}"),
         })
         .collect();
@@ -871,7 +871,7 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
     // Resumed after the last item before the damage, again and again: each
     // time the subscription is in place, and then ends with the damage.
     for token in 1..=3 {
-        rig.e.subscribe_after(token, b"a", Lsn(16));
+        rig.e.subscribe_after(token, b"a", pos(16));
         rig.settle();
         let got = rig.got(token);
         assert_eq!(got.len(), 2, "{got:?}");
@@ -879,7 +879,7 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
         assert!(ended_by_damage(&got[1], b"a", 17), "{got:?}");
     }
     // From further back, the items before the damage come first.
-    rig.e.subscribe_after(4, b"a", Lsn(10));
+    rig.e.subscribe_after(4, b"a", pos(10));
     rig.settle();
     let got = rig.got(4);
     assert_eq!(got.len(), 8, "{got:?}");
@@ -887,7 +887,7 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
     let items: Vec<Lsn> = got[1..7]
         .iter()
         .map(|outcome| match outcome {
-            Outcome::Push { position, .. } => position.lsn,
+            Outcome::Push { place, .. } => place.lsn(),
             other => panic!("an item was due, not {other:?}"),
         })
         .collect();
@@ -902,7 +902,7 @@ fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() 
 fn items_of(got: &[Out]) -> Vec<Lsn> {
     got.iter()
         .map(|outcome| match outcome {
-            Outcome::Push { position, .. } => position.lsn,
+            Outcome::Push { place, .. } => place.lsn(),
             other => panic!("an item was due, not {other:?}"),
         })
         .collect()
@@ -918,7 +918,7 @@ fn a_resume_over_a_record_that_cannot_be_decoded_ends_there_as_damaged_each_time
     rig.garbled.store(17, Ordering::Relaxed);
     for token in 1..=2 {
         // From well before the record, the items before it come first.
-        rig.e.subscribe_after(token, b"a", Lsn(10));
+        rig.e.subscribe_after(token, b"a", pos(10));
         rig.settle();
         let got = rig.got(token);
         assert_eq!(got.len(), 8, "{got:?}");
@@ -927,7 +927,7 @@ fn a_resume_over_a_record_that_cannot_be_decoded_ends_there_as_damaged_each_time
         assert!(ended_by_damage(&got[7], b"a", 17), "{got:?}");
     }
     // Resumed after the last item before it, it ends there at once.
-    rig.e.subscribe_after(3, b"a", Lsn(16));
+    rig.e.subscribe_after(3, b"a", pos(16));
     rig.settle();
     let got = rig.got(3);
     assert_eq!(got.len(), 2, "{got:?}");
@@ -951,7 +951,7 @@ fn a_resume_over_a_log_that_fails_a_read_with_an_io_error_still_lags() {
     // A disk that fails a read may read the next time.
     rig.damaged.store(17, Ordering::Relaxed);
     rig.io.store(true, Ordering::Relaxed);
-    rig.e.subscribe_after(1, b"a", Lsn(10));
+    rig.e.subscribe_after(1, b"a", pos(10));
     rig.settle();
     let got = rig.got(1);
     assert_eq!(got.len(), 8, "{got:?}");
@@ -969,7 +969,7 @@ fn a_resume_over_a_log_that_fails_a_read_with_an_io_error_still_lags() {
 fn a_subscriber_that_goes_stops_its_catch_up() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 2000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     rig.follower();
     rig.follower();
@@ -989,7 +989,7 @@ fn a_subscriber_that_goes_stops_its_catch_up() {
     assert_eq!(rig.got(1).len(), before);
 
     // One that goes before its follower has a part of it ends at once.
-    rig.e.subscribe_after(2, b"a", Lsn(0));
+    rig.e.subscribe_after(2, b"a", pos(0));
     assert!(rig.e.drop_subscription(&2, b"a"));
     assert_eq!(rig.e.stats().subscriptions, 0);
     rig.settle();
@@ -1001,7 +1001,7 @@ fn a_subscriber_that_goes_stops_its_catch_up() {
 fn a_subscriber_the_follower_finds_gone_is_let_go() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 1000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     rig.gone.insert(1);
     rig.settle();
@@ -1013,7 +1013,7 @@ fn a_subscriber_the_follower_finds_gone_is_let_go() {
 fn an_unsubscribe_during_the_catch_up_is_answered_after_the_last_item() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 2000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     rig.follower();
     rig.follower();
@@ -1041,7 +1041,7 @@ fn an_unsubscribe_during_the_catch_up_is_answered_after_the_last_item() {
 fn an_unsubscribe_before_the_catch_up_starts_is_answered_at_once() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 20);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.e.unsubscribe(1, b"a");
     rig.settle();
     assert_eq!(rig.got(1), &[subscribed(0), Outcome::Unsubscribed][..]);
@@ -1052,8 +1052,8 @@ fn an_unsubscribe_before_the_catch_up_starts_is_answered_at_once() {
 fn a_partition_that_stops_ends_its_catch_ups() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 2000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
-    rig.e.subscribe_after(2, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
+    rig.e.subscribe_after(2, b"a", pos(0));
     rig.partition();
     rig.follower();
     rig.e.unsubscribe(2, b"a");
@@ -1075,7 +1075,7 @@ fn a_partition_that_stops_ends_its_catch_ups() {
 fn ending_every_subscription_ends_the_catch_ups_too() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 2000);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.partition();
     rig.follower();
     rig.e.end_subscriptions(zr_core::Refusal::new(
@@ -1100,11 +1100,11 @@ fn over_the_bound_on_catch_ups_a_resume_is_refused_as_overloaded() {
         ..EngineConfig::default()
     });
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
-    rig.e.subscribe_after(2, b"a", Lsn(0));
-    rig.e.subscribe_after(3, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
+    rig.e.subscribe_after(2, b"a", pos(0));
+    rig.e.subscribe_after(3, b"a", pos(0));
     // An ordinary subscription is not a catch-up.
-    rig.e.subscribe_after(4, b"a", Lsn(10));
+    rig.e.subscribe_after(4, b"a", pos(10));
     rig.settle();
     assert!(refused(&rig.got(3)[0], RefusalCode::Overloaded));
     assert_eq!(rig.got(4)[0], subscribed(10));
@@ -1112,7 +1112,7 @@ fn over_the_bound_on_catch_ups_a_resume_is_refused_as_overloaded() {
     rig.check_resumed(2, b"a", Lsn(0));
     // Once they have caught up there is room again.
     rig.got.remove(&3);
-    rig.e.subscribe_after(3, b"a", Lsn(0));
+    rig.e.subscribe_after(3, b"a", pos(0));
     rig.settle();
     rig.check_resumed(3, b"a", Lsn(0));
 }
@@ -1124,9 +1124,9 @@ fn catch_ups_count_against_the_bound_on_subscriptions() {
         ..EngineConfig::default()
     });
     rig.write(b"a", 10);
-    rig.e.subscribe_after(1, b"a", Lsn(0));
+    rig.e.subscribe_after(1, b"a", pos(0));
     rig.e.subscribe(2, b"a");
-    rig.e.subscribe_after(3, b"a", Lsn(0));
+    rig.e.subscribe_after(3, b"a", pos(0));
     rig.e.subscribe(4, b"b");
     rig.settle();
     assert!(refused(&rig.got(3)[0], RefusalCode::Overloaded));
@@ -1143,7 +1143,7 @@ fn a_restarted_partition_catches_up_from_what_it_wrote_before() {
     drop(rig);
     let mut rig = Rig::open(log, EngineConfig::default());
     rig.records = records;
-    rig.e.subscribe_after(1, b"a", Lsn(12));
+    rig.e.subscribe_after(1, b"a", pos(12));
     rig.settle();
     rig.write(b"a", 2);
     rig.settle();

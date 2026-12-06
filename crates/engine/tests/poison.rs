@@ -421,8 +421,12 @@ fn a_follower_that_gives_up_its_parts_ends_them_as_lagged_and_answers_who_waited
     let mut f: CatchUpFollower<u64> = CatchUpFollower::new(vec![e.reader().unwrap()]);
 
     // Two subscribers resume from the start of the log.
-    e.subscribe_after(1, b"a", Lsn(0));
-    e.subscribe_after(2, b"a", Lsn(0));
+    let zero = zr_core::Position {
+        partition: 0,
+        lsn: Lsn(0),
+    };
+    e.subscribe_after(1, b"a", zero);
+    e.subscribe_after(2, b"a", zero);
     let out = settle(&mut e);
     assert_eq!(out.len(), 2, "{out:?}");
     assert!(
@@ -440,8 +444,8 @@ fn a_follower_that_gives_up_its_parts_ends_them_as_lagged_and_answers_who_waited
     let mut got: Vec<(u64, Lsn, Bytes)> = Vec::new();
     let said = panic_of(|| {
         for _ in 0..10 {
-            f.step(&*app, &mut |token, _key, position, body| {
-                got.push((*token, position.lsn, body.clone()));
+            f.step(&*app, &mut |token, _key, place, body| {
+                got.push((*token, place.lsn(), body.clone()));
                 Delivery::Taken
             });
         }
@@ -489,15 +493,15 @@ fn a_follower_that_gives_up_its_parts_ends_them_as_lagged_and_answers_who_waited
 
     // The follower serves whoever comes next.
     app.publish_fails.store(false, Ordering::SeqCst);
-    e.subscribe_after(3, b"a", Lsn(0));
+    e.subscribe_after(3, b"a", zero);
     assert_eq!(settle(&mut e).len(), 1);
     while let Some(part) = e.take_catch_up() {
         f.add(part);
     }
     let mut got: Vec<(u64, Lsn, Bytes)> = Vec::new();
     for _ in 0..100 {
-        f.step(&*app, &mut |token, _key, position, body| {
-            got.push((*token, position.lsn, body.clone()));
+        f.step(&*app, &mut |token, _key, place, body| {
+            got.push((*token, place.lsn(), body.clone()));
             Delivery::Taken
         });
         if f.is_empty() {
@@ -526,7 +530,14 @@ fn a_part_given_up_between_two_items_of_a_record_ends_before_that_record() {
     }
     assert_eq!(settle(&mut e).len(), 3);
     let mut f: CatchUpFollower<u64> = CatchUpFollower::new(vec![e.reader().unwrap()]);
-    e.subscribe_after(1, b"a", Lsn(0));
+    e.subscribe_after(
+        1,
+        b"a",
+        zr_core::Position {
+            partition: 0,
+            lsn: Lsn(0),
+        },
+    );
     assert_eq!(settle(&mut e).len(), 1);
     while let Some(part) = e.take_catch_up() {
         f.add(part);
@@ -537,9 +548,9 @@ fn a_part_given_up_between_two_items_of_a_record_ends_before_that_record() {
     let mut got: Vec<(u64, Lsn, Bytes)> = Vec::new();
     let said = panic_of(|| {
         for _ in 0..10 {
-            f.step(&*app, &mut |token, _key, position, body| {
+            f.step(&*app, &mut |token, _key, place, body| {
                 assert!(got.len() < 3, "the fourth item cannot be delivered");
-                got.push((*token, position.lsn, body.clone()));
+                got.push((*token, place.lsn(), body.clone()));
                 Delivery::Taken
             });
         }
