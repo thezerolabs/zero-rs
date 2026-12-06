@@ -363,6 +363,9 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// the step as an error of the log does, whether or not the projection
 /// passed the error on: the step's changes are dropped, the follower keeps
 /// its place, and the next step is given the same records.
+///
+/// A step takes at most 1,024 records, and no more once their changes come
+/// to 4 MiB. Its checkpoint is the last record it took.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -380,7 +383,23 @@ pub struct ViewFollower<A: App> {
     changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// The changes, as the store is given them.
     batch: ViewBatch,
+    /// The most records a step takes.
     max: usize,
+    /// The bytes of changes after which a step takes no more records. They
+    /// are counted as the facts ask for them, as the map view counts a
+    /// batch: 8 bytes and the key and the value for a put, 4 bytes and the
+    /// key for a removal, and a key changed twice counts twice. A step's
+    /// batch is thus at most this and the changes of the last record it
+    /// took. The first record of a step is always taken, so one whose
+    /// changes alone pass this is committed all the same, in a step that
+    /// stops after it.
+    max_bytes: usize,
+    /// The most records the next step reads from the log: `max`, or, after
+    /// a step that stopped at `max_bytes`, twice the records that step
+    /// took, since a step passes over the records it reads past the bound
+    /// and the next reads them again. It doubles after each step that does
+    /// not stop at the bound, back up to `max`.
+    limit: usize,
     /// How far the projection may run ahead of the stored checkpoint when
     /// the records it reads change nothing in the view.
     slack: u64,
@@ -408,6 +427,8 @@ impl<A: App> ViewFollower<A> {
             changes: BTreeMap::new(),
             batch: ViewBatch::new(),
             max: 1024,
+            max_bytes: 4 << 20,
+            limit: 1024,
             slack: 4096,
         }
     }
@@ -431,7 +452,17 @@ impl<A: App> Follower for ViewFollower<A> {
         let one = &mut self.fact;
         let changes = &mut self.changes;
         let store = &self.store;
-        let read = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+        let max_bytes = self.max_bytes;
+        let mut gathered = 0usize;
+        let mut taken = 0usize;
+        let mut last_taken = self.at;
+        let mut full = false;
+        let read = read_records(self.reader.as_mut(), from, self.limit, |lsn, payload| {
+            // Records read past the bound are passed over, and the next
+            // step reads them again.
+            if full {
+                return Ok(());
+            }
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
             for bytes in view.facts() {
@@ -456,12 +487,17 @@ impl<A: App> Follower for ViewFollower<A> {
                 }
                 done?;
                 for (key, value) in one.puts.drain(..) {
+                    gathered = gathered.saturating_add(8 + key.len() + value.len());
                     changes.insert(key, Some(value));
                 }
                 for key in one.deletes.drain(..) {
+                    gathered = gathered.saturating_add(4 + key.len());
                     changes.insert(key, None);
                 }
             }
+            taken += 1;
+            last_taken = lsn;
+            full = gathered >= max_bytes;
             Ok(())
         });
         let next = match read {
@@ -474,7 +510,8 @@ impl<A: App> Follower for ViewFollower<A> {
         if next == from {
             return Ok(false);
         }
-        let last = Lsn(next.0 - 1);
+        // A step that stopped at the bound read records it did not take.
+        let last = if full { last_taken } else { Lsn(next.0 - 1) };
         // Records that change nothing in the view need no write of their
         // own, but the stored checkpoint must not fall far behind, or the
         // log could never be released.
@@ -491,6 +528,8 @@ impl<A: App> Follower for ViewFollower<A> {
             self.batch.clear();
         }
         self.at = last;
+        let limit = if full { taken } else { self.limit };
+        self.limit = limit.saturating_mul(2).min(self.max);
         Ok(true)
     }
 
