@@ -16,7 +16,7 @@ use zero_rs_state::format::{
 use zero_rs_state::levels::{
     FileMeta, LevelSlot, Levels, PieceKind, PlannedPiece, RunGroup, RunList,
 };
-use zero_rs_state::listing::{self, Piece, Seal};
+use zero_rs_state::listing::{self, Intent, MergeUnderWay, Piece, Seal};
 use zero_rs_state::merge::{
     self, BoundReason, DeviceCounters, DeviceScheduler, DirRunSource, MergeOptions, MergePool,
     MergePoolConfig, SweepHold,
@@ -186,6 +186,7 @@ fn differential_oracle_matches_reference_at_every_stamp() {
     type OracleMap = BTreeMap<Vec<u8>, Vec<u8>>;
     let mut oracle = OracleMap::new();
     let mut history: Vec<(Arc<RunList>, OracleMap)> = Vec::new();
+    let mut intents_by_boundary: BTreeMap<u64, Intent> = BTreeMap::new();
     let mut rng = Rng(0xCAFE_BABE_1234_5678);
 
     for b in 1..=28u64 {
@@ -305,6 +306,7 @@ fn differential_oracle_matches_reference_at_every_stamp() {
         if let Some(intent) = res.intent {
             let encoded = intent.encode().unwrap();
             assert_eq!(listing::Intent::decode(&encoded).unwrap(), intent);
+            intents_by_boundary.insert(intent.boundary, intent);
         }
         for s in res.newly_sealed {
             let _ = levels.record_counted_seal(s);
@@ -328,6 +330,11 @@ fn differential_oracle_matches_reference_at_every_stamp() {
             )
             .unwrap();
             let ir = levels.complete_piece(out).unwrap();
+            for intent in ir.newly_intents {
+                let encoded = intent.encode().unwrap();
+                assert_eq!(listing::Intent::decode(&encoded).unwrap(), intent);
+                intents_by_boundary.insert(intent.boundary, intent);
+            }
             for s in ir.newly_sealed {
                 let _ = levels.record_counted_seal(s);
             }
@@ -365,6 +372,11 @@ fn differential_oracle_matches_reference_at_every_stamp() {
             )
             .unwrap();
             let ir = levels.complete_piece(out).unwrap();
+            for intent in ir.newly_intents {
+                let encoded = intent.encode().unwrap();
+                assert_eq!(listing::Intent::decode(&encoded).unwrap(), intent);
+                intents_by_boundary.insert(intent.boundary, intent);
+            }
             for s in ir.newly_sealed {
                 let _ = levels.record_counted_seal(s);
             }
@@ -406,8 +418,9 @@ fn differential_oracle_matches_reference_at_every_stamp() {
         }
     }
 
-    // Restart from the newest counted seal and verify identical reads.
+    // Restart from the newest counted seal (and its companion intent) and verify identical reads.
     let seal = levels.kept_seals().last().unwrap().clone();
+    let companion = &intents_by_boundary[&seal.boundary];
     let mut metas = Vec::new();
     for sf in &seal.files {
         let f = dir.open(&sf.id.file_name()).unwrap();
@@ -417,13 +430,23 @@ fn differential_oracle_matches_reference_at_every_stamp() {
         assert_eq!(hash, sf.footer_hash);
         metas.push(FileMeta::from_run(&run, &blocks, sf.level, hash).unwrap());
     }
-    let reopened = Levels::from_seal(&seal, metas, &settings).unwrap();
+    let reopened = Levels::from_checkpoint(&seal, companion, metas.clone(), &settings).unwrap();
     let got = reopened
         .installed()
         .scan_forward(&src, &settings, &[], None)
         .unwrap();
     let want: Vec<(Vec<u8>, Vec<u8>)> = oracle.into_iter().collect();
     assert_eq!(got, want);
+    if companion.merges.is_empty() {
+        let reopened_plain = Levels::from_seal(&seal, metas, &settings).unwrap();
+        assert_eq!(
+            reopened_plain
+                .installed()
+                .scan_forward(&src, &settings, &[], None)
+                .unwrap(),
+            want
+        );
+    }
 }
 
 /// Three replicas fed the exact same log with completely different merge scheduling orders write
@@ -545,7 +568,11 @@ fn replicas_write_the_same_files_and_seals_on_three_replicas() {
                                     &MergeOptions::default(),
                                 )
                                 .unwrap();
-                                for s in levels.complete_piece(out).unwrap().newly_sealed {
+                                let ir = levels.complete_piece(out).unwrap();
+                                for intent in ir.newly_intents {
+                                    intents.push(intent.encode().unwrap());
+                                }
+                                for s in ir.newly_sealed {
                                     seals.insert(s.boundary, s);
                                 }
                             }
@@ -567,7 +594,11 @@ fn replicas_write_the_same_files_and_seals_on_three_replicas() {
                                 &MergeOptions::default(),
                             )
                             .unwrap();
-                            for s in levels.complete_piece(out).unwrap().newly_sealed {
+                            let ir = levels.complete_piece(out).unwrap();
+                            for intent in ir.newly_intents {
+                                intents.push(intent.encode().unwrap());
+                            }
+                            for s in ir.newly_sealed {
                                 seals.insert(s.boundary, s);
                             }
                         }
@@ -585,7 +616,11 @@ fn replicas_write_the_same_files_and_seals_on_three_replicas() {
                                     &MergeOptions::default(),
                                 )
                                 .unwrap();
-                                for s in levels.complete_piece(out).unwrap().newly_sealed {
+                                let ir = levels.complete_piece(out).unwrap();
+                                for intent in ir.newly_intents {
+                                    intents.push(intent.encode().unwrap());
+                                }
+                                for s in ir.newly_sealed {
                                     seals.insert(s.boundary, s);
                                 }
                             }
@@ -608,7 +643,11 @@ fn replicas_write_the_same_files_and_seals_on_three_replicas() {
                         &MergeOptions::default(),
                     )
                     .unwrap();
-                    for s in levels.complete_piece(out).unwrap().newly_sealed {
+                    let ir = levels.complete_piece(out).unwrap();
+                    for intent in ir.newly_intents {
+                        intents.push(intent.encode().unwrap());
+                    }
+                    for s in ir.newly_sealed {
                         seals.insert(s.boundary, s);
                     }
                 }
@@ -1751,7 +1790,7 @@ fn a_piece_written_early_waits_for_the_one_below() {
 
     // Verify DeviceScheduler enforces both the window bound and held-bytes bound while always
     // allowing seq == lowest_uninstalled to start.
-    let mut sched = DeviceScheduler::new(2, 1024);
+    let mut sched = DeviceScheduler::new(2, settings.piece_bytes);
     for p in &pieces {
         sched.enqueue(1, p.clone());
     }
@@ -1785,7 +1824,7 @@ fn one_partition_uses_every_merge_thread() {
         table_bytes: 32 * 1024,
         snapshot_every: 100,
         tier_ratio: 2,
-        piece_bytes: 4 * 1024, // produce >= 16 pieces across the 2 runs
+        piece_bytes: 8 * 1024, // produce >= 12 two-run 8 KiB pieces across the 2 runs
         parity: Parity::OneInSixteen,
         rule_version: 1,
         tables: vec![TableSettings::records(1)],
@@ -2199,4 +2238,1348 @@ fn written_output_splits_around_moved_file() {
         &MergeOptions::default(),
     )
     .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_custom_run(
+    dir: &Arc<dyn Dir>,
+    settings: &Settings,
+    id: FileId,
+    level: u8,
+    first_position: u64,
+    last_position: u64,
+    entries: &[(Vec<u8>, Op, Vec<u8>)],
+    ranges: &[(Vec<u8>, Vec<u8>)],
+) -> FileMeta {
+    let spec = RunSpec {
+        id,
+        level,
+        last_level: false,
+        last: true,
+        first_position,
+        last_position,
+        inputs: Vec::new(),
+    };
+    let mut b = RunBuilder::with_capacity(spec, settings, 64 * 1024);
+    for (k, op, v) in entries {
+        b.add(*op, k, v).unwrap();
+    }
+    for (s, e) in ranges {
+        b.add_range(s, e).unwrap();
+    }
+    let built = b.finish().unwrap();
+    let meta = FileMeta::from_built(&built, ranges.to_vec());
+    let mut writer = RunWriter::new(dir.clone(), Reads::Direct);
+    writer.write(&built).unwrap();
+    for c in writer.finish() {
+        c.outcome.unwrap();
+    }
+    meta
+}
+
+fn open_seal_metas(dir: &Arc<dyn Dir>, seal: &Seal, settings: &Settings) -> Vec<FileMeta> {
+    let mut metas = Vec::with_capacity(seal.files.len());
+    for sf in &seal.files {
+        let f = dir.open(&sf.id.file_name()).unwrap();
+        let blocks = FileBlocks::new(&*f, BS, Reads::Direct);
+        let run = Run::open(&blocks, sf.id, sf.len, BS, settings.parity).unwrap();
+        let hash = run.footer_hash(&blocks).unwrap();
+        assert_eq!(hash, sf.footer_hash);
+        metas.push(FileMeta::from_run(&run, &blocks, sf.level, hash).unwrap());
+    }
+    metas
+}
+
+/// `Levels::from_seal` orders both level 0 and lower levels newest-first by log position (not raw
+/// `FileId`), and `pack_runs` never places an older file above an overlapping middle file.
+#[test]
+fn from_seal_orders_by_log_position_and_pack_runs_preserves_chain() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 64 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 6,
+        piece_bytes: 256 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1)],
+    };
+
+    // 1. L0 range-cut inversion: older flush rewritten with a higher FileId must stay below the
+    //    newer flush.
+    {
+        let disk = sim_disk(501);
+        let dir = disk.dir("runs");
+        let f_old_cut = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(3, 1, 0).unwrap(),
+            0,
+            1,
+            1,
+            &[(key(1, 10), Op::Put, b"old".to_vec())],
+            &[],
+        );
+        let f_new = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(2, 0, 0).unwrap(),
+            0,
+            2,
+            2,
+            &[(key(1, 10), Op::Put, b"new".to_vec())],
+            &[],
+        );
+        let seal = Seal {
+            settings: settings.clone(),
+            boundary: 3,
+            position: 3,
+            files: vec![f_new.to_sealed_file(), f_old_cut.to_sealed_file()],
+        };
+        let lv = Levels::from_seal(&seal, vec![f_old_cut, f_new], &settings).unwrap();
+        let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+        assert_eq!(
+            lv.installed().get(&src, &settings, &key(1, 10)).unwrap(),
+            Some(b"new".to_vec())
+        );
+    }
+
+    // 2. L1 multi-piece merge output (higher FileId, older log positions) vs unwritten moved flush
+    //    (lower FileId, newer log position).
+    {
+        let disk = sim_disk(502);
+        let dir = disk.dir("runs");
+        let m_old = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(5, 1, 0).unwrap(),
+            1,
+            1,
+            2,
+            &[(key(1, 10), Op::Put, b"older-merged".to_vec())],
+            &[],
+        );
+        let f_moved = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(3, 0, 0).unwrap(),
+            1,
+            3,
+            3,
+            &[(key(1, 10), Op::Put, b"newer-moved".to_vec())],
+            &[],
+        );
+        let seal = Seal {
+            settings: settings.clone(),
+            boundary: 5,
+            position: 5,
+            files: vec![f_moved.to_sealed_file(), m_old.to_sealed_file()],
+        };
+        let lv = Levels::from_seal(&seal, vec![m_old, f_moved], &settings).unwrap();
+        let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+        assert_eq!(
+            lv.installed().get(&src, &settings, &key(1, 10)).unwrap(),
+            Some(b"newer-moved".to_vec())
+        );
+    }
+
+    // 3. Overlapping triangle F3 [10, 20] (newest), F2 [15, 35] (mid), F1 [30, 40] (oldest):
+    //    F1 is disjoint from F3 but overlaps F2, so F1 must go strictly below F2 (3 runs).
+    {
+        let disk = sim_disk(503);
+        let dir = disk.dir("runs");
+        let f1 = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(1, 0, 0).unwrap(),
+            1,
+            10,
+            10,
+            &[
+                (key(1, 30), Op::Put, b"f1-30".to_vec()),
+                (key(1, 32), Op::Put, b"f1-32".to_vec()),
+                (key(1, 40), Op::Put, b"f1-40".to_vec()),
+            ],
+            &[],
+        );
+        let f2 = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(2, 0, 0).unwrap(),
+            1,
+            20,
+            20,
+            &[
+                (key(1, 15), Op::Put, b"f2-15".to_vec()),
+                (key(1, 18), Op::Put, b"f2-18".to_vec()),
+                (key(1, 32), Op::Put, b"f2-32".to_vec()),
+                (key(1, 35), Op::Put, b"f2-35".to_vec()),
+            ],
+            &[],
+        );
+        let f3 = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(3, 0, 0).unwrap(),
+            1,
+            30,
+            30,
+            &[
+                (key(1, 10), Op::Put, b"f3-10".to_vec()),
+                (key(1, 18), Op::Put, b"f3-18".to_vec()),
+                (key(1, 20), Op::Put, b"f3-20".to_vec()),
+            ],
+            &[],
+        );
+        let seal = Seal {
+            settings: settings.clone(),
+            boundary: 3,
+            position: 30,
+            files: vec![
+                f1.to_sealed_file(),
+                f2.to_sealed_file(),
+                f3.to_sealed_file(),
+            ],
+        };
+        let lv = Levels::from_seal(&seal, vec![f1, f2, f3], &settings).unwrap();
+        assert_eq!(lv.installed().levels[1].len(), 3);
+        let src = DirRunSource::new(dir, &settings, Reads::Direct, None);
+        assert_eq!(
+            lv.installed().get(&src, &settings, &key(1, 18)).unwrap(),
+            Some(b"f3-18".to_vec())
+        );
+        assert_eq!(
+            lv.installed().get(&src, &settings, &key(1, 32)).unwrap(),
+            Some(b"f2-32".to_vec())
+        );
+        assert_eq!(
+            lv.installed().get(&src, &settings, &key(1, 40)).unwrap(),
+            Some(b"f1-40".to_vec())
+        );
+    }
+}
+
+/// Restarting from a mid-merge checkpoint via `Levels::from_checkpoint` restores the active merge
+/// cursor so straddling inputs never revert puts, resurrect deletes, or double-count counter adds;
+/// `Levels::from_seal` without the companion intent refuses the mid-merge seal.
+#[test]
+fn from_checkpoint_restores_mid_merge_cursor_and_from_seal_refuses() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 32 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 8 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![
+            TableSettings::records(1),
+            TableSettings {
+                id: 2,
+                bits: 10,
+                kind: 1,
+                appended: false,
+            },
+            TableSettings::records(3),
+        ],
+    };
+    let disk = sim_disk(504);
+    let dir = disk.dir("runs");
+    let src = DirRunSource::new(dir.clone(), &settings, Reads::Direct, None);
+    let mut levels = Levels::new(settings.clone()).unwrap();
+
+    // Flush 1 spans both sides of the first piece cut.
+    let mut e1 = BTreeMap::new();
+    e1.insert(key(1, 1), (Op::Put, b"old-val".to_vec()));
+    e1.insert(key(1, 2), (Op::Put, b"to-delete".to_vec()));
+    e1.insert(key(2, 1), (Op::Add, encode_lanes(&[10])));
+    for i in 0..200u64 {
+        e1.insert(key(3, i), (Op::Put, vec![b'z'; 200]));
+    }
+    let f1 = write_flush(&dir, &settings, 1, 10, &e1, &[]).unwrap();
+    let f1_bytes = f1.logical_bytes();
+    levels
+        .on_flush(1, 10, Some(f1.clone()), f1_bytes, false, Vec::new())
+        .unwrap();
+
+    // Flush 2 is tiny (wholly below the first piece cut), so the 16x budget schedules only piece 0.
+    let mut e2 = BTreeMap::new();
+    e2.insert(key(1, 1), (Op::Put, b"new-val".to_vec()));
+    e2.insert(key(1, 2), (Op::Delete, Vec::new()));
+    e2.insert(key(2, 1), (Op::Add, encode_lanes(&[5])));
+    let f2 = write_flush(&dir, &settings, 2, 20, &e2, &[]).unwrap();
+    let f2_bytes = f2.logical_bytes();
+    let r2 = levels
+        .on_flush(2, 20, Some(f2), f2_bytes, true, b"mid".to_vec())
+        .unwrap();
+    assert_eq!(r2.newly_planned.len(), 1, "only piece 0 should fit budget");
+    let intent2 = r2.intent.expect("checkpoint 2 planned immediately");
+    assert_eq!(intent2.merges.len(), 1);
+    assert_eq!(intent2.merges[0].inputs, vec![f1.id]);
+    assert!(!intent2.merges[0].cursor.is_empty());
+
+    let out0 = merge::execute_piece(
+        dir.clone(),
+        &r2.newly_planned[0],
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let ir0 = levels.complete_piece(out0).unwrap();
+    assert_eq!(ir0.newly_sealed.len(), 1);
+    let seal2 = ir0.newly_sealed[0].clone();
+    assert!(
+        seal2.files.iter().any(|sf| sf.id == f1.id),
+        "straddling input must remain in mid-merge seal"
+    );
+
+    let metas = open_seal_metas(&dir, &seal2, &settings);
+    assert!(matches!(
+        Levels::from_seal(&seal2, metas.clone(), &settings),
+        Err(FormatError::Refused { .. })
+    ));
+
+    let mut reopened = Levels::from_checkpoint(&seal2, &intent2, metas, &settings).unwrap();
+    let snap = reopened.installed();
+    assert_eq!(
+        snap.get(&src, &settings, &key(1, 1)).unwrap(),
+        Some(b"new-val".to_vec()),
+        "put must not revert to older straddling input"
+    );
+    assert_eq!(
+        snap.get(&src, &settings, &key(1, 2)).unwrap(),
+        None,
+        "deleted key must not resurrect from older straddling input"
+    );
+    assert_eq!(
+        snap.get_counter(&src, &settings, &key(2, 1)).unwrap(),
+        Some([15, 0, 0, 0]),
+        "counter operand must not be double-counted across merge cursor"
+    );
+    assert_eq!(
+        snap.get(&src, &settings, &key(3, 199)).unwrap(),
+        Some(vec![b'z'; 200])
+    );
+
+    let live_want = levels
+        .installed()
+        .scan_forward(&src, &settings, &[], None)
+        .unwrap();
+    assert_eq!(
+        snap.scan_forward(&src, &settings, &[], None).unwrap(),
+        live_want
+    );
+
+    // Continue past restart and finish the remaining merge pieces cleanly.
+    let r3 = reopened
+        .on_flush(3, 30, None, 1 << 20, true, b"done".to_vec())
+        .unwrap();
+    assert!(!r3.newly_planned.is_empty());
+    let mut seal3 = r3.newly_sealed.into_iter().next();
+    while !reopened.pending_pieces().is_empty() {
+        for p in reopened.pending_pieces() {
+            let out = merge::execute_piece(
+                dir.clone(),
+                &p,
+                &settings,
+                Reads::Direct,
+                &MergeOptions::default(),
+            )
+            .unwrap();
+            let ir = reopened.complete_piece(out).unwrap();
+            if let Some(s) = ir.newly_sealed.into_iter().next() {
+                seal3 = Some(s);
+            }
+        }
+    }
+    assert_eq!(
+        reopened
+            .installed()
+            .scan_forward(&src, &settings, &[], None)
+            .unwrap(),
+        live_want
+    );
+    let seal3 = seal3.expect("final checkpoint must seal");
+    let metas3 = open_seal_metas(&dir, &seal3, &settings);
+    let reopened3 = Levels::from_seal(&seal3, metas3, &settings).unwrap();
+    assert_eq!(
+        reopened3
+            .installed()
+            .scan_forward(&src, &settings, &[], None)
+            .unwrap(),
+        live_want
+    );
+}
+
+/// A range-deletion cut targeting an active merge's realized output blocks scheduling the merge's
+/// remaining pieces until the cut installs, ensuring the erased output cannot slip into settled
+/// runs uncut.
+#[test]
+fn erase_cut_on_active_merge_output_blocks_final_piece_until_cut_installs() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 32 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 8 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1), TableSettings::records(3)],
+    };
+    let disk = sim_disk(505);
+    let dir = disk.dir("runs");
+    let src = DirRunSource::new(dir.clone(), &settings, Reads::Direct, None);
+    let mut levels = Levels::new(settings.clone()).unwrap();
+
+    // `f1` starts at key(1, 10) so the later range deletion [4, 6) hits ONLY the realized output
+    // `t1_out_id` (not `f1` in `remaining_inputs`).
+    let mut e1 = BTreeMap::new();
+    e1.insert(key(1, 10), (Op::Put, b"old-10".to_vec()));
+    for i in 0..200u64 {
+        e1.insert(key(3, i), (Op::Put, vec![b'y'; 200]));
+    }
+    let f1 = write_flush(&dir, &settings, 1, 10, &e1, &[]).unwrap();
+    let f1_b = f1.logical_bytes();
+    levels
+        .on_flush(1, 10, Some(f1), f1_b, false, Vec::new())
+        .unwrap();
+
+    let mut e2 = BTreeMap::new();
+    e2.insert(key(1, 1), (Op::Put, b"keep".to_vec()));
+    e2.insert(key(1, 5), (Op::Put, b"erase-me".to_vec()));
+    e2.insert(key(1, 10), (Op::Put, b"new-10".to_vec()));
+    let f2 = write_flush(&dir, &settings, 2, 20, &e2, &[]).unwrap();
+    let f2_b = f2.logical_bytes();
+    let r2 = levels
+        .on_flush(2, 20, Some(f2), f2_b, false, Vec::new())
+        .unwrap();
+    assert_eq!(r2.newly_planned.len(), 1);
+    let out0 = merge::execute_piece(
+        dir.clone(),
+        &r2.newly_planned[0],
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let t1_out_id = out0
+        .written
+        .iter()
+        .find(|f| f.single_table() == Some(1))
+        .expect("table 1 output from piece 0")
+        .id;
+    levels.complete_piece(out0).unwrap();
+
+    // Flush a range deletion hitting ONLY `t1_out_id` with a huge byte budget: the active merge
+    // must NOT schedule its remaining merge pieces alongside the output EraseCut.
+    let del = write_flush(
+        &dir,
+        &settings,
+        3,
+        30,
+        &BTreeMap::new(),
+        &[(key(1, 4), key(1, 6))],
+    );
+    let r3 = levels
+        .on_flush(3, 30, del, 1 << 20, false, Vec::new())
+        .unwrap();
+    assert_eq!(
+        r3.newly_planned.len(),
+        1,
+        "only the output EraseCut may be scheduled while waiting_cuts is non-empty, got {:?}",
+        r3.newly_planned
+    );
+    assert!(matches!(
+        &r3.newly_planned[0].kind,
+        PieceKind::EraseCut {
+            target,
+            merge_owner: Some((_, true)),
+            ..
+        } if target.id == t1_out_id
+    ));
+
+    for p in r3.newly_planned {
+        let out = merge::execute_piece(
+            dir.clone(),
+            &p,
+            &settings,
+            Reads::Direct,
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        levels.complete_piece(out).unwrap();
+    }
+
+    // Once the cut finishes, boundary 4 completes the merge cleanly without the uncut output id.
+    let r4 = levels
+        .on_flush(4, 40, None, 1 << 20, false, Vec::new())
+        .unwrap();
+    assert!(!r4.newly_planned.is_empty());
+    while !levels.pending_pieces().is_empty() {
+        for p in levels.pending_pieces() {
+            let out = merge::execute_piece(
+                dir.clone(),
+                &p,
+                &settings,
+                Reads::Direct,
+                &MergeOptions::default(),
+            )
+            .unwrap();
+            levels.complete_piece(out).unwrap();
+        }
+    }
+    let final_snap = levels.installed();
+    assert!(!final_snap.file_ids().contains(&t1_out_id));
+    assert_eq!(
+        final_snap.get(&src, &settings, &key(1, 1)).unwrap(),
+        Some(b"keep".to_vec())
+    );
+    assert_eq!(final_snap.get(&src, &settings, &key(1, 5)).unwrap(), None);
+}
+
+/// Files named only by an emitted-but-uncounted seal remain in `retained_files()` even after an
+/// earlier ready seal is counted and a newer boundary removes the file from `installed`.
+#[test]
+fn uncounted_seal_retains_superseded_files_until_counted() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 32 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 3,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1)],
+    };
+    let disk = sim_disk(506);
+    let dir = disk.dir("runs");
+    let mut levels = Levels::new(settings.clone()).unwrap();
+
+    // Boundaries 1..=3 trigger L0->L1 merge piece (3, 1), left stalled.
+    let mut stalled = None;
+    for b in 1..=3u64 {
+        let mut e = BTreeMap::new();
+        e.insert(key(1, b), (Op::Put, vec![b as u8; 32]));
+        let m = write_flush(&dir, &settings, b, b, &e, &[]).unwrap();
+        let fb = m.logical_bytes();
+        let r = levels
+            .on_flush(b, b, Some(m), fb, false, Vec::new())
+            .unwrap();
+        if let Some(p) = r.newly_planned.into_iter().next() {
+            stalled = Some(p);
+        }
+    }
+    let stalled = stalled.expect("boundary 3 should open L0 merge");
+
+    // Checkpoints 4 and 5 both wait on (3, 1); `f5` exists only in seal 5.
+    let mut e4 = BTreeMap::new();
+    e4.insert(key(1, 4), (Op::Put, b"four".to_vec()));
+    let f4 = write_flush(&dir, &settings, 4, 4, &e4, &[]).unwrap();
+    let f4_b = f4.logical_bytes();
+    assert!(
+        levels
+            .on_flush(4, 4, Some(f4), f4_b, true, Vec::new())
+            .unwrap()
+            .newly_sealed
+            .is_empty()
+    );
+
+    let mut e5 = BTreeMap::new();
+    e5.insert(key(1, 50), (Op::Put, b"only-in-five".to_vec()));
+    let f5 = write_flush(&dir, &settings, 5, 5, &e5, &[]).unwrap();
+    let f5_id = f5.id;
+    let f5_b = f5.logical_bytes();
+    assert!(
+        levels
+            .on_flush(5, 5, Some(f5), f5_b, true, Vec::new())
+            .unwrap()
+            .newly_sealed
+            .is_empty()
+    );
+
+    // Completing (3, 1) emits [seal_4, seal_5] together and increments RunList::stamp.
+    let stamp_before = levels.installed().stamp;
+    let out3 = merge::execute_piece(
+        dir.clone(),
+        &stalled,
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let ir = levels.complete_piece(out3).unwrap();
+    assert!(levels.installed().stamp > stamp_before);
+    assert_eq!(ir.newly_sealed.len(), 2);
+    let seal4 = ir.newly_sealed[0].clone();
+    let seal5 = ir.newly_sealed[1].clone();
+    assert!(!seal4.files.iter().any(|sf| sf.id == f5_id));
+    assert!(seal5.files.iter().any(|sf| sf.id == f5_id));
+
+    // Boundary 6 drops `f5` completely from `installed`.
+    let del6 = write_flush(
+        &dir,
+        &settings,
+        6,
+        6,
+        &BTreeMap::new(),
+        &[(key(1, 40), key(1, 60))],
+    );
+    levels.on_flush(6, 6, del6, 64, false, Vec::new()).unwrap();
+    assert!(!levels.installed().file_ids().contains(&f5_id));
+
+    // Counting only `seal_4` must still keep `f5` retained for uncounted `seal_5`.
+    assert!(levels.record_counted_seal(seal4).is_none());
+    let empty = BTreeSet::new();
+    assert!(
+        levels.retained_files(&empty).contains(&f5_id),
+        "seal_5-only file must stay retained until seal_5 is counted"
+    );
+    assert!(levels.reclaimable_files([f5_id], &empty).is_empty());
+
+    // Count `seal_5`, then two newer seals to evict `seal_5`, making `f5` reclaimable.
+    assert!(levels.record_counted_seal(seal5).is_none());
+    assert!(levels.retained_files(&empty).contains(&f5_id));
+
+    for b in 7..=8u64 {
+        let r = levels.on_flush(b, b, None, 0, true, Vec::new()).unwrap();
+        for s in r.newly_sealed {
+            let _ = levels.record_counted_seal(s);
+        }
+    }
+    assert_eq!(levels.reclaimable_files([f5_id], &empty), vec![f5_id]);
+}
+
+/// Upgrading a coalesced overflow `PendingCut` to `Drop` removes the dropped file from the owning
+/// merge's `waiting_cuts` and `input_runs` so the merge completes instead of wedging forever.
+#[test]
+fn coalesced_overflow_cut_upgraded_to_drop_unblocks_active_merge() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 32 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 6,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1), TableSettings::records(2)],
+    };
+    let disk = sim_disk(507);
+    let dir = disk.dir("runs");
+
+    let mut sealed_files = Vec::new();
+    let mut known_files = Vec::new();
+    let mut metas = Vec::new();
+    for i in 1..=256u64 {
+        let m = write_custom_run(
+            &dir,
+            &settings,
+            FileId::new(i, 0, 0).unwrap(),
+            1,
+            i,
+            i,
+            &[
+                (key(1, 1), Op::Put, b"k".to_vec()),
+                (key(1, 50), Op::Put, b"c".to_vec()),
+            ],
+            &[],
+        );
+        sealed_files.push(m.to_sealed_file());
+        known_files.push(m.to_known_file());
+        metas.push(m);
+    }
+    let f_merge = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(257, 0, 0).unwrap(),
+        2,
+        257,
+        257,
+        &[
+            (key(2, 1), Op::Put, b"lo".to_vec()),
+            (key(2, 100), Op::Put, b"hi".to_vec()),
+        ],
+        &[],
+    );
+    let f_merge_id = f_merge.id;
+    sealed_files.push(f_merge.to_sealed_file());
+    known_files.push(f_merge.to_known_file());
+    metas.push(f_merge);
+
+    let seal = Seal {
+        settings: settings.clone(),
+        boundary: 257,
+        position: 257,
+        files: sealed_files,
+    };
+    let intent = Intent {
+        settings: settings.clone(),
+        boundary: 257,
+        position: 257,
+        places: vec![Vec::new(); 3],
+        merges: vec![MergeUnderWay {
+            inputs: vec![f_merge_id],
+            cursor: key(2, 5),
+        }],
+        files: known_files,
+        pieces: Vec::new(),
+        small: Vec::new(),
+    };
+    let mut lv = Levels::from_checkpoint(&seal, &intent, metas, &settings).unwrap();
+
+    // Boundary 258 cuts all 256 L1 files plus `f_merge` (at L2, so `f_merge` overflows slot 255).
+    let d1 = write_flush(
+        &dir,
+        &settings,
+        258,
+        258,
+        &BTreeMap::new(),
+        &[(key(1, 40), key(1, 60)), (key(2, 1), key(2, 60))],
+    );
+    let r258 = lv.on_flush(258, 258, d1, 64, false, Vec::new()).unwrap();
+    assert_eq!(
+        r258.newly_planned.len(),
+        usize::from(MAX_PIECES_PER_BOUNDARY)
+    );
+    assert_eq!(lv.overflow_cut_count(), 2);
+
+    for p in r258.newly_planned {
+        let out = merge::execute_piece(
+            dir.clone(),
+            &p,
+            &settings,
+            Reads::Direct,
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        lv.complete_piece(out).unwrap();
+    }
+
+    // Boundary 259 erases [50, 200) on table 2; coalesced with [1, 60) it wholly drops `f_merge`.
+    let d2 = write_flush(
+        &dir,
+        &settings,
+        259,
+        259,
+        &BTreeMap::new(),
+        &[(key(2, 50), key(2, 200))],
+    );
+    let _ = lv.on_flush(259, 259, d2, 64, false, Vec::new()).unwrap();
+    assert_eq!(lv.overflow_cut_count(), 0);
+
+    while !lv.pending_pieces().is_empty() {
+        for p in lv.pending_pieces() {
+            let out = merge::execute_piece(
+                dir.clone(),
+                &p,
+                &settings,
+                Reads::Direct,
+                &MergeOptions::default(),
+            )
+            .unwrap();
+            lv.complete_piece(out).unwrap();
+        }
+    }
+    let _ = lv.on_flush(260, 260, None, 64, false, Vec::new()).unwrap();
+    while !lv.pending_pieces().is_empty() {
+        for p in lv.pending_pieces() {
+            let out = merge::execute_piece(
+                dir.clone(),
+                &p,
+                &settings,
+                Reads::Direct,
+                &MergeOptions::default(),
+            )
+            .unwrap();
+            lv.complete_piece(out).unwrap();
+        }
+    }
+    assert!(!lv.installed().file_ids().contains(&f_merge_id));
+    assert!(
+        lv.installed()
+            .levels
+            .iter()
+            .flatten()
+            .all(|s| !matches!(s, LevelSlot::Merging(_))),
+        "active merge must finalize rather than wedge after overflow cut upgraded to Drop"
+    );
+}
+
+/// `Levels::from_seal` counts `appended` files in last-level depth growth and shifts levels >= 1
+/// down (inserting empty level 1) rather than leaving `levels[last_level]` empty.
+#[test]
+fn from_seal_grows_depth_including_appended_and_shifts_levels_down() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 4096,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![
+            TableSettings::records(1),
+            TableSettings {
+                id: 2,
+                bits: 10,
+                kind: 0,
+                appended: true,
+            },
+        ],
+    };
+    let disk = sim_disk(508);
+    let dir = disk.dir("runs");
+
+    let f_l0 = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(1, 0, 0).unwrap(),
+        0,
+        1,
+        1,
+        &[(key(1, 1), Op::Put, b"l0".to_vec())],
+        &[],
+    );
+    let f_l1 = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(2, 0, 0).unwrap(),
+        1,
+        2,
+        2,
+        &[(key(1, 2), Op::Put, b"l1".to_vec())],
+        &[],
+    );
+    // T^3 * table_bytes = 8 * 4096 = 32,768; 200 * 210 = 42,000 > 32,768 -> depth grows to 3.
+    let app_entries: Vec<(Vec<u8>, Op, Vec<u8>)> = (0..200u64)
+        .map(|i| (key(2, i), Op::Put, vec![b'a'; 200]))
+        .collect();
+    let f_l2_app = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(3, 0, 0).unwrap(),
+        2,
+        3,
+        3,
+        &app_entries,
+        &[],
+    );
+    let seal = Seal {
+        settings: settings.clone(),
+        boundary: 3,
+        position: 3,
+        files: vec![
+            f_l0.to_sealed_file(),
+            f_l1.to_sealed_file(),
+            f_l2_app.to_sealed_file(),
+        ],
+    };
+    let mut lv = Levels::from_seal(
+        &seal,
+        vec![f_l0.clone(), f_l1.clone(), f_l2_app.clone()],
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(lv.last_level(), 3);
+    let snap = lv.installed();
+    assert!(snap.stamp >= 2, "depth growth must advance RunList::stamp");
+    assert_eq!(snap.levels[0].len(), 1);
+    assert!(snap.levels[1].is_empty(), "empty level 1 must be inserted");
+    match &snap.levels[2][0] {
+        LevelSlot::Run(g) => {
+            assert_eq!(g.files[0].id, f_l1.id);
+            assert_eq!(g.files[0].level, 2);
+        }
+        other => panic!("expected settled L2 run, got {other:?}"),
+    }
+    match &snap.levels[3][0] {
+        LevelSlot::Run(g) => {
+            assert_eq!(g.files[0].id, f_l2_app.id);
+            assert_eq!(g.files[0].level, 3);
+        }
+        other => panic!("expected settled L3 appended run, got {other:?}"),
+    }
+
+    // Subsequent boundary planning must not double-shift.
+    lv.on_flush(4, 4, None, 0, false, Vec::new()).unwrap();
+    assert_eq!(lv.last_level(), 3);
+}
+
+/// `DeviceScheduler::set_threads` keeps `bound_threads` elevated until every pre-shrink piece is
+/// installed (not merely when any post-shrink piece finishes), and held-bytes gating includes
+/// already-dispatched non-lowest pieces' estimated bytes.
+#[test]
+fn device_scheduler_shrink_waits_for_install_and_counts_inflight_non_lowest() {
+    let mk_piece =
+        |boundary: u64, job: u8, merge_id: u64, seq: u32, estimated_bytes: u64| PlannedPiece {
+            id: Piece { boundary, job },
+            estimated_bytes,
+            kind: PieceKind::Merge {
+                merge_id,
+                seq,
+                started_boundary: boundary,
+                src_level: 0,
+                dst_level: 1,
+                last_level: false,
+                bottommost: false,
+                is_sweep: false,
+                input_runs: Vec::new(),
+                inputs: Vec::new(),
+                erased: Vec::new(),
+                range: KeyRange::all(),
+                is_final: false,
+                appended_table: None,
+            },
+        };
+
+    // 1. Pre-shrink piece tracking across post-shrink finishes and early held completion.
+    let mut sched = DeviceScheduler::new(4, 1024);
+    let p0 = mk_piece(1, 1, 1, 0, 100);
+    let p1 = mk_piece(1, 2, 1, 1, 100);
+    let p2 = mk_piece(1, 3, 1, 2, 100);
+    sched.enqueue(1, p0.clone());
+    sched.enqueue(1, p1.clone());
+    sched.enqueue(1, p2.clone());
+
+    assert_eq!(sched.pop_next(0).unwrap().1.id, p0.id);
+    assert_eq!(sched.pop_next(0).unwrap().1.id, p1.id);
+    sched.set_threads(2);
+    assert_eq!(sched.threads(), 2);
+    assert_eq!(sched.bound_threads(), 4);
+
+    // Pop and finish a post-shrink piece: must NOT release pre-shrink bound_threads.
+    assert_eq!(sched.pop_next(0).unwrap().1.id, p2.id);
+    sched.mark_finished(1, p2.id);
+    assert_eq!(sched.bound_threads(), 4);
+
+    // Finish pre-shrink p1 early (held) and p0 before install notification: still 4.
+    sched.mark_finished(1, p1.id);
+    assert_eq!(sched.bound_threads(), 4);
+    sched.mark_finished(1, p0.id);
+    assert_eq!(sched.bound_threads(), 4);
+
+    // Installing only p0 leaves held pre-shrink p1 uninstalled: still 4.
+    sched.update_partition_state(1, Some((1, Some(1))), 100);
+    assert_eq!(sched.bound_threads(), 4);
+
+    // Installing through p2 (including pre-shrink p1) drops bound_threads to 2.
+    sched.update_partition_state(1, Some((1, Some(3))), 0);
+    assert_eq!(sched.bound_threads(), 2);
+
+    // 2. Held-bytes limit accounts for already-dispatched non-lowest pieces.
+    let mut s2 = DeviceScheduler::new(4, 100); // held_bytes_limit = 400
+    for (part, non_lowest_est) in [(1u64, 200u64), (2, 200), (3, 100)] {
+        s2.enqueue(part, mk_piece(1, 1, 1, 0, 100));
+        s2.enqueue(part, mk_piece(1, 2, 1, 1, non_lowest_est));
+    }
+    // Pop all three lowest pieces (seq 0): none count as non-lowest held bytes.
+    for _ in 0..3 {
+        assert_eq!(s2.pop_next(0).unwrap().1.merge_seq(), Some((1, 0)));
+    }
+    assert_eq!(s2.inflight_non_lowest_bytes(), 0);
+    assert_eq!(s2.pop_next(0).unwrap().0, 1);
+    assert_eq!(s2.inflight_non_lowest_bytes(), 200);
+    assert_eq!(s2.pop_next(0).unwrap().0, 2);
+    assert_eq!(s2.inflight_non_lowest_bytes(), 400);
+    // Partition 3's seq 1 (est 100) would push committed bytes to 500 > 400 -> blocked.
+    assert!(s2.pop_next(0).is_none());
+}
+
+/// `MergePool` notifies `wait_idle` when dequeuing pieces for an unregistered partition and wakes
+/// sleeping paced workers immediately on shutdown.
+#[test]
+fn merge_pool_wakes_on_shutdown_and_notifies_idle_for_unregistered() {
+    let mk_dummy = |job: u8, seq: u32| PlannedPiece {
+        id: Piece { boundary: 1, job },
+        estimated_bytes: 0,
+        kind: PieceKind::Merge {
+            merge_id: 1,
+            seq,
+            started_boundary: 1,
+            src_level: 0,
+            dst_level: 1,
+            last_level: false,
+            bottommost: false,
+            is_sweep: false,
+            input_runs: Vec::new(),
+            inputs: Vec::new(),
+            erased: Vec::new(),
+            range: KeyRange::all(),
+            is_final: seq == 2,
+            appended_table: None,
+        },
+    };
+
+    // 1. Unregistered partition pieces discard cleanly and signal `wait_idle`.
+    let pool = MergePool::start(
+        MergePoolConfig {
+            threads: 2,
+            bound_reason: BoundReason::None,
+            piece_bytes: 4096,
+            write_rate_bps: 0,
+            reads: Reads::ThroughCache,
+            shared_cores: None,
+            lower_priority: None,
+            cache: None,
+            clock: Arc::new(SystemClock::new()),
+            adopt_existing: false,
+            executor: None,
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    assert!(pool.wait_started(Duration::from_secs(2)));
+    pool.enqueue(999, [mk_dummy(1, 0), mk_dummy(2, 1), mk_dummy(3, 2)]);
+    assert!(
+        pool.wait_idle(Duration::from_secs(2)),
+        "wait_idle must wake when unregistered partition pieces are discarded"
+    );
+    pool.shutdown();
+
+    // 2. Worker sleeping inside pool-supplied `pace_sleep` wakes immediately on shutdown (even for
+    //    `Duration::MAX` without panicking on `Instant` overflow).
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 16 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1)],
+    };
+    let disk = sim_disk(509);
+    let dir = disk.dir("runs");
+    let entered = Arc::new(Barrier::new(2));
+    let entered_w = entered.clone();
+    let executor = Arc::new(
+        move |_dir: Arc<dyn Dir>,
+              piece: &PlannedPiece,
+              _s: &Settings,
+              _reads: Reads,
+              opts: &MergeOptions<'_>| {
+            entered_w.wait();
+            let sleep_fn = opts
+                .sleep
+                .expect("MergePool must inject interruptible sleep");
+            sleep_fn(Duration::from_secs(3600));
+            sleep_fn(Duration::MAX);
+            Ok(zero_rs_state::levels::PieceOutput {
+                piece: piece.id,
+                written: Vec::new(),
+                moved: Vec::new(),
+                stats: zero_rs_state::levels::PieceStats::default(),
+            })
+        },
+    );
+    let pool2 = MergePool::start(
+        MergePoolConfig {
+            threads: 1,
+            bound_reason: BoundReason::None,
+            piece_bytes: 4096,
+            write_rate_bps: 1,
+            reads: Reads::ThroughCache,
+            shared_cores: None,
+            lower_priority: None,
+            cache: None,
+            clock: Arc::new(SystemClock::new()),
+            adopt_existing: false,
+            executor: Some(executor),
+        },
+        Arc::new(|_, _| {}),
+    )
+    .unwrap();
+    pool2.register_partition(1, dir, settings);
+    pool2.enqueue(1, [mk_dummy(1, 0)]);
+    entered.wait();
+    let t0 = std::time::Instant::now();
+    pool2.shutdown();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "shutdown must interrupt paced wait promptly, took {:?}",
+        t0.elapsed()
+    );
+}
+
+/// Direct `execute_piece` calls with `dst_level == 0` split cleanly around moved files and
+/// cross-table touching range deletions, and honor `MergeOptions::drop_tombstones` when deciding
+/// whether a file may move without rewriting.
+#[test]
+fn execute_merge_piece_dst0_moved_touching_ranges_and_drop_override() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 64 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 4,
+        piece_bytes: 256 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1), TableSettings::records(2)],
+    };
+    let disk = sim_disk(510);
+    let dir = disk.dir("runs");
+    let t2 = 2u16.to_be_bytes().to_vec();
+
+    // 1. dst_level == 0 with moved file + preceding range + cross-table touching ranges.
+    let r0_left = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(1, 0, 0).unwrap(),
+        0,
+        10,
+        10,
+        &[(key(1, 10), Op::Put, b"new-10".to_vec())],
+        &[(key(1, 25), key(1, 30))],
+    );
+    let r0_right = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(2, 0, 0).unwrap(),
+        0,
+        10,
+        10,
+        &[(key(1, 70), Op::Put, b"new-70".to_vec())],
+        &[(key(1, 80), t2.clone())],
+    );
+    let r0_t2 = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(3, 0, 0).unwrap(),
+        0,
+        10,
+        10,
+        &[(key(2, 20), Op::Put, b"new-t2".to_vec())],
+        &[(t2.clone(), key(2, 10))],
+    );
+    let r1_left = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(4, 0, 0).unwrap(),
+        0,
+        5,
+        5,
+        &[(key(1, 10), Op::Put, b"old-10".to_vec())],
+        &[],
+    );
+    let r1_mid = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(5, 0, 0).unwrap(),
+        0,
+        5,
+        5,
+        &[
+            (key(1, 40), Op::Put, b"mid-40".to_vec()),
+            (key(1, 50), Op::Put, b"mid-50".to_vec()),
+        ],
+        &[],
+    );
+    let r1_right = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(6, 0, 0).unwrap(),
+        0,
+        5,
+        5,
+        &[(key(1, 70), Op::Put, b"old-70".to_vec())],
+        &[],
+    );
+    let piece = PlannedPiece {
+        id: Piece {
+            boundary: 7,
+            job: 1,
+        },
+        estimated_bytes: 0,
+        kind: PieceKind::Merge {
+            merge_id: 1,
+            seq: 0,
+            started_boundary: 7,
+            src_level: 0,
+            dst_level: 0,
+            last_level: false,
+            bottommost: false,
+            is_sweep: false,
+            input_runs: vec![
+                RunGroup::new(vec![r0_left.clone(), r0_right.clone(), r0_t2.clone()], None),
+                RunGroup::new(
+                    vec![r1_left.clone(), r1_mid.clone(), r1_right.clone()],
+                    None,
+                ),
+            ],
+            inputs: vec![r0_left, r0_right, r0_t2, r1_left, r1_mid.clone(), r1_right],
+            erased: Vec::new(),
+            range: KeyRange::all(),
+            is_final: true,
+            appended_table: None,
+        },
+    };
+    let out = merge::execute_piece(
+        dir.clone(),
+        &piece,
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(out.moved.len(), 1);
+    assert_eq!(out.moved[0].id, r1_mid.id);
+    assert!(out.written.len() >= 3);
+    let mut combined = out.written;
+    combined.extend(out.moved);
+    let group = RunGroup::new(combined, None);
+    assert_eq!(group.find_file(&key(1, 40)).unwrap().id, r1_mid.id);
+    assert!(group.find_file(&key(1, 27)).is_some());
+    assert!(group.find_file(&t2).is_some());
+
+    // 2. `opts.drop_tombstones` override governs move-without-rewrite eligibility.
+    let f_del = write_custom_run(
+        &dir,
+        &settings,
+        FileId::new(8, 0, 0).unwrap(),
+        1,
+        8,
+        8,
+        &[
+            (key(1, 1), Op::Put, b"live".to_vec()),
+            (key(1, 2), Op::Delete, Vec::new()),
+        ],
+        &[],
+    );
+    let mk_drop_piece = |boundary: u64, bottommost: bool| PlannedPiece {
+        id: Piece { boundary, job: 1 },
+        estimated_bytes: f_del.len,
+        kind: PieceKind::Merge {
+            merge_id: boundary,
+            seq: 0,
+            started_boundary: boundary,
+            src_level: 1,
+            dst_level: 2,
+            last_level: true,
+            bottommost,
+            is_sweep: false,
+            input_runs: vec![RunGroup::single(f_del.clone(), None)],
+            inputs: vec![f_del.clone()],
+            erased: Vec::new(),
+            range: KeyRange::all(),
+            is_final: true,
+            appended_table: None,
+        },
+    };
+    let force_drop = MergeOptions {
+        drop_tombstones: Some(true),
+        ..MergeOptions::default()
+    };
+    let out_drop = merge::execute_piece(
+        dir.clone(),
+        &mk_drop_piece(9, false),
+        &settings,
+        Reads::Direct,
+        &force_drop,
+    )
+    .unwrap();
+    assert!(
+        out_drop.moved.is_empty(),
+        "file with tombstone must not move when drop_tombstones = Some(true)"
+    );
+    assert_eq!(out_drop.written.len(), 1);
+    assert_eq!(out_drop.written[0].counts.deletes, 0);
+
+    let force_keep = MergeOptions {
+        drop_tombstones: Some(false),
+        ..MergeOptions::default()
+    };
+    let out_keep = merge::execute_piece(
+        dir,
+        &mk_drop_piece(10, true),
+        &settings,
+        Reads::Direct,
+        &force_keep,
+    )
+    .unwrap();
+    assert_eq!(out_keep.moved.len(), 1);
+    assert_eq!(out_keep.moved[0].id, f_del.id);
+    assert!(out_keep.written.is_empty());
+}
+
+/// When causal planning pauses at a checkpoint boundary, `on_flush` returns `intent: None`,
+/// `build_intent` refuses the unplanned boundary, and `complete_piece` emits the exact post-plan
+/// `Intent` in `newly_intents` once unblocked.
+#[test]
+fn on_flush_defers_intent_while_causal_planning_paused() {
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 32 * 1024,
+        snapshot_every: 100,
+        tier_ratio: 2,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings::records(1)],
+    };
+    let disk = sim_disk(511);
+    let dir = disk.dir("runs");
+    let mut levels = Levels::new(settings.clone()).unwrap();
+
+    let mut e1 = BTreeMap::new();
+    e1.insert(key(1, 10), (Op::Put, b"a".to_vec()));
+    let f1 = write_flush(&dir, &settings, 1, 1, &e1, &[]).unwrap();
+    let f1_b = f1.logical_bytes();
+    levels
+        .on_flush(1, 1, Some(f1), f1_b, false, Vec::new())
+        .unwrap();
+
+    let mut e2 = BTreeMap::new();
+    e2.insert(key(1, 20), (Op::Put, b"b".to_vec()));
+    e2.insert(key(1, 50), (Op::Put, b"erase".to_vec()));
+    let f2 = write_flush(&dir, &settings, 2, 2, &e2, &[]).unwrap();
+    let f2_b = f2.logical_bytes();
+    let r2 = levels
+        .on_flush(2, 2, Some(f2), f2_b, false, Vec::new())
+        .unwrap();
+    assert_eq!(r2.newly_planned.len(), 1);
+
+    // Boundary 3 carries a range deletion while (2, 1) is still uninstalled -> pauses planning.
+    let del3 = write_flush(
+        &dir,
+        &settings,
+        3,
+        3,
+        &BTreeMap::new(),
+        &[(key(1, 40), key(1, 60))],
+    );
+    let r3 = levels
+        .on_flush(3, 3, del3, 64, true, b"cp3".to_vec())
+        .unwrap();
+    assert_eq!(levels.planned_boundary(), 2);
+    assert!(
+        r3.intent.is_none(),
+        "paused checkpoint must not emit a pre-plan intent"
+    );
+    assert!(matches!(
+        levels.build_intent(3, 3, b"cp3".to_vec()),
+        Err(FormatError::Refused { .. })
+    ));
+
+    // Completing (2, 1) unblocks boundary 3 and emits its post-plan intent with its cut piece.
+    let out2 = merge::execute_piece(
+        dir,
+        &r2.newly_planned[0],
+        &settings,
+        Reads::Direct,
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let ir = levels.complete_piece(out2).unwrap();
+    assert_eq!(levels.planned_boundary(), 3);
+    assert_eq!(ir.newly_intents.len(), 1);
+    let int3 = &ir.newly_intents[0];
+    assert_eq!(int3.boundary, 3);
+    assert_eq!(int3.small, b"cp3");
+    assert!(
+        int3.pieces.iter().any(|p| p.boundary == 3),
+        "post-plan intent must include boundary 3's planned cut piece, got {:?}",
+        int3.pieces
+    );
+    let encoded = int3.encode().unwrap();
+    assert_eq!(Intent::decode(&encoded).unwrap(), *int3);
 }
