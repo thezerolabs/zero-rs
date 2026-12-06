@@ -672,7 +672,7 @@ mod tests {
     use super::*;
     use zr_core::{Lsn, Records};
     use zr_io::SimClock;
-    use zr_wal::{SUPERBLOCK_NAME, SuperblockState, encode_batch};
+    use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, SuperblockState, encode_batch};
 
     /// The tests below are of the batch store's files.
     const STORE: LogStore = LogStore::Batches;
@@ -908,14 +908,9 @@ mod tests {
     #[test]
     fn a_superblock_with_both_copies_damaged_is_made_again_and_not_trusted() {
         let disk = disk();
-        // A byte of each copy: each starts a half of the file.
-        let half = disk
-            .read_file(CLUSTER_META_DIR, SUPERBLOCK_NAME)
-            .unwrap()
-            .len() as u64
-            / 2;
+        // A byte of each copy: each is a file of its own.
         assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 20, 0x01));
-        assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, half + 8, 0x01));
+        assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_TWIN_NAME, 20, 0x01));
         let (_, found, stats) = boot(&disk).unwrap();
         assert!(found.superblock.is_none());
         assert_eq!(stats.remade, 1);

@@ -1743,21 +1743,17 @@ impl ClusterWorld {
     }
 
     /// Flips the bits of `mask` in byte `at` of copy `copy` (0 or 1) of
-    /// replica `i`'s superblock: each copy is the first 512 bytes of a half
-    /// of the file.
+    /// replica `i`'s superblock: each copy is a file of its own, copy 0
+    /// `superblock` and copy 1 `superblock.1`. Returns whether that file
+    /// holds the byte.
     pub fn corrupt_superblock(&mut self, i: usize, copy: u64, at: u64, mask: u8) -> bool {
         let disk = &self.nodes[i].disk;
-        let half = disk
-            .read_file(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME)
-            .map_or(0, |bytes| bytes.len() as u64 / 2);
-        let hit = copy < 2
-            && at < 512
-            && disk.corrupt(
-                CLUSTER_META_DIR,
-                zr_wal::SUPERBLOCK_NAME,
-                copy * half + at,
-                mask,
-            );
+        let name = match copy {
+            0 => zr_wal::SUPERBLOCK_NAME,
+            1 => zr_wal::SUPERBLOCK_TWIN_NAME,
+            _ => return false,
+        };
+        let hit = disk.corrupt(CLUSTER_META_DIR, name, at, mask);
         if hit {
             self.report.superblock_damage += 1;
             self.mix(0x5b ^ ((copy * 512 + at) << 8) ^ i as u64);

@@ -3619,28 +3619,12 @@ mod tests {
         );
         assert_eq!(file_bytes(&disk, 1), log);
         assert_eq!(disk.read_file(META, SUPERBLOCK_NAME).unwrap(), meta);
-        // At the unit, the start goes on as before.
-        disk.set_write_unit(4096);
-        let (_, found, _) = boot(&disk);
-        assert_eq!(report(&found), want(&frames));
-        // Below it, the superblock is laid out on another unit than its
-        // directory's, which no release holds: the start is refused as
-        // unsupported and writes nothing.
-        disk.set_write_unit(512);
-        let log = file_bytes(&disk, 1);
-        let meta = disk.read_file(META, SUPERBLOCK_NAME).unwrap();
-        let stats = disk.stats();
-        let Err(e) = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16)) else {
-            panic!("a start went on with a superblock laid out on another unit");
-        };
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-        let after = disk.stats();
-        assert_eq!(
-            (after.writes, after.syncs, after.dir_syncs),
-            (stats.writes, stats.syncs, stats.dir_syncs)
-        );
-        assert_eq!(file_bytes(&disk, 1), log);
-        assert_eq!(disk.read_file(META, SUPERBLOCK_NAME).unwrap(), meta);
+        // At the unit and below it, the start goes on as before.
+        for write_unit in [4096, 512] {
+            disk.set_write_unit(write_unit);
+            let (_, found, _) = boot(&disk);
+            assert_eq!(report(&found), want(&frames));
+        }
     }
 
     #[test]
@@ -4021,29 +4005,42 @@ mod tests {
     #[test]
     fn a_start_beside_a_superblock_it_cannot_trust_never_reports_a_log_that_starts_after_a_batch_it_held()
      {
-        let disk = formatted(33);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        append(&mut store, 3, b"start");
-        drop(store);
-        // The damage of the test before, and a superblock that cannot be
-        // trusted: nothing says where the log starts. A log that starts at 2
-        // would be taken as one released through 1, past the snapshot the
-        // replica restores from; one that is lost is recovered from peers.
-        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
-        for unit in 1..=3 {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
-        }
-        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-        sb.write_at(100, &[0xa5; 8]).unwrap();
-        sb.sync().unwrap();
-        for start in 0..2 {
-            let (_, found, _) = boot_n(&disk, 12);
-            assert!(found.superblock.is_none());
-            assert!(
-                found.batches.first().is_none_or(|b| b.first == 1),
-                "start {start} reported a log that starts after a batch it held: {:?}",
-                firsts(&found)
-            );
+        // A start writes a damaged copy of the superblock again: with the
+        // damage once, only the first start cannot trust it; with the damage
+        // made again before each, no start can.
+        for again in [false, true] {
+            let disk = formatted(33);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            append(&mut store, 3, b"start");
+            drop(store);
+            // The damage of the test before, and a superblock that cannot be
+            // trusted: nothing says where the log starts. A log that starts
+            // at 2 would be taken as one released through 1, past the
+            // snapshot the replica restores from; one that is lost is
+            // recovered from peers.
+            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+            for unit in 1..=3 {
+                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+            }
+            for start in 0..2 {
+                if start == 0 || again {
+                    let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+                    sb.write_at(100, &[0xa5; 8]).unwrap();
+                    sb.sync().unwrap();
+                }
+                let (_, found, _) = boot_n(&disk, 12);
+                assert_eq!(
+                    found.superblock.is_none(),
+                    start == 0 || again,
+                    "again {again}, start {start}"
+                );
+                assert!(
+                    found.batches.first().is_none_or(|b| b.first == 1),
+                    "again {again}: start {start} reported a log that starts after a batch it \
+                     held: {:?}",
+                    firsts(&found)
+                );
+            }
         }
     }
 
@@ -5549,22 +5546,37 @@ mod tests {
         // Three batches to a segment, the first segment released. The
         // second file, now the first, loses its header, and the superblock
         // cannot be trusted. The mark at the head of its first write says
-        // where the log there starts, as a start takes it today.
-        let disk = formatted(55);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        let frames = append(&mut store, 6, b"released");
-        release(&mut store, &frames, 3);
-        drop(store);
-        lose(&disk, 2, 0, Loss::Rot);
-        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-        sb.write_at(100, &[0xa5; 8]).unwrap();
-        sb.sync().unwrap();
-        for start in 0..2 {
-            let (store, found, _) = boot_n(&disk, 12);
-            assert!(found.superblock.is_none(), "the superblock was trusted");
-            assert_eq!(report(&found), want(&frames[3..]), "start {start}");
+        // where the log there starts, as a start takes it today. A start
+        // writes a damaged copy of the superblock again: with the damage
+        // once, only the first start cannot trust it; with the damage made
+        // again before each, no start can.
+        for again in [false, true] {
+            let disk = formatted(55);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 6, b"released");
+            release(&mut store, &frames, 3);
             drop(store);
-            disk.crash();
+            lose(&disk, 2, 0, Loss::Rot);
+            for start in 0..2 {
+                if start == 0 || again {
+                    let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+                    sb.write_at(100, &[0xa5; 8]).unwrap();
+                    sb.sync().unwrap();
+                }
+                let (store, found, _) = boot_n(&disk, 12);
+                assert_eq!(
+                    found.superblock.is_none(),
+                    start == 0 || again,
+                    "again {again}, start {start}: the superblock was trusted or not"
+                );
+                assert_eq!(
+                    report(&found),
+                    want(&frames[3..]),
+                    "again {again}, start {start}"
+                );
+                drop(store);
+                disk.crash();
+            }
         }
     }
 
