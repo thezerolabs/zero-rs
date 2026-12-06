@@ -605,3 +605,490 @@ fn in_view_zero_a_distrusting_replica_acknowledges_only_durable_matched_batches(
     assert_eq!(r.held(), Lsn(h2.last().0));
     assert_eq!(acked(&out), 2);
 }
+
+#[test]
+fn a_contradicting_log_neither_commits_divergent_batches_nor_removes_the_recorded_commit_file() {
+    // Subcase 1: local batch at recorded commit differs from the primary's batch
+    // ending at the same LSN; append_arrived flags failure before Remove/Append
+    // and follow_commit stays at 0.
+    {
+        let (mut g, b, committed) = stopped_backup(420, every_commit);
+        let h3 = committed[2].1;
+        let local4 = stray(4, h3, &[b"local-commit-4"]);
+        let hl4 = decode_batch_header(&local4).unwrap().hash();
+        let mut sb = g.nodes[b].store.superblock.unwrap();
+        sb.commit_lsn = Lsn(4);
+        sb.commit_chain_hash = hl4;
+        g.nodes[b].store.superblock = Some(sb);
+        g.nodes[b].store.batches.remove(&2);
+        g.nodes[b].store.batches.insert(4, local4.clone());
+
+        g.try_start(b).expect("starts unanchored");
+        g.run(3_000);
+        assert_eq!(g.replica(b).counters().anomalies, 1);
+        assert_eq!(g.replica(b).commit(), Lsn(0));
+        assert_eq!(g.replica(b).readable(), Lsn(0));
+        assert!(g.nodes[b].store.superblock.unwrap().recovering);
+        assert_eq!(g.nodes[b].store.batches.get(&4), Some(&local4));
+        assert!(!g.nodes[b].store.removed.contains(&(4, 4)));
+    }
+
+    // Subcase 2: primary's multi-record batch 3..=5 spans past recorded commit 4
+    // with no batch boundary at 4; local file at 4 stays intact and commit stays 0.
+    {
+        let mut g = Group::tuned(3, 421, every_commit);
+        assert!(g.run_until(5_000, |g| g.settled()));
+        let p = g.primary().unwrap();
+        let b = (p + 1) % 3;
+        let _ = g.submit(p, &[b"r1"]).unwrap();
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let _ = g.submit(p, &[b"r2"]).unwrap();
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let end = g.submit(p, &[b"r3", b"r4", b"r5"]).unwrap();
+        assert_eq!(end, Lsn(5));
+        assert!(g.run_until(1_000, |g| g.settled()));
+
+        g.crash(b);
+        let local4 = stray(4, 0x444, &[b"local-at-4"]);
+        let hl4 = decode_batch_header(&local4).unwrap().hash();
+        let mut sb = g.nodes[b].store.superblock.unwrap();
+        sb.commit_lsn = Lsn(4);
+        sb.commit_chain_hash = hl4;
+        g.nodes[b].store.superblock = Some(sb);
+        g.nodes[b].store.batches.remove(&2);
+        g.nodes[b].store.batches.remove(&3);
+        g.nodes[b].store.batches.insert(4, local4.clone());
+
+        g.try_start(b).expect("starts unanchored");
+        g.run(3_000);
+        assert_eq!(g.replica(b).counters().anomalies, 1);
+        assert_eq!(g.replica(b).commit(), Lsn(0));
+        assert_eq!(g.replica(b).readable(), Lsn(0));
+        assert!(g.nodes[b].store.superblock.unwrap().recovering);
+        assert_eq!(g.nodes[b].store.batches.get(&4), Some(&local4));
+        assert!(!g.nodes[b].store.removed.contains(&(3, 5)));
+    }
+
+    // Subcase 3: matching header from `past` triggers commit check failure in
+    // check_recorded; follow_commit must not advance commit to 4.
+    {
+        let (mut g, b, _) = stopped_backup(422, every_commit);
+        let mut sb = g.nodes[b].store.superblock.unwrap();
+        sb.commit_lsn = Lsn(4);
+        sb.commit_chain_hash ^= 0xdead_beef;
+        g.nodes[b].store.superblock = Some(sb);
+        g.nodes[b].store.batches.remove(&2);
+
+        g.try_start(b).expect("starts unanchored");
+        g.run(3_000);
+        assert_eq!(g.replica(b).counters().anomalies, 1);
+        assert_eq!(g.replica(b).commit(), Lsn(0));
+        assert_eq!(g.replica(b).readable(), Lsn(0));
+    }
+}
+
+#[test]
+fn a_cross_view_prepare_while_overwriting_a_headerless_past_entry_does_not_wedge() {
+    let make = |first: u64, view: u64, parent: u64, recs_in: &[&[u8]]| -> Bytes {
+        let mut recs = Records::new();
+        for r in recs_in {
+            recs.push(r);
+        }
+        let mut buf = Vec::new();
+        encode_batch(&mut buf, Lsn(first), view, parent, &recs);
+        Bytes::from(buf)
+    };
+    let f1 = make(1, 0, 0, &[b"one"]);
+    let h1 = decode_batch_header(&f1).unwrap();
+    let f2_v0 = make(2, 0, h1.hash(), &[b"two-v0"]);
+    let h2_v0 = decode_batch_header(&f2_v0).unwrap();
+    let f3_v0 = make(3, 0, h2_v0.hash(), &[b"three-v0"]);
+    let h3_v0 = decode_batch_header(&f3_v0).unwrap();
+    let f23_v2 = make(2, 2, h1.hash(), &[b"two-v2", b"three-v2"]);
+    let h23_v2 = decode_batch_header(&f23_v2).unwrap();
+
+    let cfg = Config::new(CLUSTER, 0, 1, 3, 1);
+    let boot = Boot {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            recovering: true,
+            ..SuperblockState::default()
+        }),
+        // Misplaced header at 2 splits the log after 1 and normalizes 2 to
+        // headerless in `past` directly ahead of 3.
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+            },
+            Found {
+                first: 2,
+                header: Some(h3_v0),
+                intact: false,
+            },
+            Found {
+                first: 3,
+                header: Some(h3_v0),
+                intact: true,
+            },
+        ],
+        repairs: true,
+    };
+    let mut out = Vec::new();
+    let mut r = Replica::new(cfg, boot, 0, &mut out).expect("starts recovering");
+    let nonce = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Send { message, .. } => match message.body {
+                Body::Recovery { nonce } => Some(nonce),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    out.clear();
+    for from in [0u16, 2u16] {
+        r.receive(
+            1,
+            Message::new(
+                CLUSTER,
+                0,
+                from,
+                0,
+                Body::RecoveryResponse {
+                    nonce,
+                    commit: 0,
+                    head: 3,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+            ),
+            &mut out,
+        );
+    }
+    assert_eq!(r.role(), Role::Backup);
+    assert_eq!(r.view(), 0);
+
+    // Match 1 and offer 2 in view 0 to start an in-place OverwritePast on 2.
+    out.clear();
+    r.receive(
+        2,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            0,
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: f1.clone(),
+            },
+        ),
+        &mut out,
+    );
+    r.receive(
+        3,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            0,
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: f2_v0.clone(),
+            },
+        ),
+        &mut out,
+    );
+    out.clear();
+    r.receive(
+        4,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            0,
+            Body::Repair {
+                first: 2,
+                hash: h2_v0.hash(),
+                base: 0,
+                frame: Some(f2_v0.clone()),
+            },
+        ),
+        &mut out,
+    );
+    let pending_ops: Vec<DiskOp> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pending_ops,
+        vec![DiskOp::Overwrite {
+            first: 2,
+            frame: f2_v0,
+        }]
+    );
+
+    // Before OverwritePast completes, move to view 2 (primary = 2) and offer a
+    // multi-record batch 2..=3 whose exact_place is false because 3 is in past.
+    out.clear();
+    r.receive(
+        5,
+        Message::new(
+            CLUSTER,
+            0,
+            2,
+            2,
+            Body::StartView {
+                commit: 0,
+                head: 3,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+        &mut out,
+    );
+    r.receive(
+        6,
+        Message::new(
+            CLUSTER,
+            0,
+            2,
+            2,
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: f1,
+            },
+        ),
+        &mut out,
+    );
+    r.receive(
+        7,
+        Message::new(
+            CLUSTER,
+            0,
+            2,
+            2,
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: f23_v2.clone(),
+            },
+        ),
+        &mut out,
+    );
+    // Complete view 0's OverwritePast: must NOT wedge or count an anomaly.
+    out.clear();
+    r.disk_done(8, DiskDone::Done, &mut out);
+    assert_eq!(r.counters().anomalies, 0);
+    assert_eq!(r.head(), Lsn(2));
+
+    // Re-offering 2..=3 in view 2 replaces 2 and advances cleanly to 3.
+    out.clear();
+    r.receive(
+        9,
+        Message::new(
+            CLUSTER,
+            0,
+            2,
+            2,
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: f23_v2,
+            },
+        ),
+        &mut out,
+    );
+    let mut now = 10u64;
+    let mut queued = out.iter().filter(|o| matches!(o, Output::Disk(_))).count();
+    while queued > 0 {
+        out.clear();
+        r.disk_done(now, DiskDone::Done, &mut out);
+        now += 1;
+        queued -= 1;
+        queued += out.iter().filter(|o| matches!(o, Output::Disk(_))).count();
+    }
+    assert_eq!(r.counters().anomalies, 0);
+    assert_eq!(r.head(), Lsn(3));
+    assert_eq!(r.hash_at(Lsn(3)), Some(h23_v2.hash()));
+}
+
+#[test]
+fn a_headerless_past_entry_with_an_internal_stray_uses_remove_then_append_and_refused_remove_counts_anomaly()
+ {
+    // Subcase 1: headerless entry at 2 with stray at 3 inside multi-record batch
+    // 2..=4 before headed 5 routes to Remove(2, 4) + Append instead of Overwrite.
+    {
+        let mut g = Group::tuned(3, 423, every_commit);
+        assert!(g.run_until(5_000, |g| g.settled()));
+        let p = g.primary().unwrap();
+        let b = (p + 1) % 3;
+        let _ = g.submit(p, &[b"r1"]).unwrap();
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let end2 = g.submit(p, &[b"r2", b"r3", b"r4"]).unwrap();
+        assert_eq!(end2, Lsn(4));
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let end5 = g.submit(p, &[b"r5"]).unwrap();
+        assert_eq!(end5, Lsn(5));
+        assert!(g.run_until(1_000, |g| g.settled()));
+        let want: Vec<(Lsn, u64)> = [1, 4, 5]
+            .into_iter()
+            .map(|n| (Lsn(n), g.replica(p).hash_at(Lsn(n)).unwrap()))
+            .collect();
+
+        g.crash(b);
+        let five = g.nodes[b].store.batches[&5].clone();
+        // Misplaced header at 2 normalizes to headerless in `past`, with stray 3
+        // inside `(2 + 1)..=4`.
+        g.nodes[b].store.batches.insert(2, five);
+        g.nodes[b]
+            .store
+            .batches
+            .insert(3, stray(3, 0xbad, &[b"stray"]));
+        g.try_start(b).expect("starts unanchored");
+        assert!(g.run_until(20_000, |g| g.settled()));
+        assert!(
+            !g.nodes[b].store.written_over.contains(&2),
+            "must not attempt in-place Overwrite with internal stray 3"
+        );
+        assert!(g.nodes[b].store.removed.contains(&(2, 4)));
+        assert!(!g.nodes[b].store.batches.contains_key(&3));
+        assert!(g.nodes[b].store.truncated.is_empty());
+        all_hold(&g, &want);
+    }
+
+    // Subcase 2: an unexpected DiskDone::Refused on Pending::Remove increments anomalies.
+    {
+        let mut recs = Records::new();
+        recs.push(b"one");
+        let mut raw = Vec::new();
+        encode_batch(&mut raw, Lsn(1), 0, 0, &recs);
+        let f1 = Bytes::from(raw);
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 1);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                recovering: true,
+                ..SuperblockState::default()
+            }),
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("starts recovering");
+        let nonce = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Send { message, .. } => match message.body {
+                    Body::Recovery { nonce } => Some(nonce),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        out.clear();
+        for from in [0u16, 2u16] {
+            r.receive(
+                1,
+                Message::new(
+                    CLUSTER,
+                    0,
+                    from,
+                    0,
+                    Body::RecoveryResponse {
+                        nonce,
+                        commit: 0,
+                        head: 1,
+                        incarnation: 0,
+                        incarnation_at: 0,
+                    },
+                ),
+                &mut out,
+            );
+        }
+        out.clear();
+        r.receive(
+            2,
+            Message::new(
+                CLUSTER,
+                0,
+                0,
+                0,
+                Body::Prepare {
+                    commit: 0,
+                    commit_mem: 0,
+                    want: 0,
+                    frame: f1,
+                },
+            ),
+            &mut out,
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Remove { first: 1, last: 1 })))
+        );
+        out.clear();
+        r.disk_done(3, DiskDone::Refused, &mut out);
+        assert_eq!(r.counters().anomalies, 1);
+    }
+}
+
+#[test]
+fn a_snapshot_install_at_the_recorded_commit_lsn_with_a_differing_hash_fails_the_commit_check() {
+    let mut g = Group::tuned(3, 424, |c| {
+        c.commit_every = 1;
+        c.release_step = 8;
+    });
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let q = (p + 2) % 3;
+    let committed = g.commit_batches(8);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    let h5 = committed[4].1;
+
+    g.crash(b);
+    let mut sb = g.nodes[b].store.superblock.unwrap();
+    sb.commit_lsn = Lsn(5);
+    sb.commit_chain_hash = h5 ^ 0xbeef_cafe;
+    g.nodes[b].store.superblock = Some(sb);
+    // Corrupt 2 so `b` starts unanchored and must install the peer snapshot at 5.
+    g.nodes[b]
+        .store
+        .batches
+        .insert(2, stray(2, 0x222, &[b"bad"]));
+    let keep7 = stray(7, 0x777, &[b"keep-me"]);
+    g.nodes[b].store.batches.insert(7, keep7.clone());
+
+    for peer in [p, q] {
+        g.nodes[peer].store.save_snapshot(5, b"snap-5");
+        g.call(peer, |r, now, out| {
+            r.snapshot_saved(Lsn(5));
+            r.release(now, Lsn(5), out);
+        });
+    }
+    assert!(g.run_until(2_000, |g| g.replica(p).base() == Lsn(5)));
+    assert!(g.run_until(2_000, |g| g.replica(q).base() == Lsn(5)));
+
+    g.try_start(b).expect("starts unanchored");
+    g.run(5_000);
+    assert!(g.replica(b).counters().installed >= 1);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(g.replica(b).counters().anomalies, 1);
+    assert_eq!(g.replica(b).commit(), Lsn(5));
+    assert!(g.nodes[b].store.superblock.unwrap().recovering);
+    assert_eq!(g.nodes[b].store.batches.get(&7), Some(&keep7));
+    assert!(!g.nodes[b].store.removed.contains(&(7, 7)));
+}

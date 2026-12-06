@@ -1381,7 +1381,13 @@ impl Replica {
             return;
         }
         match op {
-            Pending::Write | Pending::Truncate | Pending::Remove => self.writes -= 1,
+            Pending::Write | Pending::Truncate => self.writes -= 1,
+            Pending::Remove => {
+                self.writes -= 1;
+                if done != DiskDone::Done {
+                    self.counters.anomalies += 1;
+                }
+            }
             Pending::Overwrite { header, view } => {
                 self.writes -= 1;
                 // Only the store's word that the batch there is another
@@ -2290,17 +2296,57 @@ impl Replica {
         }
     }
 
+    /// Verifies that an incoming batch header `h` covering or reaching past a
+    /// pending recorded commit point matches its chain hash before modifying
+    /// local disk state there. Returns `false` and flags the check failed once
+    /// on contradiction.
+    fn check_header_against_recorded(&mut self, h: &BatchHeader) -> bool {
+        let Some(rec) = self.recorded.as_mut() else {
+            return true;
+        };
+        match rec.check {
+            CommitCheck::Passed => return true,
+            CommitCheck::Failed => return false,
+            CommitCheck::Pending => {}
+        }
+        let first = h.first.0;
+        let last = h.last().0;
+        if last < rec.commit {
+            return true;
+        }
+        let matches = if last == rec.commit {
+            h.hash() == rec.commit_hash
+        } else if first <= rec.commit {
+            false
+        } else {
+            self.log.hash_at(rec.commit) == Some(rec.commit_hash)
+        };
+        if !matches {
+            rec.check = CommitCheck::Failed;
+            self.counters.anomalies += 1;
+            return false;
+        }
+        true
+    }
+
     /// Advances the recorded commit point when a snapshot install or release
-    /// moves the log's base to or past it.
+    /// moves the log's base past it, checking the chain hash when it lands
+    /// directly on the recorded commit point.
     fn advance_recorded(&mut self, base: u64, base_hash: u64) {
         let Some(rec) = self.recorded.as_mut() else {
             return;
         };
-        if rec.check == CommitCheck::Pending && base >= rec.commit {
-            rec.commit = base;
-            rec.commit_hash = base_hash;
-            rec.check = CommitCheck::Passed;
+        if rec.check != CommitCheck::Pending || base < rec.commit {
+            return;
         }
+        if base == rec.commit && base_hash != rec.commit_hash {
+            rec.check = CommitCheck::Failed;
+            self.counters.anomalies += 1;
+            return;
+        }
+        rec.commit = base;
+        rec.commit_hash = base_hash;
+        rec.check = CommitCheck::Passed;
     }
 
     /// Removes every entry of `self.past` whose first position lies in
@@ -2920,8 +2966,16 @@ impl Replica {
     }
 
     /// A backup's commit point: the primary's, as far as this log is known
-    /// to equal the primary's.
+    /// to equal the primary's and after any recorded commit point has passed
+    /// verification.
     fn follow_commit(&mut self, out: &mut Vec<Output>) {
+        self.check_recorded(out);
+        if self
+            .recorded
+            .is_some_and(|rec| rec.check != CommitCheck::Passed)
+        {
+            return;
+        }
         let Some(s) = &self.sync else {
             return;
         };
@@ -3744,7 +3798,7 @@ impl Replica {
                 return;
             }
             if !self.anchored {
-                if self.commit_check_failed() {
+                if !self.check_header_against_recorded(&h) {
                     return;
                 }
                 if !self.past.is_empty() && self.log.entries().back().is_some_and(|e| !e.intact) {
@@ -3947,10 +4001,10 @@ impl Replica {
                         return true;
                     }
                     Some(entry) if entry.found.header.is_none() => {
-                        if self.commit_check_failed() {
+                        if self.commit_check_failed() || self.writing_over(first) {
                             return false;
                         }
-                        let next_after = last
+                        let next_after = first
                             .checked_add(1)
                             .and_then(|after| self.past.range(after..).next().map(|(&k, _)| k));
                         let exact_place =
@@ -4149,7 +4203,7 @@ impl Replica {
             });
             self.remember(first, h.hash(), frame);
             self.counters.repaired += 1;
-        } else if view == self.view && !self.commit_check_failed() {
+        } else if view == self.view && self.check_header_against_recorded(&h) {
             self.drop_past_range(first, last);
             self.issue(DiskOp::Remove { first, last }, Pending::Remove, out);
             self.append(h, frame, out);
@@ -4583,7 +4637,7 @@ impl Replica {
                         .is_some_and(|p| p.found.header.is_none())
                 {
                     let last = h.last().0;
-                    let next_after = last
+                    let next_after = first
                         .checked_add(1)
                         .and_then(|after| self.past.range(after..).next().map(|(&k, _)| k));
                     let exact_place =
@@ -4591,7 +4645,8 @@ impl Replica {
                     let fits = !self.commit_check_failed()
                         && self.log.hash_at(first - 1) == Some(h.parent)
                         && exact_place
-                        && !self.writing_over(first);
+                        && !self.writing_over(first)
+                        && self.check_header_against_recorded(&h);
                     if !fits {
                         self.fetch.remove(&first);
                         return;
@@ -4603,17 +4658,9 @@ impl Replica {
                         return;
                     }
                     self.fetch.remove(&first);
-                    if first < last {
-                        self.drop_past_range(first + 1, last);
-                        self.issue(
-                            DiskOp::Remove {
-                                first: first + 1,
-                                last,
-                            },
-                            Pending::Remove,
-                            out,
-                        );
-                    }
+                    debug_assert!(
+                        first == last || self.past.range((first + 1)..=last).next().is_none()
+                    );
                     self.held = self.held.min(first - 1);
                     let op = DiskOp::Overwrite {
                         first,
