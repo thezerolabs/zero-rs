@@ -60,6 +60,15 @@ pub const BLOB_STORE: &str = "zr.blob.store";
 /// The name the checks see on a request to load a blob. It comes as a query.
 pub const BLOB_LOAD: &str = "zr.blob.load";
 
+/// The key that `value` is, if it is exactly 32 hex digits.
+fn raw_idem(value: &[u8]) -> Option<IdemKey> {
+    if value.len() != 32 || !value.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let text = std::str::from_utf8(value).ok()?;
+    u128::from_str_radix(text, 16).ok().map(IdemKey)
+}
+
 /// What a protocol carries in place of an idempotency key, from which the
 /// gateway derives one: an HTTP or MQTT value that is not 32 hex digits, an
 /// SMTP message's content and envelope, or a JMAP request's id and the place
@@ -249,6 +258,17 @@ impl Message {
         self
     }
 
+    /// Sets the idempotency key from a protocol's text field, such as an
+    /// HTTP header field or an MQTT topic level: exactly 32 hex digits, in
+    /// either case, are the key itself, as a native client would send it,
+    /// and anything else is what the gateway derives a key from in `domain`.
+    pub fn with_idem_text(self, domain: IdemDomain, value: Bytes) -> Message {
+        match raw_idem(&value) {
+            Some(key) => self.with_idem(key),
+            None => self.with_idem_input(domain, value),
+        }
+    }
+
     /// Sets the position to wait for, for a query, or to catch up from,
     /// for a subscription.
     pub fn with_after(mut self, after: Position) -> Message {
@@ -276,7 +296,9 @@ impl Message {
             | Kind::Unsubscribe
             | Kind::WaitDurable
             | Kind::Boundaries => true,
-            Kind::Command => self.idem.is_some(),
+            // A key derived from what the protocol carried makes it so as
+            // much as one the client gave.
+            Kind::Command => self.idem.is_some() || self.idem_input.is_some(),
             Kind::Signal => false,
         }
     }

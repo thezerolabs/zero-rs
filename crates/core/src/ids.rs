@@ -264,20 +264,46 @@ impl IdemDeriver {
         self.key.is_some()
     }
 
-    /// The idempotency key that `input` gives in `domain`.
+    /// The idempotency key that `input` gives in `domain`: SipHash-2-4 with
+    /// 128 bits of output, keyed with the derivation key, of the domain's
+    /// number followed by `input`. With no seed it is 0.2.0's key: the
+    /// upper half [`hash64`] of the input behind the byte 1 and the lower
+    /// half behind the byte 2, or 3 and 4 for [`IdemDomain::Jmap`]; HTTP,
+    /// MQTT and SMTP then give one value one key.
     pub fn derive(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
-        let (first, second) = match domain {
-            IdemDomain::Jmap => (3, 4),
-            _ => (1, 2),
+        let Some(key) = &self.key else {
+            return unseeded(domain, input);
         };
-        let mut prefixed = Vec::with_capacity(input.len() + 1);
-        prefixed.push(first);
-        prefixed.extend_from_slice(input);
-        let high = hash64(&prefixed);
-        prefixed[0] = second;
-        let low = hash64(&prefixed);
-        IdemKey((u128::from(high) << 64) | u128::from(low))
+        // Most inputs are short: a header field's value, a topic level, an
+        // envelope. Those are hashed from the stack.
+        let mut short = [0u8; 256];
+        if input.len() < short.len() {
+            short[0] = domain as u8;
+            short[1..=input.len()].copy_from_slice(input);
+            return IdemKey(siphash24_128(key, &short[..=input.len()]));
+        }
+        let mut long = Vec::with_capacity(input.len() + 1);
+        long.push(domain as u8);
+        long.extend_from_slice(input);
+        IdemKey(siphash24_128(key, &long))
     }
+}
+
+/// 0.2.0's key for `input` carried by `domain`, which a directory made
+/// before seeds keeps deriving: a command sent before an upgrade and sent
+/// again after it finds its key.
+fn unseeded(domain: IdemDomain, input: &[u8]) -> IdemKey {
+    let (first, second) = match domain {
+        IdemDomain::Jmap => (3, 4),
+        IdemDomain::Http | IdemDomain::Mqtt | IdemDomain::Smtp => (1, 2),
+    };
+    let mut prefixed = Vec::with_capacity(input.len() + 1);
+    prefixed.push(first);
+    prefixed.extend_from_slice(input);
+    let high = hash64(&prefixed);
+    prefixed[0] = second;
+    let low = hash64(&prefixed);
+    IdemKey((u128::from(high) << 64) | u128::from(low))
 }
 
 /// What a deriver prints says whether it is seeded, never its key.

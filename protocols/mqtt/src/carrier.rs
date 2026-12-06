@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, Position, Refusal, RefusalCode};
+use zr_core::{IdemDomain, Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::carrier::Judged;
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
@@ -836,9 +836,11 @@ impl MqttCarrier {
         let request = self.next_request(kind);
         let message = match target {
             Target::Command { name, key, idem } => {
-                let mut message = Message::command(request, name, key, publish.payload);
-                message.idem = idem;
-                message
+                let message = Message::command(request, name, key, publish.payload);
+                match idem {
+                    Some(level) => message.with_idem_text(IdemDomain::Mqtt, level),
+                    None => message,
+                }
             }
             Target::Signal { name, key } => Message::signal(request, name, key, publish.payload),
         };

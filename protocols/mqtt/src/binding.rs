@@ -3,7 +3,10 @@
 //! Topics are split at `/`. A routing key is always a single level.
 //!
 //! * `c/<name>/<key>` is a command, and `c/<name>/<key>/<idem>` a command
-//!   with an idempotency key.
+//!   with an idempotency key: exactly 32 hex digits, in either case, are the
+//!   key itself, most significant digit first, and the gateway derives the
+//!   key of any other level with the deployment's routing seed (see
+//!   `zr_core::IdemDomain::Mqtt`).
 //! * `s/<name>/<key>` is a signal.
 //! * `t/<key>` is what a client subscribes to, and where it receives what is
 //!   published for `<key>`.
@@ -11,7 +14,6 @@
 //! No level may be empty.
 
 use bytes::Bytes;
-use zr_core::{IdemKey, hash64};
 
 /// What a PUBLISH asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +22,9 @@ pub(crate) enum Target {
     Command {
         name: Bytes,
         key: Bytes,
-        idem: Option<IdemKey>,
+        /// The fourth level, if there is one: the idempotency key, or what
+        /// the gateway derives one from.
+        idem: Option<Bytes>,
     },
     /// A signal.
     Signal { name: Bytes, key: Bytes },
@@ -47,7 +51,7 @@ pub(crate) fn publish_target(topic: &Bytes) -> Option<Target> {
         (b"c", Some(idem)) if !idem.is_empty() => Some(Target::Command {
             name,
             key,
-            idem: Some(idem_key(idem)),
+            idem: Some(topic.slice_ref(idem)),
         }),
         (b"s", None) => Some(Target::Signal { name, key }),
         _ => None,
@@ -60,26 +64,6 @@ pub(crate) fn subscription_key(filter: &[u8]) -> Option<&[u8]> {
     let key = filter.strip_prefix(b"t/")?;
     let plain = !key.iter().any(|&b| matches!(b, b'/' | b'+' | b'#'));
     (plain && !key.is_empty()).then_some(key)
-}
-
-/// The idempotency key for the fourth level of a command topic.
-///
-/// Exactly 32 hexadecimal digits, in either case, are the key itself, most
-/// significant digit first. Anything else is hashed: the high 64 bits are
-/// `zr_core::hash64` of the byte 1 followed by the value, and the low 64
-/// bits are `zr_core::hash64` of the byte 2 followed by the value.
-pub fn idem_key(value: &[u8]) -> IdemKey {
-    if value.len() == 32 && value.iter().all(u8::is_ascii_hexdigit) {
-        let digits = value.iter().filter_map(|&b| (b as char).to_digit(16));
-        return IdemKey(digits.fold(0u128, |key, digit| (key << 4) | u128::from(digit)));
-    }
-    let mut prefixed = Vec::with_capacity(value.len() + 1);
-    prefixed.push(1);
-    prefixed.extend_from_slice(value);
-    let high = hash64(&prefixed);
-    prefixed[0] = 2;
-    let low = hash64(&prefixed);
-    IdemKey((u128::from(high) << 64) | u128::from(low))
 }
 
 #[cfg(test)]
@@ -105,7 +89,7 @@ mod tests {
             Some(Target::Command {
                 name: topic("transfer"),
                 key: topic("acct-1"),
-                idem: Some(idem_key(b"retry-7")),
+                idem: Some(topic("retry-7")),
             })
         );
         assert_eq!(
@@ -158,41 +142,5 @@ mod tests {
         ] {
             assert_eq!(subscription_key(filter.as_bytes()), None, "{filter:?}");
         }
-    }
-
-    #[test]
-    fn hex_idempotency_keys_are_taken_as_they_are() {
-        assert_eq!(idem_key(b"00000000000000000000000000000001"), IdemKey(1));
-        assert_eq!(
-            idem_key(b"0123456789abcdefFEDCBA9876543210"),
-            IdemKey(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210)
-        );
-        assert_eq!(
-            idem_key(b"ffffffffffffffffffffffffffffffff"),
-            IdemKey(u128::MAX)
-        );
-    }
-
-    #[test]
-    fn other_idempotency_keys_are_hashed() {
-        let key = idem_key(b"order-42");
-        let high = hash64(b"\x01order-42");
-        let low = hash64(b"\x02order-42");
-        assert_eq!(key, IdemKey((u128::from(high) << 64) | u128::from(low)));
-        assert_eq!(key, idem_key(b"order-42"));
-        assert_ne!(key, idem_key(b"order-43"));
-        // 31 and 33 hex digits, and 32 characters that are not all hex, are
-        // hashed like anything else.
-        for value in [
-            &b"0000000000000000000000000000001"[..],
-            &[b'0'; 33],
-            &[b'g'; 32],
-        ] {
-            let mut prefixed = vec![1u8];
-            prefixed.extend_from_slice(value);
-            let high = hash64(&prefixed);
-            assert_eq!(idem_key(value).0 >> 64, u128::from(high), "{value:?}");
-        }
-        assert_ne!(idem_key(b"").0, 0);
     }
 }

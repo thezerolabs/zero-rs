@@ -66,8 +66,8 @@ use zr_cluster::{
     Replica, Role,
 };
 use zr_core::{
-    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal, RefusalCode,
-    RoutingSeed, SnapshotStore,
+    App, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal,
+    RefusalCode, RoutingSeed, SnapshotStore,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
@@ -1889,6 +1889,9 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
     pub(crate) group: GroupConfig,
     /// Where the group's keys go: its seed, which the storage keeps.
     pub(crate) placement: Partitioner,
+    /// Derives idempotency keys with the derivation key of the same seed,
+    /// so that every member derives the keys every other does.
+    pub(crate) idem_deriver: IdemDeriver,
     /// How this replica places keys, as its links tell its peers.
     pub(crate) told: KeyPlacement,
     pub(crate) links: Arc<dyn PeerLinks>,
@@ -1928,6 +1931,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         clock,
         group,
         placement,
+        idem_deriver,
         told,
         links,
         threads,
@@ -2099,6 +2103,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         clock,
         parts,
         placement,
+        idem_deriver,
         edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
         next_edge: AtomicU32::new(0),
         embedded_share: EmbeddedShare::default(),

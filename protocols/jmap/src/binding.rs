@@ -8,7 +8,7 @@ use std::vec;
 
 use bytes::Bytes;
 use serde_json::Value;
-use zr_core::{BlobRef, IdemKey, Refusal, RefusalCode, hash64};
+use zr_core::{BlobRef, IdemDomain, Refusal, RefusalCode};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
 use zr_http::{Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, percent_decode};
 
@@ -586,7 +586,7 @@ impl JmapBinding {
             if kind == Kind::Command
                 && let Some(id) = &exchange.request_id
             {
-                message.idem = Some(idem_key(id, place));
+                message = message.with_idem_input(IdemDomain::Jmap, idem_input(id, place));
             }
             exchange.waiting = Some((call.name, call.id));
             return Step::Submit {
@@ -926,18 +926,15 @@ fn request_id(headers: &Headers) -> Option<Bytes> {
     (!id.is_empty()).then(|| value.slice_ref(id))
 }
 
-/// The idempotency key of the call at `place` in a request with the id
-/// `id`. Each call of a request has its own, and the same request sent
-/// again gives its calls the same keys.
-fn idem_key(id: &[u8], place: u64) -> IdemKey {
-    let mut input = Vec::with_capacity(9 + id.len());
-    input.push(3);
+/// What the gateway derives the idempotency key of the call at `place` in a
+/// request with the id `id` from: the place as eight big-endian bytes, and
+/// then the id. Each call of a request has its own, and the same request
+/// sent again gives its calls the same keys.
+fn idem_input(id: &[u8], place: u64) -> Bytes {
+    let mut input = Vec::with_capacity(8 + id.len());
     input.extend_from_slice(&place.to_be_bytes());
     input.extend_from_slice(id);
-    let high = hash64(&input);
-    input[0] = 4;
-    let low = hash64(&input);
-    IdemKey((u128::from(high) << 64) | u128::from(low))
+    Bytes::from(input)
 }
 
 /// The account of an upload URL: what follows [`UPLOAD_PATH`], without one
@@ -1191,11 +1188,12 @@ mod tests {
         assert_eq!(id(" \t "), None);
         assert_eq!(request_id(&Headers::new()), None);
         // Each place has its own key, and so has each id.
-        let keys: BTreeSet<u128> = (0..64u64)
-            .flat_map(|place| [idem_key(b"a", place).0, idem_key(b"b", place).0])
+        let inputs: BTreeSet<Bytes> = (0..64u64)
+            .flat_map(|place| [idem_input(b"a", place), idem_input(b"b", place)])
             .collect();
-        assert_eq!(keys.len(), 128);
-        assert_eq!(idem_key(b"a", 3), idem_key(b"a", 3));
+        assert_eq!(inputs.len(), 128);
+        assert_eq!(idem_input(b"a", 3), idem_input(b"a", 3));
+        assert_eq!(idem_input(b"ab", 3), b"\0\0\0\0\0\0\0\x03ab"[..]);
     }
 
     #[test]

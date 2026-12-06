@@ -12,7 +12,9 @@
 //!
 //! * PUBLISH to `c/<name>/<key>` is a command with that name and routing
 //!   key, and the payload as its payload. A fourth level,
-//!   `c/<name>/<key>/<idem>`, makes it safe to repeat: see [`idem_key`].
+//!   `c/<name>/<key>/<idem>`, makes it safe to repeat: exactly 32 hex
+//!   digits are the idempotency key itself, and the gateway derives the key
+//!   of any other level with the deployment's routing seed.
 //! * PUBLISH to `s/<name>/<key>` is a signal.
 //! * PUBLISH to any other topic closes the connection.
 //! * SUBSCRIBE to `t/<key>` subscribes to the routing key. Every item
@@ -219,7 +221,6 @@ pub mod codec;
 mod config;
 mod session;
 
-pub use binding::idem_key;
 pub use carrier::{CONNECT_NAME, MqttCarrier};
 pub use config::MqttConfig;
 pub use session::{SessionLimits, Sessions};

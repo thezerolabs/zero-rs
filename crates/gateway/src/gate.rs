@@ -828,6 +828,20 @@ impl<B: Backend> Gateway<B> {
         state.held.shrink(0);
     }
 
+    /// Gives a command that carries what its idempotency key is derived
+    /// from the key the backend derives, and drops what it came from, before
+    /// the checks or anything else see the message: from here on it holds a
+    /// key or none, as a message from a native client does. A key the
+    /// message carries already is kept.
+    fn derive_idem(&self, message: &mut Message) {
+        if let Some(given) = message.idem_input.take()
+            && message.idem.is_none()
+            && message.kind == Kind::Command
+        {
+            message.idem = Some(self.backend.derive_idem(given.domain, &given.input));
+        }
+    }
+
     fn refuse_size(&mut self, what: &str, len: usize, max: usize) -> Result<(), Refusal> {
         if len > max {
             self.stats.too_large += 1;
@@ -900,6 +914,7 @@ impl<B: Backend> Gateway<B> {
         self.refuse_size("key", message.key.len(), max_key)?;
         self.refuse_size("payload", message.payload.len(), max_payload)?;
         self.refuse_size("credential", message.credential.len(), max_credential)?;
+        self.derive_idem(&mut message);
 
         if message.early && !message.safe_to_repeat() {
             self.stats.too_early += 1;
@@ -1109,6 +1124,7 @@ impl<B: Backend> Gateway<B> {
         ask.key = Bytes::new();
         ask.payload = Bytes::new();
         ask.idem = None;
+        ask.idem_input = None;
         ask.after = None;
         ask.principal = Bytes::new();
         ask.tenant = Bytes::new();
@@ -1149,6 +1165,7 @@ impl<B: Backend> Gateway<B> {
         self.refuse_size("key", message.key.len(), max_key)?;
         self.refuse_size("payload", message.payload.len(), max_payload)?;
         self.refuse_size("credential", message.credential.len(), max_credential)?;
+        self.derive_idem(&mut message);
         // Only a check may say who sent the message.
         message.principal = Bytes::new();
         message.tenant = Bytes::new();

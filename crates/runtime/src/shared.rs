@@ -8,7 +8,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
-use zr_core::{App, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
+use zr_core::{App, IdemDeriver, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
@@ -539,6 +539,9 @@ pub(crate) struct Shared<A: App> {
     /// Where each key goes: the number of partitions and the routing seed
     /// the storage keeps.
     pub(crate) placement: Partitioner,
+    /// Derives idempotency keys from what a protocol carries in place of
+    /// one, with the derivation key of the same seed. Never handed out.
+    pub(crate) idem_deriver: IdemDeriver,
     pub(crate) edges: Box<[OnceLock<Arc<EdgeShared<A>>>]>,
     pub(crate) next_edge: AtomicU32,
     pub(crate) embedded_share: EmbeddedShare,

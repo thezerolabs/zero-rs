@@ -188,6 +188,25 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   principal into the routing key.
 - **A rejected command is not remembered** (D44). Sending it again decides
   it again, against the state as it is then.
+- **A key derived from what a protocol carried is the deployment's own.**
+  Where HTTP, MQTT, SMTP or JMAP carries no key of its own (an HTTP or
+  MQTT value that is not exactly 32 hex digits, an SMTP message, a JMAP
+  request's id and the place of a call), the gateway derives the key with
+  the derivation key of the routing seed, which no protocol crate holds.
+  Only the server's own code sees a derived key: the gateway's checks, as
+  they see any key, and the engine; hooks, sinks and the application's
+  contexts do not, and no reply in any protocol carries one. A derived key
+  reaches no client, and travels only between the members of a group,
+  which share the seed. So no client can send another's derived key as a
+  key of its own, and one value sent over two protocols gives two keys.
+  What keeps two callers' derived keys apart is the seed together with the
+  scoping above: the same value sent over the same protocol, to the same
+  routing key and by the same principal, gives the same key, by design.
+- **A directory made before seeds derives keys as 0.2.0 did,** so that a
+  command sent before an upgrade and again after it is still a repeat.
+  Those keys are a hash that anyone can compute, the same for HTTP, MQTT
+  and SMTP: there, a client that knows another's value can send the key it
+  gives as 32 hex digits.
 
 ## The log on disk
 

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Partitioner, Position, Projection,
-    Refusal, RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
+    App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, Lsn, PartitionId, Partitioner, Position,
+    Projection, Refusal, RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
@@ -305,6 +305,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             storage.check_routing(cfg.partitions, group.as_ref().map(|g| g.cfg.routing_seed))?;
         let placement = Partitioner::new(cfg.partitions, seed);
         let told = KeyPlacement::new(cfg.partitions, seed);
+        let idem_deriver = IdemDeriver::new(seed);
         // Before any log is opened. A replica keeps its log apart, as files
         // of batches, which the setting does not reach.
         if cfg.direct_io {
@@ -343,6 +344,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 clock,
                 group: setup.cfg,
                 placement,
+                idem_deriver,
                 told,
                 links: setup.links,
                 threads,
@@ -631,6 +633,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             clock,
             parts,
             placement,
+            idem_deriver,
             edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
             next_edge: AtomicU32::new(0),
             embedded_share: EmbeddedShare::default(),

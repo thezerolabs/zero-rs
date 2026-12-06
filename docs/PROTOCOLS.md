@@ -12,6 +12,20 @@ refused and how the client is told, what is left out and why, and what a
 client must do to be safe: what it may send again, and how it learns what
 it missed.
 
+Where a protocol carries no idempotency key of its own, its binding hands
+the gateway what one is derived from: an HTTP `idempotency-key` value or an
+MQTT topic level that is not exactly 32 hex digits, an SMTP message's
+content and envelope, or a JMAP request's id and the place of a call in it.
+Exactly 32 hex digits, in either case, are a key as they are, most
+significant digit first, as a native client sends one. The gateway derives
+the key with SipHash-2-4 with 128 bits of output, keyed with the derivation
+key of the deployment's routing seed, over the protocol's number (1 HTTP,
+2 MQTT, 3 SMTP, 4 JMAP) followed by those bytes. No client can compute a
+derived key, so none can send one as a key of its own, and one value sent
+over two protocols gives two keys. A directory made before seeds keeps
+deriving keys as 0.2.0 did, with a hash that anyone can compute, the same
+for HTTP, MQTT and SMTP. No reply in any protocol carries a key.
+
 Each supported line names the tests that check it. Where a conformance
 script checks the same case with a tool from outside the project, the line
 names the script too, and the Supported heading of a protocol says what its
@@ -278,7 +292,7 @@ run over HTTP/3 by `scripts/conformance/http3.sh`.
 | What | Checked by |
 |---|---|
 | `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs`; over HTTP/3, `scripts/conformance/http3.sh` (`/healthz`, a command, a query) |
-| The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key`, and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
+| The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key` (32 hex digits are the key; the gateway derives the key of any other value, trimmed), and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
 | Subscriptions that resume from `Last-Event-ID` or `after`: what was published after that position first, from the log, then the live items. | `protocols/web/tests/events.rs` |
 | The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs`; `scripts/conformance/websocket.sh` (the framing of RFC 6455, over HTTP/1.1) |
 | An origin policy for each listener: by default a WebSocket handshake, or a request with any method but GET, HEAD, OPTIONS and TRACE, whose `Origin` is not the server's own is answered 403; an `https` origin is let in on a request that arrived as `http`, for a proxy in front that ends TLS. A listener can let in more origins or any, name the hosts it answers for, and require a media type for commands. | `protocols/web/tests/policy.rs` |
@@ -387,7 +401,7 @@ step runs the script once it is.
 
 | What | How | Checked by |
 |---|---|---|
-| Topic layout | PUBLISH to `c/<name>/<key>` is a command, to `c/<name>/<key>/<idem>` a command with an idempotency key, to `s/<name>/<key>` a signal. SUBSCRIBE to `t/<key>` follows the routing key. | `protocols/mqtt/tests/carrier.rs` |
+| Topic layout | PUBLISH to `c/<name>/<key>` is a command, to `c/<name>/<key>/<idem>` a command with an idempotency key (32 hex digits are the key; the gateway derives the key of any other level), to `s/<name>/<key>` a signal. SUBSCRIBE to `t/<key>` follows the routing key. | `protocols/mqtt/tests/carrier.rs` |
 | QoS 0 and QoS 1 publishes | A QoS 1 PUBLISH gets its PUBACK once the gateway has handled it: accepted, or rejected by the application (3.1.1 cannot say rejected). A repeat of a publish still in flight is answered by the one PUBACK. | `carrier.rs`, `sessions.rs` |
 | QoS 0 and QoS 1 pushes | A subscription asked for at QoS 0 is pushed at QoS 0; one asked for at 1 or 2 is granted 1 and pushed at QoS 1, each push waiting for its PUBACK. Subscribing again to a filter changes its QoS. | `sessions.rs`, `carrier.rs` |
 | Sessions (CleanSession 0) | The client's subscriptions are kept under its caller and its client identifier, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. The caller is the password itself, not an identity the gateway's checks establish: two passwords are two callers, and every client without a password is the same caller; the table holds a keyed digest of the password, never the password. A session is kept, ended or taken over only for a client whose CONNECT the checks have judged and accepted. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. A kept session counts against the server's memory budget from the moment it is kept, and against the bounds of `SessionLimits`: 65,536 sessions and 64 MiB in all, and 1,024 sessions and 4 MiB for one caller. One no connection has held for `max_idle`, a day, is ended at the next CONNECT that names a session, and is charged until then. | `sessions.rs` |
@@ -501,7 +515,7 @@ the others are checked by the tests.
 | AUTH | PLAIN, OAUTHBEARER and XOAUTH2; the password or bearer token is the session's credential, judged by the gateway's checks | `auth.rs`; `scripts/conformance/smtp.sh` (PLAIN, and AUTH before TLS) |
 | Recipients judged one by one | Each RCPT is judged by the gateway's checks as a query, `smtp.envelope`, before any content is taken | `envelope.rs` |
 | The reply to a message | `250` with the log position once the application accepted it; `550 5.7.1` with its text if it rejected it | `carrier.rs` |
-| A message sent again | Its idempotency key comes from the content and the envelope, so the same message sent again after a lost reply is applied once | `carrier.rs` |
+| A message sent again | The gateway derives its idempotency key from the content and the envelope, so the same message sent again after a lost reply is applied once. Two identical messages with one envelope are therefore one record while the first's key is remembered (`D64`) | `carrier.rs` |
 
 ### Refused, and how the client is told
 
@@ -558,7 +572,7 @@ name.
 | The API endpoint | `POST /jmap/api`. A request is checked as a whole before any call is made; calls are made in order, with result references | `binding.rs`, `robustness.rs` |
 | Core/echo | Answered by the binding | `binding.rs` |
 | Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store. An upload may have any content type, which becomes the blob's type | `blobs.rs` |
-| A request sent again | With an `Idempotency-Key` header field, each command gets a key from the id and its place in the request, and is carried out once | `repeat.rs` |
+| A request sent again | With an `Idempotency-Key` header field, each command gets a key the gateway derives from the id and its place in the request, and is carried out once | `repeat.rs` |
 
 ### Refused, and how the client is told
 

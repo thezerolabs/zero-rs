@@ -212,7 +212,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, IdemDeriver, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
+    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
 };
 use zr_engine::Outcome;
 
@@ -522,7 +522,7 @@ impl<A: App> EdgePort<A> {
     /// gives: derived with the derivation key of the routing seed the
     /// storage keeps, which the port never hands out.
     pub fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
-        IdemDeriver::NONE.derive(domain, input)
+        self.shared.idem_deriver.derive(domain, input)
     }
 
     /// How many requests are waiting for their answer.

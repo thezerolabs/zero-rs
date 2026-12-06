@@ -13,9 +13,13 @@
 //!
 //! * its name is [`COMMAND_NAME`], `smtp.message`;
 //! * its routing key is the first recipient's mailbox in lower case;
-//! * its idempotency key comes from the content and the envelope, so that a
-//!   message sent again after a lost reply is not applied twice: see
-//!   [`idem_key`];
+//! * its idempotency key is derived by the gateway, with the deployment's
+//!   routing seed, from the content and the envelope (see [`idem_input`]),
+//!   so that a message sent again after a lost reply is not applied twice.
+//!   Two identical messages with one envelope are therefore one record
+//!   while the first's key is remembered: a second message with the same
+//!   content, sender and recipients, in the same order, is taken as a
+//!   repeat of the first and gets its reply;
 //! * its payload is a JSON object,
 //!   `{"from":"..","to":[".."],"helo":"..","blob":"<64 hex>","len":N}`:
 //!   the sender's mailbox (an empty string for the null reverse-path), the
@@ -268,4 +272,4 @@ mod reply;
 
 pub use carrier::SmtpCarrier;
 pub use config::SmtpConfig;
-pub use envelope::{AUTH_NAME, COMMAND_NAME, ENVELOPE_NAME, idem_input, idem_key};
+pub use envelope::{AUTH_NAME, COMMAND_NAME, ENVELOPE_NAME, idem_input};

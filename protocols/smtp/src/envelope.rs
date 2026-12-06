@@ -1,7 +1,7 @@
 //! What a received message becomes: the command handed to the gateway.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, hash64};
+use zr_core::BlobRef;
 
 /// The name of the command submitted for every message received.
 pub const COMMAND_NAME: &str = "smtp.message";
@@ -16,44 +16,6 @@ pub const ENVELOPE_NAME: &str = "smtp.envelope";
 /// is a query that is judged and never sent on, with nothing in it but the
 /// credential.
 pub const AUTH_NAME: &str = "smtp.auth";
-
-/// The idempotency key of the command for a message.
-///
-/// It depends on the content of the message, through its blob, and on the
-/// envelope, so the same message sent again to the same recipients gets the
-/// same key and is applied once. `from` is the sender's mailbox, empty for
-/// the null reverse-path, and `to` holds the recipients' mailboxes in the
-/// order they were given. Both are taken as the client wrote them: letter
-/// case matters, and so does the order of the recipients.
-///
-/// The key is made from two calls to `zr_core::hash64` over the same bytes
-/// behind two different first bytes: 1 for the high 64 bits and 2 for the
-/// low 64 bits. The bytes are the blob's hash, its length as eight
-/// big-endian bytes, and then the sender and each recipient in turn, each
-/// behind its own length as four big-endian bytes.
-pub fn idem_key(blob: &BlobRef, from: &[u8], to: &[Bytes]) -> IdemKey {
-    let addresses = to
-        .iter()
-        .map(|recipient| recipient.len() + 4)
-        .sum::<usize>();
-    let mut input = Vec::with_capacity(1 + 32 + 8 + 4 + from.len() + addresses);
-    input.push(1);
-    input.extend_from_slice(&blob.hash);
-    input.extend_from_slice(&blob.len.to_be_bytes());
-    let mut field = |bytes: &[u8]| {
-        // No address is anywhere near four gigabytes long.
-        input.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        input.extend_from_slice(bytes);
-    };
-    field(from);
-    for recipient in to {
-        field(recipient);
-    }
-    let high = hash64(&input);
-    input[0] = 2;
-    let low = hash64(&input);
-    IdemKey((u128::from(high) << 64) | u128::from(low))
-}
 
 /// What the idempotency key of the command for a message is derived from,
 /// in [`IdemDomain::Smtp`](zr_core::IdemDomain::Smtp): the blob's hash, its
@@ -245,9 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn the_idempotency_key_is_two_prefixed_hashes() {
+    fn what_the_key_is_derived_from_is_the_content_and_the_envelope_in_turn() {
         let to = list(&["a@b.example", "c@d.example"]);
-        let mut input = vec![1u8];
+        let mut input = Vec::new();
         input.extend_from_slice(&blob().hash);
         input.extend_from_slice(&1234u64.to_be_bytes());
         input.extend_from_slice(&[0, 0, 0, 13]);
@@ -256,51 +218,45 @@ mod tests {
         input.extend_from_slice(b"a@b.example");
         input.extend_from_slice(&[0, 0, 0, 11]);
         input.extend_from_slice(b"c@d.example");
-        let high = hash64(&input);
-        input[0] = 2;
-        let low = hash64(&input);
-        assert_eq!(
-            idem_key(&blob(), b"s@t.example.x", &to),
-            IdemKey((u128::from(high) << 64) | u128::from(low))
-        );
+        assert_eq!(idem_input(&blob(), b"s@t.example.x", &to), input);
     }
 
     #[test]
-    fn the_idempotency_key_follows_the_content_and_the_envelope() {
+    fn what_the_key_is_derived_from_follows_the_content_and_the_envelope() {
         let to = list(&["a@b.example", "c@d.example"]);
-        let key = idem_key(&blob(), b"s@t.example", &to);
-        assert_eq!(key, idem_key(&blob(), b"s@t.example", &to));
+        let key = idem_input(&blob(), b"s@t.example", &to);
+        assert_eq!(key, idem_input(&blob(), b"s@t.example", &to));
 
         let mut other = blob();
         other.hash[31] ^= 1;
-        assert_ne!(key, idem_key(&other, b"s@t.example", &to));
+        assert_ne!(key, idem_input(&other, b"s@t.example", &to));
         let mut other = blob();
         other.len += 1;
-        assert_ne!(key, idem_key(&other, b"s@t.example", &to));
-        assert_ne!(key, idem_key(&blob(), b"S@t.example", &to));
-        assert_ne!(key, idem_key(&blob(), b"", &to));
-        assert_ne!(key, idem_key(&blob(), b"s@t.example", &to[..1]));
+        assert_ne!(key, idem_input(&other, b"s@t.example", &to));
+        assert_ne!(key, idem_input(&blob(), b"S@t.example", &to));
+        assert_ne!(key, idem_input(&blob(), b"", &to));
+        assert_ne!(key, idem_input(&blob(), b"s@t.example", &to[..1]));
         assert_ne!(
             key,
-            idem_key(
+            idem_input(
                 &blob(),
                 b"s@t.example",
                 &list(&["c@d.example", "a@b.example"])
             )
         );
-        assert_ne!(key, idem_key(&blob(), b"s@t.example", &[]));
-        // Where one address ends and the next begins is part of the key.
+        assert_ne!(key, idem_input(&blob(), b"s@t.example", &[]));
+        // Where one address ends and the next begins is part of it.
         assert_ne!(
-            idem_key(&blob(), b"", &list(&["ab", "c"])),
-            idem_key(&blob(), b"", &list(&["a", "bc"]))
+            idem_input(&blob(), b"", &list(&["ab", "c"])),
+            idem_input(&blob(), b"", &list(&["a", "bc"]))
         );
         assert_ne!(
-            idem_key(&blob(), b"ab", &list(&["c"])),
-            idem_key(&blob(), b"a", &list(&["bc"]))
+            idem_input(&blob(), b"ab", &list(&["c"])),
+            idem_input(&blob(), b"a", &list(&["bc"]))
         );
         assert_ne!(
-            idem_key(&blob(), b"", &list(&["a"])),
-            idem_key(&blob(), b"a", &[])
+            idem_input(&blob(), b"", &list(&["a"])),
+            idem_input(&blob(), b"a", &[])
         );
     }
 }

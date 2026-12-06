@@ -1,7 +1,7 @@
 //! The connection state machine.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos, Refusal};
+use zr_core::{BlobRef, IdemDomain, Nanos, Refusal};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
     RequestId, StreamId, StreamKind,
@@ -846,7 +846,10 @@ impl SmtpCarrier {
             envelope::routing_key(&self.to),
             envelope::payload(&from, &self.to, &helo, &blob),
         )
-        .with_idem(envelope::idem_key(&blob, &from, &self.to));
+        .with_idem_input(
+            IdemDomain::Smtp,
+            envelope::idem_input(&blob, &from, &self.to),
+        );
         message.credential = self.credential.clone();
         message.early = self.early;
         match gateway.submit(message) {

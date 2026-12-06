@@ -113,9 +113,11 @@
 //!   place in the request, so that the engine carries out a command sent
 //!   again only once and answers it as it did the first time. Queries and
 //!   `Core/echo` get none. A request without the field gets no keys, as
-//!   before. The keys are a hash of the id that anyone can compute, so a
-//!   client that knows another's id could make a key collide with one of
-//!   its keys; the id should be random. Keys are not kept apart by caller
+//!   before. The gateway derives the keys with the deployment's routing
+//!   seed, so no client can compute one from an id; with no seed, in a
+//!   directory made before seeds, they are a hash of the id that anyone can
+//!   compute. A client that knows another's id can still send it, so the id
+//!   should be random. Keys are not kept apart by caller
 //!   either: when two callers on the same accounts send the same id, the
 //!   later one is given the earlier one's answers, and its commands are
 //!   taken as repeats and not carried out.

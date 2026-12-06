@@ -26,8 +26,10 @@
 //! * the routing key, in the `key` query parameter or else the `zr-key`
 //!   header field;
 //! * a credential, in `authorization: Bearer <token>`;
-//! * for a command, an idempotency key in `idempotency-key` (see
-//!   [`idem_key`]);
+//! * for a command, an idempotency key in `idempotency-key`: a value of
+//!   exactly 32 hex digits is the key itself, most significant digit first,
+//!   and the gateway derives the key of any other value, trimmed, with the
+//!   deployment's routing seed (see [`IdemDomain::Http`]);
 //! * for a query, `after=<partition>:<lsn>`, to be answered only once that
 //!   position has been applied;
 //! * for a subscription, `after=<partition>:<lsn>`, or a `last-event-id`
@@ -65,7 +67,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Lsn, Position, hash64};
+use zr_core::{BlobRef, IdemDomain, Lsn, Position};
 use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
 use zr_http::{
     EventStream, Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, WsAction, WsSession,
@@ -351,14 +353,16 @@ impl HttpBinding for PlainBinding {
                 "POST" => self
                     .check_command_type(&request)
                     .and_then(|()| message(Kind::Command, name, &request))
-                    .map(|mut message| {
-                        message.idem = request
+                    .map(|message| {
+                        let idem = request
                             .headers
                             .get("idempotency-key")
-                            .map(|value| value.trim_ascii())
-                            .filter(|value| !value.is_empty())
-                            .map(idem_key);
-                        submit(message)
+                            .map(|value| value.slice_ref(value.trim_ascii()))
+                            .filter(|value| !value.is_empty());
+                        submit(match idem {
+                            Some(value) => message.with_idem_text(IdemDomain::Http, value),
+                            None => message,
+                        })
                     }),
                 _ => Err(not_allowed("POST")),
             },
@@ -562,28 +566,6 @@ pub fn bearer_token(headers: &Headers) -> Bytes {
     value.slice_ref(trimmed[space..].trim_ascii_start())
 }
 
-/// The idempotency key for the value of an `idempotency-key` header field.
-///
-/// A value of exactly 32 hex digits is the key itself, most significant
-/// digit first. Any other value is hashed: the upper half of the key is
-/// [`hash64`] of the byte 1 followed by the value, the lower half is
-/// [`hash64`] of the byte 2 followed by the value.
-pub fn idem_key(value: &[u8]) -> IdemKey {
-    if value.len() == 32 && value.iter().all(u8::is_ascii_hexdigit) {
-        let key = value.iter().fold(0u128, |key, &b| {
-            (key << 4) | (b as char).to_digit(16).unwrap_or(0) as u128
-        });
-        return IdemKey(key);
-    }
-    let mut prefixed = Vec::with_capacity(value.len() + 1);
-    prefixed.push(1);
-    prefixed.extend_from_slice(value);
-    let upper = hash64(&prefixed);
-    prefixed[0] = 2;
-    let lower = hash64(&prefixed);
-    IdemKey(((upper as u128) << 64) | lower as u128)
-}
-
 /// Reads a position written as `<partition>:<lsn>`, both in decimal.
 pub fn parse_position(text: &[u8]) -> Option<Position> {
     let colon = text.iter().position(|&b| b == b':')?;
@@ -676,7 +658,7 @@ impl WsSession for PlainSession {
 
 #[cfg(test)]
 mod tests {
-    use zr_core::{IdemDomain, Refusal, RefusalCode};
+    use zr_core::{IdemKey, Refusal, RefusalCode};
     use zr_gateway::IdemInput;
     use zr_http::Version;
 
