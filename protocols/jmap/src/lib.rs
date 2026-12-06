@@ -73,9 +73,12 @@
 //! part of it, and the name and id of each call still to be answered. The
 //! HTTP layer charges that, with the body, to
 //! the connection's share of the server's memory budget. A call the budget
-//! has no room for is not made but answered `serverUnavailable`, and the
-//! response still says what every other call came to, so a client knows
-//! which of its commands were carried out.
+//! has no room for is not made but answered `serverUnavailable`, or
+//! `requestTooLarge` where the connection's whole share could never hold
+//! what it needs, and the response still says what every other call came
+//! to, so a client knows which of its commands were carried out. Where the
+//! first call is the one, no call has been made, and the request is
+//! answered 413 or 503 as a whole.
 //!
 //! # Choices worth knowing
 //!

@@ -28,30 +28,53 @@
 //! of its own ([`JmapConfig::account_topic`](crate::JmapConfig::account_topic)),
 //! and the event source subscribes to the topic of each account the caller
 //! can see: those of the settings, or those the application gives when it
-//! is asked for each caller's accounts. The id of each event names where
-//! the subscription of each account has got to, as
-//! `<account>:<partition>:<lsn>` with the account percent-encoded, joined
-//! by commas. A client that reconnects with it resumes each account after
-//! its position, and is pushed what it missed at once. An id it cannot
-//! read, or the part of one for an account the caller does not see, is
-//! taken as no position, and the account starts from now, as one does that
-//! cannot resume where the client was because the log no longer holds what
-//! came after. The section has no event for a stream that falls too far
-//! behind: the stream ends, and the client reconnects with the id of the
-//! last event it had.
+//! is asked for each caller's accounts, at most [`MAX_EVENT_ACCOUNTS`]. A
+//! caller who can see more is answered 400 with the `limit` problem.
+//!
+//! The id of each event says where the subscription of each account has
+//! got to, in base64url with no padding, so that it never holds a line end
+//! and fits the head of the request that sends it back as `last-event-id`:
+//! a fingerprint of the accounts, the lowest position of each partition
+//! they are on, and for each account the partition it is on and how far it
+//! is past that floor. Where that would be longer than
+//! [`MAX_EVENT_ID`](zr_http::MAX_EVENT_ID) the id names the floors alone,
+//! and where even that would be (accounts on more than some five hundred
+//! partitions whose positions run past two to the forty-ninth), the event
+//! has no id and the client keeps the one before, which resumes earlier.
+//!
+//! A client that reconnects with an id resumes each account after its
+//! position, and is pushed what it missed at once. One whose accounts are
+//! not those the id was written for, or whose id names the floors alone,
+//! starts each account from now and then rewinds it to the floor of its
+//! partition, so that it misses nothing and may see again what it had. An
+//! id it cannot read is taken as none: each account starts from now, as one
+//! does that cannot resume where the client was because the log no longer
+//! holds what came after. The section has no event for a stream that falls
+//! too far behind: the stream ends, and the client reconnects with the id
+//! of the last event it had.
+//!
+//! The accounts are fixed when the stream opens. An account the caller is
+//! given later is followed once the client reconnects. When who may see an
+//! account changes, the application publishes [`ACCESS_CHANGED`] on that
+//! account's topic, as the last item of the record that makes the change:
+//! each stream that follows the account ends at it, with an event of no
+//! data whose id counts the signal as had, and the client reconnects and is
+//! given the accounts the caller may see now. A stream that opened between
+//! the answer that gave it its accounts and the record that took one away
+//! follows that account until the signal reaches it; a check at the
+//! gateway that knows who may see what, on each subscribe, closes that gap.
 
+use std::cell::RefCell;
 use std::fmt;
 
 use bytes::Bytes;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
 use zr_core::{Lsn, Nanos, Position};
 use zr_gateway::Message;
-use zr_http::{
-    EventFilter, EventStream, Filtered, HttpRequest, Lagging, Ping, Step, percent_decode,
-    position_text,
-};
+use zr_http::{EventFilter, EventStream, Filtered, HttpRequest, Lagging, MAX_EVENT_ID, Ping, Step};
 
 use crate::config::topic_of;
+use crate::error;
 use crate::json::{self, Str};
 
 /// The name of the event each change is sent as.
@@ -84,6 +107,13 @@ const SECOND: Nanos = 1_000_000_000;
 
 /// How a StateChange object that is written anew begins.
 const BEGIN: &[u8] = b"{\"@type\":\"StateChange\",\"changed\":{";
+
+/// The first byte of an event id that says where each account has got to.
+const EXACT: u8 = 1;
+
+/// The first byte of an event id that names the floor of each partition
+/// alone.
+const FLOORS: u8 = 2;
 
 /// The types of change a client asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,13 +176,23 @@ pub(crate) fn asked(request: &HttpRequest) -> Result<Asked, &'static str> {
 /// `state_topic`, with `credential`, streamed as `state` events.
 pub(crate) fn open(
     asked: Asked,
-    accounts: Vec<String>,
+    mut accounts: Vec<String>,
     state_topic: &str,
     credential: &Bytes,
 ) -> Step {
-    let after = match &asked.after {
-        Some(id) => resumed(id, &accounts),
-        None => vec![None; accounts.len()],
+    accounts.sort_unstable();
+    accounts.dedup();
+    if accounts.len() > MAX_EVENT_ACCOUNTS {
+        let detail = format!(
+            "The caller can see {} accounts; one event source follows at most {MAX_EVENT_ACCOUNTS}.",
+            accounts.len()
+        );
+        return Step::Respond(error::over_limit("maxEventSourceAccounts", &detail));
+    }
+    let print = fingerprint(&accounts);
+    let (after, floors) = match &asked.after {
+        Some(id) => resumed(id, accounts.len(), print),
+        None => (vec![None; accounts.len()], Vec::new()),
     };
     let messages = accounts
         .iter()
@@ -164,10 +204,11 @@ pub(crate) fn open(
             message
         })
         .collect();
-    let filter = StateFilter::new(asked.types, accounts);
+    let filter = StateFilter::new(asked.types, accounts, print, floors.clone());
     let mut stream = EventStream::new(STATE)
         .with_filter(Box::new(filter))
-        .with_lagging(Lagging::Resume);
+        .with_lagging(Lagging::Resume)
+        .with_floors(floors);
     if asked.ping > 0 {
         stream = stream.with_ping(Ping {
             every: asked.ping * SECOND,
@@ -211,57 +252,204 @@ fn seconds(text: &[u8]) -> Option<u64> {
     })
 }
 
-/// The position after which each of `accounts` resumes, from the id of an
-/// event: each part `<account>:<partition>:<lsn>` that names one of them
-/// and a position it can read. Any other part is passed over, and an
-/// account no part names starts from now.
-fn resumed(id: &[u8], accounts: &[String]) -> Vec<Option<Position>> {
-    let mut after = vec![None; accounts.len()];
-    for part in id.trim_ascii().split(|&b| b == b',') {
-        let Some(colon) = part.iter().position(|&b| b == b':') else {
-            continue;
-        };
-        let Some(at) = position(&part[colon + 1..]) else {
-            continue;
-        };
-        let account = percent_decode(&part[..colon], false);
-        if let Some(index) = accounts.iter().position(|a| a.as_bytes() == &account[..]) {
-            after[index] = Some(at);
+/// A fingerprint of `accounts`, which are sorted and each once: an event
+/// id says which accounts it was written for with it.
+fn fingerprint(accounts: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+    };
+    for account in accounts {
+        add(&(account.len() as u64).to_le_bytes());
+        add(account.as_bytes());
     }
-    after
+    zr_core::hash64(&h.to_le_bytes())
 }
 
-/// A position as an event id writes it: `<partition>:<lsn>`.
-fn position(text: &[u8]) -> Option<Position> {
-    let text = std::str::from_utf8(text).ok()?;
-    let (partition, lsn) = text.split_once(':')?;
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    if !digits(partition) || !digits(lsn) {
+/// Where each of `count` accounts resumes, and the floors of the stream,
+/// from the id of an event, for accounts whose fingerprint is `print`: the
+/// position the id names for each, and its floors, where it was written for
+/// these accounts; no position for any and the id's floors, where it was
+/// written for others or names floors alone; and no position and no floors
+/// where it cannot be read.
+fn resumed(id: &[u8], count: usize, print: u64) -> (Vec<Option<Position>>, Vec<Position>) {
+    let none = || (vec![None; count], Vec::new());
+    let Some(bytes) = base64url_decode(id.trim_ascii()) else {
+        return none();
+    };
+    let Some(read) = IdRead::of(&bytes) else {
+        return none();
+    };
+    match read.at {
+        Some(at) if read.print == print => {
+            if at.len() != count {
+                return none();
+            }
+            (at, read.floors)
+        }
+        _ => (vec![None; count], read.floors),
+    }
+}
+
+/// What an event id says.
+#[derive(Debug, PartialEq, Eq)]
+struct IdRead {
+    /// The fingerprint of the accounts it was written for.
+    print: u64,
+    /// The floor of each partition, sorted by partition.
+    floors: Vec<Position>,
+    /// Where each account had got to, for an id that says so.
+    at: Option<Vec<Option<Position>>>,
+}
+
+impl IdRead {
+    /// Reads `bytes` as an event id writes them, all of them and nothing
+    /// else, each number in its shortest form. `None` for anything else.
+    fn of(bytes: &[u8]) -> Option<IdRead> {
+        let mut input = bytes;
+        let (&kind, rest) = input.split_first()?;
+        input = rest;
+        if kind != EXACT && kind != FLOORS {
+            return None;
+        }
+        let print = u64::from_le_bytes(input.get(..8)?.try_into().ok()?);
+        input = &input[8..];
+        let groups = varint_read(&mut input)?;
+        let mut floors: Vec<Position> = Vec::new();
+        for _ in 0..groups {
+            // Each floor is for a partition after the one before.
+            let step = varint_read(&mut input)?;
+            let partition = match floors.last() {
+                None => step,
+                Some(_) if step == 0 => return None,
+                Some(last) => u64::from(last.partition).checked_add(step)?,
+            };
+            let lsn = varint_read(&mut input)?;
+            floors.push(Position {
+                partition: u32::try_from(partition).ok()?,
+                lsn: Lsn(lsn),
+            });
+        }
+        let at = if kind == EXACT {
+            let count = varint_read(&mut input)?;
+            // Each entry takes a byte at least.
+            if count > input.len() as u64 {
+                return None;
+            }
+            let mut at = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let code = varint_read(&mut input)?;
+                if code == 0 {
+                    at.push(None);
+                    continue;
+                }
+                let floor = floors.get(usize::try_from(code - 1).ok()?)?;
+                let past = varint_read(&mut input)?;
+                at.push(Some(Position {
+                    partition: floor.partition,
+                    lsn: Lsn(floor.lsn.0.checked_add(past)?),
+                }));
+            }
+            Some(at)
+        } else {
+            None
+        };
+        input.is_empty().then_some(IdRead { print, floors, at })
+    }
+}
+
+/// Writes `n` in LEB128.
+fn varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Reads a number [`varint`] wrote from the front of `input`, if it is
+/// there in its shortest form.
+fn varint_read(input: &mut &[u8]) -> Option<u64> {
+    let mut n: u64 = 0;
+    for (i, &b) in input.iter().enumerate().take(10) {
+        let bits = u64::from(b & 0x7f);
+        if i == 9 && bits > 1 {
+            return None;
+        }
+        n |= bits << (7 * i);
+        if b & 0x80 == 0 {
+            // A last byte of zero after others makes the form longer than
+            // it needs to be.
+            if b == 0 && i > 0 {
+                return None;
+            }
+            *input = &input[i + 1..];
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// The alphabet of base64url (RFC 4648 section 5).
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The length of `n` bytes in base64url with no padding.
+fn base64_len(n: usize) -> usize {
+    (n * 4).div_ceil(3)
+}
+
+/// Writes `bytes` in base64url with no padding. `out` is left to grow as
+/// it is written, not sized to this id: the handler keeps it from one push
+/// to the next, and an id a byte longer than the last should not take a new
+/// allocation each time it outgrows a buffer sized exactly to the last.
+fn base64url(bytes: &[u8], out: &mut Vec<u8>) {
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(BASE64URL[((n >> (18 - 6 * i)) & 63) as usize]);
+        }
+    }
+}
+
+/// Reads base64url with no padding, if `text` is that and nothing else,
+/// with the bits that fill out its last character zero.
+fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
         return None;
     }
-    Some(Position {
-        partition: partition.parse().ok()?,
-        lsn: Lsn(lsn.parse().ok()?),
-    })
-}
-
-/// Writes `account` as an event id names it: each byte other than an ASCII
-/// letter, a digit, `-` and `_` as `%` and two upper-case hex digits, so
-/// that the id holds no `:` or `,` of the account's own, and no line end.
-fn encoded(account: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(account.len());
-    for &b in account.as_bytes() {
-        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
+    let value = |c: u8| -> Option<u32> {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        Some(u32::from(value))
+    };
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    for chunk in text.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= value(c)? << (18 - 6 * i);
+        }
+        let bytes = chunk.len() - 1;
+        // What the characters hold beyond their bytes must be zero.
+        if n & (0x00ff_ffff >> (8 * bytes)) != 0 {
+            return None;
+        }
+        for i in 0..bytes {
+            out.push((n >> (16 - 8 * i)) as u8);
         }
     }
-    out
+    Some(out)
 }
 
 /// Makes each push the StateChange object a client asked for: only the
@@ -270,24 +458,30 @@ fn encoded(account: &str) -> String {
 /// by where the subscription of each account has got to.
 struct StateFilter {
     types: Types,
-    /// The accounts the caller can see, in order, for the changes kept.
-    accounts: Vec<String>,
-    /// Each account as the id of an event names it, in the order of the
+    /// The accounts the caller can see, sorted, each once: the order of the
     /// stream's subscriptions.
-    names: Vec<String>,
+    accounts: Vec<String>,
+    /// Their fingerprint.
+    print: u64,
+    /// The floors the stream was opened with, which an id names while an
+    /// account has no position yet.
+    floors: Vec<Position>,
+    /// Where an id's floors are worked out and its bytes written, kept from
+    /// one event to the next so that an id allocates nothing more.
+    scratch: RefCell<(Vec<Position>, Vec<u8>)>,
 }
 
 impl StateFilter {
-    /// A filter for `types` of `accounts`, which are in the order of the
-    /// stream's subscriptions.
-    fn new(types: Types, accounts: Vec<String>) -> StateFilter {
-        let names = accounts.iter().map(|account| encoded(account)).collect();
-        let mut accounts = accounts;
-        accounts.sort_unstable();
+    /// A filter for `types` of `accounts`, which are sorted and each once,
+    /// with their fingerprint, `print`, for a stream opened with `floors`.
+    fn new(types: Types, accounts: Vec<String>, print: u64, floors: Vec<Position>) -> StateFilter {
+        let groups = Vec::with_capacity(accounts.len() + floors.len());
         StateFilter {
             types,
             accounts,
-            names,
+            print,
+            floors,
+            scratch: RefCell::new((groups, Vec::new())),
         }
     }
 
@@ -300,33 +494,9 @@ impl StateFilter {
 
 impl EventFilter for StateFilter {
     fn data<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Filtered<'a> {
-        match self.state_change(body, out) {
-            Some(data) => Filtered::Send(data),
-            None => Filtered::Skip,
-        }
-    }
-
-    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
-        let mut first = true;
-        for (name, position) in self.names.iter().zip(at) {
-            let Some(position) = position else {
-                continue;
-            };
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            out.extend_from_slice(name.as_bytes());
-            out.push(b':');
-            position_text(*position, out);
-        }
-    }
-}
-
-impl StateFilter {
-    /// The StateChange object sent for `body`, or `None` for nothing.
-    fn state_change<'a>(&self, body: &'a [u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
-        let text = std::str::from_utf8(body).ok()?;
+        let Ok(text) = std::str::from_utf8(body) else {
+            return Filtered::Skip;
+        };
         // A carriage return, which JSON allows between values, would be
         // taken for a line end in an event: such a body is written anew.
         let returns = body.contains(&b'\r');
@@ -334,32 +504,117 @@ impl StateFilter {
         // written: most go out as they came. Only one with an account the
         // caller cannot see is read a second time, to be written.
         let write = self.types != Types::All || returns;
-        let (kept, left_out) = read(text, self, write.then_some(&mut *out))?;
-        if kept == 0 {
-            return None;
-        }
+        let left_out = match read(text, self, write.then_some(&mut *out)) {
+            Some(Object::State(kept, left_out)) if kept > 0 => left_out,
+            Some(Object::AccessChanged) => return Filtered::End,
+            _ => return Filtered::Skip,
+        };
         if !left_out && !returns {
-            return Some(body);
+            return Filtered::Send(body);
         }
-        if !write {
-            read(text, self, Some(&mut *out))?;
+        if !write && read(text, self, Some(&mut *out)).is_none() {
+            return Filtered::Skip;
         }
         out.extend_from_slice(b"}}");
         let out: &'a [u8] = out;
-        Some(out)
+        Filtered::Send(out)
+    }
+
+    fn id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        self.write_id(at, true, out);
+    }
+
+    /// The id of the event that ends the stream says where each account has
+    /// got to or is not written: one of the floors alone would bring a
+    /// client that reconnects with it back before the access change, to be
+    /// ended by it again.
+    fn end_id(&self, at: &[Option<Position>], out: &mut Vec<u8>) {
+        self.write_id(at, false, out);
     }
 }
 
-/// Reads `text` as a StateChange object and nothing else, in one pass.
-/// With `out`, writes to it how the object begins and the members of
-/// `changed` that `filter` keeps, but not how it ends. Returns how many
-/// accounts it keeps and whether it leaves anything out, or `None` if
-/// `text` is not such an object.
-fn read(text: &str, filter: &StateFilter, out: Option<&mut Vec<u8>>) -> Option<(usize, bool)> {
+impl StateFilter {
+    /// Writes the id of an event of a stream whose accounts have got to
+    /// `at`: where each has got to, or where that is too long, the floors
+    /// alone if `floors_alone`, or else nothing.
+    fn write_id(&self, at: &[Option<Position>], floors_alone: bool, out: &mut Vec<u8>) {
+        let mut scratch = self.scratch.borrow_mut();
+        let (groups, bytes) = &mut *scratch;
+        // The floor of each partition: the lowest position an account on
+        // it has got to, and while an account has none yet, the floors the
+        // stream opened with.
+        groups.clear();
+        groups.extend(at.iter().flatten().copied());
+        if at.iter().any(Option::is_none) {
+            groups.extend_from_slice(&self.floors);
+        }
+        groups.sort_unstable_by_key(|p| (p.partition, p.lsn));
+        groups.dedup_by_key(|p| p.partition);
+        bytes.clear();
+        id_head(bytes, EXACT, self.print, groups);
+        varint(bytes, at.len() as u64);
+        for position in at {
+            let Some(position) = position else {
+                varint(bytes, 0);
+                continue;
+            };
+            let group = groups
+                .binary_search_by_key(&position.partition, |p| p.partition)
+                .unwrap_or_default();
+            varint(bytes, group as u64 + 1);
+            varint(bytes, position.lsn.0 - groups[group].lsn.0);
+        }
+        if base64_len(bytes.len()) > MAX_EVENT_ID {
+            if !floors_alone {
+                return;
+            }
+            bytes.clear();
+            id_head(bytes, FLOORS, self.print, groups);
+            if base64_len(bytes.len()) > MAX_EVENT_ID {
+                // No id: the client keeps the one it had, which resumes
+                // earlier.
+                return;
+            }
+        }
+        base64url(bytes, out);
+    }
+}
+
+/// Writes how an event id begins: what kind it is, the fingerprint of its
+/// accounts and the floors, sorted by partition and one for each.
+fn id_head(out: &mut Vec<u8>, kind: u8, print: u64, floors: &[Position]) {
+    out.push(kind);
+    out.extend_from_slice(&print.to_le_bytes());
+    varint(out, floors.len() as u64);
+    let mut last = None;
+    for floor in floors {
+        let partition = u64::from(floor.partition);
+        varint(out, last.map_or(partition, |last| partition - last));
+        varint(out, floor.lsn.0);
+        last = Some(partition);
+    }
+}
+
+/// What a push is, as the event source reads it.
+enum Object {
+    /// A StateChange object: how many accounts it keeps and whether it
+    /// leaves anything out.
+    State(usize, bool),
+    /// An object whose `@type` is [`ACCESS_CHANGED`].
+    AccessChanged,
+    /// Any other object.
+    Other,
+}
+
+/// Reads `text` as one object and nothing else, in one pass. For a
+/// StateChange object, with `out`, writes to it how the object begins and
+/// the members of `changed` that `filter` keeps, but not how it ends.
+/// `None` if `text` is not an object it can read.
+fn read(text: &str, filter: &StateFilter, out: Option<&mut Vec<u8>>) -> Option<Object> {
     let mut reader = serde_json::Deserializer::from_str(text);
     let read = reader.deserialize_map(Change { filter, out }).ok()?;
     reader.end().ok()?;
-    read
+    Some(read)
 }
 
 /// Reads a StateChange object: its `@type` and its `changed`, once each.
@@ -369,7 +624,7 @@ struct Change<'a> {
 }
 
 impl<'de> Visitor<'de> for Change<'_> {
-    type Value = Option<(usize, bool)>;
+    type Value = Object;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a StateChange object")
@@ -379,12 +634,18 @@ impl<'de> Visitor<'de> for Change<'_> {
         if let Some(out) = self.out.as_deref_mut() {
             out.extend_from_slice(BEGIN);
         }
+        // The `@type`, once read: of a StateChange object `Some(true)`, of
+        // an access change `Some(false)`, and of another `None`.
         let (mut kind, mut changed) = (None, None);
         while let Some(Str(name)) = map.next_key()? {
             match &*name {
                 "@type" if kind.is_none() => {
                     let Str(value) = map.next_value()?;
-                    kind = Some(value == "StateChange");
+                    kind = Some(match &*value {
+                        "StateChange" => Some(true),
+                        ACCESS_CHANGED => Some(false),
+                        _ => None,
+                    });
                 }
                 "changed" if changed.is_none() => {
                     let accounts = Accounts {
@@ -399,7 +660,11 @@ impl<'de> Visitor<'de> for Change<'_> {
                 }
             }
         }
-        Ok(changed.filter(|_| kind == Some(true)))
+        Ok(match (kind, changed) {
+            (Some(Some(false)), _) => Object::AccessChanged,
+            (Some(Some(true)), Some((kept, left_out))) => Object::State(kept, left_out),
+            _ => Object::Other,
+        })
     }
 }
 
@@ -519,9 +784,15 @@ mod tests {
         vec!["A".to_string(), "B".to_string()]
     }
 
+    fn state_filter(types: Types) -> StateFilter {
+        let accounts = seen();
+        let print = fingerprint(&accounts);
+        StateFilter::new(types, accounts, print, Vec::new())
+    }
+
     fn filter(types: Types, body: &str) -> Option<Value> {
         let mut out = Vec::new();
-        match StateFilter::new(types, seen()).data(body.as_bytes(), &mut out) {
+        match state_filter(types).data(body.as_bytes(), &mut out) {
             Filtered::Send(data) => Some(serde_json::from_slice(data).expect("JSON")),
             _ => None,
         }
@@ -575,27 +846,177 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_event_id_is_read_back_as_the_position_it_names() {
-        assert_eq!(
-            position(b"3:42"),
-            Some(Position {
-                partition: 3,
-                lsn: Lsn(42),
-            })
-        );
-        for bad in [
-            "",
-            ":",
-            "3:",
-            ":42",
-            "3:42:1",
-            "-3:42",
-            "3:+42",
-            "99999999999:1",
-        ] {
-            assert_eq!(position(bad.as_bytes()), None, "{bad}");
+    /// The positions and floors a stream of `accounts` resumes with from
+    /// the id it writes where its accounts have got to `at`.
+    fn round_trip(
+        accounts: &[&str],
+        at: &[Option<Position>],
+        floors: Vec<Position>,
+    ) -> (String, (Vec<Option<Position>>, Vec<Position>)) {
+        let accounts: Vec<String> = accounts.iter().map(|a| a.to_string()).collect();
+        let print = fingerprint(&accounts);
+        let filter = StateFilter::new(Types::All, accounts.clone(), print, floors);
+        let mut id = Vec::new();
+        filter.id(at, &mut id);
+        let read = resumed(&id, accounts.len(), print);
+        (String::from_utf8(id).unwrap(), read)
+    }
+
+    fn on(partition: u32, lsn: u64) -> Position {
+        Position {
+            partition,
+            lsn: Lsn(lsn),
         }
+    }
+
+    #[test]
+    fn an_event_id_is_read_back_as_the_positions_it_names() {
+        let at = [Some(on(3, 42)), Some(on(1, 1 << 40)), Some(on(3, 40)), None];
+        let (id, (after, floors)) = round_trip(&["a", "b", "c", "d"], &at, vec![on(1, 7)]);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "{id}"
+        );
+        assert_eq!(after, at);
+        // An account with no position yet keeps the floors the stream
+        // opened with in the id.
+        assert_eq!(floors, [on(1, 7), on(3, 40)]);
+
+        // Each account has a position: the floors are those of the
+        // positions alone.
+        let at = [Some(on(3, 42)), Some(on(1, 9))];
+        let (_, (after, floors)) = round_trip(&["a", "b"], &at, vec![on(1, 7)]);
+        assert_eq!(after, at);
+        assert_eq!(floors, [on(1, 9), on(3, 42)]);
+    }
+
+    #[test]
+    fn an_event_id_for_other_accounts_gives_its_floors_alone() {
+        let accounts = ["a".to_string(), "b".to_string()];
+        let filter = StateFilter::new(
+            Types::All,
+            accounts.to_vec(),
+            fingerprint(&accounts),
+            vec![],
+        );
+        let mut id = Vec::new();
+        filter.id(&[Some(on(0, 9)), Some(on(0, 5))], &mut id);
+        let others = ["a".to_string()];
+        assert_eq!(
+            resumed(&id, 1, fingerprint(&others)),
+            (vec![None], vec![on(0, 5)])
+        );
+        assert_ne!(fingerprint(&accounts), fingerprint(&others));
+        // Accounts are told apart however their ids run together.
+        let split = |a: &str, b: &str| fingerprint(&[a.to_string(), b.to_string()]);
+        assert_ne!(split("ab", "c"), split("a", "bc"));
+    }
+
+    #[test]
+    fn an_event_id_too_long_for_every_account_names_the_floors_alone() {
+        // Accounts far apart on one partition: no room for each.
+        let accounts: Vec<String> = (0..1024).map(|i| format!("{i:04}")).collect();
+        let at: Vec<Option<Position>> = (0..1024u64)
+            .map(|i| Some(on(0, (1 << 40) + i * (1 << 33))))
+            .collect();
+        let print = fingerprint(&accounts);
+        let filter = StateFilter::new(Types::All, accounts, print, Vec::new());
+        let mut id = Vec::new();
+        filter.id(&at, &mut id);
+        assert!(id.len() <= MAX_EVENT_ID, "{}", id.len());
+        assert_eq!(
+            resumed(&id, 1024, print),
+            (vec![None; 1024], vec![on(0, 1 << 40)])
+        );
+
+        // Floors of too many partitions: no id at all.
+        let at: Vec<Option<Position>> = (0..1024u32)
+            .map(|p| Some(on(p * 4096, u64::MAX - u64::from(p))))
+            .collect();
+        id.clear();
+        filter.id(&at, &mut id);
+        assert!(id.is_empty());
+    }
+
+    #[test]
+    fn an_event_id_is_read_only_as_it_was_written() {
+        let at = [Some(on(3, 42)), Some(on(1, 9))];
+        let (id, _) = round_trip(&["a", "b"], &at, Vec::new());
+        let print = fingerprint(&["a".to_string(), "b".to_string()]);
+        assert_eq!(resumed(id.as_bytes(), 2, print).0, at);
+        let none = (vec![None, None], Vec::new());
+        let bytes = base64url_decode(id.as_bytes()).unwrap();
+        let written = |bytes: &[u8]| {
+            let mut id = Vec::new();
+            base64url(bytes, &mut id);
+            id
+        };
+        let mut longer = bytes.clone();
+        longer.push(0);
+        let mut overlong = bytes.clone();
+        // The count of entries, in a longer form than it needs.
+        let count = bytes.len() - 5;
+        assert_eq!(overlong[count], 2);
+        overlong[count] = 0x82;
+        overlong.insert(count + 1, 0);
+        let mut kind = bytes.clone();
+        kind[0] = 3;
+        for bad in [
+            written(&bytes[..bytes.len() - 1]),
+            written(&longer),
+            written(&overlong),
+            written(&kind),
+            written(&[]),
+            written(&[EXACT]),
+            format!("{id}A").into_bytes(),
+            format!("{id}=").into_bytes(),
+            id[..id.len() - 1].as_bytes().to_vec(),
+            b"A1:0:6".to_vec(),
+        ] {
+            assert_eq!(
+                resumed(&bad, 2, print),
+                none,
+                "{:?}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
+        // A last character whose spare bits are not zero.
+        let last = *id.as_bytes().last().unwrap();
+        if id.len() % 4 != 0 {
+            let mut odd = id.clone().into_bytes();
+            let at = BASE64URL.iter().position(|&c| c == last).unwrap();
+            *odd.last_mut().unwrap() = BASE64URL[at | 1];
+            if odd != id.as_bytes() {
+                assert_eq!(resumed(&odd, 2, print), none);
+            }
+        }
+    }
+
+    #[test]
+    fn base64url_reads_back_what_it_writes() {
+        for len in 0..10u8 {
+            let bytes: Vec<u8> = (0..len).map(|b| b.wrapping_mul(97)).collect();
+            let mut text = Vec::new();
+            base64url(&bytes, &mut text);
+            assert_eq!(text.len(), base64_len(bytes.len()));
+            assert_eq!(base64url_decode(&text), Some(bytes));
+        }
+        let mut text = Vec::new();
+        base64url(b"\xfb\xff", &mut text);
+        assert_eq!(text, b"-_8");
+    }
+
+    #[test]
+    fn an_access_change_ends_the_stream() {
+        let mut out = Vec::new();
+        let body = br#"{"@type":"AccessChanged"}"#;
+        assert_eq!(state_filter(Types::All).data(body, &mut out), Filtered::End);
+        let body = br#"{"x":1,"@type":"AccessChanged","changed":{"A":{"Email":"e"}}}"#;
+        assert_eq!(
+            state_filter(Types::Only(vec![])).data(body, &mut out),
+            Filtered::End
+        );
     }
 
     #[test]
@@ -604,8 +1025,8 @@ mod tests {
         let only = |names: &[&str]| Types::Only(names.iter().map(|n| n.to_string()).collect());
 
         let mut out = Vec::new();
-        let Filtered::Send(kept) = StateFilter::new(only(&["Thread", "Mailbox"]), seen())
-            .data(change.as_bytes(), &mut out)
+        let Filtered::Send(kept) =
+            state_filter(only(&["Thread", "Mailbox"])).data(change.as_bytes(), &mut out)
         else {
             panic!("kept")
         };
@@ -621,9 +1042,7 @@ mod tests {
 
         // Every type: the body as it came, not a copy.
         let mut out = Vec::new();
-        let Filtered::Send(all) =
-            StateFilter::new(Types::All, seen()).data(change.as_bytes(), &mut out)
-        else {
+        let Filtered::Send(all) = state_filter(Types::All).data(change.as_bytes(), &mut out) else {
             panic!("kept")
         };
         assert_eq!(all.as_ptr(), change.as_ptr());
