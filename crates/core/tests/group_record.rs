@@ -12,6 +12,8 @@ use zero_rs_core::{IdemKey, Log, LogError, LogReader, Lsn, Records, Timestamp};
 
 /// The flag of a group record.
 const GROUP: u8 = 0x04;
+/// The flag of a system record.
+const SYSTEM: u8 = 0x08;
 
 /// Numbers that are the same on every run.
 struct Numbers(u64);
@@ -204,15 +206,17 @@ fn why(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn a_record_with_a_flag_above_the_group_flag_is_refused() {
+fn a_record_with_a_flag_above_the_system_flag_is_refused() {
     for (version, flags, record) in written() {
         assert_eq!(record[..2], [version, flags]);
         assert!(RecordView::parse(&record).is_ok());
-        // Every setting of bits 3 to 7, with and without the group flag.
-        for high in 1..32u8 {
-            for group in [0, GROUP] {
+        // Every setting of bits 4 to 7, with and without the group flag
+        // and the system flag (bit 3), whose own refusals are in
+        // `system_record.rs`.
+        for high in 1..16u8 {
+            for group in [0, GROUP, SYSTEM, GROUP | SYSTEM] {
                 let mut bytes = record.clone();
-                bytes[1] = flags | group | (high << 3);
+                bytes[1] = flags | group | (high << 4);
                 assert!(
                     RecordView::parse(&bytes).is_err(),
                     "version {version}, flags {:#04x}: parses",

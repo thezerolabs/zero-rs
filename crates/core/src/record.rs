@@ -7,7 +7,8 @@
 //! ```text
 //! u8   version (1 or 2)
 //! u8   flags: bit 0 idempotency key present, bit 1 timer id present;
-//!      bit 2 is the group record's, below, and bits 3 to 7 are zero
+//!      bit 2 is the group record's and bit 3 the system record's, below,
+//!      and bits 4 to 7 are zero
 //! u64  timestamp, nanoseconds since the Unix epoch
 //! u128 idempotency key            (if flag bit 0)
 //! var  scope length, scope bytes  (version 2 only)
@@ -50,7 +51,33 @@
 //! [`put_group_record`] writes it, and [`RecordWriter`] cannot: a record it
 //! finishes has the flags it was begun with, whatever the encoders of its
 //! facts wrote. A reader refuses bit 2 beside another flag or in a record
-//! of version 2, and every flag above it, which no record has.
+//! of version 2, and every flag above bit 3, which no record has.
+//!
+//! # The system record
+//!
+//! The other kind of record that is the system's own, and that no command
+//! leaves, is a system record: entries the system keeps beside a
+//! partition's state, such as the ids of revoked credentials, each with the
+//! time it ends. The engine holds them by kind and key, and knows nothing
+//! of what a kind means; whoever wrote them reads them back.
+//!
+//! ```text
+//! u8   version (1)
+//! u8   flags: bit 3 and no other
+//! u64  timestamp, nanoseconds since the Unix epoch
+//! u16  length of the body, 11 to 4,096
+//! u8   kind, 1 to 255
+//! ...  one or more entries, to the end of the body, each:
+//!      u8   key length, 1 to 64
+//!      ...  the key
+//!      u64  end, nanoseconds since the Unix epoch; 0 removes the key
+//! ```
+//!
+//! [`put_system_record`] writes it, and [`RecordWriter`] cannot. A reader
+//! refuses bit 3 beside another flag or in a record of version 2, and a
+//! body that is not exactly a kind and whole entries. To everything that
+//! follows the log it is, as a group record is, a record with its time, an
+//! empty key, an empty reply and no facts.
 
 use crate::error::CodecError;
 use crate::ids::{IdemKey, Timestamp};
@@ -64,8 +91,11 @@ const HAS_TIMER: u8 = 2;
 /// The flag of a group record. No other flag goes with it.
 const GROUP: u8 = 4;
 
+/// The flag of a system record. No other flag goes with it.
+const SYSTEM: u8 = 8;
+
 /// The bytes of a group record before its body: the version, the flags,
-/// the timestamp and the body's length.
+/// the timestamp and the body's length. A system record's are the same.
 const GROUP_HEAD: usize = 12;
 
 /// The most bytes the body of a group record may have: a list of fifteen
@@ -77,6 +107,20 @@ pub const GROUP_BODY_MAX: usize = 6_036;
 /// four bytes more as [`Records::framed_len`](crate::Records::framed_len)
 /// counts it.
 pub const GROUP_RECORD_MAX: usize = GROUP_HEAD + GROUP_BODY_MAX;
+
+/// The most bytes the body of a system record may have: its kind and its
+/// entries.
+pub const SYSTEM_BODY_MAX: usize = 4_096;
+
+/// The most bytes the key of an entry of a system record may have.
+pub const SYSTEM_KEY_MAX: usize = 64;
+
+/// The most bytes a system record may have.
+pub const SYSTEM_RECORD_MAX: usize = GROUP_HEAD + SYSTEM_BODY_MAX;
+
+/// The fewest bytes the body of a system record has: its kind and one entry
+/// with a key of one byte.
+const SYSTEM_BODY_MIN: usize = 1 + 1 + 1 + 8;
 
 /// Appends `v` as an unsigned LEB128 integer.
 #[inline]
@@ -337,6 +381,136 @@ fn group_body_len(len: usize) -> Result<u16, CodecError> {
     }
 }
 
+/// Appends a system record to `out`: the time `at`, the kind `kind` and
+/// `entries`, each a key and the time it ends, where a time of zero removes
+/// the key. It is the one writer of that kind of record.
+///
+/// Fails, with nothing written, if `kind` is zero, `entries` is empty, a
+/// key is empty or longer than [`SYSTEM_KEY_MAX`], or the body would be
+/// longer than [`SYSTEM_BODY_MAX`].
+pub fn put_system_record(
+    out: &mut Vec<u8>,
+    at: Timestamp,
+    kind: u8,
+    entries: &[(&[u8], Timestamp)],
+) -> Result<(), CodecError> {
+    if kind == 0 {
+        return Err(CodecError::new("a system record of kind 0"));
+    }
+    if entries.is_empty() {
+        return Err(CodecError::new("a system record with no entry"));
+    }
+    let mut len = 1usize;
+    for (key, _) in entries {
+        system_key_len(key.len())?;
+        len += 1 + key.len() + 8;
+    }
+    let short = system_body_len(len)?;
+    out.reserve(GROUP_HEAD + len);
+    out.extend_from_slice(&[VERSION, SYSTEM]);
+    out.extend_from_slice(&at.0.to_le_bytes());
+    out.extend_from_slice(&short.to_le_bytes());
+    out.push(kind);
+    for (key, end) in entries {
+        out.push(key.len() as u8);
+        out.extend_from_slice(key);
+        out.extend_from_slice(&end.0.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// The length of a system record's body as the record holds it, or why a
+/// body of `len` bytes is none.
+fn system_body_len(len: usize) -> Result<u16, CodecError> {
+    match u16::try_from(len) {
+        Ok(short) if (SYSTEM_BODY_MIN..=SYSTEM_BODY_MAX).contains(&len) => Ok(short),
+        _ => Err(CodecError::new(format!(
+            "a system record with a body of {len} bytes, where it has from {SYSTEM_BODY_MIN} to {SYSTEM_BODY_MAX}"
+        ))),
+    }
+}
+
+/// Why a key of `len` bytes is not one of a system record's entries.
+fn system_key_len(len: usize) -> Result<(), CodecError> {
+    if (1..=SYSTEM_KEY_MAX).contains(&len) {
+        Ok(())
+    } else {
+        Err(CodecError::new(format!(
+            "an entry of a system record with a key of {len} bytes, where it has from 1 to {SYSTEM_KEY_MAX}"
+        )))
+    }
+}
+
+/// The body of a system record, read: its kind and its entries, each a key
+/// and the time it ends. It borrows from the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemBody<'a> {
+    kind: u8,
+    /// The entries, as the record holds them; whole, as parsing checked.
+    entries: &'a [u8],
+    count: usize,
+}
+
+impl<'a> SystemBody<'a> {
+    /// Reads a body: a kind of 1 to 255 and one or more whole entries,
+    /// each a key of 1 to [`SYSTEM_KEY_MAX`] bytes and its end, with
+    /// nothing after the last.
+    fn parse(body: &'a [u8]) -> Result<SystemBody<'a>, CodecError> {
+        let (&kind, entries) = body.split_first().ok_or_else(truncated)?;
+        if kind == 0 {
+            return Err(CodecError::new("a system record of kind 0"));
+        }
+        let mut p = entries;
+        let mut count = 0;
+        while let Some((&len, rest)) = p.split_first() {
+            let len = usize::from(len);
+            system_key_len(len)?;
+            if rest.len() < len + 8 {
+                return Err(truncated());
+            }
+            p = &rest[len + 8..];
+            count += 1;
+        }
+        if count == 0 {
+            return Err(CodecError::new("a system record with no entry"));
+        }
+        Ok(SystemBody {
+            kind,
+            entries,
+            count,
+        })
+    }
+
+    /// The kind of the entries, which says what they are to whoever wrote
+    /// them. Never zero.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// The number of entries: at least one.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Always false: a system record has at least one entry.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The entries in the order written: each key, and the time it ends,
+    /// zero for a key the entry removes.
+    pub fn entries(&self) -> impl Iterator<Item = (&'a [u8], Timestamp)> + use<'a> {
+        let mut p = self.entries;
+        (0..self.count).map(move |_| {
+            let len = usize::from(p[0]);
+            let key = &p[1..1 + len];
+            let end = u64::from_le_bytes(p[1 + len..9 + len].try_into().expect("checked in parse"));
+            p = &p[9 + len..];
+            (key, Timestamp(end))
+        })
+    }
+}
+
 /// Writes `v` as a four-byte LEB128 integer, the one form of a `var4`. A
 /// value of 2^28 or more does not fit: its slot gets four bytes that all
 /// have the continuation bit, which no reader takes.
@@ -355,7 +529,9 @@ fn patch_var4(slot: &mut [u8], v: usize) {
 ///
 /// A record with an empty key and no facts may be the system's own: a group
 /// record, which carries a change of the members of the partition's
-/// replication group and has [`RecordView::body`]. To everything that
+/// replication group and has [`RecordView::body`], or a system record, which
+/// carries entries the system keeps and has [`RecordView::system`]. To
+/// everything that
 /// follows the log it is a record as any other, with its time, an empty
 /// key, an empty reply and no facts. It is at its position like every
 /// record, so whoever reads the log passes over nothing: it moves a
@@ -381,19 +557,24 @@ pub struct RecordView<'a> {
     /// carries, for the replication to read. `None` in every other record;
     /// never empty.
     pub body: Option<&'a [u8]>,
+    /// The body of a system record: the kind and the entries it carries.
+    /// `None` in every other record.
+    pub system: Option<SystemBody<'a>>,
     facts: &'a [u8],
     count: u32,
 }
 
 impl<'a> RecordView<'a> {
     /// Parses a record payload of either version. A group record parses
-    /// with an empty key, an empty reply, no facts, and its body.
+    /// with an empty key, an empty reply, no facts, and its body; a system
+    /// record the same way, with its kind and entries.
     ///
     /// A record with a flag this version does not know is refused, as is
-    /// the flag of a group record beside another flag or in a record of
-    /// version 2, and a group record whose body is not exactly as long as
-    /// the record says. So a record has one form, and none reads as another
-    /// kind than it was written as.
+    /// the flag of a group or a system record beside another flag or in a
+    /// record of version 2, a group record whose body is not exactly as
+    /// long as the record says, and a system record whose body is not
+    /// exactly a kind and whole entries. So a record has one form, and none
+    /// reads as another kind than it was written as.
     pub fn parse(payload: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
         if payload.len() < 10 {
             return Err(truncated());
@@ -406,7 +587,7 @@ impl<'a> RecordView<'a> {
             }
         };
         let flags = payload[1];
-        if flags & !(HAS_IDEM | HAS_TIMER | GROUP) != 0 {
+        if flags & !(HAS_IDEM | HAS_TIMER | GROUP | SYSTEM) != 0 {
             return Err(CodecError::new(format!(
                 "unknown record flags {flags:#04x}"
             )));
@@ -437,6 +618,36 @@ impl<'a> RecordView<'a> {
                 key: &[],
                 reply: &[],
                 body: Some(body),
+                system: None,
+                facts: &[],
+                count: 0,
+            });
+        }
+        if flags & SYSTEM != 0 {
+            if flags != SYSTEM {
+                return Err(CodecError::new("a system record with another flag"));
+            }
+            if scoped {
+                return Err(CodecError::new("a system record of version 2"));
+            }
+            let (len, body) = p.split_first_chunk::<2>().ok_or_else(truncated)?;
+            let len = usize::from(u16::from_le_bytes(*len));
+            system_body_len(len)?;
+            if body.len() < len {
+                return Err(truncated());
+            }
+            if body.len() > len {
+                return Err(CodecError::new("trailing bytes in record"));
+            }
+            return Ok(RecordView {
+                at,
+                idem: None,
+                scope: None,
+                timer: None,
+                key: &[],
+                reply: &[],
+                body: None,
+                system: Some(SystemBody::parse(body)?),
                 facts: &[],
                 count: 0,
             });
@@ -492,6 +703,7 @@ impl<'a> RecordView<'a> {
             key,
             reply,
             body: None,
+            system: None,
             facts,
             count,
         })
