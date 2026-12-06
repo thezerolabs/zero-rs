@@ -397,41 +397,32 @@ fn build(
     (disk, (3, state(3)), None)
 }
 
+/// No release holds a superblock laid out other than on the unit of its
+/// directory: a file of copies side by side, or one laid out on another
+/// unit, stops the open as unsupported, naming the superblock, and is left
+/// byte for byte, with nothing made beside it, at every open.
 #[test]
-fn a_file_of_copies_side_by_side_or_on_another_unit_is_laid_out_on_the_unit_of_its_directory() {
+fn a_file_of_copies_side_by_side_or_on_another_unit_stops_the_open_and_is_left_as_it_was() {
     for start in [Start::SideBySide, Start::OnAnotherUnit] {
-        let (disk, given, _) = build(start, 10);
+        let (disk, _, _) = build(start, 10);
         let before = file(&disk);
         let half = before.len() / 2;
         assert_ne!(half, UNIT, "{start:?}");
-        let mut sb = open(&disk).unwrap();
-        assert_eq!(held(&sb), given, "{start:?}");
-        assert!(!sb.damaged_copy(), "{start:?}");
-        let after = file(&disk);
-        assert_eq!(after.len(), 2 * UNIT, "{start:?}");
-        assert_eq!(after[..512], before[..512], "{start:?}: the first copy");
-        assert_eq!(
-            after[UNIT..UNIT + 512],
-            before[half..half + 512],
-            "{start:?}: the second copy"
-        );
-        assert!(
-            after[512..UNIT]
-                .iter()
-                .chain(&after[UNIT + 512..])
-                .all(|b| *b == 0),
-            "{start:?}"
-        );
-        assert_eq!(
-            disk.dir(DIR).list().unwrap(),
-            vec![SUPERBLOCK_NAME.to_string()],
-            "{start:?}"
-        );
-        assert_eq!(sb.write(&state(4)).unwrap(), 4, "{start:?}");
-        assert_eq!(u64_at(&file(&disk), 8), 4, "{start:?}");
-        drop(sb);
+        let listed = names(&disk);
+        for _ in 0..2 {
+            match open(&disk) {
+                Err(LogError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{start:?}: {e}");
+                    assert!(e.to_string().contains("superblock"), "{start:?}: {e}");
+                }
+                Err(e) => panic!("{start:?}: refused for another reason: {e}"),
+                Ok(sb) => panic!("{start:?}: opened at {:?}", held(&sb)),
+            }
+            assert_eq!(file(&disk), before, "{start:?}");
+            assert_eq!(names(&disk), listed, "{start:?}");
+        }
         disk.crash();
-        assert_eq!(held(&open(&disk).unwrap()), (4, state(4)), "{start:?}");
+        assert_eq!(file(&disk), before, "{start:?}");
     }
 }
 
@@ -466,12 +457,7 @@ fn an_open_on_the_unit_writes_nothing_and_needs_no_room() {
 /// superblock opens and goes on.
 #[test]
 fn an_open_in_a_directory_that_refuses_an_empty_file_is_refused_naming_the_superblock() {
-    let starts = [
-        None,
-        Some(Start::OnTheUnit),
-        Some(Start::OneDamaged),
-        Some(Start::SideBySide),
-    ];
+    let starts = [None, Some(Start::OnTheUnit), Some(Start::OneDamaged)];
     for start in starts {
         let (disk, given) = match start {
             None => (sim(13), None),
@@ -569,80 +555,59 @@ fn an_open_after_a_write_whose_sync_failed_makes_the_file_anew_or_is_refused_unt
     }
 }
 
-/// A first making of the file, with none there or one laid out otherwise,
-/// needs room for it. On a full disk the open is refused, with an error of a
-/// full disk that names the superblock, and gives out nothing; the file it
-/// found stays as it was, and the mark is left, so that the next open makes
-/// the file too. Where there is no file, no error says that a write of it
-/// failed. Once there is room, the next open makes the file and goes on.
+/// A first making of the file, with none there, needs room for it. On a full
+/// disk the open is refused, with an error of a full disk that names the
+/// superblock, and gives out nothing; the mark is left, so that the next open
+/// makes the file too. Where there is no file, no error says that a write of
+/// it failed. Once there is room, the next open makes the file and goes on.
 #[test]
 fn a_first_making_of_the_superblock_on_a_full_disk_is_refused_until_there_is_room() {
-    for start in [None, Some(Start::SideBySide), Some(Start::OnAnotherUnit)] {
-        let (disk, given) = match start {
-            None => (sim(14), (0, SuperblockState::default())),
-            Some(start) => {
-                let (disk, given, _) = build(start, 14);
-                (disk, given)
+    let disk = sim(14);
+    disk.set_room(Some(0));
+    for _ in 0..2 {
+        match open(&disk) {
+            Err(LogError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+                let text = e.to_string();
+                assert!(text.contains("superblock"), "{e}");
+                assert!(text.contains("no room for it"), "{e}");
+                assert!(text.contains("it must be made"), "{e}");
+                assert!(!text.contains("did not end"), "{e}");
             }
-        };
-        let before = start.map(|_| file(&disk));
-        disk.set_room(Some(0));
-        for _ in 0..2 {
-            match open(&disk) {
-                Err(LogError::Io(e)) => {
-                    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{start:?}: {e}");
-                    let text = e.to_string();
-                    assert!(text.contains("superblock"), "{start:?}: {e}");
-                    assert!(text.contains("no room for it"), "{start:?}: {e}");
-                    if start.is_none() {
-                        assert!(text.contains("it must be made"), "{start:?}: {e}");
-                        assert!(!text.contains("did not end"), "{start:?}: {e}");
-                    }
-                }
-                Err(e) => panic!("{start:?}: refused for another reason: {e}"),
-                Ok(sb) => panic!("{start:?}: opened on a full disk at {:?}", held(&sb)),
-            }
-            match &before {
-                Some(before) => {
-                    assert_eq!(&file(&disk), before, "{start:?}");
-                    assert_eq!(
-                        names(&disk),
-                        [SUPERBLOCK_NAME, SUPERBLOCK_MARK_NAME],
-                        "{start:?}"
-                    );
-                }
-                None => assert_eq!(names(&disk), [SUPERBLOCK_MARK_NAME], "{start:?}"),
-            }
+            Err(e) => panic!("refused for another reason: {e}"),
+            Ok(sb) => panic!("opened on a full disk at {:?}", held(&sb)),
         }
-        // Room is made.
-        disk.set_room(None);
-        let mut sb = open(&disk).unwrap_or_else(|e| panic!("{start:?}: {e}"));
-        assert_eq!(held(&sb), given, "{start:?}");
-        assert_eq!(file(&disk).len(), 2 * UNIT, "{start:?}");
-        assert_eq!(names(&disk), [SUPERBLOCK_NAME], "{start:?}");
-        let next = sb.write(&state(4)).unwrap();
-        assert_eq!(next, given.0 + 1, "{start:?}");
-        drop(sb);
-        disk.crash();
-        assert_eq!(held(&open(&disk).unwrap()), (next, state(4)), "{start:?}");
+        assert_eq!(names(&disk), [SUPERBLOCK_MARK_NAME]);
     }
+    // Room is made.
+    disk.set_room(None);
+    let mut sb = open(&disk).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(held(&sb), (0, SuperblockState::default()));
+    assert_eq!(file(&disk).len(), 2 * UNIT);
+    assert_eq!(names(&disk), [SUPERBLOCK_NAME]);
+    let next = sb.write(&state(4)).unwrap();
+    assert_eq!(next, 1);
+    drop(sb);
+    disk.crash();
+    assert_eq!(held(&open(&disk).unwrap()), (next, state(4)));
 }
 
-/// An open that makes the file, with none there or one laid out otherwise,
-/// and whose sync of the directory fails, leaves the rename in doubt: the
-/// disk may never hold it, though the cache shows the file on the unit. The
-/// next open, with no crash between, makes the file again, so a generation
-/// it then gives out outlasts a crash.
+/// An open that makes the file, with none there or after a write whose sync
+/// failed, and whose sync of the directory fails, leaves the rename in
+/// doubt: the disk may never hold it, though the cache shows the file on
+/// the unit. The next open, with no crash between, makes the file again, so
+/// a generation it then gives out outlasts a crash.
 #[test]
 fn a_making_whose_directory_sync_failed_is_made_again_by_the_next_open() {
-    for start in [None, Some(Start::SideBySide), Some(Start::OnAnotherUnit)] {
+    for start in [None, Some(Start::NewestInTheCache)] {
         for seed in 0..8 {
             let what = format!("{start:?}, seed {seed}");
             let (disk, given) = match start {
                 None => (sim(seed), (0, SuperblockState::default())),
                 Some(start) => {
-                    let (disk, given, _) = build(start, seed);
-                    (disk, given)
+                    // The open takes the newer generation from the cache.
+                    let (disk, given, newer) = build(start, seed);
+                    (disk, newer.unwrap_or(given))
                 }
             };
             disk.fail_next_dir_syncs_in(DIR, 1);
@@ -687,7 +652,11 @@ fn a_crash_or_a_failure_at_any_step_of_an_open_loses_no_generation_given_out() {
         },
     ];
     let mut steps_seen = 0;
-    for start in STARTS {
+    // A file laid out otherwise stops the open, which writes nothing.
+    let starts = STARTS
+        .into_iter()
+        .filter(|s| !matches!(s, Start::SideBySide | Start::OnAnotherUnit));
+    for start in starts {
         for (way, faults) in torn.iter().enumerate() {
             for seed in 0..8 {
                 let run = |what: &str| {
@@ -701,12 +670,9 @@ fn a_crash_or_a_failure_at_any_step_of_an_open_loses_no_generation_given_out() {
                 let count = IoSteps::new();
                 Superblock::open(count.wrap(disk.dir(DIR))).unwrap();
                 let total = count.count();
-                // On the unit with no mark, an empty file made and removed,
-                // and the sync; else the file made again.
-                let made = matches!(
-                    start,
-                    Start::SideBySide | Start::OnAnotherUnit | Start::NewestInTheCache
-                );
+                // With no mark, an empty file made and removed, and the
+                // sync; with the mark, the file made again.
+                let made = start == Start::NewestInTheCache;
                 assert!(if made { total >= 5 } else { total == 3 }, "{total}");
                 steps_seen = steps_seen.max(total);
 

@@ -3619,12 +3619,28 @@ mod tests {
         );
         assert_eq!(file_bytes(&disk, 1), log);
         assert_eq!(disk.read_file(META, SUPERBLOCK_NAME).unwrap(), meta);
-        // At the unit and below it, the start goes on as before.
-        for write_unit in [4096, 512] {
-            disk.set_write_unit(write_unit);
-            let (_, found, _) = boot(&disk);
-            assert_eq!(report(&found), want(&frames));
-        }
+        // At the unit, the start goes on as before.
+        disk.set_write_unit(4096);
+        let (_, found, _) = boot(&disk);
+        assert_eq!(report(&found), want(&frames));
+        // Below it, the superblock is laid out on another unit than its
+        // directory's, which no release holds: the start is refused as
+        // unsupported and writes nothing.
+        disk.set_write_unit(512);
+        let log = file_bytes(&disk, 1);
+        let meta = disk.read_file(META, SUPERBLOCK_NAME).unwrap();
+        let stats = disk.stats();
+        let Err(e) = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(16)) else {
+            panic!("a start went on with a superblock laid out on another unit");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        let after = disk.stats();
+        assert_eq!(
+            (after.writes, after.syncs, after.dir_syncs),
+            (stats.writes, stats.syncs, stats.dir_syncs)
+        );
+        assert_eq!(file_bytes(&disk, 1), log);
+        assert_eq!(disk.read_file(META, SUPERBLOCK_NAME).unwrap(), meta);
     }
 
     #[test]

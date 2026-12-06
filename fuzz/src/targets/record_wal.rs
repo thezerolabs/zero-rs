@@ -736,6 +736,8 @@ fn superblock_copy(copy: &mut [u8], generation: u64, state: &SuperblockState) {
 fn superblock(input: &mut Input<'_>) {
     const COPY: usize = 512;
     let disk = SimDisk::new(0, SimClock::new(0));
+    // The copies built here are laid out on a unit of their own size.
+    disk.set_write_unit(COPY);
     let dir = disk.dir("replica");
     let how = input.byte();
     // What the superblock must open with, when that is known: with no file,
