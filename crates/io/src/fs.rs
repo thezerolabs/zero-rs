@@ -82,6 +82,18 @@ pub trait Dir: Send + Sync + 'static {
     /// Fails if the name is taken.
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending>;
 
+    /// Starts renaming `from` to `to` and syncing this directory so that the
+    /// new name is durable by the time the returned handle reports success.
+    /// The work happens away from the caller's thread where the backend can
+    /// manage it.
+    ///
+    /// The default runs [`Dir::rename`] and [`Dir::sync`] on the caller's
+    /// thread and returns the outcome ready.
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
+        let result = self.rename(from, to).and_then(|()| self.sync());
+        Box::new(Ready(Some(result)))
+    }
+
     /// Whether each asynchronous write-and-sync of this directory's files
     /// waits for a full flush of its device that the files of other
     /// directories share (`StdOptions::shared_full_flush`, where it takes

@@ -444,10 +444,15 @@ struct Preparer {
     thread: JoinHandle<()>,
 }
 
-/// A file to prepare, and where its outcome goes.
+/// Work handed to the directory's preparing thread.
+enum PrepareTask {
+    Zero { path: PathBuf, len: u64 },
+    Rename { from: PathBuf, to: PathBuf },
+}
+
+/// A file task to run off the caller's thread, and where its outcome goes.
 struct PrepareJob {
-    path: PathBuf,
-    len: u64,
+    task: PrepareTask,
     done: mpsc::Sender<io::Result<()>>,
 }
 
@@ -670,8 +675,15 @@ impl StdDir {
         // the processors partitions are pinned to.
         let thread = crate::thread::spawn("zr-prepare", None, move || {
             for job in queue {
-                let prepared = prepare(&job.path, &dir, job.len, mode, flush.as_deref());
-                let _ = job.done.send(prepared);
+                let outcome = match job.task {
+                    PrepareTask::Zero { path, len } => {
+                        prepare(&path, &dir, len, mode, flush.as_deref())
+                    }
+                    PrepareTask::Rename { from, to } => {
+                        fs::rename(&from, &to).and_then(|()| sync_dir(&dir, mode))
+                    }
+                };
+                let _ = job.done.send(outcome);
             }
         })?;
         let sent = jobs.send(job);
@@ -962,8 +974,32 @@ impl Dir for StdDir {
         }
         let (done, outcome) = mpsc::channel();
         let job = PrepareJob {
-            path: self.path.join(name),
-            len,
+            task: PrepareTask::Zero {
+                path: self.path.join(name),
+                len,
+            },
+            done,
+        };
+        match self.submit(job) {
+            Ok(()) => Box::new(Preparing {
+                outcome,
+                early: None,
+                told: false,
+            }),
+            Err(e) => Box::new(Ready(Some(Err(e)))),
+        }
+    }
+
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
+        if let Err(e) = check_name(from).and_then(|()| check_name(to)) {
+            return Box::new(Ready(Some(Err(e))));
+        }
+        let (done, outcome) = mpsc::channel();
+        let job = PrepareJob {
+            task: PrepareTask::Rename {
+                from: self.path.join(from),
+                to: self.path.join(to),
+            },
             done,
         };
         match self.submit(job) {
@@ -2337,6 +2373,36 @@ mod tests {
             3 * (1 << 20) + 17,
             "left untouched"
         );
+        let mut renamed = dir.begin_rename("seg", "moved");
+        let moved = loop {
+            if let Some(r) = renamed.poll() {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        moved.unwrap();
+        assert!(renamed.poll().is_none(), "reported once");
+        assert!(!dir.exists("seg").unwrap());
+        assert_eq!(
+            dir.open("moved").unwrap().len().unwrap(),
+            3 * (1 << 20) + 17
+        );
+        assert_eq!(
+            dir.begin_rename("../bad", "x")
+                .poll()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut missing = dir.begin_rename("missing", "x");
+        let err = loop {
+            if let Some(r) = missing.poll() {
+                break r.unwrap_err();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
         fs::remove_dir_all(&root).unwrap();
     }
 

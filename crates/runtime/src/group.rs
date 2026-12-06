@@ -644,8 +644,27 @@ impl Dir for CountedDir {
         })
     }
 
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
+        Box::new(CountedPending {
+            inner: self.inner.begin_rename(from, to),
+            tally: self.tally.clone(),
+            began: Some(Instant::now()),
+        })
+    }
+
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
+    }
+
+    fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+        Ok(CountedDir::over(self.inner.direct()?, &self.tally))
+    }
+
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        Ok(CountedDir::over(
+            self.inner.writes_in_flight(k)?,
+            &self.tally,
+        ))
     }
 
     fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
@@ -728,8 +747,23 @@ impl Dir for ListedDir {
         self.inner.begin_prepare(name, len)
     }
 
+    fn begin_rename(&self, from: &str, to: &str) -> Box<dyn Pending> {
+        self.inner.begin_rename(from, to)
+    }
+
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
+    }
+
+    fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+        Ok(ListedDir::over(self.inner.direct()?, &self.tally))
+    }
+
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        Ok(ListedDir::over(
+            self.inner.writes_in_flight(k)?,
+            &self.tally,
+        ))
     }
 
     fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
@@ -2895,5 +2929,40 @@ mod tests {
             "a release slower than stall_after was not taken for a stall"
         );
         assert_eq!(watching.stall.stalled(Instant::now()), None);
+    }
+
+    #[test]
+    fn directory_wrappers_forward_every_method_of_dir() {
+        let dir_source = concat!(env!("CARGO_MANIFEST_DIR"), "/../io/src/fs.rs");
+        let Ok(trait_src) = std::fs::read_to_string(dir_source) else {
+            return;
+        };
+        let group_src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/group.rs")).unwrap();
+        let methods = |src: &str, opening: &str| {
+            let mut names: Vec<String> = src
+                .lines()
+                .skip_while(|line| !line.starts_with(opening))
+                .skip(1)
+                .take_while(|line| *line != "}")
+                .filter_map(|line| line.strip_prefix("    fn "))
+                .filter_map(|rest| rest.split(['(', '<']).next())
+                .map(str::to_string)
+                .collect();
+            names.sort();
+            names
+        };
+        let declared = methods(&trait_src, "pub trait Dir:");
+        assert!(
+            declared.iter().any(|name| name == "begin_rename"),
+            "Dir methods not found: {declared:?}"
+        );
+        for wrapper in ["impl Dir for CountedDir", "impl Dir for ListedDir"] {
+            assert_eq!(
+                methods(&group_src, wrapper),
+                declared,
+                "{wrapper} must forward every method declared on Dir"
+            );
+        }
     }
 }
