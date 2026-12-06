@@ -373,6 +373,7 @@ server gave it.
 | 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
 | 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. Reserved, with `CAP_PROMISE` | no |
 | 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. Reserved, with `CAP_PROMISE` | no |
+| 16 | `Damaged` | the log holds a record a subscription needs and cannot read it back: it is damaged there; one more field follows the detail: `u64` the position of the damage. Never in answer to a command: it ends a subscription | no |
 
 A client takes a code it does not know as `Unknown` and skips the rest of
 the reply, so that a later code may carry fields of its own. Code 0 is
@@ -380,7 +381,8 @@ never a code. A server sends code 13 only to a client that named
 `CAP_NOT_LEADER` or sent the ping of section 4.4, and code 2 to any other,
 since a client of zero-rs 0.2 fails on a code it does not know. Codes 14
 and 15 go only where `CAP_PROMISE` is in use, and a later code likewise
-only to a client that has said it reads it.
+only to a client that has said it reads it. Code 16 goes to the clients
+code 13 goes to, and code 12, with the same text, to any other.
 
 Where the outcome is not known, a command with an idempotency key can be
 sent again, to the primary where one is named, to learn it (section 7.4).
@@ -467,7 +469,12 @@ gets none twice, but if the connection was lost between two pushes of one
 record, the rest of that record's pushes do not come. If the log no longer
 holds what came after that position, the subscription ends at once with
 `Lagged`; the client reads the state again and subscribes from its
-position.
+position. If the log holds it but cannot read it back, because it is
+damaged, the subscription ends with the refusal `Damaged` (code 16), after
+the pushes of every record before the damage. The refusal names the
+position of the damage; a single node also reports it in its health.
+A subscribe from before that position ends the same way each time; the
+records from there on are lost to it, not released.
 
 Signals are the exception. A signal is passed to the subscribers of its key
 as it happens and is never written (section 5), so no subscribe reads it
