@@ -699,7 +699,7 @@ fn rotate_token_keys_runs_on_admin_thread_rotates_every_edge_and_leaks_no_secret
         client.set_credential(tok2.clone());
         assert!(matches!(
             client.query("balance", "alice", "").unwrap(),
-            Reply::Answer(_)
+            Reply::Answer { .. }
         ));
     }
 
@@ -714,7 +714,7 @@ fn rotate_token_keys_runs_on_admin_thread_rotates_every_edge_and_leaks_no_secret
     for client in &mut clients {
         assert!(matches!(
             client.query("balance", "alice", "").unwrap(),
-            Reply::Answer(_)
+            Reply::Answer { .. }
         ));
     }
 
@@ -738,7 +738,7 @@ fn rotate_token_keys_runs_on_admin_thread_rotates_every_edge_and_leaks_no_secret
         client.set_credential(tok3.clone());
         assert!(matches!(
             client.query("balance", "alice", "").unwrap(),
-            Reply::Answer(_)
+            Reply::Answer { .. }
         ));
     }
 
@@ -881,7 +881,7 @@ fn revoke_unrevoke_and_retire_token_keys_round_trip_and_drop_live_subscriptions(
         client.set_credential(tok_revoked.clone());
         assert!(matches!(
             client.query("balance", "alice", "").unwrap(),
-            Reply::Answer(_)
+            Reply::Answer { .. }
         ));
     }
 
