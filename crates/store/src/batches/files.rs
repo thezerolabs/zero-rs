@@ -143,6 +143,10 @@ pub(crate) enum FileJob {
     /// emptied and synced in a phase of its own (`emptied` of them so far),
     /// then all removed, and the directory synced once.
     Truncate { names: Vec<String>, emptied: usize },
+    /// A removal: the files of the batches that start in its range, lowest
+    /// first, each emptied and synced in a phase of its own, then all
+    /// removed, and the directory synced once.
+    Remove { names: Vec<String>, emptied: usize },
     /// A read of the batch whose file is named by `first`.
     Read { first: u64 },
     /// The files of released batches: removed in one phase, and the
@@ -369,6 +373,32 @@ impl BatchFiles {
         })
     }
 
+    /// Starts the removal of the batches that start at a position from
+    /// `first` to `last`.
+    pub(crate) fn remove(
+        &self,
+        first: u64,
+        last: u64,
+        held: &mut Vec<Held>,
+    ) -> io::Result<FileJob> {
+        held.push(Held::Between { first, last });
+        let mut names: Vec<(u64, String)> = self
+            .dir
+            .list()?
+            .into_iter()
+            .filter_map(|name| batch_of(&name).map(|at| (at, name)))
+            .filter(|(at, _)| (first..=last).contains(at))
+            .collect();
+        // Emptied from the lowest up, then removed: a file that a crash or
+        // a failed sync of the directory leaves is empty, and a start takes
+        // out every empty file wherever it lies.
+        names.sort_unstable();
+        Ok(FileJob::Remove {
+            names: names.into_iter().map(|(_, name)| name).collect(),
+            emptied: 0,
+        })
+    }
+
     /// Starts the removal of the files of the batches that start at or
     /// before `upto`.
     pub(crate) fn release(&self, upto: u64, held: &mut Vec<Held>) -> io::Result<FileJob> {
@@ -447,7 +477,7 @@ impl BatchFiles {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            FileJob::Truncate { names, emptied } => {
+            FileJob::Truncate { names, emptied } | FileJob::Remove { names, emptied } => {
                 if let Some(name) = names.get(*emptied) {
                     let mut file = self.dir.open(name)?;
                     file.set_len(0)?;

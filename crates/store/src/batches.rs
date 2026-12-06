@@ -399,7 +399,7 @@ impl BatchStore {
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
-            repairs: false,
+            repairs: true,
         };
         let store = BatchStore {
             files,
@@ -540,7 +540,7 @@ impl BatchStore {
                 files.overwrite(first, frame, held, &mut self.stats)?
             }
             DiskOp::Truncate { after } => files.truncate(after, held)?,
-            DiskOp::Remove { .. } => return Ok(Job::Failed),
+            DiskOp::Remove { first, last } => files.remove(first, last, held)?,
             DiskOp::Read { first } => FileJob::Read { first },
             DiskOp::Release { upto } => files.release(upto, held)?,
             DiskOp::Superblock(state) => {
