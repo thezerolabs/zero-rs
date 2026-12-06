@@ -202,12 +202,12 @@ mod tests {
             );
         }
         // Every code there is has been covered.
-        assert!((1..=16).chain([255]).all(|b| {
+        assert!((1..=17).chain([255]).all(|b| {
             CODES
                 .iter()
                 .any(|(code, ..)| RefusalCode::from_u8(b) == Some(*code))
         }));
-        assert_eq!(RefusalCode::from_u8(17), None);
+        assert_eq!(RefusalCode::from_u8(18), None);
     }
 
     #[test]
