@@ -1434,7 +1434,7 @@ fn repair_journal(
         }
         _ => false,
     };
-    let copied = matches!(*last, Some(_) if unclean && !*retired);
+    let copied = last.is_some() && unclean && !*retired;
     let wrote = match *last {
         Some(last) if *retired => {
             // The record and the zeros after it, from where it starts: in a
