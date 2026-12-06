@@ -1876,9 +1876,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             Request::Subscribe { to, key, after } => {
                 let stamped = Stamped::plain(to);
                 match after {
-                    Some(after) => self
-                        .member
-                        .subscribe_after(&self.replica, stamped, &key, *after),
+                    Some(after) => {
+                        self.member
+                            .subscribe_after(&self.replica, stamped, &key, *after)
+                    }
                     None => self.member.subscribe(stamped, &key),
                 }
             }
