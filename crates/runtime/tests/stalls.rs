@@ -16,7 +16,10 @@ use zero_rs_runtime::{
     DirStorage, GroupConfig, Handle, Health, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
     RuntimeConfig, RuntimeError,
 };
-use zr_core::{Committed, Hooks, IdemKey, Lsn, PartitionId, RefusalCode, Sink, SinkError};
+use zr_core::{
+    BlobRef, BlobStore, BlobWriteId, Committed, Hooks, IdemKey, Lsn, PartitionId, RefusalCode,
+    Sink, SinkError, StoreError,
+};
 use zr_io::{
     Dir, DirLock, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions,
 };
@@ -156,31 +159,48 @@ impl Drop for Opens {
 /// not return, and a file dropped with a write held waits for the gate, as
 /// a file that waits for the kernel does. Or, for a directory that
 /// `blocks`, a write-and-sync is not begun until the gate opens, as on a
-/// file that writes and syncs before it returns.
+/// file that writes and syncs before it returns. Or, for a directory that
+/// holds only `releases`, a log file emptied (its length set to none) does
+/// not sync while the gate is shut, as when a release of the log meets a
+/// disk that stalls, and no write is held.
 struct StuckDir {
     inner: Arc<dyn Dir>,
     gate: Arc<Gate>,
     log: bool,
     blocks: bool,
+    releases: bool,
 }
 
 impl StuckDir {
     fn wrap(inner: Arc<dyn Dir>, gate: &Arc<Gate>, log: bool) -> Arc<dyn Dir> {
-        StuckDir::make(inner, gate, log, false)
+        StuckDir::make(inner, gate, log, false, false)
     }
 
     /// A directory whose log files block in a write-and-sync while the
     /// gate is shut.
     fn blocking(inner: Arc<dyn Dir>, gate: &Arc<Gate>) -> Arc<dyn Dir> {
-        StuckDir::make(inner, gate, false, true)
+        StuckDir::make(inner, gate, false, true, false)
     }
 
-    fn make(inner: Arc<dyn Dir>, gate: &Arc<Gate>, log: bool, blocks: bool) -> Arc<dyn Dir> {
+    /// A directory where only a release of the log is held while the gate
+    /// is shut: the sync of a log file it has emptied.
+    fn releasing(inner: Arc<dyn Dir>, gate: &Arc<Gate>) -> Arc<dyn Dir> {
+        StuckDir::make(inner, gate, false, false, true)
+    }
+
+    fn make(
+        inner: Arc<dyn Dir>,
+        gate: &Arc<Gate>,
+        log: bool,
+        blocks: bool,
+        releases: bool,
+    ) -> Arc<dyn Dir> {
         Arc::new(StuckDir {
             inner,
             gate: gate.clone(),
             log,
             blocks,
+            releases,
         })
     }
 
@@ -190,6 +210,8 @@ impl StuckDir {
             gate: self.gate.clone(),
             log: self.log,
             blocks: self.blocks,
+            releases: self.releases,
+            emptied: false,
             held: None,
         })
     }
@@ -242,6 +264,7 @@ impl Dir for StuckDir {
             &self.gate,
             log,
             self.blocks,
+            self.releases,
         ))
     }
 
@@ -259,6 +282,9 @@ struct StuckFile {
     gate: Arc<Gate>,
     log: bool,
     blocks: bool,
+    releases: bool,
+    /// Whether its length was set to none through this handle.
+    emptied: bool,
     held: Option<(u64, IoBuf)>,
 }
 
@@ -289,7 +315,7 @@ impl File for StuckFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        if self.log {
+        if self.log && (!self.releases || self.emptied) {
             self.gate.pass();
         }
         let done = self.inner.sync();
@@ -297,6 +323,7 @@ impl File for StuckFile {
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.emptied |= len == 0;
         let done = self.inner.set_len(len);
         self.made(done, |m| m.others += 1)
     }
@@ -305,9 +332,10 @@ impl File for StuckFile {
         if self.held.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if self.log && self.blocks {
+        let writes_held = self.log && !self.releases;
+        if writes_held && self.blocks {
             self.gate.pass();
-        } else if self.log && self.gate.is_shut() {
+        } else if writes_held && self.gate.is_shut() {
             self.held = Some((offset, buf));
             self.gate.held.fetch_add(1, Ordering::SeqCst);
             return Ok(());
@@ -1240,4 +1268,301 @@ fn a_follower_still_catching_up_ends_within_the_shutdown() {
         "a follower that was catching up was cut loose: {health:?}"
     );
     assert_eq!(health.left_running, 0, "{health:?}");
+}
+
+/// One partition alone, with its data in `root` and hooks whose
+/// `after_commit` waits at `hook`; `change` changes the settings after
+/// those of these tests, and the log is in segments of `segment` bytes.
+fn start_hooked(
+    root: Arc<dyn Dir>,
+    hook: &Arc<Gate>,
+    segment: u64,
+    change: impl FnOnce(&mut RuntimeConfig),
+) -> Runtime<Ledger> {
+    let hook = hook.clone();
+    Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.shutdown_grace = GRACE;
+            cfg.stall_after = STALL_AFTER;
+            change(cfg);
+        })
+        .storage(DirStorage::new(root).segment_size(segment))
+        .hooks(move |_| HeldHooks(hook.clone()))
+        .start()
+        .unwrap()
+}
+
+/// The files of the directories `dirs` of `disk`, by path, each with what
+/// it holds.
+fn files(disk: &SimDisk, dirs: &[&str]) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    for path in dirs {
+        let dir = disk.dir(path);
+        let mut names = dir.list().unwrap();
+        names.sort();
+        for name in names {
+            let file = dir.open(&name).unwrap();
+            let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+            let read = file.read_at(0, &mut bytes).unwrap();
+            bytes.truncate(read);
+            files.push((format!("{path}/{name}"), bytes));
+        }
+    }
+    files
+}
+
+/// A follower thread left at shutdown while it releases the log, held in
+/// the sync of a segment it has emptied, as on a disk that stalls. Once
+/// the shutdown has returned no file of the storage changes, neither when
+/// the sync ends nor after: the follower removes no segment, and takes no
+/// snapshot as it ends. The partition's own thread ends in time, or is
+/// left too, held in a hook.
+fn a_follower_left_at_shutdown_changes_no_file(partition_left: bool) {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let hook = Arc::new(Gate::default());
+    let _returns = Opens(hook.clone());
+    // Segments of the least size, and a snapshot every few records, so
+    // that the log is soon released.
+    let runtime = start_hooked(
+        StuckDir::releasing(disk.dir("data"), &gate),
+        &hook,
+        4096,
+        |cfg| {
+            cfg.snapshot_every = 16;
+            cfg.follower_threads = 1;
+        },
+    );
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+
+    gate.shut();
+    let start = Instant::now();
+    let mut idem = 1;
+    while gate.holding() == 0 {
+        assert!(start.elapsed() < PATIENCE, "the log was never released");
+        idem += 1;
+        deposit(&handle, "a", idem);
+    }
+    if partition_left {
+        hook.shut();
+        let _held = handle.command_once("b", IdemKey(idem + 1), Command::Deposit(1));
+        while hook.holding() == 0 {
+            assert!(start.elapsed() < PATIENCE, "the hook was never called");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    shut_down(runtime, &gate);
+    let health = handle.health();
+    assert_eq!(gate.holding(), 1, "the follower is not held in its release");
+    let was_left = health
+        .stopped
+        .iter()
+        .any(|(partition, reason)| *partition == 0 && reason.contains("left running at shutdown"));
+    assert_eq!(was_left, partition_left, "{health:?}");
+    assert!(
+        health.followers.iter().any(|(partition, follower, error)| {
+            *partition == 0
+                && follower == "follower thread"
+                && error.contains("left running at shutdown")
+        }),
+        "{health:?}"
+    );
+    assert_eq!(
+        health.left_running,
+        1 + usize::from(partition_left),
+        "{health:?}"
+    );
+
+    let dirs = ["data", "data/p0000", "data/p0000/log", "data/p0000/snap"];
+    let at_shutdown = files(&disk, &dirs);
+    hook.open();
+    gate.open();
+    gate.wait_empty();
+    hook.wait_empty();
+    wait_left_ended(&handle);
+    // Time for what a thread left might do once it has ended its call,
+    // were it to do anything.
+    std::thread::sleep(Duration::from_millis(200));
+    let now = files(&disk, &dirs);
+    let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+        files.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(
+        names(&now),
+        names(&at_shutdown),
+        "a thread left at shutdown changed the storage's files once the shutdown had returned"
+    );
+    assert!(
+        now == at_shutdown,
+        "a thread left at shutdown wrote to the storage once the shutdown had returned"
+    );
+}
+
+#[test]
+fn a_follower_left_alone_at_shutdown_changes_no_file() {
+    a_follower_left_at_shutdown_changes_no_file(false);
+}
+
+#[test]
+fn a_follower_left_at_shutdown_with_its_partition_changes_no_file() {
+    a_follower_left_at_shutdown_changes_no_file(true);
+}
+
+/// A blob store whose writes wait at a gate while it is shut, and which
+/// counts the blobs begun.
+struct HeldBlobs {
+    inner: Box<dyn BlobStore>,
+    gate: Arc<Gate>,
+    begun: Arc<AtomicUsize>,
+}
+
+impl BlobStore for HeldBlobs {
+    fn begin(&mut self) -> Result<BlobWriteId, StoreError> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        self.inner.begin()
+    }
+
+    fn write(&mut self, id: BlobWriteId, data: &[u8]) -> Result<(), StoreError> {
+        self.gate.pass();
+        self.inner.write(id, data)
+    }
+
+    fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
+        self.inner.finish(id)
+    }
+
+    fn abort(&mut self, id: BlobWriteId) {
+        self.inner.abort(id)
+    }
+
+    fn contains(&self, blob: &BlobRef) -> Result<bool, StoreError> {
+        self.inner.contains(blob)
+    }
+
+    fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        self.inner.read(blob, offset, buf)
+    }
+}
+
+/// A blob worker left at shutdown, held in a write its store does not
+/// end, is listed in health with the other threads left. The blob queued
+/// behind the one it is held in is refused by the shutdown, and is never
+/// begun.
+#[test]
+fn a_blob_worker_left_at_shutdown_is_listed_and_takes_no_other_blob() {
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let begun = Arc::new(AtomicUsize::new(0));
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.shutdown_grace = GRACE;
+            cfg.stall_after = STALL_AFTER;
+            cfg.blob_workers = 1;
+        })
+        .memory()
+        .blobs(HeldBlobs {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+            begun: begun.clone(),
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+
+    gate.shut();
+    let _held = handle.store_blob(Bytes::from_static(b"held"));
+    let start = Instant::now();
+    while gate.holding() == 0 {
+        assert!(start.elapsed() < PATIENCE, "the blob was never written");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let queued = handle.store_blob(Bytes::from_static(b"queued"));
+    assert!(!queued.is_ready(), "the blob queued was answered at once");
+
+    shut_down(runtime, &gate);
+    let health = handle.health();
+    assert_eq!(health.left_running, 1, "{health:?}");
+    assert!(
+        health
+            .blob_workers
+            .iter()
+            .any(|(worker, said)| *worker == 0 && said.contains("left running at shutdown")),
+        "the blob worker left is not listed: {health:?}"
+    );
+    assert!(!health.is_ok(), "{health:?}");
+    match queued.wait_timeout(Duration::ZERO) {
+        Ok(Err(refusal)) => assert!(
+            matches!(refusal.code, RefusalCode::ShuttingDown),
+            "{refusal:?}"
+        ),
+        Ok(Ok(_)) => panic!("a blob queued behind the worker left was stored"),
+        Err(_) => panic!("the blob queued behind the worker left was not answered by the shutdown"),
+    }
+
+    gate.open();
+    gate.wait_empty();
+    wait_left_ended(&handle);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        begun.load(Ordering::SeqCst),
+        1,
+        "the worker left began another blob once its write ended"
+    );
+}
+
+/// A write that ends is no longer listed as stalled, though the hook told
+/// of it holds the partition's thread: the stall ends with its write, not
+/// at the turn after the hook.
+#[test]
+fn a_stall_ends_with_its_write_while_a_hook_holds_the_thread() {
+    let disk = disk();
+    let gate = Arc::new(Gate::default());
+    let _opens = Opens(gate.clone());
+    let hook = Arc::new(Gate::default());
+    let _returns = Opens(hook.clone());
+    let runtime = start_hooked(
+        StuckDir::wrap(disk.dir("data"), &gate, false),
+        &hook,
+        64 << 20,
+        |_| {},
+    );
+    let handle = runtime.handle();
+    assert_eq!(deposit(&handle, "a", 1), 1);
+
+    gate.shut();
+    let began = Instant::now();
+    let call = handle.command_once("a", IdemKey(2), Command::Deposit(1));
+    wait_stalled(&handle, began);
+    // The disk answers, and the hook told of the write holds the thread.
+    hook.shut();
+    gate.open();
+    let start = Instant::now();
+    while hook.holding() == 0 {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the hook was never told of the write"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let health = handle.health();
+    assert!(
+        health.stalled.is_empty(),
+        "a write that has ended is listed as stalled: {health:?}"
+    );
+    assert!(health.is_ok(), "{health:?}");
+
+    hook.open();
+    match call.wait_timeout(PATIENCE) {
+        Ok(Outcome::Accepted {
+            reply: Balance(2), ..
+        }) => {}
+        Ok(other) => panic!("expected the deposit to be accepted, got {other:?}"),
+        Err(_) => panic!("no answer within {PATIENCE:?} once the hook returned"),
+    }
+    runtime.shutdown();
 }

@@ -244,10 +244,11 @@ mod tests {
         assert_eq!(tick(Duration::from_secs(2)), Duration::from_millis(250));
     }
 
-    /// The partition stamps each write-and-sync twice, as it begins and as
-    /// it ends, and makes no store in a turn that begins or ends none.
+    /// The partition stamps each write-and-sync once, as it begins, and
+    /// makes no store in a turn that begins none: the engine clears the
+    /// stamp as the write ends, before anything is answered.
     #[test]
-    fn a_partition_stamps_each_write_twice_and_nothing_else() {
+    fn a_partition_stamps_each_write_once_and_nothing_else() {
         let disk = SimDisk::new(1, SimClock::new(0));
         disk.set_faults(Faults {
             latency: (0, 0),
@@ -267,10 +268,11 @@ mod tests {
                 .command_once("a", IdemKey(i), Command::Deposit(1))
                 .wait();
             assert!(matches!(outcome, Outcome::Accepted { .. }), "{outcome:?}");
+            assert_eq!(part.stall.waiting(Instant::now()), None);
         }
         let made = batches() - before;
         assert!(made >= 50, "{made} batches");
-        assert_eq!(part.stall.stores() - stores, 2 * made);
+        assert_eq!(part.stall.stores() - stores, made);
         // Queries, and turns with nothing to do, store nothing.
         let stores = part.stall.stores();
         for _ in 0..50 {

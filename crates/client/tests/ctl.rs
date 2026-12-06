@@ -112,6 +112,28 @@ fn health_names_what_has_stopped_and_what_is_failing_and_exits_one() {
     );
 }
 
+/// A report as a server sends it once a shutdown has left threads running:
+/// a partition held in its write, which is stalled, a follower thread and a
+/// blob worker. The worker is given by number only.
+#[test]
+fn health_names_the_stalled_partitions_and_the_threads_left_at_shutdown() {
+    let body = r#"{"status":"stopped","partitions":2,"stopped":[{"partition":1,"reason":"left running at shutdown: its thread had not ended"}],"stalled":[{"partition":1,"waited_ms":2345}],"left_running":3,"followers":[{"partition":0,"follower":"follower thread","error":"left running at shutdown"}],"missing_blobs":0,"sweep_error":null,"blob_workers":[0,2],"scrub":{"log":[],"blobs":0},"edges":1,"udp":[],"dead_edges":[]}"#;
+    let (addr, server) = answer_once(answer("503 Service Unavailable", "application/json", body));
+    let output = zr_ctl(&["--addr", &addr, "health"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "stopped: 2 partitions\n\
+         \x20 partition 1 has stopped: left running at shutdown: its thread had not ended\n\
+         \x20 partition 1 is stalled: its write has waited 2345 ms\n\
+         \x20 partition 0, follower follower thread is failing: left running at shutdown\n\
+         \x20 blob worker 0 is out of service\n\
+         \x20 blob worker 2 is out of service\n\
+         \x20 3 threads left running at shutdown still hold the storage\n"
+    );
+}
+
 #[test]
 fn health_with_json_writes_the_report_as_it_came() {
     let body = r#"{"status":"degraded","partitions":1,"stopped":[],"followers":[{"partition":0,"follower":"f","error":"e"}]}"#;

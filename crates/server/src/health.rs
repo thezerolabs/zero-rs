@@ -329,6 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn the_threads_a_shutdown_left_running_are_counted_in_the_body() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health.left_running = 2;
+        assert!(!health.is_ok());
+        assert!(!stopped(&health, &server));
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains(",\"stalled\":[],\"left_running\":2,\"followers\":[],"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
             edges: 3,
@@ -336,7 +354,8 @@ mod tests {
         };
         assert_eq!(
             health_json(&serving(), &server),
-            "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"followers\":[],\
+            "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
+             \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
@@ -354,7 +373,8 @@ mod tests {
         let body = health_json(&serving(), &server);
         assert_eq!(
             body,
-            "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"followers\":[],\
+            "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
+             \"followers\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
