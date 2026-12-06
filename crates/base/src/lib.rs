@@ -27,7 +27,7 @@ pub mod wipe;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;
-pub use hist::Histogram;
+pub use hist::{AtomicHistogram, Histogram, Latency};
 pub use pad::CachePadded;
 pub use rng::Rng;
 pub use slab::Slab;
