@@ -540,8 +540,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             // The partitions have left. Read what they wrote last, but do
             // not hold the shutdown up for long: for the grace at most, and
             // never past the time the shutdown set before it told the
-            // followers to stop, half a second before it stops waiting for
-            // them.
+            // followers to stop, the end of its grace, a second before it
+            // stops waiting for them.
             let deadline = *deadline.get_or_insert_with(|| {
                 let own = later(now, shared.cfg.shutdown_grace);
                 shared.followers_by.get().map_or(own, |by| own.min(*by))

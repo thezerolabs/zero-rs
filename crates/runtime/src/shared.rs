@@ -514,10 +514,10 @@ pub(crate) struct Shared<A: App> {
     pub(crate) follower_errors: Mutex<Vec<(PartitionId, String, String)>>,
     /// How many follower threads there are.
     pub(crate) follower_threads: usize,
-    /// When the followers stop catching up at a shutdown: the time by which
-    /// the partitions must have ended, set before the followers are told to
-    /// stop. A follower still catching up leaves then, with half a second
-    /// left of the time the shutdown waits for it.
+    /// When the followers stop catching up at a shutdown: the end of its
+    /// grace, set before the followers are told to stop. A follower still
+    /// catching up leaves then, with the whole margin after the grace left
+    /// of the time the shutdown waits for it.
     pub(crate) followers_by: OnceLock<Instant>,
     /// The threads a shutdown left running that have not ended yet. Each
     /// takes itself off as it ends, once it has let go of the storage.

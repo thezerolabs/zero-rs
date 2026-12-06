@@ -862,7 +862,8 @@ impl<A: App> Runtime<A> {
     /// [`shutdown_grace`](RuntimeConfig::shutdown_grace) and a second from
     /// the call: the partitions' threads for the grace and half a second,
     /// and the other threads until the second is up. The followers catch up
-    /// until the partitions' half second is up, and end in the other half.
+    /// until the grace is up, and end in the second after it: a view or a
+    /// sink still behind then reads the rest at the next start.
     ///
     /// A single node returns within that bound. A replica of a group then
     /// stops its links to the others, which this bound does not hold: the
@@ -924,9 +925,10 @@ impl<A: App> Runtime<A> {
         let by = |margin: Duration| later(call, grace.saturating_add(margin));
         let (partitions_by, deadline) = (by(STOP_MARGIN / 2), by(STOP_MARGIN));
         // Before the followers are told to stop: they end their catching up
-        // when the partitions' time is up, and so have the other half of the
-        // margin to end in: one still making progress is not left.
-        let _ = self.shared.followers_by.set(partitions_by);
+        // when the grace is up, and so have the whole margin to end in: one
+        // still making progress is not left. What they had not read yet they
+        // read at the next start.
+        let _ = self.shared.followers_by.set(by(Duration::ZERO));
         self.shared.shutdown.store(true, Ordering::SeqCst);
         // A thread asleep in its log is woken by its bell, not by an unpark.
         for part in &self.shared.parts {
@@ -966,7 +968,7 @@ impl<A: App> Runtime<A> {
 /// How long past its grace a shutdown waits for the threads it stops, at
 /// most: half for a partition that has given up on its disk to answer what
 /// waited and end, and the rest for the other threads to end, the
-/// followers among them, which catch up no further than the first half.
+/// followers among them, which catch up no further than the grace.
 const STOP_MARGIN: Duration = Duration::from_secs(1);
 
 /// Joins the thread if it ends by `deadline`, and otherwise hands it back,
