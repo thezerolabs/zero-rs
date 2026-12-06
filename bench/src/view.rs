@@ -60,7 +60,10 @@
 //!   last tenth; and the time of each step of the follower (a read of up to
 //!   1,024 records, their projection and one commit) and of each commit,
 //!   the time the store holds the follower's thread, with the commits' time
-//!   in all;
+//!   in all. A step that hands over no batch the store takes is counted
+//!   apart, and so are the batches the store gives back: one that only
+//!   settles the view's writes on their way, or whose batch the store,
+//!   holding as much as it may, gives back to be handed over again;
 //! - resident memory an entry, what the process grew by while the view was
 //!   fed, divided by the entries (Linux only);
 //! - lookups of keys the view holds and of keys it lacks, spread among them,
@@ -863,12 +866,18 @@ impl LogReader for Upto {
 }
 
 /// A view store that times its commits, and the hand-overs of batches that
-/// stand for them, and passes on everything else, its reader and its
-/// writing in the background too, so that reads and writes go where they
-/// would without it.
+/// it takes, which stand for them, and passes on everything else, its
+/// reader and its writing in the background too, so that reads and writes
+/// go where they would without it.
 struct Timed {
     inner: Box<dyn ViewStore>,
     commits: Arc<Mutex<Histogram>>,
+    /// The hand-overs taken, so that the take-in knows a step that handed
+    /// over a batch from one that only settled the writes on their way.
+    taken: Arc<AtomicU64>,
+    /// The hand-overs given back, the store holding as much as it may: the
+    /// follower hands the batch over again at a later step.
+    refused: Arc<AtomicU64>,
 }
 
 impl Timed {
@@ -880,6 +889,21 @@ impl Timed {
             .unwrap_or_else(PoisonError::into_inner)
             .record(took);
     }
+
+    /// Records a hand-over that began at `start` as a commit if the store
+    /// took it, and counts it as given back if not.
+    fn handed(&self, start: Instant, submitted: Option<&Submitted>) {
+        match submitted {
+            Some(Submitted::Taken) => {
+                self.record(start);
+                self.taken.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(Submitted::Full(_)) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+    }
 }
 
 impl ViewStore for Timed {
@@ -890,7 +914,7 @@ impl ViewStore for Timed {
     fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
         let start = Instant::now();
         let done = self.inner.submit(batch, checkpoint);
-        self.record(start);
+        self.handed(start, done.as_ref().ok());
         done
     }
 
@@ -902,7 +926,7 @@ impl ViewStore for Timed {
     ) -> Result<Option<Submitted>, StoreError> {
         let start = Instant::now();
         let done = self.inner.submit_if_count(batch, checkpoint, count);
-        self.record(start);
+        self.handed(start, done.as_ref().ok().and_then(Option::as_ref));
         done
     }
 
@@ -1335,7 +1359,14 @@ struct Figures {
     /// The records of the last tenth, from the start of the step that
     /// passed nine tenths, and their time.
     last_tenth: (u64, Duration),
+    /// The steps that handed over a batch the store took, one for each.
     steps: Histogram,
+    /// The steps that handed over no batch the store took: those that only
+    /// settled the writes on their way, and those whose batch was given
+    /// back.
+    settle_steps: u64,
+    /// The hand-overs the store gave back.
+    refused: u64,
     commits: Histogram,
     resident: Option<f64>,
     hits: Histogram,
@@ -1411,9 +1442,13 @@ fn measure(options: &ViewOptions) -> Figures {
             .unwrap_or_else(|e| panic!("the view did not start at {from}: {e}"));
     }
     let commits = Arc::new(Mutex::new(Histogram::new()));
+    let taken = Arc::new(AtomicU64::new(0));
+    let refused = Arc::new(AtomicU64::new(0));
     let view = SharedView::new(Box::new(Timed {
         inner: store,
         commits: commits.clone(),
+        taken: taken.clone(),
+        refused: refused.clone(),
     }));
     let mut follower = ViewFollower::new(
         Arc::new(Feed),
@@ -1440,10 +1475,12 @@ fn measure(options: &ViewOptions) -> Figures {
     // Take-in.
     let tenth = from + (fed * 9).div_ceil(10);
     let mut steps = Histogram::new();
+    let mut settle_steps = 0;
     let mut last_tenth = None;
     let start = Instant::now();
     let mut end = start;
     loop {
+        let handed = taken.load(Ordering::Relaxed);
         let began = Instant::now();
         let at = follower.settled().0;
         let more = follower
@@ -1460,7 +1497,16 @@ fn measure(options: &ViewOptions) -> Figures {
             break;
         }
         end = Instant::now();
-        steps.record(nanos(end - began));
+        // A step is counted, and timed, as one that handed over a batch the
+        // store took. One that only settled the writes on their way, or
+        // whose batch was given back, is counted apart: the follower hands
+        // a batch over without waiting for its write, and the store gives
+        // one back while it holds as much as it may.
+        if taken.load(Ordering::Relaxed) > handed {
+            steps.record(nanos(end - began));
+        } else {
+            settle_steps += 1;
+        }
         settled.store(follower.settled().0, Ordering::Release);
         if last_tenth.is_none() && follower.settled().0 >= tenth {
             last_tenth = Some((began, at));
@@ -1492,6 +1538,7 @@ fn measure(options: &ViewOptions) -> Figures {
     let last_tenth = (records - tenth_at, end - tenth_start);
     let after = resident();
     let commits = std::mem::take(&mut *commits.lock().unwrap_or_else(PoisonError::into_inner));
+    let refused = refused.load(Ordering::Relaxed);
 
     // Lookups, of keys the view holds and of keys it lacks, in turn.
     let clock_ns = clock_cost();
@@ -1615,6 +1662,8 @@ fn measure(options: &ViewOptions) -> Figures {
         take_in,
         last_tenth,
         steps,
+        settle_steps,
+        refused,
         commits,
         resident: before
             .zip(after)
@@ -1757,11 +1806,14 @@ fn print(options: &ViewOptions, f: &Figures) {
         rate(f.last_tenth.0, f.last_tenth.1)
     );
     println!(
-        "steps: {}, each up to 1,024 records: p50 {:.1} us, p99 {:.1} us, max {:.1} us",
+        "steps: {}, each up to 1,024 records: p50 {:.1} us, p99 {:.1} us, max {:.1} us; {} more \
+         that handed over no batch taken; {} batches given back",
         f.steps.count(),
         micros(f.steps.quantile(0.5)),
         micros(f.steps.quantile(0.99)),
-        micros(f.steps.max())
+        micros(f.steps.max()),
+        f.settle_steps,
+        f.refused
     );
     println!(
         "commits: {}: p50 {:.1} us, p99 {:.1} us, max {:.1} us; {:.3} s in all, {:.0}% of take-in",
