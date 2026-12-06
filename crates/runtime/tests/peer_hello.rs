@@ -7,8 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zero_rs_runtime::{Inbound, KeyPlacement, LinkConfig, PeerLinks, TcpLinks};
+use zero_rs_runtime::{Inbound, KeyPlacement, LinkConfig, LinkRefusal, PeerLinks, TcpLinks};
+use zr_cluster::{Body, Message, Versions};
 use zr_core::RoutingSeed;
+
+/// The version of the peer protocol the links here speak.
+const AT: u16 = Versions::RELEASED.highest();
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -47,7 +51,8 @@ impl Node {
 }
 
 impl Inbound for Node {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, version: u16, message: Bytes) {
+        assert_eq!(version, AT);
         self.got().push(message);
     }
 
@@ -110,17 +115,34 @@ fn frame(message: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The hello of a node that places keys as `placement` says, as this
-/// version writes it: a length of 0, which no reader of messages takes,
-/// `zrl` and the version, 1 here, then the number of partitions, four bytes
-/// little-endian, and the seed's fingerprint, eight bytes little-endian.
-/// The node that dials writes its own; the node dialled answers one that
-/// agrees with its own placement with its own, and closes the connection
-/// otherwise.
-fn hello(placement: KeyPlacement, version: u8) -> Vec<u8> {
-    let mut out = vec![0, 0, 0, 0, b'z', b'r', b'l', version];
-    out.extend_from_slice(&placement.partitions.to_le_bytes());
-    out.extend_from_slice(&placement.fingerprint.to_le_bytes());
+/// A cluster message from replica `from`, carrying its sender at bytes 13..15.
+fn msg(from: u16, view: u64) -> Bytes {
+    let mut out = Vec::new();
+    Message::new(0, 0, from, view, Body::StartViewChange)
+        .encode_at(AT, &mut out)
+        .unwrap();
+    Bytes::from(out)
+}
+
+/// The hello of replica `from` meant for replica `to` that places keys as
+/// `placement` says, as a node-level frame of kind 1 and kind version
+/// `version` (40 bytes: 4-byte length with bit 31 set, kind, version,
+/// CRC-32C, fixed part, and field 2 carrying the 12-byte key placement).
+fn hello(from: u16, to: u16, placement: KeyPlacement, version: u8) -> Vec<u8> {
+    let versions = Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&placement.partitions.to_le_bytes());
+    rest.extend_from_slice(&placement.fingerprint.to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, version]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
     out
 }
 
@@ -145,8 +167,8 @@ fn refused_both_ways(a: KeyPlacement, b: KeyPlacement) -> (String, String) {
     let (la, na, lb, nb) = pair(a, b);
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
-        la.send(1, Bytes::from_static(b"from replica 0"));
-        lb.send(0, Bytes::from_static(b"from replica 1"));
+        la.send(1, AT, msg(0, 1));
+        lb.send(0, AT, msg(1, 1));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(na.got().len(), 0, "replica 0 took a message");
@@ -202,45 +224,52 @@ fn links_whose_nodes_have_other_numbers_of_partitions_carry_nothing_and_say_whic
 }
 
 #[test]
-fn a_connection_begins_with_a_hello_of_twenty_bytes_and_one_without_it_is_refused() {
+fn a_connection_begins_with_a_hello_with_key_placement_and_one_without_it_is_refused() {
     let placed = KeyPlacement::new(4, SEED);
     let (la, _na, lb, nb) = pair(placed, placed);
-    let ours = hello(placed, 1);
-    assert_eq!(ours.len(), 20);
+    let ours = hello(0, 1, placed, 1);
+    let reply = hello(1, 0, placed, 1);
+    assert_eq!(ours.len(), 40);
 
-    // The hello, answered with the node's own; then a message, which
-    // arrives.
+    // The hello, answered with the node's own; then a message from replica
+    // 0, which arrives.
     let mut greeted = TcpStream::connect(lb.local_addr()).unwrap();
     greeted.write_all(&ours).unwrap();
     greeted.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut answer = [0u8; 20];
+    let mut answer = [0u8; 40];
     greeted.read_exact(&mut answer).unwrap();
-    assert_eq!(answer.to_vec(), ours);
-    greeted.write_all(&frame(b"after a hello")).unwrap();
+    assert_eq!(answer.to_vec(), reply);
+    let first = msg(0, 1);
+    greeted.write_all(&frame(&first)).unwrap();
     wait_for(|| nb.got().len() == 1);
-    assert_eq!(nb.got()[0], Bytes::from_static(b"after a hello"));
+    assert_eq!(nb.got()[0], first);
 
     // A message with no hello before it, as from a node that does not
     // speak this version, and longer than a hello, so that the node reads
     // as much as one: closed, refused, and not named as a placement.
     let mut bare = TcpStream::connect(lb.local_addr()).unwrap();
-    bare.write_all(&frame(b"a message with no hello before it"))
+    bare.write_all(&frame(b"a message with no hello before it at all"))
         .unwrap();
     closed(&mut bare);
-    // A hello of another version.
-    let mut later = TcpStream::connect(lb.local_addr()).unwrap();
-    later.write_all(&hello(placed, 2)).unwrap();
-    later.write_all(&frame(b"after another hello")).unwrap();
-    closed(&mut later);
+    // A hello of kind version 0 (invalid).
+    let mut zero_ver = TcpStream::connect(lb.local_addr()).unwrap();
+    zero_ver.write_all(&hello(0, 1, placed, 0)).unwrap();
+    zero_ver.write_all(&frame(&msg(0, 2))).unwrap();
+    closed(&mut zero_ver);
     wait_for(|| lb.stats().refused == 2);
     let stats = lb.stats();
     assert_eq!((stats.refused, stats.misplaced), (2, 0), "{stats:?}");
     assert!(nb.refused().is_empty());
-    // A hello of another placement: closed with no answer, and named.
+    // A hello of another placement: answered with this node's own so the
+    // dialler knows why, then closed, and named.
     let mut misplaced = TcpStream::connect(lb.local_addr()).unwrap();
     misplaced
-        .write_all(&hello(KeyPlacement::new(4, OTHER), 1))
+        .write_all(&hello(0, 1, KeyPlacement::new(4, OTHER), 1))
         .unwrap();
+    misplaced.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 40];
+    misplaced.read_exact(&mut answer).unwrap();
+    assert_eq!(answer.to_vec(), reply);
     closed(&mut misplaced);
     wait_for(|| lb.stats().refused == 3 && !nb.refused().is_empty());
     let stats = lb.stats();
@@ -254,7 +283,7 @@ fn a_connection_begins_with_a_hello_of_twenty_bytes_and_one_without_it_is_refuse
     );
 
     // Links agree with themselves.
-    assert!(la.send(1, Bytes::from_static(b"from replica 0")));
+    assert!(la.send(1, AT, msg(0, 3)));
     wait_for(|| nb.got().len() == 2);
     la.stop();
     lb.stop();
@@ -277,7 +306,7 @@ fn dialler(placement: KeyPlacement, peer: SocketAddr) -> (TcpLinks, Arc<Node>) {
 #[track_caller]
 fn fails_to_connect(links: &TcpLinks) {
     wait_for(|| {
-        links.send(1, Bytes::from_static(b"from replica 0"));
+        links.send(1, AT, msg(0, 1));
         let stats = links.stats();
         stats.failed >= 1 || stats.connects >= 1
     });
@@ -298,29 +327,38 @@ fn a_node_makes_no_connection_to_a_peer_that_does_not_answer_its_hello_with_its_
     links.stop();
     // A node that stops while it waits for an answer stops at once.
     let (links, _node) = dialler(placed, silent.local_addr().unwrap());
-    links.send(1, Bytes::from_static(b"from replica 0"));
+    links.send(1, AT, msg(0, 1));
     std::thread::sleep(Duration::from_millis(100));
     let stopping = Instant::now();
     links.stop();
     assert!(stopping.elapsed() < Duration::from_secs(1));
 
     // A peer that answers with the hello of another placement.
+    let other = KeyPlacement::new(4, OTHER);
     let answering = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = answering.local_addr().unwrap();
     let peer = std::thread::spawn(move || {
         let (mut conn, _) = answering.accept().unwrap();
         conn.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut theirs = [0u8; 20];
+        let mut theirs = [0u8; 40];
         conn.read_exact(&mut theirs).unwrap();
-        conn.write_all(&hello(KeyPlacement::new(4, OTHER), 1))
-            .unwrap();
+        conn.write_all(&hello(1, 0, other, 1)).unwrap();
         // Holds the connection until the node closes it.
         let _ = conn.read(&mut [0u8; 1]);
         theirs
     });
     let (links, _node) = dialler(placed, at);
     fails_to_connect(&links);
+    assert!(links.refusals().iter().any(|r| {
+        r.dialled
+            && r.peer == Some(1)
+            && r.why
+                == LinkRefusal::OtherPlacement {
+                    ours: placed,
+                    theirs: other,
+                }
+    }));
     links.stop();
     // What the node wrote first was its hello.
-    assert_eq!(peer.join().unwrap().to_vec(), hello(placed, 1));
+    assert_eq!(peer.join().unwrap().to_vec(), hello(0, 1, placed, 1));
 }

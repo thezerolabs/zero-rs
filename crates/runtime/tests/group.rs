@@ -2233,6 +2233,9 @@ fn hello(cluster: u64, node: u16, to: u16, lowest: u16, highest: u16) -> Vec<u8>
     rest.extend_from_slice(&to.to_le_bytes());
     rest.extend_from_slice(&lowest.to_le_bytes());
     rest.extend_from_slice(&highest.to_le_bytes());
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&1u32.to_le_bytes());
+    rest.extend_from_slice(&GROUP_SEED.fingerprint().to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32;
     let mut out = (len | 1 << 31).to_le_bytes().to_vec();
     out.extend_from_slice(&[1, 1]);
@@ -2284,7 +2287,7 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
     };
     let tcp = Arc::new(TcpLinks::new(0, listeners.next().unwrap(), peers.clone(), cfg).unwrap());
     let _held: Vec<TcpListener> = listeners.collect();
-    let mut group = GroupConfig::new(7, 0, 3);
+    let mut group = GroupConfig::new(7, 0, 3, GROUP_SEED);
     group.new_group = true;
     group.tune = quick;
     let node = start(&disk(), group, tcp.clone(), |_| {}).unwrap();
@@ -2294,7 +2297,7 @@ fn a_message_of_a_tag_this_node_does_not_know_is_dropped_counted_and_recorded_an
     conn.set_read_timeout(Some(PATIENCE)).unwrap();
     conn.write_all(&hello(7, 1, 0, 1, 1)).unwrap();
     // The node answers with its own hello.
-    let mut answer = [0u8; 26];
+    let mut answer = [0u8; 40];
     conn.read_exact(&mut answer).unwrap();
     assert_eq!(answer[..], hello(7, 0, 1, 1, 1)[..]);
 

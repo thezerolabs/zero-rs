@@ -146,8 +146,9 @@ cannot trust its superblock takes no part until it has followed its primary
   needs what its peers released (D367, D368).
 - Replicas talk through `PeerLinks`: in memory in tests, `TcpLinks`, or
   `TlsLinks` with mutual TLS in the server (D351, D392). Over TCP and TLS
-  a link begins with a hello of 20 bytes that says how its node places
-  keys, and a link whose ends place them otherwise carries nothing.
+  a link begins with a hello each way that says the cluster, replica,
+  versions of the peer protocol, and how its node places keys; a link whose
+  ends share no version or place keys otherwise carries nothing.
 - Queries are answered through a quorum by default (D384).
 
 ## The gateway: `zero-rs-gateway`

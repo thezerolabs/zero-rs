@@ -225,6 +225,9 @@ fn link_closed(stream: &mut Dialled) -> bool {
     }
 }
 
+/// The version of the peer protocol the links here speak.
+const AT: u16 = zr_cluster::Versions::RELEASED.highest();
+
 /// Where a node's links hand what arrives.
 #[derive(Default)]
 struct Collect(Mutex<Vec<Bytes>>);
@@ -234,7 +237,7 @@ impl Collect {
         let got = self.0.lock().unwrap();
         got.iter()
             .map(|m| {
-                let m = zr_cluster::Message::decode(m).unwrap();
+                let m = zr_cluster::Message::decode_at(AT, m).unwrap();
                 (m.from, m.view)
             })
             .collect()
@@ -246,7 +249,8 @@ impl Collect {
 }
 
 impl Inbound for Collect {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, version: u16, message: Bytes) {
+        assert_eq!(version, AT);
         self.0.lock().unwrap().push(message);
     }
 }
@@ -286,25 +290,31 @@ impl Group {
 /// A message of the cluster from replica `from`, told apart by `view`.
 fn message(from: u16, view: u64) -> Bytes {
     let mut out = Vec::new();
-    zr_cluster::Message {
-        cluster_id: 7,
-        partition: 0,
-        from,
-        view,
-        body: zr_cluster::Body::StartViewChange,
-    }
-    .encode(&mut out);
+    zr_cluster::Message::new(7, 0, from, view, zr_cluster::Body::StartViewChange)
+        .encode_at(AT, &mut out)
+        .unwrap();
     Bytes::from(out)
 }
 
-/// The hello of links tried alone, which place keys as
-/// `KeyPlacement::default()` says: a length of 0, `zrl` and the version 1,
-/// then no partitions and a fingerprint of 0. A connection between
-/// replicas begins with it, after its setup, and the node answers with the
-/// same.
-const HELLO: [u8; 20] = [
-    0, 0, 0, 0, b'z', b'r', b'l', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+/// The hello of replica `from` meant for replica `to` on links tried alone
+/// (cluster 0, released versions, default key placement).
+fn hello(from: u16, to: u16) -> Vec<u8> {
+    let versions = zr_cluster::Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&0u32.to_le_bytes());
+    rest.extend_from_slice(&0u64.to_le_bytes());
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
 
 /// A message as the links put it on the wire: after its length.
 fn frame(message: &Bytes) -> Vec<u8> {
@@ -341,7 +351,7 @@ fn client(ca: &Authority, identity: TlsSettings) -> Arc<rustls::ClientConfig> {
 type Dialled = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 /// Dials the node at `at`, replica 0, as replica `says` with the TLS of
-/// `config`, and sends the [`HELLO`] and `bytes`. Returns the replica the
+/// `config`, and sends its hello and `bytes`. Returns the replica the
 /// node said it is, if it said so, and the connection, with the node's
 /// answer to the hello read from it if the node gave one.
 fn dial(
@@ -356,7 +366,7 @@ fn dial(
     let conn = rustls::ClientConnection::new(config, name).unwrap();
     let mut stream = rustls::StreamOwned::new(conn, tcp);
     let mut out = says.to_le_bytes().to_vec();
-    out.extend_from_slice(&HELLO);
+    out.extend_from_slice(&hello(says, 0));
     out.extend_from_slice(bytes);
     let _ = stream.write_all(&out).and_then(|()| stream.flush());
     let mut said = [0u8; 2];
@@ -364,9 +374,9 @@ fn dial(
         .read_exact(&mut said)
         .ok()
         .map(|()| u16::from_le_bytes(said));
-    let mut answer = [0u8; 20];
+    let mut answer = [0u8; 40];
     if said.is_some() && stream.read_exact(&mut answer).is_ok() {
-        assert_eq!(answer, HELLO);
+        assert_eq!(answer[..], hello(0, says)[..]);
     }
     (said, stream)
 }
@@ -379,7 +389,7 @@ fn send_until(links: &TlsLinks, from: u16, to: u16, done: impl Fn() -> bool) {
     while !done() {
         assert!(Instant::now() < deadline, "timed out: {:?}", links.stats());
         view += 1;
-        links.send(to, message(from, view));
+        links.send(to, AT, message(from, view));
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -447,7 +457,7 @@ fn a_peer_whose_certificate_is_on_the_revocation_list_is_refused_both_ways() {
     assert_eq!(l1.stats().received, 0);
     // Replica 2, whose certificate is not on the list, is.
     let (_l2, c2) = group.node(2, ca.peer(2, ca.identity(2, 13), Vec::new()));
-    assert!(l0.send(2, message(0, 1)));
+    assert!(l0.send(2, AT, message(0, 1)));
     wait_for(|| c2.count() == 1);
 }
 
@@ -464,7 +474,7 @@ fn a_certificate_that_a_reload_puts_on_the_list_is_refused_at_the_next_handshake
     let (_l2, c2) = group.node(2, ca.peer(2, ca.identity(2, 13), vec![ca.crl(&[99])]));
     let runtime = runtime();
     let server = server(&runtime, &tls);
-    assert!(l0.send(2, message(0, 1)));
+    assert!(l0.send(2, AT, message(0, 1)));
     wait_for(|| c2.count() == 1);
     assert_eq!(l0.stats().connects, 1);
 
@@ -755,8 +765,8 @@ fn after_a_reload_new_links_carry_the_new_certificate_and_an_open_link_keeps_run
     let (l1, c1) = group.node(1, ca.peer(1, ca.identity(1, 30), Vec::new()));
     let runtime = runtime();
     let server = server(&runtime, &tls);
-    assert!(l0.send(1, message(0, 1)));
-    assert!(l1.send(0, message(1, 1)));
+    assert!(l0.send(1, AT, message(0, 1)));
+    assert!(l1.send(0, AT, message(1, 1)));
     wait_for(|| c0.count() == 1 && c1.count() == 1);
 
     assert!(
@@ -765,8 +775,8 @@ fn after_a_reload_new_links_carry_the_new_certificate_and_an_open_link_keeps_run
             .unwrap()
     );
     // The links already made go on, with no new connection.
-    assert!(l0.send(1, message(0, 2)));
-    assert!(l1.send(0, message(1, 2)));
+    assert!(l0.send(1, AT, message(0, 2)));
+    assert!(l1.send(0, AT, message(1, 2)));
     wait_for(|| c0.count() == 2 && c1.count() == 2);
     assert_eq!((l0.stats().connects, l1.stats().connects), (1, 1));
 
@@ -800,7 +810,7 @@ fn after_a_reload_new_links_carry_the_new_certificate_and_an_open_link_keeps_run
         .with_single_cert(identity.cert_chain, identity.key)
         .unwrap();
     config.alpn_protocols = vec![b"zr-peer".to_vec()];
-    assert!(l0.send(2, message(0, 1)));
+    assert!(l0.send(2, AT, message(0, 1)));
     let (tcp, _) = listener2.accept().unwrap();
     tcp.set_read_timeout(Some(PATIENCE)).unwrap();
     let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();

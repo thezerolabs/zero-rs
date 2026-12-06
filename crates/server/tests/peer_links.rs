@@ -291,6 +291,9 @@ fn hello(from: u16) -> Vec<u8> {
     rest.extend_from_slice(&1u16.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&0u32.to_le_bytes());
+    rest.extend_from_slice(&0u64.to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, 1]);
@@ -330,7 +333,7 @@ fn intrude(
     if said.is_some() {
         // The node's hello, which it answers a hello with, once it has
         // taken the replica the certificate proved.
-        let mut answer = [0u8; 26];
+        let mut answer = [0u8; 40];
         let _ = stream.read_exact(&mut answer);
     }
     (said, stream)
@@ -1361,8 +1364,8 @@ impl Placed {
 }
 
 impl Inbound for Placed {
-    fn deliver(&self, message: Bytes) {
-        self.got.deliver(message);
+    fn deliver(&self, version: u16, message: Bytes) {
+        self.got.deliver(version, message);
     }
 
     fn placement(&self) -> KeyPlacement {
@@ -1403,8 +1406,8 @@ fn tls_links_whose_nodes_place_keys_otherwise_carry_nothing_and_say_which() {
         // Long enough for each to dial the other a few times.
         let until = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < until {
-            la.send(1, message(0, 1));
-            lb.send(0, message(1, 1));
+            la.send(1, AT, message(0, 1));
+            lb.send(0, AT, message(1, 1));
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(na.got.count(), 0, "replica 0 took a message");

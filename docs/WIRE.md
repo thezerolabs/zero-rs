@@ -715,7 +715,7 @@ Every connection between nodes opens with a hello: a frame of the node of
 kind 1, which each end sends once.
 
 ```
-u32  length, with bit 31 set: 22 with no field
+u32  length, with bit 31 set: 22 with no field, 36 with key placement
 u8   kind = 1
 u8   version of the kind = 1
 u32  CRC-32C of everything after it
@@ -734,8 +734,12 @@ carry, and a node whose links are set to name another does not start.
 The bytes from the cluster id to the highest version are the fixed part,
 which no later version of the kind changes: a later version only adds
 fields, and a reader reads the fixed part whatever the version of the kind.
-A reader skips a field whose id it does not know. No field is defined yet;
-id 1 is kept for the address a node says it listens at.
+A reader skips a field whose id it does not know. Id 1 is kept for the
+address a node says it listens at. Id 2 (length 12) carries how the node
+places keys: the number of partitions (`u32`, little-endian) and the
+fingerprint of the routing seed (`u64`, little-endian). A repeated field 2,
+or one whose length is not 12, is refused as no hello; when field 2 is
+absent, both numbers default to 0.
 
 1. The node that dials makes the connection. Over TLS, the handshake and the
    proof of each end's replica number come first. It sends its hello, and
@@ -744,24 +748,24 @@ id 1 is kept for the address a node says it listens at.
    at most 1024 bytes closes the connection: a hello and its fields fit in
    that, and a node holds no more for a connection that has not yet said
    who it is. So do a hello of another kind, one of version 0 of the kind,
-   one whose CRC does not match, one whose fields do not fill it, one whose
-   range holds no version (a lowest of 0, or a lowest above the highest),
-   and a hello that has not come whole within the setup time, 2 seconds
-   from the connection, over TLS as over plain TCP, however its bytes are
-   spaced.
+   one whose CRC does not match, one whose fields do not fill it, one with
+   a repeated or mis-sized field 2, one whose range holds no version (a
+   lowest of 0, or a lowest above the highest), and a hello that has not
+   come whole within the setup time, 2 seconds from the connection, over
+   TLS as over plain TCP, however its bytes are spaced.
 3. The node that accepts checks the cluster, that the hello is meant for
-   it, and the node. A hello meant for another node is refused before the
-   connection counts as that peer's, so a node with a wrong list of peers
-   cannot take the place of a live connection. Over TLS the node must be
-   the replica its certificate proved. Over plain TCP a node number that is
-   a replica of the group is the sender each message on the connection must
-   then name (rule 2 of section 11.4). It answers with its own hello, meant
-   for the node that dialled, whether it takes the connection or not, so
-   that the other end can tell why, and closes the connection if it does
-   not take it.
+   it, the node, and how the peer places keys. A hello meant for another
+   node is refused before the connection counts as that peer's, so a node
+   with a wrong list of peers cannot take the place of a live connection.
+   Over TLS the node must be the replica its certificate proved. Over plain
+   TCP a node number that is a replica of the group is the sender each
+   message on the connection must then name (rule 2 of section 11.4). It
+   answers with its own hello, meant for the node that dialled, whether it
+   takes the connection or not, so that the other end can tell why, and
+   closes the connection if it does not take it.
 4. The node that dialled checks the answer: the cluster, that it is meant
-   for it, that the node is the one it dialled, and the version (section
-   11.3).
+   for it, that the node is the one it dialled, how the peer places keys,
+   and the version (section 11.3).
 5. From then on, frames go one way, from the node that dialled. A frame of
    the node of a kind the reader does not know, a second hello among them,
    is skipped by its length and counted, as is a frame of length 0.

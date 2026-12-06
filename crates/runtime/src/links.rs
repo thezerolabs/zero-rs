@@ -16,19 +16,6 @@
 //! them, they are plain TCP, the choice for a network the group trusts
 //! (D351).
 //!
-//! Each connection then begins with a hello from the node that dialled:
-//! how it places keys, its number of partitions and the fingerprint of its
-//! routing seed ([`KeyPlacement`], from [`Inbound::placement`]). The node
-//! dialled answers a hello that places keys as it does with its own, and
-//! closes the connection otherwise, counting it in
-//! [`LinkStats::misplaced`] and naming the peer to the node
-//! ([`Inbound::peer_refused`]); the node that dialled sends nothing until
-//! that answer has come. Two replicas that placed keys otherwise would hold
-//! a key in different partitions, so they never exchange a message. A
-//! hello is no proof: over plain TCP whoever can reach the port can send
-//! any, so it guards against a replica started with the wrong settings, not
-//! against an impostor.
-//!
 //! Nothing a link holds grows without limit. Each peer has a queue of a set
 //! number of messages, and a message that finds it full is dropped, as a
 //! network may drop it: the protocol sends again what matters. A peer that
@@ -38,31 +25,41 @@
 //! Every connection between two nodes opens with a hello, each way: the
 //! node that dials sends its own, and the node that takes the connection
 //! answers with its own once it has read it. A hello says the cluster, the
-//! node, the replica it is meant for, and the lowest and highest versions
-//! of the peer protocol, the messages replicas send each other, that the
-//! node speaks ([`LinkConfig::versions`]). A link speaks the highest
-//! version both its nodes speak, which each end works out alone from the
-//! two hellos, and its messages are encoded at that version
+//! node, the replica it is meant for, the lowest and highest versions of
+//! the peer protocol, the messages replicas send each other, that the node
+//! speaks ([`LinkConfig::versions`]), and how it places keys, its number
+//! of partitions and the fingerprint of its routing seed
+//! ([`KeyPlacement`], from [`Inbound::placement`]). A link speaks the
+//! highest version both its nodes speak, which each end works out alone
+//! from the two hellos, and its messages are encoded at that version
 //! ([`PeerLinks::versions`]). A link whose nodes speak no version in
-//! common, are of other clusters, or that reached another node than the
-//! one dialled, is refused at both ends, counted, and recorded with why
-//! ([`TcpLinks::refusals`]): a node that takes a connection whose hello is
-//! meant for another replica refuses it before the connection proves
-//! anything there, so that a dialler with a wrong list of peers cannot
-//! take the place of a live connection. On the wire a hello is a frame of
-//! the node, not a message of a partition, as bit 31 of its length says:
-//! the length, then its kind (1, a hello) and the version of the kind (1),
-//! the CRC-32C of what follows, the cluster (eight bytes), the node (two),
-//! the replica it is meant for (two), and the lowest and highest versions
-//! (two each), every number little-endian, then fields of an identifier, a
-//! length and a value, which a node that does not know them skips; 26
-//! bytes with no field. Before its hello, a connection that sends anything
-//! but a frame of the node of at most 1024 bytes is refused, so that a
-//! hello has room for the fields later releases add and a connection that
-//! has proved nothing makes a node hold no more than that. A frame of
-//! length 0 and a frame of the node of a kind this node does not know are
-//! skipped after it: a newer node may send either, and an older one does
-//! without them.
+//! common, are of other clusters, place keys otherwise, or that reached
+//! another node than the one dialled, is refused at both ends, counted,
+//! and recorded with why ([`TcpLinks::refusals`]): a node that takes a
+//! connection whose hello is meant for another replica refuses it before
+//! the connection proves anything there, so that a dialler with a wrong
+//! list of peers cannot take the place of a live connection; one that
+//! places keys otherwise is also counted in [`LinkStats::misplaced`] and
+//! named to the node ([`Inbound::peer_refused`]). Two replicas that placed
+//! keys otherwise would hold a key in different partitions, so they never
+//! exchange a message. A hello is no proof: over plain TCP whoever can
+//! reach the port can send any, so it guards against a replica started
+//! with the wrong settings, not against an impostor. On the wire a hello
+//! is a frame of the node, not a message of a partition, as bit 31 of its
+//! length says: the length, then its kind (1, a hello) and the version of
+//! the kind (1), the CRC-32C of what follows, the cluster (eight bytes),
+//! the node (two), the replica it is meant for (two), and the lowest and
+//! highest versions (two each), every number little-endian, then fields of
+//! an identifier, a length and a value, which a node that does not know
+//! them skips; field 2 carries the key placement (12 bytes: partition
+//! count, four bytes, and routing seed fingerprint, eight), 40 bytes in
+//! all (26 with no field). Before its hello, a connection that sends
+//! anything but a frame of the node of at most 1024 bytes is refused, so
+//! that a hello has room for the fields later releases add and a
+//! connection that has proved nothing makes a node hold no more than that.
+//! A frame of length 0 and a frame of the node of a kind this node does
+//! not know are skipped after it: a newer node may send either, and an
+//! older one does without them.
 //!
 //! The connections a node takes from its peers are bounded too, and a
 //! connection that has not yet proved which replica it is holds less than
@@ -503,8 +500,8 @@ pub struct LinkStats {
     /// Of [`refused`](Self::refused), the connections whose peer places
     /// keys otherwise than this node: its hello names another number of
     /// partitions, or another routing seed. Each is named to the node
-    /// ([`Inbound::peer_refused`]), and the peer's link to this node fails
-    /// for want of an answer.
+    /// ([`Inbound::peer_refused`]) and recorded in [`TcpLinks::refusals`]
+    /// at both ends.
     pub misplaced: u64,
     /// Connections from a peer's address taken into the slots kept for the
     /// group's replicas ([`LinkConfig::reserved_for_proven`]), because the
@@ -570,6 +567,14 @@ pub enum LinkRefusal {
         /// over a security, the one the peer's hello names.
         said: u16,
     },
+    /// The peer places keys otherwise than this node: another number of
+    /// partitions, or another routing seed.
+    OtherPlacement {
+        /// How this node places keys.
+        ours: KeyPlacement,
+        /// How the peer places keys.
+        theirs: KeyPlacement,
+    },
     /// The peer did not open with a hello, or sent one that is not whole
     /// and sound: a node of a release before hellos, or no node at all.
     NoHello,
@@ -606,6 +611,15 @@ impl fmt::Display for LinkRefusal {
             LinkRefusal::OtherNode { expected, said } => write!(
                 f,
                 "the link found replica {said} where it expected replica {expected}"
+            ),
+            LinkRefusal::OtherPlacement { ours, theirs } => write!(
+                f,
+                "the peer places keys over {} partitions with {}, and this node over {} \
+                 partitions with {}",
+                theirs.partitions,
+                seed_name(theirs.fingerprint),
+                ours.partitions,
+                seed_name(ours.fingerprint),
             ),
             LinkRefusal::NoHello => f.write_str("the peer did not open with a hello"),
             LinkRefusal::NoAnswer(Unanswered::Late) => {
@@ -663,8 +677,17 @@ const NODE_HEAD: usize = 6;
 /// The bytes of a hello's fixed part: the cluster, the node, the replica it
 /// is meant for, and the lowest and highest versions.
 const HELLO_FIXED: usize = 16;
-/// A hello with no field, its length included.
-const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED;
+/// The identifier of the hello field that carries how the node places keys
+/// (id 1 is kept for the address a node says it listens at).
+const FIELD_PLACEMENT: u8 = 2;
+/// The bytes of a key placement field's value: the number of partitions
+/// (four bytes) and the routing seed's fingerprint (eight), little-endian.
+const PLACEMENT_LEN: usize = 12;
+/// The bytes of a key placement field in a hello, identifier and length
+/// included.
+const HELLO_PLACEMENT: usize = 2 + PLACEMENT_LEN;
+/// A hello with its key placement field, its length included.
+const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
 
 /// What a node says first on each connection to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,13 +698,16 @@ struct Hello {
     /// answer, the one that dialled.
     to: u16,
     versions: Versions,
+    /// How the node places keys on its partitions (field 2; defaults to
+    /// [`KeyPlacement::default`] when omitted).
+    placement: KeyPlacement,
 }
 
 impl Hello {
-    /// The hello on the wire, with no field.
+    /// The hello on the wire, with its key placement field.
     fn bytes(&self) -> [u8; HELLO_BYTES] {
         let mut out = [0u8; HELLO_BYTES];
-        let len = (NODE_HEAD + HELLO_FIXED) as u32 | NODE_FRAME;
+        let len = (NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT) as u32 | NODE_FRAME;
         out[..4].copy_from_slice(&len.to_le_bytes());
         out[4] = HELLO;
         out[5] = HELLO_VERSION;
@@ -690,23 +716,43 @@ impl Hello {
         out[20..22].copy_from_slice(&self.to.to_le_bytes());
         out[22..24].copy_from_slice(&self.versions.lowest().to_le_bytes());
         out[24..26].copy_from_slice(&self.versions.highest().to_le_bytes());
+        out[26] = FIELD_PLACEMENT;
+        out[27] = PLACEMENT_LEN as u8;
+        out[28..32].copy_from_slice(&self.placement.partitions.to_le_bytes());
+        out[32..40].copy_from_slice(&self.placement.fingerprint.to_le_bytes());
         let crc = zr_base::crc32c(&out[4 + NODE_HEAD..]);
         out[6..10].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
     /// Reads a hello from what follows the length of a frame of the node.
-    /// None if it is not one: another kind, a CRC that does not match, a
-    /// fixed part cut short, a range of no versions, or fields that do not
-    /// fill the frame. Fields are skipped, since none is known yet.
+    /// None if it is not one: another kind, version 0 of the kind, a CRC
+    /// that does not match, a fixed part cut short, a range of no versions,
+    /// a placement field of the wrong length or repeated, or fields that do
+    /// not fill the frame. Unknown fields are skipped.
     fn read(frame: &[u8]) -> Option<Hello> {
         let (head, rest) = frame.split_at_checked(NODE_HEAD)?;
         if head[0] != HELLO || head[1] == 0 || zr_base::crc32c(rest).to_le_bytes() != head[2..] {
             return None;
         }
         let (fixed, mut fields) = rest.split_at_checked(HELLO_FIXED)?;
-        while let [_, len, more @ ..] = fields {
-            fields = more.get(usize::from(*len)..)?;
+        let mut placement = None;
+        while let [id, len, more @ ..] = fields {
+            let (value, tail) = more.split_at_checked(usize::from(*len))?;
+            if *id == FIELD_PLACEMENT {
+                if placement.is_some() || value.len() != PLACEMENT_LEN {
+                    return None;
+                }
+                let mut partitions = [0u8; 4];
+                partitions.copy_from_slice(&value[..4]);
+                let mut fingerprint = [0u8; 8];
+                fingerprint.copy_from_slice(&value[4..]);
+                placement = Some(KeyPlacement {
+                    partitions: u32::from_le_bytes(partitions),
+                    fingerprint: u64::from_le_bytes(fingerprint),
+                });
+            }
+            fields = tail;
         }
         if !fields.is_empty() {
             return None;
@@ -719,6 +765,7 @@ impl Hello {
             node: u16_at(8),
             to: u16_at(10),
             versions: Versions::new(u16_at(12), u16_at(14))?,
+            placement: placement.unwrap_or_default(),
         })
     }
 }
@@ -1125,6 +1172,7 @@ impl Node {
             node: self.me,
             to,
             versions: self.cfg.versions,
+            placement: self.placement,
         }
     }
 
@@ -1152,6 +1200,12 @@ impl Node {
             return Err(LinkRefusal::OtherNode {
                 expected,
                 said: theirs.node,
+            });
+        }
+        if theirs.placement != self.placement {
+            return Err(LinkRefusal::OtherPlacement {
+                ours: self.placement,
+                theirs: theirs.placement,
             });
         }
         self.cfg
@@ -1539,6 +1593,10 @@ fn take(state: &State, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut s
     let version = match (verdict, answered) {
         (Err(why), _) => {
             state.refused.fetch_add(1, Ordering::Relaxed);
+            if let LinkRefusal::OtherPlacement { ours, theirs } = why {
+                state.misplaced.fetch_add(1, Ordering::Relaxed);
+                inbound.peer_refused(refusal(proved, slot.from, theirs, ours));
+            }
             state.refuse(Some(proved.unwrap_or(hello.node)), slot.from, false, why);
             return;
         }
@@ -2376,13 +2434,15 @@ mod tests {
     }
 
     /// The hello of replica `node` of cluster `cluster_id` meant for replica
-    /// `to`, speaking the versions a node speaks unless told otherwise.
+    /// `to`, speaking the versions a node speaks unless told otherwise, with
+    /// the default placement.
     fn hello(cluster_id: u64, node: u16, to: u16) -> Hello {
         Hello {
             cluster_id,
             node,
             to,
             versions: Versions::RELEASED,
+            placement: KeyPlacement::default(),
         }
     }
 
@@ -2397,21 +2457,39 @@ mod tests {
             node: 3,
             to: 4,
             versions: Versions::new(1, 2).unwrap(),
+            placement: KeyPlacement {
+                partitions: 0x090a_0b0c,
+                fingerprint: 0x1112_1314_1516_1718,
+            },
         };
         let bytes = said.bytes();
-        // Its length, 22, with bit 31 set; kind 1, version 1 of the kind;
+        // Its length, 36, with bit 31 set; kind 1, version 1 of the kind;
         // the CRC-32C of the rest; the cluster, the node, the replica it is
-        // meant for, the lowest and the highest version.
+        // meant for, the lowest and the highest version; then field 2,
+        // length 12, the partition count and routing seed fingerprint.
         let crc = zr_base::crc32c(&bytes[10..]).to_le_bytes();
         assert_eq!(
             hex(&bytes),
             format!(
-                "16000080 0101 {} 0807060504030201 0300 0400 0100 0200",
+                "24000080 0101 {} 0807060504030201 0300 0400 0100 0200 020c 0c0b0a09 \
+                 1817161514131211",
                 hex(&crc)
             )
             .replace(' ', "")
         );
         assert_eq!(Hello::read(&bytes[4..]), Some(said));
+
+        // A bare hello with no field reads back the default placement.
+        let mut bare = bytes[4..4 + NODE_HEAD + HELLO_FIXED].to_vec();
+        let bare_crc = zr_base::crc32c(&bare[NODE_HEAD..]).to_le_bytes();
+        bare[2..6].copy_from_slice(&bare_crc);
+        assert_eq!(
+            Hello::read(&bare),
+            Some(Hello {
+                placement: KeyPlacement::default(),
+                ..said
+            })
+        );
 
         // Fields it does not know are skipped, if they fill the frame; the
         // CRC covers them.
@@ -2425,10 +2503,23 @@ mod tests {
         assert_eq!(Hello::read(&with(&[1, 2, 0xaa, 0xbb, 9, 0])), Some(said));
         assert_eq!(Hello::read(&with(&[1, 3, 0xaa, 0xbb])), None);
         assert_eq!(Hello::read(&with(&[1])), None);
-        // A later version of the kind is read by its fixed part.
+        // A repeated placement field, or one of another length, is no hello.
+        assert_eq!(Hello::read(&with(&[FIELD_PLACEMENT, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
+        let with_bare = |fields: &[u8]| {
+            let mut frame = bare.clone();
+            frame.extend_from_slice(fields);
+            let crc = zr_base::crc32c(&frame[NODE_HEAD..]).to_le_bytes();
+            frame[2..6].copy_from_slice(&crc);
+            frame
+        };
+        assert_eq!(Hello::read(&with_bare(&[FIELD_PLACEMENT, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
+        assert_eq!(Hello::read(&with_bare(&[FIELD_PLACEMENT, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
+        // A later version of the kind is read by its fixed part; version 0 is refused.
         let mut later = with(&[]);
         later[1] = 2;
         assert_eq!(Hello::read(&later), Some(said));
+        later[1] = 0;
+        assert_eq!(Hello::read(&later), None);
 
         // Another kind, a CRC that does not match, a fixed part cut short,
         // or a range of no versions is no hello.

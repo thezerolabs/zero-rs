@@ -62,6 +62,10 @@ fn hello(from: u16, to: u16) -> Vec<u8> {
     rest.extend_from_slice(&to.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
+    // Field 2: default key placement (0 partitions, fingerprint 0).
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&0u32.to_le_bytes());
+    rest.extend_from_slice(&0u64.to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, 1]);
@@ -78,7 +82,7 @@ fn said_hello(links: &TcpLinks, from: u16) -> TcpStream {
     let mut conn = TcpStream::connect(links.local_addr()).unwrap();
     conn.write_all(&hello(from, 1)).unwrap();
     conn.set_read_timeout(Some(PATIENCE)).unwrap();
-    let mut answer = [0u8; 26];
+    let mut answer = [0u8; 40];
     conn.read_exact(&mut answer).unwrap();
     assert_eq!(answer[..], hello(1, from)[..]);
     conn

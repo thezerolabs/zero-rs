@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zero_rs_runtime::{DirStorage, GroupConfig, LinkConfig, Runtime, TcpLinks};
+use zr_core::RoutingSeed;
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::Ledger;
 
@@ -40,7 +41,7 @@ fn start(
     let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
     let mut listeners = listeners.into_iter();
     let links = Arc::new(TcpLinks::new(0, listeners.next().unwrap(), peers.clone(), cfg).unwrap());
-    let mut group = GroupConfig::new(CLUSTER, 0, 3);
+    let mut group = GroupConfig::new(CLUSTER, 0, 3, RoutingSeed::NONE);
     group.new_group = true;
     let node = Runtime::builder(Ledger)
         .partitions(1)
@@ -63,6 +64,9 @@ fn hello(cluster_id: u64) -> Vec<u8> {
     rest.extend_from_slice(&0u16.to_le_bytes());
     rest.extend_from_slice(&versions.lowest().to_le_bytes());
     rest.extend_from_slice(&versions.highest().to_le_bytes());
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&1u32.to_le_bytes());
+    rest.extend_from_slice(&RoutingSeed::NONE.fingerprint().to_le_bytes());
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, 1]);
