@@ -101,6 +101,13 @@ pub(crate) struct EdgeCounts {
     /// Connections it closed because a reload brought client roots or
     /// lists that no longer pass their client's certificate.
     pub(crate) closed_untrusted: u64,
+    /// Fixed-size buffer pool blocks currently borrowed on this edge.
+    pub(crate) pool_blocks_in_use: u64,
+    /// Peak buffer pool blocks borrowed simultaneously on this edge.
+    pub(crate) pool_blocks_peak: u64,
+    /// Times this edge deferred reading a readable TCP socket because its
+    /// buffer pool had no free block.
+    pub(crate) pool_read_pauses: u64,
     /// Whether its thread has died. An edge at work never sets it: its
     /// thread does, with [`EdgeBlock::died`], once the edge is over.
     pub(crate) dead: bool,
@@ -163,6 +170,9 @@ impl EdgeCounts {
             accept_errors: self.accept_errors,
             steering_dropped: self.steering_dropped,
             closed_untrusted: self.closed_untrusted,
+            pool_blocks_in_use: self.pool_blocks_in_use,
+            pool_blocks_peak: self.pool_blocks_peak,
+            pool_read_pauses: self.pool_read_pauses,
             latency: self.latency,
         }
     }
@@ -188,6 +198,9 @@ pub(crate) struct EdgeBlock {
     accept_errors: AtomicU64,
     steering_dropped: AtomicU64,
     closed_untrusted: AtomicU64,
+    pool_blocks_in_use: AtomicU64,
+    pool_blocks_peak: AtomicU64,
+    pool_read_pauses: AtomicU64,
     dead: AtomicBool,
     latency: AtomicHistogram,
 }
@@ -232,6 +245,9 @@ impl EdgeBlock {
             accept_errors,
             steering_dropped,
             closed_untrusted,
+            pool_blocks_in_use,
+            pool_blocks_peak,
+            pool_read_pauses,
             dead,
             latency: _,
         } = counts;
@@ -256,6 +272,9 @@ impl EdgeBlock {
         self.accept_errors.store(*accept_errors, relaxed);
         self.steering_dropped.store(*steering_dropped, relaxed);
         self.closed_untrusted.store(*closed_untrusted, relaxed);
+        self.pool_blocks_in_use.store(*pool_blocks_in_use, relaxed);
+        self.pool_blocks_peak.store(*pool_blocks_peak, relaxed);
+        self.pool_read_pauses.store(*pool_read_pauses, relaxed);
         self.dead.store(*dead, relaxed);
     }
 
@@ -268,6 +287,7 @@ impl EdgeBlock {
         for open in &self.open {
             open.store(0, relaxed);
         }
+        self.pool_blocks_in_use.store(0, relaxed);
         self.dead.store(true, relaxed);
     }
 
@@ -306,6 +326,9 @@ impl EdgeBlock {
             accept_errors: self.accept_errors.load(relaxed),
             steering_dropped: self.steering_dropped.load(relaxed),
             closed_untrusted: self.closed_untrusted.load(relaxed),
+            pool_blocks_in_use: self.pool_blocks_in_use.load(relaxed),
+            pool_blocks_peak: self.pool_blocks_peak.load(relaxed),
+            pool_read_pauses: self.pool_read_pauses.load(relaxed),
             dead: self.dead.load(relaxed),
             latency,
         }
@@ -383,6 +406,23 @@ pub struct EdgeStats {
     /// connection is closed as the handshake would now refuse it: a reload
     /// that revokes a certificate ends what it already let in.
     pub closed_untrusted: u64,
+    /// Fixed-size blocks currently borrowed from this edge's
+    /// [`ServerConfig::buffer_pool`], or `0` when all connections are idle or
+    /// pooling is disabled. Reset to `0` if the edge dies.
+    ///
+    /// [`ServerConfig::buffer_pool`]: crate::ServerConfig::buffer_pool
+    pub pool_blocks_in_use: u64,
+    /// Peak number of blocks borrowed simultaneously from this edge's
+    /// [`ServerConfig::buffer_pool`] since the server started.
+    ///
+    /// [`ServerConfig::buffer_pool`]: crate::ServerConfig::buffer_pool
+    pub pool_blocks_peak: u64,
+    /// Times this edge deferred reading a readable TCP socket because its
+    /// [`ServerConfig::buffer_pool`] had no free block, since the server
+    /// started.
+    ///
+    /// [`ServerConfig::buffer_pool`]: crate::ServerConfig::buffer_pool
+    pub pool_read_pauses: u64,
     /// Summary of request latencies in nanoseconds on this edge, from each
     /// request's first byte read to its answer's last byte written.
     pub latency: Latency,
@@ -442,6 +482,9 @@ mod tests {
             accept_errors: 33,
             steering_dropped: 34,
             closed_untrusted: 35,
+            pool_blocks_in_use: 36,
+            pool_blocks_peak: 37,
+            pool_read_pauses: 38,
             dead: false,
             latency: Latency::default(),
         };
@@ -490,9 +533,12 @@ mod tests {
                 stats.closed_at_limit,
                 stats.accept_errors,
                 stats.steering_dropped,
-                stats.closed_untrusted
+                stats.closed_untrusted,
+                stats.pool_blocks_in_use,
+                stats.pool_blocks_peak,
+                stats.pool_read_pauses,
             ),
-            (32, 33, 34, 35)
+            (32, 33, 34, 35, 36, 37, 38)
         );
     }
 
@@ -530,6 +576,9 @@ mod tests {
             accept_errors: 33,
             steering_dropped: 34,
             closed_untrusted: 35,
+            pool_blocks_in_use: 36,
+            pool_blocks_peak: 37,
+            pool_read_pauses: 38,
             dead: false,
             latency: Latency::default(),
         };
@@ -545,6 +594,7 @@ mod tests {
             EdgeCounts {
                 connections: 0,
                 open: [0; LABELS],
+                pool_blocks_in_use: 0,
                 dead: true,
                 latency: recorded,
                 ..counts
@@ -561,9 +611,12 @@ mod tests {
                 stats.closed_at_limit,
                 stats.accept_errors,
                 stats.steering_dropped,
-                stats.closed_untrusted
+                stats.closed_untrusted,
+                stats.pool_blocks_in_use,
+                stats.pool_blocks_peak,
+                stats.pool_read_pauses,
             ),
-            (32, 33, 34, 35)
+            (32, 33, 34, 35, 0, 37, 38)
         );
     }
 }

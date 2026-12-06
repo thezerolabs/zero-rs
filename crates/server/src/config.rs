@@ -14,7 +14,9 @@ use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
-use zr_transport::{CertTable, ClientAuth, ClientCerts, Crls, LinkLimits, QuicConfig};
+use zr_transport::{
+    BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, LinkLimits, MAX_BLOCKS, QuicConfig,
+};
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
 
@@ -688,6 +690,25 @@ pub struct ServerConfig {
     pub limits: Limits,
     /// Buffer limits of each TCP connection.
     pub link: LinkLimits,
+    /// Per-edge byte bound for the fixed-size TCP buffer block pool, or `0`
+    /// (the default) to disable pooling and use per-connection buffers that
+    /// release capacity above 1 KiB when emptied.
+    ///
+    /// When non-zero, each edge thread owns one lock-free pool of
+    /// [`ServerConfig::BUFFER_BLOCK_SIZE`]-byte (16 KiB) blocks sized by
+    /// rounding `buffer_pool` down to whole blocks. The pool's full byte
+    /// capacity (`blocks * BUFFER_BLOCK_SIZE`) is charged to
+    /// [`ServerConfig::memory_budget`] as a whole when the server starts, and
+    /// returned when the edge stops. Idle TCP connections hold zero blocks.
+    /// While an edge's pool has no free block, the edge stops reading from
+    /// further TCP sockets and continues flushing outbound buffers until
+    /// blocks return, then resumes deferred readable sockets in arrival order.
+    ///
+    /// A non-zero value below [`ServerConfig::BUFFER_BLOCK_SIZE`], above the
+    /// maximum block count, or whose sum across [`ServerConfig::edges`]
+    /// exceeds [`ServerConfig::memory_budget`] is rejected when the server
+    /// starts.
+    pub buffer_pool: usize,
     /// The most connections one edge thread holds: TCP connections and the
     /// HTTP/3 connections it serves, handshakes included, counted together.
     /// Past it, a new TCP connection is closed as soon as it is accepted and
@@ -930,6 +951,15 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// The fixed size of one block in [`ServerConfig::buffer_pool`]: 16 KiB.
+    pub const BUFFER_BLOCK_SIZE: usize = BLOCK_SIZE;
+
+    /// Exact byte capacity allocated for one edge's buffer pool after rounding
+    /// [`ServerConfig::buffer_pool`] down to whole blocks.
+    pub(crate) fn pool_bytes(&self) -> usize {
+        (self.buffer_pool / BLOCK_SIZE) * BLOCK_SIZE
+    }
+
     /// The largest single request or answer the configuration allows, in
     /// bytes: the largest of the gateway's payload and blob limits, the
     /// native protocol's three frame limits, the HTTP body, blob and
@@ -989,6 +1019,30 @@ impl ServerConfig {
                  linger past shutdown_grace",
                 self.shutdown_grace, self.linger
             )));
+        }
+        if self.buffer_pool > 0 {
+            if self.buffer_pool < BLOCK_SIZE {
+                return Err(ServerError::Config(format!(
+                    "buffer_pool ({}) is smaller than one block ({BLOCK_SIZE} bytes); set 0 to \
+                     disable or at least {BLOCK_SIZE}",
+                    self.buffer_pool
+                )));
+            }
+            if self.buffer_pool / BLOCK_SIZE > MAX_BLOCKS {
+                return Err(ServerError::Config(format!(
+                    "buffer_pool ({}) exceeds the maximum of {MAX_BLOCKS} blocks of {BLOCK_SIZE} \
+                     bytes",
+                    self.buffer_pool
+                )));
+            }
+            let edges = self.edges.max(1);
+            let total = edges.checked_mul(self.buffer_pool);
+            if total.is_none_or(|bytes| bytes > self.memory_budget) {
+                return Err(ServerError::Config(format!(
+                    "buffer_pool ({}) across {edges} edge(s) exceeds memory_budget ({})",
+                    self.buffer_pool, self.memory_budget
+                )));
+            }
         }
         if !self.limits.counts_in_32_bits() {
             return Err(ServerError::Config(format!(
@@ -1173,6 +1227,7 @@ impl Default for ServerConfig {
             tls: None,
             limits: Limits::default(),
             link: LinkLimits::default(),
+            buffer_pool: 0,
             max_connections: 100_000,
             max_connections_per_address: None,
             memory_budget: 1 << 30,
@@ -1402,5 +1457,44 @@ mod tests {
             config.edge_profile(&runtime, true).unwrap(),
             Profile::Frugal
         );
+    }
+
+    #[test]
+    fn buffer_pool_limits_are_checked() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.buffer_pool, 0);
+        assert_eq!(config.pool_bytes(), 0);
+        config.check_limits().unwrap();
+
+        // Smaller than one block is rejected.
+        for small in [1, ServerConfig::BUFFER_BLOCK_SIZE - 1] {
+            config.buffer_pool = small;
+            let err = config.check_limits().unwrap_err().to_string();
+            assert!(err.contains("buffer_pool"), "{err}");
+        }
+
+        // Non-multiples above one block round down cleanly.
+        config.memory_budget = 64 * 1024;
+        config.edges = 1;
+        config.buffer_pool = 2 * ServerConfig::BUFFER_BLOCK_SIZE + 500;
+        config.check_limits().unwrap();
+        assert_eq!(config.pool_bytes(), 2 * ServerConfig::BUFFER_BLOCK_SIZE);
+
+        // Multi-edge total past memory_budget is rejected.
+        config.edges = 2;
+        config.buffer_pool = 2 * ServerConfig::BUFFER_BLOCK_SIZE;
+        config.check_limits().unwrap();
+        config.edges = 3;
+        let err = config.check_limits().unwrap_err().to_string();
+        assert!(
+            err.contains("buffer_pool") && err.contains("memory_budget"),
+            "{err}"
+        );
+
+        // Overflowing product is rejected without panicking.
+        config.memory_budget = usize::MAX;
+        config.edges = 4;
+        config.buffer_pool = usize::MAX / 2;
+        assert!(config.check_limits().is_err());
     }
 }

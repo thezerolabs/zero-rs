@@ -857,6 +857,9 @@ mod tests {
             accept_errors: base + 33,
             steering_dropped: base + 34,
             closed_untrusted: base + 35,
+            pool_blocks_in_use: 0,
+            pool_blocks_peak: 0,
+            pool_read_pauses: 0,
             // An edge made from 200 or more is a dead one.
             dead: base >= 200,
             latency: Latency {

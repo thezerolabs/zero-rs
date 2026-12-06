@@ -29,7 +29,7 @@ use zr_base::Slab;
 use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
-    Budget, Carrier, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
+    Budget, Carrier, Charge, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
     Outbound, RequestId, Taken, Transport, VerifiedName,
 };
 use zr_h1::H1Carrier;
@@ -41,7 +41,7 @@ use zr_mqtt::MqttCarrier;
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::pki_types::CertificateDer;
-use zr_transport::{ByteLink, ClientCerts, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
+use zr_transport::{BlockPool, ByteLink, ClientCerts, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
 use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
 
@@ -131,6 +131,9 @@ pub(crate) struct EdgeParts<A: App> {
     /// HTTP/3.
     pub(crate) steer: Option<Steer>,
     pub(crate) shared: Arc<Shared>,
+    /// Whole-pool charge held against `shared.budget` for this edge's
+    /// [`BlockPool`], released automatically when the edge ends.
+    pub(crate) pool_charge: Charge,
     /// What the runtime's memory settings ask of the memory the edge takes
     /// for itself as it starts.
     pub(crate) memory: EdgeMemory,
@@ -468,6 +471,14 @@ struct Edge<A: App> {
     timers: BTreeSet<(Nanos, u64)>,
     /// Connections to serve before the loop sleeps again.
     ready: Vec<u64>,
+    /// Per-edge fixed-size block buffer pool (empty when `buffer_pool == 0`).
+    pool: BlockPool,
+    /// Whole-pool charge held against the server's memory budget.
+    _pool_charge: Charge,
+    /// FIFO queue of TCP connection ids waiting for a pool block to resume reading.
+    pool_read_waiters: VecDeque<u64>,
+    /// FIFO queue of TCP connection ids waiting for a pool block to resume writing or flushing.
+    pool_write_waiters: VecDeque<u64>,
     shared: Arc<Shared>,
     buf: Vec<u8>,
     reply_buf: Vec<u8>,
@@ -594,12 +605,14 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         quic,
         steer,
         shared,
+        pool_charge,
         memory,
     } = parts;
     let app = port.app().clone();
     let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone())
         .with_budget(shared.budget.clone());
     let conns = Slab::new(table_limit(shared.config.max_connections));
+    let pool = BlockPool::new(shared.config.pool_bytes());
     let rx = if quic.is_empty() {
         Vec::new()
     } else {
@@ -624,6 +637,10 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         metas: [RecvMeta::default(); RX_SLOTS],
         timers: BTreeSet::new(),
         ready: Vec::new(),
+        pool,
+        _pool_charge: pool_charge,
+        pool_read_waiters: VecDeque::new(),
+        pool_write_waiters: VecDeque::new(),
         shared,
         buf: vec![0; READ_CHUNK],
         reply_buf: Vec::new(),
@@ -655,7 +672,11 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
     // touched here, on the edge's thread, where the settings say so
     // (DX12203). The events and the rest of what was just allocated share
     // the read buffer's region where they are not mapped on their own.
-    memory.settle(&[edge.buf.as_ptr() as usize, edge.rx.as_ptr() as usize]);
+    let mut settle_addrs = vec![edge.buf.as_ptr() as usize, edge.rx.as_ptr() as usize];
+    if let Some((start, _)) = edge.pool.storage_region() {
+        settle_addrs.push(start);
+    }
+    memory.settle(&settle_addrs);
     #[cfg(test)]
     edge.shared
         .faults
@@ -778,7 +799,14 @@ impl<A: App> Edge<A> {
                     if event.is_writable() || event.is_write_closed() || event.is_error() {
                         conn.writable = true;
                     }
-                    if !conn.queued {
+                    let deferred_read_only = conn.read_waiting()
+                        && !event.is_writable()
+                        && !event.is_write_closed()
+                        && !event.is_error()
+                        && self.pool.is_enabled()
+                        && !self.pool.has_free()
+                        && conn.link.recv_tail_room(&self.pool) == 0;
+                    if !conn.queued && !deferred_read_only {
                         conn.queued = true;
                         self.ready.push(id);
                     }
@@ -809,6 +837,7 @@ impl<A: App> Edge<A> {
             self.drop_conn(id, now);
             self.remove_quic(id);
         }
+        debug_assert_eq!(self.pool.in_use(), 0, "pool blocks leaked on edge shutdown");
         self.send_quic(now);
         self.publish(now);
         ended
@@ -823,6 +852,8 @@ impl<A: App> Edge<A> {
         counts.open[Label::Ws.at()] = self.web.open();
         counts.udp_read_errors = self.quic.iter().map(|side| side.reads.failed()).sum();
         counts.steering_dropped = self.steer.as_ref().map_or(0, Steer::dropped);
+        counts.pool_blocks_in_use = self.pool.in_use() as u64;
+        counts.pool_blocks_peak = self.pool.peak() as u64;
         if counts != self.published {
             self.shared.edge_stats[self.index].store(&counts);
             self.published = counts;
@@ -1072,9 +1103,12 @@ impl<A: App> Edge<A> {
             client_certificate: false,
         };
         let limits = self.shared.config.link;
+        let pooled = self.pool.is_enabled();
         let link: Box<dyn ByteLink + Send> = if tls {
             let config = self.shared.tls[i].clone()?;
             Box::new(TlsLink::with_limits(config, info, limits).ok()?)
+        } else if pooled {
+            Box::new(TcpLink::pooled(info, limits))
         } else {
             Box::new(TcpLink::with_limits(info, limits))
         };
@@ -1093,7 +1127,15 @@ impl<A: App> Edge<A> {
         };
         let handshake = nanos(self.shared.config.handshake_timeout);
         let share = self.shared.budget.share(self.shared.share);
-        let mut conn = Conn::new(socket, link, phase, i, now.saturating_add(handshake), share);
+        let mut conn = Conn::new(
+            socket,
+            link,
+            phase,
+            i,
+            now.saturating_add(handshake),
+            share,
+            pooled,
+        );
         conn.label = label;
         if matches!(conn.phase, Phase::Running(_)) {
             conn.hard_deadline = None;
@@ -1172,9 +1214,13 @@ impl<A: App> Edge<A> {
         conn.uncharge_buffers();
         if let Phase::Running(carrier) = &mut conn.phase {
             let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
                 link: &mut *conn.link,
                 events: &mut conn.held,
                 upgrade: &mut conn.upgrade,
+                pool: &mut self.pool,
+                failed: false,
             };
             let before = mark(&self.gateway, &self.web);
             carrier.deliver(
@@ -1188,9 +1234,15 @@ impl<A: App> Edge<A> {
                 out,
                 now,
             );
+            let write_failed = held.failed;
             let after = mark(&self.gateway, &self.web);
             self.counts.routed(conn.label, before, after);
-            self.pending_writes.push_in_link(id, &mut self.finished);
+            if write_failed {
+                self.finished.clear();
+                self.pending_writes.drop_conn(id);
+            } else {
+                self.pending_writes.push_in_link(id, &mut self.finished);
+            }
             if !conn.queued {
                 conn.queued = true;
                 self.ready.push(id);
@@ -1229,6 +1281,62 @@ impl<A: App> Edge<A> {
         for id in ready {
             self.serve(id, now);
         }
+        if self.pool.is_enabled() {
+            self.wake_pool_waiters();
+        }
+    }
+
+    /// Wakes deferred TCP connections in FIFO order (outbound writers before
+    /// readers) as pool blocks become free.
+    fn wake_pool_waiters(&mut self) {
+        let mut budget = self.pool.free();
+        while budget > 0 {
+            let Some(id) = self.pool_write_waiters.pop_front() else {
+                break;
+            };
+            let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
+                continue;
+            };
+            conn.set_write_waiting(false);
+            let wants_pool_write = conn.link.pool_write_blocked()
+                || (!conn.link.is_pooled() && conn.writable && conn.link.has_output());
+            if !wants_pool_write {
+                continue;
+            }
+            conn.link.notify_pool_writable();
+            if !conn.queued {
+                conn.queued = true;
+                self.ready.push(id);
+            }
+            budget -= 1;
+        }
+        while budget > 0 {
+            let Some(id) = self.pool_read_waiters.pop_front() else {
+                break;
+            };
+            let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
+                continue;
+            };
+            conn.set_read_waiting(false);
+            let wants_read = conn.readable
+                && !conn.read_eof()
+                && !matches!(conn.upgrade, Upgrade::Asked(_))
+                && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused());
+            if !wants_read {
+                continue;
+            }
+            if !conn.queued {
+                conn.queued = true;
+                self.ready.push(id);
+            }
+            budget -= 1;
+        }
+        if self.pool_write_waiters.is_empty() && self.pool_write_waiters.capacity() > 1024 {
+            self.pool_write_waiters = VecDeque::new();
+        }
+        if self.pool_read_waiters.is_empty() && self.pool_read_waiters.capacity() > 1024 {
+            self.pool_read_waiters = VecDeque::new();
+        }
     }
 
     /// Deadline for a connection that has entered its final flush: `linger`
@@ -1250,10 +1358,12 @@ impl<A: App> Edge<A> {
         };
         conn.queued = false;
         let mut again = false;
+        let mut flush_pool_blocked = false;
+        let mut yield_pool = false;
         let handshake = nanos(self.shared.config.handshake_timeout);
         for round in 0..ROUNDS {
             let was_empty_sniff = matches!(&conn.phase, Phase::Sniff(s) if s.is_empty());
-            let read = conn.read_socket(&mut self.buf, now);
+            let read = conn.read_socket(&mut self.buf, &mut self.pool, now);
             // The socket's readiness is reported once. If the link was too
             // full to read and the carrier makes room, the socket is read
             // again in this turn rather than waiting for an event that will
@@ -1274,7 +1384,8 @@ impl<A: App> Edge<A> {
                         conn.link.info(),
                         sniff_at,
                     );
-                    conn.link.feed(&sniffed, now);
+                    let pushed = conn.link.feed_pooled(&sniffed, now, &mut self.pool);
+                    debug_assert_eq!(pushed, sniffed.len());
                     if conn.read_eof() {
                         conn.link.feed_eof();
                     }
@@ -1369,11 +1480,23 @@ impl<A: App> Edge<A> {
             // link was charged, the charge for the link's bytes is let go
             // while it works (DX11112).
             conn.uncharge_buffers();
+            let mut write_failed = false;
             if let Phase::Running(carrier) = &mut conn.phase {
+                if self.pool.is_enabled()
+                    && conn.link.pool_write_blocked()
+                    && (self.pool.has_free()
+                        || (conn.link.is_pooled() && conn.writable && !conn.link.has_output()))
+                {
+                    conn.link.notify_pool_writable();
+                }
                 let mut held = Held {
+                    socket: &mut conn.socket,
+                    writable: &mut conn.writable,
                     link: &mut *conn.link,
                     events: &mut conn.held,
                     upgrade: &mut conn.upgrade,
+                    pool: &mut self.pool,
+                    failed: false,
                 };
                 let before = mark(&self.gateway, &self.web);
                 carrier.drive(
@@ -1386,6 +1509,7 @@ impl<A: App> Edge<A> {
                     ),
                     now,
                 );
+                write_failed = held.failed;
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(conn.label, before, after);
                 if carrier.is_done() && !conn.closing {
@@ -1395,9 +1519,10 @@ impl<A: App> Edge<A> {
                 }
                 conn.carrier_due = carrier.next_timeout();
             }
-            let flush = conn.flush();
+            let flush = conn.flush(&mut self.pool);
+            flush_pool_blocked = flush.pool_blocked;
             let block = &self.shared.edge_stats[self.index];
-            if flush.failed {
+            if flush.failed || write_failed {
                 self.finished.clear();
                 self.pending_writes.drop_conn(id);
             } else if conn.flushed() {
@@ -1423,14 +1548,35 @@ impl<A: App> Edge<A> {
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
             // handshake. No new TLS handshake is started once draining.
-            if !draining && conn.upgrade(self.shared.config.link, now.saturating_add(handshake)) {
+            if !draining
+                && conn.upgrade(
+                    self.shared.config.link,
+                    now.saturating_add(handshake),
+                    &mut self.pool,
+                )
+            {
                 if round + 1 == ROUNDS {
                     again = true;
                 }
                 continue;
             }
-            let more_input = conn.readable && !conn.read_eof() && !conn.link.read_paused();
-            let unpaused = paused && !conn.link.read_paused();
+            let can_read = !self.pool.is_enabled()
+                || self.pool.has_free()
+                || conn.link.recv_tail_room(&self.pool) > 0;
+            let more_input =
+                conn.readable && !conn.read_eof() && !conn.link.read_paused() && can_read;
+            let unpaused = paused && !conn.link.read_paused() && can_read;
+            if self.pool.is_enabled()
+                && !conn.writable
+                && self.pool.has_free()
+                && (!self.pool_write_waiters.is_empty() || !self.pool_read_waiters.is_empty())
+            {
+                yield_pool = true;
+                if more_input || taken > 0 {
+                    again = true;
+                }
+                break;
+            }
             if !(read || taken > 0 || unpaused) || !more_input && taken == 0 {
                 break;
             }
@@ -1445,11 +1591,28 @@ impl<A: App> Edge<A> {
         // What the link holds now, and what waits for the socket, is
         // charged until the edge next works on the connection.
         conn.charge_buffers();
-        let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
-        if (due.is_some_and(|at| at <= now) || again) && !conn.queued {
-            conn.queued = true;
-            self.ready.push(id);
+        if self.pool.is_enabled() {
+            let need_write = (conn.link.pool_write_blocked()
+                && (conn.writable || !conn.link.has_output()))
+                || flush_pool_blocked;
+            if need_write && !conn.write_waiting() {
+                conn.set_write_waiting(true);
+                self.pool_write_waiters.push_back(id);
+            }
+            let need_read = conn.readable
+                && !conn.read_eof()
+                && !matches!(conn.upgrade, Upgrade::Asked(_))
+                && (matches!(conn.phase, Phase::Sniff(_)) || !conn.link.read_paused())
+                && !self.pool.has_free()
+                && conn.link.recv_tail_room(&self.pool) == 0;
+            if need_read && !conn.read_waiting() {
+                conn.set_read_waiting(true);
+                self.pool_read_waiters.push_back(id);
+                self.counts.pool_read_pauses += 1;
+            }
         }
+        let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
+        let should_queue = due.is_some_and(|at| at <= now) || again;
         if due != conn.filed {
             if let Some(old) = conn.filed.take() {
                 self.timers.remove(&(old, id));
@@ -1458,6 +1621,19 @@ impl<A: App> Edge<A> {
                 self.timers.insert((at, id));
                 conn.filed = Some(at);
             }
+        }
+        if yield_pool {
+            self.wake_pool_waiters();
+            if should_queue
+                && let Some(Entry::Tcp(conn)) = self.conns.get_mut(id)
+                && !conn.queued
+            {
+                conn.queued = true;
+                self.ready.push(id);
+            }
+        } else if should_queue && !conn.queued {
+            conn.queued = true;
+            self.ready.push(id);
         }
     }
 
@@ -1468,6 +1644,7 @@ impl<A: App> Edge<A> {
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
+        conn.release_pool(&mut self.pool);
         if let Some(label) = conn.label {
             self.counts.closed(label);
         }
@@ -1635,9 +1812,13 @@ impl<A: App> Edge<A> {
                 let told = match &mut conn.phase {
                     Phase::Running(carrier) => {
                         let mut held = Held {
+                            socket: &mut conn.socket,
+                            writable: &mut conn.writable,
                             link: &mut *conn.link,
                             events: &mut conn.held,
                             upgrade: &mut conn.upgrade,
+                            pool: &mut self.pool,
+                            failed: false,
                         };
                         let before = mark(&self.gateway, &self.web);
                         let told = carrier.shutdown(
@@ -1650,9 +1831,15 @@ impl<A: App> Edge<A> {
                             ),
                             now,
                         );
+                        let write_failed = held.failed;
                         let after = mark(&self.gateway, &self.web);
                         self.counts.routed(conn.label, before, after);
-                        self.pending_writes.push_in_link(id, &mut self.finished);
+                        if write_failed {
+                            self.finished.clear();
+                            self.pending_writes.drop_conn(id);
+                        } else {
+                            self.pending_writes.push_in_link(id, &mut self.finished);
+                        }
                         if told && carrier.is_done() {
                             conn.closing = true;
                             conn.link.close(0, b"");

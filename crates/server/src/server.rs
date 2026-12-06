@@ -14,8 +14,8 @@ use zr_base::{CachePadded, Histogram};
 use zr_core::record::SYSTEM_BODY_MAX;
 use zr_core::{App, Refusal, RefusalCode, RoutingHash, Timestamp};
 use zr_gateway::{
-    Budget, ChangeRefusal, Checks, Ends, Hold, Refused, RetireKey, Revocation, Revoke, Taken,
-    Unrevoke,
+    Budget, ChangeRefusal, Charge, Checks, Ends, Hold, Refused, RetireKey, Revocation, Revoke,
+    Taken, Unrevoke,
 };
 use zr_h1::H1Config;
 use zr_h2::H2Config;
@@ -895,6 +895,18 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         ));
 
         let budget = Budget::new(config.memory_budget);
+        let pool_bytes = config.pool_bytes();
+        let mut pool_charges = Vec::with_capacity(config.edges);
+        for _ in 0..config.edges {
+            let mut charge = Charge::new();
+            if pool_bytes > 0 && !charge.hold(&budget, pool_bytes) {
+                return Err(ServerError::Config(format!(
+                    "buffer_pool ({}) across {} edge(s) exceeds memory_budget ({})",
+                    config.buffer_pool, config.edges, config.memory_budget
+                )));
+            }
+            pool_charges.push(charge);
+        }
         let edge_stats: Arc<[CachePadded<EdgeBlock>]> =
             (0..config.edges).map(|_| CachePadded::default()).collect();
         let edge_health: Arc<[Mutex<EdgeHealth>]> =
@@ -1168,6 +1180,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 quic,
                 steer: steers[index].take(),
                 shared: shared.clone(),
+                pool_charge: std::mem::take(&mut pool_charges[index]),
                 memory: EdgeMemory {
                     prefault: self.runtime.config().prefault,
                     huge_pages: self.runtime.config().huge_pages,
