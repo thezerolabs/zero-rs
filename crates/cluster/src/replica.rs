@@ -4682,4 +4682,50 @@ mod tests {
         assert!(r.held <= 4);
         assert_eq!(r.counters.anomalies, 0);
     }
+
+    /// A snapshot is installed over a log whose batch after the base lost
+    /// its header, and the batches after the base stay, faulty, as above.
+    /// The batch is asked for by its chain hash, which the header after it
+    /// gives, and the batch that comes back names as its parent the chain
+    /// hash the log held at the base, not the snapshot's: it is of another
+    /// history than the committed log. It is not written, and the batches
+    /// from it go.
+    #[test]
+    fn a_repair_of_the_batch_after_an_installed_snapshots_base_that_names_another_parent_cuts_the_log_at_the_base()
+     {
+        let h3 = header(3, header(2, header(1, 0).hash()).hash());
+        let mut records = Records::new();
+        records.push(b"four");
+        let mut frame = Vec::new();
+        encode_batch(&mut frame, Lsn(4), 1, h3.hash(), &records);
+        let frame = Bytes::from(frame);
+        let h4 = check_batch(&frame).expect("a whole batch");
+        let mut r = whole_to_3_then(None, header(5, h4.hash()));
+        let mut out = Vec::new();
+        r.installed(OTHER_AT_3, &mut out);
+        assert_eq!((r.log.base(), r.log.head()), (3, 5));
+        assert_eq!(r.log.hash_at(4), Some(h4.hash()));
+        out.clear();
+        r.request_repairs(0, &mut out);
+        assert!(
+            r.fetch.get(&4).is_some_and(|f| f.kind == Kind::Replace),
+            "batch 4 is asked for: {out:?}"
+        );
+        out.clear();
+        r.on_repair(0, 2, 4, h4.hash(), 0, Some(frame), &mut out);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Replace { .. }))),
+            "the batch is not written: {out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 3 }))),
+            "the batches after the base are cut: {out:?}"
+        );
+        assert_eq!(r.log.head(), 3);
+        assert!(!r.fetch.contains_key(&4));
+        assert_eq!(r.counters.repaired, 0);
+        assert_eq!(r.counters.anomalies, 0);
+    }
 }
