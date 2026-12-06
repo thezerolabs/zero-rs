@@ -175,7 +175,7 @@
 //! trying again does not succeed until the store is opened again.
 //!
 //! The store counts what at most [`BlobConfig::max_counted_tenants`]
-//! tenants add while it is open: some 60 bytes each, under 5 MiB in all at
+//! tenants add while it is open: about 100 bytes each, about 6.1 MiB in all at
 //! the default of 65,536. A tenant it does not count yet is refused in the
 //! same way once it counts that many. A tenant is counted from its first
 //! finish of a new blob that is not empty, and stops being counted when
@@ -256,8 +256,8 @@ use crate::scope::{BlobScope, Namer};
 /// [`BlobConfig::max_blob`] cannot be set higher.
 pub const MAX_BLOB_BYTES: u64 = 1 << 40;
 
-/// The highest [`BlobConfig::max_counted_tenants`] a store takes: some 60
-/// bytes each, 1 GiB in all.
+/// The highest [`BlobConfig::max_counted_tenants`] a store takes: about 100
+/// bytes each, about 1.5 GiB in all.
 const MAX_COUNTED_TENANTS: usize = 1 << 24;
 
 /// Why a blob of `len` bytes may not be added for a tenant that has added
@@ -361,7 +361,8 @@ pub struct BlobConfig {
     pub max_staged_bytes_per_tenant: Option<u64>,
     /// Under tenant keying, the most bytes of new blobs that one tenant may
     /// have kept for good by `finish` since the store was opened. Default
-    /// `None`: no limit, and nothing counted. The count starts again from
+    /// `None`: no limit, and nothing counted. Under [`BlobScope::Shared`]
+    /// nothing is counted and this limit is ignored. The count starts again from
     /// nothing each time the store is opened, so a blob past the limit is
     /// refused with [`StoreError::Invalid`]. See Tenants in
     /// [`crate::file`].
@@ -370,7 +371,7 @@ pub struct BlobConfig {
     /// whose added bytes the store counts while it is open. A tenant not
     /// counted yet is refused with [`StoreError::Invalid`] once the store
     /// counts this many, until the store is opened again. Default 65,536;
-    /// at least 1 and at most 16,777,216, for some 60 bytes of memory each.
+    /// at least 1 and at most 16,777,216, for about 100 bytes of memory each.
     /// See Tenants in [`crate::file`].
     pub max_counted_tenants: usize,
 }

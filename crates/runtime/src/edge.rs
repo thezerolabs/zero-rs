@@ -117,9 +117,13 @@
 //! far, and a tenant a part of that share by the same rule, so that neither
 //! one port nor one tenant, through one port or more, can fill it for every
 //! other. A port that is the only one alive, while no tenant is seen there
-//! or in the blob queue and the embedding program has sent no blob job, is
-//! held by the queue alone, as in 0.2.0: its share holds once a second port
-//! is alive, a tenant is seen or the embedding program sends a blob job. The
+//! or in the blob queue, is held by the queue alone until the embedding
+//! program sends a blob job, as in 0.2.0. Once it has, the lone port is held
+//! to its share only while a blob job of the embedding program's is waiting
+//! in the queue; when none is waiting, the lone port may hold the queue less
+//! an eighth kept in reserve (at least one place, when the queue holds at
+//! least two), so the embedding program's next job still enters. Its share
+//! also holds once a second port is alive or a tenant is seen. The
 //! bytes of the blobs that wait are held by the same rule: the
 //! port has a share of the bytes that may wait in the queue once the ports
 //! carry tenants (a blob of [`RuntimeConfig::max_blob`] bytes for each blob
@@ -214,7 +218,7 @@ use zr_base::{SmallBytes, mpsc};
 use zr_core::{App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
-use crate::blob::{BlobJob, LoadTo, StoreTo, too_large};
+use crate::blob::{BlobJob, EmbeddedBlobs, LoadTo, StoreTo, too_large};
 use crate::request::{Request, Token};
 use crate::shared::Shared;
 
@@ -1224,19 +1228,28 @@ impl<A: App> EdgePort<A> {
         let Some(blobs) = self.shared.blobs.as_ref() else {
             return Ok(None);
         };
-        // The only port alive, while no tenant is seen and the embedding
-        // program sends no blob job, has no other source to leave room for:
-        // the queue alone holds it, as in 0.2.0.
-        let alone = tenant.is_empty()
+        // The only port alive, while no tenant is seen, is held by the queue
+        // alone before the embedding program sends a blob job, by the queue
+        // less its reserve once the embedding program has used it with none
+        // waiting, and by its share while any embedded blob job waits.
+        let lone = if tenant.is_empty()
             && !self.places.carries_tenants
             && self.shared.live_ports() < 2
             && !blobs.carries_tenants()
-            && !blobs.has_embedded();
+        {
+            match blobs.embedded_state() {
+                EmbeddedBlobs::Never => LoneBlob::Queue,
+                EmbeddedBlobs::Idle => LoneBlob::Reserved,
+                EmbeddedBlobs::Waiting => LoneBlob::Share,
+            }
+        } else {
+            LoneBlob::Share
+        };
         let tenant = SmallBytes::from(tenant.clone());
         let retry = self.shared.cfg.engine.retry_after_ms;
         let ports = self.ports();
         self.places
-            .admit_blob(&tenant, bytes, ports, alone, retry, || blobs.tx.taken())
+            .admit_blob(&tenant, bytes, ports, lone, retry, || blobs.tx.taken())
     }
 
     /// Counts a blob job in the blob queue as `place` says, if it was
@@ -1379,6 +1392,33 @@ pub(crate) fn share_for(queue: usize, max_ports: usize, fixed: Option<usize>, po
     match fixed {
         Some(share) => share.min(queue),
         None => default_share(queue, (ports as usize).min(max_ports)),
+    }
+}
+
+/// How a port's places in the blob queue are bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoneBlob {
+    /// Only live port, no tenant seen, and the embedding program has never
+    /// used the blob queue: the full queue alone refuses jobs.
+    Queue,
+    /// Only live port, no tenant seen, and the embedding program has used the
+    /// blob queue before with none waiting now: queue less its reserve.
+    Reserved,
+    /// Standard per-port share (another port is alive, a tenant has been
+    /// seen, or a blob job of the embedding program's is waiting).
+    Share,
+}
+
+/// The places of a blob queue of `queue` places available to a lone port
+/// carrying no tenants after the embedding program has used the queue and
+/// while none of its blob jobs is waiting: the queue less a reserve of an
+/// eighth (at least one place), so the embedding program's next job enters.
+/// A queue of one place cannot hold a reserve and still admit a port job.
+fn lone_blob_share(queue: usize) -> usize {
+    if queue < 2 {
+        usize::MAX
+    } else {
+        queue - (queue / 8).max(1)
     }
 }
 
@@ -2284,9 +2324,11 @@ impl Places {
     /// queue ([`Places::place`]), with the port's share of the blob queue
     /// worked out as its share of a partition's queue is by default, for
     /// the number of ports made so far, and a tenant's part half that
-    /// share, or no share while the port is `alone` (the only port alive,
-    /// with no tenant seen and no blob job of the embedding program's
-    /// sent), which the full queue alone then holds; and by the same rule
+    /// share, or according to `lone` while the port is the only one alive
+    /// with no tenant seen ([`LoneBlob::Queue`] for the full queue alone,
+    /// [`LoneBlob::Reserved`] for the queue less an eighth kept in reserve
+    /// once the embedding program has used the queue with none waiting, or
+    /// [`LoneBlob::Share`] for the normal share); and by the same rule
     /// in bytes, with the port's share of the
     /// bytes worked out alike ([`BlobBytes::weigh`]). A job with no bytes,
     /// a load, is held in places only, and so is one that names no tenant
@@ -2300,7 +2342,7 @@ impl Places {
         tenant: &SmallBytes,
         bytes: usize,
         ports: u32,
-        alone: bool,
+        lone: LoneBlob,
         retry_after_ms: u32,
         taken: impl FnOnce() -> u64,
     ) -> Result<Option<BlobPlace>, Refusal> {
@@ -2309,14 +2351,15 @@ impl Places {
         };
         // The share set for a partition's queue, and the part set for a
         // tenant there, are counts of requests: the blob queue takes the
-        // default of each. A port alone has a share it cannot reach, so that
-        // the full queue is what refuses it, as in 0.2.0, while its marks
-        // are still counted for when its share holds; no part holds it,
-        // since its jobs name no tenant and it has carried none.
-        let share = if alone {
-            usize::MAX
-        } else {
-            share_for(queue, self.max_ports, None, ports)
+        // default of each. A port alone before any embedded blob job has a
+        // share it cannot reach, so that the full queue is what refuses it,
+        // as in 0.2.0, while its marks are still counted for when its share
+        // holds; once the embedding program has used the queue and none of
+        // its jobs waits, the port may hold up to the queue less its reserve.
+        let share = match lone {
+            LoneBlob::Queue => usize::MAX,
+            LoneBlob::Reserved => lone_blob_share(queue),
+            LoneBlob::Share => share_for(queue, self.max_ports, None, ports),
         };
         let part = (share >= 2).then_some(share / 2);
         let weight = (bytes > 0).then(|| self.blob_bytes.weigh(bytes, ports, self.max_ports));
@@ -2557,7 +2600,8 @@ mod tests {
     use zr_testkit::MemLog;
 
     use super::{
-        Counted, EdgeEvent, EdgePort, NO_TENANT, Origin, Places, TenantMark, default_share,
+        Counted, EdgeEvent, EdgePort, LoneBlob, NO_TENANT, Origin, Places, TenantMark,
+        default_share, lone_blob_share,
     };
     use crate::{DirStorage, Runtime, RuntimeConfig, RuntimeError, Storage};
 
@@ -3505,7 +3549,7 @@ mod tests {
         // alone 896.
         let mut places = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, 4_096)));
         let blob = places
-            .admit_blob(&a, 1_024, 1, false, 1, || 0)
+            .admit_blob(&a, 1_024, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         // A blob larger than a tenant's part counts as the part.
@@ -3514,12 +3558,12 @@ mod tests {
         // A load counts no bytes, and a job let in but not queued counts
         // nothing.
         let load = places
-            .admit_blob(&b, 0, 1, false, 1, || 0)
+            .admit_blob(&b, 0, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         places.blob_queued(load, 2);
         let unqueued = places
-            .admit_blob(&b, 100, 1, false, 1, || 0)
+            .admit_blob(&b, 100, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         places.unused(unqueued.at, unqueued.slot);
@@ -3533,7 +3577,9 @@ mod tests {
             ),
             (896, 896, 0)
         );
-        let refusal = places.admit_blob(&a, 1, 1, false, 1, || 0).unwrap_err();
+        let refusal = places
+            .admit_blob(&a, 1, 1, LoneBlob::Share, 1, || 0)
+            .unwrap_err();
         assert_eq!(
             refusal.detail,
             "the tenant has its whole part of this edge's share of the blob queue's bytes in use"
@@ -3547,14 +3593,14 @@ mod tests {
         assert_eq!((bytes.total, bytes.marks.len()), (0, 0));
         assert!(no_tenant_counted(&places, 1));
         let again = places
-            .admit_blob(&b, 10, 1, false, 1, || 2)
+            .admit_blob(&b, 10, 1, LoneBlob::Share, 1, || 2)
             .unwrap()
             .unwrap();
         assert_eq!(again.slot, load.slot);
         places.blob_queued(again, 3);
         let c = SmallBytes::from("c");
         let other = places
-            .admit_blob(&c, 10, 1, false, 1, || 2)
+            .admit_blob(&c, 10, 1, LoneBlob::Share, 1, || 2)
             .unwrap()
             .unwrap();
         assert_eq!(other.slot, blob.slot);
@@ -3567,7 +3613,7 @@ mod tests {
         // counted by tenant either: a queue of 2 jobs leaves one port 1.
         let mut few = Places::new(1, 16, 1, None, None).with_blob_queue(Some((2, 4_096)));
         let blob = few
-            .admit_blob(&a, 1_024, 1, false, 1, || 0)
+            .admit_blob(&a, 1_024, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         assert_eq!((blob.slot, blob.bytes), (NO_TENANT, 896));
@@ -3576,13 +3622,30 @@ mod tests {
         // usize, and the rule's sums stay within one.
         let mut huge = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, u64::MAX)));
         let blob = huge
-            .admit_blob(&a, usize::MAX, 1, false, 1, || 0)
+            .admit_blob(&a, usize::MAX, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         huge.blob_queued(blob, 1);
-        assert!(huge.admit_blob(&a, usize::MAX, 1, false, 1, || 0).is_err());
-        assert!(huge.admit_blob(&b, usize::MAX, 1, false, 1, || 0).is_err());
-        assert!(huge.admit_blob(&b, 1, 1, false, 1, || 0).is_ok());
+        assert!(
+            huge.admit_blob(&a, usize::MAX, 1, LoneBlob::Share, 1, || 0)
+                .is_err()
+        );
+        assert!(
+            huge.admit_blob(&b, usize::MAX, 1, LoneBlob::Share, 1, || 0)
+                .is_err()
+        );
+        assert!(huge.admit_blob(&b, 1, 1, LoneBlob::Share, 1, || 0).is_ok());
+    }
+
+    #[test]
+    fn lone_blob_share_keeps_at_least_one_place_from_two_up() {
+        assert_eq!(lone_blob_share(1), usize::MAX);
+        assert_eq!(lone_blob_share(2), 1);
+        assert_eq!(lone_blob_share(4), 3);
+        assert_eq!(lone_blob_share(8), 7);
+        assert_eq!(lone_blob_share(16), 14);
+        assert_eq!(lone_blob_share(64), 56);
+        assert_eq!(lone_blob_share(1_024), 896);
     }
 
     #[test]
@@ -4033,12 +4096,12 @@ mod tests {
         let (t, u) = (SmallBytes::from("t"), SmallBytes::from("u"));
         let mut places = Places::new(1, 16, 1, None, None).with_blob_queue(Some((64, 4_096)));
         let blob = places
-            .admit_blob(&t, 100, 1, false, 1, || 0)
+            .admit_blob(&t, 100, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         places.blob_queued(blob, 1);
         let again = places
-            .admit_blob(&t, 100, 1, false, 1, || 0)
+            .admit_blob(&t, 100, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         assert_eq!(again.slot, blob.slot);
@@ -4048,7 +4111,7 @@ mod tests {
         // Another tenant's job counts under a slot of its own, with its own
         // bytes.
         let other = places
-            .admit_blob(&u, 10, 1, false, 1, || 0)
+            .admit_blob(&u, 10, 1, LoneBlob::Share, 1, || 0)
             .unwrap()
             .unwrap();
         assert_ne!(other.slot, blob.slot, "two tenants share a count");

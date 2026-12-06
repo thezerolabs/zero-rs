@@ -287,19 +287,20 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
         })
         .start()
         .unwrap();
-    // One port has (16 - 16 / 8) / 2 = 7 places of the blob queue once the
-    // embedding program has sent a blob job, which it keeps room for. Its
-    // jobs name no tenant, and it has carried none, so the share alone
-    // bounds them.
+    // One port has (16 - 16 / 8) / 2 = 7 places of the blob queue while a
+    // blob job of the embedding program's is waiting. Its jobs name no
+    // tenant, and it has carried none, so the share alone bounds them.
     let mut port = runtime.edge(|| {}).unwrap();
     let handle = runtime.handle();
     let _open = OpenAtEnd(gate.clone());
-    gate.open();
-    let first = handle.store_blob(Bytes::from_static(b"first"));
-    assert!(matches!(first.wait_timeout(LONG), Ok(Ok(_))));
     let mut next = 0;
     for round in 0..2 {
         hold_worker_for(&mut port, &gate, &mut next, b"");
+        let waiting = handle.store_blob(Bytes::from_static(b"waiting"));
+        assert!(
+            !waiting.is_ready(),
+            "round {round}: the embedding program's first blob was refused"
+        );
         assert_eq!(
             flood_until(&mut port, b"", &mut next, SHARE),
             7,
@@ -310,8 +311,8 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
             (round + 1, 0),
             "round {round}"
         );
-        // The queue has room past the port's share: the embedding program's
-        // blob is taken, and waits with the others.
+        // The queue has room past the port's share: another blob of the
+        // embedding program's is taken, and waits with the others.
         let own = handle.store_blob(Bytes::from_static(b"own"));
         assert!(
             !own.is_ready(),
@@ -319,10 +320,12 @@ fn an_edge_port_is_held_to_its_share_of_the_blob_queue() {
         );
         gate.open();
         stored(&mut port, 1 + 7);
-        let Ok(stored_own) = own.wait_timeout(LONG) else {
-            panic!("round {round}: the embedding program's blob was never stored");
-        };
-        assert!(stored_own.is_ok(), "round {round}: {stored_own:?}");
+        for (label, call) in [("first", waiting), ("second", own)] {
+            let Ok(stored_own) = call.wait_timeout(LONG) else {
+                panic!("round {round}: the embedding program's {label} blob was never stored");
+            };
+            assert!(stored_own.is_ok(), "round {round} {label}: {stored_own:?}");
+        }
     }
     drop(port);
     runtime.shutdown();
@@ -379,6 +382,128 @@ fn a_lone_port_that_carries_no_tenants_is_held_by_the_blob_queue_alone() {
     stored(&mut port, 1 + 298);
     stored(&mut second, 298);
     drop((port, second));
+    runtime.shutdown();
+}
+
+#[test]
+fn a_lone_port_regains_the_queue_less_a_reserve_once_the_embedding_programs_blob_jobs_leave() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| cfg.blob_workers = 1)
+        .start()
+        .unwrap();
+    assert_eq!(runtime.config().blob_queue, 1_024);
+    let mut port = runtime.edge(|| {}).unwrap();
+    let handle = runtime.handle();
+    let _open = OpenAtEnd(gate.clone());
+    let mut next = 0;
+
+    // The embedding program stores one blob and the worker finishes it.
+    gate.open();
+    let first = handle.store_blob(Bytes::from_static(b"first"));
+    assert!(matches!(first.wait_timeout(LONG), Ok(Ok(_))));
+
+    // With no job of the embedding program's waiting, the lone port is not
+    // stuck at its share of 448: it may use the queue less the eighth kept
+    // in reserve (1,024 - 128 = 896).
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 896);
+    assert_eq!(queued, 896, "refused with {refusal:?}");
+    assert_eq!(
+        (refusal.code, refusal.detail.as_str()),
+        (RefusalCode::Overloaded, SHARE)
+    );
+    assert_eq!((port.share_refused(), port.tenant_refused()), (1, 0));
+
+    // Even with the port at its whole 896 places, the embedding program's
+    // next blob job enters the reserve rather than hitting a full queue.
+    let own = handle.store_blob(Bytes::from_static(b"own"));
+    assert!(
+        !own.is_ready(),
+        "the embedding program's next job was refused"
+    );
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 0);
+    assert_eq!((queued, refusal.detail.as_str()), (0, SHARE));
+    gate.open();
+    stored(&mut port, 1 + 896);
+    assert!(matches!(own.wait_timeout(LONG), Ok(Ok(_))));
+
+    // While a job of the embedding program's is waiting, the port is held
+    // to its share of (1,024 - 128) / 2 = 448.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let waiting = handle.store_blob(Bytes::from_static(b"waiting"));
+    assert!(!waiting.is_ready());
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 448);
+    assert_eq!(queued, 448, "refused with {refusal:?}");
+    assert_eq!(refusal.detail, SHARE);
+    gate.open();
+    stored(&mut port, 1 + 448);
+    assert!(matches!(waiting.wait_timeout(LONG), Ok(Ok(_))));
+
+    // Once that job leaves the queue, the lone port regains 896 places.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 896);
+    assert_eq!(queued, 896, "refused with {refusal:?}");
+    assert_eq!(refusal.detail, SHARE);
+    gate.open();
+    stored(&mut port, 1 + 896);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_lone_port_keeps_a_reserve_after_an_embedded_blob_hits_a_full_queue() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 1;
+            cfg.blob_queue = 16;
+        })
+        .start()
+        .unwrap();
+    let mut port = runtime.edge(|| {}).unwrap();
+    let handle = runtime.handle();
+    let _open = OpenAtEnd(gate.clone());
+    let mut next = 0;
+
+    // Before the embedding program has sent anything, the lone port fills
+    // all 16 places; the embedding program's first call meets the full
+    // queue, which marks that it uses the queue without leaving a phantom
+    // waiting count behind.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 16);
+    assert_eq!((queued, refusal.detail.as_str()), (16, ""));
+    let Ok(first) = handle
+        .store_blob(Bytes::from_static(b"first"))
+        .wait_timeout(LONG)
+    else {
+        panic!("the embedding program's first blob was never answered");
+    };
+    assert_eq!(first.unwrap_err().code, RefusalCode::Overloaded);
+    gate.open();
+    stored(&mut port, 1 + 16);
+
+    // Next round: the lone port is held to 16 - 2 = 14 (not 16, and not 7),
+    // so the embedding program's retry enters the reserve.
+    hold_worker_for(&mut port, &gate, &mut next, b"");
+    let (queued, refusal) = fill(&mut port, b"", &mut next, 14);
+    assert_eq!((queued, refusal.detail.as_str()), (14, SHARE));
+    let retry = handle.store_blob(Bytes::from_static(b"retry"));
+    assert!(!retry.is_ready(), "the retry hit a full queue");
+    gate.open();
+    stored(&mut port, 1 + 14);
+    assert!(matches!(retry.wait_timeout(LONG), Ok(Ok(_))));
+    drop(port);
     runtime.shutdown();
 }
 

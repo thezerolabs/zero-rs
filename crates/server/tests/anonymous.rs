@@ -372,3 +372,74 @@ fn a_server_that_would_refuse_every_message_of_its_server_names_does_not_start()
     server.shutdown();
     runtime.shutdown();
 }
+
+/// An authentication check that vouches for its sender without setting a
+/// principal, standing in for a check that verifies a client certificate.
+struct VerifiedUnnamed;
+
+impl Check for VerifiedUnnamed {
+    fn name(&self) -> &'static str {
+        "verified-unnamed"
+    }
+
+    fn check(&mut self, _: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+
+    fn authenticates_without_principal(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_server_with_a_check_that_authenticates_without_a_principal_gives_the_server_names_tenant() {
+    let runtime = ledger();
+    // Without the declaration, a message carrying a credential with no
+    // principal is refused 403 and one with none is refused 401.
+    let plain = server(&runtime, Protocol::Https);
+    let addr = plain.addr(Protocol::Https).unwrap();
+    let mut stream = tls(connect(addr), &[b"http/1.1"]);
+    stream
+        .write_all(
+            b"POST /c/deposit?key=erin HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer tok\r\ncontent-length: 1\r\n\r\n3",
+        )
+        .unwrap();
+    let (status, body) = http_response(&mut BufReader::new(stream));
+    assert_eq!(status, 403, "{body}");
+    plain.shutdown();
+
+    // With the declaration, both succeed and take the server name's tenant
+    // even when anonymous use is explicitly refused.
+    let verified = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(|_| {
+            let tenant = TenantCheck::new()
+                .server_name("localhost", "acme")
+                .unwrap()
+                .allow_anonymous(false);
+            Checks::new()
+                .with(Slot::Authenticate, Box::new(VerifiedUnnamed))
+                .with(Slot::Tenant, Box::new(tenant))
+        })
+        .start()
+        .unwrap();
+    let addr = verified.addr(Protocol::Https).unwrap();
+    for (req, want) in [
+        (
+            "POST /c/deposit?key=erin HTTP/1.1\r\nhost: localhost\r\ncontent-length: 1\r\n\r\n3",
+            "3",
+        ),
+        (
+            "POST /c/deposit?key=erin HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer tok\r\ncontent-length: 1\r\n\r\n4",
+            "7",
+        ),
+    ] {
+        let mut stream = tls(connect(addr), &[b"http/1.1"]);
+        stream.write_all(req.as_bytes()).unwrap();
+        let (status, body) = http_response(&mut BufReader::new(stream));
+        assert_eq!((status, body.as_str()), (200, want), "{req}");
+    }
+    verified.shutdown();
+    runtime.shutdown();
+}

@@ -236,6 +236,150 @@ fn a_credential_let_through_without_a_principal_is_not_given_the_tenant_of_a_ser
     assert_eq!(&m.tenant[..], b"globex");
 }
 
+/// A check that verifies the sender from the connection's client certificate
+/// without setting `principal`, and says so when `declared` is true.
+struct CertWithoutPrincipal {
+    declared: bool,
+}
+
+impl Check for CertWithoutPrincipal {
+    fn name(&self) -> &'static str {
+        "cert-without-principal"
+    }
+
+    fn check(&mut self, _: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
+        if ctx.conn.client_certificate {
+            Verdict::Pass
+        } else {
+            Verdict::Refuse(Refusal::new(
+                RefusalCode::Unauthorized,
+                "certificate required",
+            ))
+        }
+    }
+
+    fn authenticates_without_principal(&self) -> bool {
+        self.declared
+    }
+}
+
+#[test]
+fn a_check_that_authenticates_without_a_principal_may_take_a_server_names_tenant() {
+    let mut verified = conn("globex.example.com");
+    verified.client_certificate = true;
+    let verified_ctx = CheckCtx {
+        conn: &verified,
+        now: 0,
+        wall: Timestamp(0),
+    };
+    let unverified = conn("globex.example.com");
+    let unverified_ctx = CheckCtx {
+        conn: &unverified,
+        now: 0,
+        wall: Timestamp(0),
+    };
+    let tenant = |explicit_no_anon| {
+        let check = TenantCheck::new()
+            .principal("alice", "acme")
+            .unwrap()
+            .server_name("globex.example.com", "globex")
+            .unwrap()
+            .default_tenant("public")
+            .unwrap();
+        if explicit_no_anon {
+            check.allow_anonymous(false)
+        } else {
+            check
+        }
+    };
+
+    // A check that does not declare it stays refused: Forbidden with a
+    // credential, Unauthorized without one.
+    let mut undeclared = Checks::new()
+        .with(
+            Slot::Authenticate,
+            Box::new(CertWithoutPrincipal { declared: false }),
+        )
+        .with(Slot::Tenant, Box::new(tenant(false)));
+    let mut with_cred = Message::query(1, "q", "k", "").with_credential("opaque");
+    let before = with_cred.clone();
+    assert_eq!(
+        undeclared.run(&mut with_cred, &verified_ctx),
+        Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "tenant required"))
+    );
+    assert_eq!(with_cred, before);
+    let mut no_cred = Message::query(2, "q", "k", "");
+    assert_eq!(
+        undeclared.run(&mut no_cred, &verified_ctx),
+        Verdict::Refuse(Refusal::new(
+            RefusalCode::Unauthorized,
+            "credential required"
+        ))
+    );
+
+    // One that says so is taken, with or without a credential, and even
+    // when anonymous use is explicitly refused.
+    for explicit_no_anon in [false, true] {
+        let mut declared = Checks::new()
+            .with(
+                Slot::Authenticate,
+                Box::new(CertWithoutPrincipal { declared: true }),
+            )
+            .with(Slot::Tenant, Box::new(tenant(explicit_no_anon)));
+        for (id, cred) in [(3, ""), (4, "opaque")] {
+            let mut m = Message::query(id, "q", "k", "");
+            if !cred.is_empty() {
+                m = m.with_credential(cred);
+            }
+            assert_eq!(
+                declared.run(&mut m, &verified_ctx),
+                Verdict::Pass,
+                "explicit_no_anon={explicit_no_anon}, cred={cred:?}"
+            );
+            assert_eq!(&m.tenant[..], b"globex");
+            assert_eq!(&m.key[..], b"globex\x1Fk");
+        }
+        // A connection without a certificate is still stopped by the check.
+        let mut unauth = Message::query(5, "q", "k", "");
+        assert_eq!(
+            declared.run(&mut unauth, &unverified_ctx),
+            Verdict::Refuse(Refusal::new(
+                RefusalCode::Unauthorized,
+                "certificate required"
+            ))
+        );
+        // A principal or tenant set to another tenant is still refused.
+        let mut wrong_principal = message("alice", "");
+        assert_eq!(
+            declared.run(&mut wrong_principal, &verified_ctx),
+            Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "tenant required"))
+        );
+        let mut wrong_tenant = message("", "acme");
+        assert_eq!(
+            declared.run(&mut wrong_tenant, &verified_ctx),
+            Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "tenant required"))
+        );
+    }
+
+    // Even in Slot::Tenant ahead of the tenant check, declaring it counts
+    // as authenticating so the lineup is not reported as misconfigured; an
+    // undeclared check in Slot::Tenant is still reported.
+    let in_tenant_declared = Checks::new()
+        .with(
+            Slot::Tenant,
+            Box::new(CertWithoutPrincipal { declared: true }),
+        )
+        .with(Slot::Tenant, Box::new(tenant(true)));
+    assert_eq!(in_tenant_declared.misconfigured(), None);
+    let in_tenant_undeclared = Checks::new()
+        .with(
+            Slot::Tenant,
+            Box::new(CertWithoutPrincipal { declared: false }),
+        )
+        .with(Slot::Tenant, Box::new(tenant(true)));
+    assert!(in_tenant_undeclared.misconfigured().is_some());
+}
+
 /// An authentication check that lets every message through and names
 /// nobody, and says, as `allows`, whether it means to let anonymous
 /// messages in.

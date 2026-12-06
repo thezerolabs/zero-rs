@@ -123,6 +123,24 @@ pub(crate) fn too_large() -> Refusal {
     Refusal::new(RefusalCode::TooLarge, "the blob is larger than the limit")
 }
 
+/// The high bit of [`BlobShared::embedded`]: set once the embedding program
+/// has sent, or tried to send, a blob job on this runtime. The remaining bits
+/// hold how many of its blob jobs are currently queued (at most
+/// `blob_queue <= 2^30`, which fits even on 32-bit targets).
+const EMBEDDED_SEEN: usize = 1 << (usize::BITS - 1);
+
+/// Whether the embedding program uses the blob queue, and whether any of its
+/// blob jobs is waiting in it right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmbeddedBlobs {
+    /// It has not sent, or tried to send, a blob job on this runtime.
+    Never,
+    /// It has used the queue before, and none of its jobs is waiting now.
+    Idle,
+    /// At least one of its blob jobs is waiting in the queue right now.
+    Waiting,
+}
+
 /// The most staged blobs one sweep removes. A sweep that removes this many
 /// is run again at once, between jobs.
 const SWEEP_BATCH: usize = 1024;
@@ -166,10 +184,12 @@ pub(crate) struct BlobShared {
     /// tenant's or from a port that carries tenants. It is never unset, and
     /// set only under the lock of `by_tenant` ([`BlobShared::mark`]).
     carries_tenants: MarkCell,
-    /// Whether the embedding program has sent, or tried to send, a blob
-    /// job. From then on the edge ports' shares of the blob queue keep room
-    /// for its jobs, even while one port alone is alive. It is never unset.
-    embedded: AtomicBool,
+    /// Whether the embedding program has used the blob queue ([`EMBEDDED_SEEN`])
+    /// and how many of its blob jobs are waiting in the queue now (low bits).
+    /// While one port alone is alive with no tenant seen, it is held by the
+    /// queue alone before the first job, by the queue less an eighth kept in
+    /// reserve when none is waiting, and by its share while any is waiting.
+    embedded: AtomicUsize,
     /// The bytes of the edge ports' blobs that name a tenant and wait.
     /// Locked only once the ports carry tenants.
     by_tenant: TenantLock<Tenanted>,
@@ -227,7 +247,7 @@ impl BlobShared {
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
             may_wait_tenants: max_blob.saturating_mul(workers.max(3) as u64),
             carries_tenants: MarkCell::new(false),
-            embedded: AtomicBool::new(false),
+            embedded: AtomicUsize::new(0),
             by_tenant: TenantLock::new(Tenanted::default()),
             #[cfg(test)]
             locks: AtomicUsize::new(0),
@@ -254,17 +274,44 @@ impl BlobShared {
         self.carries_tenants.load(Ordering::Relaxed)
     }
 
-    /// Whether the embedding program has sent, or tried to send, a blob job.
-    pub(crate) fn has_embedded(&self) -> bool {
-        self.embedded.load(Ordering::Relaxed)
+    /// Whether the embedding program has used the blob queue and whether any
+    /// of its blob jobs is waiting in it right now.
+    pub(crate) fn embedded_state(&self) -> EmbeddedBlobs {
+        let raw = self.embedded.load(Ordering::Relaxed);
+        if raw == 0 {
+            EmbeddedBlobs::Never
+        } else if raw == EMBEDDED_SEEN {
+            EmbeddedBlobs::Idle
+        } else {
+            EmbeddedBlobs::Waiting
+        }
     }
 
-    /// Notes that the embedding program sends a blob job: a store the first
-    /// time only.
-    pub(crate) fn embedded_sends(&self) {
-        if !self.embedded.load(Ordering::Relaxed) {
-            self.embedded.store(true, Ordering::Relaxed);
+    /// Marks that the embedding program tried to send a blob job, without
+    /// adding to the waiting count (used when a job is refused before
+    /// queueing). Takes a read-modify-write only on the first call.
+    pub(crate) fn embedded_seen(&self) {
+        if self.embedded.load(Ordering::Relaxed) & EMBEDDED_SEEN == 0 {
+            self.embedded.fetch_or(EMBEDDED_SEEN, Ordering::Relaxed);
         }
+    }
+
+    /// Counts a blob job of the embedding program's as waiting in the queue,
+    /// marking [`EMBEDDED_SEEN`] on the first call. Paired with
+    /// [`BlobShared::taken`].
+    pub(crate) fn embedded_enter(&self) {
+        self.embedded_seen();
+        self.embedded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Takes a blob job of the embedding program's off the waiting count,
+    /// leaving [`EMBEDDED_SEEN`] set.
+    fn embedded_leave(&self) {
+        let prev = self.embedded.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(
+            prev & EMBEDDED_SEEN != 0 && prev & !EMBEDDED_SEEN > 0,
+            "embedded blob job left without matching enter: {prev:#x}"
+        );
     }
 
     /// The most bytes of blobs that may wait in the queue now.
@@ -401,28 +448,44 @@ impl BlobShared {
     /// alone, with no lock, as every blob was before tenants were counted.
     pub(crate) fn taken(&self, job: &BlobJob) {
         let bytes = job.waits();
-        let BlobJob::Store {
-            to: StoreTo::Edge { .. },
-            tenant,
-            ..
-        } = job
-        else {
-            self.release(bytes);
-            return;
-        };
-        if tenant.is_empty() || bytes == 0 {
-            self.release(bytes);
-            return;
-        }
-        let mut by_tenant = self.lock_by_tenant();
-        self.release(bytes);
-        let counts = &mut *by_tenant;
-        if let Some(mine) = counts.by_tenant.get_mut(tenant) {
-            let less = bytes.min(*mine);
-            *mine -= less;
-            counts.total -= less;
-            if *mine == 0 {
-                counts.by_tenant.remove(tenant);
+        match job {
+            BlobJob::Store {
+                to: StoreTo::Edge { .. },
+                tenant,
+                ..
+            } => {
+                if tenant.is_empty() || bytes == 0 {
+                    self.release(bytes);
+                    return;
+                }
+                let mut by_tenant = self.lock_by_tenant();
+                self.release(bytes);
+                let counts = &mut *by_tenant;
+                if let Some(mine) = counts.by_tenant.get_mut(tenant) {
+                    let less = bytes.min(*mine);
+                    *mine -= less;
+                    counts.total -= less;
+                    if *mine == 0 {
+                        counts.by_tenant.remove(tenant);
+                    }
+                }
+            }
+            BlobJob::Load {
+                to: LoadTo::Edge { .. },
+                ..
+            } => {
+                self.release(bytes);
+            }
+            BlobJob::Store {
+                to: StoreTo::Slot(_),
+                ..
+            }
+            | BlobJob::Load {
+                to: LoadTo::Slot(_),
+                ..
+            } => {
+                self.embedded_leave();
+                self.release(bytes);
             }
         }
     }
@@ -955,7 +1018,10 @@ mod tests {
         let a = Bytes::from_static(b"a");
         assert!(blobs.admit_from_port(&a, 0, false).is_ok());
         // A blob of the embedding program's, of a tenant's or not, waits.
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Never);
         assert!(blobs.admit(1_000));
+        blobs.embedded_enter();
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Waiting);
         // A port's blob that names no tenant counts with it: 1,000 held and
         // 1,000 more would be more than half of the 1,000 the others leave.
         assert!(matches!(
@@ -971,6 +1037,7 @@ mod tests {
             data: Bytes::from(vec![0; 1_000]),
         };
         blobs.taken(&embedded);
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Idle);
         blobs.taken(&store(b"a", 1_000));
         assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
         // With the embedding program's blob gone, the same blob that names no
@@ -978,6 +1045,34 @@ mod tests {
         assert!(blobs.admit_from_port(&none, 1_000, false).is_ok());
         blobs.taken(&store(b"", 1_000));
         assert_eq!(blobs.waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn embedded_blob_state_tracks_waiting_jobs_and_returns_to_idle() {
+        let blobs = BlobShared::new(mpsc::channel(16), 1, 1_024);
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Never);
+        blobs.embedded_seen();
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Idle);
+        blobs.embedded_enter();
+        blobs.embedded_enter();
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Waiting);
+        let load = BlobJob::Load {
+            to: LoadTo::Slot(crate::slot::pair().0),
+            tenant: Bytes::new(),
+            blob: BlobRef {
+                hash: [0; 32],
+                len: 0,
+            },
+        };
+        let store_job = BlobJob::Store {
+            to: StoreTo::Slot(crate::slot::pair().0),
+            tenant: Bytes::new(),
+            data: Bytes::new(),
+        };
+        blobs.taken(&load);
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Waiting);
+        blobs.taken(&store_job);
+        assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Idle);
     }
 
     /// One blob counted in and out of the bytes that wait, as a row of

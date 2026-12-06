@@ -34,12 +34,14 @@ const DETAIL_NO_CREDENTIAL: &str = "credential required";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServerNameRule {
     /// A server name that maps to a tenant gives that tenant to a message
-    /// whose principal the table maps to that same tenant, and to a message
-    /// without a principal and without a credential where anonymous use is
-    /// meant: see [`TenantCheck::allow_anonymous`]. A message whose
-    /// credential names that same tenant keeps it. Any other message that
-    /// comes with that server name is refused, a message with a credential
-    /// but no principal among them. The default.
+    /// whose principal the table maps to that same tenant, to a message
+    /// without a principal where a check declares
+    /// [`Check::authenticates_without_principal`], and to a message without
+    /// a principal and without a credential where anonymous use is meant:
+    /// see [`TenantCheck::allow_anonymous`]. A message whose credential
+    /// names that same tenant keeps it. Any other message that comes with
+    /// that server name is refused, a message with a credential but no
+    /// principal among them. The default.
     #[default]
     Checked,
     /// A server name gives its tenant to any message that neither its
@@ -77,7 +79,10 @@ pub enum ServerNameRule {
 /// a tenant it may not have. So is a message with a credential that no check turned into a
 /// principal, as when the listener has no authentication check or one
 /// passes a credential without naming its sender: such a message is not
-/// anonymous, and nothing says it may have the tenant. A server name that
+/// anonymous, and nothing says it may have the tenant, unless a check of
+/// the edge core declares [`Check::authenticates_without_principal`] (for
+/// example, a check that verifies a client certificate on the connection
+/// without setting `principal`). A server name that
 /// is not in the table gives nothing, and the principal and the default
 /// are looked at as before. A tenant a credential names is held to the same
 /// rule: it is taken unless the server name is in the table for another
@@ -258,9 +263,11 @@ impl TenantCheck {
             (ServerNameRule::Anyone, _) => self.by_principal(principal).or(named),
             (ServerNameRule::Checked, None) => self.by_principal(principal),
             (ServerNameRule::Checked, Some(named)) if principal.is_empty() => {
-                // Anonymous use takes the name's tenant only where it is
+                // An empty principal takes the name's tenant only where a
+                // check vouches for unnamed senders or anonymous use is
                 // meant, and is given no other.
-                return self.anonymous_meant().then_some(named);
+                return (self.lineup.authenticates_without_principal || self.anonymous_meant())
+                    .then_some(named);
             }
             // A principal that asked for a tenant it may not have is given
             // no other.
@@ -316,6 +323,7 @@ impl Check for TenantCheck {
             if self.rule == ServerNameRule::Checked
                 && message.principal.is_empty()
                 && self.by_server_name(&ctx.conn.server_name).is_some()
+                && !self.lineup.authenticates_without_principal
             {
                 if !message.credential.is_empty() {
                     // A message that came with a credential is not
@@ -362,7 +370,8 @@ impl Check for TenantCheck {
         let refuses_all = self.rule == ServerNameRule::Checked
             && !self.server_names.is_empty()
             && !self.anonymous_meant()
-            && !self.lineup.authenticates;
+            && !self.lineup.authenticates
+            && !self.lineup.authenticates_without_principal;
         refuses_all.then(|| {
             "the tenant check maps server names to tenants, and no check authenticates the \
              messages that come with them or lets them in as anonymous, so every one of them \
@@ -600,6 +609,20 @@ mod tests {
             .allow_anonymous(true);
         assert_eq!(
             allowed.lookup(b"", "globex.example.com"),
+            Some(&b"globex"[..])
+        );
+        // A check that authenticates without setting a principal also lets
+        // an empty principal take the name's tenant, even when anonymous
+        // use is explicitly refused.
+        let mut unnamed = TenantCheck::new()
+            .server_name("globex.example.com", "globex")
+            .unwrap()
+            .allow_anonymous(false);
+        let mut lineup = Lineup::default();
+        lineup.authenticates_without_principal = true;
+        unnamed.joined(lineup);
+        assert_eq!(
+            unnamed.lookup(b"", "globex.example.com"),
             Some(&b"globex"[..])
         );
     }

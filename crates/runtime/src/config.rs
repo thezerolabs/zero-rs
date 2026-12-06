@@ -60,6 +60,8 @@ pub struct RuntimeConfig {
     /// which is also the most requests a port may have outstanding.
     pub edge_queue: usize,
     /// How many edge ports there can be over the life of the runtime.
+    /// Dropped ports are not reused, so a program that starts servers in
+    /// turn on one runtime sets this to cover all of their edges.
     pub max_edges: usize,
     /// How many items an embedded subscription may hold unread before it is
     /// ended as lagging.
@@ -236,8 +238,12 @@ pub struct RuntimeConfig {
     /// (see [`RuntimeConfig::edge_share`], which is not applied here), and
     /// one tenant's jobs on a port at most half of what the port's other
     /// jobs leave. A port that is the only one alive, while no tenant is
-    /// seen and the embedding program has sent no blob job, is held by this
-    /// number alone, as in 0.2.0.
+    /// seen, is held by this number alone until the embedding program sends
+    /// a blob job, as in 0.2.0. Once it has, the lone port is held to its
+    /// share only while a blob job of the embedding program's is waiting in
+    /// the queue; when none is waiting, the lone port may hold the queue
+    /// less a reserve of an eighth (at least one place, when the queue holds
+    /// at least two), so the embedding program's next job still enters.
     ///
     /// The bytes of the blobs that wait are bounded too: at most
     /// [`RuntimeConfig::max_blob`] for each blob worker. Until an edge port
@@ -292,8 +298,10 @@ pub struct RuntimeConfig {
     /// up on it.
     pub shutdown_grace: Duration,
     /// The most of one edge port's requests that may be in one partition's
-    /// queue at once: the port's share of that queue. A request past it is
-    /// refused as overloaded, while the other ports still enter. A request
+    /// queue at once: the port's share of that queue. While a port is alive,
+    /// the embedding program's own calls are held to the same share. A
+    /// request past it is refused as overloaded, while the other sources
+    /// still enter. A request
     /// gives its place back when the partition takes it from the queue; one
     /// that waits to be made durable holds none.
     ///

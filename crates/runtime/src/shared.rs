@@ -895,8 +895,13 @@ impl<A: App> Shared<A> {
         // it never takes off what was not yet added.
         let admitted = match port {
             None => {
-                blobs.embedded_sends();
-                blobs.admit(waits).then_some(()).ok_or(PastBytes::Bound)
+                if blobs.admit(waits) {
+                    blobs.embedded_enter();
+                    Ok(())
+                } else {
+                    blobs.embedded_seen();
+                    Err(PastBytes::Bound)
+                }
             }
             Some(tenants) => blobs.admit_from_port(job.tenant(), waits, tenants),
         };

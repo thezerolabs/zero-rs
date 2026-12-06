@@ -489,6 +489,28 @@ pub trait Check: Send + 'static {
         false
     }
 
+    /// Whether the check authenticates every message it lets through without
+    /// setting `principal` (for instance, from a client certificate on the
+    /// connection) and checks that the sender may use the connection's server
+    /// name. A check that says so tells the others of its edge core, through
+    /// [`Lineup::authenticates_without_principal`], that a message left
+    /// without a principal is authenticated rather than anonymous or
+    /// unverified, so the tenant check may give it the tenant of its server
+    /// name under `ServerNameRule::Checked`.
+    ///
+    /// Belongs on a check that runs before the tenant check (ordinarily in
+    /// [`Slot::Authenticate`]). Return `true` only when every message this
+    /// check lets pass without a `principal` has been verified for the server
+    /// name it came with, and every other message is refused. The default is
+    /// `false`: a check that does not say so leaves an unnamed message
+    /// carrying a credential refused as forbidden, and one without a
+    /// credential treated as anonymous.
+    ///
+    /// A check that wraps another passes this on to it.
+    fn authenticates_without_principal(&self) -> bool {
+        false
+    }
+
     /// Tells the check what the checks of its edge core are, itself among
     /// them. [`Checks::add`] calls it on every check each time one is
     /// added, so the last call describes them all. A custom check whose
@@ -510,6 +532,7 @@ pub trait Check: Send + 'static {
     ///
     /// A check that wraps another passes
     /// [`allows_anonymous`](Check::allows_anonymous),
+    /// [`authenticates_without_principal`](Check::authenticates_without_principal),
     /// [`joined`](Check::joined) and this call on to it. A wrapped check
     /// that is never told of the others refuses what it was set to let
     /// through, and the server cannot say why at its start.
@@ -597,6 +620,10 @@ pub struct Lineup {
     /// Whether a check says it lets messages with no credential through as
     /// anonymous because it was set up to: see [`Check::allows_anonymous`].
     pub anonymous: bool,
+    /// Whether a check says it authenticates every message it lets through
+    /// without setting `principal`: see
+    /// [`Check::authenticates_without_principal`].
+    pub authenticates_without_principal: bool,
 }
 
 /// The checks of one edge core, in slot order.
@@ -634,6 +661,10 @@ impl Checks {
                 .checks
                 .iter()
                 .any(|(_, check)| check.allows_anonymous()),
+            authenticates_without_principal: self
+                .checks
+                .iter()
+                .any(|(_, check)| check.authenticates_without_principal()),
         };
         for (_, check) in &mut self.checks {
             check.joined(lineup);
@@ -900,9 +931,11 @@ mod tests {
     }
 
     /// Keeps what it was last told of the others, and says it lets
-    /// anonymous messages in when `anonymous`.
+    /// anonymous messages in when `anonymous` or authenticates without
+    /// setting a principal when `unnamed`.
     struct Told {
         anonymous: bool,
+        unnamed: bool,
         lineup: std::sync::Arc<std::sync::Mutex<Lineup>>,
     }
     impl Check for Told {
@@ -914,6 +947,9 @@ mod tests {
         }
         fn allows_anonymous(&self) -> bool {
             self.anonymous
+        }
+        fn authenticates_without_principal(&self) -> bool {
+            self.unnamed
         }
         fn joined(&mut self, lineup: Lineup) {
             *self.lineup.lock().unwrap() = lineup;
@@ -930,6 +966,7 @@ mod tests {
             Slot::Tenant,
             Box::new(Told {
                 anonymous: false,
+                unnamed: false,
                 lineup: told.clone(),
             }),
         );
@@ -940,22 +977,40 @@ mod tests {
         assert_eq!(*told.lock().unwrap(), Lineup::default());
         checks.add(Slot::Authenticate, Box::new(Tag("a")));
         let lineup = *told.lock().unwrap();
-        assert!(lineup.authenticates && !lineup.anonymous, "{lineup:?}");
+        assert!(
+            lineup.authenticates && !lineup.anonymous && !lineup.authenticates_without_principal,
+            "{lineup:?}"
+        );
         assert_eq!(checks.misconfigured(), None);
         checks.add(
             Slot::Custom,
             Box::new(Told {
                 anonymous: true,
+                unnamed: false,
                 lineup: std::sync::Arc::new(std::sync::Mutex::new(Lineup::default())),
             }),
         );
         let lineup = *told.lock().unwrap();
-        assert!(lineup.authenticates && lineup.anonymous, "{lineup:?}");
+        assert!(
+            lineup.authenticates && lineup.anonymous && !lineup.authenticates_without_principal,
+            "{lineup:?}"
+        );
+        checks.add(
+            Slot::Authenticate,
+            Box::new(Told {
+                anonymous: false,
+                unnamed: true,
+                lineup: std::sync::Arc::new(std::sync::Mutex::new(Lineup::default())),
+            }),
+        );
+        let lineup = *told.lock().unwrap();
+        assert!(lineup.authenticates_without_principal, "{lineup:?}");
         // A check that never heard of these is told nothing it reads, says
-        // it lets nobody in as anonymous and has nothing to say against
-        // itself.
+        // it lets nobody in as anonymous or unnamed and has nothing to say
+        // against itself.
         let tag = Tag("t");
         assert!(!tag.allows_anonymous());
+        assert!(!tag.authenticates_without_principal());
         assert_eq!(tag.misconfigured(), None);
     }
 }
