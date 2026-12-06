@@ -165,6 +165,7 @@ mod slot;
 mod stats;
 mod storage;
 mod stream;
+mod system;
 #[cfg(test)]
 mod trip;
 mod watch;
@@ -184,6 +185,7 @@ pub use stats::{
 };
 pub use storage::{DirStorage, ReplicaDirs, Storage, draw_routing_seed};
 pub use stream::{Next, Subscription, TimedOut};
+pub use system::{System, SystemEvent, SystemFeed};
 pub use zr_base::SmallBytes;
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};

@@ -35,6 +35,7 @@ use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
 use crate::stream::Subscription;
+use crate::system::{System, SystemShared};
 use crate::watch::Stall;
 
 pub(crate) type MakeView<A> =
@@ -652,6 +653,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             left_running: lease.left(),
             peers_refused: Mutex::new(Vec::new()),
             cfg,
+            system: Arc::new(SystemShared::new(0)),
         });
         for (part, tables) in shared.parts.iter().zip(tables_shared) {
             if let Some(tables) = tables {
@@ -967,6 +969,25 @@ impl<A: App> Runtime<A> {
     /// The settings the runtime was started with.
     pub fn config(&self) -> &RuntimeConfig {
         &self.shared.cfg
+    }
+
+    /// The system records of partition 0: a writer of them, and the one
+    /// feed of what partition 0 applies ([`System`]).
+    pub fn system(&self) -> System {
+        let shared = self.shared.clone();
+        System::new(
+            self.shared.system.clone(),
+            // Partition 0's thread takes the writes; in a group its
+            // follower feeds the feed from the standby.
+            Arc::new(move || {
+                let part = &shared.parts[0];
+                part.wake();
+                if let Some(follower) = part.catch_up.follower.get() {
+                    follower.unpark();
+                }
+            }),
+            self.shared.clock.clone(),
+        )
     }
 
     /// How the partitions and their followers are doing.

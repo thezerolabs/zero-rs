@@ -2,7 +2,7 @@
 //! process, with links that hand each message straight to the node it is
 //! for.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zero_rs_runtime::{
     Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats, PeerLinks,
-    QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
+    QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, System, SystemEvent,
+    SystemFeed, TcpLinks,
 };
 use zr_cluster::Message;
 use zr_core::{
     App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, Partitioner,
-    QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError,
+    QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError, Timestamp,
 };
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_testkit::HeldClock;
@@ -1809,4 +1810,316 @@ fn a_committed_round_of_a_group_of_three_counts_the_same_hand_offs_and_wake_ups_
         runs.push(figures(&sum));
     }
     assert_eq!(runs[0], runs[1], "the same on each run");
+}
+
+// ----- The system records of partition 0 in a group -----
+
+const FOREVER: Timestamp = Timestamp(u64::MAX);
+
+fn entry(n: u8) -> (Vec<u8>, Timestamp) {
+    (vec![n; 16], FOREVER)
+}
+
+/// Writes a system record to the group as a client that follows refusals
+/// would, as [`ask`] does. Returns the node that took it and its position.
+fn write_system(
+    nodes: &[Option<Runtime<Ledger>>],
+    kind: u8,
+    entries: Vec<(Vec<u8>, Timestamp)>,
+) -> (usize, Lsn) {
+    let deadline = Instant::now() + SETTLE;
+    let mut at = 0;
+    loop {
+        assert!(Instant::now() < deadline, "no node took the system record");
+        let Some(node) = nodes[at].as_ref() else {
+            at = (at + 1) % nodes.len();
+            continue;
+        };
+        let refusal = match node.system().write(kind, entries.clone(), PATIENCE) {
+            Ok(lsn) => return (at, lsn),
+            Err(refusal) => refusal,
+        };
+        match refusal.code {
+            RefusalCode::NotLeader => match refusal.leader {
+                Some(leader)
+                    if usize::from(leader) != at && nodes[usize::from(leader)].is_some() =>
+                {
+                    at = usize::from(leader);
+                }
+                _ => {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            },
+            RefusalCode::Overloaded | RefusalCode::Stopped | RefusalCode::ShuttingDown => {
+                at = (at + 1) % nodes.len();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => panic!("unexpected refusal {refusal:?}"),
+        }
+    }
+}
+
+/// A node's feed of system records, with what it handed out so far.
+struct Fed {
+    system: System,
+    feed: SystemFeed,
+    events: Vec<SystemEvent>,
+    fresh: u64,
+}
+
+impl Fed {
+    fn new(node: &Runtime<Ledger>) -> Fed {
+        let system = node.system();
+        let feed = system.feed().expect("the feed is free");
+        Fed {
+            system,
+            feed,
+            events: Vec::new(),
+            fresh: 0,
+        }
+    }
+
+    fn take(&mut self, wait: Duration) {
+        let (fresh, events) = self.feed.next(wait);
+        assert!(fresh >= self.fresh, "the freshness went back");
+        self.fresh = fresh;
+        self.events.extend(events);
+    }
+
+    /// Whether the copy is fresh now, as last told.
+    fn is_fresh(&self) -> bool {
+        self.fresh > self.system.now()
+    }
+
+    /// The keys of kind 1 the events leave held, as a server applies them:
+    /// a set only adds, and an entry with end zero removes its key.
+    fn held(&self) -> BTreeSet<Vec<u8>> {
+        let mut held = BTreeSet::new();
+        for event in &self.events {
+            match event {
+                SystemEvent::Set(entries) => {
+                    for (kind, key, _) in entries {
+                        if *kind == 1 {
+                            held.insert(key.clone());
+                        }
+                    }
+                }
+                SystemEvent::Applied(applied) if applied.kind == 1 => {
+                    for (key, end) in &applied.entries {
+                        if *end == Timestamp(0) {
+                            held.remove(key);
+                        } else {
+                            held.insert(key.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        held
+    }
+
+    /// Takes what the feed hands out until `done`, for [`SETTLE`] at most:
+    /// always once first, so that `done` judges the latest it was told.
+    fn until(&mut self, what: &str, mut done: impl FnMut(&Fed) -> bool) {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            self.take(Duration::from_millis(10));
+            if done(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}, fresh {}",
+                self.events,
+                self.fresh
+            );
+        }
+    }
+}
+
+fn keys(of: &[u8]) -> BTreeSet<Vec<u8>> {
+    of.iter().map(|&n| entry(n).0).collect()
+}
+
+#[test]
+fn every_replica_feeds_what_its_group_committed_and_a_backup_refuses_a_write_naming_the_primary() {
+    let (_net, nodes) = group(3, quick, |_| {});
+    let (primary, _) = deposit(&nodes, "amy", 1, 1);
+    let mut fed: Vec<Fed> = nodes.iter().flatten().map(Fed::new).collect();
+    for b in (0..3).filter(|&b| b != primary) {
+        let refused = nodes[b]
+            .as_ref()
+            .unwrap()
+            .system()
+            .write(1, vec![entry(1)], PATIENCE)
+            .unwrap_err();
+        assert_eq!(refused.code, RefusalCode::NotLeader, "{refused}");
+        assert_eq!(refused.leader.map(usize::from), Some(primary), "{refused}");
+    }
+    let (at, lsn) = write_system(&nodes, 1, vec![entry(1), entry(2)]);
+    assert_eq!(at, primary);
+    for f in &mut fed {
+        f.until("the record and a fresh copy", |f| {
+            f.held() == keys(&[1, 2]) && f.is_fresh()
+        });
+        // The whole set came first, then the record itself, in order.
+        assert!(matches!(f.events[0], SystemEvent::Set(_)), "{:?}", f.events);
+        assert!(
+            f.events
+                .iter()
+                .any(|e| matches!(e, SystemEvent::Applied(a) if a.lsn == lsn)),
+            "{:?}",
+            f.events
+        );
+    }
+    write_system(&nodes, 1, vec![(entry(1).0, Timestamp(0))]);
+    for f in &mut fed {
+        f.until("the removal", |f| f.held() == keys(&[2]));
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_replica_cut_off_from_its_group_is_not_fresh_once_the_bound_passes_and_is_again_once_back() {
+    const WITHIN: Duration = Duration::from_millis(100);
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            cfg.fresh_within = Some(WITHIN);
+            Some(start(&disk(), cfg, net.links(me), |_| {}).unwrap())
+        })
+        .collect();
+    let (primary, _) = deposit(&nodes, "bo", 1, 1);
+    let mut fed: Vec<Fed> = nodes.iter().flatten().map(Fed::new).collect();
+    for f in &mut fed {
+        f.until("a fresh copy", Fed::is_fresh);
+    }
+    let cut = (primary + 1) % 3;
+    let other = (primary + 2) % 3;
+    net.cut(cut, true);
+    let cut_at = fed[cut].system.now();
+    // What the others commit meanwhile does not reach it.
+    write_system(&nodes, 1, vec![entry(3)]);
+    fed[cut].until("the copy to go stale", |f| !f.is_fresh());
+    // It was vouched for no longer than the bound after it was cut off,
+    // and the time it takes a message in hand to be read.
+    let slack = 200_000_000;
+    assert!(
+        fed[cut].fresh <= cut_at + WITHIN.as_nanos() as u64 + slack,
+        "fresh until {} though cut off at {cut_at}",
+        fed[cut].fresh
+    );
+    assert!(!fed[cut].held().contains(&entry(3).0));
+    for at in [primary, other] {
+        fed[at].until("the record on a replica still in the group", |f| {
+            f.held().contains(&entry(3).0) && f.is_fresh()
+        });
+    }
+    net.cut(cut, false);
+    fed[cut].until("the record once back, and a fresh copy", |f| {
+        f.held().contains(&entry(3).0) && f.is_fresh()
+    });
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn after_its_primary_stops_the_new_primary_takes_system_records_and_every_replica_feeds_them() {
+    let (_net, mut nodes) = group(3, quick, |_| {});
+    let (primary, _) = deposit(&nodes, "cy", 1, 1);
+    let mut fed: Vec<Option<Fed>> = nodes.iter().map(|n| n.as_ref().map(Fed::new)).collect();
+    write_system(&nodes, 1, vec![entry(1)]);
+    fed[primary] = None;
+    nodes[primary].take().unwrap().shutdown();
+    let (next, _) = write_system(&nodes, 1, vec![entry(2)]);
+    assert_ne!(next, primary);
+    for f in fed.iter_mut().flatten() {
+        f.until("both records on the replicas left, and a fresh copy", |f| {
+            f.held() == keys(&[1, 2]) && f.is_fresh()
+        });
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_replica_that_was_down_is_fresh_only_once_it_holds_what_was_committed_while_it_was() {
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let config = |me: usize| {
+        let mut cfg = GroupConfig::new(7, me as u16, 3);
+        cfg.new_group = true;
+        cfg.tune = quick;
+        cfg
+    };
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3)
+        .map(|me| Some(start(&disks[me], config(me), net.links(me as u16), |_| {}).unwrap()))
+        .collect();
+    let (primary, _) = deposit(&nodes, "di", 1, 1);
+    write_system(&nodes, 1, vec![entry(1)]);
+    let down = (primary + 1) % 3;
+    nodes[down].take().unwrap().shutdown();
+    for n in 2..=20 {
+        write_system(&nodes, 1, vec![entry(n)]);
+    }
+    net.restart(down);
+    let mut cfg = config(down);
+    cfg.new_group = false;
+    nodes[down] = Some(start(&disks[down], cfg, net.links(down as u16), |_| {}).unwrap());
+    let mut f = Fed::new(nodes[down].as_ref().unwrap());
+    let all: Vec<u8> = (1..=20).collect();
+    f.until("a fresh copy", Fed::is_fresh);
+    // Fresh only with everything committed while it was down.
+    assert_eq!(f.held(), keys(&all));
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_group_whose_standby_takes_no_snapshots_is_never_fresh_and_health_says_why() {
+    let (_net, nodes) = group(3, quick, |c| c.snapshot_every = 0);
+    deposit(&nodes, "ed", 1, 1);
+    write_system(&nodes, 1, vec![entry(1)]);
+    let mut fed: Vec<Fed> = nodes.iter().flatten().map(Fed::new).collect();
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        for f in &mut fed {
+            f.take(Duration::from_millis(10));
+            assert_eq!(f.fresh, 0);
+            assert!(f.events.is_empty(), "{:?}", f.events);
+        }
+    }
+    for node in nodes.iter().flatten() {
+        wait_until("the note", || {
+            node.health().followers.iter().any(|(p, name, why)| {
+                *p == 0 && name == "system records" && why.contains("standby")
+            })
+        });
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_group_whose_copies_would_never_be_fresh_is_refused() {
+    let mut cfg = GroupConfig::new(7, 0, 3);
+    cfg.new_group = true;
+    cfg.fresh_within = Some(Duration::ZERO);
+    let net = Net::new(3);
+    match start(&disk(), cfg, net.links(0), |_| {}) {
+        Err(RuntimeError::Config(why)) => assert!(why.contains("fresh_within"), "{why}"),
+        Err(other) => panic!("the wrong error: {other}"),
+        Ok(_) => panic!("started"),
+    }
 }

@@ -93,6 +93,7 @@ use crate::shared::{
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
 use crate::stream::Offer;
+use crate::system::{SystemShared, SystemSide};
 use crate::watch::Stall;
 
 /// How a runtime joins a replication group. Given to
@@ -136,6 +137,12 @@ pub struct GroupConfig {
     /// their bounds. The default leaves them as [`ReplicaConfig::new`] made
     /// them.
     pub tune: fn(&mut ReplicaConfig),
+    /// How long after the latest time as of which this node held every
+    /// system record its group had committed of partition 0 its copy of
+    /// them is fresh ([`System`](crate::System)): what a token check that
+    /// waits for a fresh copy allows for a revocation it has not heard of.
+    /// `None`, the default: four of partition 0's heartbeats.
+    pub fresh_within: Option<Duration>,
 }
 
 fn as_is(_: &mut ReplicaConfig) {}
@@ -154,6 +161,16 @@ impl GroupConfig {
             inbox_bytes: 64 << 20,
             disk_queue: 1 << 14,
             tune: as_is,
+            fresh_within: None,
+        }
+    }
+
+    /// How long a copy of partition 0's system records is fresh after a
+    /// confirmed time ([`GroupConfig::fresh_within`]).
+    fn fresh_within(&self) -> Nanos {
+        match self.fresh_within {
+            Some(within) => u64::try_from(within.as_nanos()).unwrap_or(u64::MAX),
+            None => self.replica_config(0, 0).heartbeat.saturating_mul(4),
         }
     }
 
@@ -1039,7 +1056,14 @@ struct GroupPart<A: App, H: Hooks<A>> {
     sent_by_time: u64,
     reported_stop: bool,
     published: EngineStats,
+    /// Partition 0's side of the system records ([`crate::system`]);
+    /// `None` on every other partition.
+    system: Option<SystemSide>,
 }
+
+/// Why a system record written by a primary that left its view is not
+/// answered as written.
+const LEFT_VIEW: &str = "the primary left its view before the system record was committed: it may or may not be written";
 
 impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// The replica's time: the runtime clock's monotonic time.
@@ -1114,7 +1138,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             // sees what was handed to it, or whoever handed it sees that it
             // sleeps and unparks it.
             fence(Ordering::SeqCst);
-            let waiting = (self.can_accept() && !self.rx.is_empty()) || self.inbox.has_any();
+            let waiting = (self.can_accept() && !self.rx.is_empty())
+                || self.inbox.has_any()
+                || (self.system.is_some() && shared.system.has_news());
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
                 std::thread::park_timeout(wait);
@@ -1138,6 +1164,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let reason = lock(&me.reason)
             .clone()
             .unwrap_or_else(|| "the partition failed".to_string());
+        self.refuse_system(&Refusal::new(RefusalCode::Stopped, reason.clone()));
         self.disk.stop();
         while !shared.shutdown.load(Ordering::Relaxed) {
             lock(&self.inbox.peer).take_into(&mut self.peers);
@@ -1259,12 +1286,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             // for the turn.
             self.shared.taken_from_queue(self.id, embedded);
         }
-        if taken > 0 || self.member.engine().is_some() {
+        // The system records written meanwhile go into the batch too.
+        let wrote = self.system.is_some() && self.take_system_writes();
+        if taken > 0 || wrote || self.member.engine().is_some() {
             // The engine decides what it was given and what its timers
             // asked for, and its batch goes to the replica.
             self.after();
         }
-        worked |= taken > 0;
+        worked |= taken > 0 || wrote;
         if worked {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
@@ -1280,7 +1309,66 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.release();
             worked = true;
         }
+        if self.system.is_some() {
+            worked |= self.settle_system();
+        }
         worked
+    }
+
+    /// Partition 0: writes the system records waiting in their slot, if
+    /// the replica is the primary with its engine up; refuses them
+    /// otherwise, naming the primary when it is known. One relaxed load
+    /// when there is nothing.
+    fn take_system_writes(&mut self) -> bool {
+        let system = &self.shared.system;
+        let Some(side) = self.system.as_mut() else {
+            return false;
+        };
+        if !system.has_news() {
+            return false;
+        }
+        let view = self.replica.view();
+        for write in system.take_writes() {
+            match self.member.system(write.kind, &write.entries()) {
+                Ok(lsn) => side.wait(view, lsn, write.answer),
+                Err(refusal) => {
+                    let _ = write.answer.try_send(Err(refusal));
+                }
+            }
+        }
+        true
+    }
+
+    /// Partition 0, at the end of a turn: answers the system records
+    /// written that the group has committed in the view they were written
+    /// in, refuses those of a view the replica left, and, while the feed is
+    /// taken, publishes the replica's commit point and the time it
+    /// confirmed with it, which the standby's freshness is judged on.
+    fn settle_system(&mut self) -> bool {
+        let Some(side) = self.system.as_mut() else {
+            return false;
+        };
+        let replica = &self.replica;
+        let answered = side.is_waiting()
+            && side.settle(replica.view(), replica.commit(), || {
+                Refusal::not_leader(replica.leader(), LEFT_VIEW)
+            });
+        if self.shared.system.feeding().is_some() {
+            self.shared
+                .system
+                .confirm(replica.commit(), replica.confirmed());
+        }
+        answered
+    }
+
+    /// Partition 0, as its thread leaves or stops: every system record
+    /// written and not yet answered, and every write still in the slot or
+    /// sent from here on, is refused with `refusal`.
+    fn refuse_system(&mut self, refusal: &Refusal) {
+        if let Some(side) = self.system.as_mut() {
+            side.refuse_all(refusal);
+            self.shared.system.close(refusal);
+        }
     }
 
     /// Counts what this turn took from the inbox: the messages, as the inbox
@@ -1794,6 +1882,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             guarded(|| self.refuse(request, refusal));
         }
         guarded(|| self.publish());
+        let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+        guarded(|| self.refuse_system(&refusal));
         for edge in std::mem::take(&mut self.touched) {
             if let Some(port) = shared.edge(edge) {
                 guarded(|| port.wake());
@@ -1809,6 +1899,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn wind_down(&mut self) {
         #[cfg(test)]
         crate::trip::at(&self.shared, self.id, crate::trip::Place::WindDown);
+        if self.system.is_some() {
+            // No more system records are taken; those written may still be
+            // committed in the grace below.
+            self.shared.system.close(&shutting_down());
+        }
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered
@@ -1860,6 +1955,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 engine.end_subscriptions(shutting_down());
             }
             self.release();
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.settle_system();
+            self.refuse_system(&shutting_down());
         }));
         self.publish();
         self.disk.stop();
@@ -1940,6 +2039,13 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     let rc = group.replica_config(0, 0);
     if let Err(why) = rc.check() {
         return Err(RuntimeError::Config(format!("the group: {why}")));
+    }
+    if group.fresh_within.is_some_and(|within| within.is_zero()) {
+        return Err(RuntimeError::Config(
+            "the group: fresh_within is zero, so no copy of the system records would ever be \
+             fresh"
+                .to_string(),
+        ));
     }
     // A replica's log is released behind the snapshot before its standby's
     // newest. At one record a batch, a log that cannot hold two stretches of
@@ -2121,6 +2227,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         left_running: lease.left(),
         peers_refused: Mutex::new(Vec::new()),
         cfg,
+        system: Arc::new(SystemShared::new(group.fresh_within())),
     });
     let mut runtime = Runtime {
         shared: shared.clone(),
@@ -2172,6 +2279,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             sent_by_time: 0,
             reported_stop: false,
             published: EngineStats::default(),
+            system: (id == 0).then(SystemSide::default),
         };
         let core = shared.cfg.pin_from.map(|first| first + partition);
         let handle = runtime

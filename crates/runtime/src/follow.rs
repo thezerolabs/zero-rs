@@ -30,6 +30,7 @@ use crate::partition::panic_text;
 use crate::request::Token;
 use crate::scrub::Paced;
 use crate::shared::{Shared, later};
+use crate::system::{SystemEvent, set_of};
 
 /// How long a follower that failed waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
@@ -56,6 +57,12 @@ const THREAD: &str = "follower thread";
 
 /// What health calls the scrub of a partition's log.
 const SCRUB: &str = "scrub";
+/// The name health gives the feed of system records.
+const SYSTEM: &str = "system records";
+/// Why a partition 0 of a group without a standby feeds no system records.
+const NO_STANDBY: &str = "partition 0 has no standby (snapshots are off, or the application \
+     takes none), so this node never holds a fresh copy of the system records: token checks \
+     that wait for one are refused";
 
 /// Runs `work`, and returns what a panic in it said.
 fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
@@ -139,6 +146,12 @@ pub(crate) struct PartFollowers<A: App> {
     /// For an application with tables: the ends of the queues to the
     /// partition, and when its standby last published a version.
     pub(crate) tables: Option<FollowerTables<A>>,
+    /// Partition 0 of a group: the taker of the feed of system records the
+    /// standby last handed the whole set to, 0 for none.
+    fed: u64,
+    /// Whether health was told that partition 0 of a group has no standby
+    /// to feed the system records from.
+    unfed: bool,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -163,6 +176,8 @@ impl<A: App> PartFollowers<A> {
             left: false,
             scrub: None,
             tables: None,
+            fed: 0,
+            unfed: false,
         }
     }
 
@@ -291,6 +306,9 @@ impl<A: App> PartFollowers<A> {
         }
         self.replica = Some(begin.start()?);
         self.restarted = installed;
+        // The new standby watches nothing yet: the feed is handed the
+        // whole set again.
+        self.fed = 0;
         Ok(true)
     }
 
@@ -392,6 +410,9 @@ impl<A: App> PartFollowers<A> {
         let (moved, erred) = self.step_replica(shared, now);
         progress |= moved;
         failed |= erred;
+        if self.partition == 0 && shared.parts[0].group.get().is_some() {
+            progress |= self.feed_system(shared);
+        }
         if let (Some(tables), Some(replica)) = (&mut self.tables, &self.replica) {
             // The versions the standby publishes, and the copy the engine
             // asks for after a breach.
@@ -447,6 +468,54 @@ impl<A: App> PartFollowers<A> {
         self.release(shared);
         self.retry_at = failed.then(|| Instant::now() + RETRY);
         progress
+    }
+
+    /// Partition 0 of a group: hands the feed of system records what the
+    /// standby applied, which is what the group committed, in order: the
+    /// whole set first, and again after the standby started over; then
+    /// tells where the standby got to, which with the time the replica
+    /// last confirmed says until when the copy is fresh ([`crate::system`]).
+    /// A single node's feed is its partition's own.
+    fn feed_system(&mut self, shared: &Shared<A>) -> bool {
+        let system = &shared.system;
+        let Some(generation) = system.feeding() else {
+            if self.fed != 0
+                && let Some(replica) = &mut self.replica
+            {
+                // Nobody takes them: what was kept for the last taker goes.
+                let _ = replica.take_system();
+            }
+            return false;
+        };
+        let Some(replica) = &mut self.replica else {
+            if !self.unfed {
+                self.unfed = true;
+                self.set_note(shared, SYSTEM, Some(NO_STANDBY.to_string()));
+            }
+            return false;
+        };
+        let mut moved = false;
+        if generation != self.fed {
+            replica.watch_system();
+            let _ = replica.take_system();
+            system.push(generation, set_of(replica.core().system()));
+            self.fed = generation;
+            moved = true;
+        } else {
+            let (rebuilt, applied) = replica.take_system();
+            if rebuilt {
+                // The set holds what the records applied since hold.
+                system.push(generation, set_of(replica.core().system()));
+                moved = true;
+            } else {
+                for applied in applied {
+                    system.push(generation, SystemEvent::Applied(applied));
+                    moved = true;
+                }
+            }
+        }
+        system.standby_at(replica.core().applied());
+        moved
     }
 
     /// Lets the log drop what no follower needs any more.

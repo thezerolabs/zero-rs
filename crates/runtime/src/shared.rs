@@ -21,6 +21,7 @@ use crate::load::TablesShared;
 use crate::request::{Request, Token};
 use crate::scrub::ScrubCounts;
 use crate::stats::{AtomicEngineStats, PartitionStats};
+use crate::system::SystemShared;
 use crate::watch::Stall;
 
 /// A partition's thread is awake, or about to look at its queue.
@@ -578,6 +579,8 @@ pub(crate) struct Shared<A: App> {
     /// The peers a replica's links refused for placing keys otherwise, as
     /// [`Health::peers_refused`](crate::Health::peers_refused) lists them.
     pub(crate) peers_refused: Mutex<Vec<String>>,
+    /// The system records of partition 0 ([`crate::system`]).
+    pub(crate) system: Arc<SystemShared>,
 }
 
 /// The time `by` after `at`, or the latest that can be told before it: a

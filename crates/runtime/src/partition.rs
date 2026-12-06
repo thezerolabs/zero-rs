@@ -21,6 +21,7 @@ use crate::load::PartitionTables;
 use crate::request::{Request, Token};
 use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, later, shutting_down};
 use crate::stream::Offer;
+use crate::system::{SystemEvent, SystemSide, set_of};
 
 /// How long the thread sleeps at a time while a write is on its way to the
 /// disk, in a log whose wait the thread's bell cannot end, and nothing else
@@ -63,6 +64,9 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// For an application with tables: the ends of the queues to the
     /// standby and the loader.
     tables: Option<PartitionTables<A>>,
+    /// Partition 0's side of the system records ([`crate::system`]);
+    /// `None` on every other partition.
+    system: Option<SystemSide>,
 }
 
 /// What a panic said, for whoever is told of it.
@@ -104,6 +108,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             stamped: 0,
             resubmits: zr_io::Resubmits::default(),
             tables: None,
+            system: (id == 0).then(SystemSide::default),
         }
     }
 
@@ -226,7 +231,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             fence(Ordering::SeqCst);
             let waiting = (can_take && !self.rx.is_empty())
                 || me.catch_up.has_reports()
-                || self.tables.as_ref().is_some_and(PartitionTables::has_news);
+                || self.tables.as_ref().is_some_and(PartitionTables::has_news)
+                || (self.system.is_some() && shared.system.has_news());
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 if in_ring {
                     me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
@@ -314,7 +320,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             self.arriving |= appending && taken > 0;
             worked |= taken > 0;
         }
+        if self.system.is_some() {
+            // The system records written meanwhile go into the batch being
+            // built, as the requests just taken do.
+            worked |= self.take_system_writes();
+        }
         worked |= self.engine.tick();
+        if self.system.is_some() {
+            worked |= self.system_after_tick();
+        }
         self.note_write();
         if worked {
             // Before anything is handed out, so that whoever has an answer
@@ -375,6 +389,87 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             } else if engine.is_stopped() {
                 stall.end();
             }
+        }
+    }
+
+    /// Partition 0: writes the system records waiting in their slot, each
+    /// answered once durable, or at once with the engine's refusal; and
+    /// notes a new taker of the feed. One relaxed load when there is
+    /// nothing.
+    fn take_system_writes(&mut self) -> bool {
+        let system = &self.shared.system;
+        let Some(side) = self.system.as_mut() else {
+            return false;
+        };
+        if !system.has_news() {
+            return false;
+        }
+        for write in system.take_writes() {
+            match self.engine.system(write.kind, &write.entries()) {
+                Ok(lsn) => side.wait(0, lsn, write.answer),
+                Err(refusal) => {
+                    let _ = write.answer.try_send(Err(refusal));
+                }
+            }
+        }
+        true
+    }
+
+    /// Partition 0, once the log has moved: answers the system records
+    /// written that are durable now, and feeds the feed's taker, if there
+    /// is one, from the engine: the whole set first, and then each record
+    /// as it is durable. A single node is fresh for good once the set is
+    /// handed out: every record is written through it.
+    fn system_after_tick(&mut self) -> bool {
+        let system = &self.shared.system;
+        let Some(side) = self.system.as_mut() else {
+            return false;
+        };
+        let engine = &mut self.engine;
+        let mut worked = false;
+        if side.is_waiting() {
+            // A single node has one view: nothing is refused for leaving it.
+            worked |= side.settle(0, engine.durable(), shutting_down);
+            if engine.is_stopped() && side.is_waiting() {
+                worked |= side.refuse_all(&Refusal::new(
+                    RefusalCode::Stopped,
+                    format!(
+                        "partition 0 stopped before the system record was durable: it may or may \
+                         not be written: {}",
+                        engine.stop_reason().unwrap_or("stopped")
+                    ),
+                ));
+            }
+        }
+        match system.feeding() {
+            Some(generation) if generation != side.fed => {
+                engine.watch_system();
+                // The set holds what these held.
+                while engine.next_system().is_some() {}
+                system.push(generation, set_of(engine.core().system()));
+                system.fresh_until(u64::MAX);
+                side.fed = generation;
+                worked = true;
+            }
+            Some(generation) => {
+                while let Some(applied) = engine.next_system() {
+                    system.push(generation, SystemEvent::Applied(applied));
+                    worked = true;
+                }
+            }
+            // Nobody takes them: what was kept for the last taker goes.
+            None if side.fed != 0 => while engine.next_system().is_some() {},
+            None => {}
+        }
+        worked
+    }
+
+    /// Partition 0, as its thread leaves: every system record written and
+    /// not yet answered, and every write still in the slot, is refused.
+    fn refuse_system(&mut self, refusal: &Refusal) {
+        if let Some(side) = self.system.as_mut() {
+            side.refuse_all(refusal);
+            self.shared.system.close(refusal);
         }
     }
 
@@ -666,6 +761,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             guarded(|| self.refuse(request, refusal));
         }
         guarded(|| self.publish());
+        let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+        guarded(|| self.refuse_system(&refusal));
         for edge in std::mem::take(&mut self.touched) {
             if let Some(port) = shared.edge(edge) {
                 guarded(|| port.wake());
@@ -713,6 +810,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         if let Some(payload) = failed {
             resume_unwind(payload);
         }
+        if self.system.is_some() {
+            // No more system records are taken; those written may still be
+            // made durable in the grace below.
+            self.shared.system.close(&shutting_down());
+        }
         // Nothing more comes in, so what is built is written as it is.
         self.engine.stop_gathering();
         let shared = self.shared.clone();
@@ -744,6 +846,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 // an open after a crash, which is safe.
                 let _ = self.engine.close();
             }
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.system_after_tick();
+            self.refuse_system(&shutting_down());
         }));
         self.publish();
         self.report_stop();
