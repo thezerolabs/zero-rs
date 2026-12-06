@@ -134,15 +134,17 @@ fn count_tables(catalogue: &[u16], start_table: u16, end_key: Option<&[u8]>) -> 
     hi.saturating_sub(lo) as u32
 }
 
-/// Estimated output file budget (`ceil(bytes / file_cut) + tables`) checked against
-/// [`FILE_CUT_LIMIT`].
-fn estimate_files(bytes: u64, file_cut: u64, tables: u32) -> u32 {
+/// Estimated output file budget (`ceil(bytes / file_cut) + tables + moved_splits`) checked
+/// against [`FILE_CUT_LIMIT`].
+fn estimate_files(bytes: u64, file_cut: u64, tables: u32, moved_splits: u32) -> u32 {
     let size_cuts = if bytes == 0 {
         0
     } else {
         bytes.div_ceil(file_cut.max(1)).min(u64::from(u32::MAX)) as u32
     };
-    size_cuts.saturating_add(tables)
+    size_cuts
+        .saturating_add(tables)
+        .saturating_add(moved_splits)
 }
 
 /// Deterministically chooses the exclusive upper key of the next piece starting at `start` over
@@ -255,11 +257,57 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
         }
     }
 
+    // Identify peer-disjoint active files in O(N log N) time. Each peer-disjoint file starting at
+    // or above `start` may move down unwritten and split surrounding merged output into an extra
+    // file, so include its potential split in `estimate_files` against `FILE_CUT_LIMIT`.
+    let mut order: Vec<usize> = (0..active.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let fa = active[a];
+        let fb = active[b];
+        fa.first_key
+            .cmp(&fb.first_key)
+            .then_with(|| fa.last_key.cmp(&fb.last_key))
+            .then_with(|| fb.last_key_exclusive.cmp(&fa.last_key_exclusive))
+    });
+    let mut is_disjoint = vec![false; active.len()];
+    let mut max_prev: Option<(&[u8], bool)> = None;
+    let mut disjoint_starts: Vec<&[u8]> = Vec::new();
+    for (pos, &idx) in order.iter().enumerate() {
+        let f = active[idx];
+        let overlaps_prev = max_prev.is_some_and(|(pl, pe)| {
+            pl > f.first_key.as_slice() || (!pe && pl == f.first_key.as_slice())
+        });
+        let overlaps_next = order.get(pos + 1).is_some_and(|&nidx| {
+            let next = active[nidx];
+            f.last_key.as_slice() > next.first_key.as_slice()
+                || (!f.last_key_exclusive && f.last_key.as_slice() == next.first_key.as_slice())
+        });
+        if !overlaps_prev && !overlaps_next {
+            is_disjoint[idx] = true;
+            if start.is_none_or(|s| f.first_key.as_slice() >= s) {
+                disjoint_starts.push(f.first_key.as_slice());
+            }
+        }
+        let f_end = (f.last_key.as_slice(), f.last_key_exclusive);
+        let replaces_max =
+            max_prev.is_none_or(|(pl, pe)| f_end.0 > pl || (f_end.0 == pl && !f_end.1 && pe));
+        if replaces_max {
+            max_prev = Some(f_end);
+        }
+    }
+    let count_moved_splits = |end_key: Option<&[u8]>| -> u32 {
+        match end_key {
+            None => disjoint_starts.len() as u32,
+            Some(k) => disjoint_starts.partition_point(|&fk| fk < k) as u32,
+        }
+    };
+
     let total_bytes: u64 = points
         .iter()
         .fold(residual_at_start, |acc, &(_, d)| acc.saturating_add(d));
     let total_tables = catalogue.len() as u32;
-    let total_files = estimate_files(total_bytes, file_cut, total_tables);
+    let total_moved = count_moved_splits(None);
+    let total_files = estimate_files(total_bytes, file_cut, total_tables, total_moved);
     if total_bytes <= piece_bytes && total_files <= FILE_CUT_LIMIT {
         return PieceCut {
             end: None,
@@ -270,44 +318,56 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
 
     // Helper: if the catalogue alone spans more tables than allowed before `limit_key`, find the
     // highest table boundary `t.to_be_bytes()` strictly above `start` that stays within
-    // `FILE_CUT_LIMIT` at byte count `bytes`.
+    // `FILE_CUT_LIMIT` at byte count `bytes` (accounting for potential moved-file splits).
     let table_cap_cut = |bytes: u64| -> Option<(Vec<u8>, u32)> {
-        let size_cuts = estimate_files(bytes, file_cut, 0);
+        let size_cuts = estimate_files(bytes, file_cut, 0, 0);
         let allowed_tables = FILE_CUT_LIMIT.saturating_sub(size_cuts).max(1) as usize;
         if catalogue.len() <= allowed_tables {
             return None;
         }
-        let stop_table = catalogue[allowed_tables];
-        let cut = stop_table.to_be_bytes().to_vec();
-        if start.is_some_and(|s| cut.as_slice() <= s) {
-            let next_idx = catalogue
-                .iter()
-                .position(|&t| start.is_none_or(|s| t.to_be_bytes().as_slice() > s))?;
-            let cut = catalogue[next_idx].to_be_bytes().to_vec();
+        let mut idx = allowed_tables;
+        while idx > 0 {
+            let cut = catalogue[idx].to_be_bytes().to_vec();
+            if start.is_some_and(|s| cut.as_slice() <= s) {
+                break;
+            }
             let tc = count_tables(&catalogue, start_table, Some(&cut));
-            return Some((cut, estimate_files(bytes, file_cut, tc)));
+            let ms = count_moved_splits(Some(&cut));
+            let ef = estimate_files(bytes, file_cut, tc, ms);
+            if ef <= FILE_CUT_LIMIT {
+                return Some((cut, ef));
+            }
+            idx = idx.saturating_sub((ef - FILE_CUT_LIMIT).max(1) as usize);
         }
+        let next_idx = catalogue
+            .iter()
+            .position(|&t| start.is_none_or(|s| t.to_be_bytes().as_slice() > s))?;
+        let cut = catalogue[next_idx].to_be_bytes().to_vec();
         let tc = count_tables(&catalogue, start_table, Some(&cut));
-        Some((cut, estimate_files(bytes, file_cut, tc)))
+        let ms = count_moved_splits(Some(&cut));
+        let ef = estimate_files(bytes, file_cut, tc, ms);
+        (ef <= FILE_CUT_LIMIT).then_some((cut, ef))
     };
 
     // A cut at `k` splits a file `f` if `f` has keys both strictly below `k` and at/above `k`.
-    // When `prev_key` would split a file that is completely disjoint from every peer (e.g. growing
-    // time-ordered runs), step back to the latest clean gap `prev_clean_key` so that file moves
-    // down unwritten instead of being sliced in half.
+    // Track sorted starts and ends so clean-gap detection runs in O(1) amortized per point.
+    let mut ends: Vec<(&[u8], bool)> = active
+        .iter()
+        .map(|f| (f.last_key.as_slice(), f.last_key_exclusive))
+        .collect();
+    ends.sort_unstable_by(|(ka, ea), (kb, eb)| ka.cmp(kb).then_with(|| eb.cmp(ea)));
+    let mut started_idx = 0usize;
+    let mut ended_idx = 0usize;
+
     let crosses = |f: &&FileMeta, k: &[u8]| -> bool {
         f.first_key.as_slice() < k
             && (f.last_key.as_slice() > k || (!f.last_key_exclusive && f.last_key.as_slice() == k))
     };
-    let is_clean_gap = |k: &[u8]| -> bool { !active.iter().any(|f| crosses(f, k)) };
     let splits_disjoint_file = |k: &[u8]| -> bool {
-        active.iter().enumerate().any(|(i, f)| {
-            crosses(f, k)
-                && active
-                    .iter()
-                    .enumerate()
-                    .all(|(j, g)| i == j || !f.overlaps_file(g))
-        })
+        active
+            .iter()
+            .enumerate()
+            .any(|(i, f)| is_disjoint[i] && crosses(f, k))
     };
 
     let mut acc_bytes = residual_at_start;
@@ -327,9 +387,23 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
     };
 
     for (key, delta) in &points {
+        while started_idx < order.len() && active[order[started_idx]].first_key.as_slice() < *key {
+            started_idx += 1;
+        }
+        while ended_idx < ends.len() {
+            let (ek, eexcl) = ends[ended_idx];
+            if ek < *key || (eexcl && ek == *key) {
+                ended_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let clean_gap = started_idx == ended_idx;
+
         let next_bytes = acc_bytes.saturating_add(*delta);
         let next_tables = count_tables(&catalogue, start_table, Some(key));
-        let next_files = estimate_files(next_bytes, file_cut, next_tables);
+        let next_moved = count_moved_splits(Some(key));
+        let next_files = estimate_files(next_bytes, file_cut, next_tables, next_moved);
 
         if next_files > FILE_CUT_LIMIT {
             // Try the exact table boundary before jumping past the limit.
@@ -354,10 +428,11 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
             if let Some(pk) = prev_key {
                 let (ck, cb) = choose_prev(pk, prev_bytes, prev_clean_key, prev_clean_bytes);
                 let tc = count_tables(&catalogue, start_table, Some(&ck));
+                let ms = count_moved_splits(Some(&ck));
                 return PieceCut {
                     end: Some(ck),
                     estimated_bytes: cb,
-                    estimated_files: estimate_files(cb, file_cut, tc),
+                    estimated_files: estimate_files(cb, file_cut, tc, ms),
                 };
             }
         }
@@ -367,10 +442,11 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
         {
             let (ck, cb) = choose_prev(pk, prev_bytes, prev_clean_key, prev_clean_bytes);
             let tc = count_tables(&catalogue, start_table, Some(&ck));
+            let ms = count_moved_splits(Some(&ck));
             return PieceCut {
                 end: Some(ck),
                 estimated_bytes: cb,
-                estimated_files: estimate_files(cb, file_cut, tc),
+                estimated_files: estimate_files(cb, file_cut, tc, ms),
             };
         }
 
@@ -382,26 +458,37 @@ pub fn cut_next_piece(inputs: &[&FileMeta], start: Option<&[u8]>, settings: &Set
         {
             prev_key = Some(*key);
             prev_bytes = acc_bytes;
-            if is_clean_gap(key) {
+            if clean_gap {
                 prev_clean_key = Some(*key);
                 prev_clean_bytes = acc_bytes;
             }
         }
     }
 
-    if total_files > FILE_CUT_LIMIT
-        && let Some((t_cut, t_files)) = table_cap_cut(total_bytes.min(piece_bytes))
-        && (t_cut.as_slice() < max_last || (!max_excl && t_cut.as_slice() == max_last))
-    {
-        let est_b = points
-            .iter()
-            .take_while(|(k, _)| *k < t_cut.as_slice())
-            .fold(residual_at_start, |a, &(_, d)| a.saturating_add(d));
-        return PieceCut {
-            end: Some(t_cut),
-            estimated_bytes: est_b,
-            estimated_files: t_files,
-        };
+    if total_files > FILE_CUT_LIMIT {
+        if let Some((t_cut, t_files)) = table_cap_cut(total_bytes.min(piece_bytes))
+            && (t_cut.as_slice() < max_last || (!max_excl && t_cut.as_slice() == max_last))
+        {
+            let est_b = points
+                .iter()
+                .take_while(|(k, _)| *k < t_cut.as_slice())
+                .fold(residual_at_start, |a, &(_, d)| a.saturating_add(d));
+            return PieceCut {
+                end: Some(t_cut),
+                estimated_bytes: est_b,
+                estimated_files: t_files,
+            };
+        }
+        if let Some(pk) = prev_key {
+            let (ck, cb) = choose_prev(pk, prev_bytes, prev_clean_key, prev_clean_bytes);
+            let tc = count_tables(&catalogue, start_table, Some(&ck));
+            let ms = count_moved_splits(Some(&ck));
+            return PieceCut {
+                end: Some(ck),
+                estimated_bytes: cb,
+                estimated_files: estimate_files(cb, file_cut, tc, ms),
+            };
+        }
     }
 
     PieceCut {
@@ -501,6 +588,7 @@ mod tests {
                 ..Counts::default()
             },
             tables,
+            inputs: Vec::new(),
             ranges: Vec::new(),
             cut_hints: hints,
         }
@@ -578,5 +666,69 @@ mod tests {
             check_version(2),
             Err(FormatError::Version { found: 2, .. })
         ));
+    }
+
+    #[test]
+    fn cut_next_piece_accounts_for_interleaved_moved_file_splits() {
+        let settings = Settings {
+            block_size: 4096,
+            table_bytes: 64 * 1024 * 1024,
+            piece_bytes: 256 * 1024 * 1024,
+            tables: vec![TableSettings::records(1)],
+            ..Settings::default()
+        };
+        let mut files = Vec::new();
+        let mut b = 1u64;
+        // 4,500 tiny peer-disjoint files interleaved with 4,501 overlapping pairs in one table.
+        for i in 0..4_500u64 {
+            let even = key(1, i * 2);
+            files.push(dummy_file(b, even.clone(), even.clone(), 64, Vec::new()));
+            b += 1;
+            files.push(dummy_file(b, even.clone(), even, 64, Vec::new()));
+            b += 1;
+            let odd = key(1, i * 2 + 1);
+            files.push(dummy_file(b, odd.clone(), odd, 64, Vec::new()));
+            b += 1;
+        }
+        let last_even = key(1, 9_000);
+        files.push(dummy_file(
+            b,
+            last_even.clone(),
+            last_even.clone(),
+            64,
+            Vec::new(),
+        ));
+        files.push(dummy_file(
+            b + 1,
+            last_even.clone(),
+            last_even,
+            64,
+            Vec::new(),
+        ));
+
+        let refs: Vec<&FileMeta> = files.iter().collect();
+        let mut start: Option<Vec<u8>> = None;
+        let mut pieces = 0usize;
+        loop {
+            let cut = cut_next_piece(&refs, start.as_deref(), &settings);
+            pieces += 1;
+            assert!(
+                cut.estimated_files <= FILE_CUT_LIMIT,
+                "piece {pieces} exceeded FILE_CUT_LIMIT: {}",
+                cut.estimated_files
+            );
+            match cut.end {
+                Some(end) => {
+                    assert!(start.as_deref().is_none_or(|s| end.as_slice() > s));
+                    start = Some(end);
+                }
+                None => break,
+            }
+            assert!(pieces < 16, "must terminate promptly");
+        }
+        assert!(
+            pieces >= 2,
+            "4,500 moved-file splits must produce >= 2 pieces"
+        );
     }
 }

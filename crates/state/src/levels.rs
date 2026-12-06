@@ -74,6 +74,8 @@ pub struct FileMeta {
     pub counts: Counts,
     /// Tables present in the file, ascending.
     pub tables: Vec<TableRange>,
+    /// Input file ids read to produce this file (empty for flushed runs).
+    pub inputs: Vec<FileId>,
     /// Range deletions carried by this file, sorted and non-overlapping.
     pub ranges: Vec<(Vec<u8>, Vec<u8>)>,
     /// Sampled key/byte cut points derived purely from the file's index.
@@ -192,6 +194,7 @@ impl FileMeta {
             last_key_exclusive,
             counts: footer.counts,
             tables: footer.tables.clone(),
+            inputs: footer.inputs.clone(),
             ranges,
             cut_hints,
         }
@@ -226,6 +229,7 @@ impl FileMeta {
             last_key_exclusive,
             counts: footer.counts,
             tables: footer.tables.clone(),
+            inputs: footer.inputs.clone(),
             ranges,
             cut_hints,
         })
@@ -1057,7 +1061,9 @@ pub struct FlushResult {
     pub newly_planned: Vec<PlannedPiece>,
     /// Checkpoint seals that became ready immediately (e.g. when `F` already reached them).
     pub newly_sealed: Vec<Seal>,
-    /// Checkpoint intent if this boundary was a checkpoint.
+    /// Checkpoint intent if this boundary was a checkpoint and finished logical planning during
+    /// this flush. When causal planning is paused awaiting earlier pieces, this is `None` and the
+    /// exact post-plan intent is returned in [`InstallResult::newly_intents`] once unblocked.
     pub intent: Option<Intent>,
 }
 
@@ -1072,6 +1078,9 @@ pub struct InstallResult {
     pub installed_pieces: Vec<Piece>,
     /// New pieces planned because finishing this piece unblocked later boundaries.
     pub newly_planned: Vec<PlannedPiece>,
+    /// Checkpoint intents newly emitted because earlier paused checkpoint boundaries finished
+    /// logical planning during this call.
+    pub newly_intents: Vec<Intent>,
     /// Checkpoint seals newly ready because `F` advanced.
     pub newly_sealed: Vec<Seal>,
 }
@@ -1169,8 +1178,10 @@ pub struct Levels {
     installed_since_seal: BTreeSet<FileId>,
     /// Newest two counted checkpoints, oldest first.
     kept_seals: Vec<Seal>,
-    /// Checkpoints whose boundary was flushed but not yet logically planned.
-    unplanned_checkpoints: BTreeMap<u64, u64>,
+    /// Emitted checkpoint seals not yet recorded as counted via [`Levels::record_counted_seal`].
+    uncounted_seals: BTreeMap<u64, Seal>,
+    /// Checkpoints whose boundary was flushed but not yet logically planned (`boundary -> small`).
+    unplanned_checkpoints: BTreeMap<u64, Vec<u8>>,
     /// Checkpoints whose logical plan is captured and are waiting for `F >= boundary`.
     waiting_checkpoints: BTreeMap<u64, PlannedCheckpoint>,
     /// Realized outputs retained while any waiting checkpoint still references that piece.
@@ -1232,6 +1243,7 @@ impl Levels {
             installed: Arc::new(list),
             installed_since_seal: BTreeSet::new(),
             kept_seals: Vec::new(),
+            uncounted_seals: BTreeMap::new(),
             unplanned_checkpoints: BTreeMap::new(),
             waiting_checkpoints: BTreeMap::new(),
             realized_pieces: BTreeMap::new(),
@@ -1249,10 +1261,40 @@ impl Levels {
         })
     }
 
-    /// Rebuilds [`Levels`] from a counted checkpoint `seal` and the opened metadata of its files,
-    /// verifying that `settings` match the recorded settings in `seal`.
+    /// Rebuilds [`Levels`] from a quiescent counted checkpoint `seal` (one with no merge in
+    /// progress) and the opened metadata of its files, verifying that `settings` match the
+    /// recorded settings in `seal`.
+    ///
+    /// Checkpoints that may fall mid-merge must be restored with [`Levels::from_checkpoint`] so
+    /// each active merge's cursor clips unretired straddling inputs. When a file in `seal` names
+    /// an input file that is also present in `seal`, `from_seal` refuses the mid-merge seal.
     pub fn from_seal(
         seal: &Seal,
+        files: Vec<FileMeta>,
+        settings: &Settings,
+    ) -> Result<Levels, FormatError> {
+        Levels::from_seal_inner(seal, None, files, settings)
+    }
+
+    /// Rebuilds [`Levels`] from a counted checkpoint `seal`, its companion post-plan `intent` for
+    /// the same boundary and log position, and the opened metadata of `seal`'s files.
+    ///
+    /// Restores any active merges listed in `intent.merges` as [`ActiveMergeView`] slots with
+    /// their exact cursors so straddling inputs are never exposed below the cursor alongside
+    /// completed merge outputs, and shifts deeper levels using the same depth-growth rule applied
+    /// between live boundaries.
+    pub fn from_checkpoint(
+        seal: &Seal,
+        intent: &Intent,
+        files: Vec<FileMeta>,
+        settings: &Settings,
+    ) -> Result<Levels, FormatError> {
+        Levels::from_seal_inner(seal, Some(intent), files, settings)
+    }
+
+    fn from_seal_inner(
+        seal: &Seal,
+        intent: Option<&Intent>,
         files: Vec<FileMeta>,
         settings: &Settings,
     ) -> Result<Levels, FormatError> {
@@ -1260,10 +1302,26 @@ impl Levels {
         rule::check_version(settings.rule_version)?;
         seal.settings.compare(settings)?;
         rule::check_version(seal.settings.rule_version)?;
+        if let Some(int) = intent {
+            int.settings.compare(settings)?;
+            rule::check_version(int.settings.rule_version)?;
+            if int.boundary != seal.boundary || int.position != seal.position {
+                return Err(FormatError::Refused {
+                    what: "a checkpoint",
+                    why: "its intent and seal are not for the same boundary and position",
+                });
+            }
+        }
 
         let mut by_id: BTreeMap<FileId, FileMeta> = files.into_iter().map(|f| (f.id, f)).collect();
-        let mut matched = Vec::with_capacity(seal.files.len());
+        let mut remaining: BTreeMap<FileId, FileMeta> = BTreeMap::new();
         let mut max_lvl = 2u8;
+        if let Some(int) = intent
+            && int.places.len() > 1
+        {
+            let intent_last = u8::try_from(int.places.len() - 1).unwrap_or(u8::MAX);
+            max_lvl = max_lvl.max(intent_last);
+        }
         for sf in &seal.files {
             let Some(mut meta) = by_id.remove(&sf.id) else {
                 return Err(FormatError::Refused {
@@ -1279,35 +1337,265 @@ impl Levels {
             }
             meta.level = sf.level;
             max_lvl = max_lvl.max(sf.level);
-            matched.push(meta);
+            remaining.insert(meta.id, meta);
         }
 
-        let last_bytes: u64 = matched
-            .iter()
-            .filter(|f| f.level == max_lvl && !is_appended_file(f, settings))
-            .fold(0u64, |a, f| a.saturating_add(f.logical_bytes()));
-        let computed_last =
-            1 + rule::tiered_levels(last_bytes, settings.table_bytes, settings.tier_ratio);
-        let last_level = max_lvl.max(computed_last);
+        if intent.is_none() {
+            let is_mid_merge = remaining
+                .values()
+                .any(|f| f.inputs.iter().any(|inp| remaining.contains_key(inp)));
+            if is_mid_merge {
+                return Err(FormatError::Refused {
+                    what: "a seal",
+                    why: "a mid-merge seal requires its companion checkpoint intent",
+                });
+            }
+        }
 
+        struct PendingRestore {
+            orig_inputs: BTreeSet<FileId>,
+            surviving_inputs: Vec<FileMeta>,
+            outputs: Vec<FileMeta>,
+            cursor: Option<Vec<u8>>,
+            src_level: u8,
+            dst_level: u8,
+            appended_table: Option<u16>,
+            is_sweep: bool,
+        }
+
+        let mut restored_merges: Vec<PendingRestore> = Vec::new();
+        if let Some(int) = intent {
+            let intent_pieces: BTreeSet<Piece> = int.pieces.iter().copied().collect();
+            let intent_known: BTreeMap<FileId, &KnownFile> =
+                int.files.iter().map(|f| (f.id, f)).collect();
+            let mut seen_inputs: BTreeSet<FileId> = BTreeSet::new();
+
+            for muw in &int.merges {
+                if muw.inputs.is_empty() {
+                    return Err(FormatError::Damaged {
+                        what: "an intent",
+                        why: "a merge reads no file",
+                    });
+                }
+                let mut orig_inputs = BTreeSet::new();
+                let mut surviving_inputs = Vec::new();
+                for &id in &muw.inputs {
+                    if !seen_inputs.insert(id) {
+                        return Err(FormatError::Damaged {
+                            what: "an intent",
+                            why: "a merge input file is named more than once",
+                        });
+                    }
+                    orig_inputs.insert(id);
+                    if let Some(meta) = remaining.remove(&id) {
+                        surviving_inputs.push(meta);
+                    } else {
+                        // An in-flight range-deletion cut on a merge input may have replaced `id`
+                        // between writing the intent and emitting the seal.
+                        let rep_id = remaining
+                            .values()
+                            .find(|f| {
+                                f.inputs.len() == 1
+                                    && f.inputs[0] == id
+                                    && f.id.job() > 0
+                                    && u8::try_from(f.id.job()).is_ok_and(|job| {
+                                        intent_pieces.contains(&Piece {
+                                            boundary: f.id.boundary(),
+                                            job,
+                                        })
+                                    })
+                                    && intent_known.get(&id).is_none_or(|kf| kf.level == f.level)
+                            })
+                            .map(|f| f.id);
+                        if let Some(rid) = rep_id
+                            && let Some(meta) = remaining.remove(&rid)
+                        {
+                            surviving_inputs.push(meta);
+                        }
+                    }
+                }
+                if surviving_inputs.is_empty() {
+                    continue;
+                }
+
+                let min_in_lvl = surviving_inputs.iter().map(|f| f.level).min().unwrap_or(0);
+                let max_in_lvl = surviving_inputs
+                    .iter()
+                    .map(|f| f.level)
+                    .max()
+                    .unwrap_or(min_in_lvl);
+                let appended_table = if min_in_lvl == 0 {
+                    None
+                } else {
+                    let first_app = appended_table_of(&surviving_inputs[0], settings);
+                    first_app.filter(|&tid| {
+                        surviving_inputs
+                            .iter()
+                            .all(|f| appended_table_of(f, settings) == Some(tid))
+                    })
+                };
+                let (src_level, dst_level, is_sweep) = if min_in_lvl == 0 {
+                    (0, 1, false)
+                } else if appended_table.is_some() {
+                    let dst = if min_in_lvl == max_lvl {
+                        max_lvl
+                    } else {
+                        min_in_lvl + 1
+                    };
+                    (min_in_lvl, dst, false)
+                } else if max_in_lvl == max_lvl {
+                    (max_lvl.saturating_sub(1), max_lvl, true)
+                } else if min_in_lvl + 1 == max_lvl {
+                    (min_in_lvl, max_lvl, true)
+                } else {
+                    (min_in_lvl, min_in_lvl + 1, false)
+                };
+
+                restored_merges.push(PendingRestore {
+                    orig_inputs,
+                    surviving_inputs,
+                    outputs: Vec::new(),
+                    cursor: (!muw.cursor.is_empty()).then(|| muw.cursor.clone()),
+                    src_level,
+                    dst_level,
+                    appended_table,
+                    is_sweep,
+                });
+            }
+
+            let table_matches = |f: &FileMeta, src_level: u8, app_tbl: Option<u16>| -> bool {
+                if src_level == 0 {
+                    true
+                } else if let Some(tid) = app_tbl {
+                    appended_table_of(f, settings) == Some(tid)
+                } else {
+                    appended_table_of(f, settings).is_none()
+                }
+            };
+            let wholly_below = |f: &FileMeta, c: &[u8]| -> bool {
+                f.last_key.as_slice() < c || (f.last_key_exclusive && f.last_key.as_slice() == c)
+            };
+            let is_in_flight_piece = |f: &FileMeta| -> bool {
+                f.id.job() > 0
+                    && u8::try_from(f.id.job()).is_ok_and(|job| {
+                        intent_pieces.contains(&Piece {
+                            boundary: f.id.boundary(),
+                            job,
+                        })
+                    })
+            };
+            let is_dst_erase_cut = |f: &FileMeta, dst_level: u8| -> bool {
+                f.inputs.len() == 1
+                    && intent_known
+                        .get(&f.inputs[0])
+                        .is_some_and(|kf| kf.level == dst_level)
+            };
+
+            // Pass 1: claim unambiguous outputs (all normal sweep files `< cursor`, or files
+            // whose recorded inputs intersect a merge's inputs).
+            for rm in &mut restored_merges {
+                let Some(ref c) = rm.cursor else {
+                    continue;
+                };
+                let mut candidates: Vec<FileId> = remaining
+                    .values()
+                    .filter(|f| {
+                        f.level == rm.dst_level
+                            && table_matches(f, rm.src_level, rm.appended_table)
+                            && wholly_below(f, c)
+                            && (rm.is_sweep
+                                || f.inputs.iter().any(|inp| rm.orig_inputs.contains(inp)))
+                    })
+                    .map(|f| f.id)
+                    .collect();
+                candidates.sort_by_key(|id| chrono_order_key(&remaining[id]));
+                for cid in candidates {
+                    let overlaps = rm.outputs.iter().any(|o| o.overlaps_file(&remaining[&cid]));
+                    if !overlaps && let Some(meta) = remaining.remove(&cid) {
+                        rm.outputs.push(meta);
+                    }
+                }
+            }
+
+            // Pass 2: claim remaining disjoint outputs `< cursor` produced by earlier or
+            // in-flight pieces whose inputs were already wholly retired below `cursor`.
+            for rm in &mut restored_merges {
+                let Some(ref c) = rm.cursor else {
+                    continue;
+                };
+                if rm.is_sweep {
+                    continue;
+                }
+                let min_in_first_pos = rm
+                    .surviving_inputs
+                    .iter()
+                    .map(|f| f.first_position)
+                    .min()
+                    .unwrap_or(0);
+                let max_in_last_pos = rm
+                    .surviving_inputs
+                    .iter()
+                    .map(|f| f.last_position)
+                    .max()
+                    .unwrap_or(0);
+                let mut candidates: Vec<FileId> = remaining
+                    .values()
+                    .filter(|f| {
+                        if f.level != rm.dst_level
+                            || !table_matches(f, rm.src_level, rm.appended_table)
+                            || !wholly_below(f, c)
+                        {
+                            return false;
+                        }
+                        if rm.src_level < rm.dst_level {
+                            (is_in_flight_piece(f) && !is_dst_erase_cut(f, rm.dst_level))
+                                || (min_in_first_pos > 0 && f.last_position >= min_in_first_pos)
+                        } else {
+                            is_in_flight_piece(f) && f.last_position <= max_in_last_pos
+                        }
+                    })
+                    .map(|f| f.id)
+                    .collect();
+                if rm.src_level < rm.dst_level {
+                    candidates.sort_by_key(|id| chrono_order_key(&remaining[id]));
+                } else {
+                    candidates.sort_by_key(|id| {
+                        let f = &remaining[id];
+                        (f.last_position, f.first_position, f.id)
+                    });
+                }
+                for cid in candidates {
+                    let overlaps = rm.outputs.iter().any(|o| o.overlaps_file(&remaining[&cid]));
+                    if !overlaps && let Some(meta) = remaining.remove(&cid) {
+                        rm.outputs.push(meta);
+                    }
+                }
+            }
+        }
+
+        let last_level = max_lvl;
         let mut levels = vec![Vec::<LevelSlot>::new(); usize::from(last_level) + 1];
         let mut logical_levels = vec![Vec::<LogicalRun>::new(); usize::from(last_level) + 1];
 
-        // Level 0: each file is its own flushed run, newest id first.
-        let mut l0: Vec<FileMeta> = matched.iter().filter(|f| f.level == 0).cloned().collect();
-        l0.sort_by_key(|a| std::cmp::Reverse(a.id));
+        // Level 0: each settled file is its own flushed run, newest log position first.
+        let mut l0: Vec<FileMeta> = remaining
+            .values()
+            .filter(|f| f.level == 0)
+            .cloned()
+            .collect();
+        l0.sort_by_key(chrono_order_key);
         for f in l0 {
             let g = RunGroup::single(f, None);
             levels[0].push(LevelSlot::Run(g.clone()));
             logical_levels[0].push(LogicalRun::Realized(g));
         }
 
-        // Levels 1..=last_level: pack non-overlapping files into runs, newest first, keeping
-        // appended tables in their own runs.
+        // Levels 1..=last_level: pack non-overlapping settled files into runs, newest log position
+        // first, keeping appended tables in their own runs.
         for lvl in 1..=last_level {
             let mut normal: Vec<FileMeta> = Vec::new();
             let mut by_appended: BTreeMap<u16, Vec<FileMeta>> = BTreeMap::new();
-            for f in matched.iter().filter(|f| f.level == lvl) {
+            for f in remaining.values().filter(|f| f.level == lvl) {
                 if let Some(tid) = appended_table_of(f, settings) {
                     by_appended.entry(tid).or_default().push(f.clone());
                 } else {
@@ -1326,6 +1614,154 @@ impl Levels {
             }
         }
 
+        // Insert restored active merges at their exact chronological positions with cursors.
+        let mut next_merge_id = 1u64;
+        let mut logical_merges = Vec::with_capacity(restored_merges.len());
+        let mut merge_tracks = BTreeMap::new();
+        for mut rm in restored_merges {
+            let merge_id = next_merge_id;
+            next_merge_id += 1;
+            rm.outputs
+                .sort_by(|a, b| a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id)));
+            let input_runs = if rm.src_level == 0 {
+                let mut l0_in = rm.surviving_inputs.clone();
+                l0_in.sort_by_key(chrono_order_key);
+                l0_in
+                    .into_iter()
+                    .map(|f| RunGroup::single(f, None))
+                    .collect()
+            } else if rm.is_sweep {
+                let upper: Vec<FileMeta> = rm
+                    .surviving_inputs
+                    .iter()
+                    .filter(|f| f.level == rm.src_level)
+                    .cloned()
+                    .collect();
+                let lower: Vec<FileMeta> = rm
+                    .surviving_inputs
+                    .iter()
+                    .filter(|f| f.level != rm.src_level)
+                    .cloned()
+                    .collect();
+                let mut runs = pack_runs(upper, None);
+                runs.extend(pack_runs(lower, None));
+                runs
+            } else {
+                pack_runs(rm.surviving_inputs.clone(), rm.appended_table)
+            };
+
+            let mut remaining_inputs = BTreeMap::new();
+            let mut upper_bound = 0u64;
+            let mut app_tables = BTreeSet::new();
+            let mut has_normal = false;
+            for f in &rm.surviving_inputs {
+                remaining_inputs.insert(f.id, f.clone());
+            }
+            for f in rm.surviving_inputs.iter().chain(&rm.outputs) {
+                upper_bound = upper_bound.saturating_add(f.upper_bound_bytes());
+                for tr in &f.tables {
+                    if settings.table(tr.table).is_some_and(|t| t.appended) {
+                        app_tables.insert(tr.table);
+                    } else {
+                        has_normal = true;
+                    }
+                }
+            }
+            if let Some(tid) = rm.appended_table {
+                app_tables.clear();
+                app_tables.insert(tid);
+                has_normal = false;
+            }
+
+            let bottommost = if rm.is_sweep {
+                true
+            } else if let Some(tid) = rm.appended_table
+                && rm.dst_level == last_level
+            {
+                if rm.src_level == rm.dst_level {
+                    let oldest_in = rm
+                        .surviving_inputs
+                        .iter()
+                        .map(chrono_order_key)
+                        .max()
+                        .expect("non-empty");
+                    !remaining.values().any(|f| {
+                        f.level == last_level
+                            && appended_table_of(f, settings) == Some(tid)
+                            && chrono_order_key(f) > oldest_in
+                    })
+                } else {
+                    !remaining.values().any(|f| {
+                        f.level == last_level && appended_table_of(f, settings) == Some(tid)
+                    })
+                }
+            } else {
+                false
+            };
+
+            let started_boundary = rm
+                .outputs
+                .iter()
+                .filter(|f| f.id.job() > 0)
+                .map(|f| f.id.boundary())
+                .min()
+                .unwrap_or(seal.boundary)
+                .min(seal.boundary);
+
+            let placeholder = LogicalRun::Pending {
+                merge_id,
+                upper_bound_bytes: upper_bound,
+                appended_tables: app_tables,
+                has_normal,
+                dst_is_last: rm.dst_level == last_level,
+            };
+            let view = ActiveMergeView {
+                merge_id,
+                src_level: rm.src_level,
+                dst_level: rm.dst_level,
+                appended_table: rm.appended_table,
+                inputs: input_runs.clone(),
+                outputs: rm.outputs.clone(),
+                cursor: rm.cursor.clone(),
+            };
+            let dst_idx = usize::from(rm.dst_level);
+            if rm.src_level == rm.dst_level {
+                logical_levels[dst_idx].push(placeholder);
+                levels[dst_idx].push(LevelSlot::Merging(view));
+            } else {
+                logical_levels[dst_idx].insert(0, placeholder);
+                levels[dst_idx].insert(0, LevelSlot::Merging(view));
+            }
+
+            merge_tracks.insert(
+                merge_id,
+                InstalledMergeTrack {
+                    next_install_seq: 0,
+                    dst_level: rm.dst_level,
+                    appended_table: rm.appended_table,
+                    all_outputs: rm.outputs.clone(),
+                    held: BTreeMap::new(),
+                },
+            );
+            logical_merges.push(LogicalMerge {
+                id: merge_id,
+                started_boundary,
+                src_level: rm.src_level,
+                dst_level: rm.dst_level,
+                appended_table: rm.appended_table,
+                is_sweep: rm.is_sweep,
+                bottommost,
+                input_runs,
+                remaining_inputs,
+                realized_outputs: rm.outputs,
+                pending_pieces: BTreeSet::new(),
+                cursor: rm.cursor,
+                next_seq: 0,
+                final_scheduled: false,
+                waiting_cuts: BTreeSet::new(),
+            });
+        }
+
         let installed = Arc::new(RunList {
             stamp: 1,
             boundary: seal.boundary,
@@ -1334,10 +1770,10 @@ impl Levels {
             levels,
         });
         let installed_since_seal = installed.file_ids();
-        Ok(Levels {
+        let mut lv = Levels {
             settings: settings.clone(),
             last_level,
-            next_merge_id: 1,
+            next_merge_id,
             latest_boundary: seal.boundary,
             latest_position: seal.position,
             planned_boundary: seal.boundary,
@@ -1345,21 +1781,24 @@ impl Levels {
             installed,
             installed_since_seal,
             kept_seals: vec![seal.clone()],
+            uncounted_seals: BTreeMap::new(),
             unplanned_checkpoints: BTreeMap::new(),
             waiting_checkpoints: BTreeMap::new(),
             realized_pieces: BTreeMap::new(),
             unplanned: VecDeque::new(),
             logical_levels,
-            logical_merges: Vec::new(),
+            logical_merges,
             pending_cuts: VecDeque::new(),
             inflight_cuts: BTreeMap::new(),
             cutting_files: BTreeSet::new(),
             uncompleted_pieces: BTreeMap::new(),
             uninstalled_pieces: BTreeSet::new(),
-            merge_tracks: BTreeMap::new(),
+            merge_tracks,
             held_pieces: BTreeMap::new(),
             appended_stats: BTreeMap::new(),
-        })
+        };
+        lv.maybe_grow_depth();
+        Ok(lv)
     }
 
     /// Store settings fixed at format.
@@ -1519,7 +1958,7 @@ impl Levels {
         self.latest_position = position;
 
         if is_checkpoint {
-            self.unplanned_checkpoints.insert(boundary, position);
+            self.unplanned_checkpoints.insert(boundary, small);
         }
         self.unplanned.push_back(BoundaryEntry {
             boundary,
@@ -1529,13 +1968,11 @@ impl Levels {
             is_checkpoint,
         });
 
-        let newly_planned = self.advance_logical();
+        let (newly_planned, newly_intents) = self.advance_logical();
         let newly_sealed = self.advance_frontier_and_seal();
-        let intent = if is_checkpoint {
-            Some(self.build_intent(boundary, position, small)?)
-        } else {
-            None
-        };
+        let intent = newly_intents
+            .into_iter()
+            .find(|int| int.boundary == boundary);
 
         Ok(FlushResult {
             installed: self.installed.clone(),
@@ -1608,7 +2045,7 @@ impl Levels {
             }
         }
 
-        let newly_planned = self.advance_logical();
+        let (newly_planned, newly_intents) = self.advance_logical();
         let newly_sealed = self.advance_frontier_and_seal();
 
         Ok(InstallResult {
@@ -1616,6 +2053,7 @@ impl Levels {
             held,
             installed_pieces,
             newly_planned,
+            newly_intents,
             newly_sealed,
         })
     }
@@ -1626,6 +2064,7 @@ impl Levels {
     /// removes that seal file and syncs the directory before removing any run file that only it
     /// named.
     pub fn record_counted_seal(&mut self, seal: Seal) -> Option<Seal> {
+        self.uncounted_seals.remove(&seal.boundary);
         if let Some(pos) = self
             .kept_seals
             .iter()
@@ -1641,8 +2080,12 @@ impl Levels {
         } else {
             None
         };
+        if self.kept_seals.len() == 2 {
+            let floor = self.kept_seals[0].boundary;
+            self.uncounted_seals.retain(|&b, _| b >= floor);
+        }
         // Reset `installed_since_seal` to everything live now or held for replay since the newest
-        // counted seal.
+        // counted seal. Any emitted-but-uncounted seal remains pinned via `uncounted_seals`.
         let mut keep = self.installed.file_ids();
         for o in self.held_pieces.values() {
             keep.extend(o.written.iter().map(|f| f.id));
@@ -1656,6 +2099,9 @@ impl Levels {
     pub fn retained_files(&self, extra_pinned: &BTreeSet<FileId>) -> BTreeSet<FileId> {
         let mut keep = extra_pinned.clone();
         for s in &self.kept_seals {
+            keep.extend(s.files.iter().map(|f| f.id));
+        }
+        for s in self.uncounted_seals.values() {
             keep.extend(s.files.iter().map(|f| f.id));
         }
         for cp in self.waiting_checkpoints.values() {
@@ -1708,14 +2154,32 @@ impl Levels {
         dead
     }
 
-    /// Builds a valid checkpoint [`Intent`] for `boundary` and `position` with opaque `small`
-    /// state bytes.
+    /// Builds a valid post-plan checkpoint [`Intent`] for `boundary` and `position` with opaque
+    /// `small` state bytes.
+    ///
+    /// Refuses if causal planning has not yet reached `boundary` (`boundary > self.planned_boundary`),
+    /// so an intent never omits the pieces, active merge cursors, or range-deletion drops chosen
+    /// at `boundary`.
     pub fn build_intent(
         &self,
         boundary: u64,
         position: u64,
         small: Vec<u8>,
     ) -> Result<Intent, FormatError> {
+        if boundary == 0 || boundary > BOUNDARY_MAX {
+            return Err(FormatError::OutOfRange {
+                what: "boundary",
+                value: boundary,
+                least: 1,
+                most: BOUNDARY_MAX,
+            });
+        }
+        if boundary > self.planned_boundary {
+            return Err(FormatError::Refused {
+                what: "an intent",
+                why: "its boundary has not been logically planned yet",
+            });
+        }
         let mut files_map: BTreeMap<FileId, KnownFile> = BTreeMap::new();
         for level in &self.logical_levels {
             for run in level {
@@ -1826,84 +2290,90 @@ impl Levels {
             self.installed_since_seal.insert(f.id);
         }
 
-        // Update installed RunList.
+        // Update installed RunList (falling back to settled Run slots if an owning merge already
+        // finalized).
         let mut next = (*self.installed).clone();
         next.stamp += 1;
-        match merge_owner {
-            Some((mid, is_output)) => {
-                for lvl in &mut next.levels {
-                    for slot in lvl {
-                        if let LevelSlot::Merging(mv) = slot
-                            && mv.merge_id == *mid
-                        {
-                            if *is_output {
-                                mv.outputs.retain(|f| f.id != target_id);
-                                mv.outputs.extend(written.iter().cloned());
-                                mv.outputs.sort_by(|a, b| {
-                                    a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id))
-                                });
-                            } else {
-                                for g in &mut mv.inputs {
-                                    g.replace_file(target_id, &written);
-                                }
-                                mv.inputs.retain(|g| !g.is_empty());
+        let mut replaced_installed = false;
+        if let Some((mid, is_output)) = merge_owner {
+            for lvl in &mut next.levels {
+                for slot in lvl {
+                    if let LevelSlot::Merging(mv) = slot
+                        && mv.merge_id == *mid
+                    {
+                        if *is_output {
+                            mv.outputs.retain(|f| f.id != target_id);
+                            mv.outputs.extend(written.iter().cloned());
+                            mv.outputs.sort_by(|a, b| {
+                                a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id))
+                            });
+                        } else {
+                            for g in &mut mv.inputs {
+                                g.replace_file(target_id, &written);
                             }
+                            mv.inputs.retain(|g| !g.is_empty());
                         }
+                        replaced_installed = true;
                     }
-                }
-                if let Some(track) = self.merge_tracks.get_mut(mid)
-                    && *is_output
-                {
-                    track.all_outputs.retain(|f| f.id != target_id);
-                    track.all_outputs.extend(written.iter().cloned());
                 }
             }
-            None => {
-                for lvl in &mut next.levels {
-                    for slot in lvl.iter_mut() {
-                        if let LevelSlot::Run(g) = slot
-                            && g.replace_file(target_id, &written)
-                        {
-                            break;
-                        }
+            if let Some(track) = self.merge_tracks.get_mut(mid)
+                && *is_output
+            {
+                track.all_outputs.retain(|f| f.id != target_id);
+                track.all_outputs.extend(written.iter().cloned());
+                track
+                    .all_outputs
+                    .sort_by(|a, b| a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id)));
+            }
+        }
+        if !replaced_installed {
+            for lvl in &mut next.levels {
+                for slot in lvl.iter_mut() {
+                    if let LevelSlot::Run(g) = slot
+                        && g.replace_file(target_id, &written)
+                    {
+                        break;
                     }
-                    lvl.retain(|s| !matches!(s, LevelSlot::Run(g) if g.is_empty()));
                 }
+                lvl.retain(|s| !matches!(s, LevelSlot::Run(g) if g.is_empty()));
             }
         }
         self.installed = Arc::new(next);
 
-        // Update logical list.
-        match merge_owner {
-            Some((mid, is_output)) => {
-                if let Some(m) = self.logical_merges.iter_mut().find(|m| m.id == *mid) {
-                    m.waiting_cuts.remove(&target_id);
-                    if *is_output {
-                        m.realized_outputs.retain(|f| f.id != target_id);
-                        m.realized_outputs.extend(written.iter().cloned());
-                    } else {
-                        m.remaining_inputs.remove(&target_id);
-                        for f in &written {
-                            m.remaining_inputs.insert(f.id, f.clone());
-                        }
-                        for g in &mut m.input_runs {
-                            g.replace_file(target_id, &written);
-                        }
-                        m.input_runs.retain(|g| !g.is_empty());
-                    }
+        // Update logical list (with the same settled-slot fallback if the owning merge finalized).
+        let mut replaced_logical = false;
+        if let Some((mid, is_output)) = merge_owner
+            && let Some(m) = self.logical_merges.iter_mut().find(|m| m.id == *mid)
+        {
+            m.waiting_cuts.remove(&target_id);
+            if *is_output {
+                m.realized_outputs.retain(|f| f.id != target_id);
+                m.realized_outputs.extend(written.iter().cloned());
+                m.realized_outputs
+                    .sort_by(|a, b| a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id)));
+            } else {
+                m.remaining_inputs.remove(&target_id);
+                for f in &written {
+                    m.remaining_inputs.insert(f.id, f.clone());
                 }
+                for g in &mut m.input_runs {
+                    g.replace_file(target_id, &written);
+                }
+                m.input_runs.retain(|g| !g.is_empty());
             }
-            None => {
-                for lvl in &mut self.logical_levels {
-                    for run in lvl.iter_mut() {
-                        if let LogicalRun::Realized(g) = run
-                            && g.replace_file(target_id, &written)
-                        {
-                            break;
-                        }
+            replaced_logical = true;
+        }
+        if !replaced_logical {
+            for lvl in &mut self.logical_levels {
+                for run in lvl.iter_mut() {
+                    if let LogicalRun::Realized(g) = run
+                        && g.replace_file(target_id, &written)
+                    {
+                        break;
                     }
-                    lvl.retain(|r| !matches!(r, LogicalRun::Realized(g) if g.is_empty()));
                 }
+                lvl.retain(|r| !matches!(r, LogicalRun::Realized(g) if g.is_empty()));
             }
         }
 
@@ -2044,8 +2514,9 @@ impl Levels {
         }
     }
 
-    fn advance_logical(&mut self) -> Vec<PlannedPiece> {
+    fn advance_logical(&mut self) -> (Vec<PlannedPiece>, Vec<Intent>) {
         let mut emitted = Vec::new();
+        let mut intents = Vec::new();
         while let Some(front) = self.unplanned.front() {
             if !self.can_plan_boundary(front) {
                 break;
@@ -2054,10 +2525,13 @@ impl Levels {
             // Check depth growth strictly between completed boundaries when no last-level merge
             // is pending so every replica shifts levels at the exact same boundary.
             self.maybe_grow_depth();
-            let pieces = self.plan_one_boundary(entry);
+            let (pieces, intent) = self.plan_one_boundary(entry);
             emitted.extend(pieces);
+            if let Some(int) = intent {
+                intents.push(int);
+            }
         }
-        emitted
+        (emitted, intents)
     }
 
     fn is_merge_final_scheduled(&self, merge_id: u64) -> bool {
@@ -2203,12 +2677,16 @@ impl Levels {
                 if m.src_level >= 1 {
                     m.src_level += 1;
                     for g in &mut m.input_runs {
-                        if let Some(first) = g.files.first() {
-                            g.set_level(first.level + 1);
+                        for f in &mut g.files {
+                            if f.level >= 1 {
+                                f.level += 1;
+                            }
                         }
                     }
                     for f in m.remaining_inputs.values_mut() {
-                        f.level += 1;
+                        if f.level >= 1 {
+                            f.level += 1;
+                        }
                     }
                 }
                 if m.dst_level >= 1 {
@@ -2239,6 +2717,7 @@ impl Levels {
                 }
             }
             let mut next = (*self.installed).clone();
+            next.stamp += 1;
             next.levels.insert(1, Vec::new());
             for (lvl_idx, lvl) in next.levels.iter_mut().enumerate().skip(2) {
                 for slot in lvl {
@@ -2247,6 +2726,13 @@ impl Levels {
                         LevelSlot::Merging(mv) => {
                             if mv.src_level >= 1 {
                                 mv.src_level += 1;
+                                for g in &mut mv.inputs {
+                                    for f in &mut g.files {
+                                        if f.level >= 1 {
+                                            f.level += 1;
+                                        }
+                                    }
+                                }
                             }
                             mv.dst_level = lvl_idx as u8;
                             for f in &mut mv.outputs {
@@ -2261,7 +2747,7 @@ impl Levels {
         }
     }
 
-    fn plan_one_boundary(&mut self, entry: BoundaryEntry) -> Vec<PlannedPiece> {
+    fn plan_one_boundary(&mut self, entry: BoundaryEntry) -> (Vec<PlannedPiece>, Option<Intent>) {
         let boundary = entry.boundary;
         let mut emitted: Vec<PlannedPiece> = Vec::new();
         let mut next_job: u8 = 1;
@@ -2309,8 +2795,9 @@ impl Levels {
             self.uninstalled_pieces.insert(id);
             emitted.push(planned);
             if next_job == MAX_PIECES_PER_BOUNDARY {
-                self.finish_boundary_plan(boundary, entry.position, entry.is_checkpoint);
-                return emitted;
+                let intent =
+                    self.finish_boundary_plan(boundary, entry.position, entry.is_checkpoint);
+                return (emitted, intent);
             }
             next_job += 1;
         }
@@ -2430,16 +2917,30 @@ impl Levels {
             next_job += 1;
         }
 
-        self.finish_boundary_plan(boundary, entry.position, entry.is_checkpoint);
-        emitted
+        let intent = self.finish_boundary_plan(boundary, entry.position, entry.is_checkpoint);
+        (emitted, intent)
     }
 
-    fn finish_boundary_plan(&mut self, boundary: u64, position: u64, is_checkpoint: bool) {
+    fn finish_boundary_plan(
+        &mut self,
+        boundary: u64,
+        position: u64,
+        is_checkpoint: bool,
+    ) -> Option<Intent> {
         self.planned_boundary = boundary;
         if is_checkpoint {
-            self.unplanned_checkpoints.remove(&boundary);
+            let small = self
+                .unplanned_checkpoints
+                .remove(&boundary)
+                .unwrap_or_default();
             let cp = self.capture_checkpoint(boundary, position);
             self.waiting_checkpoints.insert(boundary, cp);
+            Some(
+                self.build_intent(boundary, position, small)
+                    .expect("validated boundary already planned"),
+            )
+        } else {
+            None
         }
     }
 
@@ -2567,6 +3068,7 @@ impl Levels {
         for m in &mut self.logical_merges {
             m.realized_outputs.retain(|f| {
                 if dropped_ids.contains(&f.id) {
+                    m.waiting_cuts.remove(&f.id);
                     return false;
                 }
                 if self.cutting_files.contains(&f.id) {
@@ -2576,10 +3078,12 @@ impl Levels {
                 {
                     EraseAction::Keep => true,
                     EraseAction::Drop => {
+                        m.waiting_cuts.remove(&f.id);
                         dropped_ids.insert(f.id);
                         false
                     }
                     EraseAction::Cut => {
+                        m.waiting_cuts.insert(f.id);
                         new_cuts.push(PendingCut {
                             target: f.clone(),
                             level: m.dst_level,
@@ -2593,7 +3097,12 @@ impl Levels {
             let rem_ids: Vec<FileId> = m.remaining_inputs.keys().copied().collect();
             for fid in rem_ids {
                 if dropped_ids.contains(&fid) {
+                    m.waiting_cuts.remove(&fid);
                     m.remaining_inputs.remove(&fid);
+                    for g in &mut m.input_runs {
+                        g.remove_file(fid);
+                    }
+                    m.input_runs.retain(|g| !g.is_empty());
                     continue;
                 }
                 if self.cutting_files.contains(&fid) {
@@ -2604,6 +3113,7 @@ impl Levels {
                 {
                     EraseAction::Keep => {}
                     EraseAction::Drop => {
+                        m.waiting_cuts.remove(&fid);
                         dropped_ids.insert(fid);
                         m.remaining_inputs.remove(&fid);
                         for g in &mut m.input_runs {
@@ -2622,6 +3132,7 @@ impl Levels {
                     }
                 }
             }
+            m.waiting_cuts.retain(|id| !dropped_ids.contains(id));
         }
 
         // Remove dropped files immediately from the installed RunList as well (the newer flush
@@ -2724,7 +3235,7 @@ impl Levels {
                     }
                     _ => None,
                 })
-                .sum();
+                .fold(0u64, u64::saturating_add);
             if bytes < targets[l_idx - 1] {
                 continue;
             }
@@ -2952,6 +3463,7 @@ impl Levels {
         if new_f > self.sealed_frontier {
             self.sealed_frontier = new_f;
             let mut next = (*self.installed).clone();
+            next.stamp += 1;
             next.sealed_frontier = new_f;
             self.installed = Arc::new(next);
         }
@@ -2975,12 +3487,14 @@ impl Levels {
                     }
                 }
             }
-            seals.push(Seal {
+            let seal = Seal {
                 settings: self.settings.clone(),
                 boundary: cp.boundary,
                 position: cp.position,
                 files: files.into_values().collect(),
-            });
+            };
+            self.uncounted_seals.insert(seal.boundary, seal.clone());
+            seals.push(seal);
         }
 
         // Drop realized piece records no longer referenced by any waiting checkpoint.
@@ -3026,8 +3540,8 @@ pub fn remove_seal_before_files(
     Ok(())
 }
 
-fn is_appended_file(f: &FileMeta, settings: &Settings) -> bool {
-    appended_table_of(f, settings).is_some()
+fn chrono_order_key(f: &FileMeta) -> std::cmp::Reverse<(u64, u64, FileId)> {
+    std::cmp::Reverse((f.last_position, f.first_position, f.id))
 }
 
 fn appended_table_of(f: &FileMeta, settings: &Settings) -> Option<u16> {
@@ -3073,21 +3587,20 @@ fn pack_runs(mut files: Vec<FileMeta>, appended_table: Option<u16>) -> Vec<RunGr
     if files.is_empty() {
         return Vec::new();
     }
-    // Newest files first by id; pack non-overlapping files into disjoint runs while keeping
-    // chronological order between overlapping runs.
-    files.sort_by_key(|a| std::cmp::Reverse(a.id));
+    // Newest files first by log position (breaking ties deterministically by id). Never place a
+    // file at or above any already-placed overlapping file, even if it is disjoint from an
+    // earlier group, so relative chronological order is preserved across overlapping chains.
+    files.sort_by_key(chrono_order_key);
     let mut groups: Vec<Vec<FileMeta>> = Vec::new();
     for f in files {
-        let mut placed = false;
-        for g in &mut groups {
-            if g.iter().all(|other| !other.overlaps_file(&f)) {
-                g.push(f.clone());
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
+        let min_group = groups
+            .iter()
+            .rposition(|g| g.iter().any(|other| other.overlaps_file(&f)))
+            .map_or(0, |idx| idx + 1);
+        if min_group == groups.len() {
             groups.push(vec![f]);
+        } else {
+            groups[min_group].push(f);
         }
     }
     groups
@@ -3102,4 +3615,141 @@ fn _assert_send_sync() {
     fn assert_send<T: Send>() {}
     assert_send::<Levels>();
     assert_send::<RunList>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::TableSettings;
+
+    fn mk_key(t: u16, n: u64) -> Vec<u8> {
+        let mut v = t.to_be_bytes().to_vec();
+        v.extend_from_slice(&n.to_be_bytes());
+        v
+    }
+
+    fn mk_meta(b: u64, job: u32, lvl: u8, pos: u64, lo: u64, hi: u64, bytes: u64) -> FileMeta {
+        FileMeta {
+            id: FileId::new(b, job, 0).unwrap(),
+            level: lvl,
+            written_level: lvl,
+            len: 4096,
+            footer_hash: [b as u8; 32],
+            first_position: pos,
+            last_position: pos,
+            first_key: mk_key(1, lo),
+            last_key: mk_key(1, hi),
+            last_key_exclusive: false,
+            counts: Counts {
+                entries: 1,
+                puts: 1,
+                key_bytes: 10,
+                value_bytes: bytes,
+                ..Counts::default()
+            },
+            tables: vec![TableRange {
+                table: 1,
+                entries: 1,
+                ranges: 0,
+                first_key: mk_key(1, lo),
+                last_key: mk_key(1, hi),
+            }],
+            inputs: Vec::new(),
+            ranges: Vec::new(),
+            cut_hints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn install_erase_cut_falls_back_to_settled_run_after_merge_finalizes() {
+        let settings = Settings {
+            block_size: 4096,
+            table_bytes: 64 * 1024,
+            tier_ratio: 4,
+            piece_bytes: 256 * 1024,
+            tables: vec![TableSettings::records(1)],
+            ..Settings::default()
+        };
+        let mut lv = Levels::new(settings).unwrap();
+        let settled = mk_meta(2, 1, 1, 2, 10, 20, 100);
+        let replacement = mk_meta(3, 1, 1, 2, 10, 12, 50);
+
+        let mut next = (*lv.installed).clone();
+        next.levels[1].push(LevelSlot::Run(RunGroup::single(settled.clone(), None)));
+        lv.installed = Arc::new(next);
+        lv.logical_levels[1].push(LogicalRun::Realized(RunGroup::single(
+            settled.clone(),
+            None,
+        )));
+
+        let cut_piece = Piece {
+            boundary: 3,
+            job: 1,
+        };
+        let planned = PlannedPiece {
+            id: cut_piece,
+            estimated_bytes: settled.len,
+            kind: PieceKind::EraseCut {
+                target: settled.clone(),
+                level: 1,
+                last_level: false,
+                erase: vec![(mk_key(1, 15), mk_key(1, 25))],
+                // Owning merge 99 already finalized and left settled `Run` slots behind.
+                merge_owner: Some((99, true)),
+            },
+        };
+        lv.cutting_files.insert(settled.id);
+        lv.inflight_cuts.insert(
+            cut_piece,
+            InflightCut {
+                target: settled.clone(),
+                level: 1,
+            },
+        );
+        lv.uncompleted_pieces.insert(cut_piece, planned);
+        lv.uninstalled_pieces.insert(cut_piece);
+
+        let output = PieceOutput {
+            piece: cut_piece,
+            written: vec![replacement.clone()],
+            moved: Vec::new(),
+            stats: PieceStats::default(),
+        };
+        lv.complete_piece(output).unwrap();
+
+        let ids = lv.installed().file_ids();
+        assert!(!ids.contains(&settled.id));
+        assert!(ids.contains(&replacement.id));
+        let logical_has_rep = lv.logical_levels[1].iter().any(|r| {
+            matches!(r, LogicalRun::Realized(g) if g.files.iter().any(|f| f.id == replacement.id))
+        });
+        let logical_has_old = lv.logical_levels[1].iter().any(
+            |r| matches!(r, LogicalRun::Realized(g) if g.files.iter().any(|f| f.id == settled.id)),
+        );
+        assert!(logical_has_rep && !logical_has_old);
+    }
+
+    #[test]
+    fn start_due_merges_saturates_u64_byte_sum() {
+        let settings = Settings {
+            block_size: 4096,
+            table_bytes: 64 * 1024,
+            tier_ratio: 4,
+            piece_bytes: 256 * 1024,
+            tables: vec![TableSettings::records(1)],
+            ..Settings::default()
+        };
+        let mut lv = Levels::new(settings).unwrap();
+        let f1 = mk_meta(1, 0, 1, 1, 1, 2, u64::MAX - 20);
+        let f2 = mk_meta(2, 0, 1, 2, 3, 4, u64::MAX - 20);
+        let mut next = (*lv.installed).clone();
+        next.levels[1].push(LevelSlot::Run(RunGroup::single(f2.clone(), None)));
+        next.levels[1].push(LevelSlot::Run(RunGroup::single(f1.clone(), None)));
+        lv.installed = Arc::new(next);
+        lv.logical_levels[1].push(LogicalRun::Realized(RunGroup::single(f2, None)));
+        lv.logical_levels[1].push(LogicalRun::Realized(RunGroup::single(f1, None)));
+        // Must saturate rather than overflowing `u64` in debug builds.
+        lv.start_due_merges(3);
+        assert_eq!(lv.logical_merges.len(), 1);
+    }
 }
