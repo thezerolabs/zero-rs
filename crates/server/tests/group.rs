@@ -4,11 +4,13 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use zero_rs_server::{Protocol, Server};
 use zr_client::{Client, GroupClient, Message, RefusalCode, Reply};
-use zr_runtime::{GroupConfig, LinkConfig, ReplicaConfig, Runtime, TcpLinks};
+use zr_runtime::{GroupConfig, Inbound, LinkConfig, PeerLinks, ReplicaConfig, Runtime, TcpLinks};
 use zr_testkit::Ledger;
 use zr_wire::{ClientCodec, ClientConfig, ClientEvent};
 
@@ -46,6 +48,14 @@ impl Node {
 /// A new group of three nodes of two partitions each, and the addresses
 /// their servers listen at for the native protocol.
 fn group() -> (Vec<Option<Node>>, Vec<SocketAddr>) {
+    group_over(|_, links| Arc::new(links))
+}
+
+/// As [`group`], with each node's links made by `over` from the node's
+/// number and its plain links.
+fn group_over(
+    over: impl Fn(u16, TcpLinks) -> Arc<dyn PeerLinks>,
+) -> (Vec<Option<Node>>, Vec<SocketAddr>) {
     let listeners: Vec<TcpListener> = (0..3)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
@@ -61,7 +71,7 @@ fn group() -> (Vec<Option<Node>>, Vec<SocketAddr>) {
         let runtime = Runtime::builder(Ledger)
             .partitions(2)
             .memory()
-            .group(cfg, Arc::new(links))
+            .group(cfg, over(me, links))
             .start()
             .unwrap();
         let server = Server::builder(&runtime)
@@ -72,6 +82,34 @@ fn group() -> (Vec<Option<Node>>, Vec<SocketAddr>) {
         nodes.push(Some(Node { server, runtime }));
     }
     (nodes, addrs)
+}
+
+/// Links that carry nothing to replica `deaf` until `heard` is set, so that
+/// it hears nothing of its group until then, as a replica that a loaded
+/// machine leaves unrun while the others choose a primary. What they do not
+/// carry is dropped, as a network drops it: the replicas send again what
+/// matters.
+struct Deaf {
+    links: TcpLinks,
+    deaf: u16,
+    heard: Arc<AtomicBool>,
+}
+
+impl PeerLinks for Deaf {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> std::io::Result<()> {
+        self.links.start(inbound)
+    }
+
+    fn send(&self, to: u16, message: Bytes) -> bool {
+        if to == self.deaf && !self.heard.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.links.send(to, message)
+    }
+
+    fn stop(&self) {
+        self.links.stop();
+    }
 }
 
 fn balance(reply: &Reply) -> Option<u64> {
@@ -124,20 +162,44 @@ fn as_older_client(addr: SocketAddr, message: Message) -> Reply {
     }
 }
 
-#[test]
-fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_it_stopped() {
-    let (nodes, addrs) = group();
-    let primary = primary_of(&addrs, "alice");
-    let backup = (primary + 1) % 3;
-
+/// Checks what `backup` tells a client that sends it a command, once it
+/// has heard of the view that `primary` leads: a client that reads
+/// `NotLeader` is told the primary, and an older client is told that the
+/// replica stopped, with the primary named in the detail.
+///
+/// Until it has heard of that view, a backup names no primary, as it must
+/// not name one it does not know: the primary forms its view with the other
+/// backup and answers before this one need have heard of it, and a loaded
+/// machine can leave this one's thread unrun for a while. It is asked again
+/// at once until it names one, each answer pacing the next question, and
+/// `unheard` is called each time it names none.
+fn backup_names_the_primary(
+    addrs: &[SocketAddr],
+    primary: usize,
+    backup: usize,
+    mut unheard: impl FnMut(),
+) {
     let mut client = Client::connect(addrs[backup]).unwrap();
-    match client.command("deposit", "alice", "1").unwrap() {
-        Reply::Refused(refusal) => {
-            assert_eq!(refusal.code, RefusalCode::NotLeader);
-            assert_eq!(refusal.leader.map(usize::from), Some(primary));
+    let deadline = Instant::now() + SETTLE;
+    let refusal = loop {
+        match client.command("deposit", "alice", "1").unwrap() {
+            Reply::Refused(refusal)
+                if refusal.code == RefusalCode::NotLeader
+                    && refusal.leader.is_none()
+                    && Instant::now() < deadline =>
+            {
+                unheard();
+            }
+            Reply::Refused(refusal) => break refusal,
+            other => panic!("a backup took a command: {other:?}"),
         }
-        other => panic!("a backup took a command: {other:?}"),
-    }
+    };
+    assert_eq!(refusal.code, RefusalCode::NotLeader, "{refusal:?}");
+    assert_eq!(
+        refusal.leader.map(usize::from),
+        Some(primary),
+        "{refusal:?}"
+    );
 
     match as_older_client(addrs[backup], Message::command(0, "deposit", "alice", "1")) {
         Reply::Refused(refusal) => {
@@ -151,9 +213,45 @@ fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_i
         }
         other => panic!("a backup took a command: {other:?}"),
     }
+}
+
+#[test]
+fn a_backup_names_the_primary_to_a_client_that_reads_it_and_tells_an_older_one_it_stopped() {
+    let (nodes, addrs) = group();
+    let primary = primary_of(&addrs, "alice");
+    let backup = (primary + 1) % 3;
+    backup_names_the_primary(&addrs, primary, backup, || {});
     // The primary answers either kind of client.
     let reply = as_older_client(addrs[primary], Message::query(0, "balance", "alice", ""));
     assert_eq!(balance(&reply), Some(0));
+    for node in nodes.into_iter().flatten() {
+        node.stop();
+    }
+}
+
+/// The order that the test above meets now and then on a loaded machine,
+/// made to happen every time: the primary answers before a backup has
+/// heard of its view, and the client asks that backup then.
+#[test]
+fn a_backup_asked_before_it_has_heard_of_the_primary_names_it_once_it_has() {
+    let deaf = 2;
+    let heard = Arc::new(AtomicBool::new(false));
+    let (nodes, addrs) = group_over(|_, links| {
+        Arc::new(Deaf {
+            links,
+            deaf,
+            heard: heard.clone(),
+        })
+    });
+    // The other two choose a primary without it.
+    let primary = primary_of(&addrs, "alice");
+    assert_ne!(primary, usize::from(deaf));
+    let mut unheard = 0;
+    backup_names_the_primary(&addrs, primary, usize::from(deaf), || {
+        unheard += 1;
+        heard.store(true, Ordering::SeqCst);
+    });
+    assert!(unheard > 0, "the backup was not asked before it had heard");
     for node in nodes.into_iter().flatten() {
         node.stop();
     }
