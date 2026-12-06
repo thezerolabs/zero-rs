@@ -742,6 +742,12 @@ pub(crate) enum Scan {
     /// A valid batch. Its body is in the reader's buffer; see
     /// [`SegReader::body`].
     Frame(Batch),
+    /// A batch whose header and body pass their checksums, and whose
+    /// padding, from `padding` to its end, is not zero. Its body is in the
+    /// reader's buffer, as a valid batch's is. Damage in the middle of the
+    /// log (D401); where it is the last batch, a torn write or damage that
+    /// cost nothing the batch holds (D509).
+    Padded { batch: Batch, padding: u64 },
 }
 
 fn zero(b: &[u8]) -> bool {
@@ -1041,21 +1047,18 @@ impl SegReader {
                 torn: DAMAGED,
             });
         }
+        self.body = (start, body_len);
         // The padding was zeros before the batch was written and the batch
         // wrote zeros over it (D401). A crash can still leave a block of it
         // as noise on a disk that writes in blocks, where the padding takes
-        // a whole block of a unit larger than the blocks: torn, as a body
-        // that fails its checksum is (D507).
+        // a whole block of a unit larger than the blocks, and a bit of it can
+        // rot; the batch is whole either way (D509).
         if !zero(&self.buf[start + body_len..start + whole]) {
-            return Ok(Scan::Bad {
-                why: "batch padding is not zero",
-                torn: Torn::Maybe {
-                    zeros_from: Some(end),
-                    batch_from: None,
-                },
+            return Ok(Scan::Padded {
+                batch: self.batch(&header, end),
+                padding: body_at + body_len as u64,
             });
         }
-        self.body = (start, body_len);
         Ok(Scan::Frame(self.batch(&header, end)))
     }
 
@@ -2853,26 +2856,28 @@ mod tests {
     }
 
     #[test]
-    fn padding_that_is_not_zero_is_torn_only_where_nothing_but_zeros_follows() {
+    fn padding_that_is_not_zero_leaves_the_batch_whole_and_says_where_it_starts() {
         let records = three_records();
         let mut b = Vec::new();
         encode_frame(&mut b, Lsn(1), 0, 0, &records, 40);
         let last = b.len() - 1;
         b[last] = 1;
         let end = SEG_HEADER as u64 + b.len() as u64;
+        let padding = end - 40;
         let mut r = segment_of(&[b], 4096);
         match r.scan(SEG_HEADER as u64, 4096).unwrap() {
-            Scan::Bad { why, torn } => {
-                assert_eq!(why, "batch padding is not zero");
-                assert_eq!(
-                    torn,
-                    Torn::Maybe {
-                        zeros_from: Some(end),
-                        batch_from: None
-                    }
-                );
+            Scan::Padded { batch, padding: at } => {
+                assert_eq!((batch.first, batch.count, batch.end), (Lsn(1), 3, end));
+                assert_eq!(at, padding);
+                let mut got = Vec::new();
+                records_of::<()>(r.body(), batch.first, |_, p| {
+                    got.push(p.to_vec());
+                    Ok(true)
+                })
+                .unwrap();
+                assert_eq!(got, [&b"alpha"[..], &b""[..], &b"gamma!"[..]]);
             }
-            _ => panic!("padding that is not zero was taken"),
+            _ => panic!("padding that is not zero was not told apart"),
         }
     }
 

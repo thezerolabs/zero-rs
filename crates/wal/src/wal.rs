@@ -641,15 +641,20 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// caller first keeps a copy of everything from the start of the unit
 /// `from` is in to `tail`, and drops it once these writes are durable
 /// (D508).
+///
+/// Where the last batch's padding is not zero, from `padding` to `tail`, the
+/// first write puts zeros there: the batch is whole, and its padding is what
+/// the log's readers check (D509).
 fn settle_tail(
     file: &mut dyn File,
     from: u64,
     tail: u64,
+    padding: Option<u64>,
     size: u64,
     align: u64,
     header: usize,
 ) -> io::Result<()> {
-    let settled = settle_in_steps(file, from, tail, size, align, header);
+    let settled = settle_in_steps(file, from, tail, padding, size, align, header);
     if settled.is_err() {
         // What the failure is reported for, not this.
         let _ = file.sync();
@@ -662,6 +667,7 @@ fn settle_in_steps(
     file: &mut dyn File,
     from: u64,
     tail: u64,
+    padding: Option<u64>,
     size: u64,
     align: u64,
     header: usize,
@@ -698,6 +704,9 @@ fn settle_in_steps(
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         got += n;
+    }
+    if let Some(at) = padding {
+        first[(at - start) as usize..held].fill(0);
     }
     overlay(&mut first, start, &torn, tail);
     file.write_at(start, &first)?;
@@ -794,6 +803,9 @@ struct End {
     /// everything up to here is durable and everything after it is the
     /// durable zeros of a preparation or of an earlier open (D201).
     trusted: bool,
+    /// Where the padding of the last whole batch starts, when it is not
+    /// zero: the open writes it as zeros (D509).
+    padding: Option<u64>,
 }
 
 /// Reads the last segment through to its last whole batch, checking that
@@ -811,6 +823,11 @@ struct End {
 /// goes is the end of the log, as long as no batch that goes on from it
 /// follows, whatever follows it, and no close in order says the log ended
 /// there (D507).
+///
+/// A batch whose header and body pass their checksums is whole, whatever its
+/// padding holds: a crash or a bit that rotted can leave padding that is not
+/// zero. Where it is the last whole batch it is kept, and the open writes
+/// its padding as zeros; with a whole batch after it, it is damage (D509).
 fn find_end(
     dir: &dyn Dir,
     info: SegInfo,
@@ -829,24 +846,13 @@ fn find_end(
     // The write unit, while every batch so far ends on it.
     let unit = unit_of(reader.file())?;
     let mut on_unit = unit > 1;
+    // Where the padding of the last whole batch starts, and the position of
+    // its first record, while that padding is not zero.
+    let mut padding: Option<(u64, Lsn)> = None;
     loop {
-        match reader.scan(offset, info.size)? {
-            Scan::Frame(batch) => {
-                // A batch whose checksums pass is whole, so no crash left
-                // it: one that is out of place is damage (D296).
-                if let Some(why) = batch.out_of_place(info.format, next, chain) {
-                    return Err(corrupt(next, why));
-                }
-                last_start = if offset == SEG_HEADER as u64 {
-                    0
-                } else {
-                    offset
-                };
-                offset = batch.end;
-                next = Lsn(next.0 + batch.count as u64);
-                chain = batch.hash;
-                on_unit &= offset.is_multiple_of(unit);
-            }
+        let (batch, padded) = match reader.scan(offset, info.size)? {
+            Scan::Frame(batch) => (batch, None),
+            Scan::Padded { batch, padding: at } => (batch, Some(at)),
             Scan::End => {
                 // A record naming the last position there is names no
                 // position after it (D475).
@@ -905,7 +911,30 @@ fn find_end(
                 }
                 break;
             }
+        };
+        // A batch whose checksums pass is whole, so no crash left it: one
+        // that is out of place is damage (D296), and so is padding that is
+        // not zero before it (D401).
+        if let Some((_, first)) = padding {
+            return Err(corrupt(first, "batch padding is not zero"));
         }
+        if let Some(why) = batch.out_of_place(info.format, next, chain) {
+            return Err(corrupt(next, why));
+        }
+        padding = padded.map(|at| (at, next));
+        last_start = if offset == SEG_HEADER as u64 {
+            0
+        } else {
+            offset
+        };
+        offset = batch.end;
+        next = Lsn(next.0 + batch.count as u64);
+        chain = batch.hash;
+        on_unit &= offset.is_multiple_of(unit);
+    }
+    // The open writes the padding again only where the log is not trusted.
+    if padding.is_some() {
+        trusted = false;
     }
     Ok(End {
         file: reader.into_file(),
@@ -914,6 +943,7 @@ fn find_end(
         next,
         chain,
         trusted,
+        padding: padding.map(|(at, _)| at),
     })
 }
 
@@ -1376,6 +1406,7 @@ impl Wal {
                         &mut *file,
                         end.last_start,
                         end.offset,
+                        end.padding,
                         info.size,
                         align,
                         info.format.frame_header(),

@@ -219,6 +219,14 @@ impl WalReader {
                         detail: why.to_string(),
                     });
                 }
+                // The open writes the padding of the last batch as zeros
+                // (D509): what a reader finds so came after it.
+                Scan::Padded { .. } => {
+                    return Err(LogError::Corrupt {
+                        lsn: c.next,
+                        detail: "batch padding is not zero".to_string(),
+                    });
+                }
             }
         }
         Ok(at)

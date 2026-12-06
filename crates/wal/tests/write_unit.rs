@@ -271,16 +271,16 @@ fn a_first_unit_of_the_newest_segment_left_as_noise_is_a_segment_never_written()
 
 /// On a unit larger than the blocks a disk writes, as a page of 16 KiB
 /// over blocks of 4 KiB, a crash can leave a block that holds nothing but a
-/// batch's padding as noise, the batch before it whole: the end of the log
-/// is before that batch too.
+/// batch's padding as noise, the batch's header and body whole: the batch
+/// is whole, and is the last of the log; the open writes its padding as
+/// zeros (D509).
 #[test]
-fn padding_a_torn_write_left_as_noise_is_the_torn_end_of_the_log() {
+fn padding_a_torn_write_left_as_noise_leaves_the_batch_whole() {
     let (disk, clock) = sim(14, Some(16 * 1024));
     let mut wal = open(&disk).unwrap();
     // Two batches of one unit each, the first after the segment's header:
     // the third starts at 32 KiB, and its last block is padding.
-    let model = appended(&mut wal, &clock, &[700, 700]);
-    append(&mut wal, &clock, &[vec![9u8; 900]]).unwrap();
+    let model = appended(&mut wal, &clock, &[700, 700, 900]);
     drop(wal);
     let bytes = disk.read_file("wal", &segment(1)).unwrap();
     assert_eq!(&bytes[8 * 4096..8 * 4096 + 4], b"ZRB3");
@@ -288,6 +288,43 @@ fn padding_a_torn_write_left_as_noise_is_the_torn_end_of_the_log() {
     noise(&disk, 1, 11 * 4096..12 * 4096);
     disk.crash();
     goes_on(&disk, &clock, model, "noise in the padding");
+    let bytes = disk.read_file("wal", &segment(1)).unwrap();
+    assert!(bytes[9 * 4096..12 * 4096].iter().all(|b| *b == 0));
+}
+
+/// A bit of the last batch's padding can rot, after a crash or after a
+/// close in order, while its header and body pass their checksums: the
+/// batch is whole and acknowledged, and is kept. The open writes its
+/// padding as zeros, after a close in order too, where it writes nothing
+/// else, so that the batch is one like any other once one follows it
+/// (D509).
+#[test]
+fn a_bit_flipped_in_the_last_batchs_padding_costs_no_record() {
+    for close in [false, true] {
+        let what = if close {
+            "after a close"
+        } else {
+            "after a crash"
+        };
+        let (disk, clock) = sim(15, None);
+        let mut wal = open(&disk).unwrap();
+        // Three batches of one unit each, the first after the segment's
+        // header: the last ends at 12 KiB.
+        let model = appended(&mut wal, &clock, &[700, 700, 700]);
+        if close {
+            wal.close().unwrap();
+        }
+        drop(wal);
+        let bytes = disk.read_file("wal", &segment(1)).unwrap();
+        assert_eq!(&bytes[2 * 4096..2 * 4096 + 4], b"ZRB3", "{what}");
+        let at = 3 * 4096 - 100;
+        assert!(bytes[at..3 * 4096].iter().all(|b| *b == 0), "{what}");
+        assert!(disk.corrupt("wal", &segment(1), at as u64, 0x08));
+        disk.crash();
+        goes_on(&disk, &clock, model, what);
+        let bytes = disk.read_file("wal", &segment(1)).unwrap();
+        assert!(bytes[at..3 * 4096].iter().all(|b| *b == 0), "{what}");
+    }
 }
 
 /// Noise is told from damage: a header damaged in its magic alone, padding
