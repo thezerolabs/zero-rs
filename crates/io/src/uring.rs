@@ -2956,7 +2956,7 @@ mod tests {
     #[test]
     fn a_file_its_name_no_longer_names_carries_one_write_and_is_counted() {
         for replaced in [false, true] {
-            let tag = if replaced { "replaced" } else { "moved" };
+            let tag = if replaced { "replaced" } else { "renamed-away" };
             let Some((dir, mut f)) = carrying(&std::env::temp_dir(), tag, false, 2) else {
                 return;
             };

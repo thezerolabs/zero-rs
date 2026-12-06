@@ -918,7 +918,7 @@ mod tests {
             assert!(matches!(call.wait(), Outcome::Accepted { .. }));
         }
         let mut sums = 0u64;
-        for _ in 0..80 {
+        for round in 0..240 {
             let calls: Vec<_> = (0..32)
                 .map(|_| {
                     let from = rng.below(1 << 20);
@@ -936,6 +936,9 @@ mod tests {
                     "every sum is accepted"
                 );
                 sums += 1;
+            }
+            if round + 1 >= 80 && tables.published_early.load(Ordering::Relaxed) >= 100 {
+                break;
             }
         }
         stop.store(true, Ordering::Relaxed);
