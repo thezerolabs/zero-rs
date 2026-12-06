@@ -91,6 +91,7 @@ mod follow;
 mod history;
 pub mod linear;
 mod net;
+mod readers;
 mod run;
 mod snapshots;
 mod state;
@@ -112,6 +113,7 @@ pub use cluster::{
 pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};
 pub use net::{NetFaults, NetStats, SimNet};
+pub use readers::ReaderSteps;
 pub use run::{Failure, Plan, Report, Workload, drive, run};
 pub use snapshots::SnapshotFiles;
 pub use state::{DriverStats, OracleStats};

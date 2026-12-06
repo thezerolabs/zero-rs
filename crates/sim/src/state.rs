@@ -192,6 +192,11 @@ where
         }
     }
 
+    /// The reference and the position it stands at.
+    pub(crate) fn reference(&self) -> (Lsn, &MapStore) {
+        (self.at, &self.store)
+    }
+
     pub(crate) fn stats(&self) -> OracleStats {
         self.stats
     }

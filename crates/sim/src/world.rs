@@ -11,6 +11,7 @@ use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::follow::{Followers, Held, Slot};
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
+use crate::readers::{ReaderSteps, ReaderStepsOf};
 use crate::snapshots::SnapshotFiles;
 use crate::state::{Driver, DriverStats, Oracle, OracleStats};
 use crate::tap::{Tap, lock};
@@ -164,6 +165,9 @@ pub struct World<A: App, H: Hooks<A> = ()> {
     oracle: Option<Oracle<A, H>>,
     /// What hands its engine versions, loads and copies.
     driver: Driver,
+    /// The readers of an application with tables, which read the replica's
+    /// versions as steps.
+    readers: Option<ReaderStepsOf>,
 }
 
 /// Which followers take a step after an advance.
@@ -405,6 +409,8 @@ where
             let idem = (cfg.engine.idem_entries, cfg.engine.idem_bytes);
             Oracle::new(app.clone(), cfg.engine.partition, idem, hooks())
         });
+        let readers = (!app.tables().is_empty())
+            .then(|| ReaderStepsOf::new(app.tables(), clock.clone(), cfg.seed));
         let mut world = World {
             app,
             cfg,
@@ -430,6 +436,7 @@ where
             struck: Vec::new(),
             oracle,
             driver: Driver::new(),
+            readers,
         };
         world.struck = struck(&world.disk.stats()).iter().map(|s| s.1).collect();
         world.note(format!("world with seed {}", world.cfg.seed));
@@ -473,6 +480,11 @@ where
     /// versions, loads, copies, and the times its table was emptied.
     pub fn driver_stats(&self) -> DriverStats {
         self.driver.stats()
+    }
+
+    /// What the readers of an application with tables read, as steps.
+    pub fn reader_steps(&self) -> Option<ReaderSteps> {
+        self.readers.as_ref().map(ReaderStepsOf::stats)
     }
 
     /// Whether the seed may empty the engine's table of an application with
@@ -814,6 +826,12 @@ where
                 self.history.violate(rule, detail);
             }
         }
+        if let (Some(readers), Some(oracle)) = (self.readers.as_mut(), self.oracle.as_ref()) {
+            readers.look(oracle.reference(), false);
+            for (rule, detail) in readers.take_found() {
+                self.history.violate(rule, detail);
+            }
+        }
         if engine.held() == 0 {
             self.history.nothing_held(stopped);
         }
@@ -870,6 +888,9 @@ where
         }
         if self.oracle.is_some() {
             self.driver.followed(replica);
+        }
+        if let Some(readers) = self.readers.as_mut() {
+            readers.follow(replica.core().tables_version());
         }
         let newest = replica.newest();
         let saved = newest != before;
@@ -1070,6 +1091,9 @@ where
             oracle.closed();
         }
         self.driver.reset();
+        if let Some(readers) = self.readers.as_mut() {
+            readers.reset();
+        }
     }
 
     fn recover(&mut self) -> Result<Recovery, SimError> {
@@ -1344,6 +1368,12 @@ where
             oracle.look(engine, &mut self.rng);
             for (rule, detail) in oracle.take_found() {
                 self.history.violate(rule, detail);
+            }
+            if let Some(readers) = self.readers.as_mut() {
+                readers.look(oracle.reference(), true);
+                for (rule, detail) in readers.take_found() {
+                    self.history.violate(rule, detail);
+                }
             }
         }
 
