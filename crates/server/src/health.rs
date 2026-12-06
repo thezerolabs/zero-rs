@@ -279,6 +279,7 @@ mod tests {
             missing_blobs: 0,
             last_missing: Vec::new(),
             sweep_error: None,
+            watch_error: None,
             blob_workers: Vec::new(),
             refused: Vec::new(),
             log_damage: Vec::new(),
@@ -350,6 +351,28 @@ mod tests {
         );
     }
 
+    /// The watch of stalls, once it is not running, says why in the body:
+    /// the server is degraded, as no stall would be listed.
+    #[test]
+    fn the_watch_not_running_makes_the_server_degraded_and_says_why() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health.watch_error = Some("left running at shutdown".to_string());
+        assert!(!health.is_ok());
+        assert!(!stopped(&health, &server));
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains(
+                ",\"sweep_error\":null,\"watch_error\":\"left running at shutdown\",\"blob_workers\":["
+            ),
+            "{body}"
+        );
+    }
+
     #[test]
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
@@ -360,7 +383,7 @@ mod tests {
             health_json(&serving(), &server),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
-             \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
+             \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
@@ -379,7 +402,7 @@ mod tests {
             body,
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\
-             \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\
+             \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
              \"scrub\":{\"log\":[],\"blobs\":0},\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );

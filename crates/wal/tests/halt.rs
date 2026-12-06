@@ -2,8 +2,12 @@
 //! the disk: no append and no record of a close. What it had begun goes on
 //! to its end.
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use zr_core::{Log, LogError, Lsn, Records};
-use zr_io::{SimClock, SimDisk};
+use zr_io::{Dir, Faults, File, Pending, SimClock, SimDisk};
 
 use zero_rs_wal::{LogSecret, Wal, WalConfig};
 
@@ -88,4 +92,143 @@ fn a_log_halted_from_another_thread_ends_what_it_began_and_begins_nothing_more()
 
     let wal = open(&disk).unwrap();
     assert_eq!(wal.last(), Lsn(2));
+}
+
+/// A directory whose segments, prepared at once as the simulated disk
+/// prepares them, are told of as ready only while `ready` is set.
+struct Held {
+    inner: Arc<dyn Dir>,
+    ready: Arc<AtomicBool>,
+}
+
+struct HeldPending {
+    inner: Box<dyn Pending>,
+    ready: Arc<AtomicBool>,
+}
+
+impl Pending for HeldPending {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.ready.load(Ordering::SeqCst) {
+            self.inner.poll()
+        } else {
+            None
+        }
+    }
+}
+
+impl Dir for Held {
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        Box::new(HeldPending {
+            inner: self.inner.begin_prepare(name, len),
+            ready: self.ready.clone(),
+        })
+    }
+}
+
+/// The end of the append in flight, if it ends within `polls` polls.
+fn within(wal: &mut Wal, clock: &SimClock, polls: usize) -> Option<Result<Lsn, LogError>> {
+    for _ in 0..polls {
+        if let Some(result) = wal.poll_append() {
+            return Some(result);
+        }
+        clock.advance(25_000);
+    }
+    None
+}
+
+/// An append that waits for its next segment when the log is halted does
+/// not roll onto it once it is ready: the append fails, and no file of the
+/// log changes, the segment prepared before the halt included.
+#[test]
+fn a_log_halted_while_an_append_waits_for_its_next_segment_does_not_roll_onto_it() {
+    let (disk, clock) = sim(11);
+    // A write ends at once and nothing fails, so that an append that does
+    // not end is one waiting for its segment.
+    disk.set_faults(Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let ready = Arc::new(AtomicBool::new(true));
+    let dir: Arc<dyn Dir> = Arc::new(Held {
+        inner: disk.dir(DIR),
+        ready: ready.clone(),
+    });
+    let mut wal = Wal::open_with_secret(
+        dir,
+        WalConfig {
+            segment_size: SEGMENT,
+        },
+        LogSecret::new(SECRET),
+    )
+    .unwrap();
+    // Every segment prepared from here on waits to be told of.
+    ready.store(false, Ordering::SeqCst);
+    let payload = [7u8; 1024];
+    let mut last = Lsn(0);
+    loop {
+        wal.begin_append(&one(&payload)).unwrap();
+        match within(&mut wal, &clock, 1000) {
+            Some(lsn) => last = lsn.unwrap(),
+            None => break,
+        }
+        assert!(last.0 < 100, "no append waited for a segment");
+    }
+    assert!(last.0 > 0, "the first append waited");
+    let before = files(&disk);
+
+    let halt = wal.halt_handle().expect("a log of files can be halted");
+    std::thread::spawn(move || halt.halt()).join().unwrap();
+    // A log not halted rolls onto the segment now.
+    ready.store(true, Ordering::SeqCst);
+    let ended = within(&mut wal, &clock, 1000);
+    assert!(
+        matches!(ended, Some(Err(LogError::Stopped))),
+        "the append that waited for its segment ended as {ended:?}"
+    );
+    drop(wal);
+    assert!(
+        files(&disk) == before,
+        "a halted log rolled onto its next segment"
+    );
+
+    let wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), last);
 }

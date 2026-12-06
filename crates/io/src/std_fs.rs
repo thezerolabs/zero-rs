@@ -1419,6 +1419,34 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A lock belongs to the open file it was taken on, and is held while
+    /// any handle of that open file is: a copy of the handle, such as a
+    /// process forked without `exec` holds of each of its parent's, keeps
+    /// the lock once the first is closed, and no other open of the file
+    /// takes it until the copy is closed too.
+    #[test]
+    fn a_lock_is_held_while_any_handle_of_the_open_file_it_was_taken_on_is() {
+        let root = temp_dir("lock-copy");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        drop(dir.lock("lock").unwrap());
+        let first = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("lock"))
+            .unwrap();
+        first.try_lock().unwrap();
+        let copy = first.try_clone().unwrap();
+        drop(first);
+        match dir.lock("lock") {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            Ok(_) => panic!("the lock was taken while a copy of the handle that holds it was open"),
+        }
+        drop(copy);
+        assert!(dir.lock("lock").unwrap().is_some());
+        drop(dir);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn files_and_directory_operations() {
         let root = temp_dir("ops");

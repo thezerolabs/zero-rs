@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{EdgeFailure, Protocol, Refused, Server, ServerHealth, TlsSettings};
+use zero_rs_server::{
+    AdminToken, EdgeFailure, Protocol, Refused, Server, ServerHealth, TlsSettings,
+};
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
 use zr_core::{BlobStore, Refusal, RefusalCode};
@@ -1156,6 +1158,90 @@ fn shutdown_closes_idle_connections_and_returns() {
         }
     );
     runtime.shutdown();
+}
+
+/// The first line of what the server answers on `stream`, read to the end
+/// of its head, or what came before the connection was closed or 10 s had
+/// passed.
+fn status_line(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    let got = String::from_utf8_lossy(&got);
+    got.lines().next().unwrap_or("").to_string()
+}
+
+/// Times too long for the edge's clock of nanoseconds to count to are
+/// taken as never: neither a deadline past the clock's end, nor one cut
+/// down to almost none as it is counted. A connection is served, an idle
+/// one is kept until the shutdown, and the shutdown closes it and returns.
+#[test]
+fn times_too_long_to_count_in_nanoseconds_are_taken_as_never() {
+    // `Duration::MAX` in nanoseconds is past the clock's end; 2^55 s, cut
+    // to the clock's 64 bits, would be none at all.
+    for far in [Duration::MAX, Duration::from_secs(1 << 55)] {
+        let runtime = runtime(1);
+        let server = Server::builder(&runtime)
+            .configure(|config| {
+                config.edges = 1;
+                config.handshake_timeout = far;
+                config.linger = far;
+                config.shutdown_grace = far;
+            })
+            .listen(Protocol::Http, local())
+            .listen_with_admin(Protocol::Http, local())
+            .admin_token(AdminToken::new("a-token-for-the-test-of-far-times-0123456").unwrap())
+            .start()
+            .unwrap();
+        let addr = server.addrs()[0].1;
+        let mut idle = connect(addr);
+        let mut asked = connect(addr);
+        asked
+            .write_all(request("GET", "/healthz", "").as_bytes())
+            .unwrap();
+        let answer = status_line(&mut asked);
+        assert!(
+            answer.starts_with("HTTP/1.1 200 "),
+            "{far:?}: the answer was {answer:?}; {:?}",
+            server.health()
+        );
+        idle.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        match idle.read(&mut buf) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            other => {
+                panic!("{far:?}: an idle connection was closed long before its time: {other:?}")
+            }
+        }
+        let started = Instant::now();
+        server.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{far:?}: the shutdown took {:?}",
+            started.elapsed()
+        );
+        idle.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(
+            idle.read(&mut buf).unwrap_or(0),
+            0,
+            "{far:?}: the shutdown did not close the idle connection"
+        );
+        runtime.shutdown();
+    }
 }
 
 /// A check that counts the messages its edge sees.

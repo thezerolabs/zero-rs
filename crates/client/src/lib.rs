@@ -2825,6 +2825,76 @@ mod tests {
         (client, answer.join().unwrap())
     }
 
+    /// Times too long for the clock to count to are taken as none: a
+    /// connect timeout, a read timeout and the time to connect again in.
+    /// The client connects, connects again once its connection is lost, and
+    /// nothing panics.
+    #[test]
+    fn times_too_long_to_count_are_taken_as_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = thread::spawn(move || {
+            let mut kept = Vec::new();
+            for _ in 0..2 {
+                let (mut server, _) = listener.accept().unwrap();
+                let mut opening = [0u8; zr_wire::PREFACE.len() + 5 + frame::CLIENT_HELLO_LEN];
+                server.read_exact(&mut opening).unwrap();
+                let mut out = Vec::new();
+                frame::put_server_hello(&mut out, &ServerHello::new()).unwrap();
+                server.write_all(&out).unwrap();
+                kept.push(server);
+            }
+            kept
+        });
+        let tried = thread::spawn(move || -> io::Result<()> {
+            let mut client = Client::connect_timeout(&addr, Duration::MAX)?;
+            client.set_read_timeout(Some(Duration::MAX))?;
+            client.set_reconnect(Some(Duration::MAX))?;
+            client.lose("the test let the connection go".to_string());
+            client.keep_alive()?;
+            assert!(!client.down, "the client did not connect again");
+            Ok(())
+        })
+        .join();
+        assert!(
+            tried.is_ok(),
+            "the client panicked on a time too long to count"
+        );
+        tried.unwrap().unwrap();
+        drop(serving.join().unwrap());
+    }
+
+    /// A handshake timeout too long for the clock to count to is taken as
+    /// none: the handshake waits as long as it takes, here until the server
+    /// closes the connection, and nothing panics.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_handshake_timeout_too_long_to_count_is_taken_as_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        drop(server);
+        let tried = thread::spawn(move || {
+            Client::from_stream_tls(
+                stream,
+                "localhost",
+                rustls::RootCertStore::empty(),
+                ClientConfig::default(),
+                Some(Duration::MAX),
+            )
+            .map(|_| ())
+        })
+        .join();
+        assert!(
+            tried.is_ok(),
+            "the client panicked on a handshake timeout too long to count"
+        );
+        assert!(
+            tried.is_ok_and(|outcome| outcome.is_err()),
+            "a handshake with a server that had closed succeeded"
+        );
+    }
+
     #[test]
     fn reading_ahead_takes_what_is_there_without_waiting_for_more() {
         let (mut client, mut server) = pair();

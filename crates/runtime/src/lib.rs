@@ -166,7 +166,7 @@ mod watch;
 
 pub use config::{LATENCY_CALL_SPIN, Profile, RuntimeConfig};
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
-pub use error::RuntimeError;
+pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use group::GroupConfig;
 pub use links::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};

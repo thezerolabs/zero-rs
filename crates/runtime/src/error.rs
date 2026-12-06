@@ -62,6 +62,76 @@ pub enum RuntimeError {
     /// let go once the last of that runtime's threads has ended; until
     /// then, nothing else may write it.
     StorageInUse(String),
+    /// The storage's directory is on a file system whose locks may not keep
+    /// out a runtime on another machine: one of a network, or one in user
+    /// space. A runtime takes no storage it cannot hold alone.
+    StorageNotLocal(String),
+}
+
+/// The kind of a [`RuntimeError`], as a number that names it in every
+/// version.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum RuntimeErrorCode {
+    /// [`RuntimeError::Config`].
+    Config = 1,
+    /// [`RuntimeError::Storage`].
+    Storage = 2,
+    /// [`RuntimeError::Log`].
+    Log = 3,
+    /// [`RuntimeError::Partition`].
+    Partition = 4,
+    /// [`RuntimeError::Behind`].
+    Behind = 5,
+    /// [`RuntimeError::Thread`].
+    Thread = 6,
+    /// [`RuntimeError::Pin`].
+    Pin = 7,
+}
+
+/// One row of [`RuntimeErrorCode::REGISTRY`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeErrorRow {
+    /// The code's number.
+    pub number: u16,
+    /// The code.
+    pub code: RuntimeErrorCode,
+    /// Its name.
+    pub name: &'static str,
+    /// The version of zero-rs that gave it.
+    pub since: &'static str,
+}
+
+impl RuntimeErrorRow {
+    const fn code(number: u16, code: RuntimeErrorCode, name: &'static str) -> RuntimeErrorRow {
+        RuntimeErrorRow {
+            number,
+            code,
+            name,
+            since: "0.3.0",
+        }
+    }
+}
+
+impl RuntimeErrorCode {
+    /// The registry of the codes.
+    pub const REGISTRY: &'static [RuntimeErrorRow] = &[
+        RuntimeErrorRow::code(1, RuntimeErrorCode::Config, "Config"),
+        RuntimeErrorRow::code(2, RuntimeErrorCode::Storage, "Storage"),
+        RuntimeErrorRow::code(3, RuntimeErrorCode::Log, "Log"),
+        RuntimeErrorRow::code(4, RuntimeErrorCode::Partition, "Partition"),
+        RuntimeErrorRow::code(5, RuntimeErrorCode::Behind, "Behind"),
+        RuntimeErrorRow::code(6, RuntimeErrorCode::Thread, "Thread"),
+        RuntimeErrorRow::code(7, RuntimeErrorCode::Pin, "Pin"),
+    ];
+
+    /// The code a number names, if it names one.
+    pub fn from_u16(number: u16) -> Option<RuntimeErrorCode> {
+        RuntimeErrorCode::REGISTRY
+            .iter()
+            .find(|row| row.number == number)
+            .map(|row| row.code)
+    }
 }
 
 impl fmt::Display for RuntimeError {
@@ -99,6 +169,7 @@ impl fmt::Display for RuntimeError {
                 "partition {partition} cannot be pinned to processor {core}: {reason}"
             ),
             RuntimeError::StorageInUse(why) => write!(f, "the storage is in use: {why}"),
+            RuntimeError::StorageNotLocal(why) => write!(f, "the storage is not local: {why}"),
         }
     }
 }
@@ -106,6 +177,21 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 impl RuntimeError {
+    /// The code of the error's kind.
+    pub fn code(&self) -> RuntimeErrorCode {
+        match self {
+            RuntimeError::Config(_) => RuntimeErrorCode::Config,
+            RuntimeError::Storage(_)
+            | RuntimeError::StorageInUse(_)
+            | RuntimeError::StorageNotLocal(_) => RuntimeErrorCode::Storage,
+            RuntimeError::Log { .. } => RuntimeErrorCode::Log,
+            RuntimeError::Partition { .. } => RuntimeErrorCode::Partition,
+            RuntimeError::Behind { .. } => RuntimeErrorCode::Behind,
+            RuntimeError::Thread(_) => RuntimeErrorCode::Thread,
+            RuntimeError::Pin { .. } => RuntimeErrorCode::Pin,
+        }
+    }
+
     /// Why the thread of `partition` could not be started: [`Pin`] if its
     /// pin failed, [`Thread`] otherwise.
     ///
@@ -126,5 +212,93 @@ impl RuntimeError {
 impl From<StoreError> for RuntimeError {
     fn from(e: StoreError) -> RuntimeError {
         RuntimeError::Storage(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One error of each kind, in the order of their codes.
+    fn one_of_each() -> Vec<RuntimeError> {
+        vec![
+            RuntimeError::Config(String::new()),
+            RuntimeError::Storage(StoreError::NotFound),
+            RuntimeError::Log {
+                partition: 0,
+                error: LogError::Stopped,
+            },
+            RuntimeError::Partition {
+                partition: 0,
+                error: EngineError::Snapshot(String::new()),
+            },
+            RuntimeError::Behind {
+                partition: 0,
+                kind: "view",
+                name: String::new(),
+                at: Lsn(1),
+                first: Lsn(2),
+            },
+            RuntimeError::Thread(std::io::Error::other("no thread")),
+            RuntimeError::Pin {
+                partition: 0,
+                core: 0,
+                reason: String::new(),
+            },
+            RuntimeError::StorageInUse(String::new()),
+            RuntimeError::StorageNotLocal(String::new()),
+        ]
+    }
+
+    /// Every code there is, by name, in the order of their numbers from 1:
+    /// a new kind of error takes the next number, at the end, and a number
+    /// once given names that kind for good.
+    #[test]
+    fn the_registry_of_start_error_codes_lists_every_code_once_in_order() {
+        let rows = RuntimeErrorCode::REGISTRY;
+        let names: Vec<&str> = rows.iter().map(|row| row.name).collect();
+        assert_eq!(
+            names,
+            [
+                "Config",
+                "Storage",
+                "Log",
+                "Partition",
+                "Behind",
+                "Thread",
+                "Pin",
+                "StorageInUse",
+                "StorageNotLocal",
+            ]
+        );
+        for (at, row) in rows.iter().enumerate() {
+            assert_eq!(usize::from(row.number), at + 1, "{}", row.name);
+            assert_eq!(row.code as u16, row.number, "{}", row.name);
+            assert_eq!(format!("{:?}", row.code), row.name);
+            assert_eq!(RuntimeErrorCode::from_u16(row.number), Some(row.code));
+            assert!(!row.since.is_empty(), "{}", row.name);
+        }
+        assert_eq!(RuntimeErrorCode::from_u16(0), None);
+        let past = u16::try_from(rows.len() + 1).unwrap();
+        assert_eq!(RuntimeErrorCode::from_u16(past), None);
+    }
+
+    /// Each kind of error has a code of its own, named as the kind is.
+    #[test]
+    fn each_kind_of_start_error_has_a_code_of_its_own() {
+        for error in one_of_each() {
+            let kind = format!("{error:?}");
+            let code = format!("{:?}", error.code());
+            assert!(
+                kind.starts_with(&format!("{code}(")) || kind.starts_with(&format!("{code} {{")),
+                "{kind} has the code {code}"
+            );
+        }
+        let codes: Vec<RuntimeErrorCode> = one_of_each().iter().map(RuntimeError::code).collect();
+        let registry: Vec<RuntimeErrorCode> = RuntimeErrorCode::REGISTRY
+            .iter()
+            .map(|row| row.code)
+            .collect();
+        assert_eq!(codes, registry);
     }
 }

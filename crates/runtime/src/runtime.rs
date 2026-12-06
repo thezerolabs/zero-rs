@@ -628,6 +628,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blobs: blob_shared,
             pins,
             sweep_error: Mutex::new(None),
+            watch_error: Mutex::new(None),
             views: view_stores,
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
@@ -1262,6 +1263,11 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let watch_error = shared
+        .watch_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let blob_workers = shared
         .blobs
         .as_ref()
@@ -1328,6 +1334,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         missing_blobs,
         last_missing,
         sweep_error,
+        watch_error,
         blob_workers,
         refused,
         log_damage,
@@ -1387,6 +1394,8 @@ pub struct Health {
     /// The error of the last sweep of staged blobs, if it failed. Sweeps
     /// are tried again.
     pub sweep_error: Option<String>,
+    /// Why the watch of stalls is not running, once it is not.
+    pub watch_error: Option<String>,
     /// The blob workers whose blob store panicked, or that a shutdown left
     /// running ([`Runtime::shutdown`]): the worker's number and what the
     /// panic said, or that it was left. A worker whose store panicked does
@@ -2175,8 +2184,9 @@ mod tests {
     /// A thread a shutdown leaves running is told in health by its name: a
     /// partition's thread or a replica's disk thread as its partition's
     /// stop, after the reason the partition gave; a follower thread as a
-    /// failing follower of each partition it follows; any other thread not
-    /// at all.
+    /// failing follower of each partition it follows; a name that is no
+    /// thread of the runtime's not at all. The watch and a loader are told
+    /// as the next test shows.
     #[test]
     fn a_thread_left_running_at_shutdown_is_told_by_its_name() {
         let runtime = Runtime::builder(Asked)
@@ -2226,6 +2236,39 @@ mod tests {
             followers,
             vec![(1, "follower thread", true), (3, "follower thread", true)]
         );
+    }
+
+    /// The watch of stalls, left running at shutdown, is told in health as
+    /// the reason it is not running, which makes the runtime unhealthy; a
+    /// loader, as a failing loader of each partition it loads for, as a
+    /// loader that panicked is.
+    #[test]
+    fn the_watch_and_a_loader_left_running_at_shutdown_are_told_in_health() {
+        let runtime = Runtime::builder(zr_testkit::shelf::Shelf::new())
+            .memory()
+            .partitions(3)
+            .configure(|cfg| cfg.loaders = 2)
+            .start()
+            .unwrap();
+        let shared = &runtime.shared;
+        let before = runtime.health();
+        assert_eq!(before.watch_error, None);
+        assert!(before.followers.is_empty(), "{:?}", before.followers);
+        super::report_left(shared, "zr-watch");
+        let health = runtime.health();
+        assert!(!health.is_ok(), "{health:?}");
+        super::report_left(shared, "zr-load-0");
+        let health = runtime.health();
+        runtime.shutdown();
+        let left = "left running at shutdown: it had not ended within the grace and the margin";
+        assert_eq!(health.watch_error.as_deref(), Some(left), "{health:?}");
+        let loaders: Vec<_> = health
+            .followers
+            .iter()
+            .map(|(partition, follower, error)| (*partition, follower.as_str(), error.as_str()))
+            .collect();
+        // Loader 0 of 2 loads for the partitions 0 and 2.
+        assert_eq!(loaders, vec![(0, "loader", left), (2, "loader", left)]);
     }
 
     /// A shutdown has the followers stop catching up when the partitions'

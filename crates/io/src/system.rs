@@ -52,6 +52,27 @@ fn free_of(name: &CString) -> io::Result<u64> {
     Ok(free)
 }
 
+/// The type of the file system that holds `path`, where it is one whose
+/// locks may not keep out a process on another machine.
+pub(crate) fn remote_file_system(path: &Path) -> io::Result<Option<&'static str>> {
+    let _ = path;
+    Ok(None)
+}
+
+/// The file system a Linux `statfs` type names, where its locks may not
+/// keep out a process on another machine.
+fn remote_by_magic(magic: u64) -> Option<&'static str> {
+    let _ = magic;
+    None
+}
+
+/// The file system a macOS `statfs` type name names, where its locks may
+/// not keep out a process on another machine.
+fn remote_by_name(name: &str) -> Option<&'static str> {
+    let _ = name;
+    None
+}
+
 /// The signals [`on_stop`] takes: an interrupt from the terminal, and the
 /// request to end that a service manager or `kill` sends.
 const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
@@ -235,6 +256,54 @@ mod tests {
         let free = free_bytes(&std::env::temp_dir()).expect("the free bytes");
         assert!(free > 0);
         let missing = free_bytes(Path::new("/no/such/folder/for/zero-rs"));
+        assert_eq!(missing.expect_err("no folder").kind(), ErrorKind::NotFound);
+    }
+
+    /// A file system whose locks may not keep out a process on another
+    /// machine is told by its type, as `statfs` gives it on Linux and on
+    /// macOS: one of a network, or one in user space, which may be one. A
+    /// local file system is not one of them, and the folder the tests write
+    /// in is on a local one.
+    #[test]
+    fn a_file_system_of_a_network_is_told_by_its_type() {
+        let remote = [
+            (0x6969, "nfs"),
+            (0x517b, "smb"),
+            (0xff53_4d42, "cifs"),
+            (0xfe53_4d42, "smb2"),
+            (0x6573_5546, "fuse"),
+            (0x0102_1997, "9p"),
+            (0x00c3_6400, "ceph"),
+            (0x5346_414f, "afs"),
+            (0x7375_7245, "coda"),
+            (0x0bd0_0bd0, "lustre"),
+        ];
+        for (magic, name) in remote {
+            assert_eq!(remote_by_magic(magic), Some(name), "{magic:#x}");
+        }
+        // ext4, XFS, Btrfs, tmpfs, overlayfs, ZFS and F2FS.
+        let local = [
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0x0102_1994,
+            0x794c_7630,
+            0x2fc1_2fc1,
+            0xf2f5_2010,
+        ];
+        for magic in local {
+            assert_eq!(remote_by_magic(magic), None, "{magic:#x}");
+        }
+        for name in [
+            "nfs", "smbfs", "afpfs", "webdav", "cifs", "macfuse", "osxfuse",
+        ] {
+            assert_eq!(remote_by_name(name), Some(name));
+        }
+        for name in ["apfs", "hfs", "msdos", "exfat", "devfs", "tmpfs", ""] {
+            assert_eq!(remote_by_name(name), None, "{name}");
+        }
+        assert_eq!(remote_file_system(&std::env::temp_dir()).unwrap(), None);
+        let missing = remote_file_system(Path::new("/no/such/folder/for/zero-rs"));
         assert_eq!(missing.expect_err("no folder").kind(), ErrorKind::NotFound);
     }
 

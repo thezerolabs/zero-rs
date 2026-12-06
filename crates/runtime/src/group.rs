@@ -1990,6 +1990,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         blobs: None,
         pins: None,
         sweep_error: Mutex::new(None),
+        watch_error: Mutex::new(None),
         views: view_stores,
         shutdown: AtomicBool::new(false),
         workers_stop: AtomicBool::new(false),
@@ -2519,6 +2520,45 @@ mod tests {
             DiskDone::Read(Some(_))
         ));
         assert_eq!(watching.stall.stalls(), 1);
+        assert_eq!(watching.stall.stalled(Instant::now()), None);
+    }
+
+    /// A release of the log's batches holds the disk thread, and every
+    /// write given to it after, until it ends: one outstanding too long is
+    /// a stall, as a write of the log is, and is counted once.
+    #[test]
+    fn a_release_of_the_log_outstanding_too_long_is_a_stall() {
+        let disk = SimDisk::new(29, SimClock::new(0));
+        disk.set_faults(zr_io::Faults {
+            latency: (0, 0),
+            ..zr_io::Faults::default()
+        });
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
+        let watching = Arc::new(Watching {
+            stall: Stall::new(),
+            marked: Mutex::new(0),
+        });
+        let tally = AtomicDiskStats::default();
+        let (mut store, _, _) = BatchStore::boot(
+            SlowDir::over(disk.dir("log"), &watching),
+            SlowDir::over(disk.dir("meta"), &watching),
+        )
+        .unwrap();
+        let mut run =
+            |op: DiskOp| run_from(&mut store, &tally, op, Instant::now(), &watching.stall).0;
+        let (first, hash) = frame(1, 0);
+        let (second, _) = frame(2, hash);
+        for (at, frame) in [(1, first), (2, second)] {
+            let op = DiskOp::Append { first: at, frame };
+            assert_eq!(run(op), DiskDone::Done);
+        }
+        assert_eq!(watching.stall.stalls(), 2);
+        assert_eq!(run(DiskOp::Release { upto: 1 }), DiskDone::Done);
+        assert_eq!(
+            watching.stall.stalls(),
+            3,
+            "a release slower than stall_after was not taken for a stall"
+        );
         assert_eq!(watching.stall.stalled(Instant::now()), None);
     }
 }

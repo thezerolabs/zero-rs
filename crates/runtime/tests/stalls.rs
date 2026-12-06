@@ -838,6 +838,76 @@ fn a_runtime_cannot_open_the_storage_of_one_that_runs() {
     std::fs::remove_dir_all(&path).unwrap();
 }
 
+/// A directory that cannot hold its lock alone, as a directory of the
+/// system on a network file system cannot.
+struct Remote(Arc<dyn Dir>);
+
+impl Dir for Remote {
+    fn write_unit(&self) -> usize {
+        self.0.write_unit()
+    }
+
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.0.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.0.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.0.begin_prepare(name, len)
+    }
+
+    fn lock(&self, _: &str) -> io::Result<Option<DirLock>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the directory is on nfs, whose locks may not keep out a process on another machine",
+        ))
+    }
+}
+
+/// A storage whose directory cannot hold its lock alone is refused at the
+/// start, with the reason, before anything is written there: a runtime
+/// takes no storage that a runtime on another machine might take too.
+#[test]
+fn a_storage_whose_lock_may_not_keep_out_another_machine_is_refused() {
+    for group in [false, true] {
+        let disk = disk();
+        let root: Arc<dyn Dir> = Arc::new(Remote(disk.dir("data")));
+        match start_with(root, group, |_| {}, None) {
+            Err(RuntimeError::StorageNotLocal(why)) => assert!(why.contains("nfs"), "{why}"),
+            Err(other) => panic!("expected the storage to be refused as not local, got {other}"),
+            Ok(_) => panic!("a runtime started on storage it cannot hold alone"),
+        }
+        assert_eq!(disk.dir("data").list().unwrap(), Vec::<String>::new());
+    }
+}
+
 /// A thread a shutdown left running holds the storage until it ends: no
 /// runtime opens it meanwhile, and one does once it has ended.
 #[test]

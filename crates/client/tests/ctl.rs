@@ -134,6 +134,23 @@ fn health_names_the_stalled_partitions_and_the_threads_left_at_shutdown() {
     );
 }
 
+/// The watch of stalls, once a shutdown has left it running, is told on a
+/// line of its own: while it is not running, no stall is listed.
+#[test]
+fn health_says_why_the_watch_of_stalls_is_not_running() {
+    let body = r#"{"status":"degraded","partitions":1,"stopped":[],"stalled":[],"left_running":1,"followers":[],"missing_blobs":0,"sweep_error":null,"watch_error":"left running at shutdown: it had not ended","blob_workers":[],"scrub":{"log":[],"blobs":0},"edges":1,"udp":[],"dead_edges":[]}"#;
+    let (addr, server) = answer_once(answer("200 OK", "application/json", body));
+    let output = zr_ctl(&["--addr", &addr, "health"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "degraded: 1 partition\n\
+         \x20 the watch of stalls is not running: left running at shutdown: it had not ended\n\
+         \x20 1 thread left running at shutdown still holds the storage\n"
+    );
+}
+
 #[test]
 fn health_with_json_writes_the_report_as_it_came() {
     let body = r#"{"status":"degraded","partitions":1,"stopped":[],"followers":[{"partition":0,"follower":"f","error":"e"}]}"#;

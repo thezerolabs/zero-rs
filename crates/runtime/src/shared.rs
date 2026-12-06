@@ -525,6 +525,8 @@ pub(crate) struct Shared<A: App> {
     pub(crate) pins: Option<Arc<BlobPins>>,
     /// The last error of the sweep of staged blobs, if its last run failed.
     pub(crate) sweep_error: Mutex<Option<String>>,
+    /// Why the watch of stalls is not running, once it is not.
+    pub(crate) watch_error: Mutex<Option<String>>,
     pub(crate) views: Vec<(String, Vec<SharedView>)>,
     /// Partitions stop taking requests and wind down.
     pub(crate) shutdown: AtomicBool,
