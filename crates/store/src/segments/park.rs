@@ -240,8 +240,10 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
             from: entries[i].first,
             to: after,
         });
-        // The new name takes the place of a file without a byte there.
+        // The new name takes the place of an empty file or a dropped last
+        // write there.
         zero.retain(|first| *first != after);
+        gone.retain(|first| *first != after);
         entries[i].first = after;
     }
     let held = base.max(ends.closed);

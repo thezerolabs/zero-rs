@@ -1505,7 +1505,14 @@ impl SegmentStore {
         match (before, next) {
             (Some(b), _) if b.header.is_some() => false,
             (Some(_), Some(next)) => first < next,
-            (Some(_), None) => self.open || self.last.is_some_and(|last| first <= last),
+            (Some(b), None) => {
+                let hidden = self
+                    .park
+                    .entries
+                    .get(&b.first)
+                    .is_some_and(|p| p.header.is_some());
+                !hidden && (self.open || self.last.is_some_and(|last| first <= last))
+            }
             (None, _) => false,
         }
     }
@@ -2679,6 +2686,18 @@ impl SegmentReader {
         }
     }
 
+    /// Whether the park holds a batch with a known end at `first` that ends
+    /// before `lsn`, standing in for an open batch of the segments whose
+    /// header is lost.
+    fn parked_ended(&self, first: u64, lsn: u64) -> bool {
+        if self.shared.parked.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let view = self.shared.park_view();
+        view.get(&first)
+            .is_some_and(|last| last.is_some_and(|last| last < lsn))
+    }
+
     /// Reads the batch that holds `lsn` into the buffer and returns what
     /// its header says, or `None` if the log holds no such batch.
     fn batch(&mut self, lsn: u64) -> Result<Option<BatchHeader>, LogError> {
@@ -2692,6 +2711,13 @@ impl SegmentReader {
         // once: the batch may lie in another segment by now.
         if !looked && !matches!(got, Got::Hit(_)) && self.resolve(lsn)? {
             got = self.attempt(lsn)?;
+        }
+        // A parked batch with a header hides a damaged open tail of the
+        // segments, so positions past that parked batch are not part of it.
+        if let Got::Bad(first, _) = got
+            && self.parked_ended(first, lsn)
+        {
+            got = Got::Nothing;
         }
         // Then in the park: a batch found there stands in for one of the
         // segments whose header is lost, and one that cannot be read there
