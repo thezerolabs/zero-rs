@@ -192,8 +192,9 @@ impl<A: App> PartFollowers<A> {
             Ok(moved) => {
                 progress |= moved;
                 // A subscription whose history the log cannot read back
-                // ended with that damage. The entry stays, as the damage
-                // does until a snapshot lets its segment go: a later
+                // ended with that damage. The entry stays until another
+                // replaces it, as a panic's does: nothing here learns when
+                // a snapshot lets the damaged segment go, and a later
                 // catch-up that reads elsewhere says nothing of it.
                 if let Some(damage) = self.catch_up.take_damage() {
                     self.set_note(shared, CATCH_UP, Some(damage));
