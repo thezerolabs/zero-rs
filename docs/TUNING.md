@@ -20,10 +20,12 @@ A runtime runs in one of two profiles, `zero_rs_runtime::Profile`.
   profiles were added (DX12111).
 - **`Latency`**. A partition never sleeps: after a turn with no work it
   calls `std::hint::spin_loop()` and turns again, looking at its queue, its
-  ring and its timers each time (DX12112). Its sleep counts
-  (`Handle::sleeps`) stay at zero, and no sender ever has to wake it. An edge
-  thread polls its sockets without waiting and never tells its port it
-  sleeps (DX12115). Every memory setting is on. The logs go through the
+  ring (or, in a replication group, its peer and disk inbox), and its timers
+  each time. Both single-node partitions and replicas of a group support this
+  profile. Its sleep counts (`Handle::sleeps`, and for a group replica its
+  hand sleep count in `GroupStats`) stay at zero, and no sender ever has to
+  wake it. An edge thread polls its sockets without waiting and never tells
+  its port it sleeps. Every memory setting is on. The logs go through the
   page cache, as in the frugal profile: writing them past it (`direct_io`)
   is a setting of its own, off in both profiles (see "What was run").
 
@@ -74,7 +76,6 @@ before anything is opened, where it cannot have them:
 | :--- | :--- |
 | `RuntimeConfig::pin_from` not set | `RuntimeError::Config` |
 | A system that cannot pin a thread (any but Linux) | `RuntimeError::Pin` |
-| A replica of a group | `RuntimeError::Config`: a replica's partitions still sleep as in the frugal profile (DX12113) |
 | A latency edge with `ServerConfig::pin_from` not set, on a system that cannot pin, on a processor a partition is pinned to, or on one the runtime's `keep_off` does not name | `ServerError::Config` |
 | A partition pinned to a processor `RuntimeConfig::keep_off` names | `RuntimeError::Pin` |
 | The partitions' processors and those `keep_off` names take every processor the runtime may run on, leaving none for its threads that are not pinned | `RuntimeError::Config`, which says how many processors are needed and how many it may run on |
@@ -98,7 +99,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::huge_pages` | off | on | Offers huge pages to each region of the process's private writable memory that spans 2 MiB or more, at the end of the start, before it is touched. | Transparent huge pages missing or `never`; any system but Linux. | No |
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the whole regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
 | `RuntimeConfig::lock_memory` | off | on | Locks all of the process's memory, now and as it grows. | A finite limit on locked memory without `CAP_IPC_LOCK`; any system but Linux. | No |
-| `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). Without it, the hooks are made once the partition's log and snapshots are open (DX12210). | No `pin_from`; a replica of a group; any system but Linux. | No |
+| `RuntimeConfig::local_memory` | off | on | Spawns and pins each partition's thread first, allocates its state and queue (and, on a single node, opens its log and snapshot store) inside that pinned thread, and touches there the newly mapped memory together with the thread's stack. Hooks, views, sinks, follower standbys, and (for a replica of a group) batch disk stores are created on the starting thread, so threads they spawn are not left on a partition's processor and unpinned workers do not place their memory there. Without it, single-node hooks are made once the partition's log and snapshots are open. | No `pin_from`; Linux before 5.14 (touching only); any system but Linux. | No |
 | `RuntimeConfig::direct_io` | off | off | Off in both profiles: measured on one virtual machine's disk only, it showed no lower tail in the latency profile (see "What was run"), so it is for the application to try on its own storage. Writes the partitions' logs past the page cache: each batch, padded to the file system's alignment, in one write that is its own sync (`O_DIRECT`, `RWF_DSYNC`), on io_uring (D401, D404). The log builds each batch in memory on the alignment such a write needs, which the write is made from without a copy (`File::begin_write_sync_from`, `File::direct_mem_align`; `StdStats::direct_staged` counts the copies made otherwise, `StdStats::padding_bytes` the padding). Found by trying as the runtime starts: its storage makes a file in its directory, writes one aligned block to it that way, and removes it (`Storage::write_direct`, `Dir::direct`). The snapshots still go through the page cache. `zr-bench --direct-io on\|off` sets it. | A storage that does not say how (only `DirStorage` on a `StdDir` does), files not written through io_uring, a file system that does not say how direct writes must be aligned (`statx` with `STATX_DIOALIGN`, Linux 6.1) or refuses the write, a replica of a group; any system but Linux. | No |
 
 Each refused setting is named, with why, in `Health::refused`, and the
@@ -125,12 +126,13 @@ is mapped (DX12119).
 
 With `pin_from` set, in either profile, the threads the runtime starts
 without a processor of their own (those that write and sync a log where
-io_uring is not used, those that prepare a log's next file, the followers
-and the blob workers) are kept off the partitions' processors and share the
-rest. Where every processor the process may run on has a partition, the
-frugal profile starts, they share all of them, and `Health::refused` names
-`pin_from` (DX12109, DX12110, DX12123); the latency profile refuses that
-start (DX12209).
+io_uring is not used, those that prepare a log's next file, the followers,
+the blob workers, the stall watch, and in a replication group each
+partition's disk thread and TCP peer link threads, including inbound reader
+threads) are kept off the partitions' processors and share the rest. Where
+every processor the process may run on has a partition, the frugal profile
+starts, they share all of them, and `Health::refused` names `pin_from`; the
+latency profile refuses that start.
 
 The kernel has threads of its own for a partition's io_uring rings
 (`iou-wrk-<the partition thread's id>`), which run each data sync of its
@@ -229,8 +231,9 @@ section).
   85 MB in the latency profile with `prefault` off, which then grew to about
   104 MB in half of the runs.
 - **Start time.** `prefault` and `local_memory` add the touching of the
-  process's memory, and a move of the starting thread for each partition, to
-  the start. Not measured.
+  process's memory, and opening each partition sequentially inside its own
+  pinned thread before the runtime begins serving, to the start. Not
+  measured.
 - **Nothing on the path of a command.** No setting adds an allocation, a
   lock or a system call to a command's path.
 

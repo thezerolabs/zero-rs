@@ -1,10 +1,9 @@
 //! Where the threads of a process are left after a runtime starts with
-//! `local_memory`, which moves the starting thread to each partition's
-//! processor while that partition is opened. A thread started there with
-//! std's own spawn takes the processors of the thread that starts it, so
-//! one the application starts while a partition is opened (from its hooks
-//! or a sink's factory, say) would be left on that one processor. No thread
-//! but a partition's own may be.
+//! `local_memory`, which opens each partition inside its own pinned thread
+//! after pinning succeeds. Application factories such as hooks, views, and
+//! sinks still run on the starting thread so any thread started with std's
+//! own spawn keeps the starting thread's affinity instead of the partition's
+//! single-core pin. No thread but a partition's own may be left there.
 //!
 //! The tests read the process's threads from `/proc` and pin threads, so
 //! they run on Linux only, one at a time, in a test binary of their own.
