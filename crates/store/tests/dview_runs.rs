@@ -95,6 +95,7 @@ fn sample_run(
 }
 
 type DynMutator = (&'static str, Box<dyn Fn(&mut [u8])>);
+type ModelState = (BTreeMap<Vec<u8>, Vec<u8>>, u64);
 
 fn reseal_header(raw: &mut [u8]) {
     let crc = crc32c(&raw[..MANIFEST_HEADER_SEALED_BYTES]);
@@ -1894,7 +1895,7 @@ fn every_fault_alone_and_all_together_against_runs() {
             let mut rng = Rng::new(seed ^ 0x4444_1234 ^ (cidx as u64));
             let mut acked = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut acked_cp = 0u64;
-            let mut in_doubt: Option<(BTreeMap<Vec<u8>, Vec<u8>>, u64)> = None;
+            let mut in_doubt: Option<ModelState> = None;
 
             for _round in 0..4 {
                 disk.set_room(None);
@@ -2056,7 +2057,7 @@ fn every_fault_alone_and_all_together_against_runs() {
             let mut rng = Rng::new(seed ^ 0xbeef_0000 ^ (cidx as u64));
             let mut acked = BTreeMap::<Vec<u8>, Vec<u8>>::new();
             let mut acked_cp = 0u64;
-            let mut in_doubt: Option<(BTreeMap<Vec<u8>, Vec<u8>>, u64)> = None;
+            let mut in_doubt: Option<ModelState> = None;
 
             'rounds: for _ in 0..4 {
                 disk.set_room(None);
