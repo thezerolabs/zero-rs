@@ -101,8 +101,8 @@ fn a_start_after_a_failed_directory_sync_reports_a_batch_appended_below_others_o
         forgotten += u64::from(lost);
 
         disk.crash_process();
-        let after_death = match start(&disk) {
-            Ok((_, found, _)) => found,
+        let (after_death, stats_a) = match start(&disk) {
+            Ok((_, found, stats)) => (found, stats),
             Err(e) => {
                 wrong.push(format!(
                     "seed {seed}: the start after the death of the process failed: {e}"
@@ -110,6 +110,12 @@ fn a_start_after_a_failed_directory_sync_reports_a_batch_appended_below_others_o
                 continue;
             }
         };
+        if lost {
+            assert!(
+                stats_a.in_doubt >= 1,
+                "seed {seed}: forgotten batch {BELOW} was not copied via the doubt mark"
+            );
+        }
         disk.set_faults(Faults {
             crash_keep: (0, 1),
             crash_tear: (0, 1),
