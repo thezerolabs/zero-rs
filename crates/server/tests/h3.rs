@@ -1177,12 +1177,10 @@ impl Check for Tokens {
 
     fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
         if message.credential.is_empty() {
-            return Verdict::Refuse(zr_core::Refusal {
-                code: zr_core::RefusalCode::Unauthorized,
-                retry_after_ms: 0,
-                detail: "who are you?".to_string(),
-                leader: None,
-            });
+            return Verdict::Refuse(zr_core::Refusal::new(
+                zr_core::RefusalCode::Unauthorized,
+                "who are you?",
+            ));
         }
         message.principal = message.credential.clone();
         Verdict::Pass
