@@ -69,8 +69,9 @@ use zr_wal::segments::{
 };
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
+use crate::batches::files::record_for;
+use crate::batches::{BATCH_AT, batch_file, read_all};
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
-use crate::batches::{batch_file, read_all};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::util::{parse_number, read_full, remove_if_present};
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
@@ -356,6 +357,9 @@ enum Io {
     /// A new file of the park for the batch at `first` written at `at`,
     /// then a sync of the file.
     ParkCreate { first: u64, at: u64, bytes: Vec<u8> },
+    /// Replaces the frame in the park's file of the batch at `first` and
+    /// trims the file to its new length, then a sync of the file.
+    ParkReplace { first: u64, bytes: Vec<u8> },
     /// One write to the park's file of the batch at `first`, then a sync
     /// of the file.
     ParkWrite { first: u64, at: u64, bytes: Vec<u8> },
@@ -548,6 +552,11 @@ impl Disk {
                 self.parked.insert(*first, file);
                 Ok(())
             }
+            Io::ParkReplace { first, bytes } => {
+                let file = self.parked(*first)?;
+                file.write_at(BATCH_AT, bytes)?;
+                file.set_len(BATCH_AT + bytes.len() as u64)
+            }
             Io::ParkWrite { first, at, bytes } => self.parked(*first)?.write_at(*at, bytes),
             Io::ParkSync => Ok(()),
             Io::ParkEmpty { first } => self.parked(*first)?.set_len(0),
@@ -611,6 +620,7 @@ impl Disk {
                 }
             }
             Io::ParkCreate { first, .. }
+            | Io::ParkReplace { first, .. }
             | Io::ParkWrite { first, .. }
             | Io::ParkEmpty { first } => {
                 self.parked(*first)?.sync()?;
@@ -642,6 +652,21 @@ impl Disk {
     }
 }
 
+/// Which operation wrote a batch appended to the segments.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AppendAs {
+    Append,
+    Overwrite,
+}
+
+/// Which operation wrote a batch file in the park.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ParkWrote {
+    Appended,
+    Replaced,
+    Overwritten,
+}
+
 /// What a list of steps changes in what the store knows, once the last of
 /// them is durable.
 enum After {
@@ -657,6 +682,14 @@ enum After {
         alone: u64,
         /// The durable writes the append waited for.
         writes: u64,
+        /// Whether this append satisfied an append or an overwrite.
+        kind: AppendAs,
+    },
+    ParkWrite {
+        first: u64,
+        header: BatchHeader,
+        intact: bool,
+        wrote: ParkWrote,
     },
     Repair {
         si: usize,
@@ -690,12 +723,20 @@ enum Then {
     None,
     /// Publishes `parked` to readers before cutting the segments after
     /// `after`, subtracts `kept_from_segs` from the removal counter (since
-    /// those batches moved to the park), and then removes `remove_park`.
+    /// those batches moved to the park or are being overwritten), and then
+    /// either appends `append` or removes `remove_park`.
     CutAfterPark {
         after: u64,
         parked: Vec<(u64, park::Parked)>,
         kept_from_segs: u64,
         remove_park: Vec<u64>,
+        append: Option<(u64, Bytes)>,
+    },
+    /// Appends the replacement frame of an overwrite once the cut before it
+    /// is durable.
+    OverwriteAppend {
+        first: u64,
+        frame: Bytes,
     },
     /// Drops `firsts` from the park index, empties them in order, and
     /// unlinks them.
@@ -1585,12 +1626,12 @@ impl SegmentStore {
             // another cannot be carried out.
             DiskOp::Replace { first, frame } => {
                 let (ios, after) = self
-                    .plan_repair(first, &frame, false)?
+                    .plan_replace_or_overwrite(first, &frame, false)?
                     .ok_or_else(|| refuse("a repair that does not fit the batch it is for"))?;
                 (ios, after, Then::None)
             }
-            DiskOp::Overwrite { first, frame } => match self.plan_repair(first, &frame, true)? {
-                Some((ios, after)) => (ios, after, Then::None),
+            DiskOp::Overwrite { first, frame } => match self.plan_overwrite(first, frame)? {
+                Some(plan) => plan,
                 // The batch found there is shown to be another one:
                 // nothing is written, and the store goes on.
                 None => {
@@ -1678,6 +1719,7 @@ impl SegmentStore {
                 parked,
                 kept_from_segs,
                 remove_park,
+                append,
             } => {
                 // Publish parked batches before shrinking the segments' index,
                 // so a reader always finds each kept batch in one or both.
@@ -1687,7 +1729,9 @@ impl SegmentStore {
                 self.publish_park();
                 let ios = self.plan_cut(after);
                 self.stats.removed = self.stats.removed.saturating_sub(kept_from_segs);
-                let next = if remove_park.is_empty() {
+                let next = if let Some((first, frame)) = append {
+                    Then::OverwriteAppend { first, frame }
+                } else if remove_park.is_empty() {
                     Then::None
                 } else {
                     Then::RemovePark {
@@ -1695,6 +1739,10 @@ impl SegmentStore {
                     }
                 };
                 Ok(Some((ios, After::Nothing, next)))
+            }
+            Then::OverwriteAppend { first, frame } => {
+                let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Overwrite)?;
+                Ok(Some((ios, after, Then::None)))
             }
             Then::RemovePark { firsts } => {
                 self.drop_park(&firsts);
@@ -1877,16 +1925,274 @@ impl SegmentStore {
             parked,
             kept_from_segs: tail.len() as u64,
             remove_park: park_e,
+            append: None,
         };
         Ok(Some((ios, After::Nothing, then)))
     }
 
-    /// An append: the mark that ends the segment if the frame
+    /// Plans an append: at the segments' end it goes to the segments even
+    /// while the park holds batches above them; past the park's first batch
+    /// it goes to the park (frame written and synced, persist record written
+    /// and synced, park directory synced).
+    fn plan_append(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
+        let Some((&park_first, _)) = self.park.entries.first_key_value() else {
+            return self.plan_append_seg(first, frame, AppendAs::Append);
+        };
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let header = decode_batch_header(frame).map_err(refuse)?;
+        let ends = first.checked_add(u64::from(header.count)).is_some();
+        if header.first.0 != first || first == 0 || !ends || frame.len() != header.len() {
+            return Err(refuse("an append whose frame is not the batch it names"));
+        }
+        let units = layout.frame_units(header.len());
+        if !frame_fits(1, units, n) {
+            return Err(refuse("an append that does not fit a segment"));
+        }
+        let seg_end = self.last.unwrap_or(self.base);
+        if !self.open && seg_end.checked_add(1) == Some(first) {
+            if header.last().0 >= park_first {
+                return Err(refuse("an append that reaches into the park"));
+            }
+            return self.plan_append_seg(first, frame, AppendAs::Append);
+        }
+        if first <= park_first || self.park.entries.contains_key(&first) {
+            return Err(refuse("an append that does not follow the log"));
+        }
+        if let Some((_, prev)) = self.park.entries.range(..first).next_back()
+            && let Some(prev_header) = prev.header
+            && prev_header.last().0.checked_add(1) != Some(first)
+        {
+            return Err(refuse("an append that does not follow the park"));
+        }
+        if let Some((&next, _)) = self.park.entries.range((first + 1)..).next()
+            && header.last().0 >= next
+        {
+            return Err(refuse("an append that overlaps a later parked batch"));
+        }
+        let intact = check_batch(frame).is_ok_and(|h| h == header);
+        let ios = vec![
+            Io::ParkCreate {
+                first,
+                at: BATCH_AT,
+                bytes: frame.to_vec(),
+            },
+            Io::ParkWrite {
+                first,
+                at: 0,
+                bytes: record_for(frame).to_vec(),
+            },
+            Io::ParkSync,
+        ];
+        let after = After::ParkWrite {
+            first,
+            header,
+            intact,
+            wrote: ParkWrote::Appended,
+        };
+        Ok((ios, after))
+    }
+
+    /// Plans a `Replace` or `Overwrite` that fits in place, routing batches
+    /// kept in the park (including a headed parked batch hiding an open
+    /// segment tail) to the park.
+    fn plan_replace_or_overwrite(
+        &mut self,
+        first: u64,
+        frame: &[u8],
+        over: bool,
+    ) -> io::Result<Option<(Vec<Io>, After)>> {
+        let seg_found = self.find(first);
+        let seg_headed =
+            seg_found.is_some_and(|(si, bi)| self.segs[si].batches[bi].header.is_some());
+        if !seg_headed && let Some(&parked) = self.park.entries.get(&first) {
+            return self.plan_park_repair(first, frame, parked, over);
+        }
+        self.plan_repair(first, frame, over)
+    }
+
+    /// Plans `Replace` or `Overwrite` on a parked file in place.
+    fn plan_park_repair(
+        &mut self,
+        first: u64,
+        frame: &[u8],
+        parked: park::Parked,
+        over: bool,
+    ) -> io::Result<Option<(Vec<Io>, After)>> {
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let header = decode_batch_header(frame).map_err(refuse)?;
+        if header.first.0 != first || frame.len() != header.len() {
+            return Err(refuse(
+                "a repair that does not match the batch it is named for",
+            ));
+        }
+        let units = layout.frame_units(header.len());
+        if !frame_fits(1, units, n) {
+            return Err(refuse("a repair that does not fit a segment"));
+        }
+        let next = self
+            .park
+            .entries
+            .range((first + 1)..)
+            .next()
+            .map(|(&at, _)| at);
+        let fits = match parked.header {
+            Some(known) => header.hash() == known.hash() && header.last() == known.last(),
+            None if over => next.is_none_or(|n| header.last().0.checked_add(1) == Some(n)),
+            None => next.is_none_or(|n| header.last().0 < n),
+        };
+        if !fits {
+            return Ok(None);
+        }
+        let intact = check_batch(frame).is_ok_and(|h| h == header);
+        self.held.push(Held::Writing {
+            first,
+            hash: header.hash(),
+        });
+        let ios = vec![
+            Io::ParkReplace {
+                first,
+                bytes: frame.to_vec(),
+            },
+            Io::ParkWrite {
+                first,
+                at: 0,
+                bytes: record_for(frame).to_vec(),
+            },
+        ];
+        let wrote = if over {
+            ParkWrote::Overwritten
+        } else {
+            ParkWrote::Replaced
+        };
+        let after = After::ParkWrite {
+            first,
+            header,
+            intact,
+            wrote,
+        };
+        Ok(Some((ios, after)))
+    }
+
+    /// Plans an `Overwrite`: in the park in place, in the segments in place
+    /// when the replacement fits its slot, or by cutting (at the end) or
+    /// parking later batches and cutting (in the middle) before appending
+    /// when only unit space falls short.
+    fn plan_overwrite(
+        &mut self,
+        first: u64,
+        frame: Bytes,
+    ) -> io::Result<Option<(Vec<Io>, After, Then)>> {
+        if let Some((ios, after)) = self.plan_replace_or_overwrite(first, &frame, true)? {
+            return Ok(Some((ios, after, Then::None)));
+        }
+        // Only a headerless segment batch can overflow its unit slot.
+        let Some((si, bi)) = self.find(first) else {
+            return Ok(None);
+        };
+        let batch = self.segs[si].batches[bi];
+        if batch.header.is_some()
+            || self
+                .park
+                .entries
+                .get(&first)
+                .is_some_and(|p| p.header.is_some())
+        {
+            return Ok(None);
+        }
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let header = decode_batch_header(&frame).map_err(refuse)?;
+        let units = layout.frame_units(header.len());
+        let next = self.segs[si]
+            .batches
+            .get(bi + 1)
+            .or_else(|| {
+                self.segs[si + 1..]
+                    .iter()
+                    .find_map(|seg| seg.batches.first())
+            })
+            .map(|b| b.first);
+        let closes = next.is_none() && self.open;
+        let end = match next {
+            Some(next) => Some(next - 1),
+            None if closes => None,
+            None => self.last,
+        };
+        let last = header.last().0;
+        let park_next = self
+            .park
+            .entries
+            .range((first + 1)..)
+            .next()
+            .map(|(&at, _)| at);
+        if end.is_some_and(|end| last > end) || park_next.is_some_and(|next| last >= next) {
+            return Ok(None);
+        }
+        if !frame_fits(1, units, n) {
+            return Err(refuse("an overwrite that does not fit a segment"));
+        }
+        if self
+            .batch_before(si, bi)
+            .is_some_and(|before| before.header.is_none())
+        {
+            return Ok(None);
+        }
+        let mut tail = Vec::new();
+        for (sj, seg) in self.segs.iter().enumerate().skip(si) {
+            let start = if sj == si { bi + 1 } else { 0 };
+            for &b in &seg.batches[start..] {
+                tail.push((seg.seq, b));
+            }
+        }
+        if tail.is_empty() {
+            if closes {
+                self.held.push(Held::Above {
+                    after: first.saturating_sub(1),
+                });
+            } else {
+                self.held.push(Held::Between { first, last: first });
+            }
+            self.held.push(Held::Writing {
+                first,
+                hash: header.hash(),
+            });
+            let ios = self.plan_cut(first.saturating_sub(1));
+            self.stats.removed = self.stats.removed.saturating_sub(1);
+            return Ok(Some((
+                ios,
+                After::Nothing,
+                Then::OverwriteAppend { first, frame },
+            )));
+        }
+        self.held.push(Held::Between { first, last: first });
+        self.held.push(Held::Writing {
+            first,
+            hash: header.hash(),
+        });
+        let (ios, parked) = self.park_tail(&tail)?;
+        let then = Then::CutAfterPark {
+            after: first.saturating_sub(1),
+            parked,
+            kept_from_segs: tail.len() as u64 + 1,
+            remove_park: Vec::new(),
+            append: Some((first, frame)),
+        };
+        Ok(Some((ios, After::Nothing, then)))
+    }
+
+    /// An append to the segments: the mark that ends the segment if the frame
     /// does not fit the rest of it; the file of the next segment, waited
     /// for if it is not ready; one write of the mark at its head and the
     /// frame, with the segment's header before them in a new segment; then
     /// the mark that covers the frame, alone.
-    fn plan_append(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
+    fn plan_append_seg(
+        &mut self,
+        first: u64,
+        frame: &[u8],
+        kind: AppendAs,
+    ) -> io::Result<(Vec<Io>, After)> {
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
         let header = decode_batch_header(frame).map_err(refuse)?;
@@ -1988,6 +2294,7 @@ impl SegmentStore {
             tail: after_frame + 1,
             alone,
             writes,
+            kind,
         };
         Ok((ios, after))
     }
@@ -2303,6 +2610,15 @@ impl SegmentStore {
         let ends = next.is_none();
         let closes = ends && self.open;
         let last = header.last().0;
+        let park_next = if ends {
+            self.park
+                .entries
+                .range((first + 1)..)
+                .next()
+                .map(|(&at, _)| at)
+        } else {
+            None
+        };
         let mut rest = None;
         let fits = match batch.header {
             Some(known) => {
@@ -2326,6 +2642,7 @@ impl SegmentStore {
                 batch.units != 0
                     && units <= batch.units
                     && end.is_none_or(|end| last <= end)
+                    && park_next.is_none_or(|next| last < next)
                     && (!short || rest.is_some())
             }
         };
@@ -2334,7 +2651,7 @@ impl SegmentStore {
                 "a repair that does not start at the batch it is for",
             ));
         }
-        if batch.header.is_none() && batch.units == 0 {
+        if !over && batch.header.is_none() && batch.units == 0 {
             return Err(refuse(
                 "a repair of a batch that lies in no one run of units",
             ));
@@ -2559,6 +2876,7 @@ impl SegmentStore {
                 tail,
                 alone,
                 writes,
+                kind,
             } => {
                 let mut list = fresh;
                 if fresh {
@@ -2593,7 +2911,10 @@ impl SegmentStore {
                 }
                 self.open = false;
                 self.tail = Some(tail);
-                self.stats.appended += 1;
+                match kind {
+                    AppendAs::Append => self.stats.appended += 1,
+                    AppendAs::Overwrite => self.stats.overwritten += 1,
+                }
                 let counters = &mut self.disk.counters;
                 counters.frame_writes += 1;
                 counters.frames += 1;
@@ -2607,6 +2928,30 @@ impl SegmentStore {
                     self.fresh_from = self.fresh_from.max(next.saturating_add(1));
                     self.disk.prepare(next);
                 }
+            }
+            After::ParkWrite {
+                first,
+                header,
+                intact,
+                wrote,
+            } => {
+                self.park.entries.insert(
+                    first,
+                    park::Parked {
+                        header: Some(header),
+                        intact,
+                    },
+                );
+                self.publish_park();
+                match wrote {
+                    ParkWrote::Appended => self.stats.appended += 1,
+                    ParkWrote::Replaced => self.stats.replaced += 1,
+                    ParkWrote::Overwritten => self.stats.overwritten += 1,
+                }
+                self.held.push(Held::Durable {
+                    first,
+                    hash: header.hash(),
+                });
             }
             After::Repair {
                 si,
