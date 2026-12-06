@@ -1,7 +1,7 @@
 //! Where a runtime keeps what must survive.
 
 use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -251,29 +251,18 @@ impl DirStorage {
 
     /// Storage in a directory of the operating system, created if it is not
     /// there, with the directories above it that are missing. Each
-    /// directory made is on the disk before this returns: the one it was
-    /// made in is synced. A directory it makes for partitions is given a
-    /// routing seed drawn from the operating system's randomness, unless a
-    /// group gives one; one that has partitions keeps the seed it has.
+    /// directory made is on the disk before this returns, synced in its
+    /// parent by [`StdDir::open`]. A directory it makes for partitions is
+    /// given a routing seed drawn from the operating system's randomness,
+    /// unless a group gives one; one that has partitions keeps the seed it
+    /// has.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<DirStorage> {
         DirStorage::open_with(path, StdOptions::default())
     }
 
     /// Storage in a directory of the operating system, with options.
     pub fn open_with(path: impl AsRef<Path>, options: StdOptions) -> std::io::Result<DirStorage> {
-        let path = path.as_ref();
-        let above = parents_of_missing(path);
         let root = StdDir::open(path, options)?;
-        // Only the sync is wanted of these, so they are opened with nothing
-        // that costs anything to set up.
-        let plain = StdOptions {
-            uring: false,
-            shared_full_flush: false,
-            ..options
-        };
-        for parent in above {
-            StdDir::open(parent, plain)?.sync()?;
-        }
         let mut storage = DirStorage::new(root);
         storage.new_seed = NewSeed::Drawn;
         Ok(storage)
@@ -454,28 +443,6 @@ fn made_in(parent: &dyn Dir, name: &str) -> std::io::Result<Arc<dyn Dir>> {
     Ok(dir)
 }
 
-/// The directories to sync once `path` has been made with every directory
-/// above it that is missing: for each directory that is not there, the one
-/// it will be made in, from `path`'s upwards. It ends at the first directory
-/// that is there. A relative path that is missing from its first name on
-/// ends at the current directory.
-fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
-    let mut parents = Vec::new();
-    let mut at = path;
-    while !at.as_os_str().is_empty() && !at.exists() {
-        let Some(parent) = at.parent() else {
-            break;
-        };
-        parents.push(if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent.to_path_buf()
-        });
-        at = parent;
-    }
-    parents
-}
-
 impl Storage for DirStorage {
     /// The lock of the file `lock` in the storage's directory, where the
     /// directory can lock a file: a directory of the operating system can,
@@ -624,6 +591,8 @@ impl Storage for DirStorage {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use zr_io::SyncMode;
 
@@ -839,31 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn the_directories_to_sync_are_those_above_each_directory_that_is_not_there() {
-        let base = temp_dir("above");
-        std::fs::create_dir_all(&base).unwrap();
-        let root = base.join("a").join("b").join("c");
-        assert_eq!(
-            parents_of_missing(&root),
-            vec![base.join("a").join("b"), base.join("a"), base.clone()],
-            "from the root's upwards, ending at the first that is there"
-        );
-        assert_eq!(
-            parents_of_missing(&base),
-            Vec::<PathBuf>::new(),
-            "a directory that is there needs none"
-        );
-        // A relative path with nothing of it there ends at the current
-        // directory.
-        let missing = format!("zr-storage-none-{}", std::process::id());
-        assert_eq!(
-            parents_of_missing(&Path::new(&missing).join("x")),
-            vec![PathBuf::from(&missing), PathBuf::from(".")]
-        );
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
     fn a_storage_opens_in_a_directory_that_is_not_there_under_others_that_are_not() {
         let base = temp_dir("open");
         std::fs::create_dir_all(&base).unwrap();
@@ -873,8 +817,9 @@ mod tests {
             ..StdOptions::default()
         };
         let mut storage = DirStorage::open_with(&root, options).unwrap();
+        assert!(base.join("a").is_dir());
+        assert!(base.join("a").join("b").is_dir());
         assert!(root.is_dir());
-        assert_eq!(parents_of_missing(&root), Vec::<PathBuf>::new());
         storage.check_partitions(2).unwrap();
         drop(storage.partition_dir(1).unwrap());
         drop(storage.snapshots(1).unwrap());
