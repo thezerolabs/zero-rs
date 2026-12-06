@@ -27,7 +27,7 @@ use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::crc32c_append;
 use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
-use zr_core::record::RecordView;
+use zr_core::record::{RecordView, put_var};
 use zr_core::{App, IdemKey, LogReader, Lsn, Nanos, QueryCtx, Refusal, RefusalCode, Timestamp};
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
@@ -157,11 +157,15 @@ impl Client {
 pub(crate) enum What {
     Command {
         key: Vec<u8>,
+        principal: Vec<u8>,
+        tenant: Vec<u8>,
         idem: Option<IdemKey>,
         command: Command,
     },
     Query {
         key: Vec<u8>,
+        principal: Vec<u8>,
+        tenant: Vec<u8>,
         query: Query,
     },
     Subscribe {
@@ -172,7 +176,9 @@ pub(crate) enum What {
 
 /// A request a replica holds, or a subscription in place.
 struct Asked {
-    client: usize,
+    /// Built-in client index, or `None` for requests submitted directly by a
+    /// test scenario.
+    client: Option<usize>,
     node: usize,
     what: What,
     /// When it was asked, in the order of events.
@@ -186,6 +192,9 @@ struct Told {
     token: u64,
     key: Vec<u8>,
     idem: Option<IdemKey>,
+    /// Encoded caller scope (`varint(len(tenant)) || tenant || principal`) for
+    /// keyed commands; empty when unkeyed.
+    scope: Vec<u8>,
     /// Whether it owns a record: a command with no idempotency key that
     /// causes no facts, as a touch, writes none, and is acknowledged at the
     /// position it was decided at.
@@ -238,6 +247,8 @@ pub(crate) struct Served {
     hosts: Vec<Option<Host>>,
     clients: Vec<Client>,
     asked: BTreeMap<u64, Asked>,
+    /// Final outcomes captured for requests submitted directly (`client: None`).
+    direct: BTreeMap<u64, Outcome<Ledger>>,
     next_token: u64,
     next_idem: u128,
     told: Vec<Told>,
@@ -271,11 +282,30 @@ fn position(outcome: &Outcome<Ledger>) -> Option<Lsn> {
     }
 }
 
+/// Encodes a caller's idempotency scope as `varint(len(tenant)) || tenant || principal`.
+fn encode_scope(tenant: &[u8], principal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + tenant.len() + principal.len());
+    put_var(&mut out, tenant.len() as u64);
+    out.extend_from_slice(tenant);
+    out.extend_from_slice(principal);
+    out
+}
+
 /// Whether `record` is the record of a command with this routing key,
-/// idempotency key and stored reply.
-fn is_record_of(record: &[u8], key: &[u8], idem: Option<IdemKey>, reply: &[u8]) -> bool {
+/// idempotency key, caller scope (or a legacy version-1 record without one),
+/// and stored reply.
+fn is_record_of(
+    record: &[u8],
+    key: &[u8],
+    idem: Option<IdemKey>,
+    scope: &[u8],
+    reply: &[u8],
+) -> bool {
     RecordView::parse(record).is_ok_and(|view| {
-        view.key == key && view.idem == idem && (idem.is_none() || view.reply == reply)
+        view.key == key
+            && view.idem == idem
+            && (idem.is_none()
+                || (view.reply == reply && view.scope.is_none_or(|actual| actual == scope)))
     })
 }
 
@@ -318,6 +348,7 @@ impl Served {
             every,
             clients,
             asked: BTreeMap::new(),
+            direct: BTreeMap::new(),
             next_token: 1,
             next_idem: 1,
             told: Vec::new(),
@@ -356,6 +387,17 @@ impl Served {
         self.cfg.durability = Durability::Relaxed;
     }
 
+    /// Updates the [`EngineConfig`] used by members and standbys started from
+    /// now on, and by the replay oracle.
+    pub(crate) fn tune_engine(&mut self, f: impl FnOnce(&mut EngineConfig)) {
+        f(&mut self.cfg);
+    }
+
+    /// Takes the released outcome for a request submitted directly, if ready.
+    pub(crate) fn take_direct(&mut self, token: u64) -> Option<Outcome<Ledger>> {
+        self.direct.remove(&token)
+    }
+
     /// How many clients there are.
     pub(crate) fn clients(&self) -> usize {
         self.clients.len()
@@ -380,6 +422,7 @@ impl Served {
             self.cfg.idem_entries,
             self.cfg.idem_bytes,
         )
+        .with_idem_legacy_max_records(self.cfg.effective_idem_legacy_max_records())
     }
 
     // ----- Replicas going up and down -----
@@ -394,7 +437,7 @@ impl Served {
         point: &ReadPoint,
     ) -> Result<Standby<Ledger>, String> {
         let mut store = self.files[i].open().map_err(|e| e.to_string())?;
-        let core = match store.latest().map_err(|e| e.to_string())? {
+        let mut core = match store.latest().map_err(|e| e.to_string())? {
             Some((lsn, bytes)) => Core::restore(
                 self.app.clone(),
                 self.cfg.partition,
@@ -406,6 +449,7 @@ impl Served {
             .map_err(|e| e.to_string())?,
             None => self.core(),
         };
+        core.set_idem_legacy_max_records(self.cfg.effective_idem_legacy_max_records());
         let reader = (open)().map_err(|e| e.to_string())?;
         let reader = Box::new(Bounded::new(reader, point.clone()));
         Ok(Standby::new(core, reader, store, self.every))
@@ -482,8 +526,11 @@ impl Served {
             let Some(a) = self.asked.remove(&token) else {
                 continue;
             };
+            let Some(c) = a.client else {
+                continue;
+            };
             let target = self.rng.below(n) as usize;
-            let client = &mut self.clients[a.client];
+            let client = &mut self.clients[c];
             let current = client.waits_on(token);
             if current {
                 client.open = None;
@@ -494,6 +541,7 @@ impl Served {
                     key,
                     idem: Some(idem),
                     command,
+                    ..
                 } if current => client.again = Some(Again { key, idem, command }),
                 What::Subscribe { .. } if a.live => {
                     client.subscribed = None;
@@ -886,7 +934,7 @@ impl Served {
             .asked
             .get(&token)
             .filter(|a| a.live && a.node == i)
-            .map(|a| a.client)
+            .and_then(|a| a.client)
         else {
             return protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
@@ -980,13 +1028,15 @@ impl Served {
                     ),
                 );
             }
-            if let Outcome::Ended { refusal, .. } = &outcome {
-                self.refused(c, refusal);
+            if let Some(c) = c {
+                if let Outcome::Ended { refusal, .. } = &outcome {
+                    self.refused(c, refusal);
+                }
+                let client = &mut self.clients[c];
+                client.subscribed = None;
+                client.resume = client.last.is_some();
+                client.ended_at = Some(i);
             }
-            let client = &mut self.clients[c];
-            client.subscribed = None;
-            client.resume = client.last.is_some();
-            client.ended_at = Some(i);
             return;
         }
         if a.live {
@@ -1000,14 +1050,22 @@ impl Served {
         }
         // A request the client gave up waiting on is answered all the same,
         // and the client has moved on.
-        let current = self.clients[c].waits_on(token);
-        if current {
+        let current = c.is_some_and(|c| self.clients[c].waits_on(token));
+        if let Some(c) = c
+            && current
+        {
             self.clients[c].open = None;
         }
         let seq = protocol.next();
-        match (&a.what, outcome) {
+        match (&a.what, &outcome) {
             (
-                What::Command { key, idem, command },
+                What::Command {
+                    key,
+                    principal,
+                    tenant,
+                    idem,
+                    command,
+                },
                 Outcome::Accepted {
                     position,
                     reply,
@@ -1015,34 +1073,51 @@ impl Served {
                 },
             ) => {
                 let mut stored = Vec::new();
-                self.app.encode_reply(&reply, &mut stored);
+                self.app.encode_reply(reply, &mut stored);
                 self.counts.accepted += 1;
-                self.counts.duplicates += u64::from(duplicate);
-                let client = &mut self.clients[c];
-                if current || client.again.as_ref().map(|g| g.idem) == *idem {
-                    client.again = None;
+                self.counts.duplicates += u64::from(*duplicate);
+                if let Some(c) = c {
+                    let client = &mut self.clients[c];
+                    if current || client.again.as_ref().map(|g| g.idem) == *idem {
+                        client.again = None;
+                    }
                 }
+                let scope = if idem.is_some() {
+                    encode_scope(tenant, principal)
+                } else {
+                    Vec::new()
+                };
                 self.told.push(Told {
                     token,
                     key: key.clone(),
                     idem: *idem,
+                    scope,
                     owns: idem.is_some() || *command != Command::Touch,
                     position: position.lsn,
                     reply: stored,
-                    duplicate,
+                    duplicate: *duplicate,
                     answered: seq,
                 });
             }
             (What::Command { idem, .. }, Outcome::Rejected(_)) => {
                 self.counts.rejected += 1;
-                let client = &mut self.clients[c];
-                if current || client.again.as_ref().map(|g| g.idem) == *idem {
-                    client.again = None;
+                if let Some(c) = c {
+                    let client = &mut self.clients[c];
+                    if current || client.again.as_ref().map(|g| g.idem) == *idem {
+                        client.again = None;
+                    }
                 }
             }
-            (What::Command { key, idem, command }, Outcome::Refused(r)) => {
+            (
+                What::Command {
+                    key, idem, command, ..
+                },
+                Outcome::Refused(r),
+            ) => {
                 self.counts.refused += 1;
-                if current {
+                if let Some(c) = c
+                    && current
+                {
                     self.clients[c].again = match (idem, r.code) {
                         (
                             Some(idem),
@@ -1054,44 +1129,52 @@ impl Served {
                         }),
                         _ => None,
                     };
-                    self.refused(c, &r);
+                    self.refused(c, r);
                 }
             }
-            (What::Query { key, query }, Outcome::Answer { position, answer }) => {
+            (What::Query { key, query, .. }, Outcome::Answer { position, answer }) => {
                 self.counts.answers += 1;
                 self.answered.push(Answered {
                     token,
                     key: key.clone(),
                     query: *query,
                     position: position.lsn,
-                    answer,
+                    answer: *answer,
                     invoked: a.invoked,
                 });
             }
             (What::Subscribe { after, .. }, Outcome::Subscribed { position }) => {
                 let resumed = after.is_some();
-                let client = &mut self.clients[c];
-                if !resumed {
-                    client.first = Some(position.lsn);
-                    client.last = Some(position.lsn);
-                } else if client.ended_at != Some(i) {
-                    self.counts.resumed += 1;
+                if let Some(c) = c {
+                    let client = &mut self.clients[c];
+                    if !resumed {
+                        client.first = Some(position.lsn);
+                        client.last = Some(position.lsn);
+                    } else if client.ended_at != Some(i) {
+                        self.counts.resumed += 1;
+                    }
+                    client.subscribed = Some(token);
+                    client.resume = false;
                 }
-                client.subscribed = Some(token);
-                client.resume = false;
                 a.live = true;
                 self.asked.insert(token, a);
+                return;
             }
             (What::Query { .. } | What::Subscribe { .. }, Outcome::Refused(r)) => {
                 self.counts.refused += 1;
-                if current {
-                    self.refused(c, &r);
+                if let Some(c) = c
+                    && current
+                {
+                    self.refused(c, r);
                 }
             }
             (_, outcome) => protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
-                format!("request {token} was answered {}", name(&outcome)),
+                format!("request {token} was answered {}", name(outcome)),
             ),
+        }
+        if c.is_none() {
+            self.direct.insert(token, outcome);
         }
     }
 
@@ -1144,6 +1227,7 @@ impl Served {
                     key,
                     idem: Some(idem),
                     command,
+                    ..
                 }) => Some(Again {
                     key: key.clone(),
                     idem: *idem,
@@ -1174,6 +1258,8 @@ impl Served {
                     self.counts.retries += 1;
                     What::Command {
                         key: again.key,
+                        principal: Vec::new(),
+                        tenant: Vec::new(),
                         idem: Some(again.idem),
                         command: again.command,
                     }
@@ -1189,7 +1275,13 @@ impl Served {
                         self.next_idem += 1;
                         IdemKey(self.next_idem)
                     });
-                    What::Command { key, idem, command }
+                    What::Command {
+                        key,
+                        principal: Vec::new(),
+                        tenant: Vec::new(),
+                        idem,
+                        command,
+                    }
                 }
                 None => return None,
             },
@@ -1200,7 +1292,12 @@ impl Served {
                 } else {
                     Query::Balance
                 };
-                What::Query { key, query }
+                What::Query {
+                    key,
+                    principal: Vec::new(),
+                    tenant: Vec::new(),
+                    query,
+                }
             }
             Does::Reads => return None,
             Does::Follows(k) if client.subscribed.is_none() && self.rng.chance(1, 4) => {
@@ -1239,9 +1336,43 @@ impl Served {
         out: &mut Vec<Output>,
         protocol: &mut History,
     ) {
-        if self.hosts[node].is_none() {
-            return;
-        }
+        let _ = self.submit(Some(c), node, what, replica, now, out, protocol);
+    }
+
+    /// Submits a request directly on behalf of a scenario (not tied to any
+    /// built-in client), returning the request token so its outcome can be
+    /// taken with [`Served::take_direct`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a request and the replica it goes to"
+    )]
+    pub(crate) fn ask_direct(
+        &mut self,
+        node: usize,
+        what: What,
+        replica: &mut Replica,
+        now: Nanos,
+        out: &mut Vec<Output>,
+        protocol: &mut History,
+    ) -> Option<u64> {
+        self.submit(None, node, what, replica, now, out, protocol)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a request and the replica it goes to"
+    )]
+    fn submit(
+        &mut self,
+        client: Option<usize>,
+        node: usize,
+        what: What,
+        replica: &mut Replica,
+        now: Nanos,
+        out: &mut Vec<Output>,
+        protocol: &mut History,
+    ) -> Option<u64> {
+        self.hosts[node].as_ref()?;
         let token = self.next_token;
         self.next_token += 1;
         let invoked = protocol.next();
@@ -1249,33 +1380,54 @@ impl Served {
         self.asked.insert(
             token,
             Asked {
-                client: c,
+                client,
                 node,
                 what: what.clone(),
                 invoked,
                 live: false,
             },
         );
-        self.clients[c].open = Some((token, self.now));
+        if let Some(c) = client {
+            self.clients[c].open = Some((token, self.now));
+        }
         self.mix((token << 8) ^ node as u64);
-        let Some(host) = self.hosts[node].as_mut() else {
-            return;
-        };
+        let host = self.hosts[node].as_mut()?;
         match what {
-            What::Command { key, idem, command } => {
+            What::Command {
+                key,
+                principal,
+                tenant,
+                idem,
+                command,
+            } => {
                 self.counts.commands += 1;
-                host.member
-                    .command(token, &Caller::key(&key), idem, command);
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
+                host.member.command(token, &caller, idem, command);
             }
-            What::Query { key, query } => {
+            What::Query {
+                key,
+                principal,
+                tenant,
+                query,
+            } => {
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
                 host.member
-                    .query(replica, now, token, &Caller::key(&key), None, query, out);
+                    .query(replica, now, token, &caller, None, query, out);
             }
             What::Subscribe { key, after } => match after {
                 Some(after) => host.member.subscribe_after(token, &key, after),
                 None => host.member.subscribe(token, &key),
             },
         }
+        Some(token)
     }
 
     /// Holds every replica that `up` says runs to having answered every
@@ -1353,8 +1505,9 @@ impl Served {
         };
 
         // Every record is an engine's, and each idempotency key is decided
-        // once.
-        let mut decided: BTreeMap<(u128, &[u8]), Lsn> = BTreeMap::new();
+        // once per routing key and caller scope.
+        type DecidedKey<'a> = (u128, &'a [u8], Option<&'a [u8]>);
+        let mut decided: BTreeMap<DecidedKey<'_>, Lsn> = BTreeMap::new();
         for (k, record) in records.iter().enumerate() {
             let p = Lsn(k as u64 + 1);
             match RecordView::parse(record) {
@@ -1364,7 +1517,7 @@ impl Served {
                 ),
                 Ok(view) => {
                     if let Some(idem) = view.idem
-                        && let Some(q) = decided.insert((idem.0, view.key), p)
+                        && let Some(q) = decided.insert((idem.0, view.key, view.scope), p)
                     {
                         protocol.broke(
                             ClusterRule::Engine(Rule::Duplicate),
@@ -1397,13 +1550,15 @@ impl Served {
                         t.token, t.position
                     ),
                 ),
-                Some(record) if !is_record_of(record, &t.key, t.idem, &t.reply) => protocol.broke(
-                    ClusterRule::Engine(rule),
-                    format!(
-                        "command {} was acknowledged at {}, which holds another record",
-                        t.token, t.position
-                    ),
-                ),
+                Some(record) if !is_record_of(record, &t.key, t.idem, &t.scope, &t.reply) => {
+                    protocol.broke(
+                        ClusterRule::Engine(rule),
+                        format!(
+                            "command {} was acknowledged at {}, which holds another record",
+                            t.token, t.position
+                        ),
+                    )
+                }
                 Some(_) => {}
             }
         }

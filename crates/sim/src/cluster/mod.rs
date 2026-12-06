@@ -43,9 +43,12 @@ use zr_cluster::{
     Body, Boot, Config, Counters, DiskDone, DiskOp, EncodeError, Message, Output, Replica, Role,
     Versions,
 };
-use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
+use zr_core::{IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode};
+use zr_engine::{Caller, EngineConfig, Outcome};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::segments::{Part, PartKind, SegmentCounters, Shape, segment_file};
+use zr_testkit::Ledger;
+use zr_testkit::ledger::{Command, Query};
 use zr_wal::batch::{batch_records, check_batch};
 
 use crate::net::{NetFaults, NetStats, SimNet};
@@ -53,8 +56,8 @@ use crate::snapshots::SnapshotFiles;
 use history::{Batch, History, Read, Write, payload};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
-use served::Served;
 pub use served::ServedCounts;
+use served::{Served, What};
 use store::Step;
 pub use store::{
     BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, LogStore,
@@ -2899,6 +2902,79 @@ impl ClusterWorld {
         if let Some(s) = self.served.as_mut() {
             s.relax();
         }
+    }
+
+    /// Updates the [`EngineConfig`] used by replicas started from now on in a
+    /// served group and by its replay oracle. Replicas already running keep
+    /// the configuration they started with until restarted.
+    pub fn tune_engine(&mut self, f: impl FnOnce(&mut EngineConfig)) {
+        if let Some(s) = self.served.as_mut() {
+            s.tune_engine(f);
+        }
+    }
+
+    /// Submits a ledger command directly to replica `node` in a served group
+    /// with the caller's routing key, tenant, and principal. Returns the
+    /// request token whose final outcome can later be retrieved with
+    /// [`ClusterWorld::take_outcome`], or `None` if the group is not served or
+    /// `node` is down.
+    pub fn submit_command(
+        &mut self,
+        node: usize,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: Command,
+    ) -> Option<u64> {
+        self.submit_direct(
+            node,
+            What::Command {
+                key: caller.key.to_vec(),
+                principal: caller.principal.to_vec(),
+                tenant: caller.tenant.to_vec(),
+                idem,
+                command,
+            },
+        )
+    }
+
+    /// Submits a ledger query directly to replica `node` in a served group.
+    /// Returns the request token whose final outcome can later be retrieved
+    /// with [`ClusterWorld::take_outcome`], or `None` if the group is not
+    /// served or `node` is down.
+    pub fn submit_query(&mut self, node: usize, caller: &Caller<'_>, query: Query) -> Option<u64> {
+        self.submit_direct(
+            node,
+            What::Query {
+                key: caller.key.to_vec(),
+                principal: caller.principal.to_vec(),
+                tenant: caller.tenant.to_vec(),
+                query,
+            },
+        )
+    }
+
+    fn submit_direct(&mut self, node: usize, what: What) -> Option<u64> {
+        if node >= self.n {
+            return None;
+        }
+        let mut s = self.served.take()?;
+        let now = self.local(node, self.now);
+        let token = match self.nodes[node].replica.as_mut() {
+            Some(r) => s.ask_direct(node, what, r, now, &mut self.out, &mut self.history),
+            None => None,
+        };
+        self.served = Some(s);
+        if token.is_some() {
+            self.handle(node, self.now);
+        }
+        token
+    }
+
+    /// Removes and returns the released outcome for a request submitted with
+    /// [`ClusterWorld::submit_command`] or [`ClusterWorld::submit_query`], if
+    /// it has been released.
+    pub fn take_outcome(&mut self, token: u64) -> Option<Outcome<Ledger>> {
+        self.served.as_mut()?.take_direct(token)
     }
 
     /// Runs the steps of `plan` on the group as it stands: its load and its
