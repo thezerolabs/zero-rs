@@ -28,7 +28,14 @@ fn append_sync(wal: &mut Wal, payload: &[u8]) -> Lsn {
 fn held_bytes_tracks_durable_segments_across_rolls_and_releases() {
     const SEG: u64 = 16_384;
     let d = disk();
-    let mut wal = Wal::open(d.dir("log"), WalConfig { segment_size: SEG }).unwrap();
+    let mut wal = Wal::open(
+        d.dir("log"),
+        WalConfig {
+            segment_size: SEG,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap();
     let mut reader = wal.reader().unwrap();
 
     // Empty log holds 0 bytes for every position.
@@ -86,7 +93,14 @@ fn held_bytes_tracks_durable_segments_across_rolls_and_releases() {
 fn held_bytes_excludes_unsynced_in_flight_roll() {
     const SEG: u64 = 16_384;
     let d = disk();
-    let mut wal = Wal::open(d.dir("log"), WalConfig { segment_size: SEG }).unwrap();
+    let mut wal = Wal::open(
+        d.dir("log"),
+        WalConfig {
+            segment_size: SEG,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap();
     let reader = wal.reader().unwrap();
 
     // Fill segment 1 until the very next append rolls to segment 2.
