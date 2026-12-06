@@ -2467,30 +2467,24 @@ fn in_a_group_under_relaxed_a_resume_whose_record_a_view_change_cut_off_is_told_
     // Isolate leader1, then issue a relaxed deposit on it: leader1 pushes uncommitted LSN 3
     // locally before stepping down, while backups cannot receive it.
     net.cut(leader1, true);
-    let _ = nodes[leader1].as_ref().unwrap().handle().command_once(
+    let _pending = nodes[leader1].as_ref().unwrap().handle().command_once(
         "alice",
         IdemKey(99),
         Command::Deposit(999),
     );
-    let cut_mark = loop {
-        match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
-            Outcome::Push { place, .. } if place.lsn() == Lsn(3) => {
-                break sub.follow().mark().unwrap();
-            }
-            Outcome::Ended { .. } => {
-                break zr_core::Mark::new(
-                    zr_core::Place::index(
-                        zr_core::Position {
-                            partition: 0,
-                            lsn: Lsn(3),
-                        },
-                        0,
-                    ),
-                    Some(v1_run),
-                );
-            }
-            other => panic!("unexpected outcome on isolated leader: {other:?}"),
-        }
+    let cut_mark = match sub.recv_timeout(PATIENCE).unwrap().unwrap() {
+        Outcome::Push { place, .. } if place.lsn() == Lsn(3) => sub.follow().mark().unwrap(),
+        Outcome::Ended { .. } => zr_core::Mark::new(
+            zr_core::Place::index(
+                zr_core::Position {
+                    partition: 0,
+                    lsn: Lsn(3),
+                },
+                0,
+            ),
+            Some(v1_run),
+        ),
+        other => panic!("unexpected outcome on isolated leader: {other:?}"),
     };
     assert_eq!(cut_mark.run, Some(v1_run));
     drop(sub);

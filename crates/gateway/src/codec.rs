@@ -1263,9 +1263,9 @@ mod tests {
             let mut buf = Vec::new();
             encode_message(&message, &mut buf);
             assert_eq!(refusable_request(&buf), None, "{message:?}");
-            for flag in [0x08u8] {
+            {
                 let mut critical = buf.clone();
-                critical[1] |= flag;
+                critical[1] |= 0x08u8;
                 assert!(decode_message(&Bytes::from(critical.clone())).is_err());
                 assert_eq!(refusable_request(&critical), Some(message.request));
             }

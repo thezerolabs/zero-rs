@@ -85,8 +85,10 @@ fn restore_log(root: &dyn Dir, partition: PartitionId, saved: &[(String, Vec<u8>
 }
 
 fn start_node(root: Arc<dyn Dir>, partitions: u32, durability: Durability) -> Runtime<Ledger> {
-    let mut cfg = RuntimeConfig::default();
-    cfg.partitions = partitions;
+    let mut cfg = RuntimeConfig {
+        partitions,
+        ..RuntimeConfig::default()
+    };
     cfg.engine.durability = durability;
     Runtime::builder(Ledger)
         .config(cfg)
@@ -356,8 +358,10 @@ fn b2s_sequence_with_a_storage_whose_save_fails_never_opens_run_two() {
     // Run 2's save of the run book fails: run 2 must not start or hand out positions.
     let (storage2, spy2) = CountingStorage::new(root.clone());
     spy2.fail_save.store(true, Ordering::SeqCst);
-    let mut cfg = RuntimeConfig::default();
-    cfg.partitions = 1;
+    let mut cfg = RuntimeConfig {
+        partitions: 1,
+        ..RuntimeConfig::default()
+    };
     cfg.engine.durability = Durability::Relaxed;
     let res = Runtime::builder(Ledger)
         .config(cfg)
@@ -620,8 +624,10 @@ fn back_links_are_set_by_one_test_at_open_and_carried_forward() {
 
     // Run 1 (fresh): no earlier run -> zero chain_hash_at reads.
     let (s1, spy1) = CountingStorage::new(root.clone());
-    let mut cfg = RuntimeConfig::default();
-    cfg.partitions = 2;
+    let cfg = RuntimeConfig {
+        partitions: 2,
+        ..RuntimeConfig::default()
+    };
     let rt1 = Runtime::builder(Ledger)
         .config(cfg.clone())
         .storage(s1)
@@ -690,8 +696,10 @@ fn back_links_are_set_by_one_test_at_open_and_carried_forward() {
 fn the_open_checks_only_the_previous_floor_of_each_partition() {
     let disk = fast_disk();
     let root = disk.dir("data");
-    let mut cfg = RuntimeConfig::default();
-    cfg.partitions = 2;
+    let cfg = RuntimeConfig {
+        partitions: 2,
+        ..RuntimeConfig::default()
+    };
 
     // Build 6 successive runs, each writing to both partitions.
     for round in 0..6u64 {

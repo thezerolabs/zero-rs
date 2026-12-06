@@ -998,14 +998,14 @@ impl FloorMemo {
     /// with [`CHECK_BIT`] set and returns `Some(check_id)` when a new check
     /// part must be queued for the follower.
     fn join_or_start(&mut self, key: (Lsn, u64), job_id: u64) -> Option<u64> {
-        if let Some(&check_id) = self.checking_by_key.get(&key) {
-            if let Some(entry) = self.checking_by_id.get_mut(&check_id) {
-                if entry.waiters.is_empty() {
-                    self.orphans -= 1;
-                }
-                entry.waiters.push(job_id);
-                return None;
+        if let Some(&check_id) = self.checking_by_key.get(&key)
+            && let Some(entry) = self.checking_by_id.get_mut(&check_id)
+        {
+            if entry.waiters.is_empty() {
+                self.orphans -= 1;
             }
+            entry.waiters.push(job_id);
+            return None;
         }
         self.next_id = self.next_id.wrapping_add(1) & !CHECK_BIT;
         if self.next_id == 0 {
