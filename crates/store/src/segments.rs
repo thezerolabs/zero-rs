@@ -918,13 +918,13 @@ enum Then {
         parked: Vec<(u64, park::Parked)>,
         kept_from_segs: u64,
         remove_park: Vec<u64>,
-        append: Option<(u64, Bytes)>,
+        append: Option<(u64, Bytes, AppendAs)>,
     },
-    /// Appends the replacement frame of an overwrite once the cut before it
-    /// is durable.
-    OverwriteAppend {
+    /// Appends a frame once the cut before it is durable.
+    FollowAppend {
         first: u64,
         frame: Bytes,
+        kind: AppendAs,
     },
     /// Drops `firsts` from the park index, empties them in order, and
     /// unlinks them.
@@ -2144,10 +2144,7 @@ impl SegmentStore {
 
     fn job_after_tidy(&mut self, op: DiskOp) -> io::Result<Job> {
         let (ios, after, then) = match op {
-            DiskOp::Append { first, frame } => {
-                let (ios, after) = self.plan_append(first, &frame)?;
-                (ios, after, Then::None)
-            }
+            DiskOp::Append { first, frame } => self.plan_append(first, frame)?,
             // A repair is of the batch that is there: one shown to be
             // another cannot be carried out.
             DiskOp::Replace { first, frame } => {
@@ -2252,8 +2249,8 @@ impl SegmentStore {
                 self.publish_park();
                 let ios = self.plan_cut(after);
                 self.stats.removed = self.stats.removed.saturating_sub(kept_from_segs);
-                let next = if let Some((first, frame)) = append {
-                    Then::OverwriteAppend { first, frame }
+                let next = if let Some((first, frame, kind)) = append {
+                    Then::FollowAppend { first, frame, kind }
                 } else if remove_park.is_empty() {
                     Then::None
                 } else {
@@ -2263,8 +2260,8 @@ impl SegmentStore {
                 };
                 Ok(Some((ios, After::Nothing, next)))
             }
-            Then::OverwriteAppend { first, frame } => {
-                let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Overwrite)?;
+            Then::FollowAppend { first, frame, kind } => {
+                let (ios, after) = self.plan_append_seg(first, &frame, kind)?;
                 Ok(Some((ios, after, Then::None)))
             }
             Then::RemovePark { firsts } => {
@@ -2565,16 +2562,23 @@ impl SegmentStore {
     }
 
     /// Plans an append: at the segments' end it goes to the segments even
-    /// while the park holds batches above them; past the park's first batch
-    /// it goes to the park (frame written and synced, persist record written
-    /// and synced, park directory synced).
-    fn plan_append(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
-        let Some((&park_first, _)) = self.park.entries.first_key_value() else {
-            return self.plan_append_seg(first, frame, AppendAs::Append);
-        };
+    /// while the park holds batches above them; before unreleased batches in
+    /// the segments after a gap it parks those later batches and cuts first;
+    /// past the park's first batch it goes to the park (frame written and
+    /// synced, persist record written and synced, park directory synced).
+    fn plan_append(&mut self, first: u64, frame: Bytes) -> io::Result<(Vec<Io>, After, Then)> {
+        if self.park.entries.is_empty()
+            && !self.open
+            && self
+                .last
+                .is_none_or(|last| last.checked_add(1) == Some(first))
+        {
+            let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Append)?;
+            return Ok((ios, after, Then::None));
+        }
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
-        let header = decode_batch_header(frame).map_err(refuse)?;
+        let header = decode_batch_header(&frame).map_err(refuse)?;
         let ends = first.checked_add(u64::from(header.count)).is_some();
         if header.first.0 != first || first == 0 || !ends || frame.len() != header.len() {
             return Err(refuse("an append whose frame is not the batch it names"));
@@ -2583,12 +2587,55 @@ impl SegmentStore {
         if !frame_fits(1, units, n) {
             return Err(refuse("an append that does not fit a segment"));
         }
+        if first > self.base
+            && self.find(first).is_none()
+            && let Some((si, bi)) = self.segs.iter().enumerate().find_map(|(si, seg)| {
+                seg.batches
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| b.first > self.base && b.first > first)
+                    .map(|(bi, _)| (si, bi))
+            })
+        {
+            let follows_gap = match self.batch_before(si, bi) {
+                None => self.base.checked_add(1) == Some(first),
+                Some(prev) => prev
+                    .header
+                    .is_some_and(|h| h.last().0.checked_add(1) == Some(first)),
+            };
+            let next_first = self.segs[si].batches[bi].first;
+            let last = header.last().0;
+            if follows_gap && last < next_first && self.park.entries.range(..=last).next().is_none()
+            {
+                let mut tail = Vec::new();
+                for (sj, seg) in self.segs.iter().enumerate().skip(si) {
+                    let start = if sj == si { bi } else { 0 };
+                    for &b in &seg.batches[start..] {
+                        tail.push((seg.seq, b));
+                    }
+                }
+                let (ios, parked) = self.park_tail(&tail)?;
+                let then = Then::CutAfterPark {
+                    after: first.saturating_sub(1),
+                    parked,
+                    kept_from_segs: tail.len() as u64,
+                    remove_park: Vec::new(),
+                    append: Some((first, frame, AppendAs::Append)),
+                };
+                return Ok((ios, After::Nothing, then));
+            }
+        }
+        let Some((&park_first, _)) = self.park.entries.first_key_value() else {
+            let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Append)?;
+            return Ok((ios, after, Then::None));
+        };
         let seg_end = self.last.unwrap_or(self.base);
         if !self.open && seg_end.checked_add(1) == Some(first) {
             if header.last().0 >= park_first {
                 return Err(refuse("an append that reaches into the park"));
             }
-            return self.plan_append_seg(first, frame, AppendAs::Append);
+            let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Append)?;
+            return Ok((ios, after, Then::None));
         }
         if first <= park_first || self.park.entries.contains_key(&first) {
             return Err(refuse("an append that does not follow the log"));
@@ -2604,21 +2651,21 @@ impl SegmentStore {
         {
             return Err(refuse("an append that overlaps a later parked batch"));
         }
-        let intact = check_batch(frame).is_ok_and(|h| h == header);
-        let sector = record_for(frame);
-        let bytes = Bytes::copy_from_slice(frame);
+        let intact = check_batch(&frame).is_ok_and(|h| h == header);
+        let sector = record_for(&frame);
         let mark = self.disk.should_mark_park(true, first);
+        let bytes = BATCH_AT + frame.len() as u64;
         let ios = vec![
             Io::ParkPart {
                 first,
                 sector,
-                frame: bytes.clone(),
+                frame: frame.clone(),
                 mark,
             },
             Io::ParkSyncSingle {
                 first,
                 sector,
-                frame: bytes,
+                frame,
                 retried: false,
             },
         ];
@@ -2626,10 +2673,10 @@ impl SegmentStore {
             first,
             header,
             intact,
-            bytes: BATCH_AT + frame.len() as u64,
+            bytes,
             wrote: ParkWrote::Appended,
         };
-        Ok((ios, after))
+        Ok((ios, after, Then::None))
     }
 
     /// Plans a `Replace` or `Overwrite` that fits in place, routing batches
@@ -2809,7 +2856,11 @@ impl SegmentStore {
             return Ok(Some((
                 ios,
                 After::Nothing,
-                Then::OverwriteAppend { first, frame },
+                Then::FollowAppend {
+                    first,
+                    frame,
+                    kind: AppendAs::Overwrite,
+                },
             )));
         }
         self.held.push(Held::Between { first, last: first });
@@ -2823,7 +2874,7 @@ impl SegmentStore {
             parked,
             kept_from_segs: tail.len() as u64 + 1,
             remove_park: Vec::new(),
-            append: Some((first, frame)),
+            append: Some((first, frame, AppendAs::Overwrite)),
         };
         Ok(Some((ios, After::Nothing, then)))
     }
@@ -2945,6 +2996,17 @@ impl SegmentStore {
         Ok((ios, after))
     }
 
+    /// The chain hash already known from the base or a trusted non-recovering
+    /// superblock's commit point at `lsn`, if `lsn` names one of those ends.
+    fn known_hash_at(&self, lsn: u64) -> Option<u64> {
+        if lsn == self.base {
+            return self.base_hash;
+        }
+        let sb = self.superblock.state();
+        (self.trusted_sb && !sb.recovering && sb.commit_lsn.0 == lsn)
+            .then_some(sb.commit_chain_hash)
+    }
+
     /// A cut: the batches that start after `after` go. The file
     /// prepared ahead goes first unless it is still the next, then the
     /// segments that keep nothing, highest first, each emptied before it
@@ -2959,6 +3021,91 @@ impl SegmentStore {
             (bi < seg.batches.len()).then_some((si, bi))
         });
         let Some((si, bi)) = found else {
+            if !self.open
+                && self.last.is_some_and(|last| last > after)
+                && let Some((si, batch)) = self
+                    .segs
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(si, seg)| seg.batches.last().copied().map(|b| (si, b)))
+                && batch.header.is_none()
+                && batch.first <= after
+            {
+                let shape = self.disk.shape;
+                let n = shape.segment_units;
+                let hash = self.known_hash_at(after);
+                let mut ios = Vec::new();
+                for seq in self.beyond.drain(..).rev() {
+                    ios.push(Io::SetLen {
+                        seq,
+                        units: 0,
+                        spare: false,
+                    });
+                    ios.push(Io::Unlink { seq, spare: false });
+                }
+                let keep = si + 1;
+                if keep != self.segs.len()
+                    && let Some(seq) = self.disk.spare.seq()
+                {
+                    ios.push(Io::Quiet);
+                    ios.push(Io::SetLen {
+                        seq,
+                        units: 0,
+                        spare: true,
+                    });
+                    ios.push(Io::Unlink { seq, spare: true });
+                }
+                for seg in self.segs[keep..].iter().rev() {
+                    ios.push(Io::SetLen {
+                        seq: seg.seq,
+                        units: 0,
+                        spare: false,
+                    });
+                    ios.push(Io::Unlink {
+                        seq: seg.seq,
+                        spare: false,
+                    });
+                }
+                self.segs.truncate(keep);
+                let mut tail = self.tail;
+                if batch.units > 0 {
+                    let end = batch.at + batch.units;
+                    if end < n {
+                        let seq = self.segs[si].seq;
+                        ios.push(Io::SetLen {
+                            seq,
+                            units: end,
+                            spare: false,
+                        });
+                        let marks = n.saturating_sub(end).min(2);
+                        let chain = hash.unwrap_or(0);
+                        let mut bytes = Vec::with_capacity(marks as usize * shape.unit());
+                        for at in end..end + marks {
+                            mark(shape, seq, at, at + 1, after, chain, false)
+                                .encode(shape.layout, &mut bytes);
+                        }
+                        if marks > 0 {
+                            self.disk.counters.marks_alone += u64::from(marks);
+                            ios.push(Io::Write {
+                                seq,
+                                at: end,
+                                bytes,
+                            });
+                        }
+                        ios.push(Io::Fill {
+                            seq,
+                            from: end + marks,
+                        });
+                        tail = (end + marks < n).then_some(end + marks);
+                    }
+                }
+                (self.last, self.hash, self.open, self.tail) = (Some(after), hash, false, tail);
+                self.publish();
+                let (more, _, _) = self.release(self.base);
+                ios.extend(more);
+                return ios;
+            }
             return Vec::new();
         };
         let shape = self.disk.shape;
@@ -2982,7 +3129,7 @@ impl SegmentStore {
                 .map_or(0, |i| i + 1)
         };
         // Where a batch without a header ends is known only from what
-        // follows it, and what follows is what the cut removes.
+        // follows it, unless `after` cuts strictly inside the unsplit run.
         let (last, hash, open) = match (kept, cut.header) {
             (None, _) => (None, None, false),
             (
@@ -2991,11 +3138,12 @@ impl SegmentStore {
                 }),
                 _,
             ) => (Some(h.last().0), Some(h.hash()), false),
-            (Some(_), Some(next)) => (
-                Some(next.first.0.saturating_sub(1)),
-                Some(next.parent),
-                false,
-            ),
+            (Some(_), Some(next)) if next.first.0.saturating_sub(1) == after => {
+                (Some(after), Some(next.parent), false)
+            }
+            (Some(_), _) if cut.first.saturating_sub(1) > after => {
+                (Some(after), self.known_hash_at(after), false)
+            }
             (Some(kept), None) => (Some(kept.first), None, true),
         };
         let mut ios = Vec::new();

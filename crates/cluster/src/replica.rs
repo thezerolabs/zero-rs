@@ -4011,6 +4011,13 @@ impl Replica {
                     self.fetch.remove(&first);
                     return;
                 }
+                if self.log.is_joined(first) {
+                    // Wait until the preceding part of the run has been given
+                    // to the store, which creates the batch starting here.
+                    self.fetch.remove(&first);
+                    self.repairs.insert(first, (h, frame));
+                    return;
+                }
                 // The batch is the one of that chain hash, and it names its
                 // parent. Where the log holds another chain hash before it,
                 // the base's after an install, it is of another history than
@@ -4022,13 +4029,6 @@ impl Replica {
                 if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                     self.fetch.remove(&first);
                     self.truncate(first - 1, out);
-                    return;
-                }
-                if self.log.is_joined(first) {
-                    // Wait until the preceding part of the run has been given
-                    // to the store, which creates the batch starting here.
-                    self.fetch.remove(&first);
-                    self.repairs.insert(first, (h, frame));
                     return;
                 }
                 if !self.room() {
@@ -4083,16 +4083,16 @@ impl Replica {
                 self.repairs.remove(&first);
                 continue;
             }
-            if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
-                self.repairs.remove(&first);
-                self.truncate(first - 1, out);
-                continue;
-            }
             if self.log.is_joined(first) {
                 let Some(next) = first.checked_add(1) else {
                     break;
                 };
                 from = next;
+                continue;
+            }
+            if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
+                self.repairs.remove(&first);
+                self.truncate(first - 1, out);
                 continue;
             }
             if !self.room() {
@@ -4121,7 +4121,10 @@ impl Replica {
             if busy >= window {
                 break;
             }
-            if self.fetch.contains_key(&first) || self.repairs.contains_key(&first) {
+            if self.fetch.contains_key(&first)
+                || self.repairs.contains_key(&first)
+                || self.writing_over(first)
+            {
                 continue;
             }
             // Keep buffered joined repairs within `fetch_window` without

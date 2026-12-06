@@ -365,7 +365,9 @@ impl Log {
         e.written = seq;
         self.faulty.remove(&e.first);
         self.joined.remove(&e.first);
-        self.joined.remove(&header.last().0.saturating_add(1));
+        if let Some(next) = header.last().0.checked_add(1) {
+            self.joined.remove(&next);
+        }
     }
 
     /// Sets the last position of the last batch, whose end was unknown.
