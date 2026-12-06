@@ -1,6 +1,8 @@
 //! Counting a failed credential and turning a host away allocate nothing of
-//! their own. The allocator counts for the whole process, so this binary
-//! holds this one test only.
+//! their own. The allocator counts this test's own thread alone: the test
+//! harness's thread may allocate while the test runs, once it has started
+//! it. The counter is still one for the whole process, so this binary holds
+//! this one test only.
 
 use std::hint::black_box;
 use std::net::SocketAddr;
@@ -54,7 +56,7 @@ fn counting_a_failure_and_turning_a_host_away_allocate_nothing_of_their_own() {
     // What refusing a forged token allocates when nothing is counted.
     let mut auth = TokenAuth::new(keys.clone()).failure_limit(None);
     refused(&mut auth, &mut message, &elsewhere, 0);
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for conn in &conns {
         let code = refused(&mut auth, &mut message, conn, 0);
         assert_eq!(code, RefusalCode::Unauthorized);
@@ -65,7 +67,7 @@ fn counting_a_failure_and_turning_a_host_away_allocate_nothing_of_their_own() {
     // time. The table was made when the first credential failed.
     let mut auth = TokenAuth::new(keys.clone());
     refused(&mut auth, &mut message, &elsewhere, 0);
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for conn in &conns {
         let code = refused(&mut auth, &mut message, conn, 0);
         assert_eq!(code, RefusalCode::Unauthorized);
@@ -86,7 +88,7 @@ fn counting_a_failure_and_turning_a_host_away_allocate_nothing_of_their_own() {
         refused(&mut small, &mut message, &conn(HOSTS + i), 0);
     }
     assert_eq!(small.sources(), 8);
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for (i, conn) in conns.iter().enumerate() {
         let now = if i < HOSTS / 2 {
             0
@@ -106,13 +108,13 @@ fn counting_a_failure_and_turning_a_host_away_allocate_nothing_of_their_own() {
     // Turning a host away allocates what the refusal itself does: the text
     // it carries.
     while refused(&mut auth, &mut message, &elsewhere, 0) == RefusalCode::Unauthorized {}
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for _ in 0..HOSTS {
         let code = refused(&mut auth, &mut message, &elsewhere, 0);
         assert_eq!(code, RefusalCode::RateLimited);
     }
     let turned_away = ALLOCATOR.stop();
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for _ in 0..HOSTS {
         let refusal = Refusal::new(RefusalCode::RateLimited, "too many failed credentials");
         black_box(refusal);
