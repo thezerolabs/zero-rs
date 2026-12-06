@@ -365,8 +365,11 @@ pub struct RuntimeConfig {
     /// of the runtime's own looks a quarter of this apart, and at least four
     /// times a second, so a stall shows at most that much after it, if the
     /// write is still outstanding then: one that ends between two looks is
-    /// not told. Only a write-and-sync of the log is watched: a snapshot
-    /// written or installed and a read are not. Nothing is retried or
+    /// not told. Only a write-and-sync of the log is watched, and, on a
+    /// replica, a release of the log's batches, which holds every write
+    /// queued behind it on its disk thread: a snapshot written or installed
+    /// and a read are not, and neither is a single node's release, which
+    /// runs off the path of its writes. Nothing is retried or
     /// answered for it: a stall is only told. Default two seconds; less
     /// than 10 milliseconds is refused at start, as a time a healthy write
     /// can take.

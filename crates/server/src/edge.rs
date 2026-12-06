@@ -925,9 +925,9 @@ impl<A: App> Edge<A> {
                 Phase::Running(carrier)
             }
         };
-        let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
+        let handshake = nanos(self.shared.config.handshake_timeout);
         let share = self.shared.budget.share(self.shared.share);
-        let mut conn = Conn::new(socket, link, phase, i, now + handshake, share);
+        let mut conn = Conn::new(socket, link, phase, i, now.saturating_add(handshake), share);
         conn.label = label;
         if matches!(conn.phase, Phase::Running(_)) {
             conn.hard_deadline = None;
@@ -1058,7 +1058,7 @@ impl<A: App> Edge<A> {
         };
         conn.queued = false;
         let mut again = false;
-        let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
+        let handshake = nanos(self.shared.config.handshake_timeout);
         for round in 0..ROUNDS {
             let read = conn.read_socket(&mut self.buf, now);
             // The socket's readiness is reported once. If the link was too
@@ -1188,8 +1188,8 @@ impl<A: App> Edge<A> {
                 if carrier.is_done() && !conn.closing {
                     conn.closing = true;
                     conn.link.close(0, b"");
-                    let linger = self.shared.config.linger.as_nanos() as u64;
-                    conn.hard_deadline = Some(now + linger);
+                    let linger = nanos(self.shared.config.linger);
+                    conn.hard_deadline = Some(now.saturating_add(linger));
                 }
                 conn.carrier_due = carrier.next_timeout();
             }
@@ -1197,7 +1197,7 @@ impl<A: App> Edge<A> {
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
             // handshake.
-            if conn.upgrade(self.shared.config.link, now + handshake) {
+            if conn.upgrade(self.shared.config.link, now.saturating_add(handshake)) {
                 if round + 1 == ROUNDS {
                     again = true;
                 }
@@ -1255,7 +1255,7 @@ impl<A: App> Edge<A> {
 
     /// Stops taking connections and asks the idle ones to close.
     fn begin_drain(&mut self, now: Nanos) {
-        let grace = self.shared.config.shutdown_grace.as_nanos() as u64;
+        let grace = nanos(self.shared.config.shutdown_grace);
         // Closing a listener resets the connections still queued on it,
         // which the system has already taken in. They are taken here and
         // drained with the rest, so each hears that the server is shutting
@@ -1266,7 +1266,7 @@ impl<A: App> Edge<A> {
             self.accept(i, now, DRAIN_BURST);
         }
         self.accepting.fill(false);
-        self.draining = Some(now + grace);
+        self.draining = Some(now.saturating_add(grace));
         // The listeners stop here and new HTTP/3 clients are turned away,
         // so these are all the connections there will be.
         self.to_close = self.conns.keys();
@@ -1293,7 +1293,7 @@ impl<A: App> Edge<A> {
         }
         self.trusted_at = trusted;
         self.recheck_later.clear();
-        let linger = self.shared.config.linger.as_nanos() as u64;
+        let linger = nanos(self.shared.config.linger);
         // What each certificate checked came to, by the roots it was
         // checked against and the chain.
         let mut checked: HashMap<(usize, Vec<CertificateDer<'static>>), bool> = HashMap::new();
@@ -1329,7 +1329,7 @@ impl<A: App> Edge<A> {
                     conn.closing = true;
                     conn.uncharge_buffers();
                     conn.link.close(0, UNTRUSTED);
-                    conn.hard_deadline = Some(now + linger);
+                    conn.hard_deadline = Some(now.saturating_add(linger));
                     if !conn.queued {
                         conn.queued = true;
                         self.ready.push(id);
@@ -1386,7 +1386,7 @@ impl<A: App> Edge<A> {
     /// Asks a connection to close if it has nothing on its way. Returns
     /// whether it needs no more asking: it was asked, or is closing or gone.
     fn ask_to_close(&mut self, id: u64, now: Nanos) -> bool {
-        let linger = self.shared.config.linger.as_nanos() as u64;
+        let linger = nanos(self.shared.config.linger);
         match self.conns.get_mut(id) {
             None => true,
             Some(Entry::Tcp(conn)) => {
@@ -1424,7 +1424,7 @@ impl<A: App> Edge<A> {
                 if !told {
                     conn.link.close(0, b"the server is shutting down");
                 }
-                conn.hard_deadline = Some(now + linger);
+                conn.hard_deadline = Some(now.saturating_add(linger));
                 if !conn.queued {
                     conn.queued = true;
                     self.ready.push(id);
@@ -1452,7 +1452,7 @@ impl<A: App> Edge<A> {
                         conn.close(0, b"the server is shutting down");
                     }
                 }
-                q.hard_deadline = Some(now + linger);
+                q.hard_deadline = Some(now.saturating_add(linger));
                 if !q.queued {
                     q.queued = true;
                     self.qready.push(id);
@@ -1853,6 +1853,14 @@ fn untrusted_line(edge: usize, info: &ConnInfo) -> String {
          no longer trusted",
         info.peer
     )
+}
+
+/// `time` in the edge's nanoseconds, or the most of them there are where
+/// it is longer: a time too long to count is taken as never, and the
+/// deadlines it gives are added to the clock without overflow, so that it
+/// is never cut down to a short one.
+fn nanos(time: Duration) -> Nanos {
+    Nanos::try_from(time.as_nanos()).unwrap_or(Nanos::MAX)
 }
 
 fn make_h3_carrier(

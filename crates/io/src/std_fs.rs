@@ -873,12 +873,29 @@ impl Dir for StdDir {
 
     /// An exclusive `flock` of the file, whose open file description is
     /// its own: it conflicts with every other open of the file, this
-    /// process's included, on Linux and on macOS. The kernel lets it go when
-    /// the file is closed, as when the process ends. On a file system that
-    /// emulates `flock` with record locks (NFS, on Linux), two opens in one
-    /// process do not conflict.
+    /// process's included, on Linux and on macOS. It is held while any
+    /// handle of that description is open: one a child process got by
+    /// `fork`, until the child closes it, execs or ends, so that the lock
+    /// is let go only when no process can still write through it. The
+    /// kernel lets it go when the last is closed, as when the process ends.
+    ///
+    /// A directory on a file system whose locks may not keep out a process
+    /// on another machine, one of a network (NFS, SMB, 9p, Ceph and the
+    /// like) or one in user space (FUSE), is refused with
+    /// [`io::ErrorKind::Unsupported`], before the file is opened: such a
+    /// lock may be kept only by this machine's kernel, or be lost and
+    /// taken by another while the holder goes on writing.
     fn lock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
         check_name(name)?;
+        if let Some(kind) = crate::system::remote_file_system(&self.path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} is on {kind}, whose locks may not keep out a process on another machine",
+                    self.path.display()
+                ),
+            ));
+        }
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)

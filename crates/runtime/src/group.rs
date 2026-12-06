@@ -791,10 +791,11 @@ impl Pending for CountedPending {
 /// here as the operation ends, and at the store's calls of its files, once
 /// before and once after each: never for a command. For an operation that
 /// writes and syncs the log (an append, a replacement, a truncation or the
-/// superblock), the partition's stall stamp says from `began` until the end
-/// that it is outstanding, for the watch: two stores, and no reading of the
-/// clock. Reads, and the work of snapshots, take as long as they take, and
-/// are not stamped.
+/// superblock), or that releases its batches (whose removals and sync hold
+/// every write queued behind them), the partition's stall stamp says from
+/// `began` until the end that it is outstanding, for the watch: two stores,
+/// and no reading of the clock. Reads, and the work of snapshots, take as
+/// long as they take, and are not stamped.
 fn run_from(
     store: &mut BatchStore,
     tally: &AtomicDiskStats,
@@ -809,6 +810,7 @@ fn run_from(
             | DiskOp::Replace { .. }
             | DiskOp::Truncate { .. }
             | DiskOp::Superblock(_)
+            | DiskOp::Release { .. }
     );
     if stamped {
         stall.begin(began);

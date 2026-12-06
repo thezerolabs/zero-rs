@@ -88,7 +88,8 @@ pub trait Dir: Send + Sync + 'static {
     /// created empty if it is not there, without waiting: the lock is held
     /// until what this returns is dropped. Fails with
     /// [`io::ErrorKind::WouldBlock`] while it is held, by this process or
-    /// another.
+    /// another, and with [`io::ErrorKind::Unsupported`] where a lock of this
+    /// directory may not keep out a process on another machine.
     ///
     /// The default takes none and returns `None`: a directory that cannot
     /// be locked excludes nothing.

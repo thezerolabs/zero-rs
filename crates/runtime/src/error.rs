@@ -69,7 +69,16 @@ pub enum RuntimeError {
 }
 
 /// The kind of a [`RuntimeError`], as a number that names it in every
-/// version.
+/// version, for a program that reports why a start failed, or acts on it,
+/// by a number rather than by matching the error.
+///
+/// These are the codes of the start's errors, and are numbered apart from
+/// [`RefusalCode`](zr_core::RefusalCode): a refusal is sent to clients,
+/// and its code is a byte on the wire; a start's error stays in the
+/// process that started. [`REGISTRY`](RuntimeErrorCode::REGISTRY) lists
+/// every code once, in the order of their numbers; a new kind of error
+/// takes the next number, and a number once given names that kind for
+/// good.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum RuntimeErrorCode {
@@ -87,6 +96,10 @@ pub enum RuntimeErrorCode {
     Thread = 6,
     /// [`RuntimeError::Pin`].
     Pin = 7,
+    /// [`RuntimeError::StorageInUse`].
+    StorageInUse = 8,
+    /// [`RuntimeError::StorageNotLocal`].
+    StorageNotLocal = 9,
 }
 
 /// One row of [`RuntimeErrorCode::REGISTRY`].
@@ -123,6 +136,8 @@ impl RuntimeErrorCode {
         RuntimeErrorRow::code(5, RuntimeErrorCode::Behind, "Behind"),
         RuntimeErrorRow::code(6, RuntimeErrorCode::Thread, "Thread"),
         RuntimeErrorRow::code(7, RuntimeErrorCode::Pin, "Pin"),
+        RuntimeErrorRow::code(8, RuntimeErrorCode::StorageInUse, "StorageInUse"),
+        RuntimeErrorRow::code(9, RuntimeErrorCode::StorageNotLocal, "StorageNotLocal"),
     ];
 
     /// The code a number names, if it names one.
@@ -181,9 +196,9 @@ impl RuntimeError {
     pub fn code(&self) -> RuntimeErrorCode {
         match self {
             RuntimeError::Config(_) => RuntimeErrorCode::Config,
-            RuntimeError::Storage(_)
-            | RuntimeError::StorageInUse(_)
-            | RuntimeError::StorageNotLocal(_) => RuntimeErrorCode::Storage,
+            RuntimeError::Storage(_) => RuntimeErrorCode::Storage,
+            RuntimeError::StorageInUse(_) => RuntimeErrorCode::StorageInUse,
+            RuntimeError::StorageNotLocal(_) => RuntimeErrorCode::StorageNotLocal,
             RuntimeError::Log { .. } => RuntimeErrorCode::Log,
             RuntimeError::Partition { .. } => RuntimeErrorCode::Partition,
             RuntimeError::Behind { .. } => RuntimeErrorCode::Behind,

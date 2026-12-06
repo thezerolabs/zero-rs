@@ -542,9 +542,11 @@ impl Client {
     /// up with [`io::ErrorKind::TimedOut`] if connecting and the server's
     /// answer to the hello together take longer than `timeout`.
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Client> {
-        let deadline = Instant::now() + timeout;
+        // A timeout too long for the clock to count to has no deadline.
+        let deadline = Instant::now().checked_add(timeout);
         let stream = TcpStream::connect_timeout(addr, timeout)?;
-        Client::plain(stream, ClientConfig::default(), left_until(deadline))
+        let hello_wait = deadline.map_or(timeout, left_until);
+        Client::plain(stream, ClientConfig::default(), hello_wait)
     }
 
     /// Makes a client of a connection that is already open: sends the
@@ -638,10 +640,10 @@ impl Client {
     ) -> io::Result<Client> {
         let name = tls::server_name(server_name)?;
         let settings = tls::settings(roots, zr_wire::ALPN)?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let stream = TcpStream::connect_timeout(addr, timeout)?;
         let config = ClientConfig::default();
-        Client::over_tls(stream, name, settings, config, Some(deadline))
+        Client::over_tls(stream, name, settings, config, deadline)
     }
 
     /// Makes a client of a connection that is already open, by running the
@@ -661,7 +663,7 @@ impl Client {
     ) -> io::Result<Client> {
         let name = tls::server_name(server_name)?;
         let settings = tls::settings(roots, zr_wire::ALPN)?;
-        let deadline = handshake_timeout.map(|timeout| Instant::now() + timeout);
+        let deadline = handshake_timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         Client::over_tls(stream, name, settings, config, deadline)
     }
 
@@ -1751,9 +1753,10 @@ impl Client {
     }
 
     /// The end of a call that waits for the server and started at
-    /// `started`, if it has a read timeout.
+    /// `started`, if it has a read timeout the clock can count to.
     fn deadline(&self, started: Instant) -> Option<Instant> {
-        self.read_timeout.map(|limit| started + limit)
+        self.read_timeout
+            .and_then(|limit| started.checked_add(limit))
     }
 
     /// Turns the client's own word for a request it may not send again
@@ -1878,13 +1881,14 @@ impl Client {
             return Err(self.wire_failure(error));
         };
         let within = again.within;
-        let give_up = again.since.unwrap_or_else(Instant::now) + within;
+        // A time too long for the clock to count to is never given up at.
+        let give_up = again.since.unwrap_or_else(Instant::now).checked_add(within);
         let why = again.why.clone();
         let mut pause = FIRST_REDIAL_PAUSE;
         let mut last = String::new();
         loop {
             let now = Instant::now();
-            if now >= give_up {
+            if give_up.is_some_and(|give_up| now >= give_up) {
                 let error = ClientError::OutcomeUnknown {
                     request: None,
                     why: format!(
@@ -1897,8 +1901,11 @@ impl Client {
             if deadline.is_some_and(|deadline| now >= deadline) {
                 return Err(timed_out("timed out waiting for the server"));
             }
-            let end = deadline.map_or(give_up, |deadline| deadline.min(give_up));
-            match self.dial_again(end - now) {
+            let end = match (deadline, give_up) {
+                (Some(deadline), Some(give_up)) => Some(deadline.min(give_up)),
+                (deadline, give_up) => deadline.or(give_up),
+            };
+            match self.dial_again(end.map_or(Duration::MAX, |end| end - now)) {
                 // A server that answered the hello and closed at once is
                 // tried again, as one that did not answer is.
                 Ok(fresh) => match &fresh.failed {
@@ -1910,7 +1917,8 @@ impl Client {
                 },
                 Err(error) => last = format!(": {error}"),
             }
-            thread::sleep(pause.min(end.saturating_duration_since(Instant::now())));
+            let left = end.map_or(pause, |end| end.saturating_duration_since(Instant::now()));
+            thread::sleep(pause.min(left));
             pause = (pause * 2).min(MAX_REDIAL_PAUSE);
         }
     }
@@ -2411,7 +2419,9 @@ impl Client {
     }
 
     /// Sets the socket's read timeout, unless it is already set to that.
+    /// It is never more than [`SOCKET_WAIT_MOST`].
     fn set_socket_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        let timeout = timeout.map(|timeout| timeout.min(SOCKET_WAIT_MOST));
         if self.socket_read_timeout != timeout {
             self.stream.socket().set_read_timeout(timeout)?;
             self.socket_read_timeout = timeout;
@@ -2789,6 +2799,11 @@ fn nonzero(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
 
 /// What is left until `deadline`, and never less than a millisecond, since a
 /// socket does not take a timeout of zero.
+/// The longest one read on the socket is told to wait. Some systems refuse
+/// a longer one, and a read that times out has the client look at its own
+/// limits again, so a longer wait is made of several.
+const SOCKET_WAIT_MOST: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn left_until(deadline: Instant) -> Duration {
     deadline
         .saturating_duration_since(Instant::now())

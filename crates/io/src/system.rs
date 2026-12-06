@@ -53,24 +53,87 @@ fn free_of(name: &CString) -> io::Result<u64> {
 }
 
 /// The type of the file system that holds `path`, where it is one whose
-/// locks may not keep out a process on another machine.
+/// locks may not keep out a process on another machine: one of a network,
+/// or one in user space, which may stand for one. A lock such a file
+/// system takes may be kept only by this machine's kernel, or be lost and
+/// taken again by the server without a word to the process that held it.
 pub(crate) fn remote_file_system(path: &Path) -> io::Result<Option<&'static str>> {
-    let _ = path;
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
+    remote_of(&name)
+}
+
+#[cfg(target_os = "linux")]
+fn remote_of(name: &CString) -> io::Result<Option<&'static str>> {
+    let mut st = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `statfs` reads the name, which ends in a NUL and lives across
+    // the call, and fills the struct it is given.
+    if unsafe { libc::statfs(name.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: all zeros is a valid `statfs`, and the call filled it.
+    let st = unsafe { st.assume_init() };
+    // The type is a word of a width and sign that differ from target to
+    // target; every type's number fits in 32 bits.
+    let magic = i128::from(st.f_type) & 0xffff_ffff;
+    Ok(u64::try_from(magic).ok().and_then(remote_by_magic))
+}
+
+#[cfg(target_os = "macos")]
+fn remote_of(name: &CString) -> io::Result<Option<&'static str>> {
+    let mut st = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `statfs` reads the name, which ends in a NUL and lives across
+    // the call, and fills the struct it is given.
+    if unsafe { libc::statfs(name.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: all zeros is a valid `statfs`, and the call filled it.
+    let st = unsafe { st.assume_init() };
+    let kind: Vec<u8> = st
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c.to_ne_bytes()[0])
+        .collect();
+    Ok(std::str::from_utf8(&kind).ok().and_then(remote_by_name))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn remote_of(name: &CString) -> io::Result<Option<&'static str>> {
+    // No type is known here: the folder is only looked for.
+    std::fs::metadata(std::ffi::OsStr::from_bytes(name.as_bytes()))?;
     Ok(None)
 }
 
 /// The file system a Linux `statfs` type names, where its locks may not
 /// keep out a process on another machine.
+#[cfg(any(test, target_os = "linux"))]
 fn remote_by_magic(magic: u64) -> Option<&'static str> {
-    let _ = magic;
-    None
+    Some(match magic {
+        0x6969 => "nfs",
+        0x517b => "smb",
+        0xff53_4d42 => "cifs",
+        0xfe53_4d42 => "smb2",
+        0x6573_5546 => "fuse",
+        0x0102_1997 => "9p",
+        0x00c3_6400 => "ceph",
+        0x5346_414f | 0x6b41_4653 => "afs",
+        0x7375_7245 => "coda",
+        0x0bd0_0bd0 => "lustre",
+        0x564c => "ncp",
+        _ => return None,
+    })
 }
 
 /// The file system a macOS `statfs` type name names, where its locks may
 /// not keep out a process on another machine.
+#[cfg(any(test, target_os = "macos"))]
 fn remote_by_name(name: &str) -> Option<&'static str> {
-    let _ = name;
-    None
+    [
+        "nfs", "smbfs", "afpfs", "webdav", "cifs", "ftp", "macfuse", "osxfuse", "fusefs",
+    ]
+    .into_iter()
+    .find(|remote| *remote == name)
 }
 
 /// The signals [`on_stop`] takes: an interrupt from the terminal, and the

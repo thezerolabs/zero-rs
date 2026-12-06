@@ -170,6 +170,11 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         Some(error) => json_string(&mut out, error),
         None => out.push_str("null"),
     }
+    out.push_str(",\"watch_error\":");
+    match &health.watch_error {
+        Some(error) => json_string(&mut out, error),
+        None => out.push_str("null"),
+    }
     // Only the numbers of the blob workers whose store panicked: what a
     // store said as it panicked may hold the name of a blob, and is read
     // from the runtime's own health.

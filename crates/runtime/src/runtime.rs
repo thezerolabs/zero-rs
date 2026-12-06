@@ -983,9 +983,11 @@ impl<A: App> Runtime<A> {
     /// does not answer, say) is left running, and [`Handle::health`] says
     /// so: a partition's thread or a replica's disk thread lists its
     /// partition as stopped, with the reason; a follower thread lists
-    /// itself as failing for each partition it follows; a blob worker lists
-    /// itself in [`Health::blob_workers`]; and [`Health::left_running`]
-    /// counts the threads left that have not ended yet. What is left of
+    /// itself as failing for each partition it follows, and a loader as a
+    /// failing `loader` of each partition it loads for; a blob worker lists
+    /// itself in [`Health::blob_workers`]; the watch of stalls says so in
+    /// [`Health::watch_error`]; and [`Health::left_running`] counts the
+    /// threads left that have not ended yet, these included. What is left of
     /// such a thread:
     ///
     /// - The call it waits in is not taken back. A write the disk holds may
@@ -1126,6 +1128,22 @@ fn followed<A: App>(shared: &Shared<A>, thread: usize) -> impl Iterator<Item = u
     (thread..shared.parts.len()).step_by(shared.follower_threads.max(1))
 }
 
+/// The partitions whose loads the loader numbered `loader` serves: of the
+/// partitions with tables, in order, those whose place leaves `loader` when
+/// divided by the number of loaders, as the start gives them out.
+fn loaded<A: App>(shared: &Shared<A>, loader: usize) -> Vec<usize> {
+    let with_tables: Vec<usize> = (0..shared.parts.len())
+        .filter(|&partition| shared.parts[partition].tables.get().is_some())
+        .collect();
+    let count = shared.cfg.loaders.clamp(1, with_tables.len().max(1));
+    with_tables
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| at % count == loader)
+        .map(|(_, partition)| partition)
+        .collect()
+}
+
 /// Halts the partition's own log, where it can be halted from another
 /// thread.
 fn halt<A: App>(part: &PartShared<A>) {
@@ -1197,16 +1215,36 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
             errors.push((
                 partition as PartitionId,
                 "follower thread".to_string(),
-                "left running at shutdown: it had not ended within the grace and the margin"
-                    .to_string(),
+                LEFT.to_string(),
+            ));
+        }
+    } else if let Some(loader) = number("zr-load-") {
+        let mut errors = shared
+            .follower_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for partition in loaded(shared, loader) {
+            errors.push((
+                partition as PartitionId,
+                crate::load::LOADER.to_string(),
+                LEFT.to_string(),
             ));
         }
     } else if let Some(worker) = number("zr-blobs-")
         && let Some(blobs) = &shared.blobs
     {
         blobs.left_running(worker);
+    } else if name == crate::watch::THREAD {
+        *shared
+            .watch_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(LEFT.to_string());
     }
 }
+
+/// What health says of a thread other than a partition's that a shutdown
+/// left running.
+const LEFT: &str = "left running at shutdown: it had not ended within the grace and the margin";
 
 impl<A: App> Drop for Runtime<A> {
     fn drop(&mut self) {
@@ -1394,7 +1432,9 @@ pub struct Health {
     /// The error of the last sweep of staged blobs, if it failed. Sweeps
     /// are tried again.
     pub sweep_error: Option<String>,
-    /// Why the watch of stalls is not running, once it is not.
+    /// Why the watch of stalls is not running, once it is not: a shutdown
+    /// left it running. While it is not, no stall is listed in
+    /// [`stalled`](Health::stalled), so a runtime with one is not well.
     pub watch_error: Option<String>,
     /// The blob workers whose blob store panicked, or that a shutdown left
     /// running ([`Runtime::shutdown`]): the worker's number and what the
@@ -1432,8 +1472,9 @@ pub struct Health {
     /// it takes to read it, so whoever shows these to others shows them with
     /// care.
     pub last_blob_damage: Vec<ScrubDamage>,
-    /// The partitions whose write-and-sync has been outstanding for longer
-    /// than [`stall_after`](RuntimeConfig::stall_after), each with how long
+    /// The partitions whose write-and-sync of the log (or, on a replica, a
+    /// release of the log's batches) has been outstanding for longer than
+    /// [`stall_after`](RuntimeConfig::stall_after), each with how long
     /// it has waited. A partition is listed within a quarter of
     /// `stall_after` past it (at most a quarter second), and leaves the list
     /// as soon as the write ends, however it ends, even while a hook told of
@@ -1478,6 +1519,7 @@ impl Health {
             && self.stalled.is_empty()
             && self.left_running == 0
             && self.stuck_timers.is_empty()
+            && self.watch_error.is_none()
     }
 }
 

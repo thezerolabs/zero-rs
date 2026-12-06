@@ -479,12 +479,20 @@ impl Admin {
         self.wake.notify_all();
     }
 
-    /// Waits until the admin thread has ended, or until `until`. Says
-    /// whether it has ended: a reload stuck on a file that never comes is
-    /// not waited on past then.
-    pub(crate) fn wait_gone(&self, until: Instant) -> bool {
+    /// Waits until the admin thread has ended, or until `until`, where
+    /// there is one: a grace too long for the clock to count to has none.
+    /// Says whether it has ended: a reload stuck on a file that never comes
+    /// is not waited on past then.
+    pub(crate) fn wait_gone(&self, until: Option<Instant>) -> bool {
         let mut queue = self.queue();
         while !queue.exited {
+            let Some(until) = until else {
+                queue = self
+                    .gone
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
             let Some(left) = until.checked_duration_since(Instant::now()) else {
                 return false;
             };

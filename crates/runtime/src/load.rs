@@ -70,8 +70,9 @@ const LOADER_IDLE: Duration = Duration::from_millis(50);
 /// device.
 pub(crate) const CHECKPOINTS: &str = "store checkpoints";
 
-/// What health calls a partition's loader after it panicked.
-const LOADER: &str = "loader";
+/// What health calls a partition's loader after it panicked, or once a
+/// shutdown has left it running.
+pub(crate) const LOADER: &str = "loader";
 
 /// A copy of the standby asked for by the engine after a breach, and the
 /// answer.

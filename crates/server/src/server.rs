@@ -1345,7 +1345,7 @@ impl Server {
             }
         }
         if let Some((admin, thread)) = admin
-            && admin.wait_gone(began + self.shared.config.shutdown_grace)
+            && admin.wait_gone(began.checked_add(self.shared.config.shutdown_grace))
         {
             let _ = thread.join();
         }

@@ -188,11 +188,14 @@ impl Stall {
     }
 }
 
+/// The name of the watch's thread.
+pub(crate) const THREAD: &str = "zr-watch";
+
 /// Starts the watch: a thread, kept off the partitions' cores, that looks
 /// at every partition's stamp once a tick until the runtime's workers stop.
 pub(crate) fn spawn<A: App>(lease: &Lease, shared: &Arc<Shared<A>>) -> std::io::Result<Thread> {
     let shared = shared.clone();
-    lease.spawn("zr-watch", None, move || run(&shared))
+    lease.spawn(THREAD, None, move || run(&shared))
 }
 
 fn run<A: App>(shared: &Shared<A>) {

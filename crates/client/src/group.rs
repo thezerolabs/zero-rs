@@ -201,11 +201,11 @@ impl GroupClient {
         let config = self.config.clone();
         #[cfg(feature = "tls")]
         if let Some(tls) = &self.tls {
-            let deadline = Instant::now() + self.connect_timeout;
+            let deadline = Instant::now().checked_add(self.connect_timeout);
             let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
             let name = tls.names[node].clone();
             let settings = tls.settings.clone();
-            return Client::over_tls(stream, name, settings, config, Some(deadline));
+            return Client::over_tls(stream, name, settings, config, deadline);
         }
         let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
         Client::plain(stream, config, self.connect_timeout)

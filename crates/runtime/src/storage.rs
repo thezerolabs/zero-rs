@@ -27,6 +27,10 @@ pub trait Storage: Send + 'static {
     /// one is refused until it ends, and never has its files written over by
     /// it.
     ///
+    /// A storage that cannot be held alone, as one on a file system whose
+    /// locks may not keep out a runtime on another machine, fails with
+    /// [`RuntimeError::StorageNotLocal`]: the runtime does not start on it.
+    ///
     /// The default takes nothing: a storage that cannot be opened twice, as
     /// one in memory, has nothing to guard.
     fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
@@ -231,7 +235,10 @@ fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
 impl Storage for DirStorage {
     /// The lock of the file `lock` in the storage's directory, where the
     /// directory can lock a file: a directory of the operating system can,
-    /// one of a simulated disk cannot.
+    /// one of a simulated disk cannot. A directory that says its locks may
+    /// not keep out another machine ([`std::io::ErrorKind::Unsupported`]),
+    /// as a directory of the operating system on a network file system
+    /// does, is refused ([`RuntimeError::StorageNotLocal`]).
     fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
         match self.root.lock(LOCK) {
             Ok(lock) => Ok(lock),
@@ -239,6 +246,9 @@ impl Storage for DirStorage {
                 Err(RuntimeError::StorageInUse(format!(
                     "another runtime holds it, or a thread a shutdown left running ({e})"
                 )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                Err(RuntimeError::StorageNotLocal(e.to_string()))
             }
             Err(e) => Err(RuntimeError::Storage(StoreError::Io(e))),
         }
