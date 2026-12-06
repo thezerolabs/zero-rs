@@ -87,6 +87,10 @@ pub enum CaughtUp {
     /// The log no longer holds a record the part needed (D48), or could not
     /// read it.
     Released,
+    /// The log holds a record the part needed and cannot read it back: it
+    /// is damaged at this position. The subscriber is told so, as it is not
+    /// told that its history was released.
+    Damaged(Lsn),
     /// The follower stopped before the end: the engine asked it to, or the
     /// subscriber had gone.
     Stopped,
@@ -382,6 +386,9 @@ pub struct CatchUpFollower<T> {
     turn: usize,
     used: u64,
     done: VecDeque<(u64, Lsn, CaughtUp)>,
+    /// The error of the last read that ended parts as damaged, until the
+    /// driver takes it for health.
+    damage: Option<String>,
     body: Vec<u8>,
     items: Vec<Bytes>,
 }
@@ -405,6 +412,7 @@ impl<T> CatchUpFollower<T> {
             turn: 0,
             used: 0,
             done: VecDeque::new(),
+            damage: None,
             body: Vec::new(),
             items: Vec::new(),
         }
@@ -463,6 +471,14 @@ impl<T> CatchUpFollower<T> {
     /// subscriber, and how it ended.
     pub fn take_done(&mut self) -> Option<(u64, Lsn, CaughtUp)> {
         self.done.pop_front()
+    }
+
+    /// The error of the log that the last read to end parts as
+    /// [`CaughtUp::Damaged`] met, if one has since this was last called:
+    /// for the driver to show in health, as it shows the error a sink or a
+    /// view stops at.
+    pub fn take_damage(&mut self) -> Option<String> {
+        self.damage.take()
     }
 
     /// Gives up every part it is working on, for the driver to call after a

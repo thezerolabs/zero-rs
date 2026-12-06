@@ -709,3 +709,81 @@ fn a_segment_that_runs_past_where_the_next_starts_is_reported_when_read_through(
         Err(LogError::Corrupt { .. })
     ));
 }
+
+/// The position and the text of the damage `result` reports.
+fn corrupt_at<T: std::fmt::Debug>(result: Result<T, LogError>) -> (Lsn, String) {
+    match result {
+        Err(LogError::Corrupt { lsn, detail }) => (lsn, detail),
+        other => panic!("expected damage, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_record_of_a_batch_that_runs_past_where_the_next_segment_starts_is_handed_out() {
+    // Segment 1 holds records 1 to 3, the last two in one batch, and
+    // segment 2 says it starts at 3: that batch runs past where the next
+    // segment starts. Every read hands out record 1, and nothing of that
+    // batch, not even record 2, which is below the overlap; then it stops
+    // at 3, where segment 2 starts, with the error that names both.
+    let (disk, _) = sim(12);
+    put(
+        &disk,
+        &name(1),
+        &old_segment_with(1, 1, &[&[b"one"], &[b"two", b"three"]]),
+    );
+    put(
+        &disk,
+        &name(2),
+        &old_segment_with(2, 3, &[&[b"other three", b"four"]]),
+    );
+    put(&disk, &name(3), &old_segment_with(3, 5, &[&[b"five"]]));
+    let mut wal = open(&disk).unwrap();
+    let damage = (
+        Lsn(3),
+        "segment 1 runs past position 3, where segment 2 starts".to_string(),
+    );
+    let one = vec![(Lsn(1), b"one".to_vec())];
+
+    let mut got = Vec::new();
+    let replayed = wal.replay(Lsn(1), &mut |lsn, payload| {
+        got.push((lsn, payload.to_vec()));
+        Ok(())
+    });
+    assert_eq!(got, one);
+    assert_eq!(corrupt_at(replayed), damage);
+
+    // A reader given room for every record, and one read after another.
+    let mut reader = wal.reader().unwrap();
+    let mut got = Vec::new();
+    let read = reader.read(Lsn(1), usize::MAX, &mut |lsn, payload| {
+        got.push((lsn, payload.to_vec()));
+        Ok(())
+    });
+    assert_eq!(got, one);
+    assert_eq!(corrupt_at(read), damage);
+    // From record 2, inside the batch, nothing is handed out.
+    let mut got = Vec::new();
+    let read = reader.read(Lsn(2), usize::MAX, &mut |lsn, payload| {
+        got.push((lsn, payload.to_vec()));
+        Ok(())
+    });
+    assert_eq!(got, Vec::new());
+    assert_eq!(corrupt_at(read), damage);
+
+    // One record at a time, with the batch each is in.
+    let mut reader = wal.wal_reader();
+    let mut got = Vec::new();
+    let next = reader
+        .read_batches(Lsn(1), 1, &mut |info, lsn, payload| {
+            got.push((info.first, lsn, payload.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(next, Lsn(2));
+    let read = reader.read_batches(next, 1, &mut |info, lsn, payload| {
+        got.push((info.first, lsn, payload.to_vec()));
+        Ok(())
+    });
+    assert_eq!(got, vec![(Lsn(1), Lsn(1), b"one".to_vec())]);
+    assert_eq!(corrupt_at(read), damage);
+}

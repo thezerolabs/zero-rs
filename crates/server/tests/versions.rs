@@ -24,9 +24,10 @@ fn local() -> SocketAddr {
 }
 
 /// Whether a client of protocol version 1 knows a refusal code: it knows
-/// the twelve it was made with, and ends the connection on any other.
+/// the twelve it was made with, bytes 1 to 12, and ends the connection on
+/// any other.
 fn known_to_version_1(code: RefusalCode) -> bool {
-    !matches!(code, RefusalCode::NotLeader | RefusalCode::Unknown)
+    (1..=12).contains(&(code as u8))
 }
 
 /// A frame from the server read as a client of protocol version 1 reads

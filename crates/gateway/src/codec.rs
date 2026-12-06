@@ -921,6 +921,31 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_refusal_carries_where_the_damage_was_met() {
+        let o = refused(Refusal::damaged(Lsn(17), "log corrupt at 17"));
+        let mut buf = Vec::new();
+        encode_outbound(&o, &mut buf);
+        assert_eq!(buf[2], 16);
+        assert_eq!(buf[buf.len() - 8..], 17u64.to_le_bytes());
+        assert_eq!(decode_outbound(&Bytes::from(buf.clone())).unwrap(), o);
+        for cut in 0..buf.len() {
+            assert!(decode_outbound(&Bytes::copy_from_slice(&buf[..cut])).is_err());
+        }
+        buf.push(0);
+        assert!(decode_outbound(&Bytes::from(buf)).is_err());
+        // A client that reads only the codes of zero-rs 0.2 is sent
+        // `Internal`, with the position in the detail, for a person to read.
+        let older = for_older_client(&o).expect("zero-rs 0.2 does not read code 16");
+        assert_eq!(
+            older,
+            refused(Refusal::new(
+                RefusalCode::Internal,
+                "Damaged (at 17): log corrupt at 17"
+            ))
+        );
+    }
+
+    #[test]
     fn a_refusal_code_this_version_does_not_know_is_decoded_as_unknown() {
         // As a newer server might send it, with a field this version does
         // not know after the detail.

@@ -6,10 +6,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{Builder, DirStorage, Handle, Outcome, Runtime, RuntimeError};
+use zero_rs_runtime::{Builder, DirStorage, Handle, Outcome, Runtime, RuntimeError, Subscription};
 use zr_core::{
-    Committed, Log, LogError, Lsn, PartitionId, Projection, Sink, SinkError, Timestamp, ViewBatch,
-    ViewStore,
+    Committed, Log, LogError, Lsn, PartitionId, Position, Projection, RefusalCode, Sink, SinkError,
+    Timestamp, ViewBatch, ViewStore,
 };
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::MemViewStore;
@@ -121,18 +121,42 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 /// snapshot and nothing released. Returns the position of its last record
 /// and the first position of its last segment.
 fn written(disk: &SimDisk) -> (u64, u64) {
+    let (last, last_first, _) = written_in(disk, 1);
+    (last, last_first)
+}
+
+/// Writes as [`written`] does, sending `burst` commands at a time and only
+/// then waiting for them, so that with more than one the log holds batches
+/// of more than one record. Returns as `written` does, and the key and the
+/// position of each deposit's record as well.
+fn written_in(disk: &SimDisk, burst: u64) -> (u64, u64, Vec<(String, u64)>) {
     let runtime = started(disk, 0, false);
     let handle = runtime.handle();
     let mut at = 0;
     let mut last = 0;
+    let mut deposits = Vec::new();
     while headed(disk).len() < 3 {
-        at += 1;
-        last = deposit(&handle, &format!("account-{}", at % 7));
+        let calls: Vec<_> = (0..burst)
+            .map(|_| {
+                at += 1;
+                let key = format!("account-{}", at % 7);
+                (key.clone(), handle.command(key, Command::Deposit(1)))
+            })
+            .collect();
+        for (key, call) in calls {
+            match call.wait() {
+                Outcome::Accepted { position, .. } => {
+                    last = last.max(position.lsn.0);
+                    deposits.push((key, position.lsn.0));
+                }
+                other => panic!("expected the deposit to be accepted, got {other:?}"),
+            }
+        }
         assert!(at < 100_000, "the log never reached three segments");
     }
     runtime.shutdown();
     let segments = headed(disk);
-    (last, segments[segments.len() - 1].1)
+    (last, segments[segments.len() - 1].1, deposits)
 }
 
 /// Starts once more, with snapshots every `at` records, so that a single
@@ -476,5 +500,213 @@ fn a_view_that_reaches_into_the_reported_segment_takes_every_record_before_the_d
     assert_eq!(said(&handle, "positions"), Some(stopped));
     assert_eq!(view.checkpoint(0).unwrap(), Lsn(damaged_first - 1));
     assert_eq!(held(), before);
+    runtime.shutdown();
+}
+
+/// The batches of segment `name`, in order: the position of the first
+/// record of each, and how many records it holds.
+fn batches_of(disk: &SimDisk, name: &str) -> Vec<(u64, u32)> {
+    let bytes = disk.read_file(LOG, name).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut batches = Vec::new();
+    let mut at = SEG_HEADER as usize;
+    while at + 48 <= bytes.len() && bytes[at..at + 4] == *b"ZRB3" {
+        let first = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        batches.push((first, u32_at(at + 4)));
+        // The header, the body, and the padding, whose length is the high
+        // half of the four bytes at 40.
+        at += 48 + u32_at(at + 32) as usize + (u32_at(at + 40) >> 16) as usize;
+    }
+    batches
+}
+
+/// Where a segment that says it starts inside a batch of the one before it
+/// was made to: what [`overlapped`] returns.
+struct Overlap {
+    /// The position of the first record of the batch it starts inside.
+    batch: u64,
+    /// The position it says it starts at: the batch's second record.
+    at: u64,
+    /// The error a read that reaches the batch stops with.
+    error: String,
+}
+
+/// Rewrites the header of the segment before the last, with a checksum that
+/// passes, to say that it starts at the second record of the first batch of
+/// more than one record in the segment before it, past that segment's
+/// first. That batch runs past where the next segment starts.
+fn overlapped(disk: &SimDisk) -> Overlap {
+    let segments = headed(disk);
+    assert!(segments.len() >= 3, "{segments:?}");
+    let earlier = segments[segments.len() - 3].0.clone();
+    let later = segments[segments.len() - 2].0.clone();
+    let earlier_first = segments[segments.len() - 3].1;
+    let (batch, _) = batches_of(disk, &earlier)
+        .into_iter()
+        .find(|&(first, count)| first > earlier_first && count >= 2)
+        .expect("a batch of more than one record");
+    let at = batch + 1;
+    let bytes = disk.read_file(LOG, &later).unwrap();
+    let mut header = bytes[..SEG_HEADER as usize].to_vec();
+    header[16..24].copy_from_slice(&at.to_le_bytes());
+    let crc = zr_base::crc32c(&header[..60]);
+    header[60..64].copy_from_slice(&crc.to_le_bytes());
+    for (i, byte) in header.iter().enumerate() {
+        let mask = bytes[i] ^ byte;
+        if mask != 0 {
+            assert!(disk.corrupt(LOG, &later, i as u64, mask));
+        }
+    }
+    let seq = |name: &str| name.trim_end_matches(".seg").parse::<u64>().unwrap();
+    let error = format!(
+        "log corrupt at {at}: segment {} runs past position {at}, where segment {} starts",
+        seq(&earlier),
+        seq(&later)
+    );
+    Overlap { batch, at, error }
+}
+
+#[test]
+fn a_sink_is_given_nothing_of_a_batch_that_runs_past_where_the_next_segment_starts() {
+    let disk = disk();
+    let (last, last_first, _) = written_in(&disk, 32);
+    snapshot_at(&disk, last_first - 1, last);
+    let overlap = overlapped(&disk);
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let kept = delivered.clone();
+    let runtime = match builder(&disk, NONE_DUE, false)
+        .sink(move |_| Box::new(Kept(kept.clone())))
+        .start()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => panic!("the start was refused: {e:?}"),
+    };
+    let handle = runtime.handle();
+    // The start reports the segment that starts inside the batch: its first
+    // batch is not where its header says it starts.
+    assert_eq!(handle.health().log_damage.len(), 1);
+    wait_for("the sink to meet the overlap", || {
+        said(&handle, "kept").is_some()
+    });
+    assert_eq!(said(&handle, "kept"), Some(overlap.error.clone()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(said(&handle, "kept"), Some(overlap.error.clone()));
+    // Every record before the batch, once each and in order, and nothing
+    // of the batch: not even its first record, which is below the overlap.
+    let seen = delivered.lock().unwrap().clone();
+    assert!(overlap.at > overlap.batch);
+    assert_eq!(seen, (1..overlap.batch).collect::<Vec<u64>>());
+    runtime.shutdown();
+}
+
+#[test]
+fn a_view_takes_nothing_of_a_batch_that_runs_past_where_the_next_segment_starts() {
+    let disk = disk();
+    let (last, last_first, _) = written_in(&disk, 32);
+    snapshot_at(&disk, last_first - 1, last);
+    let overlap = overlapped(&disk);
+    let runtime = match builder(&disk, NONE_DUE, false)
+        .view(|_| {
+            Ok((
+                Box::new(Positions) as Box<dyn Projection<Ledger>>,
+                Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
+            ))
+        })
+        .start()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => panic!("the start was refused: {e:?}"),
+    };
+    let handle = runtime.handle();
+    let view = handle.view("positions").expect("the view is there");
+    wait_for("the view to meet the overlap", || {
+        said(&handle, "positions").is_some()
+    });
+    assert_eq!(said(&handle, "positions"), Some(overlap.error.clone()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(said(&handle, "positions"), Some(overlap.error.clone()));
+    let mut held = Vec::new();
+    view.scan(0, b"", |key, _| {
+        held.push(u64::from_be_bytes(key.try_into().unwrap()));
+        true
+    })
+    .unwrap();
+    assert_eq!(view.checkpoint(0).unwrap(), Lsn(overlap.batch - 1));
+    assert_eq!(held, (1..overlap.batch).collect::<Vec<u64>>());
+    runtime.shutdown();
+}
+
+/// Reads `subscription` to its end: the positions of the items it was
+/// handed, in order, and how it ended.
+fn to_its_end(subscription: &mut Subscription<Ledger>) -> (Vec<u64>, Outcome<Ledger>) {
+    let mut items = Vec::new();
+    loop {
+        match subscription.recv_timeout(LONG) {
+            Ok(Some(Outcome::Push { position, .. })) => items.push(position.lsn.0),
+            Ok(Some(end)) => {
+                assert!(matches!(subscription.recv_timeout(LONG), Ok(None)));
+                return (items, end);
+            }
+            other => panic!("the subscription neither went on nor ended: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_resume_from_before_damage_in_the_log_ends_at_the_damage_each_time_and_health_says_so() {
+    let disk = disk();
+    let (last, last_first, deposits) = written_in(&disk, 1);
+    snapshot_at(&disk, last_first - 1, last);
+    let damaged = damage_before_last(&disk);
+    let damaged_first = first_of(&disk, &damaged);
+    let runtime = started(&disk, NONE_DUE, false);
+    let handle = runtime.handle();
+    let at = |lsn: u64| Position {
+        partition: 0,
+        lsn: Lsn(lsn),
+    };
+    let ended_by_damage = |end: &Outcome<Ledger>| {
+        matches!(
+            end,
+            Outcome::Ended { key, refusal }
+                if &key[..] == b"account-1"
+                    && refusal.code == RefusalCode::Damaged
+                    && refusal.boundary == Some(Lsn(damaged_first))
+        )
+    };
+    let before: Vec<u64> = deposits
+        .iter()
+        .filter(|(key, lsn)| key == "account-1" && *lsn < damaged_first)
+        .map(|(_, lsn)| *lsn)
+        .collect();
+    assert!(!before.is_empty());
+
+    let mut subscription = handle.subscribe_after("account-1", at(0));
+    assert!(matches!(
+        subscription.recv_timeout(LONG),
+        Ok(Some(Outcome::Subscribed { position })) if position == at(0)
+    ));
+    let (items, end) = to_its_end(&mut subscription);
+    // Every item before the damage, once each and in order, then the end,
+    // which says where the damage is and not that the history was let go.
+    assert_eq!(items, before);
+    assert!(ended_by_damage(&end), "{end:?}");
+    let stopped = format!("log corrupt at {damaged_first}: batch header fails its checksum");
+    assert_eq!(said(&handle, "catch-up"), Some(stopped.clone()));
+
+    // Resumed after the last item it was handed, it meets the same damage,
+    // each time, and nothing else.
+    let after = *before.last().unwrap();
+    for _ in 0..3 {
+        let mut again = handle.subscribe_after("account-1", at(after));
+        assert!(matches!(
+            again.recv_timeout(LONG),
+            Ok(Some(Outcome::Subscribed { position })) if position == at(after)
+        ));
+        let (items, end) = to_its_end(&mut again);
+        assert_eq!(items, Vec::<u64>::new());
+        assert!(ended_by_damage(&end), "{end:?}");
+        assert_eq!(said(&handle, "catch-up"), Some(stopped.clone()));
+    }
     runtime.shutdown();
 }

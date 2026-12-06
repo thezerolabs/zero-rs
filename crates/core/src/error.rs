@@ -52,6 +52,15 @@ pub enum RefusalCode {
     /// Nothing was carried out; it may pass after the retry hint. Sent only
     /// to a client that reads promises.
     NotCaughtUp = 15,
+    /// The log is damaged where a subscription that resumed from a position
+    /// was to be caught up from: a record it needed cannot be read back.
+    /// [`Refusal::boundary`] names the position where the damage was met.
+    /// It ends the subscription, after every item read before the damage;
+    /// it is never the answer to a command. Unlike `Lagged`, it does not
+    /// say that the history was released: subscribing again after a
+    /// position before the damage meets the same damage, and the health of
+    /// the partition names it.
+    Damaged = 16,
     /// A code this version does not know, as a decoder sees one from a newer
     /// peer: decoders take any code they do not know as this one rather than
     /// fail (D303). Nothing in this version refuses with it. Treat it as a
@@ -96,7 +105,8 @@ impl RefusalCode {
         RefusalRow::code(13, RefusalCode::NotLeader, "NotLeader", "0.3.0"),
         RefusalRow::code(14, RefusalCode::PositionLost, "PositionLost", "0.3.0"),
         RefusalRow::code(15, RefusalCode::NotCaughtUp, "NotCaughtUp", "0.3.0"),
-        RefusalRow::free(16, 254, "free: the next codes, lowest first", "0.3.0"),
+        RefusalRow::code(16, RefusalCode::Damaged, "Damaged", "0.3.0"),
+        RefusalRow::free(17, 254, "free: the next codes, lowest first", "0.3.0"),
         RefusalRow::code(255, RefusalCode::Unknown, "Unknown", "0.3.0"),
     ];
 
@@ -119,6 +129,7 @@ impl RefusalCode {
             13 => NotLeader,
             14 => PositionLost,
             15 => NotCaughtUp,
+            16 => Damaged,
             255 => Unknown,
             _ => return None,
         })
@@ -196,7 +207,8 @@ pub struct Refusal {
     /// every other code.
     pub incarnation: Option<u32>,
     /// For [`RefusalCode::PositionLost`], the last position the incarnation
-    /// of the position refused kept. `None` for every other code.
+    /// of the position refused kept; for [`RefusalCode::Damaged`], the
+    /// position where the damage was met. `None` for every other code.
     pub boundary: Option<Lsn>,
 }
 
@@ -262,6 +274,15 @@ impl Refusal {
                 RefusalCode::NotCaughtUp,
                 "the position is of an incarnation this server has not reached",
             )
+        }
+    }
+
+    /// The end of a subscription whose history the log could not read back
+    /// at `at`, with `detail` saying what was wrong there.
+    pub fn damaged(at: Lsn, detail: impl Into<String>) -> Refusal {
+        Refusal {
+            boundary: Some(at),
+            ..Refusal::new(RefusalCode::Damaged, detail)
         }
     }
 
@@ -445,7 +466,8 @@ mod tests {
         assert_eq!(RefusalCode::from_u8(255), Some(RefusalCode::Unknown));
         assert_eq!(RefusalCode::from_u8(14), Some(RefusalCode::PositionLost));
         assert_eq!(RefusalCode::from_u8(15), Some(RefusalCode::NotCaughtUp));
-        assert_eq!(RefusalCode::from_u8(16), None);
+        assert_eq!(RefusalCode::from_u8(16), Some(RefusalCode::Damaged));
+        assert_eq!(RefusalCode::from_u8(17), None);
         assert_eq!(RefusalCode::from_u8(0), None);
     }
 
@@ -523,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_code_this_version_does_not_know_is_read_from_the_wire_as_unknown() {
-        for b in 16..255 {
+        for b in 17..255 {
             assert_eq!(RefusalCode::from_wire(b), Some(RefusalCode::Unknown));
         }
         assert_eq!(RefusalCode::from_wire(0), None);
@@ -541,6 +563,21 @@ mod tests {
         assert_eq!(Refusal::not_leader(None, "").to_string(), "NotLeader");
         assert_eq!(Refusal::new(RefusalCode::Stopped, "x").leader, None);
         assert_eq!(Refusal::overloaded(5).leader, None);
+    }
+
+    #[test]
+    fn a_damaged_refusal_names_where_the_damage_was_met() {
+        let r = Refusal::damaged(
+            Lsn(17),
+            "log corrupt at 17: batch header fails its checksum",
+        );
+        assert_eq!(r.code, RefusalCode::Damaged);
+        assert_eq!(r.boundary, Some(Lsn(17)));
+        assert_eq!((r.leader, r.incarnation, r.retry_after_ms), (None, None, 0));
+        assert_eq!(
+            r.to_string(),
+            "Damaged (at 17): log corrupt at 17: batch header fails its checksum"
+        );
     }
 
     #[test]

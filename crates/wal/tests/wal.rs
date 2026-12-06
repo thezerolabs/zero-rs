@@ -1490,3 +1490,71 @@ fn a_segment_that_cannot_be_prepared_twice_stops_the_log() {
     let mut wal = open(&disk).unwrap();
     assert_holds(&mut wal, &model);
 }
+
+/// The position and the text of the damage `result` reports.
+fn corrupt_at<T: std::fmt::Debug>(result: Result<T, LogError>) -> (Lsn, String) {
+    match result {
+        Err(LogError::Corrupt { lsn, detail }) => (lsn, detail),
+        other => panic!("expected damage, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_record_of_a_batch_whose_body_is_damaged_is_handed_out() {
+    // Batches of three records each, over more than three segments.
+    let (disk, clock) = sim(23);
+    let mut wal = open(&disk).unwrap();
+    let payload = |lsn: u64| format!("{lsn:0100}").into_bytes();
+    let mut lsn = 0;
+    for _ in 0..100 {
+        let three: Vec<Vec<u8>> = (lsn + 1..=lsn + 3).map(payload).collect();
+        lsn = append(&mut wal, &clock, &three).unwrap().0;
+    }
+    drop(wal);
+    disk.dir("wal").sync().unwrap();
+    let names = segment_names(&disk);
+    assert!(names.len() >= 3, "{names:?}");
+    // The second batch of the first segment, records 4 to 6: a bit flipped
+    // in the body, inside its second record.
+    let bytes = disk.read_file("wal", &names[0]).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let first = 64;
+    assert_eq!(&bytes[first..first + 4], b"ZRB3");
+    assert_eq!(u32_at(first + 4), 3);
+    let second = first + 48 + u32_at(first + 32) as usize + (u32_at(first + 40) >> 16) as usize;
+    assert_eq!(&bytes[second..second + 4], b"ZRB3");
+    assert_eq!((u32_at(second + 4), u64_le(&bytes, second + 8)), (3, 4));
+    assert!(disk.corrupt("wal", &names[0], (second + 48 + 110) as u64, 0x01));
+
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(300), "the end of the log is intact");
+    let damage = (Lsn(4), "batch body fails its checksum".to_string());
+    let before: Vec<(Lsn, Vec<u8>)> = (1..=3).map(|n| (Lsn(n), payload(n))).collect();
+    let mut got = Vec::new();
+    let replayed = wal.replay(Lsn(1), &mut |lsn, p| {
+        got.push((lsn, p.to_vec()));
+        Ok(())
+    });
+    assert_eq!(got, before);
+    assert_eq!(corrupt_at(replayed), damage);
+    let mut reader = wal.reader().unwrap();
+    for from in 1..=6 {
+        let mut got = Vec::new();
+        let read = reader.read(Lsn(from), usize::MAX, &mut |lsn, p| {
+            got.push((lsn, p.to_vec()));
+            Ok(())
+        });
+        // Every record before the batch, and none of it.
+        let want: Vec<(Lsn, Vec<u8>)> = before
+            .iter()
+            .filter(|(lsn, _)| lsn.0 >= from)
+            .cloned()
+            .collect();
+        assert_eq!(got, want, "read from {from}");
+        assert_eq!(corrupt_at(read), damage, "read from {from}");
+    }
+}
+
+fn u64_le(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}

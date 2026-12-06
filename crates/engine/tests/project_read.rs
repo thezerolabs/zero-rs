@@ -120,6 +120,9 @@ struct Count {
     /// How many calls are still to fail with an error of the projection's
     /// own.
     refusals: Arc<AtomicU32>,
+    /// The position of a record whose next call fails with an error of the
+    /// projection's own, once; 0 for none.
+    refuse_at: Arc<AtomicU64>,
 }
 
 impl Count {
@@ -129,6 +132,7 @@ impl Count {
             seen: Arc::default(),
             lets_errors_go: false,
             refusals: Arc::default(),
+            refuse_at: Arc::default(),
         }
     }
 }
@@ -156,7 +160,11 @@ impl Projection<Ledger> for Count {
         out: &mut ViewBatch,
     ) -> Result<(), StoreError> {
         self.seen.lock().unwrap().push(lsn);
-        if take_one(&self.refusals) {
+        let refused_here = self
+            .refuse_at
+            .compare_exchange(lsn.0, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if refused_here || take_one(&self.refusals) {
             return Err(StoreError::Invalid("the projection refused".into()));
         }
         if let Fact::Deposited(_) = fact {
@@ -597,6 +605,52 @@ fn an_error_the_projection_returns_fails_the_step_and_the_next_step_is_given_the
     catch_up(&mut f);
     assert_eq!(*seen.lock().unwrap(), [Lsn(1), Lsn(1), Lsn(2)]);
     assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+}
+
+#[test]
+fn a_projection_that_fails_past_its_checkpoint_is_given_the_records_again_from_there() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(&mut e, b"a", [Command::Deposit(5), Command::Deposit(7)]);
+    let store = SharedView::new(Box::new(MemViewStore::new()));
+    let count = Count::new(&store);
+    let (seen, refuse_at) = (count.seen.clone(), count.refuse_at.clone());
+    let mut f = follower(&log, Box::new(count), &store);
+    catch_up(&mut f);
+    assert_eq!(view_checkpoint(&store), Lsn(2));
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+
+    // Three more, and the projection fails on the second of them.
+    run(
+        &mut e,
+        b"a",
+        [
+            Command::Deposit(1),
+            Command::Deposit(2),
+            Command::Deposit(3),
+        ],
+    );
+    refuse_at.store(4, Ordering::SeqCst);
+    assert!(matches!(
+        f.step(),
+        Err(EngineError::Store(StoreError::Invalid(_)))
+    ));
+    assert_eq!(seen.lock().unwrap()[2..], [Lsn(3), Lsn(4)]);
+    // Nothing of the failed step was kept: not the record before the one
+    // that failed either.
+    assert_eq!(view_checkpoint(&store), Lsn(2));
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"2".to_vec()));
+
+    // The next steps start from the checkpoint, not from the start of the
+    // log, and each record counts once.
+    catch_up(&mut f);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Lsn(1), Lsn(2), Lsn(3), Lsn(4), Lsn(3), Lsn(4), Lsn(5)]
+    );
+    assert_eq!(view_get(&store, b"count/a").unwrap(), Some(b"5".to_vec()));
+    assert_eq!(view_checkpoint(&store), Lsn(5));
+    assert_eq!(f.settled(), Lsn(5));
 }
 
 // ---- the bound on a step

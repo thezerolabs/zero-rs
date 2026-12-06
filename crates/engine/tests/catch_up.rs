@@ -351,6 +351,18 @@ fn lagged(key: &'static [u8], lsn: u64) -> Out {
     }
 }
 
+/// Whether `outcome` ends the subscription to `key` at damage in the log,
+/// met at `lsn`.
+fn ended_by_damage(outcome: &Out, key: &[u8], lsn: u64) -> bool {
+    matches!(
+        outcome,
+        Outcome::Ended { key: k, refusal }
+            if &k[..] == key
+                && refusal.code == RefusalCode::Damaged
+                && refusal.boundary == Some(Lsn(lsn))
+    )
+}
+
 // ---- the contract
 
 #[test]
@@ -790,7 +802,7 @@ fn a_history_released_while_it_is_read_ends_with_lagged() {
 }
 
 #[test]
-fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_lags() {
+fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_ends_there() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 40);
     rig.damaged.store(17, Ordering::Relaxed);
@@ -799,8 +811,11 @@ fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_lag
     let got = rig.got(1);
     assert!(got.len() >= 2, "{got:?}");
     assert_eq!(got[0], subscribed(0));
-    // Nothing after the last record before the damage was handed out.
-    assert_eq!(got[got.len() - 1], lagged(b"a", 16), "{got:?}");
+    // Nothing after the last record before the damage was handed out, and
+    // the subscription ends with the damage, not with `Lagged`: its history
+    // was not released.
+    assert!(ended_by_damage(&got[got.len() - 1], b"a", 17), "{got:?}");
+    assert_eq!(rig.e.stats().lagged, 0);
     let items: Vec<Lsn> = got[1..got.len() - 1]
         .iter()
         .map(|outcome| match outcome {
@@ -816,6 +831,40 @@ fn a_catch_up_over_a_damaged_log_hands_out_every_item_before_the_damage_then_lag
         .collect();
     assert_eq!(before.len(), 16);
     assert_eq!(items, before, "every record before the damage, once each");
+    assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
+}
+
+#[test]
+fn a_resume_from_before_damage_in_the_log_ends_with_the_same_damage_each_time() {
+    let mut rig = Rig::new(EngineConfig::default());
+    rig.write(b"a", 40);
+    rig.damaged.store(17, Ordering::Relaxed);
+    // Resumed after the last item before the damage, again and again: each
+    // time the subscription is in place, and then ends with the damage.
+    for token in 1..=3 {
+        rig.e.subscribe_after(token, b"a", Lsn(16));
+        rig.settle();
+        let got = rig.got(token);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], subscribed(16));
+        assert!(ended_by_damage(&got[1], b"a", 17), "{got:?}");
+    }
+    // From further back, the items before the damage come first.
+    rig.e.subscribe_after(4, b"a", Lsn(10));
+    rig.settle();
+    let got = rig.got(4);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert_eq!(got[0], subscribed(10));
+    let items: Vec<Lsn> = got[1..7]
+        .iter()
+        .map(|outcome| match outcome {
+            Outcome::Push { position, .. } => position.lsn,
+            other => panic!("an item was due, not {other:?}"),
+        })
+        .collect();
+    assert_eq!(items, (11..17).map(Lsn).collect::<Vec<_>>());
+    assert!(ended_by_damage(&got[7], b"a", 17), "{got:?}");
+    assert_eq!(rig.e.stats().lagged, 0, "none of them was told it lagged");
     assert_eq!(rig.e.stats().subscriptions, 0, "nothing is left behind");
 }
 
