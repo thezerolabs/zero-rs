@@ -32,6 +32,7 @@ pub fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::Internal => 500,
         RefusalCode::PositionLost | RefusalCode::NotCaughtUp | RefusalCode::Damaged => 500,
         RefusalCode::NotLeader => 503,
+        RefusalCode::Unavailable => 503,
         RefusalCode::Unknown => 503,
     }
 }
@@ -56,6 +57,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
         RefusalCode::NotCaughtUp => "notcaughtup",
         RefusalCode::Damaged => "damaged",
         RefusalCode::NotLeader => "notleader",
+        RefusalCode::Unavailable => "unavailable",
         RefusalCode::Unknown => "unknown",
     }
 }
@@ -77,6 +79,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
 /// | `ShuttingDown` | 503 | |
 /// | `Internal` | 500 | |
 /// | `NotLeader` | 503 | `zr-leader` |
+/// | `Unavailable` | 503 | `retry-after`, `zr-retry-after-ms` |
 /// | `Unknown` | 503 | |
 ///
 /// `retry-after` is the refusal's retry hint in whole seconds, rounded up
@@ -176,6 +179,7 @@ mod tests {
         (RefusalCode::PositionLost, 500, "positionlost"),
         (RefusalCode::NotCaughtUp, 500, "notcaughtup"),
         (RefusalCode::Damaged, 500, "damaged"),
+        (RefusalCode::Unavailable, 503, "unavailable"),
         (RefusalCode::Unknown, 503, "unknown"),
     ];
 
@@ -256,6 +260,10 @@ mod tests {
         assert_eq!(hints(&limited), (Some("1".to_string()), None));
         limited.retry_after_ms = 2500;
         assert_eq!(hints(&limited), both("3", "2500"));
+
+        // A node that cannot serve now always gives a hint, and both fields
+        // carry it.
+        assert_eq!(hints(&Refusal::unavailable(1500, "")), both("2", "1500"));
 
         let mut closing = Refusal::new(RefusalCode::ShuttingDown, "");
         assert_eq!(hints(&closing), (None, None));

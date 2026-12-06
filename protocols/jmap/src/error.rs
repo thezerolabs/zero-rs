@@ -44,6 +44,7 @@ pub(crate) fn refusal_status(code: RefusalCode) -> u16 {
         | RefusalCode::Stopped
         | RefusalCode::ShuttingDown
         | RefusalCode::NotLeader
+        | RefusalCode::Unavailable
         | RefusalCode::Unknown => 503,
     }
 }
@@ -102,6 +103,7 @@ impl MethodError {
             | RefusalCode::RateLimited
             | RefusalCode::TooEarly
             | RefusalCode::NotLeader
+            | RefusalCode::Unavailable
             | RefusalCode::Unknown => "serverUnavailable",
             RefusalCode::Unauthorized | RefusalCode::Forbidden => "forbidden",
             RefusalCode::TooLarge => "requestTooLarge",
@@ -198,7 +200,11 @@ mod tests {
 
     #[test]
     fn a_replica_that_is_not_the_primary_is_unavailable() {
-        for code in [RefusalCode::NotLeader, RefusalCode::Unknown] {
+        for code in [
+            RefusalCode::NotLeader,
+            RefusalCode::Unavailable,
+            RefusalCode::Unknown,
+        ] {
             let error = MethodError::refused(code, "why");
             assert_eq!(error, MethodError::new("serverUnavailable", "why"));
         }
@@ -212,6 +218,7 @@ mod tests {
             (RefusalCode::ShuttingDown, "serverUnavailable"),
             (RefusalCode::RateLimited, "serverUnavailable"),
             (RefusalCode::TooEarly, "serverUnavailable"),
+            (RefusalCode::Unavailable, "serverUnavailable"),
             (RefusalCode::Unauthorized, "forbidden"),
             (RefusalCode::Forbidden, "forbidden"),
             (RefusalCode::TooLarge, "requestTooLarge"),

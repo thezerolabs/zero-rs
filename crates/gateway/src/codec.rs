@@ -48,8 +48,8 @@
 //! wire: the gateway sets them.
 //!
 //! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
-//! codes 13 and 16 go only to a client that has said it reads them, and any
-//! other is sent what [`for_older_client`] makes of them (D360).
+//! codes 13, 16 and 17 go only to a client that has said it reads them, and
+//! any other is sent what [`for_older_client`] makes of them (D360).
 //!
 //! A message's flag bits are of two classes. Bits 0 to 3 must be
 //! understood: a message with one this version does not know, like a
@@ -266,8 +266,10 @@ fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
 /// Its detail says what happened and names the primary, for a person to
 /// read (D360). One with code 16, `Damaged`, which ends a subscription and
 /// answers no command, becomes one with code 12, `Internal`, whose detail
-/// names the position of the damage. Every other outbound is sent as it
-/// is: `None`.
+/// names the position of the damage. One with code 17, `Unavailable`,
+/// becomes one with code 1, `Overloaded`, with the same retry hint: the
+/// code it reads for "nothing was carried out, come again after the hint".
+/// Every other outbound is sent as it is: `None`.
 pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     let Reply::Refused(refusal) = &outbound.reply else {
         return None;
@@ -275,6 +277,15 @@ pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     let older = match refusal.code {
         RefusalCode::NotLeader => RefusalCode::Stopped,
         RefusalCode::Damaged => RefusalCode::Internal,
+        RefusalCode::Unavailable => {
+            return Some(Outbound::new(
+                outbound.request,
+                Reply::Refused(Refusal {
+                    retry_after_ms: refusal.retry_after_ms,
+                    ..Refusal::new(RefusalCode::Overloaded, refusal.to_string())
+                }),
+            ));
+        }
         _ => return None,
     };
     Some(Outbound::new(
@@ -1168,6 +1179,36 @@ mod tests {
             max_message_len(usize::MAX, 1, 1, 1),
             usize::MAX,
             "it saturates"
+        );
+    }
+
+    #[test]
+    fn a_client_from_before_is_sent_overloaded_with_the_hint_in_place_of_unavailable() {
+        let unavailable = Refusal::unavailable(750, "the token checks wait for partition 0");
+        let older = for_older_client(&Outbound::new(4, Reply::Refused(unavailable.clone())))
+            .expect("a client from before is sent something else");
+        assert_eq!(older.request, 4);
+        let Reply::Refused(refusal) = older.reply else {
+            panic!("not a refusal: {older:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::Overloaded);
+        assert_eq!(refusal.retry_after_ms, 750);
+        assert_eq!(refusal.detail, unavailable.to_string());
+        // On the wire it is code 1 with its hint, which that client reads.
+        let mut bytes = Vec::new();
+        encode_outbound(&Outbound::new(4, Reply::Refused(refusal)), &mut bytes);
+        let back = decode_outbound(&Bytes::from(bytes)).unwrap();
+        let Reply::Refused(back) = back.reply else {
+            panic!("not a refusal");
+        };
+        assert_eq!(
+            (back.code, back.retry_after_ms),
+            (RefusalCode::Overloaded, 750)
+        );
+        // A client of this version is sent the code itself.
+        assert_eq!(
+            for_older_client(&Outbound::new(4, Reply::Refused(Refusal::overloaded(5)))),
+            None
         );
     }
 }

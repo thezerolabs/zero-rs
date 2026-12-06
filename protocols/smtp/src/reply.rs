@@ -91,6 +91,7 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::NotFound => ("554 5.7.1 ", "No such destination"),
         RefusalCode::Unsupported => ("554 5.7.1 ", "Not supported"),
         RefusalCode::NotLeader => ("451 4.3.2 ", "Not the primary, try again later"),
+        RefusalCode::Unavailable => ("451 4.3.2 ", "Not available here now, try again later"),
         RefusalCode::Unknown => ("451 4.3.2 ", "Refused, try again later"),
     };
     labelled(head, label, refusal)
@@ -126,6 +127,7 @@ pub(crate) fn may_pass(code: RefusalCode) -> bool {
             | RefusalCode::Internal
             | RefusalCode::TooEarly
             | RefusalCode::NotLeader
+            | RefusalCode::Unavailable
             | RefusalCode::Unknown
     )
 }
@@ -324,6 +326,7 @@ mod tests {
             (RefusalCode::Internal, "451 4.3.2 "),
             (RefusalCode::TooEarly, "451 4.3.2 "),
             (RefusalCode::NotLeader, "451 4.3.2 "),
+            (RefusalCode::Unavailable, "451 4.3.2 "),
             (RefusalCode::Unknown, "451 4.3.2 "),
         ] {
             let reply = recipient_refused(&Refusal::new(code, "why"), true);
@@ -343,7 +346,11 @@ mod tests {
 
     #[test]
     fn a_replica_that_is_not_the_primary_and_a_code_from_a_newer_server_get_a_4yz() {
-        for code in [RefusalCode::NotLeader, RefusalCode::Unknown] {
+        for code in [
+            RefusalCode::NotLeader,
+            RefusalCode::Unavailable,
+            RefusalCode::Unknown,
+        ] {
             let reply = refused(&Refusal::new(code, ""));
             assert!(reply.starts_with("451 4.3.2 "), "{reply:?}");
             assert!(well_formed(&reply), "{reply:?}");

@@ -62,6 +62,11 @@ pub enum RefusalCode {
     /// position before the damage meets the same damage, and the health of
     /// the partition names it.
     Damaged = 16,
+    /// This node cannot serve the request now. Nothing was carried out;
+    /// another node, or a retry after the hint, may serve it. Today its one
+    /// cause is a token check on a node that has not heard recently enough
+    /// from the primary of partition 0, which holds the revoked tokens.
+    Unavailable = 17,
     /// A code this version does not know, as a decoder sees one from a newer
     /// peer: decoders take any code they do not know as this one rather than
     /// fail (D303). Nothing in this version refuses with it. Treat it as a
@@ -107,7 +112,8 @@ impl RefusalCode {
         RefusalRow::code(14, RefusalCode::PositionLost, "PositionLost", "0.3.0"),
         RefusalRow::code(15, RefusalCode::NotCaughtUp, "NotCaughtUp", "0.3.0"),
         RefusalRow::code(16, RefusalCode::Damaged, "Damaged", "0.3.0"),
-        RefusalRow::free(17, 254, "free: the next codes, lowest first", "0.3.0"),
+        RefusalRow::code(17, RefusalCode::Unavailable, "Unavailable", "0.3.0"),
+        RefusalRow::free(18, 254, "free: the next codes, lowest first", "0.3.0"),
         RefusalRow::code(255, RefusalCode::Unknown, "Unknown", "0.3.0"),
     ];
 
@@ -131,6 +137,7 @@ impl RefusalCode {
             14 => PositionLost,
             15 => NotCaughtUp,
             16 => Damaged,
+            17 => Unavailable,
             255 => Unknown,
             _ => return None,
         })
@@ -235,6 +242,15 @@ impl Refusal {
             leader: None,
             incarnation: None,
             boundary: None,
+        }
+    }
+
+    /// A refusal from a node that cannot serve the request now, with a
+    /// retry hint ([`RefusalCode::Unavailable`]).
+    pub fn unavailable(retry_after_ms: u32, detail: impl Into<String>) -> Refusal {
+        Refusal {
+            retry_after_ms,
+            ..Refusal::new(RefusalCode::Unavailable, detail)
         }
     }
 
@@ -469,7 +485,8 @@ mod tests {
         assert_eq!(RefusalCode::from_u8(14), Some(RefusalCode::PositionLost));
         assert_eq!(RefusalCode::from_u8(15), Some(RefusalCode::NotCaughtUp));
         assert_eq!(RefusalCode::from_u8(16), Some(RefusalCode::Damaged));
-        assert_eq!(RefusalCode::from_u8(17), None);
+        assert_eq!(RefusalCode::from_u8(17), Some(RefusalCode::Unavailable));
+        assert_eq!(RefusalCode::from_u8(18), None);
         assert_eq!(RefusalCode::from_u8(0), None);
     }
 
@@ -547,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_code_this_version_does_not_know_is_read_from_the_wire_as_unknown() {
-        for b in 17..255 {
+        for b in 18..255 {
             assert_eq!(RefusalCode::from_wire(b), Some(RefusalCode::Unknown));
         }
         assert_eq!(RefusalCode::from_wire(0), None);
