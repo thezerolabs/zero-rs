@@ -28,9 +28,14 @@
 //! application, on the query's way there, and is answered as they or the
 //! reply say; an upload stores its body as one blob and a download loads
 //! the blob its URL names, each answered as the reply says; a GET of the
-//! event source it can read subscribes once to the state topic with the
-//! request's credential, one it cannot read is answered 400 and any other
-//! method 405; and nothing else asks the gateway for anything.
+//! event source it can read subscribes to the topic of each account of the
+//! settings, which for most inputs name two, with the request's
+//! credential, and the id of an event written for where each subscription
+//! has got to, sent back as a client that reconnects sends it, resumes
+//! each just there; where the settings name none, the caller is judged
+//! once by the query for the Session; one it cannot read is answered 400
+//! and any other method 405; and nothing else asks the gateway for
+//! anything.
 //! The response can be no larger than what the request and the answers
 //! hold and what the request's budget lets its references copy (D470),
 //! and the allocations stay within a bound that grows with all of these.
@@ -41,9 +46,9 @@ use bytes::Bytes;
 use serde_json::Value;
 use zr_core::{BlobRef, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
-use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
+use zr_http::{HttpBinding, HttpRequest, HttpResponse, MAX_EVENT_ID, Step, Version};
 use zr_jmap::{
-    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, REQUEST_NAME,
+    API_PATH, Account, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, REQUEST_NAME,
     SESSION_PATH, SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
 };
 
@@ -254,6 +259,9 @@ const NUMBERS: [&str; 16] = [
 /// Strings.
 const STRINGS: [&str; 8] = ["A1", "A2", "x", "", "a/b", "*", "café", "c0"];
 
+/// The accounts the settings name for most inputs, with their names.
+const ACCOUNTS: [(&str, &str); 2] = [("A1", "ada"), ("A2", "the team")];
+
 /// The position the application's replies carry.
 const POSITION: Position = Position {
     partition: 2,
@@ -267,6 +275,11 @@ pub fn run(data: &[u8]) {
     let budget = config.max_size_request;
     let max_calls = config.max_calls_in_request;
     let max_upload = usize::try_from(config.max_size_upload).unwrap_or(usize::MAX);
+    let topics: Vec<String> = config
+        .accounts
+        .keys()
+        .map(|account| config.account_topic(account))
+        .collect();
     let binding = JmapBinding::new(config);
     let request = http_request(&mut input);
     let sent = request.clone();
@@ -277,7 +290,7 @@ pub fn run(data: &[u8]) {
         allocations,
         (data.len() + given + budget) as u64,
     );
-    check(&sent, &outcome, max_calls, budget, max_upload);
+    check(&sent, &outcome, max_calls, budget, max_upload, &topics);
     // The response is what the request and the answers hold, what the
     // references may copy, a comma for each item they copy, and a little
     // for each response; anything more is copying that nothing pays for.
@@ -289,13 +302,25 @@ pub fn run(data: &[u8]) {
     );
 }
 
-/// The binding's settings: the server's, or for some inputs small limits.
+/// The binding's settings: the server's with the two [`ACCOUNTS`], or for
+/// some inputs with none; and for some inputs small limits.
 fn config(input: &mut Input<'_>) -> JmapConfig {
     let mut config = web::jmap_config(false);
-    if input.byte() & 1 != 0 {
+    let how = input.byte();
+    if how & 1 != 0 {
         config.max_size_request = 64 + usize::from(input.u16() % 4096);
         config.max_calls_in_request = 1 + usize::from(input.byte() % 8);
         config.max_depth = usize::from(input.byte() % 16);
+    }
+    if how & 2 == 0 {
+        for (account, name) in ACCOUNTS {
+            let account_details = Account {
+                name: name.to_string(),
+                is_personal: true,
+                ..Account::default()
+            };
+            config.accounts.insert(account.to_string(), account_details);
+        }
     }
     config
 }
@@ -741,6 +766,16 @@ struct Outcome {
     judged: Option<(Message, Result<(), Refusal>)>,
     last: Option<Reply>,
     replied: usize,
+    trip: Option<Trip>,
+}
+
+/// The id of an event of an event source, written for where its
+/// subscriptions had got to, and where a request for the event source that
+/// sent the id back resumed each, if it opened the stream again.
+struct Trip {
+    at: Vec<Option<Position>>,
+    id: Vec<u8>,
+    resumed: Option<Vec<Option<Position>>>,
 }
 
 impl Outcome {
@@ -769,6 +804,7 @@ fn exchange(
         judged: None,
         last: None,
         replied: 0,
+        trip: None,
     };
     let conn = ConnInfo::memory(1);
     // The head first, with none of the body, as the HTTP layer shows it.
@@ -847,13 +883,33 @@ fn exchange(
                 outcome.loaded.push((blob, credential));
                 (blob_reply(input, false), state)
             }
-            Step::Events { messages, .. } => {
+            Step::Events { messages, stream } => {
                 assert!(
                     outcome.messages.is_empty()
                         && outcome.stored.is_empty()
                         && outcome.loaded.is_empty(),
                     "an event source subscribes before anything else, once its caller is judged"
                 );
+                // Where each subscription has got to, as the input says,
+                // written as the id of an event and sent back as a client
+                // that reconnects sends it.
+                if !messages.is_empty()
+                    && let Some(filter) = &stream.filter
+                {
+                    let at: Vec<Option<Position>> =
+                        messages.iter().map(|_| position(input)).collect();
+                    let mut id = Vec::new();
+                    filter.id(&at, &mut id);
+                    let mut again = head.clone();
+                    again.headers.set("last-event-id", Bytes::copy_from_slice(&id));
+                    let resumed = match binding.start(again, &conn) {
+                        Step::Events { messages, .. } => {
+                            Some(messages.iter().map(|message| message.after).collect())
+                        }
+                        _ => None,
+                    };
+                    outcome.trip = Some(Trip { at, id, resumed });
+                }
                 // The stream has no response of its own: the handler sends
                 // its head once the subscriptions are in place.
                 outcome.messages.extend(messages);
@@ -867,6 +923,18 @@ fn exchange(
         outcome.replied += reply_len(&reply);
         outcome.last = Some(reply.clone());
         step = binding.resume(state, reply);
+    }
+}
+
+/// Where a subscription has got to: nowhere yet, or a position on one of a
+/// few partitions, so that accounts often share one.
+fn position(input: &mut Input<'_>) -> Option<Position> {
+    match input.byte() % 4 {
+        0 => None,
+        _ => Some(Position {
+            partition: u32::from(input.byte() % 4),
+            lsn: Lsn(input.u64()),
+        }),
     }
 }
 
@@ -1027,13 +1095,15 @@ fn no_credential(request: &HttpRequest) -> bool {
     request.headers.get("authorization").is_none()
 }
 
-/// Checks the outcome of an exchange against the request.
+/// Checks the outcome of an exchange against the request, for settings
+/// whose accounts' topics are `topics`.
 fn check(
     request: &HttpRequest,
     outcome: &Outcome,
     max_calls: usize,
     budget: usize,
     max_upload: usize,
+    topics: &[String],
 ) {
     let response = &outcome.response;
     let method = request.method_str();
@@ -1076,8 +1146,10 @@ fn check(
             let ping = fits("ping", |value| {
                 !value.is_empty() && value.iter().all(u8::is_ascii_digit)
             });
-            if types && close_after && ping {
-                // The settings here name no account, so there is nothing to
+            if types && close_after && ping && !topics.is_empty() {
+                check_subscribed(request, outcome, topics);
+            } else if types && close_after && ping {
+                // The settings name no account, so there is nothing to
                 // subscribe to: the caller is judged once, by the query for
                 // the Session, and one the checks let through is sent pings
                 // alone.
@@ -1122,6 +1194,51 @@ fn check(
             problem(response);
         }
     }
+}
+
+/// Checks the outcome of a GET of the event source it can read, where the
+/// settings name accounts whose topics are `topics` and the application is
+/// not asked: a subscription to each topic, in order, with the request's
+/// credential, from now unless the request says where it got to, and
+/// nothing else; the gateway's checks judge the caller by each. The id of
+/// an event written for where the subscriptions had got to fits a header,
+/// and sent back, resumes each just there.
+fn check_subscribed(request: &HttpRequest, outcome: &Outcome, topics: &[String]) {
+    assert!(
+        outcome.judged.is_none() && outcome.stored.is_empty() && outcome.loaded.is_empty(),
+        "an event source of the settings' accounts only subscribes"
+    );
+    assert_eq!(outcome.response.status, 0, "an event stream, not a response");
+    let keys: Vec<&[u8]> = outcome.messages.iter().map(|m| &m.key[..]).collect();
+    let topics_sent: Vec<&[u8]> = topics.iter().map(|topic| topic.as_bytes()).collect();
+    assert_eq!(keys, topics_sent, "a subscription to each account's topic");
+    let resuming = request.headers.get("last-event-id").is_some();
+    for message in &outcome.messages {
+        assert_eq!(message.kind, Kind::Subscribe);
+        assert_eq!(message.credential, outcome.messages[0].credential);
+        if no_credential(request) {
+            assert!(message.credential.is_empty(), "a credential nobody sent");
+        }
+        if !resuming {
+            assert_eq!(message.after, None, "with no id, a subscription starts from now");
+        }
+    }
+    let trip = outcome
+        .trip
+        .as_ref()
+        .expect("an event id is written for the subscriptions");
+    assert!(
+        !trip.id.is_empty() && trip.id.len() <= MAX_EVENT_ID,
+        "an id of {} bytes for {} accounts",
+        trip.id.len(),
+        topics.len()
+    );
+    assert_eq!(
+        trip.resumed.as_ref(),
+        Some(&trip.at),
+        "a client that sends the id {} back resumes each account where it had got to",
+        String::from_utf8_lossy(&trip.id)
+    );
 }
 
 /// Checks the outcome of a GET or HEAD of the Session: the gateway's checks
@@ -1394,8 +1511,9 @@ fn answer_sample(script: &mut Script) {
 /// deep; requests for the session and for paths and methods that are not
 /// the API's; requests written from the input, as JSON-like tokens and
 /// with damage done; the request of the tests as early data and with no
-/// content type; the session for a caller, refused, and shared; and the
-/// event source, an upload and a download.
+/// content type; the session for a caller, refused, and shared; the event
+/// source asked for with nothing it must say, and resumed for the two
+/// accounts from an id; an upload and a download.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     let compact = squeezed(SAMPLE);
@@ -1538,7 +1656,14 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // source; an upload; and a download.
     seeds.extend([sample_seed(true), sample_seed(false)]);
     seeds.extend((0..3).map(session_seed));
-    seeds.extend([event_source_seed(), upload_seed(), download_seed()]);
+    seeds.extend([
+        unreadable_event_source_seed(),
+        event_source_seed([Some((3, 5)), Some((3, 9))]),
+        event_source_seed([None, Some((1, 7))]),
+        event_source_seed([Some((0, u64::MAX)), Some((3, 0))]),
+        upload_seed(),
+        download_seed(),
+    ]);
     seeds
 }
 
@@ -1572,14 +1697,33 @@ fn session_seed(answer: u8) -> Vec<u8> {
     script.build()
 }
 
-/// GET of the event source, which the server does not have.
-fn event_source_seed() -> Vec<u8> {
+/// GET of the event source with nothing of what a request for it must
+/// say.
+fn unreadable_event_source_seed() -> Vec<u8> {
     let mut script = Script::new();
     script.byte(0).byte(15).byte(0).byte(15);
     script
         .piece(EVENT_SOURCE_PATH.as_bytes())
         .byte(0)
         .piece(b"");
+    script.build()
+}
+
+/// GET of the event source of the two accounts, with a token, and the id of
+/// an event written for where the accounts' subscriptions had got to: for
+/// each, a partition and a position on it, or nowhere yet.
+fn event_source_seed(at: [Option<(u8, u64)>; 2]) -> Vec<u8> {
+    let target = format!("{EVENT_SOURCE_PATH}?types=*&closeafter=no&ping=0");
+    let mut script = Script::new();
+    script.byte(0).byte(0x4f).byte(0).byte(15);
+    script.piece(target.as_bytes());
+    script.piece(b"t0ken").byte(0).piece(b"");
+    for position in at {
+        match position {
+            None => script.byte(0),
+            Some((partition, lsn)) => script.byte(1).byte(partition).u64(lsn),
+        };
+    }
     script.build()
 }
 
@@ -1615,7 +1759,10 @@ fn download_seed() -> Vec<u8> {
 mod tests {
     //! Each seed made for one case runs clean.
 
-    use super::{download_seed, event_source_seed, run, sample_seed, session_seed, upload_seed};
+    use super::{
+        download_seed, event_source_seed, run, sample_seed, session_seed,
+        unreadable_event_source_seed, upload_seed,
+    };
 
     #[test]
     fn a_request_sent_as_early_data_is_answered_425() {
@@ -1643,8 +1790,23 @@ mod tests {
     }
 
     #[test]
-    fn the_event_source_is_answered_501() {
-        run(&event_source_seed());
+    fn an_event_source_request_that_says_nothing_it_must_is_answered_400() {
+        run(&unreadable_event_source_seed());
+    }
+
+    #[test]
+    fn an_event_source_resumes_each_account_where_the_id_sent_back_says() {
+        run(&event_source_seed([Some((3, 5)), Some((3, 9))]));
+    }
+
+    #[test]
+    fn an_account_with_no_position_in_the_id_sent_back_has_none_again() {
+        run(&event_source_seed([None, Some((1, 7))]));
+    }
+
+    #[test]
+    fn positions_at_the_ends_of_their_range_on_two_partitions_come_back_whole() {
+        run(&event_source_seed([Some((0, u64::MAX)), Some((3, 0))]));
     }
 
     #[test]
