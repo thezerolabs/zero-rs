@@ -36,8 +36,10 @@ const FORMAT_LIMIT: usize = (1 << 28) - 1;
 /// The most room the buffer each fact is encoded into keeps from one record
 /// to the next, and the buffer each reply is encoded into from one command
 /// to the next: 1 MiB. A fact or a reply larger than that is rare, and the
-/// buffer is let go after it, so one large fact or reply does not hold its
-/// room twice, in this buffer and in the record's, until the engine stops.
+/// buffer gives back the room over this bound after it, so one large fact or
+/// reply does not hold its room twice, in this buffer and in the record's,
+/// until the engine stops. The buffer keeps the bound's room, so a run of
+/// facts or replies near the bound finds its room and allocates nothing.
 const ENCODED_KEEP: usize = 1 << 20;
 
 /// The fewest bytes a command's record takes besides its key, with its
@@ -1470,11 +1472,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let written = self.write_record(caller.key, place, None, caller.tenant);
         if self.reply.capacity() > ENCODED_KEEP {
             // The room of one rare large reply is not kept for every command
-            // after it, written or refused. A run of such replies grows the
-            // buffer again for each, from empty: one allocation if the
-            // application writes its reply in one piece, one for each time
-            // the buffer doubles if it writes it in many.
-            self.reply = Vec::new();
+            // after it, written or refused; the bound's room is, so that the
+            // replies near the bound after it find theirs. A run of replies
+            // over the bound grows the buffer for each and gives the room
+            // over the bound back after it.
+            self.reply.clear();
+            self.reply.shrink_to(ENCODED_KEEP);
         }
         let lsn = match written {
             Ok(lsn) => lsn,
@@ -2598,8 +2601,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         });
         if self.encoded.capacity() > ENCODED_KEEP {
             // The room of one rare large fact is not kept for every record
-            // after it.
-            self.encoded = Vec::new();
+            // after it; the bound's room is, so that the facts near the bound
+            // after it find theirs.
+            self.encoded.clear();
+            self.encoded.shrink_to(ENCODED_KEEP);
         }
 
         let framed = over.unwrap_or(self.building.byte_len() - start + 4);
