@@ -577,14 +577,32 @@ fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) ->
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Rewrite::seal(&mut record, seq, start);
-    let mut copy = if dir.exists(COPY_NAME)? {
-        dir.open(COPY_NAME)?
-    } else {
-        dir.create(COPY_NAME)?
-    };
-    copy.write_at(0, &record)?;
-    copy.set_len(record.len() as u64)?;
-    copy.sync()?;
+    write_copy(dir, &record)
+}
+
+/// The name a copy is written under, before it is renamed to [`COPY_NAME`]
+/// once it is durable.
+const COPY_NEW: &str = "settle.new";
+
+/// Makes `record` the copy of what an open writes again at the end of the
+/// log, durable under [`COPY_NAME`] (D511). It is written as a file of its
+/// own and synced, then renamed over the name, and the directory synced. A
+/// copy is never written over in place: one whose sync failed there reads
+/// back whole from the cache while the disk may not hold it, and the next
+/// open in the same life of the machine would put it back over the only
+/// durable home of what it holds.
+fn write_copy(dir: &dyn Dir, record: &[u8]) -> io::Result<()> {
+    // Left by an open that stopped before the rename.
+    match dir.remove(COPY_NEW) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = dir.create(COPY_NEW)?;
+    file.write_at(0, record)?;
+    file.sync()?;
+    drop(file);
+    dir.rename(COPY_NEW, COPY_NAME)?;
     dir.sync()
 }
 
@@ -593,8 +611,19 @@ fn keep_copy(dir: &dyn Dir, file: &dyn File, seq: u64, start: u64, stop: u64) ->
 /// were durable, and nothing was appended after it, so the segment still
 /// holds what was copied, but for blocks a crash left as noise. A segment
 /// whose header is neither the one copied nor noise is not the one copied:
-/// segment files were put back beside the copy, and the open refuses.
-fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite<'_>) -> Result<(), LogError> {
+/// segment files were put back beside the copy, and the open refuses, and
+/// writes nothing.
+///
+/// `record` is what the copy's file holds, which may be whole in the cache
+/// alone, if the sync of the file or of the directory failed and the
+/// machine did not restart. It is made durable anew, as [`write_copy`]
+/// makes it, before anything is written over the segment.
+fn put_back(
+    dir: &dyn Dir,
+    names: &[String],
+    record: &[u8],
+    copy: &Rewrite<'_>,
+) -> Result<(), LogError> {
     let name = segment_name(copy.seq);
     let refuse = || {
         corrupt(
@@ -616,6 +645,7 @@ fn put_back(dir: &dyn Dir, names: &[String], copy: &Rewrite<'_>) -> Result<(), L
     if !fits || (head != copy.header && !segment_noise(&head)) {
         return Err(refuse());
     }
+    write_copy(dir, record)?;
     file.write_at(copy.offset, copy.bytes)?;
     file.sync()?;
     Ok(())
@@ -1116,7 +1146,7 @@ impl Wal {
         if names.iter().any(|n| n == COPY_NAME) {
             let record = read_copy(&*dir)?;
             if let Some(copy) = Rewrite::decode(&record) {
-                put_back(&*dir, &names, &copy)?;
+                put_back(&*dir, &names, &record, &copy)?;
                 put_back_copy = true;
             }
         }
@@ -1607,6 +1637,11 @@ impl Wal {
         if dir.exists(COPY_NAME)? {
             // What it holds is durable in place.
             drop_copy(&*dir)?;
+        }
+        if dir.exists(COPY_NEW)? {
+            // Left by an open that stopped before it renamed its copy: no
+            // write over the segment followed it.
+            dir.remove(COPY_NEW)?;
         }
         // The record of a close in order describes the log as long as
         // nothing is written to it. An open that writes, here or in

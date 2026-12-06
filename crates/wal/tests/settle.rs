@@ -38,7 +38,26 @@ struct Plan {
     /// nothing else of itself, and fails, as a crash in the middle of the
     /// write leaves it on a disk that writes in blocks.
     noise: Option<(String, u64)>,
+    /// A call that fails once an open has written its copy of the end of
+    /// the log, struck through the disk, which settles what the call was
+    /// to make durable as it settles it for a failed call.
+    fail: Option<(Fail, SimDisk)>,
+    /// Whether the copy's file was synced.
+    copy_synced: bool,
 }
+
+/// Which call fails once an open has written its copy of the end of the
+/// log, in a file whose name starts with [`COPY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fail {
+    /// The sync of the copy's file.
+    CopySync,
+    /// The sync of the directory, after that of the copy's file.
+    DirSync,
+}
+
+/// How the name of the file of an open's copy starts.
+const COPY: &str = "settle";
 
 /// A directory whose files fail one write of all they are given, after
 /// some first part of it has landed, as a disk does whose write fails part
@@ -109,6 +128,19 @@ impl File for CutFile {
         }
     }
     fn sync(&mut self) -> io::Result<()> {
+        let mut guard = self.plan.lock().unwrap();
+        let plan = &mut *guard;
+        if self.name.starts_with(COPY) {
+            match &plan.fail {
+                Some((Fail::CopySync, disk)) => {
+                    disk.fail_next_syncs_in("wal", 1);
+                    plan.fail = None;
+                }
+                Some((Fail::DirSync, _)) => plan.copy_synced = true,
+                None => {}
+            }
+        }
+        drop(guard);
         self.inner.sync()
     }
     fn set_len(&mut self, len: u64) -> io::Result<()> {
@@ -173,6 +205,12 @@ impl Dir for CutDir {
         self.inner.rename(from, to)
     }
     fn sync(&self) -> io::Result<()> {
+        let mut plan = self.plan.lock().unwrap();
+        let aimed = plan.copy_synced && matches!(plan.fail, Some((Fail::DirSync, _)));
+        if let Some((_, disk)) = plan.fail.take_if(|_| aimed) {
+            disk.fail_next_dir_syncs_in("wal", 1);
+        }
+        drop(plan);
         self.inner.sync()
     }
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
@@ -298,6 +336,7 @@ fn open_cut(disk: &SimDisk, cut: Option<(usize, usize)>) -> (Result<Wal, LogErro
         made: 0,
         cut,
         noise: None,
+        ..Plan::default()
     }));
     let dir = CutDir {
         inner: disk.dir("wal"),
@@ -440,6 +479,7 @@ fn a_block_of_the_last_batch_left_as_noise_while_an_open_writes_it_again_is_neve
                 made: 0,
                 cut: None,
                 noise: Some((name.clone(), noise)),
+                ..Plan::default()
             }));
             let dir = CutDir {
                 inner: disk.dir("wal"),
@@ -523,4 +563,129 @@ fn a_copy_of_the_end_of_the_log_left_beside_another_segment_is_refused() {
             .collect();
         assert_eq!(before, after, "{change}: the refusal changed the files");
     }
+}
+
+/// A log of `count` batches of one record of `len` bytes each, on the disk
+/// of `seed`, every one acknowledged, and a crash with no close in order
+/// after them: the next open writes the last batch again. Returns the
+/// records, the name of the last segment, and where in it the last record
+/// starts.
+fn crashed_log(seed: u64, count: usize, len: usize) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(seed, clock.clone());
+    let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
+    let mut model = Vec::new();
+    for i in 0..count {
+        let payload = vec![i as u8 + 1; len];
+        append(&mut wal, &clock, &payload);
+        model.push(payload);
+    }
+    drop(wal);
+    disk.crash();
+    let (name, at) = disk
+        .dir("wal")
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.ends_with(".seg"))
+        .filter_map(|n| {
+            let bytes = disk.read_file("wal", &n)?;
+            let at = bytes
+                .windows(len)
+                .rposition(|w| w == model[count - 1].as_slice())?;
+            Some((n, at as u64))
+        })
+        .max()
+        .unwrap();
+    (disk, model, name, at)
+}
+
+/// Opens the log on `disk` through a [`CutDir`] that follows `plan`, and
+/// hands the plan back, as the open left it.
+fn open_planned(disk: &SimDisk, plan: Plan) -> (Result<Wal, LogError>, Arc<Mutex<Plan>>) {
+    let plan = Arc::new(Mutex::new(plan));
+    let dir = CutDir {
+        inner: disk.dir("wal"),
+        plan: plan.clone(),
+    };
+    (Wal::open(Arc::new(dir), config()), plan)
+}
+
+/// Whether the log on `disk` opens holding exactly `model`, with no file of
+/// an open's copy left in its directory.
+fn opens_holding(disk: &SimDisk, model: &[Vec<u8>]) -> Result<(), String> {
+    let mut wal =
+        Wal::open(disk.dir("wal"), config()).map_err(|e| format!("the open failed: {e}"))?;
+    holds(&mut wal, model).map_err(|e| format!("the open took a log of {e}"))?;
+    let names = disk.dir("wal").list().unwrap();
+    if names.iter().any(|n| n.starts_with(COPY)) {
+        return Err(format!("the open left {names:?}"));
+    }
+    Ok(())
+}
+
+/// An open keeps a copy of the end of the log before it writes it again
+/// (D511). Where the sync of the copy's file fails, or that of the directory
+/// after it, the copy can be whole in the cache and not on the disk. The
+/// next open in the same life of the machine writes nothing over what the
+/// copy holds before the copy is durable: a crash that leaves a block of
+/// that write as noise loses no acknowledged record.
+#[test]
+fn an_open_writes_over_the_end_of_the_log_only_once_its_copy_is_durable() {
+    // What a failed sync was to make durable is lost.
+    let lose = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    };
+    let mut failed = Vec::new();
+    let mut struck = [0; 2];
+    for (k, fail) in [Fail::CopySync, Fail::DirSync].into_iter().enumerate() {
+        for seed in 0..16 {
+            let (disk, model, name, at) = crashed_log(seed, 18, RECORD);
+            disk.set_faults(lose.clone());
+            let (wal, plan) = open_planned(
+                &disk,
+                Plan {
+                    fail: Some((fail, disk.clone())),
+                    ..Plan::default()
+                },
+            );
+            disk.set_faults(Faults::default());
+            assert!(wal.is_err(), "{fail:?}, seed {seed}: the open went on");
+            assert!(
+                plan.lock().unwrap().fail.is_none(),
+                "{fail:?}, seed {seed}: the open made no such call"
+            );
+            // A failed directory sync can keep the copy's name all the same:
+            // then nothing is in doubt.
+            if disk.durable_names("wal").iter().any(|n| n == COPY) {
+                continue;
+            }
+            struck[k] += 1;
+            // The next open, the machine still up, stopped by a crash that
+            // leaves a block of its write over the last batch as noise.
+            let (wal, plan) = open_planned(
+                &disk,
+                Plan {
+                    noise: Some((name.clone(), at)),
+                    ..Plan::default()
+                },
+            );
+            assert!(wal.is_err(), "{fail:?}, seed {seed}: the next open went on");
+            assert!(
+                plan.lock().unwrap().noise.is_none(),
+                "{fail:?}, seed {seed}: the next open did not write the last batch"
+            );
+            disk.crash();
+            if let Err(e) = opens_holding(&disk, &model) {
+                failed.push(format!("{fail:?}, seed {seed}: {e}"));
+            }
+        }
+    }
+    assert!(
+        struck.iter().all(|n| *n > 0),
+        "no seed left the copy in doubt: {struck:?}"
+    );
+    assert!(failed.is_empty(), "{failed:?}");
 }
