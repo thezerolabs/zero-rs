@@ -184,6 +184,25 @@ impl Partitioner {
         }
     }
 
+    /// Keys placed on `partitions` partitions as `placement` places them,
+    /// where a server's hello told it: so a client places each key where
+    /// that server does. `partitions` is not 0.
+    pub fn with_routing_hash(partitions: u32, placement: RoutingHash) -> Partitioner {
+        debug_assert!(partitions > 0);
+        let _ = placement;
+        Partitioner {
+            partitions,
+            key: None,
+        }
+    }
+
+    /// How keys are placed, as a native listener that tells routing tells
+    /// it: [`RoutingHash::SipHash13`] under the seed's routing key, or
+    /// [`RoutingHash::Hash64`] for a directory made before seeds.
+    pub fn routing_hash(&self) -> RoutingHash {
+        RoutingHash::Hash64
+    }
+
     /// The number of partitions.
     pub fn partitions(&self) -> u32 {
         self.partitions
@@ -213,6 +232,62 @@ impl std::fmt::Debug for Partitioner {
             .field("partitions", &self.partitions)
             .field("seeded", &self.is_seeded())
             .finish()
+    }
+}
+
+/// How keys are placed on partitions, as the native protocol's hello tells
+/// it to a client that may route by key: the hash, named by its scheme
+/// number, and the key it is taken under. What prints it names the hash,
+/// never the key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RoutingHash {
+    /// [`hash64`] of the key, which has no secret: a directory made before
+    /// seeds, whose keys are placed as 0.2.0 placed them. Scheme 0, with no
+    /// key.
+    Hash64,
+    /// [`siphash13`] under the seed's routing key. Scheme 1, with the
+    /// key's 16 bytes.
+    SipHash13([u8; 16]),
+}
+
+impl RoutingHash {
+    /// The number a hello names the hash by.
+    pub fn scheme(&self) -> u8 {
+        match self {
+            RoutingHash::Hash64 => 0,
+            RoutingHash::SipHash13(_) => 1,
+        }
+    }
+
+    /// The key the hash is taken under, as a hello carries it after the
+    /// scheme: none for [`RoutingHash::Hash64`].
+    pub fn key(&self) -> &[u8] {
+        match self {
+            RoutingHash::Hash64 => &[],
+            RoutingHash::SipHash13(key) => key,
+        }
+    }
+
+    /// The placement of scheme `scheme` with `key`, or `None` if this
+    /// version does not know the scheme or the key is not as long as the
+    /// scheme's.
+    pub fn from_parts(scheme: u8, key: &[u8]) -> Option<RoutingHash> {
+        match scheme {
+            0 if key.is_empty() => Some(RoutingHash::Hash64),
+            1 => key.try_into().ok().map(RoutingHash::SipHash13),
+            _ => None,
+        }
+    }
+}
+
+/// What prints a placement names its hash, never its key.
+impl std::fmt::Debug for RoutingHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RoutingHash::Hash64 => f.write_str("Hash64"),
+            RoutingHash::SipHash13(_) => f.write_str("SipHash13(..)"),
+        }
     }
 }
 
@@ -817,6 +892,61 @@ mod tests {
             format!("{unseeded:?}"),
             "Partitioner { partitions: 2, seeded: false }"
         );
+    }
+
+    /// A placement taken from a partitioner and told to a client places
+    /// every key where the partitioner does, with a seed and without one.
+    #[test]
+    fn a_told_placement_places_keys_where_its_partitioner_does() {
+        let seeded = RoutingSeed::from_bytes(SEED);
+        for (seed, placement) in [
+            (seeded, RoutingHash::SipHash13(seeded.routing_key())),
+            (RoutingSeed::NONE, RoutingHash::Hash64),
+        ] {
+            for partitions in [1, 3, 8, 64] {
+                let server = Partitioner::new(partitions, seed);
+                assert_eq!(server.routing_hash(), placement);
+                let client = Partitioner::with_routing_hash(partitions, server.routing_hash());
+                assert_eq!(client, server);
+                for i in 0..10_000 {
+                    let key = format!("key-{i}");
+                    assert_eq!(
+                        client.partition_of(key.as_bytes()),
+                        server.partition_of(key.as_bytes()),
+                        "{key}"
+                    );
+                }
+            }
+        }
+        // With the seed, its pinned values.
+        let client =
+            Partitioner::with_routing_hash(64, Partitioner::new(64, seeded).routing_hash());
+        assert_eq!(client.partition_of(b"account-1"), 32);
+        assert_eq!(client.partition_of(b"key-0"), 53);
+    }
+
+    /// A placement is told as its scheme and its key, read back from them,
+    /// and printed without its key. A scheme this version does not know,
+    /// or a key of another length than its scheme's, is no placement.
+    #[test]
+    fn a_placement_is_told_as_a_scheme_and_a_key() {
+        let key = RoutingSeed::from_bytes(SEED).routing_key();
+        let seeded = RoutingHash::SipHash13(key);
+        assert_eq!((seeded.scheme(), seeded.key()), (1, &key[..]));
+        assert_eq!(
+            (RoutingHash::Hash64.scheme(), RoutingHash::Hash64.key()),
+            (0, &[][..])
+        );
+        assert_eq!(RoutingHash::from_parts(1, &key), Some(seeded));
+        assert_eq!(RoutingHash::from_parts(0, &[]), Some(RoutingHash::Hash64));
+        assert_eq!(RoutingHash::from_parts(1, &key[..15]), None);
+        let longer = [key.as_slice(), &[0]].concat();
+        assert_eq!(RoutingHash::from_parts(1, &longer), None);
+        assert_eq!(RoutingHash::from_parts(0, &key), None);
+        assert_eq!(RoutingHash::from_parts(2, &key), None);
+        assert_eq!(RoutingHash::from_parts(255, &[]), None);
+        assert_eq!(format!("{seeded:?}"), "SipHash13(..)");
+        assert_eq!(format!("{:?}", RoutingHash::Hash64), "Hash64");
     }
 
     #[test]

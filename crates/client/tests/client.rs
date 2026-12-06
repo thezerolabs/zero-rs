@@ -1586,6 +1586,45 @@ fn a_long_wait_sends_pings_so_that_the_server_keeps_the_connection() {
 }
 
 #[test]
+fn a_waiting_client_pings_within_a_third_of_the_idle_timeout_its_server_gives() {
+    let (addr, server) = serve_as(
+        |stream| {
+            let (mut peer, _) = Peer::opened(stream);
+            let hello = ServerHello {
+                idle_timeout_ms: Some(300),
+                ..ServerHello::new()
+            };
+            let mut out = Vec::new();
+            frame::put_server_hello(&mut out, &hello).unwrap();
+            peer.raw(&out);
+            peer
+        },
+        |mut peer| {
+            assert_eq!(peer.message().request, 1);
+            // The answer is held back until the client has pinged twice,
+            // which at the interval of 5 seconds it was given it would not
+            // have done for 10.
+            for _ in 0..2 {
+                assert_eq!(peer.frame(), ClientFrame::Ping(Bytes::new()));
+                peer.pong(b"");
+            }
+            peer.reply(1, Reply::Signalled);
+            while let Some(frame) = peer.try_frame() {
+                assert_eq!(frame, ClientFrame::Ping(Bytes::new()));
+            }
+        },
+    );
+    let mut client = Client::connect(addr).unwrap();
+    client.set_keepalive(Some(Duration::from_secs(5))).unwrap();
+    let started = Instant::now();
+    assert_eq!(client.signal("note", "k", "").unwrap(), Reply::Signalled);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(200), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    server.done(client);
+}
+
+#[test]
 fn without_keepalive_a_waiting_client_sends_nothing() {
     let (mut client, server) = connect(|mut peer| peer.expect_end());
     client.set_keepalive(None).unwrap();

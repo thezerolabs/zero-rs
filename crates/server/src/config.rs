@@ -615,6 +615,21 @@ pub struct ServerConfig {
     /// private address (D454). See also
     /// [`ServerBuilder::listen_with_metrics`](crate::ServerBuilder::listen_with_metrics).
     pub metrics_listeners: Vec<usize>,
+    /// The listeners, by their place in [`ServerConfig::listeners`], whose
+    /// clients of the native protocol are told in the hello how keys are
+    /// placed on partitions ([`RoutingHash`](zr_core::RoutingHash)), so
+    /// that a client can tell which partition a key is in and send it
+    /// there. Only native and HTTPS listeners can: HTTPS for a client that
+    /// chooses the native protocol by ALPN.
+    ///
+    /// None does by default. Whoever is told can choose keys that all land
+    /// on one partition, for as long as the data is kept, which the routing
+    /// seed is there to stop: name only listeners whose clients the
+    /// operator trusts, such as services on a private network or clients
+    /// with certificates. Every native client is told the number of
+    /// partitions, which is no secret. See also
+    /// [`ServerBuilder::tell_routing`](crate::ServerBuilder::tell_routing).
+    pub tell_routing: Vec<usize>,
     /// How many edge threads serve connections. Each takes connections from
     /// every TCP listener. On Linux each edge listens on a socket of its own,
     /// bound with `SO_REUSEPORT`, and the system spreads new connections
@@ -1131,6 +1146,7 @@ impl Default for ServerConfig {
         ServerConfig {
             listeners: Vec::new(),
             metrics_listeners: Vec::new(),
+            tell_routing: Vec::new(),
             edges: 1,
             pin_from: None,
             profile: None,

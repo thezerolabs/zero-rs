@@ -2,10 +2,11 @@
 
 use bytes::Bytes;
 use zero_rs_wire::frame::{
-    self, ClientFrame, ClientHello, Direction, FrameDecoder, FrameError, FrameLimits, ServerHello,
+    self, ClientFrame, ClientHello, Direction, FrameDecoder, FrameError, FrameLimits, HEADER_LEN,
+    ServerHello,
 };
 use zero_rs_wire::{ClientCodec, ClientConfig, ClientError, ClientEvent, PREFACE, VERSION};
-use zr_core::RefusalCode;
+use zr_core::{RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply};
 
 /// A frame of type `kind` with `body`, written by hand.
@@ -365,6 +366,73 @@ fn a_hello_that_answers_none_ends_the_connection() {
         codec.receive(&mut input),
         Err(ClientError::Protocol(_))
     ));
+}
+
+#[test]
+fn a_servers_hello_tells_the_partitions_how_keys_are_placed_and_the_idle_timeout() {
+    let key = *b"a routing key 16";
+    let hello = ServerHello {
+        partitions: Some(16),
+        routing: Some(RoutingHash::SipHash13(key)),
+        idle_timeout_ms: Some(60_000),
+        ..ServerHello::new()
+    };
+    // After the version and the capabilities, fields 9, 10 and 11 in
+    // turn, each its id and its length first: 16 partitions; the scheme 1
+    // and its key, the one field that is not one integer; and 60,000
+    // milliseconds.
+    let mut body = vec![VERSION];
+    body.extend_from_slice(&hello.capabilities.to_le_bytes());
+    body.extend_from_slice(&[9, 1, 16, 10, 17, 1]);
+    body.extend_from_slice(&key);
+    body.extend_from_slice(&[11, 3, 0xe0, 0xd4, 0x03]);
+    let out = hello_frame(&hello);
+    assert_eq!(out[HEADER_LEN - 1], frame::HELLO);
+    assert_eq!(&out[HEADER_LEN..], &body[..]);
+    assert_eq!(ServerHello::parse(&body).unwrap(), hello);
+    // Keys placed without a seed: scheme 0, which has no key.
+    let unseeded = ServerHello {
+        routing: Some(RoutingHash::Hash64),
+        ..ServerHello::new()
+    };
+    let out = hello_frame(&unseeded);
+    assert_eq!(&out[HEADER_LEN + 5..], &[10, 1, 0]);
+    assert_eq!(ServerHello::parse(&out[HEADER_LEN..]).unwrap(), unseeded);
+    // A count or an idle timeout that is not one integer is an error, as
+    // any known field's is.
+    assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 9, 2, 5, 5]).is_err());
+    assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 11, 1, 0x80]).is_err());
+}
+
+#[test]
+fn a_placement_of_a_scheme_this_version_does_not_know_is_not_told() {
+    // Field 10 with scheme 7 and three bytes of its own, then field 9.
+    let hello = ServerHello::parse(&[2, 3, 0, 0, 0, 10, 4, 7, 1, 2, 3, 9, 1, 4]).unwrap();
+    assert_eq!(
+        hello,
+        ServerHello {
+            version: 2,
+            capabilities: 3,
+            partitions: Some(4),
+            ..ServerHello::new()
+        }
+    );
+    // Nor is one whose key is not as long as its scheme's, nor one with no
+    // scheme at all.
+    let mut short = vec![2, 3, 0, 0, 0, 10, 16, 1];
+    short.extend_from_slice(&[0x5a; 15]);
+    assert_eq!(ServerHello::parse(&short).unwrap().routing, None);
+    let keyed = [2, 3, 0, 0, 0, 10, 2, 0, 0];
+    assert_eq!(ServerHello::parse(&keyed).unwrap().routing, None);
+    let bare = [2, 3, 0, 0, 0, 10, 0];
+    assert_eq!(ServerHello::parse(&bare).unwrap().routing, None);
+    // Scheme 0 alone is told.
+    assert_eq!(
+        ServerHello::parse(&[2, 3, 0, 0, 0, 10, 1, 0])
+            .unwrap()
+            .routing,
+        Some(RoutingHash::Hash64)
+    );
 }
 
 #[test]

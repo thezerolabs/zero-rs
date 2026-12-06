@@ -9,7 +9,8 @@ use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, Lsn, PartitionId, Partitioner, Position,
-    Projection, Refusal, RefusalCode, ScrubDamage, Sink, StoreError, Timestamp, ViewStore,
+    Projection, Refusal, RefusalCode, RoutingHash, ScrubDamage, Sink, StoreError, Timestamp,
+    ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
@@ -1601,6 +1602,15 @@ impl<A: App> Handle<A> {
     /// The partition that owns `key`.
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.shared.partition_of(key)
+    }
+
+    /// How keys are placed on the partitions: what a server's native
+    /// listener that tells routing tells its clients, so that they can tell
+    /// which partition a key is in. Whoever has it can choose keys that all
+    /// land on one partition, which the routing seed is there to stop, so
+    /// it goes only where the operator trusts the clients.
+    pub fn routing_hash(&self) -> RoutingHash {
+        self.shared.placement.routing_hash()
     }
 
     /// A call as the runtime gives it out: [`Call::wait`] looks for its

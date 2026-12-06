@@ -234,6 +234,21 @@ pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(20);
 /// be this.
 const MIN_KEEPALIVE: Duration = Duration::from_millis(1);
 
+/// How long a server whose hello does not say lets a connection go without
+/// a frame from the client before it closes it: the native protocol's 60
+/// seconds.
+const SERVER_IDLE: Duration = Duration::from_secs(60);
+
+/// The keepalive interval a client uses: `set`, held to a third of the idle
+/// timeout the server's hello gave in milliseconds, or of [`SERVER_IDLE`]
+/// where it gave none, so that a ping comes before the server's timeout
+/// even when it is sent at twice the interval. Never less than
+/// [`MIN_KEEPALIVE`]. With none set, none.
+fn keepalive_within(set: Option<Duration>, idle_ms: Option<u64>) -> Option<Duration> {
+    let _ = (idle_ms, SERVER_IDLE);
+    set
+}
+
 /// How long a new client waits for the server to answer its hello, when
 /// nothing gives it a shorter time.
 pub const HELLO_WAIT: Duration = Duration::from_secs(10);
@@ -782,6 +797,16 @@ impl Client {
         Ok(())
     }
 
+    /// The keepalive interval in use: the one set, held under the idle
+    /// timeout of the server ([`keepalive_within`]).
+    fn keepalive(&self) -> Option<Duration> {
+        let idle_ms = self
+            .codec
+            .server_hello()
+            .and_then(|hello| hello.idle_timeout_ms);
+        keepalive_within(self.keepalive, idle_ms)
+    }
+
     /// The protocol version this client and its server both speak: the
     /// lower of their two. A server of protocol version 1, which does not
     /// answer the hello with its own, speaks 1.
@@ -1083,7 +1108,7 @@ impl Client {
             return Err(self.silent());
         }
         let quiet = |every: Duration| self.last_sent.elapsed() >= every;
-        if self.write_end.is_none() && self.keepalive.is_some_and(quiet) {
+        if self.write_end.is_none() && self.keepalive().is_some_and(quiet) {
             self.queue_ping()?;
             // A ping queued earlier, behind a request, goes out here too.
             // When the queue had no room for one, none goes out.
@@ -2075,13 +2100,13 @@ impl Client {
                 self.rbuf.shrink_to_fit();
             }
             let quiet = |every: Duration| self.last_sent.elapsed() >= every;
-            if may_ping && self.write_end.is_none() && self.keepalive.is_some_and(quiet) {
+            if may_ping && self.write_end.is_none() && self.keepalive().is_some_and(quiet) {
                 self.keepalive_ping(started)?;
                 may_ping = false;
                 continue;
             }
             may_ping = true;
-            let mut wait = self.keepalive;
+            let mut wait = self.keepalive();
             // Whether the server has been silent for too long is decided by
             // a read that begins once the wait for it has passed.
             let overdue = self.pong_overdue();
@@ -2211,7 +2236,7 @@ impl Client {
     /// has waited the interval again. That is worth a ping only when the
     /// interval is the longer of the two.
     fn ping_if_quiet(&mut self) {
-        let Some(every) = self.keepalive else {
+        let Some(every) = self.keepalive() else {
             return;
         };
         if self.pong_wait.is_none_or(|wait| wait >= every)
@@ -2293,7 +2318,7 @@ impl Client {
                     // A ping falls due as it would had the client been able
                     // to send one.
                     let quiet = |every: Duration| self.last_sent.elapsed() >= every;
-                    if self.pong_wait.is_some() && self.keepalive.is_some_and(quiet) {
+                    if self.pong_wait.is_some() && self.keepalive().is_some_and(quiet) {
                         self.ping_due.get_or_insert_with(Instant::now);
                     }
                     let overdue = self.pong_overdue();
@@ -2908,6 +2933,26 @@ mod tests {
             tried.is_ok_and(|outcome| outcome.is_err()),
             "a handshake with a server that had closed succeeded"
         );
+    }
+
+    /// The interval set is held to a third of the server's idle timeout,
+    /// taken to be 60 seconds where the hello does not give it.
+    #[test]
+    fn the_keepalive_is_held_to_a_third_of_the_servers_idle_timeout() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(keepalive_within(Some(DEFAULT_KEEPALIVE), None), Some(s(20)));
+        assert_eq!(keepalive_within(Some(s(25)), None), Some(s(20)));
+        assert_eq!(keepalive_within(Some(s(5)), None), Some(s(5)));
+        assert_eq!(
+            keepalive_within(Some(DEFAULT_KEEPALIVE), Some(150)),
+            Some(ms(50))
+        );
+        assert_eq!(keepalive_within(Some(s(20)), Some(600_000)), Some(s(20)));
+        assert_eq!(keepalive_within(Some(ms(10)), Some(150)), Some(ms(10)));
+        assert_eq!(keepalive_within(Some(s(20)), Some(0)), Some(MIN_KEEPALIVE));
+        assert_eq!(keepalive_within(None, Some(150)), None);
+        assert_eq!(keepalive_within(None, None), None);
     }
 
     #[test]

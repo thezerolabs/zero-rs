@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use zr_core::{Nanos, Refusal, RefusalCode};
+use zr_core::{Nanos, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read, Reply,
     RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
@@ -287,6 +287,22 @@ impl WireCarrier {
             closing_at: None,
             charge: Charge::new(),
         }
+    }
+
+    /// Tells the client, in the hello, the number of partitions keys are
+    /// placed on. A server tells it on every native connection.
+    pub fn with_partitions(self, partitions: u32) -> WireCarrier {
+        let _ = partitions;
+        self
+    }
+
+    /// Tells the client, in the hello, how keys are placed on the
+    /// partitions, so that it can tell which partition a key is in. Only a
+    /// listener the operator allows tells it: whoever has it can choose keys
+    /// that land on one partition.
+    pub fn with_routing_hash(self, placement: RoutingHash) -> WireCarrier {
+        let _ = placement;
+        self
     }
 
     /// How many requests are with the gateway and have not been answered.

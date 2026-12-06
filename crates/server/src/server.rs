@@ -372,6 +372,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Has the listener at place `listener` in [`ServerConfig::listeners`]
+    /// tell its clients of the native protocol how keys are placed. It must
+    /// speak [`Protocol::Native`] or [`Protocol::Https`]. See
+    /// [`ServerConfig::tell_routing`].
+    pub fn tell_routing(mut self, listener: usize) -> Self {
+        if !self.config.tell_routing.contains(&listener) {
+            self.config.tell_routing.push(listener);
+        }
+        self
+    }
+
     /// Sets the token the operator's path asks for. See
     /// [`ServerConfig::admin_token`].
     pub fn admin_token(mut self, token: AdminToken) -> Self {

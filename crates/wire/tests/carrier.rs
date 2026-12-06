@@ -11,7 +11,9 @@ use zero_rs_wire::{
     ABANDONED, ClientCodec, ClientConfig, ClientError, ClientEvent, FrameLimits, OutboundBatch,
     PREFACE, REFUSED_STREAM, VERSION, WireCarrier, WireConfig,
 };
-use zr_core::{BlobRef, IdemKey, Lsn, Nanos, PartitionId, Position, Refusal, RefusalCode};
+use zr_core::{
+    BlobRef, IdemKey, Lsn, Nanos, PartitionId, Position, Refusal, RefusalCode, RoutingHash,
+};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
     BLOB_LOAD, BLOB_STORE, Backend, Budget, Carrier, Checks, CloseReason, ConnEvent, ConnInfo,
@@ -4672,6 +4674,9 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
                 max_batch: n(limits.max_batch),
                 max_in_flight: n(config.max_in_flight),
                 max_subscriptions: n(config.max_subscriptions),
+                partitions: None,
+                routing: None,
+                idle_timeout_ms: Some(60_000),
             }
         );
     }
@@ -4679,6 +4684,38 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
     let mut rig = Rig::open(config);
     rig.send(&message_frame(&command(1)));
     assert_eq!(rig.carrier.version(), 1);
+}
+
+#[test]
+fn the_hello_tells_the_partitions_and_the_placement_where_they_are_given() {
+    let config = WireConfig {
+        idle_timeout: 1_500 * 1_000_000,
+        ..WireConfig::default()
+    };
+    let key = *b"a routing key 16";
+    for (partitions, placement) in [
+        (None, None),
+        (Some(8), None),
+        (Some(8), Some(RoutingHash::SipHash13(key))),
+        (Some(1), Some(RoutingHash::Hash64)),
+    ] {
+        let mut rig = Rig::new(config.clone());
+        let mut carrier = WireCarrier::new(config.clone());
+        if let Some(partitions) = partitions {
+            carrier = carrier.with_partitions(partitions);
+        }
+        if let Some(placement) = placement {
+            carrier = carrier.with_routing_hash(placement);
+        }
+        rig.carrier = carrier;
+        rig.send(&PREFACE);
+        rig.send(&hello_ping(VERSION, 0));
+        let hello = server_hello(&mut rig);
+        assert_eq!(
+            (hello.partitions, hello.routing, hello.idle_timeout_ms),
+            (partitions.map(u64::from), placement, Some(1_500)),
+        );
+    }
 }
 
 #[test]

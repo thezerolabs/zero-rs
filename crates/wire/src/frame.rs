@@ -18,7 +18,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use zr_core::record::{get_var, put_var};
-use zr_core::{BlobRef, Refusal, RefusalCode};
+use zr_core::{BlobRef, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply, RequestId, codec};
 
 /// The size of a frame header: the length field and the type byte.
@@ -412,7 +412,10 @@ const FIELD_MAX_SUBSCRIPTIONS: u64 = 6;
 /// Each limit is the server's setting of the same name, or `None` if the
 /// hello does not carry it. Field ids 1 to 6 carry them, in the order of
 /// the fields here, each as an unsigned LEB128 integer; id 7 is kept for the
-/// largest payload of a message.
+/// largest payload of a message, and id 8 is reserved. Id 9 carries the
+/// number of partitions and id 11 the idle timeout, each as one integer.
+/// Id 10 carries how keys are placed, the one field that is not one
+/// integer: the scheme's byte and then its key ([`RoutingHash`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerHello {
     /// The version the server speaks, 2 or more.
@@ -432,6 +435,18 @@ pub struct ServerHello {
     pub max_in_flight: Option<u64>,
     /// The most subscriptions the connection may have.
     pub max_subscriptions: Option<u64>,
+    /// The number of partitions keys are placed on.
+    pub partitions: Option<u64>,
+    /// How keys are placed on the partitions, where the server's listener
+    /// tells it: with it and [`partitions`](Self::partitions) a client can
+    /// tell which partition a key is in. A scheme this version does not
+    /// know, or a key of another length than its scheme's, is taken as not
+    /// told.
+    pub routing: Option<RoutingHash>,
+    /// How long the server lets the connection go without a complete frame
+    /// from the client before it closes it, in milliseconds. A client that
+    /// is not told takes it to be 60 seconds.
+    pub idle_timeout_ms: Option<u64>,
 }
 
 impl ServerHello {
@@ -447,6 +462,9 @@ impl ServerHello {
             max_batch: None,
             max_in_flight: None,
             max_subscriptions: None,
+            partitions: None,
+            routing: None,
+            idle_timeout_ms: None,
         }
     }
 
