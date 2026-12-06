@@ -3,7 +3,9 @@
 
 use rustls::pki_types::CertificateDer;
 use zr_core::Nanos;
-use zr_gateway::{CloseReason, ConnEvent, Connection, StreamId};
+use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamError, StreamId};
+
+use crate::pool::{BlockId, BlockPool};
 
 /// A connection carried by one ordered byte stream, such as a TCP socket.
 ///
@@ -93,6 +95,106 @@ pub trait ByteLink: Connection {
     /// without TLS, and on the side that dialled.
     fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
         None
+    }
+
+    /// Whether this link stores its receive and send queues inside an edge's
+    /// [`BlockPool`].
+    fn is_pooled(&self) -> bool {
+        false
+    }
+
+    /// Remaining writable bytes in the tail block of a pooled receive queue,
+    /// or zero if unpooled, empty, closed, or full.
+    fn recv_tail_room(&self, _pool: &BlockPool) -> usize {
+        0
+    }
+
+    /// Writable tail slice of a pooled receive queue for direct socket reads.
+    fn recv_spare<'a>(&self, _pool: &'a mut BlockPool) -> Option<&'a mut [u8]> {
+        None
+    }
+
+    /// Commits `n` bytes written into the slice returned by
+    /// [`recv_spare`](ByteLink::recv_spare).
+    fn commit_recv(&mut self, _n: usize, _now: Nanos, _pool: &mut BlockPool) {}
+
+    /// Appends a freshly acquired pool block carrying `len` received bytes to
+    /// a pooled receive queue, or releases it if the link accepts no more data.
+    fn push_recv_block(&mut self, block: BlockId, _len: usize, _now: Nanos, pool: &mut BlockPool) {
+        pool.release(block);
+    }
+
+    /// Feeds bytes from `data` using `pool` when pooled, returning how many
+    /// bytes were accepted.
+    fn feed_pooled(&mut self, data: &[u8], now: Nanos, _pool: &mut BlockPool) -> usize {
+        self.feed(data, now);
+        data.len()
+    }
+
+    /// Reads bytes from `stream` into `buf`, releasing emptied blocks to `pool`
+    /// when pooled.
+    fn read_pooled(
+        &mut self,
+        stream: StreamId,
+        buf: &mut [u8],
+        _pool: &mut BlockPool,
+    ) -> Result<Read, StreamError> {
+        self.read(stream, buf)
+    }
+
+    /// Writes bytes from `data` to `stream`, borrowing blocks from `pool` when
+    /// pooled.
+    fn write_pooled(
+        &mut self,
+        stream: StreamId,
+        data: &[u8],
+        _pool: &mut BlockPool,
+    ) -> Result<usize, StreamError> {
+        self.write(stream, data)
+    }
+
+    /// Whether the single stream is open for outbound writes (`!closed` and
+    /// not finished).
+    fn can_write_stream(&self) -> bool {
+        false
+    }
+
+    /// Contiguous pending outbound bytes at the front of a pooled send queue.
+    fn peek_output_pooled<'a>(&self, _pool: &'a BlockPool) -> &'a [u8] {
+        &[]
+    }
+
+    /// Consumes `n` bytes from the front of a pooled send queue after the
+    /// socket accepts them, returning emptied blocks to `pool`.
+    fn advance_output_pooled(&mut self, _n: usize, _pool: &mut BlockPool) {}
+
+    /// Copies up to `dst.len()` pending outbound bytes directly into `dst`
+    /// without heap allocation. Returns how many bytes were copied.
+    fn take_output_into(&mut self, _dst: &mut [u8]) -> usize {
+        0
+    }
+
+    /// Whether a pooled write was cut short because the pool had no free block.
+    fn pool_write_blocked(&self) -> bool {
+        false
+    }
+
+    /// Signals room to a carrier whose write was cut short by pool exhaustion.
+    fn notify_pool_writable(&mut self) {}
+
+    /// Fails the link and returns any pending pooled outbound blocks to `pool`.
+    fn fail_pooled(&mut self, reason: &str, _pool: &mut BlockPool) {
+        self.fail(reason);
+    }
+
+    /// Returns all pooled blocks held by this link to `pool`.
+    fn release_pooled(&mut self, _pool: &mut BlockPool) {}
+
+    /// Buffered bytes kept outside the edge's [`BlockPool`], charged to the
+    /// connection's own budget share. Pooled TCP links hold all queue bytes in
+    /// the pool and report zero.
+    fn unpooled_buffered(&mut self) -> usize {
+        self.buffered()
     }
 }
 

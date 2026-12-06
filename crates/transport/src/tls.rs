@@ -1049,6 +1049,10 @@ macro_rules! tls_link {
                 self.tls.take_output(out, max)
             }
 
+            fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
+                self.tls.take_output_into(dst)
+            }
+
             fn has_output(&self) -> bool {
                 self.tls.has_output()
             }
@@ -1537,6 +1541,27 @@ impl Tls {
             }
         }
         let taken = max - sink.room;
+        if taken > 0 {
+            self.offer_room();
+        }
+        taken
+    }
+
+    fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
+        if self.mute || dst.is_empty() {
+            return 0;
+        }
+        if self.early_state == EarlyOut::Held {
+            self.send_early();
+        }
+        let mut sink = SliceSink { dst, at: 0 };
+        while sink.at < sink.dst.len() && self.conn.wants_write() {
+            match self.conn.write_tls(&mut sink) {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+        }
+        let taken = sink.at;
         if taken > 0 {
             self.offer_room();
         }
@@ -2228,6 +2253,35 @@ mod der {
 struct Sink<'a> {
     out: &'a mut Vec<u8>,
     room: usize,
+}
+
+struct SliceSink<'a> {
+    dst: &'a mut [u8],
+    at: usize,
+}
+
+impl io::Write for SliceSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.dst.len() - self.at);
+        self.dst[self.at..self.at + n].copy_from_slice(&buf[..n]);
+        self.at += n;
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let mut total = 0;
+        for buf in bufs {
+            if self.at == self.dst.len() {
+                break;
+            }
+            total += self.write(buf)?;
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl io::Write for Sink<'_> {

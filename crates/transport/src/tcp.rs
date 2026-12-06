@@ -8,6 +8,34 @@ use zr_gateway::{
 
 use crate::buffer::ByteQueue;
 use crate::link::{ByteLink, LinkLimits, OVERRUN, Signals};
+use crate::pool::{BlockChain, BlockId, BlockPool};
+
+/// Backing storage for one direction of a [`TcpLink`].
+#[derive(Debug)]
+enum Queue {
+    Heap(ByteQueue),
+    Pooled(BlockChain),
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        match self {
+            Queue::Heap(q) => q.len(),
+            Queue::Pooled(c) => c.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Queue::Heap(q) => q.is_empty(),
+            Queue::Pooled(c) => c.is_empty(),
+        }
+    }
+
+    fn is_pooled(&self) -> bool {
+        matches!(self, Queue::Pooled(_))
+    }
+}
 
 /// A plain TCP connection as a carrier sees it.
 ///
@@ -33,11 +61,12 @@ pub struct TcpLink {
     limits: LinkLimits,
     hard_recv: usize,
     sig: Signals,
-    recv: ByteQueue,
-    send: ByteQueue,
+    recv: Queue,
+    send: Queue,
     recv_eof: bool,
     send_fin: bool,
     closed: bool,
+    pool_write_blocked: bool,
 }
 
 impl TcpLink {
@@ -60,17 +89,42 @@ impl TcpLink {
             limits,
             hard_recv: limits.hard_recv(),
             sig: Signals::new(),
-            recv: ByteQueue::new(),
-            send: ByteQueue::new(),
+            recv: Queue::Heap(ByteQueue::new()),
+            send: Queue::Heap(ByteQueue::new()),
             recv_eof: false,
             send_fin: false,
             closed: false,
+            pool_write_blocked: false,
+        }
+    }
+
+    /// A link whose receive and send queues borrow fixed-size blocks from an
+    /// edge's [`BlockPool`] instead of owning per-connection heap buffers.
+    ///
+    /// Idle links hold zero blocks. Drive the link through the pooled methods
+    /// on [`ByteLink`] and call [`ByteLink::release_pooled`] before dropping
+    /// it.
+    pub fn pooled(mut info: ConnInfo, limits: LinkLimits) -> TcpLink {
+        info.transport = Transport::Tcp;
+        let limits = limits.usable();
+        TcpLink {
+            info,
+            limits,
+            hard_recv: limits.hard_recv(),
+            sig: Signals::new(),
+            recv: Queue::Pooled(BlockChain::new()),
+            send: Queue::Pooled(BlockChain::new()),
+            recv_eof: false,
+            send_fin: false,
+            closed: false,
+            pool_write_blocked: false,
         }
     }
 
     fn shut(&mut self, reason: CloseReason) {
         if !self.closed {
             self.closed = true;
+            self.pool_write_blocked = false;
             self.sig.close(reason);
         }
     }
@@ -85,8 +139,15 @@ impl ByteLink for TcpLink {
             self.fail(OVERRUN);
             return;
         }
-        self.recv.push(data);
-        self.sig.data_ready();
+        match &mut self.recv {
+            Queue::Heap(recv) => {
+                recv.push(data);
+                self.sig.data_ready();
+            }
+            Queue::Pooled(_) => {
+                debug_assert!(false, "pooled TcpLink fed without a BlockPool");
+            }
+        }
     }
 
     fn feed_eof(&mut self) {
@@ -98,13 +159,22 @@ impl ByteLink for TcpLink {
     }
 
     fn fail(&mut self, reason: &str) {
-        self.send.clear();
+        match &mut self.send {
+            Queue::Heap(send) => send.clear(),
+            Queue::Pooled(_) => {
+                debug_assert!(false, "pooled TcpLink failed without a BlockPool");
+            }
+        }
         self.shut(CloseReason::Failed(reason.to_string()));
     }
 
     fn take_output(&mut self, out: &mut Vec<u8>, max: usize) -> usize {
-        let n = self.send.pop_to_vec(out, max);
-        if n > 0 && !self.closed && self.send.len() <= self.limits.send / 2 {
+        let Queue::Heap(send) = &mut self.send else {
+            debug_assert!(false, "pooled TcpLink take_output without a BlockPool");
+            return 0;
+        };
+        let n = send.pop_to_vec(out, max);
+        if n > 0 && !self.closed && send.len() <= self.limits.send / 2 {
             self.sig.room();
         }
         n
@@ -128,6 +198,222 @@ impl ByteLink for TcpLink {
 
     fn wants_write_shutdown(&self) -> bool {
         self.send_fin && self.send.is_empty()
+    }
+
+    fn is_pooled(&self) -> bool {
+        self.recv.is_pooled()
+    }
+
+    fn recv_tail_room(&self, pool: &BlockPool) -> usize {
+        if self.closed || self.recv_eof {
+            return 0;
+        }
+        match &self.recv {
+            Queue::Pooled(recv) => recv.tail_room(pool),
+            Queue::Heap(_) => 0,
+        }
+    }
+
+    fn recv_spare<'a>(&self, pool: &'a mut BlockPool) -> Option<&'a mut [u8]> {
+        if self.closed || self.recv_eof {
+            return None;
+        }
+        match &self.recv {
+            Queue::Pooled(recv) => recv.tail_spare(pool),
+            Queue::Heap(_) => None,
+        }
+    }
+
+    fn commit_recv(&mut self, n: usize, _now: Nanos, pool: &mut BlockPool) {
+        if self.closed || self.recv_eof || n == 0 {
+            return;
+        }
+        if self.recv.len().saturating_add(n) > self.hard_recv {
+            self.fail_pooled(OVERRUN, pool);
+            return;
+        }
+        if let Queue::Pooled(recv) = &mut self.recv {
+            recv.commit_tail(n, pool);
+            self.sig.data_ready();
+        }
+    }
+
+    fn push_recv_block(&mut self, block: BlockId, len: usize, _now: Nanos, pool: &mut BlockPool) {
+        if self.closed || self.recv_eof || len == 0 {
+            pool.release(block);
+            return;
+        }
+        if self.recv.len().saturating_add(len) > self.hard_recv {
+            pool.release(block);
+            self.fail_pooled(OVERRUN, pool);
+            return;
+        }
+        if let Queue::Pooled(recv) = &mut self.recv {
+            recv.push_block(block, len, pool);
+            self.sig.data_ready();
+        } else {
+            pool.release(block);
+        }
+    }
+
+    fn feed_pooled(&mut self, data: &[u8], now: Nanos, pool: &mut BlockPool) -> usize {
+        if !self.recv.is_pooled() {
+            self.feed(data, now);
+            return data.len();
+        }
+        if self.closed || self.recv_eof || data.is_empty() {
+            return 0;
+        }
+        if self.recv.len().saturating_add(data.len()) > self.hard_recv {
+            self.fail_pooled(OVERRUN, pool);
+            return 0;
+        }
+        let Queue::Pooled(recv) = &mut self.recv else {
+            unreachable!()
+        };
+        let n = recv.push_from(data, pool);
+        if n > 0 {
+            self.sig.data_ready();
+        }
+        n
+    }
+
+    fn read_pooled(
+        &mut self,
+        stream: StreamId,
+        buf: &mut [u8],
+        pool: &mut BlockPool,
+    ) -> Result<Read, StreamError> {
+        if stream != StreamId::SINGLE {
+            return Err(StreamError::Unknown);
+        }
+        if !self.recv.is_empty() && !buf.is_empty() {
+            let n = match &mut self.recv {
+                Queue::Heap(recv) => recv.pop_into(buf),
+                Queue::Pooled(recv) => recv.pop_into(buf, pool),
+            };
+            return Ok(Read::Data(n));
+        }
+        if self.recv.is_empty() && self.recv_eof {
+            return Ok(Read::End);
+        }
+        if self.closed {
+            return Err(StreamError::Closed);
+        }
+        self.sig.read_blocked();
+        Ok(Read::Blocked)
+    }
+
+    fn write_pooled(
+        &mut self,
+        stream: StreamId,
+        data: &[u8],
+        pool: &mut BlockPool,
+    ) -> Result<usize, StreamError> {
+        if self.closed {
+            return Err(StreamError::Closed);
+        }
+        if stream != StreamId::SINGLE {
+            return Err(StreamError::Unknown);
+        }
+        if self.send_fin {
+            return Err(StreamError::Finished);
+        }
+        let room = self.limits.send.saturating_sub(self.send.len());
+        let want = room.min(data.len());
+        let n = match &mut self.send {
+            Queue::Heap(send) => {
+                send.push(&data[..want]);
+                want
+            }
+            Queue::Pooled(send) => send.push_from(&data[..want], pool),
+        };
+        if n < data.len() {
+            self.sig.write_short();
+            if n < want {
+                self.pool_write_blocked = true;
+            }
+        }
+        Ok(n)
+    }
+
+    fn can_write_stream(&self) -> bool {
+        !self.closed && !self.send_fin
+    }
+
+    fn peek_output_pooled<'a>(&self, pool: &'a BlockPool) -> &'a [u8] {
+        match &self.send {
+            Queue::Pooled(send) => send.front(pool),
+            Queue::Heap(_) => &[],
+        }
+    }
+
+    fn advance_output_pooled(&mut self, n: usize, pool: &mut BlockPool) {
+        let Queue::Pooled(send) = &mut self.send else {
+            return;
+        };
+        let take = n.min(send.len());
+        send.consume(take, pool);
+        if take > 0 && !self.closed {
+            if self.pool_write_blocked {
+                if send.len() < self.limits.send && (pool.has_free() || send.tail_room(pool) > 0) {
+                    self.pool_write_blocked = false;
+                    self.sig.room();
+                }
+            } else if send.len() <= self.limits.send / 2 {
+                self.sig.room();
+            }
+        }
+    }
+
+    fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
+        let Queue::Heap(send) = &mut self.send else {
+            return 0;
+        };
+        let n = send.pop_into(dst);
+        if n > 0 && !self.closed && send.len() <= self.limits.send / 2 {
+            self.sig.room();
+        }
+        n
+    }
+
+    fn pool_write_blocked(&self) -> bool {
+        self.pool_write_blocked
+    }
+
+    fn notify_pool_writable(&mut self) {
+        if self.pool_write_blocked {
+            self.pool_write_blocked = false;
+            if !self.closed && self.send.len() < self.limits.send {
+                self.sig.room();
+            }
+        }
+    }
+
+    fn fail_pooled(&mut self, reason: &str, pool: &mut BlockPool) {
+        match &mut self.send {
+            Queue::Heap(send) => send.clear(),
+            Queue::Pooled(send) => send.clear(pool),
+        }
+        self.shut(CloseReason::Failed(reason.to_string()));
+    }
+
+    fn release_pooled(&mut self, pool: &mut BlockPool) {
+        if let Queue::Pooled(recv) = &mut self.recv {
+            recv.clear(pool);
+        }
+        if let Queue::Pooled(send) = &mut self.send {
+            send.clear(pool);
+        }
+        self.pool_write_blocked = false;
+    }
+
+    fn unpooled_buffered(&mut self) -> usize {
+        if self.recv.is_pooled() {
+            0
+        } else {
+            self.buffered()
+        }
     }
 }
 
@@ -160,7 +446,13 @@ impl Connection for TcpLink {
             return Err(StreamError::Unknown);
         }
         if !self.recv.is_empty() && !buf.is_empty() {
-            return Ok(Read::Data(self.recv.pop_into(buf)));
+            return match &mut self.recv {
+                Queue::Heap(recv) => Ok(Read::Data(recv.pop_into(buf))),
+                Queue::Pooled(_) => {
+                    debug_assert!(false, "pooled TcpLink read without a BlockPool");
+                    Ok(Read::Blocked)
+                }
+            };
         }
         if self.recv.is_empty() && self.recv_eof {
             return Ok(Read::End);
@@ -182,9 +474,13 @@ impl Connection for TcpLink {
         if self.send_fin {
             return Err(StreamError::Finished);
         }
-        let room = self.limits.send.saturating_sub(self.send.len());
+        let Queue::Heap(send) = &mut self.send else {
+            debug_assert!(false, "pooled TcpLink write without a BlockPool");
+            return Ok(0);
+        };
+        let room = self.limits.send.saturating_sub(send.len());
         let n = room.min(data.len());
-        self.send.push(&data[..n]);
+        send.push(&data[..n]);
         if n < data.len() {
             self.sig.write_short();
         }
@@ -463,5 +759,109 @@ mod tests {
         assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(3)));
         assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(1)));
         assert_eq!(l.buffered(), 0);
+    }
+
+    #[test]
+    fn queue_enum_adds_no_size_over_byte_queue() {
+        assert_eq!(
+            std::mem::size_of::<Queue>(),
+            std::mem::size_of::<ByteQueue>()
+        );
+    }
+
+    #[test]
+    fn pooled_link_borrows_and_returns_blocks_across_recv_and_send() {
+        use crate::pool::BLOCK_SIZE;
+
+        let mut pool = BlockPool::with_blocks(2);
+        let mut l = TcpLink::pooled(ConnInfo::memory(9), LinkLimits::default());
+        assert!(l.is_pooled());
+        assert_eq!(pool.in_use(), 0);
+        assert_eq!(l.unpooled_buffered(), 0);
+
+        let block = pool.acquire().unwrap();
+        pool.block_mut(block)[..5].copy_from_slice(b"hello");
+        l.push_recv_block(block, 5, 0, &mut pool);
+        assert_eq!(pool.in_use(), 1);
+        assert_eq!(l.buffered(), 5);
+        assert_eq!(l.unpooled_buffered(), 0);
+        assert_eq!(events(&mut l), vec![READABLE]);
+
+        let spare = l.recv_spare(&mut pool).unwrap();
+        spare[..6].copy_from_slice(b" world");
+        l.commit_recv(6, 0, &mut pool);
+        assert_eq!(pool.in_use(), 1);
+        assert_eq!(l.buffered(), 11);
+
+        let mut buf = [0u8; 32];
+        assert_eq!(
+            l.read_pooled(StreamId::SINGLE, &mut buf, &mut pool),
+            Ok(Read::Data(11))
+        );
+        assert_eq!(&buf[..11], b"hello world");
+        assert_eq!(pool.in_use(), 0);
+
+        // Filling past the 2-block pool cuts writes short and sets pool_write_blocked.
+        let big = vec![0xab; 3 * BLOCK_SIZE];
+        assert_eq!(
+            l.write_pooled(StreamId::SINGLE, &big, &mut pool),
+            Ok(2 * BLOCK_SIZE)
+        );
+        assert!(l.pool_write_blocked());
+        assert_eq!(pool.in_use(), 2);
+        assert!(events(&mut l).is_empty());
+
+        // Partial drain within block 0 does not yet free a block or emit Writable.
+        assert_eq!(l.peek_output_pooled(&pool).len(), BLOCK_SIZE);
+        l.advance_output_pooled(1024, &mut pool);
+        assert_eq!(pool.in_use(), 2);
+        assert!(l.pool_write_blocked());
+        assert!(events(&mut l).is_empty());
+
+        // Finishing block 0 frees it and wakes the writer.
+        l.advance_output_pooled(BLOCK_SIZE - 1024, &mut pool);
+        assert_eq!(pool.in_use(), 1);
+        assert!(!l.pool_write_blocked());
+        assert_eq!(events(&mut l), vec![WRITABLE]);
+
+        // Failing releases outbound blocks immediately while keeping unread recv.
+        assert_eq!(l.feed_pooled(b"tail", 0, &mut pool), 4);
+        assert_eq!(pool.in_use(), 2);
+        l.fail_pooled("broken", &mut pool);
+        assert_eq!(pool.in_use(), 1);
+        assert!(!l.has_output());
+        l.release_pooled(&mut pool);
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn pooled_link_wakes_writer_when_another_link_returns_a_block() {
+        use crate::pool::BLOCK_SIZE;
+
+        let mut pool = BlockPool::with_blocks(1);
+        let mut a = TcpLink::pooled(ConnInfo::memory(1), LinkLimits::default());
+        let mut b = TcpLink::pooled(ConnInfo::memory(2), LinkLimits::default());
+
+        assert_eq!(
+            a.write_pooled(StreamId::SINGLE, &vec![1u8; BLOCK_SIZE], &mut pool),
+            Ok(BLOCK_SIZE)
+        );
+        assert_eq!(pool.free(), 0);
+
+        // Link b cannot acquire a block yet.
+        assert_eq!(b.write_pooled(StreamId::SINGLE, b"reply", &mut pool), Ok(0));
+        assert!(b.pool_write_blocked());
+        assert!(events(&mut b).is_empty());
+
+        // Link a drains, returning the single block; notifying b emits Writable.
+        a.advance_output_pooled(BLOCK_SIZE, &mut pool);
+        assert_eq!(pool.free(), 1);
+        b.notify_pool_writable();
+        assert!(!b.pool_write_blocked());
+        assert_eq!(events(&mut b), vec![WRITABLE]);
+        assert_eq!(b.write_pooled(StreamId::SINGLE, b"reply", &mut pool), Ok(5));
+        assert_eq!(b.peek_output_pooled(&pool), b"reply");
+        b.advance_output_pooled(5, &mut pool);
+        assert_eq!(pool.in_use(), 0);
     }
 }
