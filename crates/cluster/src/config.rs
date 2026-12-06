@@ -172,9 +172,13 @@ impl Config {
     /// The most batches a replica keeps in its log for a peer that is
     /// catching up from it: `catch_up_room` if it is set, otherwise three
     /// quarters of `max_batches` less `pipeline`. A room that cannot hold
-    /// four fetch windows keeps nothing: a peer that fetches a window at a
-    /// time would find what it asks for released before it could use it,
-    /// and the log is better released at once.
+    /// four fetch windows is 0, and keeps nothing for a peer that asks for
+    /// headers and batches: one that fetches a window at a time would find
+    /// what it asks for released before it could use it, and the log is
+    /// better released at once. A peer that asks for a snapshot still has
+    /// the log kept for it, what it asks for next included, for an election
+    /// timeout after it last asked, while the log has room for a pipeline
+    /// beside what it holds.
     pub fn catch_up_room_in_force(&self) -> usize {
         let room = match self.catch_up_room {
             Some(n) => n,
