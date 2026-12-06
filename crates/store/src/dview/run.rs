@@ -1499,43 +1499,17 @@ impl RunReader {
     /// Returns a streaming iterator over entries whose keys fall within
     /// `(from, to)`, reading at most one index block and one data block at a time.
     pub fn range(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> RunIter<'_> {
-        let empty = match from {
-            Bound::Included(k) => k > self.top.last_key(),
-            Bound::Excluded(k) => k >= self.top.last_key(),
-            Bound::Unbounded => false,
-        } || match to {
-            Bound::Included(k) => k < self.top.first_key(),
-            Bound::Excluded(k) => k <= self.top.first_key(),
-            Bound::Unbounded => false,
-        } || match (from, to) {
-            (Bound::Included(a), Bound::Included(b)) => a > b,
-            (Bound::Included(a), Bound::Excluded(b))
-            | (Bound::Excluded(a), Bound::Included(b))
-            | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
-            _ => false,
-        };
         RunIter {
             reader: self,
-            start: match from {
-                Bound::Unbounded => StartBound::None,
-                Bound::Included(k) => StartBound::Included(k.to_vec()),
-                Bound::Excluded(k) => StartBound::Excluded(k.to_vec()),
-            },
-            end: match to {
-                Bound::Unbounded => EndBound::None,
-                Bound::Included(k) => EndBound::Included(k.to_vec()),
-                Bound::Excluded(k) => EndBound::Excluded(k.to_vec()),
-            },
-            top_idx: 0,
-            index_block: None,
-            index_entry_idx: 0,
-            data_block: None,
-            data_entry_idx: 0,
-            prev_block_last_key: None,
-            expected_next_data_unit: None,
-            started: false,
-            done: empty,
+            core: RunIterCore::new(self, from, to),
         }
+    }
+
+    /// Consumes this reader and returns an owned block-at-a-time iterator over
+    /// entries whose keys fall within `(from, to)`.
+    pub(crate) fn into_range(self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> OwnedRunIter {
+        let core = RunIterCore::new(&self, from, to);
+        OwnedRunIter { reader: self, core }
     }
 
     /// Reads and validates every block in the run (all index blocks, filter
@@ -1708,6 +1682,16 @@ enum EndBound {
 /// Lending block-at-a-time iterator over a [`RunReader`].
 pub struct RunIter<'a> {
     reader: &'a RunReader,
+    core: RunIterCore,
+}
+
+/// Owned lending block-at-a-time iterator holding its own [`RunReader`].
+pub(crate) struct OwnedRunIter {
+    reader: RunReader,
+    core: RunIterCore,
+}
+
+struct RunIterCore {
     start: StartBound,
     end: EndBound,
     top_idx: usize,
@@ -1728,12 +1712,65 @@ impl RunIter<'_> {
     /// Returns the next `(key, value)` entry, where `value` is `None` for a
     /// delete mark, or `Ok(None)` at the end of the range.
     pub fn next_entry(&mut self) -> Result<Option<RunEntry<'_>>, RunError> {
+        self.core.next_entry(self.reader)
+    }
+}
+
+impl OwnedRunIter {
+    /// Returns the next `(key, value)` entry, where `value` is `None` for a
+    /// delete mark, or `Ok(None)` at the end of the range.
+    pub(crate) fn next_entry(&mut self) -> Result<Option<RunEntry<'_>>, RunError> {
+        self.core.next_entry(&self.reader)
+    }
+}
+
+impl RunIterCore {
+    fn new(reader: &RunReader, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Self {
+        let empty = match from {
+            Bound::Included(k) => k > reader.top.last_key(),
+            Bound::Excluded(k) => k >= reader.top.last_key(),
+            Bound::Unbounded => false,
+        } || match to {
+            Bound::Included(k) => k < reader.top.first_key(),
+            Bound::Excluded(k) => k <= reader.top.first_key(),
+            Bound::Unbounded => false,
+        } || match (from, to) {
+            (Bound::Included(a), Bound::Included(b)) => a > b,
+            (Bound::Included(a), Bound::Excluded(b))
+            | (Bound::Excluded(a), Bound::Included(b))
+            | (Bound::Excluded(a), Bound::Excluded(b)) => a >= b,
+            _ => false,
+        };
+        Self {
+            start: match from {
+                Bound::Unbounded => StartBound::None,
+                Bound::Included(k) => StartBound::Included(k.to_vec()),
+                Bound::Excluded(k) => StartBound::Excluded(k.to_vec()),
+            },
+            end: match to {
+                Bound::Unbounded => EndBound::None,
+                Bound::Included(k) => EndBound::Included(k.to_vec()),
+                Bound::Excluded(k) => EndBound::Excluded(k.to_vec()),
+            },
+            top_idx: 0,
+            index_block: None,
+            index_entry_idx: 0,
+            data_block: None,
+            data_entry_idx: 0,
+            prev_block_last_key: None,
+            expected_next_data_unit: None,
+            started: false,
+            done: empty,
+        }
+    }
+
+    fn next_entry(&mut self, reader: &RunReader) -> Result<Option<RunEntry<'_>>, RunError> {
         if self.done {
             return Ok(None);
         }
         if !self.started {
             self.started = true;
-            if let Err(err) = self.seek_start() {
+            if let Err(err) = self.seek_start(reader) {
                 self.done = true;
                 return Err(err);
             }
@@ -1746,7 +1783,7 @@ impl RunIter<'_> {
             None => true,
         };
         if need_next_block {
-            match self.load_next_data_block() {
+            match self.load_next_data_block(reader) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.done = true;
@@ -1775,35 +1812,31 @@ impl RunIter<'_> {
         Ok(block.entry(idx))
     }
 
-    fn seek_start(&mut self) -> Result<(), RunError> {
+    fn seek_start(&mut self, reader: &RunReader) -> Result<(), RunError> {
         let seek_key = match &self.start {
             StartBound::None => None,
             StartBound::Included(k) | StartBound::Excluded(k) => Some(k.as_slice()),
         };
         let top_idx = match seek_key {
-            Some(k) if k >= self.reader.top.first_key() => self
-                .reader
-                .top
-                .find_index(k)
-                .unwrap_or(self.reader.top.len()),
+            Some(k) if k >= reader.top.first_key() => {
+                reader.top.find_index(k).unwrap_or(reader.top.len())
+            }
             _ => 0,
         };
-        if top_idx >= self.reader.top.len() {
+        if top_idx >= reader.top.len() {
             self.done = true;
             return Ok(());
         }
         self.top_idx = top_idx;
-        let te = self.reader.top.entry(top_idx).expect("valid top index");
-        let index = self
-            .reader
-            .read_index_block(te.index_unit, te.index_units)?;
+        let te = reader.top.entry(top_idx).expect("valid top index");
+        let index = reader.read_index_block(te.index_unit, te.index_units)?;
         let first_ie = index.entry(0).expect("non-empty index block");
         if first_ie.key != te.first_key {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 te.index_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "index block first key does not match top index",
             ));
         }
@@ -1814,15 +1847,15 @@ impl RunIter<'_> {
         let ie = index.entry(entry_idx).expect("valid index entry");
         if top_idx == 0 && first_ie.unit != 1 {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 te.index_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "first data block does not start at unit 1",
             ));
         }
-        let data = self.reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(&index, &data, entry_idx, ie.key, ie.unit)?;
+        let data = reader.read_data_block(ie.unit, ie.units)?;
+        self.check_data_against_index(reader, &index, &data, entry_idx, ie.key, ie.unit)?;
         let mut data_pos = match &self.start {
             StartBound::None => 0,
             StartBound::Included(k) => data.lower_bound(k),
@@ -1846,53 +1879,47 @@ impl RunIter<'_> {
         Ok(())
     }
 
-    fn load_next_data_block(&mut self) -> Result<bool, RunError> {
+    fn load_next_data_block(&mut self, reader: &RunReader) -> Result<bool, RunError> {
         let need_next_index = match &self.index_block {
             Some(idx) => self.index_entry_idx >= idx.len(),
             None => true,
         };
         if need_next_index {
             self.top_idx += 1;
-            if self.top_idx >= self.reader.top.len() {
+            if self.top_idx >= reader.top.len() {
                 if let Some(expected_unit) = self.expected_next_data_unit
-                    && expected_unit != self.reader.data_end_unit
+                    && expected_unit != reader.data_end_unit
                 {
                     return Err(RunError::corrupt_reason(
-                        self.reader.run,
-                        self.reader.header.top_unit,
-                        self.reader.header.first_lsn,
-                        self.reader.header.last_lsn,
+                        reader.run,
+                        reader.header.top_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
                         "data blocks do not cover the run data region",
                     ));
                 }
                 if let Some(prev) = &self.prev_block_last_key
-                    && prev.as_slice() != self.reader.top.last_key()
+                    && prev.as_slice() != reader.top.last_key()
                 {
                     return Err(RunError::corrupt_reason(
-                        self.reader.run,
-                        self.reader.header.top_unit,
-                        self.reader.header.first_lsn,
-                        self.reader.header.last_lsn,
+                        reader.run,
+                        reader.header.top_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
                         "last data block key does not match run last key",
                     ));
                 }
                 return Ok(false);
             }
-            let te = self
-                .reader
-                .top
-                .entry(self.top_idx)
-                .expect("valid top index");
-            let index = self
-                .reader
-                .read_index_block(te.index_unit, te.index_units)?;
+            let te = reader.top.entry(self.top_idx).expect("valid top index");
+            let index = reader.read_index_block(te.index_unit, te.index_units)?;
             let first_ie = index.entry(0).expect("non-empty index block");
             if first_ie.key != te.first_key {
                 return Err(RunError::corrupt_reason(
-                    self.reader.run,
+                    reader.run,
                     te.index_unit,
-                    self.reader.header.first_lsn,
-                    self.reader.header.last_lsn,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
                     "index block first key does not match top index",
                 ));
             }
@@ -1902,32 +1929,28 @@ impl RunIter<'_> {
         let index = self.index_block.as_ref().expect("index block loaded");
         let entry_idx = self.index_entry_idx;
         let ie = index.entry(entry_idx).expect("valid index entry");
-        let te = self
-            .reader
-            .top
-            .entry(self.top_idx)
-            .expect("valid top index");
+        let te = reader.top.entry(self.top_idx).expect("valid top index");
         if let Some(expected_unit) = self.expected_next_data_unit
             && ie.unit != expected_unit
         {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 te.index_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "data blocks are not contiguous from unit 1",
             ));
         }
-        let data = self.reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(index, &data, entry_idx, ie.key, ie.unit)?;
+        let data = reader.read_data_block(ie.unit, ie.units)?;
+        self.check_data_against_index(reader, index, &data, entry_idx, ie.key, ie.unit)?;
         if let Some(prev) = &self.prev_block_last_key
             && prev.as_slice() >= data.first_key()
         {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 ie.unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "data block keys are not strictly ascending across blocks",
             ));
         }
@@ -1936,10 +1959,10 @@ impl RunIter<'_> {
             && prev.as_slice() >= ie.key
         {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 te.index_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "index separator does not exceed prior data block",
             ));
         }
@@ -1952,6 +1975,7 @@ impl RunIter<'_> {
 
     fn check_data_against_index(
         &self,
+        reader: &RunReader,
         index: &IndexBlock,
         data: &DataBlock,
         entry_idx: usize,
@@ -1961,48 +1985,48 @@ impl RunIter<'_> {
         if entry_idx == 0 {
             if data.first_key() != sep {
                 return Err(RunError::corrupt_reason(
-                    self.reader.run,
+                    reader.run,
                     data_unit,
-                    self.reader.header.first_lsn,
-                    self.reader.header.last_lsn,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
                     "data block first key does not match index",
                 ));
             }
         } else if data.first_key() < sep {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 data_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "data block first key precedes index separator",
             ));
         }
         if let Some(next_ie) = index.entry(entry_idx + 1) {
             if data.last_key() >= next_ie.key {
                 return Err(RunError::corrupt_reason(
-                    self.reader.run,
+                    reader.run,
                     data_unit,
-                    self.reader.header.first_lsn,
-                    self.reader.header.last_lsn,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
                     "data block last key reaches next index separator",
                 ));
             }
-        } else if let Some(next_top) = self.reader.top.entry(self.top_idx + 1) {
+        } else if let Some(next_top) = reader.top.entry(self.top_idx + 1) {
             if data.last_key() >= next_top.first_key {
                 return Err(RunError::corrupt_reason(
-                    self.reader.run,
+                    reader.run,
                     data_unit,
-                    self.reader.header.first_lsn,
-                    self.reader.header.last_lsn,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
                     "data block last key reaches next index block",
                 ));
             }
-        } else if data.last_key() != self.reader.top.last_key() {
+        } else if data.last_key() != reader.top.last_key() {
             return Err(RunError::corrupt_reason(
-                self.reader.run,
+                reader.run,
                 data_unit,
-                self.reader.header.first_lsn,
-                self.reader.header.last_lsn,
+                reader.header.first_lsn,
+                reader.header.last_lsn,
                 "last data block key does not match run last key",
             ));
         }
