@@ -86,6 +86,14 @@ estimate with a figure when it is done.
    run over cards that support RDMA (InfiniBand, or RoCE on a lossless
    network), and a replicated write over them reported beside the TCP
    figures of item 3 on the same machines.
+
+   On each card, and on the software device rxe on the same machines, the
+   run also checks what the release of a closed link's room in its
+   completion queue rests on: once the destroy of a queue pair has
+   returned, no completion of that pair is written to the queue. The test
+   `a_destroyed_pairs_queued_completions_hold_off_a_new_pair_on_the_device`
+   in `crates/io/tests/rdma_device.rs` checks it, run with
+   `ZR_RDMA_DEVICE=required`.
 6. **The latency profile and the reply without a system call, on processors
    set aside.** On a machine with processors set aside for the partitions
    and the edges, as "The host" in `docs/TUNING.md` describes: the rows
