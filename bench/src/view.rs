@@ -2015,8 +2015,9 @@ mod tests {
         // asks for more: once written past its end across new segments, and
         // once within its last segment. As the run ends the log is cut back,
         // and an open finds the records it was found with, even with a
-        // segment prepared late, as the log's own thread may, above the
-        // files the cut leaves.
+        // segment made late, as the log's own thread may, where its next one
+        // would go: above every file the writing left, and so above segments
+        // the cut removed.
         let dir =
             std::env::temp_dir().join(format!("zr-bench-view-unit-found-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2073,9 +2074,9 @@ mod tests {
                 assert_eq!(headed, 1, "written past its last segment");
             }
             drop(disk);
+            let top = numbers().last().map_or(0, |(seq, _)| *seq);
             // The run ends.
             drop(remove_left(false));
-            let top = numbers().last().map_or(0, |(seq, _)| *seq);
             fs::write(
                 segments.join(format!("{:010}.seg", top + 1)),
                 vec![0; SMALL_SEGMENT as usize],
