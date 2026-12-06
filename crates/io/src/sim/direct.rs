@@ -127,7 +127,7 @@ impl Disk {
         buf: &mut [u8],
     ) -> io::Result<usize> {
         self.stall();
-        if self.read_fails(id) {
+        if self.read_fails(id, false) {
             return Err(injected("read"));
         }
         self.rot(id, offset, buf.len());

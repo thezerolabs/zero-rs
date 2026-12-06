@@ -704,6 +704,19 @@ impl DirOp {
     }
 }
 
+/// One aimed write failure on a single named file at a given starting offset.
+struct WriteHook {
+    name: String,
+    offset: u64,
+    skip: u32,
+}
+
+/// One aimed read failure on a single named file.
+struct ReadHook {
+    name: String,
+    skip: u32,
+}
+
 #[derive(Default)]
 struct DirState {
     durable: BTreeMap<String, u64>,
@@ -713,11 +726,15 @@ struct DirState {
     fail_syncs: u32,
     /// Writes to the directory's files still to be made to fail.
     fail_writes: u32,
+    /// Aimed write failures keyed by file name and starting offset.
+    fail_writes_of: Vec<WriteHook>,
     /// For each [`Call`], how many in the directory are still to be made to
     /// fail.
     fail_calls: [u32; 5],
     /// Reads of the directory's files still to be made to fail.
     fail_reads: u32,
+    /// Aimed read failures keyed by file name.
+    fail_reads_of: Vec<ReadHook>,
     /// Write-and-syncs of the directory's files still to be made to hang.
     hang_ops: u32,
     /// What was asked of the directory and its files.
@@ -1315,10 +1332,22 @@ impl Disk {
     }
 
     /// Whether the next write to the file `id` fails, decided as for a sync.
-    fn roll_write_failure(&mut self, id: u64) -> bool {
+    fn roll_write_failure(&mut self, id: u64, offset: u64) -> bool {
         self.stats.writes += 1;
         let aimed = self.dir_of(id).is_some_and(|d| {
             d.stats.writes += 1;
+            if let Some(pos) = d
+                .fail_writes_of
+                .iter()
+                .position(|h| h.offset == offset && d.current.get(&h.name) == Some(&id))
+            {
+                if d.fail_writes_of[pos].skip > 0 {
+                    d.fail_writes_of[pos].skip -= 1;
+                } else {
+                    d.fail_writes_of.remove(pos);
+                    return true;
+                }
+            }
             let armed = d.fail_writes > 0;
             d.fail_writes -= u32::from(armed);
             armed
@@ -1470,11 +1499,24 @@ impl Disk {
 
     /// Whether the next read of the file `id` fails: by a failure aimed at
     /// its directory, or by the fault settings.
-    fn read_fails(&mut self, id: u64) -> bool {
+    fn read_fails(&mut self, id: u64, more: bool) -> bool {
         if self.undisturbed > 0 {
             return false;
         }
         let aimed = self.dir_of(id).is_some_and(|d| {
+            if !more
+                && let Some(pos) = d
+                    .fail_reads_of
+                    .iter()
+                    .position(|h| d.current.get(&h.name) == Some(&id))
+            {
+                if d.fail_reads_of[pos].skip > 0 {
+                    d.fail_reads_of[pos].skip -= 1;
+                } else {
+                    d.fail_reads_of.remove(pos);
+                    return true;
+                }
+            }
             let armed = d.fail_reads > 0;
             d.fail_reads -= u32::from(armed);
             armed
@@ -1565,7 +1607,7 @@ impl Disk {
             return Ok(0);
         }
         self.stall();
-        if self.read_fails(id) {
+        if self.read_fails(id, more) {
             return Err(injected("read"));
         }
         let n = self.cut_short(id, there);
@@ -1718,7 +1760,7 @@ impl Disk {
     /// Records a write. It fails if it failed part of the way through, or
     /// if the disk had no room for all of it.
     fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), WriteError> {
-        let fail = self.roll_write_failure(id);
+        let fail = self.roll_write_failure(id, offset);
         // A write of whole blocks at the start of a block, to a file that
         // writes past the cache, goes to the device block by block: the
         // part of it that is taken is a whole number of blocks (DX16013).
@@ -2263,6 +2305,33 @@ impl SimDisk {
             .entry(path.to_string())
             .or_default()
             .fail_reads = n;
+    }
+
+    /// Lets `skip` writes starting at `offset` to the file named `name` in
+    /// `dir` succeed, then fails the next one partway, leaving a random prefix
+    /// as [`Faults::write_fail`] does. Replaces any existing hook for the same
+    /// file and offset.
+    pub fn fail_write_of(&self, dir: &str, name: &str, offset: u64, skip: u32) {
+        let mut d = self.lock();
+        let hooks = &mut d.dirs.entry(dir.to_string()).or_default().fail_writes_of;
+        hooks.retain(|h| !(h.name == name && h.offset == offset));
+        hooks.push(WriteHook {
+            name: name.to_string(),
+            offset,
+            skip,
+        });
+    }
+
+    /// Lets `skip` reads of the file named `name` in `dir` succeed, then fails
+    /// the next one. Replaces any existing hook for the same file.
+    pub fn fail_read_of(&self, dir: &str, name: &str, skip: u32) {
+        let mut d = self.lock();
+        let hooks = &mut d.dirs.entry(dir.to_string()).or_default().fail_reads_of;
+        hooks.retain(|h| h.name != name);
+        hooks.push(ReadHook {
+            name: name.to_string(),
+            skip,
+        });
     }
 
     fn aim(&self, path: &str, call: Call, n: u32) {
@@ -5286,6 +5355,51 @@ mod tests {
         let mut small = [0u8; 16];
         assert_eq!(other.open("b").unwrap().read_at(0, &mut small).unwrap(), 16);
         assert!(f.read_at(0, &mut buf).is_err());
+    }
+
+    #[test]
+    fn fail_write_of_counts_only_writes_to_that_file_and_offset() {
+        let mut partial = 0u32;
+        for seed in 0..32 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut target = dir.create("target").unwrap();
+            let mut other = dir.create("other").unwrap();
+            target.write_at(0, &[0x11; 64]).unwrap();
+            disk.fail_write_of("p", "target", 0, 1);
+            // Writes to another file or another offset do not consume skip.
+            other.write_at(0, &[0x22; 64]).unwrap();
+            target.write_at(4096, &[0x33; 64]).unwrap();
+            // First write to target at offset 0 is skipped (succeeds).
+            target.write_at(0, &[0x44; 64]).unwrap();
+            // Second write to target at offset 0 fails partway.
+            assert!(target.write_at(0, &[0x55; 64]).is_err());
+            let mut buf = [0u8; 64];
+            assert_eq!(target.read_at(0, &mut buf).unwrap(), 64);
+            if buf != [0x44; 64] && buf != [0x55; 64] {
+                partial += 1;
+            }
+            // Hook is one-shot; the following write succeeds.
+            target.write_at(0, &[0x66; 64]).unwrap();
+        }
+        assert!(partial > 0, "no failed write left a partial prefix");
+    }
+
+    #[test]
+    fn fail_read_of_counts_only_reads_of_that_file() {
+        let (disk, _) = disk(9);
+        let dir = disk.dir("p");
+        durable_file(&dir, "target", &[7; 64]);
+        durable_file(&dir, "other", &[9; 64]);
+        let target = dir.open("target").unwrap();
+        let other = dir.open("other").unwrap();
+        disk.fail_read_of("p", "target", 1);
+        let mut buf = [0u8; 64];
+        assert_eq!(other.read_at(0, &mut buf).unwrap(), 64);
+        assert_eq!(target.read_at(0, &mut buf).unwrap(), 64);
+        assert!(target.read_at(0, &mut buf).is_err());
+        assert_eq!(target.read_at(0, &mut buf).unwrap(), 64);
+        assert_eq!(buf, [7; 64]);
     }
 
     #[test]
