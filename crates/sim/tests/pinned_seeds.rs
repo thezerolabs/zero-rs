@@ -133,6 +133,23 @@ fn a_replica_that_releases_its_log_while_it_catches_up_counts_no_anomaly() {
     a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_056_392);
 }
 
+/// The run that found a replica distrusting its own log after crashes its
+/// disk took without fault. An append failed at the sync of its file and
+/// the store stopped; what that sync covered was left in a state only a
+/// crash shows. The machine kept its cache, so the starts after it found
+/// the batch whole, and the replica appended after it. A crash of the
+/// machine then showed the batch lost, its file empty at the front of the
+/// log, its name made durable by a sync of the directory since; a start
+/// that took the file out left a gap the replica cut its whole log at, as
+/// if its disk had lost writes it reported durable. A start now copies the
+/// last batch it finds into a file of its own, synced, before it reports
+/// it, where the disk has room, so that batch is durable before anything is
+/// appended after it.
+#[test]
+fn a_replica_whose_start_finds_an_empty_batch_file_in_the_middle_of_its_log_still_trusts_it() {
+    a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_081_849);
+}
+
 /// The group of `replicas` of a seed of the cluster tests' chaos, as they
 /// build it. By the seed, a crash keeps, loses or tears what was not
 /// synced; one seed in four has a network that loses, repeats and holds
