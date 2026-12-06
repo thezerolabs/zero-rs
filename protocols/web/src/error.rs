@@ -162,7 +162,7 @@ pub fn json_string(out: &mut String, text: &str) {
 mod tests {
     use super::*;
 
-    const CODES: [(RefusalCode, u16, &str); 17] = [
+    const CODES: [(RefusalCode, u16, &str); 18] = [
         (RefusalCode::Overloaded, 503, "overloaded"),
         (RefusalCode::Stopped, 503, "stopped"),
         (RefusalCode::Unauthorized, 401, "unauthorized"),
