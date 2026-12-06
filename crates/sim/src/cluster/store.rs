@@ -20,9 +20,9 @@ pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_o
 use zr_store::segments::{
     self, Part, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
 };
-use zr_wal::LogSecret;
 use zr_wal::batch::decode_batch_header;
 use zr_wal::segments::replica_frame_batch;
+use zr_wal::{LogSecret, SuperblockState};
 
 use super::SIM_CLUSTER;
 
@@ -140,6 +140,12 @@ pub struct ReplicaStore {
     /// Whether the operation last reported was to write a batch over one
     /// that cannot be read.
     over: bool,
+    /// The superblock write currently under way, if any: the state being
+    /// written and whether it writes both copies.
+    sb_writing: Option<(SuperblockState, bool)>,
+    /// The superblock state and generation last reported done by
+    /// [`ReplicaStore::advance`].
+    sb_answered: Option<(SuperblockState, u64)>,
 }
 
 /// What a store began, or answered, that the check of cuts follows
@@ -236,6 +242,8 @@ impl ReplicaStore {
             steps: Vec::new(),
             writing_over: false,
             over: false,
+            sb_writing: None,
+            sb_answered: None,
         };
         Ok((store, boot, stats))
     }
@@ -313,6 +321,34 @@ impl ReplicaStore {
         self.over
     }
 
+    /// The generation of the superblock state held durable.
+    pub fn superblock_generation(&self) -> u64 {
+        match &self.inner {
+            Inner::Batches { store, .. } => store.superblock_generation(),
+            Inner::Segments { store, .. } => store.superblock_generation(),
+        }
+    }
+
+    /// The superblock state held durable.
+    pub fn superblock_state(&self) -> &SuperblockState {
+        match &self.inner {
+            Inner::Batches { store, .. } => store.superblock_state(),
+            Inner::Segments { store, .. } => store.superblock_state(),
+        }
+    }
+
+    /// Whether a superblock write is currently under way, and if so whether
+    /// it writes both copies (`true`) or only the commit point (`false`).
+    pub fn superblock_in_flight(&self) -> Option<bool> {
+        self.sb_writing.map(|(_, two_copy)| two_copy)
+    }
+
+    /// Takes the superblock state and generation of the write last reported
+    /// done by [`ReplicaStore::advance`], if any.
+    pub(crate) fn take_sb_answered(&mut self) -> Option<(SuperblockState, u64)> {
+        self.sb_answered.take()
+    }
+
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done, once the calls of
     /// its last step have taken the time they stalled for; the next
@@ -350,6 +386,10 @@ impl ReplicaStore {
         }
         self.due = None;
         self.over = std::mem::take(&mut self.writing_over);
+        self.sb_answered = match (self.sb_writing.take(), &done) {
+            (Some((state, _)), DiskDone::Done) => Some((state, self.superblock_generation())),
+            _ => None,
+        };
         if let Some(after) = self.cutting.take() {
             match (&done, &self.inner) {
                 (DiskDone::Done, _) => self.steps.push(Step::Cut { after }),
@@ -390,6 +430,21 @@ impl ReplicaStore {
             return;
         };
         self.writing_over = matches!(op, DiskOp::Overwrite { .. });
+        self.sb_writing = match &op {
+            DiskOp::Superblock(next) => {
+                let cur = self.superblock_state();
+                let relied_eq = next.cluster_id == cur.cluster_id
+                    && next.partition == cur.partition
+                    && next.view == cur.view
+                    && next.voted_view == cur.voted_view
+                    && next.base == cur.base
+                    && next.base_chain_hash == cur.base_chain_hash
+                    && next.recovering == cur.recovering;
+                let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
+                Some((*next, two_copy))
+            }
+            _ => None,
+        };
         match &op {
             DiskOp::Append { first, frame }
             | DiskOp::Replace { first, frame }
@@ -672,7 +727,7 @@ mod tests {
     use super::*;
     use zr_core::{Lsn, Records};
     use zr_io::SimClock;
-    use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, SuperblockState, encode_batch};
+    use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, encode_batch};
 
     /// The tests below are of the batch store's files.
     const STORE: LogStore = LogStore::Batches;

@@ -36,9 +36,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::soak_seeds;
-use zero_rs_sim::{CLUSTER_META_DIR, ClusterConfig, ClusterWorld, NetFaults};
+use zero_rs_sim::{CLUSTER_META_DIR, ClusterConfig, ClusterRule, ClusterWorld, NetFaults};
 use zr_core::{Lsn, Nanos};
-use zr_io::{Dir, Faults, File, IoBuf, Pending};
+use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending};
 use zr_wal::Superblock;
 
 const MS: Nanos = 1_000_000;
@@ -109,6 +109,14 @@ impl Dir for Unsynced {
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
     }
 
     fn write_unit(&self) -> usize {
@@ -332,5 +340,206 @@ fn a_power_cut_with_every_superblock_write_on_its_way_costs_no_superblock_and_th
         unsettled,
         more_than_f,
         "every replica on its way",
+    );
+}
+
+#[test]
+fn a_power_cut_with_a_vote_between_its_two_copies_on_every_replica_costs_no_superblock_and_the_group_settles()
+ {
+    let seeds = soak_seeds(FIRST_SEED, SEEDS);
+    let n = usize::from(REPLICAS);
+    let f = (n - 1) / 2;
+    let mut lost = Vec::new();
+    let mut unsettled = 0;
+    let mut more_than_f = 0;
+    let mut cuts = 0;
+    // The three boundaries of a six-step two-copy write (mark, write first,
+    // sync first, write second, sync second, unmark): after the first write,
+    // after the first sync (between the two copies), and after the second write.
+    for steps in [2usize, 3, 4] {
+        for &seed in &seeds {
+            cuts += 1;
+            let mut world = loaded(seed);
+            for i in 0..n {
+                let meta = world.disk(i).dir(CLUSTER_META_DIR);
+                let mut sb = Superblock::open(meta).unwrap_or_else(|e| {
+                    panic!("seed {seed}, steps {steps}, replica {i}: open failed: {e}")
+                });
+                let mut vote = *sb.state();
+                vote.voted_view += 1;
+                sb.begin_write(&vote, None).unwrap();
+                for step in 0..steps {
+                    assert_eq!(
+                        sb.write_step().unwrap(),
+                        None,
+                        "seed {seed}, steps {steps}, replica {i}: vote finished at step {step}"
+                    );
+                }
+            }
+            for i in 0..n {
+                world.crash(i);
+            }
+            let after = start_again(world);
+            if after.distrusting.is_empty() && after.broken.is_none() {
+                continue;
+            }
+            unsettled += usize::from(after.broken.is_some());
+            more_than_f += usize::from(after.distrusting.len() > f);
+            lost.push(format!("steps {steps}, {}", lost_line(seed, &after)));
+        }
+    }
+    none_lost(
+        &lost,
+        cuts,
+        unsettled,
+        more_than_f,
+        "every replica's vote between its copies",
+    );
+}
+
+fn check_no_superblock_rule_broken(world: &mut ClusterWorld, seed: u64, what: &str) {
+    assert_eq!(
+        world.report().untrusted,
+        0,
+        "seed {seed} ({what}): a replica distrusted its superblock after a power cut"
+    );
+    if let Err(failure) = world.check() {
+        assert!(
+            !failure.breaks(ClusterRule::NoOlderVote)
+                && !failure.breaks(ClusterRule::SuperblockKept),
+            "seed {seed} ({what}): {failure}"
+        );
+    }
+}
+
+fn block_tear_world(seed: u64) -> ClusterWorld {
+    let mut cfg = ClusterConfig::new(seed, REPLICAS);
+    cfg.net = NetFaults::none();
+    cfg.snapshot_every = u64::MAX;
+    cfg.disk = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (1, 1),
+        crash_tear_block: (1, 1),
+        ..Faults::default()
+    };
+    let mut world = ClusterWorld::new(cfg);
+    if let Err(v) = world.settle(SETTLE) {
+        panic!("seed {seed}: a new group did not settle: {v}");
+    }
+    world
+}
+
+#[test]
+fn a_power_cut_under_load_that_finds_superblock_writes_on_their_way_on_more_than_f_replicas_costs_no_replica_its_superblock()
+ {
+    const WANT: usize = 8;
+    const FINE: Nanos = 20_000;
+    let n = usize::from(REPLICAS);
+    let f = (n - 1) / 2;
+    let mut commit_cuts = 0usize;
+    let mut pair_cuts = 0usize;
+
+    // Commit-only superblock writes caught naturally between write and sync.
+    for seed in 7_400..7_600 {
+        if commit_cuts >= WANT {
+            break;
+        }
+        let mut world = block_tear_world(seed);
+        world.advance(QUIET);
+        let base: Vec<(u64, u64)> = (0..n)
+            .map(|i| {
+                let s = world.disk(i).stats_in(CLUSTER_META_DIR);
+                (s.writes, s.syncs)
+            })
+            .collect();
+        let p = world.primary().expect("settled group has a primary");
+        let mut hit = false;
+        'load: for batch in 0..48 {
+            let _ = world.write(p);
+            if batch < 14 {
+                world.advance(MS);
+                continue;
+            }
+            for _ in 0..50 {
+                world.advance(FINE);
+                let pending = (0..n)
+                    .filter(|&i| {
+                        let s = world.disk(i).stats_in(CLUSTER_META_DIR);
+                        world.superblock_in_flight(i) == Some(false)
+                            && s.writes - base[i].0 > s.syncs - base[i].1
+                    })
+                    .count();
+                if pending > f {
+                    hit = true;
+                    break 'load;
+                }
+            }
+        }
+        if !hit {
+            continue;
+        }
+        for i in 0..n {
+            world.crash(i);
+        }
+        for i in 0..n {
+            world.restart(i);
+        }
+        check_no_superblock_rule_broken(&mut world, seed, "commit-only in flight");
+        commit_cuts += 1;
+    }
+
+    // Two-copy vote/view superblock writes caught naturally in flight on > f replicas.
+    for seed in 7_600..7_800 {
+        if pair_cuts >= WANT {
+            break;
+        }
+        let mut world = block_tear_world(seed);
+        let p = world.primary().expect("settled group has a primary");
+        for _ in 0..4 {
+            let _ = world.write(p);
+            world.advance(MS);
+        }
+        world.advance(QUIET);
+        // Restarting the primary raises the view and broadcasts StartViewChange
+        // to both backups at once, putting their two-copy writes in flight together.
+        world.crash(p);
+        world.restart(p);
+        let before: Vec<u64> = (0..n)
+            .map(|i| world.disk(i).stats_in(CLUSTER_META_DIR).writes)
+            .collect();
+        let mut hit = false;
+        for _ in 0..2_500 {
+            world.advance(FINE);
+            let pending = (0..n)
+                .filter(|&i| {
+                    world.superblock_in_flight(i) == Some(true)
+                        && world.disk(i).stats_in(CLUSTER_META_DIR).writes > before[i]
+                })
+                .count();
+            if pending > f {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            continue;
+        }
+        for i in 0..n {
+            world.crash(i);
+        }
+        for i in 0..n {
+            world.restart(i);
+        }
+        check_no_superblock_rule_broken(&mut world, seed, "two-copy in flight");
+        pair_cuts += 1;
+    }
+
+    assert!(
+        commit_cuts >= WANT,
+        "only {commit_cuts} cuts caught commit-only superblock writes on more than {f} replicas"
+    );
+    assert!(
+        pair_cuts >= WANT,
+        "only {pair_cuts} cuts caught two-copy superblock writes on more than {f} replicas"
     );
 }

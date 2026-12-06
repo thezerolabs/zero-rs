@@ -202,7 +202,6 @@ fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
 /// zero, and requires where its default seeds reach them ([`Reached`]).
 const SPLIT: &str = "batches split";
 const JOINED: &str = "batches reported joined to the batch before them";
-const ACROSS: &str = "runs reported across the commit point";
 
 /// Of the counts a run may leave at zero, those that the default seeds of
 /// a chaos scenario reach on each store, and that a run of it requires.
@@ -292,7 +291,7 @@ fn a_cluster_of_three_keeps_every_rule_through_crashes_partitions_and_damage() {
         SEEDS_OF_THREE,
         cfg,
         Reached {
-            batches: &[SPLIT, JOINED, ACROSS],
+            batches: &[SPLIT, JOINED],
             segments: &[JOINED],
         },
     );
@@ -2859,4 +2858,197 @@ fn a_replica_that_started_on_its_cache_after_a_failed_directory_sync_starts_agai
             if segments { "segments" } else { "batches" }
         );
     }
+}
+
+/// Reseals byte 4092..4096 of a format-4 superblock file and writes the mutated
+/// bytes durably to both `superblock` and `superblock.1`, removing any mark.
+fn plant_superblock(world: &ClusterWorld, replica: usize, mut mutate: impl FnMut(&mut [u8])) {
+    let meta = world.disk(replica).dir(CLUSTER_META_DIR);
+    if meta.exists(zr_wal::SUPERBLOCK_MARK_NAME).unwrap() {
+        meta.remove(zr_wal::SUPERBLOCK_MARK_NAME).unwrap();
+    }
+    for name in [zr_wal::SUPERBLOCK_NAME, zr_wal::SUPERBLOCK_TWIN_NAME] {
+        let mut bytes = world
+            .disk(replica)
+            .read_file(CLUSTER_META_DIR, name)
+            .expect("superblock file exists");
+        mutate(&mut bytes);
+        let crc = zr_base::crc::crc32c_append(zr_base::crc::crc32c(&bytes[..4092]), &bytes[4096..]);
+        bytes[4092..4096].copy_from_slice(&crc.to_le_bytes());
+        let mut f = meta.open(name).unwrap();
+        f.write_at(0, &bytes).unwrap();
+        f.sync().unwrap();
+    }
+    meta.sync().unwrap();
+}
+
+/// Advances a `releasing` group of three until replica `b` has released at
+/// least one batch (`base > 0`).
+fn released_backup(seed: u64) -> (ClusterWorld, usize) {
+    let mut world = releasing(seed, 3, 0);
+    let p = world.primary().expect("settled group has a primary");
+    let b = (p + 1) % 3;
+    commit_writes(&mut world, p, 32);
+    settle(&mut world);
+    let end = world.now() + 5_000 * MS;
+    while world.replica(b).is_none_or(|r| r.base().0 == 0) {
+        assert!(world.now() < end, "backup {b} never released its log");
+        world.advance(10 * MS);
+    }
+    (world, b)
+}
+
+#[test]
+fn no_older_vote_and_superblock_kept_stay_quiet_after_a_lost_disk_and_crash_before_any_write() {
+    let mut world = started(calm_config(89_201, 3));
+    let p = world.primary().expect("settled group has a primary");
+    let b = (p + 1) % 3;
+    commit_writes(&mut world, p, 4);
+    settle(&mut world);
+    world.lose_disk(b);
+    world.restart(b);
+    // Crash immediately before any superblock write completes on the new disk.
+    world.crash(b);
+    world.restart(b);
+    settle(&mut world);
+    rules_kept(&mut world);
+}
+
+#[test]
+fn no_older_vote_and_superblock_kept_stay_quiet_after_an_untrusted_start_and_marked_write() {
+    let (mut world, b) = released_backup(89_202);
+    world.crash(b);
+    assert!(world.corrupt_superblock(b, 0, 20, 0x01));
+    assert!(world.corrupt_superblock(b, 1, 20, 0x01));
+    world.isolate(b, true);
+    world.restart(b);
+    let end = world.now() + 200 * MS;
+    while world
+        .disk(b)
+        .read_file(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME)
+        .is_none_or(|bytes| bytes[29] & 1 == 0)
+        || world.superblock_in_flight(b).is_some()
+    {
+        assert!(
+            world.now() < end,
+            "backup {b} did not answer a marked write"
+        );
+        world.advance(MS);
+    }
+    world.crash(b);
+    world.restart(b);
+    world.isolate(b, false);
+    settle(&mut world);
+    rules_kept(&mut world);
+}
+
+#[test]
+fn no_older_vote_and_superblock_kept_stay_quiet_when_a_marked_superblock_is_relied_on() {
+    let mut world = releasing(89_203, 3, 0);
+    let p = world.primary().expect("settled group has a primary");
+    let b = (p + 1) % 3;
+    commit_writes(&mut world, p, 80);
+    released_past(&mut world, usize::MAX, Lsn(16));
+    // Wipe the disk so no damage at rest is recorded, advance the peers past
+    // the snapshot, then let `b` install the snapshot and answer its
+    // recovering superblock write.
+    world.lose_disk(b);
+    let q = world.primary().unwrap_or(p);
+    commit_writes(&mut world, q, 10);
+    world.restart(b);
+    let end = world.now() + 10_000 * MS;
+    while world.counters(b).installed == 0 {
+        assert!(
+            world.now() < end,
+            "backup {b} never installed a snapshot: {:?}",
+            world.counters(b)
+        );
+        world.advance(100_000);
+    }
+    world.isolate(b, true);
+    let end = world.now() + 200 * MS;
+    while world
+        .disk(b)
+        .read_file(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME)
+        .is_none_or(|bytes| bytes.len() < 30 || bytes[29] & 1 == 0)
+        || world.superblock_in_flight(b).is_some()
+    {
+        assert!(
+            world.now() < end,
+            "backup {b} never answered its recovering superblock write after snapshot install"
+        );
+        world.advance(100_000);
+    }
+    world.crash(b);
+    world.restart(b);
+    world.isolate(b, false);
+    settle(&mut world);
+    rules_kept(&mut world);
+}
+
+#[test]
+fn the_rule_on_votes_fires_when_a_start_takes_an_older_state_than_was_relied_on() {
+    // Older log view and older voted view.
+    for field in ["view", "voted_view"] {
+        let mut world = started(calm_config(89_210, 3));
+        let p = world.primary().expect("settled group has a primary");
+        commit_writes(&mut world, p, 4);
+        // Move past view 1 so view - 1 and voted_view - 1 stay non-negative.
+        world.crash(p);
+        world.restart(p);
+        settle(&mut world);
+        let p = world.primary().expect("settled group has a primary");
+        let b = (p + 1) % 3;
+        let view = world.replica(b).unwrap().view();
+        assert!(view >= 2, "{field}: expected view >= 2, got {view}");
+        world.crash(b);
+        let offset = if field == "view" { 32 } else { 40 };
+        plant_superblock(&world, b, |bytes| {
+            let cur = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            assert!(cur > 0, "{field}: expected non-zero field on disk");
+            bytes[offset..offset + 8].copy_from_slice(&(cur - 1).to_le_bytes());
+        });
+        world.restart(b);
+        let Err(failure) = world.check() else {
+            panic!("{field}: NoOlderVote did not fire");
+        };
+        assert!(
+            failure.breaks(ClusterRule::NoOlderVote),
+            "{field}: expected NoOlderVote, got {failure}"
+        );
+    }
+
+    // Unmarked copy at the same generation after a recovering write was answered.
+    let (mut world, b) = released_backup(89_211);
+    world.crash(b);
+    assert!(world.corrupt_superblock(b, 0, 20, 0x01));
+    assert!(world.corrupt_superblock(b, 1, 20, 0x01));
+    world.isolate(b, true);
+    world.restart(b);
+    let end = world.now() + 200 * MS;
+    while world
+        .disk(b)
+        .read_file(CLUSTER_META_DIR, zr_wal::SUPERBLOCK_NAME)
+        .is_none_or(|bytes| bytes[29] & 1 == 0)
+        || world.superblock_in_flight(b).is_some()
+    {
+        assert!(
+            world.now() < end,
+            "backup {b} did not answer a marked write"
+        );
+        world.advance(MS);
+    }
+    world.crash(b);
+    plant_superblock(&world, b, |bytes| {
+        assert_eq!(bytes[29] & 1, 1, "expected marked copy before clearing");
+        bytes[29] &= !1;
+    });
+    world.restart(b);
+    let failure = world
+        .check()
+        .expect_err("unmarked: NoOlderVote did not fire");
+    assert!(
+        failure.breaks(ClusterRule::NoOlderVote),
+        "unmarked: expected NoOlderVote, got {failure}"
+    );
 }

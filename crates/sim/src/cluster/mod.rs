@@ -510,6 +510,16 @@ impl fmt::Display for ClusterFailure {
 
 impl std::error::Error for ClusterFailure {}
 
+/// The last superblock state answered by a replica's store and its generation,
+/// checked by [`ClusterRule::NoOlderVote`] and [`ClusterRule::SuperblockKept`].
+#[derive(Copy, Clone, Debug)]
+struct ReliedSuperblock {
+    view: u64,
+    voted_view: u64,
+    recovering: bool,
+    generation: u64,
+}
+
 struct Node {
     disk: SimDisk,
     replica: Option<Replica>,
@@ -550,6 +560,12 @@ struct Node {
     files: SnapshotFiles,
     /// Its keeper, while it runs, in a group that serves no application.
     keeper: Option<Keeper>,
+    /// The last superblock state answered by the store since the node was made,
+    /// lost its disk, or started without trusting its superblock.
+    sb_relied: Option<ReliedSuperblock>,
+    /// Whether damage at rest ever struck either superblock file on this disk
+    /// since it was made or last wiped.
+    sb_damaged: bool,
 }
 
 impl Node {
@@ -684,6 +700,8 @@ impl ClusterWorld {
                     starts: 0,
                     files: SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string()),
                     keeper: None,
+                    sb_relied: None,
+                    sb_damaged: false,
                     disk,
                 }
             })
@@ -747,6 +765,16 @@ impl ClusterWorld {
     /// Replica `i`'s disk.
     pub fn disk(&self, i: usize) -> &SimDisk {
         &self.nodes[i].disk
+    }
+
+    /// Whether replica `i`'s store has a superblock write under way, and if so
+    /// whether it writes both copies (`true`) or only the commit point
+    /// (`false`).
+    pub fn superblock_in_flight(&self, i: usize) -> Option<bool> {
+        self.nodes[i]
+            .store
+            .as_ref()
+            .and_then(ReplicaStore::superblock_in_flight)
     }
 
     /// The replica that runs, is not stalled, and is the primary of the
@@ -1009,6 +1037,18 @@ impl ClusterWorld {
         };
         self.mix(0xd15c ^ ((i as u64) << 8));
         self.history.answered(i, done == DiskDone::Failed);
+        if let Some((state, generation)) = self.nodes[i]
+            .store
+            .as_mut()
+            .and_then(ReplicaStore::take_sb_answered)
+        {
+            self.nodes[i].sb_relied = Some(ReliedSuperblock {
+                view: state.view,
+                voted_view: state.voted_view,
+                recovering: state.recovering,
+                generation,
+            });
+        }
         let over = self.nodes[i].store.as_ref().is_some_and(|s| s.wrote_over());
         if over && done == DiskDone::Done {
             self.report.written_over += 1;
@@ -1304,6 +1344,7 @@ impl ClusterWorld {
             }
             Ok((store, mut boot, stats)) => {
                 self.check_cut(i, &boot);
+                self.check_superblock(i, &store, &boot, &stats);
                 match self.cfg.store {
                     LogStore::Batches if self.cfg.runs_as_one => {
                         let found = boot.batches.len();
@@ -1331,13 +1372,16 @@ impl ClusterWorld {
                     Ok(r) => {
                         let s = self.nodes[i].disk.stats();
                         let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
-                        if r.counters().distrusted_logs > 0 && lied == 0 {
-                            self.history.broke(
-                                ClusterRule::TrustedLog,
-                                format!(
-                                    "replica {i} did not trust the log beside its superblock, and its disk lost no write, misplaced none and failed no directory sync"
-                                ),
-                            );
+                        if r.counters().distrusted_logs > 0 {
+                            if lied == 0 {
+                                self.history.broke(
+                                    ClusterRule::TrustedLog,
+                                    format!(
+                                        "replica {i} did not trust the log beside its superblock, and its disk lost no write, misplaced none and failed no directory sync"
+                                    ),
+                                );
+                            }
+                            self.nodes[i].sb_relied = None;
                         }
                         let open = store.opener();
                         self.nodes[i].replica = Some(r);
@@ -1382,6 +1426,84 @@ impl ClusterWorld {
                             ClusterRule::Boot,
                             format!("replica {i} could not start from its disk: {e}"),
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Checks replica `i`'s superblock at a start against the last superblock
+    /// write its store answered ([`ClusterRule::NoOlderVote`] and
+    /// [`ClusterRule::SuperblockKept`]).
+    fn check_superblock(&mut self, i: usize, store: &ReplicaStore, boot: &Boot, stats: &BootStats) {
+        let node = &mut self.nodes[i];
+        let s = node.disk.stats();
+        let meta = node.disk.stats_in(CLUSTER_META_DIR);
+        let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs > 0;
+        let damaged = node.sb_damaged || meta.rotted_bits > 0 || s.lost_dirs > 0;
+        let got_gen = store.superblock_generation();
+        match boot.superblock {
+            None => {
+                // A segment store withholds a whole superblock (generation > 0)
+                // when the log's own end is not shown by its units; the rule
+                // checks only whether the superblock itself stayed trusted.
+                if got_gen == 0
+                    && let Some(relied) = node.sb_relied
+                    && !damaged
+                    && !lied
+                {
+                    self.history.broke(
+                        ClusterRule::SuperblockKept,
+                        format!(
+                            "replica {i} did not trust its superblock after generation {} was \
+                             answered, with no damage at rest and no disk lie",
+                            relied.generation
+                        ),
+                    );
+                }
+                node.sb_relied = None;
+            }
+            Some(_) if stats.untrusted > 0 => {
+                node.sb_relied = None;
+            }
+            Some(sb) => {
+                if let Some(relied) = node.sb_relied.as_mut() {
+                    if !lied {
+                        let newer_recovery =
+                            !relied.recovering && sb.recovering && got_gen > relied.generation;
+                        if !newer_recovery && sb.view < relied.view {
+                            self.history.broke(
+                                ClusterRule::NoOlderVote,
+                                format!(
+                                    "replica {i} opened log view {} at generation {got_gen}, \
+                                     below relied view {} at generation {}",
+                                    sb.view, relied.view, relied.generation
+                                ),
+                            );
+                        }
+                        if !newer_recovery && sb.voted_view < relied.voted_view {
+                            self.history.broke(
+                                ClusterRule::NoOlderVote,
+                                format!(
+                                    "replica {i} opened voted view {} at generation {got_gen}, \
+                                     below relied voted view {} at generation {}",
+                                    sb.voted_view, relied.voted_view, relied.generation
+                                ),
+                            );
+                        }
+                        if relied.recovering && !sb.recovering && got_gen <= relied.generation {
+                            self.history.broke(
+                                ClusterRule::NoOlderVote,
+                                format!(
+                                    "replica {i} opened an unmarked superblock at generation \
+                                     {got_gen} after relying on a recovering one at generation {}",
+                                    relied.generation
+                                ),
+                            );
+                        }
+                    }
+                    if relied.recovering && sb.recovering && got_gen > relied.generation {
+                        relied.generation = got_gen;
                     }
                 }
             }
@@ -1475,6 +1597,8 @@ impl ClusterWorld {
         self.nodes[i].on_disk.clear();
         self.nodes[i].cut_off.clear();
         self.nodes[i].in_doubt.clear();
+        self.nodes[i].sb_relied = None;
+        self.nodes[i].sb_damaged = false;
         if let Some(s) = self.served.as_mut() {
             s.lost_disk(i);
         }
@@ -1755,6 +1879,7 @@ impl ClusterWorld {
         };
         let hit = disk.corrupt(CLUSTER_META_DIR, name, at, mask);
         if hit {
+            self.nodes[i].sb_damaged = true;
             self.report.superblock_damage += 1;
             self.mix(0x5b ^ ((copy * 512 + at) << 8) ^ i as u64);
             self.note(|| {
@@ -2448,9 +2573,10 @@ impl ClusterWorld {
             .chance(plan.damage_superblock.0, plan.damage_superblock.1)
             && let Some(i) = self.pick(&damaged)
         {
-            let offset = self.rng.below(1024);
+            let copy = self.rng.below(2);
+            let at = self.rng.below(4096 + zr_wal::GROUP_AREA_MAX as u64);
             let mask = 1u8 << self.rng.below(8);
-            self.corrupt_superblock(i, offset / 512, offset % 512, mask);
+            self.corrupt_superblock(i, copy, at, mask);
         }
         if self.rng.chance(plan.fail_write.0, plan.fail_write.1)
             && let Some(i) = self.pick(&damaged)

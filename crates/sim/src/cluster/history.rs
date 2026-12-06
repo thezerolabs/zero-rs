@@ -66,6 +66,18 @@ pub enum ClusterRule {
     /// from the next start that succeeds: a batch the cut was to remove
     /// that the start does not find, no later start finds either.
     Cut,
+    /// At every trusted start, a replica's superblock holds a log view and a
+    /// voted view no lower than the last superblock write its store answered,
+    /// and stays marked as recovering while that write was marked unless a
+    /// higher generation was written since; cleared at a lost disk and at an
+    /// untrusted start, and excepted when the disk ever lost or misplaced a
+    /// write or failed a directory sync.
+    NoOlderVote,
+    /// Once a replica's store has answered a superblock write since its last
+    /// lost disk or untrusted start, every later start trusts its superblock
+    /// unless damage at rest struck either superblock file or the disk ever
+    /// lost or misplaced a write or failed a directory sync.
+    SuperblockKept,
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one
     /// engine on one disk, with the group's commit point for durability
