@@ -589,9 +589,9 @@ pub enum EdgeFailure {
     #[default]
     Report,
     /// The whole server stops as [`Server::shutdown`] stops it: every other
-    /// edge stops taking connections, closes each one once it has nothing
-    /// on its way, within [`ServerConfig::shutdown_grace`], and ends. Every
-    /// port then refuses connections. The [`Server`] is still there to be
+    /// edge stops taking connections, tells each one to drain at once, finishes
+    /// requests already read within [`ServerConfig::shutdown_grace`], and ends.
+    /// Every port then refuses connections. The [`Server`] is still there to be
     /// asked, and its health names the edge that died.
     ///
     /// [`Server`]: crate::Server
@@ -773,8 +773,11 @@ pub struct ServerConfig {
     /// on a plain SMTP connection, counted from the STARTTLS.
     pub handshake_timeout: Duration,
     /// How long a closing connection may take to flush what it was sent.
+    /// Defaults to 5 seconds and must not exceed [`ServerConfig::shutdown_grace`].
     pub linger: Duration,
-    /// How long shutdown waits for answers still on their way.
+    /// How long shutdown waits for draining connections to finish answering
+    /// requests already read and flush their output. Defaults to 5 seconds and
+    /// must be at least [`ServerConfig::linger`], checked when the server starts.
     pub shutdown_grace: Duration,
     /// Advertise HTTP/3 with `alt-svc` on HTTP/1.1 and HTTP/2 responses when
     /// there is an HTTP/3 listener.
@@ -977,8 +980,16 @@ impl ServerConfig {
     ///
     /// Whatever the listeners speak, `limits.max_in_flight` and
     /// `limits.max_subscriptions` together may be no more than `u32::MAX`,
-    /// what a connection counts its waiting requests in.
+    /// what a connection counts its waiting requests in, and `shutdown_grace`
+    /// must be at least `linger`.
     pub fn check_limits(&self) -> Result<(), ServerError> {
+        if self.shutdown_grace < self.linger {
+            return Err(ServerError::Config(format!(
+                "shutdown_grace ({:?}) is less than linger ({:?}): a closing connection cannot \
+                 linger past shutdown_grace",
+                self.shutdown_grace, self.linger
+            )));
+        }
         if !self.limits.counts_in_32_bits() {
             return Err(ServerError::Config(format!(
                 "limits.max_in_flight {} and limits.max_subscriptions {} together are more \
@@ -1167,7 +1178,7 @@ impl Default for ServerConfig {
             memory_budget: 1 << 30,
             connection_share: None,
             handshake_timeout: Duration::from_secs(10),
-            linger: Duration::from_secs(10),
+            linger: Duration::from_secs(5),
             shutdown_grace: Duration::from_secs(5),
             advertise_h3: true,
             h1: H1Config::default(),

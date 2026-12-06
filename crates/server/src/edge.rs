@@ -1051,8 +1051,20 @@ impl<A: App> Edge<A> {
         }
     }
 
+    /// Deadline for a connection that has entered its final flush: `linger`
+    /// from `now`, clamped to the shutdown deadline once a drain has begun.
+    fn close_deadline(&self, now: Nanos) -> Nanos {
+        let linger = now.saturating_add(nanos(self.shared.config.linger));
+        match self.draining {
+            Some(grace) => linger.min(grace),
+            None => linger,
+        }
+    }
+
     /// Reads, drives and writes one connection.
     fn serve(&mut self, id: u64, now: Nanos) {
+        let close_at = self.close_deadline(now);
+        let draining = self.draining.is_some();
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
@@ -1188,16 +1200,15 @@ impl<A: App> Edge<A> {
                 if carrier.is_done() && !conn.closing {
                     conn.closing = true;
                     conn.link.close(0, b"");
-                    let linger = nanos(self.shared.config.linger);
-                    conn.hard_deadline = Some(now.saturating_add(linger));
+                    conn.hard_deadline = Some(close_at);
                 }
                 conn.carrier_due = carrier.next_timeout();
             }
             let taken = conn.flush();
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
-            // handshake.
-            if conn.upgrade(self.shared.config.link, now.saturating_add(handshake)) {
+            // handshake. No new TLS handshake is started once draining.
+            if !draining && conn.upgrade(self.shared.config.link, now.saturating_add(handshake)) {
                 if round + 1 == ROUNDS {
                     again = true;
                 }
@@ -1253,7 +1264,7 @@ impl<A: App> Edge<A> {
         let _ = self.poll.registry().deregister(&mut conn.socket);
     }
 
-    /// Stops taking connections and asks the idle ones to close.
+    /// Stops taking connections and lists every open connection to drain.
     fn begin_drain(&mut self, now: Nanos) {
         let grace = nanos(self.shared.config.shutdown_grace);
         // Closing a listener resets the connections still queued on it,
@@ -1293,7 +1304,7 @@ impl<A: App> Edge<A> {
         }
         self.trusted_at = trusted;
         self.recheck_later.clear();
-        let linger = nanos(self.shared.config.linger);
+        let close_at = self.close_deadline(now);
         // What each certificate checked came to, by the roots it was
         // checked against and the chain.
         let mut checked: HashMap<(usize, Vec<CertificateDer<'static>>), bool> = HashMap::new();
@@ -1329,7 +1340,7 @@ impl<A: App> Edge<A> {
                     conn.closing = true;
                     conn.uncharge_buffers();
                     conn.link.close(0, UNTRUSTED);
-                    conn.hard_deadline = Some(now.saturating_add(linger));
+                    conn.hard_deadline = Some(close_at);
                     if !conn.queued {
                         conn.queued = true;
                         self.ready.push(id);
@@ -1375,33 +1386,35 @@ impl<A: App> Edge<A> {
         }
     }
 
-    /// Asks every connection that has nothing on its way to close, and those
-    /// still choosing a protocol. Only those not asked yet are looked at.
+    /// Tells every connection not yet notified that shutdown has begun.
+    /// Carriers with a shutdown step handle their own drain at once, even with
+    /// requests in flight; connections without one are closed once nothing is
+    /// in flight and queued output is flushed.
     fn drain_step(&mut self, now: Nanos) {
+        if self.to_close.is_empty() {
+            return;
+        }
+        self.gateway.set_time(now, self.shared.clock.wall());
         let mut left = std::mem::take(&mut self.to_close);
         left.retain(|&id| !self.ask_to_close(id, now));
         self.to_close = left;
     }
 
-    /// Asks a connection to close if it has nothing on its way. Returns
-    /// whether it needs no more asking: it was asked, or is closing or gone.
+    /// Tells a connection to drain at once. Returns whether it needs no more
+    /// asking: its carrier accepted shutdown, it is already closing, or it is
+    /// gone.
     fn ask_to_close(&mut self, id: u64, now: Nanos) -> bool {
-        let linger = nanos(self.shared.config.linger);
+        let close_at = self.close_deadline(now);
         match self.conns.get_mut(id) {
             None => true,
             Some(Entry::Tcp(conn)) => {
                 if conn.closing {
                     return true;
                 }
-                if conn.state.in_flight() != 0 || !conn.flushed() {
-                    return false;
-                }
-                conn.closing = true;
-                // Its link's bytes are not charged while its carrier works,
-                // here as where it is driven. It is served after this.
+                // A protocol that can announce or drain a shutdown is told at
+                // once, even while requests are in flight or output is pending.
+                // `linger` begins only once the carrier reports `is_done()`.
                 conn.uncharge_buffers();
-                // A protocol that can say it is shutting down says so;
-                // otherwise the connection is closed.
                 let told = match &mut conn.phase {
                     Phase::Running(carrier) => {
                         let mut held = Held {
@@ -1417,14 +1430,27 @@ impl<A: App> Edge<A> {
                         );
                         let after = mark(&self.gateway, &self.web);
                         self.counts.routed(conn.label, before, after);
+                        if told && carrier.is_done() {
+                            conn.closing = true;
+                            conn.link.close(0, b"");
+                            conn.hard_deadline = Some(close_at);
+                        }
                         told
                     }
                     _ => false,
                 };
                 if !told {
+                    if conn.state.in_flight() != 0 || !conn.flushed() {
+                        conn.charge_buffers();
+                        return false;
+                    }
+                    conn.closing = true;
+                    if !matches!(conn.phase, Phase::Running(_)) {
+                        conn.phase = Phase::Closing;
+                    }
                     conn.link.close(0, b"the server is shutting down");
+                    conn.hard_deadline = Some(close_at);
                 }
-                conn.hard_deadline = Some(now.saturating_add(linger));
                 if !conn.queued {
                     conn.queued = true;
                     self.ready.push(id);
@@ -1435,11 +1461,7 @@ impl<A: App> Edge<A> {
                 if q.closing {
                     return true;
                 }
-                if q.state.in_flight() != 0 {
-                    return false;
-                }
-                q.closing = true;
-                if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                let told = if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                     let before = mark(&self.gateway, &self.web);
                     let told = q.carrier.shutdown(
                         conn,
@@ -1448,11 +1470,23 @@ impl<A: App> Edge<A> {
                     );
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::H3), before, after);
-                    if !told {
+                    told
+                } else {
+                    true
+                };
+                if !told {
+                    if q.state.in_flight() != 0 {
+                        return false;
+                    }
+                    if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                         conn.close(0, b"the server is shutting down");
                     }
+                    q.closing = true;
+                    q.hard_deadline = Some(close_at);
+                } else if q.carrier.is_done() {
+                    q.closing = true;
+                    q.hard_deadline = Some(close_at);
                 }
-                q.hard_deadline = Some(now.saturating_add(linger));
                 if !q.queued {
                     q.queued = true;
                     self.qready.push(id);
@@ -1486,12 +1520,15 @@ impl<A: App> Edge<A> {
         }
         for s in 0..self.quic.len() {
             // What is left of the edge's limit is the room this endpoint
-            // has for new clients.
-            let room = self
-                .shared
-                .config
-                .max_connections
-                .saturating_sub(self.held());
+            // has for new clients; once draining, admit no new handshakes.
+            let room = if self.draining.is_some() {
+                0
+            } else {
+                self.shared
+                    .config
+                    .max_connections
+                    .saturating_sub(self.held())
+            };
             let side = &mut self.quic[s];
             let held = side.endpoint.connections();
             side.endpoint.set_max_connections(held.saturating_add(room));
@@ -1618,6 +1655,7 @@ impl<A: App> Edge<A> {
 
     /// Lets an HTTP/3 connection's carrier take what happened to it.
     fn drive_quic(&mut self, id: u64, now: Nanos) {
+        let close_at = self.close_deadline(now);
         let Some(Entry::Quic(q)) = self.conns.get_mut(id) else {
             return;
         };
@@ -1701,6 +1739,10 @@ impl<A: App> Edge<A> {
             return;
         }
         let carrier_due = if q.carrier.is_done() {
+            if !q.closing {
+                q.closing = true;
+                q.hard_deadline = Some(close_at);
+            }
             None
         } else {
             q.carrier.next_timeout()

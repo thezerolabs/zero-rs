@@ -1644,9 +1644,10 @@ impl Server {
             })?
     }
 
-    /// Stops taking connections, closes each one once it has nothing on its
-    /// way, and returns when every edge thread has finished, or once
-    /// [`ServerConfig::shutdown_grace`] has passed.
+    /// Stops taking connections, tells every open connection to drain at once
+    /// so requests already read finish while later ones are refused in each
+    /// protocol's own way, and returns when every edge thread has finished or
+    /// once [`ServerConfig::shutdown_grace`] has passed.
     ///
     /// The runtime keeps running. Shut it down after the server, so the
     /// answers on their way still reach their connections.

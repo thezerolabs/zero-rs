@@ -700,7 +700,10 @@ fn stopping_a_server_waits_on_a_reload_stuck_on_a_file_no_longer_than_its_grace(
     let runtime = runtime();
     let grace = Duration::from_millis(500);
     let server = Server::builder(&runtime)
-        .configure(|config| config.shutdown_grace = grace)
+        .configure(|config| {
+            config.shutdown_grace = grace;
+            config.linger = grace;
+        })
         .listen(Protocol::Https, local())
         .listen_with_admin(Protocol::Http, local())
         .tls(tls)
