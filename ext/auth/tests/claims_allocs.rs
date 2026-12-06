@@ -1,8 +1,10 @@
 //! The new claims cost a token check no allocation: a token with every one
 //! of them, checked against a listener's name and a set of revoked ids,
 //! allocates as often as a token of zero-rs 0.2 does, which is once for the
-//! principal and once for the tenant. The allocator counts for the whole
-//! process, so this binary holds this one test only.
+//! principal and once for the tenant. The allocator counts this test's own
+//! thread alone: the test harness's thread may allocate while the test runs,
+//! once it has started it. The counter is still one for the whole process, so
+//! this binary holds this one test only.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -38,7 +40,7 @@ fn allocations(
     let mut messages: Vec<Message> = (0..ROUNDS)
         .map(|_| Message::query(1, "q", "key", "").with_credential(token.to_string()))
         .collect();
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for message in &mut messages {
         let verdict = auth.check(message, &ctx);
         match (verdict, want) {
