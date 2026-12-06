@@ -30,11 +30,14 @@
 //! the one kept in memory is one.
 
 mod back;
+pub mod block;
 mod config;
+pub mod filter;
 mod journal;
 mod mark;
 mod mem_back;
 mod reader;
+pub mod run;
 mod store;
 mod table;
 mod under_test;
