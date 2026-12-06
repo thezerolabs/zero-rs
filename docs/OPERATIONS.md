@@ -1,0 +1,1383 @@
+# Operations
+
+Runbook and reference for operating a zero-rs node or replication group: every
+health entry, Prometheus metric family, in-process counter, refusal code,
+operator HTTP endpoint, `zr-ctl` command, and recovery procedure.
+
+Related documents: [ARCHITECTURE.md](ARCHITECTURE.md),
+[FORMATS.md](FORMATS.md), [GUARANTEES.md](GUARANTEES.md),
+[TUNING.md](TUNING.md), [WIRE.md](WIRE.md), [RELEASING.md](RELEASING.md), and
+[DECISIONS.md](DECISIONS.md).
+
+Everything on this page describes what the code does. Numeric decision labels
+(`D<nnn>`) refer to [DECISIONS.md](DECISIONS.md).
+
+## Operational surfaces at a glance
+
+| Surface | Where served | Authentication | Blocking behavior |
+|---|---|---|---|
+| `GET /healthz` | Every HTTP, HTTPS, and HTTP/3 listener | None (redacts blob names, worker panic strings, and peer addresses) | Non-blocking; reads last-published runtime and edge health |
+| `GET /metrics` | Only `ServerConfig::metrics_listeners` (none by default; D454) | None by default; bind to a private listener | Non-blocking; reads last-published atomics and snapshots each latency histogram once per scrape |
+| `/admin/*` | Only `ServerConfig::admin_listeners` (none by default) | `ServerConfig::admin_token` (`Authorization: Bearer`) or HTTPS client cert chaining to `admin_roots`; `POST` also requires `x-zr-admin` | Validates on edge, queues async job to `zr-admin`, returns `202 Accepted` at once |
+| `zr-ctl` | Standalone CLI (`zero-rs-client`, features `tls` and `dir` enabled by default) | `--token-file` or `--tls --roots ... --cert ... --key ...` for `/admin/*` | HTTP/1.1 with `--timeout` (default `5 s`), or local filesystem streaming in 64 KiB buffers |
+
+---
+
+## Health entries
+
+`GET /healthz` (and `HEAD /healthz`; other methods return `405` with
+`allow: GET, HEAD`) returns `application/json` with `cache-control: no-store`.
+The top-level `status` value and HTTP status code follow two rules:
+
+- **`ok` (HTTP `200`)**: `Health::is_ok()` and `ServerHealth::is_ok()` are both
+  `true`. Every partition is serving and not stalled, no follower is failing or
+  slow, no blob sweep failed, no blob worker lost its store, the stall watch is
+  running, scrub found no damage, no timer is stuck, no thread left at shutdown
+  still runs, every edge thread is alive, and no UDP socket has persistent read
+  errors. Standing warnings (`storage_not_local`, `peers_refused`,
+  `missing_blobs`, `run_book`, `refused`, `windows`, `unknown_messages`,
+  `unreadable_messages`) leave `status` at `ok`.
+- **`degraded` (HTTP `200`)**: no partition has stopped and no edge thread has
+  died, yet `Health::is_ok()` or `ServerHealth::is_ok()` is `false`. Note that
+  a non-empty `Health::stuck_timers` sets `status` to `degraded` even though
+  the timer list itself is exposed only in-process on `Health`.
+- **`stopped` (HTTP `503`)**: at least one partition is in `stopped` or at
+  least one edge thread is in `dead_edges`. Neither restarts automatically. If
+  every edge thread dies, `/healthz` answers nothing because all listeners
+  close.
+
+`zr-ctl health` exits `0` only on HTTP `200` with `status` equal to `ok`, and
+exits `1` for `degraded` or `stopped`.
+
+### `GET /healthz` JSON fields
+
+| Key | Parent | Type / values | Affects `status` | Meaning | Operator action |
+|---|---|---|---|---|---|
+| `status` | root | `"ok"`, `"degraded"`, `"stopped"` | summary | Overall server health summary (`503` when `"stopped"`, `200` otherwise). | Route traffic away on `"stopped"`; inspect non-empty entries on `"degraded"`. |
+| `partitions` | root | `u32` | No | Total partitions configured on the runtime. | Confirm it matches the expected node layout. |
+| `stopped` | root | array of objects | `stopped` (`503`) | Partitions halted after a storage failure or panic. | Follow [Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync). |
+| `partition` | `stopped[]`, `stalled[]`, `followers[]`, `follower_lag[]`, `scrub.log[]` | `u32` | — | Zero-based partition id of the entry. | Correlate with `p<NNNN>` on disk and `partition="<id>"` in `/metrics`. |
+| `reason` | `stopped[]`, `dead_edges[]` | string | — | Panic text or storage/poll error that halted the partition or edge thread. | Capture in incident log before restarting; check storage or application logs. |
+| `stalled` | root | array of objects | `degraded` | Partitions whose log write-and-sync (or replica batch release) has been outstanding past `RuntimeConfig::stall_after` (default `2 s`). | Follow [Stalled storage device](#stalled-storage-device). |
+| `waited_ms` | `stalled[]` | `u64` | — | Milliseconds the outstanding disk operation has waited. | Monitor growth; check kernel block I/O queues, device errors, and latency. |
+| `left_running` | root | `usize` | `degraded` | Threads left running after `Runtime::shutdown()` hit `shutdown_grace` that have not yet exited. Each holds the directory `lock` until it ends. | Wait until `0` before reopening the directory; otherwise start fails with `RuntimeError::StorageInUse`. |
+| `followers` | root | array of objects | `degraded` | Followers currently failing (`snapshots`, view name, sink name, `blob pins`, or `catch-up`). Panics begin with `panicked:`. | Follow [Failing or lagging follower or sink](#failing-or-lagging-follower-or-sink). |
+| `follower` | `followers[]`, `follower_lag[]` | string | — | Name of the follower (`"snapshots"`, view name, sink name, `"blob pins"`, or `"catch-up"`). | Identify the specific view, sink, snapshot standby, or catch-up stream. |
+| `error` | `followers[]`, `udp[]` | string | — | Last error reported by the failing follower or UDP socket. | Diagnose downstream disk/permissions/corruption or host UDP buffer errors. |
+| `follower_lag` | root | array of objects | `degraded` if any `slow` is `true` | Live lag sample for every active follower on every partition. | Alert when `slow` is `true`, `cut` is `true`, or `bytes` climbs toward disk limits. |
+| `kind` | `follower_lag[]` | `"snapshot"`, `"view"`, `"sink"`, `"blob_pins"` | — | Follower category (`FollowerKind::as_str`). | Distinguishes snapshot standby, views, sinks, and staged-blob pinning. |
+| `records` | `follower_lag[]` | `u64` | — | Durable records behind the end of the partition's log. | Track trend under steady write load; rising values mean follower cannot keep pace. |
+| `bytes` | `follower_lag[]` | `u64` or `null` | — | Whole on-disk log file bytes holding durable records past the follower (`0` when caught up; `null` when the log reader cannot measure bytes). | Compare with free disk space and `max_follower_lag_bytes`. |
+| `since_progress_ms` | `follower_lag[]` | `u64` | — | Milliseconds elapsed since the follower last advanced (or since start if it has not yet moved). | Normal on quiet partitions when `records == 0`; investigate when `records > 0`. |
+| `slow` | `follower_lag[]` | `bool` | `degraded` when `true` | `true` when `records > 0` and the follower made no progress for at least `follower_slow_after` (default `30 s`). | Inspect follower errors, downstream I/O, or sink contention. |
+| `cut` | `follower_lag[]` | `bool` | No (cut sinks also populate `followers`) | `true` once a capped sink exceeded `max_follower_lag_bytes` and stopped holding log release back. | Reseed (`SinkEvent::ReseedRequired`), rebuild, or drop the sink before restarting. |
+| `missing_blobs` | root | `u64` | No | Committed facts since start whose named blob was absent when pinned (only counted when staging is active; replayed facts count again on restart). | Inspect in-process `Health::last_missing`; confirm commands decide within `blob_ttl` and clocks did not jump forward. |
+| `sweep_error` | root | string or `null` | `degraded` when non-null | Error from the last sweep of expired staged blobs. Sweeps retry automatically every `sweep_every` (default `60 s`). | Check blob directory permissions, disk space, and filesystem health. |
+| `watch_error` | root | string or `null` | `degraded` when non-null | Reason the stall watchdog thread is not running (for example, left running at shutdown). While set, stalls cannot be detected. | Treat stall monitoring as blind; plan a clean process restart. |
+| `blob_workers` | root | array of `usize` | `degraded` when non-empty | Worker indices whose blob store panicked or was left running at shutdown. Panic text is withheld on HTTP so blob names cannot leak. | Inspect in-process `Health::blob_workers` and restart; if all workers fail, every blob request is refused. |
+| `scrub` | root | object (`log`, `blobs`) | `degraded` when damage present | Summary of checksum/integrity damage found by periodic scrub or at open under a covering snapshot. | Follow [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage). |
+| `log` | `scrub` | array of objects | `degraded` when non-empty | Latest 16 log damage records per partition (`Health::log_damage`), oldest first, including snapshot-covered damage noticed at open. | Back up immediately, let retention move past covered segments, check SMART/dmesg, and run `zr-ctl verify`. |
+| `segment` | `scrub.log[]` | string | — | Segment file name (`ScrubDamage::unit`) containing the damage. | Locate inside `p<NNNN>/log/`. |
+| `offset` | `scrub.log[]` | `u64` | — | Byte offset within the file where the failing unit starts. | Include when reporting storage anomalies or comparing against `zr-ctl verify`. |
+| `why` | `scrub.log[]` | string | — | Human-readable description of the failed check (checksum, header, padding, chain). | Distinguishes bit rot, torn writes, and non-zero padding. |
+| `expected` | `scrub.log[]` | string | — | Expected checksum, hash, or position in hex (empty when not applicable, such as non-zero padding). | Record for hardware/filesystem forensics. |
+| `found` | `scrub.log[]` | string | — | Actual checksum, hash, or position found in hex (empty when not applicable). | Record for hardware/filesystem forensics. |
+| `blobs` | `scrub` | `u64` | `degraded` when `> 0` | Count of permanent blobs whose content no longer matches their name. Names are withheld on HTTP because shared names grant read access. | Inspect in-process `Health::last_blob_damage` or run `zr-ctl verify --blobs <DIR>` offline; restore damaged blobs from backup. |
+| `storage_not_local` | root | string or `null` | No (warning) | Filesystem kind when `DirStorage::allow_not_local()` explicitly allowed storage whose locks may not exclude another host. | Confirm externally that only one process ever mounts and opens this data directory. |
+| `peers_refused` | root | `usize` | No | Count of peers refused since start for differing partition count or routing seed. Addresses are withheld on HTTP. | Inspect in-process `Health::peers_refused`; fix misconfigured peer before rejoining it. |
+| `edges` | root | `usize` | No | Number of edge threads the server started with. | Compare against `dead_edges` length and `ServerConfig::edges`. |
+| `udp` | root | array of objects | `degraded` when non-empty | UDP sockets whose reads failed continuously for at least one second with no successful read between. Clears automatically when a read succeeds. | Check socket buffers, interface link state, firewall/ICMP errors, and `zr_edge_udp_read_errors_total`. |
+| `edge` | `udp[]`, `dead_edges[]` | `usize` | — | Zero-based edge thread index. | Correlate with `edge="<id>"` in `/metrics`. |
+| `listener` | `udp[]` | `usize` | — | Zero-based index into `ServerConfig::listeners`. | Identify which HTTP/3 listener socket is failing. |
+| `dead_edges` | root | array of objects | `stopped` (`503`) | Edge threads that exited from a panic or failed poll (`ServerHealth::dead`). Never restarted; their sockets are closed. | Drain and restart the server process; review `on_edge_failure` (`EdgeFailure::Report` vs `EdgeFailure::Stop`). |
+
+### Runtime `Health` fields (`Runtime::health` and `Handle::health`)
+
+Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
+
+| Field | Type | Affects `is_ok()` | In `/healthz` | Meaning and action |
+|---|---|---|---|---|
+| `partitions` | `u32` | No | Yes (`partitions`) | Number of partitions in the runtime. |
+| `stopped` | `Vec<(PartitionId, String)>` | Yes (`503`) | Yes (`stopped`) | Halted partitions and reason string. Restart after verifying storage. |
+| `followers` | `Vec<(PartitionId, String, String)>` | Yes | Yes (`followers`) | Failing followers `(partition, name, error)`. Includes `catch-up` (clears when log releases past damaged position, except panic entries which remain until restart). |
+| `missing_blobs` | `u64` | No | Yes (`missing_blobs`) | Count of committed facts naming a blob absent during pinning. |
+| `last_missing` | `Vec<MissingBlob>` | No | No (privacy) | Oldest-first ring of latest 16 (`RECENT_MISSING`) missing blobs; each has `partition`, `lsn`, and `blob`. Check client upload-to-decide timing vs `blob_ttl`. |
+| `sweep_error` | `Option<String>` | Yes | Yes (`sweep_error`) | Last staged-blob sweep error; retries every `sweep_every`. |
+| `watch_error` | `Option<String>` | Yes | Yes (`watch_error`) | Why the stall watchdog is not running. |
+| `storage_not_local` | `Option<String>` | No | Yes (`storage_not_local`) | Non-local filesystem type explicitly allowed via `DirStorage::allow_not_local()`. |
+| `run_book` | `Option<String>` | No | No | Non-fatal anomaly in the record of runs at open (missing, unreadable, failed check, or log read failure while validating prior runs). Kept until restart; resumes from unverified runs past their start answer `Lagged` once. Inspect storage and run `zr-ctl verify` at maintenance. |
+| `blob_workers` | `Vec<(usize, String)>` | Yes | Indices only (`blob_workers`) | `(worker_index, reason)` for blob workers whose store panicked or was left at shutdown. Handle logs carefully if text may contain blob names. |
+| `refused` | `Vec<(&'static str, String)>` | No | No | Optional tuning settings from `RuntimeConfig` the OS refused at start (e.g., `pin_from`, `keep_off`, `huge_pages`, `prefault`, `lock_memory`, `local_memory`, `direct_io`). See [TUNING.md](TUNING.md). |
+| `log_damage` | `Vec<(PartitionId, ScrubDamage)>` | Yes | Yes (`scrub.log`) | Latest 16 damaged log units per partition (`ScrubDamage`: `unit`, `offset`, `why`, `expected`, `found`), including snapshot-covered damage found at open. |
+| `blob_damage` | `u64` | Yes | Yes (`scrub.blobs`) | Total permanent blobs found damaged by the scrub since start. |
+| `last_blob_damage` | `Vec<ScrubDamage>` | No (counted in `blob_damage`) | No (privacy) | Oldest-first ring of latest 16 damaged blobs (`unit`, `offset`, `why`, `expected`, `found`). Do not publish raw names to untrusted users. |
+| `stalled` | `Vec<(PartitionId, Duration)>` | Yes | Yes (`stalled`) | Partitions with a log write-and-sync (or replica release) waiting past `stall_after`. |
+| `left_running` | `usize` | Yes | Yes (`left_running`) | Threads left running by `Runtime::shutdown()` still holding storage. |
+| `windows` | `Vec<BreachWindow>` | No | No | For applications with tables: per-partition time spent within one minute of a record-limit breach (`partition`, `nanos`, `breaches` — first 64 tenants plus `(others)`). Review tenant payloads approaching record limits. |
+| `stuck_timers` | `Vec<(PartitionId, u64)>` | **Yes** | Indirectly (`status: "degraded"`) | For applications with tables: `(partition, timer_id)` whose command was dropped 100 times in a row. Retried until one runs; inspect application handler and record size limits. |
+| `peers_refused` | `Vec<String>` | No | Count only (`peers_refused`) | Latest 16 peers refused for mismatched partition count or routing seed (includes peer address and proven replica id). Reconfigure or wipe the mismatched peer. |
+| `unknown_messages` | `u64` | No | No | Peer messages dropped because their tag is unknown (expected during rolling upgrades from a newer peer; links stay up). |
+| `unreadable_messages` | `u64` | No | No | Peer messages dropped because they failed to decode at the link's negotiated peer protocol version. Unexpected from a healthy peer; investigate faulty software or network interference. |
+| `last_dropped` | `Vec<DroppedMessage>` | No | No | Newest dropped peer message per replica slot plus one unattributed slot (up to 16; `DroppedMessage`: `from`, `version`, `error`). |
+| `follower_lag` | `Vec<FollowerLag>` | Yes (when any `slow` is `true`) | Yes (`follower_lag`) | Active follower lag entries (`FollowerLag`: `partition`, `kind` [`FollowerKind`: `Snapshot`, `View`, `Sink`, `BlobPins`], `follower`, `records`, `bytes`, `since_progress`, `slow`, `cut`). |
+| `command_latency` | `Latency` | No | No (on `/metrics`) | Merged nanosecond command latency summary across all partitions (`Latency`: `count`, `p50`, `p99`, `p999`, `max`). |
+
+### Server `ServerHealth` fields (`Server::health`)
+
+| Field | Type | Affects `is_ok()` | In `/healthz` | Meaning and action |
+|---|---|---|---|---|
+| `edges` | `usize` | No | Yes (`edges`) | Edge thread count configured at server start. |
+| `udp` | `Vec<(usize, usize, String)>` | Yes (`degraded`) | Yes (`udp`) | `(edge, listener, error)` for UDP sockets failing reads for at least 1 s. |
+| `dead` | `Vec<(usize, String)>` | Yes (`stopped`, `503`) | Yes (`dead_edges`) | `(edge, reason)` for edge threads that died from a panic or failed poll. |
+| `request_latency` | `Latency` | No | No (on `/metrics`) | Merged nanosecond request latency summary across all edge threads (`count`, `p50`, `p99`, `p999`, `max`). |
+
+---
+
+## Metrics and counters
+
+`GET /metrics` (content type `text/plain; version=0.0.4; charset=utf-8`,
+`cache-control: no-store`; D454, D455) emits up to **64** Prometheus families.
+Counter names end in `_total`; gauges do not. Caller-supplied follower labels
+escape `\`, `"`, and `\n`.
+
+`zr-ctl stats` fetches `GET /metrics` and groups figures under `partition <id>`,
+`edge <id>`, and `server` (with `--json`:
+`{"partitions":[...],"edges":[...],"server":{...}}`). Every scrape reads each
+partition and edge latency histogram once so the sum of per-thread
+`samples_total` matches the server-wide merged `samples_total`.
+
+### Partition Prometheus families
+
+All 28 families carry label `partition="<id>"`.
+
+| Metric | Type | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|
+| `zr_partition_commands_total` | counter | commands | Commands offered to the engine. | Normal traffic indicator; watch balance across partitions for hot routing keys. |
+| `zr_partition_accepted_total` | counter | commands | Commands accepted (excluding duplicates). | Compare with `zr_partition_commands_total` and `zr_partition_records_total`. |
+| `zr_partition_rejected_total` | counter | commands | Commands rejected by application `decide` logic. | Investigate application validation rules or misbehaving clients. |
+| `zr_partition_duplicates_total` | counter | commands | Commands answered from the idempotency table. | High spikes indicate client retries (network blips, failovers, or elevated latency). |
+| `zr_partition_queries_total` | counter | queries | Queries answered by the partition. | Normal traffic indicator; verify read routing and hot keys. |
+| `zr_partition_signals_total` | counter | signals | Signals passed through the partition. | Normal traffic indicator. |
+| `zr_partition_refused_total` | counter | requests | Requests refused inside the engine (excludes queue-full refusals in `zr_partition_queue_refused_total`). | Check refusal codes (`NotLeader`, `Stopped`, `TooLarge`, table/timer bounds). |
+| `zr_partition_records_total` | counter | records | Committed records written to the log. | Track write rate against `snapshot_every` and disk retention budget. |
+| `zr_partition_batches_total` | counter | batches | Batches made durable on disk (or committed in group). | Compare `records / batches` to check group-commit batching efficiency. |
+| `zr_partition_pushes_total` | counter | items | Push items queued for active subscribers. | Compare with `zr_partition_lagged_total` for fan-out pressure. |
+| `zr_partition_lagged_total` | counter | drops | Subscribers dropped for lagging behind their buffer or released log. | Increase client consumption speed, tune `subscription_buffer`, or shard topics. |
+| `zr_partition_catch_up_damaged_total` | counter | drops | Subscriber catch-ups ended with `RefusalCode::Damaged` (`16`) because a log record failed checksum or decode (`LogError::Io` still counts as `Lagged`). | Immediately inspect `/healthz` (`followers` `"catch-up"` and `scrub.log`) and follow [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage). |
+| `zr_partition_timers_fired_total` | counter | timers | Durable timers fired. | Normal workload indicator. |
+| `zr_partition_timers_dropped_total` | counter | timers | Timers recorded as fired with nothing else because their command record exceeded max single-append log batch size. | Fix oversized timer command payload or increase segment size. |
+| `zr_partition_waiting` | gauge | outcomes | Request outcomes waiting for disk durability (or log check on resume). | Sustained climb signals slow disk syncs, stall, or replication quorum delay. |
+| `zr_partition_subscriptions` | gauge | subscriptions | Active subscriptions held by the partition (including those catching up). | Watch against memory and `max_subscriptions_per_key`. |
+| `zr_partition_remembered` | gauge | entries | Entries currently in the idempotency table. | Normal up to configured table capacity. |
+| `zr_partition_timers` | gauge | timers | Durable timers currently scheduled. | Compare against `EngineStats::max_timers` to avoid `timer_refusals`. |
+| `zr_partition_assigned_lsn` | gauge | LSN | Last position assigned to a record. | Compare delta `assigned - durable` for in-flight durability depth. |
+| `zr_partition_durable_lsn` | gauge | LSN | Last position known durable. | Flatline under active load signals disk stall, lost quorum, or stopped partition. |
+| `zr_partition_stopped` | gauge | bool (`0`/`1`) | `1` once the partition has halted, `0` while serving. | Page immediately; follow [Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync). |
+| `zr_partition_queued` | gauge | requests | Requests currently waiting in the partition's intake queue. | Rising depth precedes `zr_partition_queue_refused_total` and latency spikes. |
+| `zr_partition_queue_capacity` | gauge | requests | Maximum requests the partition's intake queue holds (`RuntimeConfig::request_queue`, default `16,384`). | Reference denominator for queue fill ratio. |
+| `zr_partition_queue_refused_total` | counter | requests | Requests refused as `Overloaded` because the partition queue (or port/tenant share) was full. | Shed load, check hot keys, inspect `edge_share` / `tenant_share`, or check disk stalls. |
+| `zr_partition_scrub_damage_total` | counter | segments | Damaged log segments reported once by periodic scrub or snapshot-covered open damage. | Page immediately; follow [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage). |
+| `zr_partition_stalls_total` | counter | writes | Log write-and-sync operations (or replica releases) that waited longer than `stall_after` (counted once each). | Follow [Stalled storage device](#stalled-storage-device). |
+| `zr_partition_resubmits_total` | counter | submissions | Whole `io_uring` submissions re-entered after kernel returned `EAGAIN` or `EBUSY` (up to `4` tries per submission). | Non-zero signals kernel memory pressure or completion-queue saturation on Linux. |
+| `zr_partition_resubmit_pause_microseconds_total` | counter | microseconds | Cumulative sleep time before resubmitting `EAGAIN`-refused `io_uring` submissions (`1 ms` doubling, up to `15 ms` per append). | Correlate with p99 command latency spikes and host memory pressure. |
+
+### Follower lag Prometheus families
+
+Emitted only when at least one partition has followers. All 5 carry labels
+`partition="<id>",kind="<snapshot|view|sink|blob_pins>",follower="<name>"`.
+
+| Metric | Type | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|
+| `zr_follower_lag_records` | gauge | records | Durable records behind the partition log tip. | Investigate slow disk, view projection cost, or downstream sink backpressure. |
+| `zr_follower_lag_bytes` | gauge | bytes | Whole log-file bytes holding unread durable records (`0` when caught up). Omitted when no follower's log reader reports byte size. | Watch against free disk space and `max_follower_lag_bytes`. |
+| `zr_follower_since_progress_milliseconds` | gauge | milliseconds | Milliseconds since the follower last made progress. | Ignore when `zr_follower_lag_records == 0`; investigate when `> 0`. |
+| `zr_follower_slow` | gauge | bool (`0`/`1`) | `1` while no progress for at least `follower_slow_after` (default `30 s`) with durable records ahead; `0` otherwise. | Follow [Failing or lagging follower or sink](#failing-or-lagging-follower-or-sink). |
+| `zr_follower_cut` | gauge | bool (`0`/`1`) | `1` once a sink passed `max_follower_lag_bytes` and stopped holding the log back; `0` otherwise. | Reseed (`SinkEvent::ReseedRequired`), rebuild, or drop the sink. |
+
+### Latency Prometheus families
+
+Backed by one lock-free 1,920-bucket `AtomicHistogram` per partition thread and
+per edge thread (exact below 64 ns, ~3% resolution above, zero hot-path
+allocations or locks). Quantile gauges emit labels `quantile="0.5"`,
+`quantile="0.99"`, and `quantile="0.999"`. Values are cumulative since process
+start in integer nanoseconds.
+
+- **Command latency** measures caller `Request::Command` from arrival at the
+  partition thread to answer release (excluding queries, signals,
+  subscriptions, timer commands, and queue-full refusals; group backups include
+  `NotLeader` refusals they answer).
+- **Request latency** measures answered protocol requests from first byte read
+  to last byte accepted by the socket (HTTP/1.1 requests; HTTP/2 and HTTP/3
+  streams; native `Message`/batch entries/`StoreBlob`/`LoadBlob`; MQTT QoS 1
+  `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`; SMTP command lines and `DATA` bodies;
+  excluding heartbeats, greetings, control frames, and unsolicited pushes).
+
+| Metric | Type | Labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_partition_command_latency_samples_total` | counter | `partition` | commands | Commands recorded in this partition's latency histogram. | Verify parity with answered commands per partition. |
+| `zr_partition_command_latency_nanoseconds` | gauge | `partition`, `quantile` | nanoseconds | Command latency quantiles (`0.5`, `0.99`, `0.999`) for one partition. | Compare against storage fsync/quorum RTT and core pinning ([TUNING.md](TUNING.md)). |
+| `zr_partition_command_latency_max_nanoseconds` | gauge | `partition` | nanoseconds | Maximum command latency observed on this partition since start. | Correlate with disk stalls, resubmits, or host scheduling pauses. |
+| `zr_command_latency_samples_total` | counter | none | commands | Merged command samples across all partitions. | Equals sum of `zr_partition_command_latency_samples_total`. |
+| `zr_command_latency_nanoseconds` | gauge | `quantile` | nanoseconds | Merged server-wide command latency quantiles (`0.5`, `0.99`, `0.999`). | Drill down to per-partition gauges to isolate one hot or stalled partition. |
+| `zr_command_latency_max_nanoseconds` | gauge | none | nanoseconds | Maximum command latency across all partitions since start. | Drill down to per-partition max. |
+| `zr_edge_request_latency_samples_total` | counter | `edge` | requests | Answered requests recorded in this edge's latency histogram. | Watch balance across edges (`SO_REUSEPORT` skew). |
+| `zr_edge_request_latency_nanoseconds` | gauge | `edge`, `quantile` | nanoseconds | Request latency quantiles (`0.5`, `0.99`, `0.999`) for one edge. | Compare with command latency to separate network/TLS/client-read stalls from disk/engine latency. |
+| `zr_edge_request_latency_max_nanoseconds` | gauge | `edge` | nanoseconds | Maximum request latency observed on this edge since start. | Check slow clients, socket backpressure, or large blob transfers. |
+| `zr_request_latency_samples_total` | counter | none | requests | Merged answered request samples across all edges. | Equals sum of `zr_edge_request_latency_samples_total`. |
+| `zr_request_latency_nanoseconds` | gauge | `quantile` | nanoseconds | Merged server-wide request latency quantiles (`0.5`, `0.99`, `0.999`). | Compare against SLO and drill down per edge. |
+| `zr_request_latency_max_nanoseconds` | gauge | none | nanoseconds | Maximum request latency across all edges since start. | Drill down per edge. |
+
+### Edge Prometheus families
+
+All 10 families carry label `edge="<id>"`. Where labeled with `protocol`, all 8
+protocol values are emitted: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp`,
+`smtps` (`smtp` includes STARTTLS upgrades; `ws` requests count under `ws`
+rather than the underlying HTTP carrier, while open WebSockets count under both
+`ws` and their HTTP carrier).
+
+| Metric | Type | Extra labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_edge_connections` | gauge | none | connections | Connections currently held by the edge (TCP + HTTP/3, including handshakes). Bounded by `ServerConfig::max_connections` (default `100,000` per edge). Resets to `0` if edge dies. | Scale edges, raise `max_connections` (and `RLIMIT_NOFILE`), or check connection leaks. |
+| `zr_edge_open` | gauge | `protocol` | connections | Open connections that have chosen a protocol (excludes in-progress TCP TLS handshakes). Resets to `0` if edge dies. | Track protocol mix and connection imbalance across edges. |
+| `zr_edge_requests_total` | counter | `protocol` | requests | Messages and blob requests routed by the gateway on this edge, by protocol. Sums across protocols to `zr_gateway_routed_total`. | Normal traffic breakdown. |
+| `zr_edge_address_refused_total` | counter | none | connections | Connections immediately closed because their address hit `ServerConfig::max_connections_per_address` (IPv4 host or IPv6 `/64`). | Expected under per-IP abuse; unset or raise limit if clients arrive through shared proxies. |
+| `zr_edge_udp_read_errors_total` | counter | none | errors | Failed UDP socket reads on this edge. | Occasional errors reflect remote ICMP; sustained rise triggers `/healthz` `udp` degraded entry. |
+| `zr_edge_closed_at_limit_total` | counter | none | connections | TCP connections dropped immediately with no reply because the edge hit `max_connections` or had no free slot (HTTP/3 refusals are handled inside QUIC). | Add edges, increase `max_connections`, or shed abusive clients. |
+| `zr_edge_accept_errors_total` | counter | none | attempts | Failed `accept` attempts (including retries every `10 ms` and pending network errors like `EPROTO`) and accepted sockets that failed registration. | Check `EMFILE`/`ENFILE` (`ulimit -n`) and kernel memory immediately. |
+| `zr_edge_steering_dropped_total` | counter | none | datagrams | Migrated HTTP/3 datagrams belonging to another edge dropped instead of forwarded (queue full, target edge stopped, or oversize datagram). QUIC retransmits. | Check inter-edge load, dead edges, and client NAT churn. |
+| `zr_edge_closed_untrusted_total` | counter | none | connections | Open client connections closed after a TLS reload because new client roots or CRLs rejected their client certificate. | Expected after revoking a client certificate; verify reload intent if unexpected. |
+| `zr_edge_died_total` | counter | none | `0` or `1` | `1` once the edge thread died from a panic or failed poll (never restarts). | Page immediately; inspect `/healthz` `dead_edges` and restart server. |
+
+### Gateway Prometheus families
+
+All 3 families carry label `edge="<id>"`.
+
+| Metric | Type | Extra labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_gateway_routed_total` | counter | none | requests | Messages and blob requests handed from the gateway to partitions/blob workers. | Normal traffic indicator. |
+| `zr_gateway_refused_total` | counter | `reason` | requests | Requests refused by the gateway. `reason` is one of `too_large` (size limit), `too_early` (unsafe TLS 0-RTT early data), `bookkeeping` (per-connection in-flight/subscription table limits), `checks` (auth/ACL/rate-limit/tenant check), or `backend` (full partition queue or undecodable application message). | Break down by `reason`: `checks` signals expired/revoked credentials or rate limits; `backend` signals overload or bad client encoding; `too_early` signals non-idempotent 0-RTT retries. |
+| `zr_gateway_dropped_total` | counter | none | pushes | Pushes and notices dropped because their subscription was no longer known on the edge. | Small counts occur on unsubscribe races; sustained high rates warrant inspecting client churn. |
+
+### Memory budget Prometheus families
+
+Server-wide across all edges (default `ServerConfig::memory_budget` is `1 GiB`;
+default `connection_share` is twice `largest_frame`, `128 MiB` with defaults).
+
+| Metric | Type | Extra labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_memory_held_bytes` | gauge | none | bytes | Bytes currently held by connections against the memory budget (arriving bodies, queued output, TCP link buffers, plus full `buffer_pool` reservation when enabled). | Watch proximity to `zr_memory_budget_bytes`; check for slow readers or large uploads. |
+| `zr_memory_budget_bytes` | gauge | none | bytes | Configured total memory budget (`ServerConfig::memory_budget`). Omitted when unlimited. | Adjust alongside host RAM and `buffer_pool` sizing. |
+| `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full), `share` (single connection hit `connection_share`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; for `share`, raise `connection_share` for bindings with large bodies; for `replies`, inspect slow consumers. |
+
+### TLS and peer link Prometheus families
+
+Conditionally emitted by `render_tls` when the corresponding TLS configuration
+is active.
+
+| Metric | Type | Labels | Unit | Meaning | Action when elevated / low |
+|---|---|---|---|---|---|
+| `zr_tls_certificate_days_left` | gauge | `scope` (`"public"` or `"peer"`) | days (float, `.3`) | Days until the active leaf certificate expires (negative once expired). | Alert well before zero (e.g., `< 14` days warning, `< 3` days critical) and run `zr-ctl reload-tls`. |
+| `zr_tls_crl_next_update_seconds` | gauge | `scope` (`"clients"` or `"peer"`) | seconds (signed integer) | Seconds until the earliest `nextUpdate` of active CRLs (negative once stale). | Alert before zero — stale CRLs fail closed by default unless `allow_stale_crls(true)`. Refresh CRL file and reload. |
+| `zr_peer_links_closed_untrusted_total` | counter | none | links | Open replication peer links closed by a reload because their peer certificate failed new authority or CRL checks. | Expected after revoking a compromised replica; verify quorum stays intact. |
+
+### In-process stats structs
+
+Embedded callers access additional counters not emitted on `GET /metrics`:
+
+- **`PartitionStats`** (`Handle::stats` / `Handle::stats_with_latency`, `D452` /
+  runtime stats): `engine` (`EngineStats`), `queued`, `queue_capacity`,
+  `queue_refused`, `group` (`Option<Box<GroupStats>>`), `scrub_passes` (sealed-segment
+  scrub passes completed since start), `scrub_bytes` (log bytes verified by scrub),
+  `scrub_damage`, `stalls`, `resubmits`, `resubmit_pause` (`Duration`),
+  `followers` (`Vec<FollowerLag>`), `latency` (`Latency`).
+- **`EngineStats`** (`PartitionStats::engine`): in addition to the fields on
+  `/metrics` (`commands`, `accepted`, `rejected`, `duplicates`, `queries`,
+  `signals`, `refused`, `records`, `batches`, `pushes`, `lagged`,
+  `catch_up_damaged`, `timers_fired`, `timers_dropped`, `waiting`,
+  `subscriptions`, `remembered`, `timers`, `assigned`, `durable`, `stopped`),
+  it exposes:
+  - Shared-flush gather counters: `gathers`, `gather_timeouts`.
+  - Application-table cache and loader counters: `misses`, `direct_reads`,
+    `loads`, `loads_dropped` (read below version `R` and retried),
+    `table_refusals`, `evicted`, `limit_breaches`, `limit_rebuilds`,
+    `window_nanos`, `parked`.
+  - Timer and per-key subscription limit counters: `timer_retries`,
+    `timers_stuck`, `key_subscription_refusals`, `timer_refusals`,
+    `max_timers`, `max_timer_bytes`.
+- **`EdgeStats`** (`Server::edge_stats`): `gateway` (`GatewayStats`: `routed`,
+  `too_large`, `too_early`, `bookkeeping`, `checks`, `backend`, `dropped`),
+  `connections`, `address_refused`, `udp_read_errors`, `dead`, `protocols`
+  (`Vec<ProtocolStats>`: `name`, `open`, `requests`), `closed_at_limit`,
+  `accept_errors`, `steering_dropped`, `closed_untrusted`, `latency`
+  (`Latency`), plus fixed-block TCP buffer pool figures (in-process only, `0`
+  when `ServerConfig::buffer_pool == 0`):
+  - `pool_blocks_in_use`: 16 KiB blocks currently borrowed (resets to `0` if edge dies).
+  - `pool_blocks_peak`: high-water mark of borrowed blocks since start.
+  - `pool_read_pauses`: times readable TCP sockets paused waiting for a free block; raise `buffer_pool` if sustained.
+- **`Refused`** (`Budget::refused`): `full` (emitted as `reason="budget"`),
+  `share`, `replies`.
+- **`GroupStats`** (`PartitionStats::group`, replicated partitions only):
+  - `disk` (`DiskStats`): `appends`, `append_calls` (`DiskCalls`), `append`
+    (`Times`), `steps`, `unplaced`, `others`, `other_calls` (`DiskCalls`),
+    `other` (`Times`), `reader_lists`, `uncopied` (starts that lacked disk room
+    to copy the last batch file — non-zero indicates disk-full start recovery).
+  - `DiskCalls`: `creates`, `writes`, `file_syncs`, `dir_syncs`, `write_syncs`,
+    `prepares`, `lists`, `durable_writes`.
+  - `hand` (`HandOffs`): `rounds`, `sent`, `unsent` (peer queue full),
+    `delivered`, `undelivered` (partition inbox full), `woken_by_readers`,
+    `disk_given`, `disk_woken`, `disk_done`, `woken_by_disk`, `sleeps` (`0` in
+    `Profile::Latency`), `disk_queue`, `disk_wake`, `done_wait`, `wake`.
+- **`LinkStats`** (`TcpLinks::stats` / `TlsLinks::stats`): `sent`, `received`,
+  `dropped`, `stale` (messages dropped after link peer protocol version changed),
+  `connects`, `failed`, `refused`, `refused_per_address`, `abandoned`,
+  `misplaced` (peer partition count or routing seed mismatch),
+  `taken_into_reserve`, `inbound`, `inbound_unproven`, `versions_refused` (no
+  common peer protocol version), `skipped` (unknown node-level frame kinds or
+  zero-length frames).
+- **`TenantUse`** (`BlobStore::tenant_use(tenant)` -> `Option<TenantUse>`,
+  `FileBlobStore::tenant_use(tenant)` -> `TenantUse`): `staged`, `staged_bytes`,
+  `added_bytes`. Tenants are keyed by 32-byte HMAC so they are not enumerated
+  into `/metrics`.
+
+---
+
+## Refusal codes and startup error codes
+
+A **refusal** (`RefusalCode`) comes from the gateway or engine before the
+application sees the message. It differs from an application **rejection**,
+where `decide` ran and returned an application-level denial.
+
+Each `Refusal` carries `code`, `retry_after_ms` (`0` means no hint), `detail`
+(human-readable, never parsed by clients), and optional structured fields:
+`leader` (`NotLeader`), `incarnation` (`PositionLost`, `NotCaughtUp`), and
+`boundary` (`PositionLost`, `Damaged`).
+
+Over HTTP, error bodies are JSON `{"error":"<lowercase>","detail":"..."}`. Any
+refusal carrying a non-zero `retry_after_ms` adds `retry-after` (rounded up to
+whole seconds, at least `1`) and `zr-retry-after-ms` (exact milliseconds).
+
+Byte `0` is never a refusal code. Free bytes `18..=254` decode as `Unknown`
+(`255`) so older clients safely handle codes introduced by newer servers
+(D303).
+
+### `RefusalCode` registry
+
+| Code | Name | HTTP error | HTTP status | Extra HTTP headers | Since | Meaning | Client / operator action |
+|---:|---|---|---:|---|---|---|---|
+| `1` | `Overloaded` | `overloaded` | `503` | `retry-after`, `zr-retry-after-ms` | `0.2.0` | Queue, per-port/per-tenant share, memory budget, or staged-blob limit is full (or replica log reached `max_batches`). | Client: retry after `retry_after_ms` with jitter (keep same idempotency key for commands). Operator: check `zr_partition_queued`, `zr_partition_queue_refused_total`, `zr_memory_refused_total`, and blob staging bounds. |
+| `2` | `Stopped` | `stopped` | `503` | — | `0.2.0` | Partition halted after a storage error or panic. In-flight commands have unknown outcome. | Client: retry commands with the **same** idempotency key once recovered (or on new primary). Operator: follow [Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync). |
+| `3` | `Unauthorized` | `unauthorized` | `401` | `www-authenticate: Bearer` | `0.2.0` | No valid credential presented (missing, expired, wrong audience, invalid signature, unknown/retired key id, or revoked token). | Client: refresh token or present valid client certificate. Operator: verify `rotate-token-keys`, clock skew, `TokenAuth::audience`, and revocations. |
+| `4` | `Forbidden` | `forbidden` | `403` | — | `0.2.0` | Authenticated caller lacks permission, or admin/origin rule disallowed the request (`Origin` header or missing `x-zr-admin`). | Client: do not retry unchanged. Operator: inspect ACL rules, `origin_policy`, or admin request headers. |
+| `5` | `TooLarge` | `toolarge` | `413` | — | `0.2.0` | Message, frame, blob, or admin request body exceeded configured limit (e.g., `max_blob`, gateway `Limits`, or `0`-byte limit on reload endpoints). | Client: split or shrink payload; do not retry unchanged. Operator: check `zr_gateway_refused_total{reason="too_large"}` and limit configuration. |
+| `6` | `BadMessage` | `badmessage` | `400` | — | `0.2.0` | Message could not be decoded, or read-after-position named a position the key does not have (same generic text across partitions/tenants to avoid leaking tenant placement). | Client: fix encoding or position; do not retry unchanged. |
+| `7` | `TooEarly` | `tooearly` | `425` | — | `0.2.0` | Non-idempotent message or admin `POST` arrived as TLS 0-RTT early data. | Client: retry after TLS handshake completes (not in early data). |
+| `8` | `RateLimited` | `ratelimited` | `429` | `retry-after` | `0.2.0` | Caller exceeded its configured rate limit. | Client: back off for `retry-after` before retrying. Operator: review rate limits or abusive callers. |
+| `9` | `NotFound` | `notfound` | `404` | — | `0.2.0` | Named resource, route, or blob does not exist (also returned under `BlobScope::TenantKeyed` for another tenant's blob or unkeyed SHA-256). | Client: verify id/route; do not retry unless expecting eventual upload/creation. |
+| `10` | `Unsupported` | `unsupported` | `501` | — | `0.2.0` | Operation or capability is not supported here (for example, sending a mark to a peer that did not negotiate `CAP_MARKS`). | Client: check negotiated capabilities and server version. |
+| `11` | `ShuttingDown` | `shuttingdown` | `503` | — | `0.2.0` | Server is draining for shutdown; the refused request did not run. | Client: reconnect to another node or retry after failover/restart with same idempotency key. |
+| `12` | `Internal` | `internal` | `500` | — | `0.2.0` | Bug or unexpected internal condition inside the server. | Client: retry with caution using idempotency key. Operator: capture logs/health/metrics and investigate server panic or invariant error. |
+| `13` | `NotLeader` | `notleader` | `503` | `zr-leader` (when known; D305) | `0.3.0` | Target replica is not the primary of its replication group. `leader` names the primary replica id when known. Commands already waiting at step-down may or may not have committed. | Client: redirect to replica `leader` using the same idempotency key. Operator: normal during elections/failover; persistent `leader: None` indicates lost quorum. |
+| `14` | `PositionLost` | `positionlost` | `500` | — | `0.3.0` | Position belongs to an earlier log incarnation above that incarnation's kept `boundary` (`incarnation` and `boundary` populated). Never returned for a command; nothing was carried out. | Client: re-read state from current head and discard the lost position. Operator: inspect prior incarnation transition. |
+| `15` | `NotCaughtUp` | `notcaughtup` | `500` | `retry-after`, `zr-retry-after-ms` (when non-zero) | `0.3.0` | Position belongs to a log incarnation this server has not reached yet (`incarnation` holds the server's current incarnation). Nothing was carried out. | Client: retry after `retry_after_ms` or send to a caught-up replica. Operator: check replication lag if persistent. |
+| `16` | `Damaged` | `damaged` | `500` | — | `0.3.0` | Subscription catch-up hit a corrupt or undecodable log record at `boundary` (ends the subscription after delivering every item before `boundary`). Never returned for a command. Unlike `Lagged`, resubscribing before `boundary` hits the same damage. | Client: do not loop resubscribing at the same position; read current state once recovered. Operator: follow [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage). |
+| `17` | `Unavailable` | `unavailable` | `503` | `retry-after`, `zr-retry-after-ms` | `0.3.0` | Node cannot serve the request now; nothing was carried out. Currently raised when a token check runs on a node whose partition-0 revocation feed has gone stale (`1000 ms` hint). | Client: retry on another node or after the retry hint. Operator: check connectivity to partition 0's primary and partition 0 health. |
+| `255` | `Unknown` | `unknown` | `503` | — | `0.3.0` | Wire decoder fallback for any unrecognized non-zero byte (`18..=254`) from a newer peer; never emitted by this version itself (D303). | Client: treat as a transient refusal and retry cautiously; upgrade client library to match server. |
+
+### Startup `RuntimeErrorCode` registry
+
+Process-local codes returned when `Runtime` refuses to start (never sent on the
+wire):
+
+| Number | Variant | Meaning and action |
+|---:|---|---|
+| `1` | `Config` | Invalid `RuntimeConfig` (e.g., `stall_after < 10 ms`, `sink_poll == 0`, zero/unknown/view/unmeasurable `max_follower_lag_bytes`, `LeaderOnly` sink without lag cap in a group, `Latency` profile without `pin_from` or spare core, `max_batches < 2 * snapshot_every`). Fix configuration and restart. |
+| `2` | `Storage` | Storage directory could not be opened or `partitions` metadata mismatched partition count / routing scheme. Never change partition count on existing data. |
+| `3` | `Log` | A partition's log could not be opened (corruption, unsupported format version, `closed`/`settle` mismatch, legacy `.batch` file, or prepared segment above gap). Run `zr-ctl verify`. |
+| `4` | `Partition` | Snapshot or log replay failed when rebuilding partition state. Run `zr-ctl verify`; restore from backup or rebuild replica from peers. |
+| `5` | `Behind` | A view or sink checkpoint is below the first record still retained by its partition's log. Rebuild, reseed, or drop the view/sink (D380). |
+| `6` | `Thread` | OS refused to spawn a runtime thread. Check `RLIMIT_NPROC`, cgroup pids limit, and memory. |
+| `7` | `Pin` | Requested `pin_from` core is invalid (`>= 1024`), outside process affinity (`taskset`), in `keep_off`, or unsupported under `Profile::Latency`. See [TUNING.md](TUNING.md). |
+| `8` | `StorageInUse` | Exclusive directory `lock` is held by another runtime or by a thread left running after shutdown (`left_running > 0`). Stop the other owner or wait for threads to exit; never delete `lock` to bypass it. |
+| `9` | `StorageNotLocal` | Directory resides on a network or user-space filesystem whose locks may not exclude another machine. Move to local storage, or pass `DirStorage::allow_not_local()` only when single-writer exclusivity is enforced externally. |
+| `10` | `Cluster` | Link configuration specifies a non-zero cluster id that differs from `GroupConfig::cluster_id`. Align both ids. |
+
+---
+
+## Operator HTTP endpoints and `zr-ctl`
+
+All five `/admin/*` endpoints are served **only** on listeners listed in
+`ServerConfig::admin_listeners` (other listeners return `404`). A server with
+`admin_listeners` refuses to start unless `admin_token` or HTTPS `admin_roots`
+is configured, and an admin listener cannot also appear in `client_auth`.
+
+### Security and status rules for `/admin/*`
+
+- **Authentication**: `Authorization: Bearer <token>` (constant-time comparison)
+  or an HTTPS client certificate chaining to `admin_roots`. Missing/invalid
+  credentials return `401` with `www-authenticate: Bearer`.
+- **Browser protection**: any request carrying an `Origin` header is rejected
+  with `403`. Every `POST` must carry `x-zr-admin` (e.g., `x-zr-admin: 1`),
+  otherwise `403`.
+- **Early data**: `POST` arriving as TLS 0-RTT early data is rejected with `425`.
+- **Methods & caching**: `GET`, `HEAD`, and `POST` only (others return `405`
+  with `allow: GET, HEAD, POST`). Every response sets `cache-control: no-store`.
+- **No secrets over HTTP**: `/admin/reload-tls` and `/admin/rotate-token-keys`
+  enforce a `0`-byte `POST` body limit (`413` on non-empty bodies). Private keys
+  and token signing secrets are always read locally on the `zr-admin` thread.
+- **Strict JSON**: token admin `POST`s with bodies require
+  `content-type: application/json` (`415` otherwise), reject any query string
+  (`400`), and reject unknown fields, duplicate fields, leading zeros, escapes,
+  negative numbers, floats, trailing commas, and trailing bytes (`400`).
+- **Async queueing**: `POST` returns `202 Accepted` with `{"reload":N}` (TLS)
+  or `{"job":N}` (token routes). At most `16` TLS jobs (`MOST_WAITING`) and
+  `64` total token jobs (`MOST_WAITING_TOKEN`) may wait; overflow returns `503`.
+  Adjacent back-of-queue identical TLS reloads and `rotate-token-keys` jobs
+  coalesce. Each token route retains the last `64` completed outcomes for
+  `GET ?id=N` (`200` `pending`/`applied`/`refused`, `404` if `id > asked`, `410`
+  if evicted, `400` if invalid).
+
+### Admin endpoints
+
+| Path | `POST` query / body | Max body | `GET` response |
+|---|---|---|---|
+| `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
+| `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
+| `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |
+| `/admin/revoke-token` | No query; `{"id":"<32 hex>","until_ns":<u64>}` | `512` B | Same token job report schema (with optional `?id=N`) |
+| `/admin/unrevoke-token` | No query; `{"id":"<32 hex>"}` | `256` B | Same token job report schema (with optional `?id=N`) |
+
+Refusal `reason` values on token admin reports: `full`, `passed`, `rebound`,
+`retired`, `other`, `refused`, `not_applied`, `not_everywhere`, `no_edge`,
+`not_written` (with `refusal_code`, optional `leader`, and `unwritten_keys`),
+`unconfigured`, `load_failed`, and `exited`.
+
+### `zr-ctl` subcommands
+
+Defaults: `--addr 127.0.0.1:8080`, `--timeout 5` (seconds). Pass `--json` for
+single-line JSON output. For HTTPS, pass `--tls --roots <CA_PEM>` (or an
+`https://` address with `--roots`), plus optional `--server-name <NAME>` and
+`--cert <PEM> --key <PEM>` (requires default feature `tls`; HTTP/3-only
+listeners are not supported by `zr-ctl`). Local directory commands require
+default feature `dir` and reject HTTP/TLS options (exit `2`).
+
+| Subcommand | Arguments & specific flags | Purpose |
+|---|---|---|
+| `health` | HTTP/TLS flags | Calls `GET /healthz`. |
+| `stats` | HTTP/TLS flags | Calls `GET /metrics` (on `metrics_listeners`) and formats by partition, edge, and server. |
+| `reload-tls` | `--token-file` or `--cert`/`--key`, optional `--client-crls <PATH>`, `--peer-crls <PATH>` | Calls `POST /admin/reload-tls` and polls `GET` until done. |
+| `rotate-token-keys` | `--token-file` or `--cert`/`--key` | Calls `POST /admin/rotate-token-keys` and polls `GET ?id=N`. |
+| `retire-token-keys` | `<KEY_ID>...` (1–256 `u32` ids), admin credential | Calls `POST /admin/retire-token-keys` and polls `GET ?id=N`. |
+| `revoke-token` | `<TOKEN_ID_HEX> --until-ns <NANOS>`, admin credential | Calls `POST /admin/revoke-token` and polls `GET ?id=N`. |
+| `unrevoke-token` | `<TOKEN_ID_HEX>`, admin credential | Calls `POST /admin/unrevoke-token` and polls `GET ?id=N`. |
+| `verify` | `<DIR>`, optional `--blobs <DIR>`, repeatable `--view <DIR>`, `--keyed-blobs` | Strictly read-only integrity check of a stopped data directory. |
+| `backup` | `<SRC> <DST>`, optional `--blobs <DIR>`, repeatable `--view <DIR>`, `--keyed-blobs`, `--live` | Streaming backup with `ZRBK 1` self-checksummed manifest. |
+| `restore` | `<BACKUP> <DST>` | Verifies manifest/SHA-256, restores fresh directory, reseals replica superblocks with `recovering = true`. |
+| `drop-prepared-above-gap` | `<DIR>`, `--partition <N>` (when `<DIR>` is a node root with `partitions`) | Removes all-zero prepared WAL segments left strictly above a gap by an earlier 0.2.0 build. |
+
+**`zr-ctl` exit statuses:**
+
+| Exit code | Meaning |
+|---:|---|
+| `0` | Success (`health` is `ok`; directory is clean; admin job succeeded or `unchanged`). |
+| `1` | Unwell (`degraded` or `stopped`), admin job `refused`, verification damage found, or directory operation refused (`InvalidData`, `AlreadyExists`, `WouldBlock`, `InvalidInput`). |
+| `2` | Invalid command line, unreadable `--roots` / `--token-file`, or unavailable compile-time feature. |
+| `3` | No answer, timeout, TLS verification failure, unexpected status (including `404` on non-metrics / non-admin listener), or OS I/O error. |
+| `4` | Admin endpoint refused the credential (`401` or `403`). |
+
+---
+
+## Runbook procedures
+
+### Partition halted after a failed write or sync
+
+A partition never retries a failed write or sync; it halts immediately (D41)
+and returns `RefusalCode::Stopped` (`2`) for every subsequent request until
+restarted. Commands that were waiting for disk durability when the write failed
+have an unknown outcome: clients must retry with the **same idempotency key**
+once service resumes. In a replication group, the rest of the group continues
+while a quorum remains up (D350).
+
+**Signals:** `/healthz` HTTP `503` with `status: "stopped"`, non-empty `stopped`
+listing `(partition, reason)`, `zr_partition_stopped{partition="<p>"} == 1`.
+
+**Procedure:**
+
+1. Record the exact health report (`zr-ctl --json health`) and inspect OS logs
+   (`dmesg`, journald, SMART counters, filesystem mount state such as read-only
+   remount, free space `df -h` and inodes `df -i`).
+2. In a replication group, verify that at least `f + 1` other replicas are
+   healthy before stopping this node.
+3. Stop the process gracefully (`server.shutdown()` then `runtime.shutdown()`).
+   Wait until `left_running == 0` and the process has exited.
+4. Resolve the underlying storage fault (free disk space, replace failing drive,
+   remount/repair filesystem as appropriate).
+5. Run a read-only verification before restarting:
+   ```sh
+   zr-ctl verify /var/lib/zero-rs/data
+   ```
+   Add `--blobs <DIR>`, `--view <DIR>`, and `--keyed-blobs` if those stores live
+   outside the data directory or use tenant-keyed blob naming.
+6. Handle specific refusal shapes if `verify` or startup reports them
+   ([FORMATS.md](FORMATS.md)):
+   - **Prepared blank segment(s) above a gap** (`segment N+1 is missing below segment N+2, which is prepared and holds no record`):
+     **Only** if you know with certainty that an earlier `0.2.0` build stopped
+     while opening the log, remove the blank prepared segment(s) with:
+     ```sh
+     zr-ctl --partition <N> drop-prepared-above-gap /var/lib/zero-rs/data
+     ```
+     This command acquires an exclusive lock, runs read-only verification first,
+     refuses without changing any file if any other finding exists or any byte
+     above the gap is non-zero, and removes segments highest sequence first.
+     If it is *not* known whether `N+1` held committed records, **do not** run
+     it: restore from backup (single node) or rebuild from peers (group).
+   - **Close record mismatch** (`the log ends at position E and was closed in order at position C`):
+     segments end below `closed`. Restore segments together with the matching
+     `closed` file from the same backup copy (or remove `closed` only if that
+     backup copy held none).
+   - **`settle` copy mismatch**: restore segments together with `settle` from
+     the same copy (or remove `settle` only if that copy held none).
+   - **Unrecoverable WAL corruption not covered by a snapshot**: on a single
+     node, restore from the latest verified backup ([Backup and restore](#backup-and-restore));
+     in a replication group, rebuild the replica from peers
+     ([Lost or damaged replica](#lost-or-damaged-replica)).
+7. Restart the node and confirm `zr-ctl health` exits `0` (`status: "ok"`).
+
+### Full disk
+
+**Signals:** partition halts with `ENOSPC` or `EDQUOT`, `followers` failing on
+disk write, `sweep_error` non-null, `DiskStats::uncopied > 0` after restart,
+superblock open refused while `superblock.unsynced` exists (cannot write
+`superblock.new`), or `RefusalCode::Overloaded` (`1`) when a replica log hits
+`max_batches` or staged blobs hit `max_staged` / `max_staged_bytes`.
+
+**Never manually delete live WAL segments, `superblock` / `superblock.1`,
+`.frame` batch files, or permanent blob files.**
+
+**Procedure:**
+
+1. Inspect disk usage by component (`df -h`, `df -i`, `du -sh`):
+   - **Single-node WAL (`p<NNNN>/log/*.seg`, `*.pool`)**: check whether
+     `snapshot_every` is `0` (disables retention), whether a `ReleaseHold` is
+     stuck open during a backup, whether pooled `.pool` segments (`reuse_segments`)
+     hold reserve space, or whether a view, uncapped sink, or `blob_pins`
+     follower is holding release back (`zr-ctl --json health` -> `follower_lag`;
+     D48). Remember format-5 WAL batches are padded to the filesystem write unit
+     (4 KiB–64 KiB; D501, D502).
+   - **Replica store (`p<NNNN>/replica/batches/*.frame`, `spare.part`, `snap/received.part`)**:
+     check whether a view or sink lags behind, or whether `max_batches` is sized
+     for disk capacity (must be at least `2 * snapshot_every`; D487).
+   - **Snapshots (`snap/snap-*.snap`)**: two newest snapshots are retained by
+     default (D48); verify old `.tmp` files are not left from failed writes.
+   - **Views (`view-*.base`, `view-*.journal`)**: check compaction thresholds.
+   - **Blob store (`00..ff/*.blob`, `staged-*.blob`)**: permanent blobs are
+     never deleted (D200). If `staged-*.blob` is large, check whether a stopped
+     partition or `sweep_error` is blocking sweeps.
+   - **JSON Lines exports (`<name>-*.jsonl`)**: rotate/archive old completed
+     export files off the data volume once ingested downstream.
+2. Immediately create headroom by freeing unrelated files (logs, old archives,
+   completed backups/exports) or expanding the underlying volume/quota.
+3. If an uncapped failing sink is pinning the WAL and skipping/reseeding that
+   sink is acceptable, either repair the sink's destination first, or configure
+   `RuntimeConfig::max_follower_lag_bytes` (`Builder::sink_cap`) so future
+   outages cut the sink instead of filling the disk.
+4. Once free space exists:
+   - If the node was stopped (or halted with `ENOSPC`), run `zr-ctl verify <DIR>`
+     before starting. On open, any `superblock.unsynced` copy completes using
+     the freed space, and a replica started nearly full can release up to the
+     penultimate snapshot (D488).
+   - If the node kept running (for example, only a follower or sweep failed),
+     confirm `followers` clears, `sweep_error` returns to `null`, and
+     `zr_follower_lag_bytes` decreases as retention releases old segments.
+5. Re-evaluate disk sizing, alert thresholds, `snapshot_every`, `reuse_segments`,
+   and per-sink `max_follower_lag_bytes`.
+
+### Stalled storage device
+
+The runtime runs a dedicated watchdog thread that checks every
+`min(stall_after / 4, 250 ms)` (minimum 4 checks per second) whether any
+single-node log write-and-sync — or any replica log write-and-sync or batch
+release on the disk thread — has been waiting past `RuntimeConfig::stall_after`
+(default `2 s`, minimum `10 ms`). Snapshots and reads are not watched, and a
+single node's log release runs off the write path. While stalled, nothing is
+retried and no command waiting on that write is acknowledged.
+
+**Signals:** `/healthz` `status: "degraded"` (HTTP `200`), non-empty `stalled`
+with `partition` and `waited_ms`, rising `zr_partition_stalls_total`, rising
+`zr_partition_waiting` and `zr_partition_queued`, eventual
+`zr_partition_queue_refused_total`, and on Linux possibly rising
+`zr_partition_resubmits_total` and
+`zr_partition_resubmit_pause_microseconds_total`.
+
+**`io_uring` vs `std_fs` helper thread:**
+
+- On Linux with `io_uring`, if the kernel refuses a whole submission with
+  `EAGAIN` (transient memory pressure) or `EBUSY` (completion queue full),
+  zero-rs collects completions, sleeps (`1 ms` doubling on `EAGAIN`, up to
+  `15 ms` total; no sleep on `EBUSY`), and resubmits the **same** queued entries
+  up to `4` times before spoiling the ring (refining D159). Partial submissions
+  are never resubmitted. Elevated `resubmits` points to host memory or ring
+  pressure rather than a dead disk.
+- Without `io_uring` (non-Linux, or `--uring off` / restricted containers),
+  asynchronous write-and-sync runs on a dedicated `std_fs` helper thread using
+  bounded 1-slot channels. A blocked kernel syscall stalls that helper thread
+  until the kernel returns.
+
+**Procedure:**
+
+1. Capture `zr-ctl --json health` and `zr-ctl --json stats`. Confirm whether
+   `watch_error` is `null` (if non-null, the watchdog itself is not running).
+2. Check host storage telemetry (`iostat -x`, `dmesg`, NVMe/SCSI reset messages,
+   multipath/cloud-volume throttling, kernel `D`-state threads).
+3. If in a replication group, clients fail over to the primary elected by the
+   remaining healthy quorum (`NotLeader` / reconnect). Remove the stalled node
+   from client load balancers.
+4. If the device recovers on its own, the partition automatically leaves
+   `stalled` as soon as the outstanding write finishes (if it failed, the
+   partition moves to `stopped` instead).
+5. If the device does not recover, shut down the server (`server.shutdown()`)
+   and runtime (`runtime.shutdown()`). Both return within their
+   `shutdown_grace` (default `5 s`) even when a kernel write never finishes:
+   - Threads still blocked inside the kernel are **left running** and counted in
+     `Health::left_running` (also `watch_error` if the watchdog stayed blocked,
+     or `blob_workers` if a blob worker stayed blocked).
+   - Each left thread keeps holding the directory `lock` file until its kernel
+     call returns and it releases storage. Reopening in-process before
+     `left_running == 0` fails with `RuntimeError::StorageInUse`.
+   - Terminate/reboot the host or replace the attached device if threads remain
+     wedged in uninterruptible kernel sleep (`D` state). **Never** delete `lock`
+     to start a second process against the same directory.
+6. After storage health is restored, run `zr-ctl verify <DIR>` and restart.
+
+### Failing or lagging follower or sink
+
+Followers (`snapshot`, `view`, `sink`, `blob_pins`) share a partition's follower
+thread (`follower_threads`: default `0` means one thread per partition up to 4).
+Error back-off is isolated **per follower**: an ordinary error retries every
+`100 ms` without delaying sibling views, snapshot standbys, sinks, or blob pins
+on the same partition. A panicking follower enters exponential back-off
+(`100 ms` up to `60 s`) and appears in `followers` prefixed with `panicked:`.
+
+**Signals:** `/healthz` `status: "degraded"`, entries in `followers` or
+`follower_lag` with `slow: true` (after `follower_slow_after`, default `30 s`;
+`0` disables) or `cut: true`; `zr_follower_lag_records`,
+`zr_follower_lag_bytes`, `zr_follower_since_progress_milliseconds`,
+`zr_follower_slow`, `zr_follower_cut`.
+
+**Procedure:**
+
+1. Inspect `zr-ctl --json health` (`followers` and `follower_lag`) to identify
+   the failing/slow `partition`, `kind`, `follower`, `error`, `records`,
+   `bytes`, `slow`, and `cut`.
+2. **If `follower` is `"catch-up"`**:
+   - A damaged/undecodable record during subscriber catch-up increments
+     `zr_partition_catch_up_damaged_total`, ends the subscription with
+     `RefusalCode::Damaged` (`16`), and clears from `followers` once the log
+     releases past the damaged position. Follow
+     [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage).
+   - A `panicked:` catch-up entry ended affected catch-ups as `Lagged`, allows
+     later catch-ups to run, and stays in `followers` until process restart.
+3. **If a view or snapshot standby is failing or slow**:
+   - Check destination disk space, permissions, and hardware errors.
+   - If the view fell behind the log (`LogError::OutOfRange` /
+     `RuntimeError::Behind`), follow [Rebuilding a view](#rebuilding-a-view).
+4. **If a sink is failing or lagging (not yet cut)**:
+   - Fix the downstream cause (export disk full, permissions, corrupt foreign
+     line in JSONL file, unreachable downstream queue/database). Once `deliver`
+     succeeds, the follower leaves `followers` automatically and log release
+     resumes.
+   - For `JsonlSink` throughput bottlenecks: each delivery is bounded to `512`
+     records or `4 MiB` and syncs once per delivery. Wrapping one `JsonlSink` in
+     `Shared<JsonlSink>` serializes writes across all partitions under one
+     mutex; give each partition its own `JsonlSink` instance to avoid
+     cross-partition mutex contention.
+   - To prevent a future failing sink from filling disk, configure a per-sink
+     cap with `RuntimeConfig::max_follower_lag_bytes` (`Builder::sink_cap(name, bytes)`).
+     Caps must be non-zero, name an existing sink (not a view), and run on a log
+     reader that measures bytes (otherwise startup fails with
+     `RuntimeError::Config`). A capped sink keeps log growth bounded to roughly
+     `cap` plus one segment.
+5. **If a sink is cut (`cut: true` / `zr_follower_cut == 1`)**:
+   - Once `held_bytes` passes `max_follower_lag_bytes`, `SinkFollower::cut()`
+     marks the sink cut (narrowing D48, D74, and D179; generalizing D380). It
+     stops calling `deliver()`, reports the sink failing in `followers`, and
+     excludes it from log retention so the partition stays bounded.
+   - **Automatic / custom reseed**: when the log moves past the sink's position,
+     the follower delivers `SinkEvent::ReseedRequired { partition, held, first, snapshot }`
+     to `Sink::event`. A sink that returns `Ok(())` rebuilds its downstream
+     output from a snapshot covering at least `first - 1` (e.g., `snapshot` when
+     non-zero) and advances `Sink::position` to that snapshot position; the
+     follower polls `Sink::position` until it reaches at least `first - 1`, then
+     resumes delivering and holds log release again.
+   - **Default `Sink::event` (returns `Err`)**: the sink remains failing, and
+     restarting once the log has released past `held` fails with
+     `RuntimeError::Behind`. Rebuild the sink state at or after `first - 1`
+     offline (or drop the sink from the builder) before restarting.
+6. **Replicated group `SinkMode::LeaderOnly`**:
+   - Sinks default to `SinkMode::Every` (every replica exports locally). For a
+     shared external sink, configure `SinkMode::LeaderOnly` (`Builder::sink_mode`);
+     in a replication group this **requires** a matching `max_follower_lag_bytes`
+     cap (`RuntimeError::Config` otherwise).
+   - Backups pause delivery and poll `Sink::position` every `sink_poll` (default
+     `1 s`; `0` is refused at start) so their logs release as the leader
+     advances. On promotion to leader, the follower forgets its cached position, reads
+     `Sink::position` afresh, and resumes at-least-once delivery with no gap. If
+     backup `zr_follower_lag_bytes` climbs, verify the backup can read the
+     shared sink's `position()` and that `sink_poll` is healthy.
+
+### Rebuilding a view
+
+A view (`FileViewStore`: `view-<G>.base`, `view-<G>.journal`, and empty
+`view.open` mark) holds one store per partition and tracks its own durable
+checkpoint. Zero-rs does not rebuild a view automatically once it falls behind
+log retention (D380).
+
+**When needed:** `zr-ctl verify --view <DIR>` reports view corruption, a replica
+installed a peer snapshot past the view's checkpoint (`LogError::OutOfRange`
+while running, `RuntimeError::Behind` on restart), or projection code changed.
+
+**Procedure:**
+
+1. Stop the node cleanly (`server.shutdown()` then `runtime.shutdown()`).
+2. Inspect the data directory and view directory read-only:
+   ```sh
+   zr-ctl verify --view /var/lib/zero-rs/views /var/lib/zero-rs/data
+   ```
+   Note each partition's log position range (`first..=last`).
+3. Choose the rebuild path based on the partition's first retained log position:
+   - **Case A — Full history still in log (`first == 1`):** move the damaged or
+     stale view directory aside (do not delete until verified rebuilt), create
+     an empty directory (or let startup create it), and restart the node. The
+     view follower replays from position `1` and writes a fresh checkpoint.
+   - **Case B — Early history already released (`first > 1`):** deleting the
+     view alone leaves checkpoint `0 < first`, which causes startup to refuse
+     with `RuntimeError::Behind`. Instead, choose one of:
+     1. Copy the intact view directory from a healthy sibling replica (or a
+        verified backup) whose view checkpoint is `>= first - 1` (confirm with
+        `zr-ctl verify --view <COPY>`).
+     2. Run an offline application seed tool that loads the partition's newest
+        snapshot at position `P >= first - 1`, emits the projected entries into
+        a fresh view store, and commits checkpoint `P`.
+     3. Remove the view from the runtime builder if it is no longer required.
+4. Verify the replacement view directory before starting:
+   ```sh
+   zr-ctl verify --view /var/lib/zero-rs/views /var/lib/zero-rs/data
+   ```
+   Confirm exit code `0`.
+5. Start the node, then poll `zr-ctl --json health` until every `follower_lag`
+   entry with `kind: "view"` reports `records: 0`, `slow: false`, and no entry
+   remains in `followers`.
+
+### Lost or damaged replica
+
+In a replication group of `2f + 1` replicas, the group tolerates up to `f`
+unavailable or damaged replicas. **Never wipe, move away, or restore more than
+`f` replicas at once — operate on strictly one replica at a time and wait until
+it is fully caught up before touching another.**
+
+**Automatic self-healing while running:**
+
+- A damaged `.frame` batch file is kept as faulty (D315) and repaired from a
+  peer once verified against the known chain hash (D316).
+- A primary holding a damaged uncommitted batch that no peer holds steps down
+  automatically (D322).
+- A damaged batch already released by all peers is healed via peer snapshot
+  installation (`received.part`, chunks of `snapshot_chunk`, default `1 MiB`;
+  D367, D368, D370).
+- Format-4 two-file superblocks (`p<NNNN>/replica/meta/superblock` and
+  `superblock.1`) heal a single damaged copy automatically on open by rewriting
+  the other copy at generation `t + 1`. An active `superblock.unsynced` mark
+  causes open to recreate both files via `superblock.new` (needs free disk
+  space; D515, D516).
+
+**When operator action is required:**
+
+- Both copies of the superblock are damaged while `superblock` exists (open
+  fails without writing; D300).
+- Host disk was lost or replaced.
+- Earlier development-build superblock format `1`, `2`, or `3`, or legacy
+  layout-1 `<first:020>.batch` files (open refuses with `Unsupported`; expected
+  `.frame`).
+
+**Procedure (one replica at a time):**
+
+1. Confirm that the rest of the group is healthy and serving with a live quorum
+   (`>= f + 1` healthy replicas).
+2. Stop the affected replica cleanly and inspect its directory:
+   ```sh
+   zr-ctl verify /var/lib/zero-rs/data
+   ```
+3. Choose one recovery path:
+   - **Option A — Rebuild from peers on an empty directory:**
+     1. Move the damaged directory aside (`mv data data.damaged.<timestamp>`).
+     2. Create a fresh empty directory.
+     3. Start the replica with the **exact same** `cluster_id`, replica id,
+        partition count, routing seed, peer addresses, and `PeerTls` — and
+        **without** forming a new group (do not set `new_group`!). The replica
+        joins in recovering mode and installs a snapshot plus log tail from its
+        peers.
+   - **Option B — Restore from a verified backup:**
+     1. Restore into a fresh empty directory:
+        ```sh
+        zr-ctl restore /var/backups/zero-rs/<snapshot> /var/lib/zero-rs/data.restored
+        ```
+        `restore` automatically reseals every `p<NNNN>/replica/meta` format-4
+        superblock to **`recovering = true`** (`view = 0`, `voted_view = 0`,
+        `commit_lsn = base`, `commit_chain_hash = base_chain_hash`), preserving
+        `cluster_id`, `partition`, `store`, `carried`, and opaque group `area`.
+        This guarantees the restored replica cannot vote with stale state
+        before catching up with the group.
+     2. Verify the restored directory (`zr-ctl verify /var/lib/zero-rs/data.restored`,
+        expect exit `0`).
+     3. Swap paths and start the replica **without** `new_group`.
+4. If the replica fails to link with peers, check:
+   - `Health::peers_refused` and `LinkStats::misplaced` (partition count or
+     routing seed mismatch).
+   - `LinkStats::versions_refused` (peer protocol version mismatch).
+   - `LinkStats::refused` / `LinkStats::failed` (peer certificate SAN, expiry,
+     CRL revocation, or `cluster_id` mismatch).
+5. Confirm `zr-ctl health` reports `ok`, `zr_partition_durable_lsn` catches up
+   to peers, and no view or sink is refused with `RuntimeError::Behind` (if so,
+   follow [Rebuilding a view](#rebuilding-a-view) or reseed/rebuild the sink).
+6. Only once this replica is caught up and healthy, proceed to any other replica.
+
+### Rotating certificates, revocation lists, token keys, tokens, and seal keys
+
+#### 1. Public TLS certificates, SNI certificates, client roots, and admin roots
+
+1. Monitor `zr_tls_certificate_days_left{scope="public"}`.
+2. Write the replacement PEM files (`cert`, `key`, SNI pairs, `client_roots`,
+   `admin_roots`) to temporary files in the same directory, `fsync` them, set
+   restrictive permissions on private keys, and atomically `rename` them over
+   the paths configured at startup. Never truncate/overwrite a key file in place
+   while reloading.
+3. Trigger reload on an `admin_listeners` endpoint (or call
+   `Server::reload_tls_files` / `Server::reload_tls` in-process):
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token reload-tls
+   ```
+   Or over HTTPS with mutual TLS admin certificate:
+   ```sh
+   zr-ctl --tls --roots /etc/zero-rs/ca.pem \
+     --cert /etc/zero-rs/admin.crt --key /etc/zero-rs/admin.key \
+     --addr https://admin.internal:9443 reload-tls
+   ```
+4. Validation is all-or-nothing across public certs, SNI names, client roots,
+   admin roots, and peer TLS. Exit `0` prints `reloaded` or `unchanged`. If any
+   file fails to read or validate, exit is `1` (`refused`) and the server keeps
+   all previously active TLS settings unchanged.
+5. Handshakes begun after the reload receive the new certificates. Existing
+   connections keep running unless client roots or CRLs changed and reject the
+   connection's client certificate, in which case edges close those connections
+   immediately and increment `zr_edge_closed_untrusted_total`.
+6. When client certificates are used as credentials via
+   `TokenAuth::trust_client_certs(true)` (default `false`), empty bearer
+   credentials resolve to typed `VerifiedName` principals (`dns:<name>`,
+   `email:<name>`, `uri:<name>`, `cn:<name>`). Common-name fallback requires
+   `ServerConfig::client_common_name = true` (default `false`). A bearer token
+   supplied on a request always takes precedence and never falls back to the
+   client certificate.
+
+#### 2. Peer TLS certificates and revocation lists (CRLs)
+
+1. Monitor `zr_tls_certificate_days_left{scope="peer"}` and
+   `zr_tls_crl_next_update_seconds{scope="clients"|"peer"}`.
+2. **Stale CRL rule:** by default, a CRL past its `nextUpdate` fails closed —
+   startup, reload, and handshakes refuse it — unless `allow_stale_crls(true)`
+   is set. Once CRLs are enabled, **every** root authority in that scope must
+   have a valid signed CRL issued by that root.
+3. Peer certificates must carry a unique SAN naming only that replica (no
+   wildcards; D393), allow both server and client auth if extended key usage is
+   present, and negotiate ALPN `zr-peer`.
+4. To reload existing files, run `zr-ctl reload-tls`. To attach or switch CRL
+   files on the server's filesystem without restarting (even if the server
+   started without CRLs), pass `--client-crls` and/or `--peer-crls`:
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token \
+     --client-crls /etc/zero-rs/client.crl.pem \
+     --peer-crls /etc/zero-rs/peer.crl.pem \
+     reload-tls
+   ```
+   Ensure `ServerBuilder::peer_tls` was given the same `PeerTls` (or a clone)
+   used to build `TlsLinks`; otherwise peer reload is refused.
+5. Open peer links whose peer certificate is revoked or no longer chains to the
+   group authority are closed immediately and counted in
+   `zr_peer_links_closed_untrusted_total`. Confirm remaining replicas maintain
+   quorum (D399).
+
+#### 3. Token signing keys (rotate and permanently retire)
+
+`zero-rs-auth` holds up to `MAX_KEYS = 16` HMAC keys (each wiped on drop).
+`TokenAuth` enforces `audience`, 16-byte token `id`, `iat`, `max_lifetime`, and
+`leeway` (`require_claims` defaults to `true`). No raw signing key ever crosses
+HTTP or CLI arguments.
+
+1. Add the **new** key (with a fresh numeric `u32` key id) to the local key
+   source read by `ServerBuilder::token_keys_loader`, keeping the previous key
+   present while existing tokens remain valid.
+2. Reload on **every** node in the fleet:
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token rotate-token-keys
+   ```
+   (Or in-process `Server::reload_token_keys()`.) Confirm exit `0` (`applied`).
+3. Switch token issuers to sign with the new key id.
+4. Once all tokens signed by the old key have expired — or immediately if the
+   old key was compromised — **permanently retire** the old key id(s) (1–256
+   ids per request; cannot be undone):
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token \
+     retire-token-keys 1 2
+   ```
+   (Or `Server::retire_token_keys(&[1, 2])`.) In a replication group, retirement
+   writes a durable system record to **partition 0**, so target partition 0's
+   primary (if aimed at a backup, the report returns `reason: "not_written"`,
+   `refusal_code: "notleader"`, and `leader`). Every node replays partition 0's
+   system feed to all edges and terminates active subscriptions made under the
+   retired key.
+5. Remove the retired key from the local key loader file afterward and run
+   `rotate-token-keys` to free the ring slot.
+
+#### 4. Revoking and unrevoking individual tokens
+
+Revocations persist as system records in partition 0's log and are held until
+`until_ns` plus `ServerConfig::clock_skew` (default `1 s`). All active
+subscriptions opened under a revoked token end with a refusal across every edge.
+
+1. Revoke a 16-byte token id (32 hex characters) until its expiry timestamp in
+   nanoseconds since the Unix epoch (send to partition 0's primary in a group):
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token \
+     revoke-token 0123456789abcdef0123456789abcdef --until-ns 1893456000000000000
+   ```
+   (Or `Server::revoke_token(id, Timestamp(until_ns))`.)
+2. To lift a revocation early:
+   ```sh
+   zr-ctl --addr 127.0.0.1:9090 --token-file /etc/zero-rs/admin.token \
+     unrevoke-token 0123456789abcdef0123456789abcdef
+   ```
+   (Or `Server::unrevoke_token(id)`.)
+3. If a replica cannot reach partition 0's primary and its revocation feed loses
+   freshness, token verification fails closed with `RefusalCode::Unavailable`
+   (`17`, retry hint `1000 ms`). Restore connectivity to partition 0's primary.
+
+#### 5. Retiring seal keys (`zero-rs-seal`)
+
+`KeyRing` holds up to `MAX_KEYS = 64` 256-bit AEAD keys (`Aes256Gcm` or
+`ChaCha20Poly1305`), wiped on drop. Production sealing draws nonces from CSPRNG
+(`Sealed::new` with a fixed caller seed is only available under `test` /
+feature `testing`). Removing a seal key that still protects any retained record,
+snapshot, or remembered reply makes that data unreadable, so `KeyRing::retire`
+requires a complete reference count. There is no standalone `zr-ctl` offline
+seal-key scanner yet; scanning runs through the embedded `References` API.
+
+1. Add the new key to `KeyRing` and set it as `current` so all newly sealed
+   facts, replies, and snapshots use the new key id.
+2. Wait for new snapshots to be written and old WAL segments / remembered
+   idempotency replies sealed under the old key id to roll off retention.
+3. Take a reference counter bound to the ring's current generation:
+   `let mut refs = ring.references();`. Do not add keys or switch `current`
+   until retirement finishes (or `retire` returns `RetireError::Stale`).
+4. Walk **every** retained stored item across all partitions:
+   - For each parsed log record (`RecordView`), call
+     `References::count_record(&record)`. Group and system records are skipped;
+     every fact and every idempotent or non-empty reply is counted (a corrupt or
+     empty idempotent reply counts toward `other`).
+   - For each retained snapshot and remembered reply outside log records, call
+     `References::count(bytes)`.
+   - For any item that could not be read, call `References::count_unreadable()`.
+5. Inspect `refs.referenced_ids()` (along with `refs.of(old_id)`,
+   `refs.counts()`, and `refs.other()`). If `old_id` still appears, keep the key
+   and wait until remaining items are re-sealed or released.
+6. Mark the scan whole with `refs.complete()` and call `ring.retire(old_id, &refs)`.
+7. Handle `RetireError` outcomes:
+   - `Unknown(id)` / `Current(id)`: wrong id or still active sealing key.
+   - `Stale(id)`: ring changed after `references()`; re-scan from step 3.
+   - `Incomplete(id)`: `complete()` was not called.
+   - `Unread { id, count }`: `count` items were unreadable or named an unknown
+     key; inspect/repair before retiring any key.
+   - `Referenced { id, count }`: `count` items are still sealed with `id`; keep
+     the key until `count == 0`.
+
+### Graceful shutdown and draining connections
+
+Always stop the network server **before** stopping the runtime:
+`server.shutdown()`, then `runtime.shutdown()`.
+
+At server start, `ServerConfig::shutdown_grace` must be greater than or equal to
+`ServerConfig::linger` (both default to `5 s`; enforced with
+`ServerError::Config`, revising D106).
+
+**What happens during `server.shutdown()`:**
+
+1. Edge threads stop accepting new TCP connections, refuse new QUIC handshakes
+   (`room = 0`), and skip STARTTLS upgrades.
+2. Every open connection is notified **immediately**, even while requests are in
+   flight (revising D106 and D109):
+   - **HTTP/1.1:** marks active exchange with `connection: close`, ignores
+     pipelined requests behind it, refuses unread buffered requests with `503`
+     (`retry-after: 1`, `zr-retry-after-ms: 1000`, `connection: close`), and
+     closes idle keep-alive connections cleanly.
+   - **HTTP/2:** two-step RFC 9113 `GOAWAY` (`0x7fff_ffff` + `PING`, then
+     `last_handled`), completes open streams, and ignores later streams.
+   - **HTTP/3:** sends `GOAWAY(next_request)`, resets later streams with
+     `H3_REQUEST_REJECTED`, finishes open exchanges, and closes with
+     `H3_NO_ERROR`.
+   - **Native (`zr1`):** enters draining phase while `in_flight > 0`, refuses
+     new commands/blobs with `RefusalCode::ShuttingDown` (`11`), keeps answering
+     `PING`, delivers all in-flight replies, and sends `GOAWAY(ShuttingDown)` as
+     the final frame.
+   - **MQTT:** stops reading new packets, finishes `PUBACK` for in-flight QoS 1
+     publishes, leaves unread publishes unacknowledged for client replay, and
+     preserves kept sessions.
+   - **SMTP:** drains in-flight `Storing` / `Deciding` work and replies `421`.
+3. Once a carrier finishes (`is_done()`), its `linger` flush deadline starts,
+   clamped to `min(now + linger, draining_deadline)` so no flush outlasts
+   `shutdown_grace`. Long-lived SSE and WebSocket streams terminate at
+   `shutdown_grace`.
+
+**What happens during `runtime.shutdown()`:**
+
+1. Clears ordinary follower retry back-off once (skipping cut sinks and leaving
+   panic back-off intact) for a final flush attempt.
+2. Takes a final snapshot of each partition when `snapshot_on_shutdown` is
+   `true` (the default) to shorten the next restart's replay.
+3. Waits up to `RuntimeConfig::shutdown_grace` (default `5 s`) for in-flight
+   writes, the `zr-admin` thread, followers, and blob workers to exit.
+
+**Operator steps:**
+
+1. Remove the node from load balancers / service discovery first (so new
+   connections stop arriving ahead of signal delivery).
+2. Signal the process to run `server.shutdown()` followed by
+   `runtime.shutdown()`. Set `shutdown_grace` above your expected tail request
+   duration (and `>= linger`).
+3. Confirm clean exit and that `left_running == 0` before starting the new
+   process on the same directory. If the process left stalled threads running,
+   see [Stalled storage device](#stalled-storage-device).
+
+### Cold-segment scrubbing and snapshot-covered damage
+
+The runtime paces background read-only scrubbing of **single-node sealed WAL
+segments** and **permanent blobs** through separate file handles with zero lock
+contention against writers:
+
+- `RuntimeConfig::scrub_interval`: target time between starts of consecutive
+  passes (default `1 h`, minimum `1 ms`).
+- `RuntimeConfig::scrub_rate`: aggregate read ceiling in bytes/second divided
+  evenly across all partitions and the blob store (default `32 MiB/s`; `0`
+  disables scrubbing).
+- `RuntimeConfig::scrub_step`: bytes checked per step before yielding the
+  follower thread (default `1 MiB` plus at most one log batch or one 64 KiB blob
+  chunk).
+
+Replicated group partitions scrub using `ReplicaConfig::scrub_interval` (default
+`10,000,000 ns` / `10 ms` tick cadence) and repair faulty `.frame` batches from
+peers automatically (D319).
+
+Each damaged unit is reported once and skipped on later passes while the process
+runs. Segments released or blobs removed mid-pass are counted as skipped, not
+damaged.
+
+**Snapshot-covered damage at startup (revising D296 and D481):**
+When opening a single-node log, if the second-to-last segment contains damage
+(`Log::damage_at_open`), **and** the newest usable snapshot covers that segment,
+startup **succeeds**, records the damage in `Health::log_damage` (`/healthz`
+`scrub.log`), and increments `zr_partition_scrub_damage_total`. The periodic
+scrub does not double-report it during that run, but every subsequent restart
+reports it again until retention releases the damaged segment. Any reader that
+still reaches into that segment (a lagging view or sink, or a subscription
+resuming from before the snapshot) encounters the error (`RefusalCode::Damaged`
+[`16`] for subscriptions).
+
+**Procedure when scrub reports damage:**
+
+1. Capture `zr-ctl --json health` (`scrub.log`, `scrub.blobs`) and
+   `zr-ctl --json stats` (`zr_partition_scrub_damage_total`).
+2. **Immediately take a verified backup** while the live state and newest
+   snapshot are intact ([Backup and restore](#backup-and-restore)).
+3. Check hardware and kernel health (`dmesg`, SMART, filesystem scrub/ECC memory
+   counters). Treat silent corruption as a sign of failing hardware until proven
+   otherwise.
+4. **For damaged sealed WAL segments covered by a newer snapshot:**
+   - Ensure all views, sinks, and `blob_pins` followers advance past the damaged
+     segment (rebuild any follower stuck behind it).
+   - Once the penultimate snapshot advances past the damaged segment, normal
+     retention releases the file and the warning disappears after the next
+     restart.
+5. **For damaged WAL segments NOT covered by a snapshot** (or if a partition
+   later fails to open):
+   - Single node: restore from a clean backup.
+   - Replication group: rebuild the replica from peers
+     ([Lost or damaged replica](#lost-or-damaged-replica)).
+6. **For damaged permanent blobs (`scrub.blobs > 0`):**
+   - Identify the damaged file names via in-process `Health::last_blob_damage`
+     (keep confidential under shared naming) or offline
+     `zr-ctl verify --blobs <DIR>`.
+   - Restore the affected `<name>-<length>.blob` file(s) from a known-good
+     backup and verify SHA-256 / `zr-ctl verify` exits `0`.
+
+### Backup and restore
+
+All directory tools stream files in bounded 64 KiB buffers, reject symlinks and
+path traversal (`..`, absolute paths, backslashes, NUL bytes), and require the
+default `dir` feature on `zr-ctl`.
+
+#### 1. Verify a stopped directory (strictly read-only)
+
+```sh
+zr-ctl verify /var/lib/zero-rs/data
+# With external stores or tenant-keyed blobs:
+zr-ctl verify --blobs /var/lib/zero-rs/blobs \
+  --view /var/lib/zero-rs/views \
+  --keyed-blobs \
+  --json /var/lib/zero-rs/data
+```
+
+`verify` opens every file strictly read-only (`ReadOnlyDir`) — works on
+`chmod 0555/0444` directories, never writes, creates, locks, truncates, or
+repairs any file. Checks `partitions` metadata (printing routing fingerprint,
+never the raw seed), single-node WAL segments (formats `1`, `2`, `3`, and `5`
+kind `0`/`1`, pooled `.pool` spares, headers, batch padding, trailing zeros,
+chain links, `closed`, `settle`, blank prepared above gap), snapshots (`.snap`,
+`.tmp`, `.unsynced`), replicated format-4 superblocks (single- vs both-copy,
+`superblock.unsynced`, `superblock.new`, legacy `1`–`3` and unsupported `> 4`),
+replica logs (`.frame`, refusing legacy `.batch`, flagging `.part`, validating
+two-copy `doubt.mark`, and inspecting `.rseg` + `park/`), views (base v1/v2,
+journal v1/v2, `view.open`), and blobs (SHA-256 filename match unless
+`--keyed-blobs`). Exits `0` when clean, `1` if any finding exists.
+
+#### 2. Take an offline backup
+
+```sh
+zr-ctl backup /var/lib/zero-rs/data /var/backups/zero-rs/2026-12-07
+```
+
+- Holds a shared `flock` on `<SRC>/lock` if present and refuses if a live node
+  holds an exclusive lock (exit `1`).
+- Refuses a non-empty `<DST>` or any `<DST>` overlapping `<SRC>`, `--blobs`, or
+  `--view`.
+- Copies the **newest intact snapshot** first (skipping `.unsynced` or damaged
+  snapshots), then copies WAL segments or replica `.frame` batches covering that
+  snapshot onward, plus embedded or explicitly passed `--blobs` and `--view`
+  directories.
+- Syncs every copied file and subdirectory, writes streamed SHA-256 digests into
+  `manifest.tmp` (`ZRBK 1` plain-text format ending with a self-checksum line),
+  atomically renames to `manifest`, and syncs `<DST>` and newly created parent
+  directories. Rolls back partial output on error.
+
+#### 3. Take a live backup
+
+- **Preferred (in-process):** call `Runtime::backup(src, dst, &opts)` or
+  `Handle::backup(src, dst, &opts)`. Both automatically acquire a `ReleaseHold`
+  (`Runtime::hold_release()` / `Handle::hold_release()`), pausing single-node
+  follower retention (`PartFollowers::release`) and replicated group disk-thread
+  releases (`DiskOp::Release`) while draining any release already in flight.
+- **External CLI:**
+  ```sh
+  zr-ctl backup --live /var/lib/zero-rs/data /var/backups/zero-rs/live-copy
+  ```
+  `--live` bypasses the source `lock` check; **your application must hold a
+  `ReleaseHold` for the entire duration of the external copy** so log retention
+  does not delete segments mid-copy.
+- Source files are never modified. In the **destination** copy only, incomplete
+  torn tails of active WAL segments are zeroed. For replicated `BatchFiles`
+  partitions, `.frame` files strictly at or below `snap_lsn` are omitted (the
+  manifest records the effective base and chain hash), `doubt.mark` is copied
+  when present, copied `.frame` files are re-verified in `<DST>`, and legacy
+  `.batch` files are refused.
+
+#### 4. Restore from backup
+
+```sh
+zr-ctl restore /var/backups/zero-rs/2026-12-07 /var/lib/zero-rs/data.new
+zr-ctl verify /var/lib/zero-rs/data.new
+```
+
+- Refuses a non-empty `<DST>` or overlapping `<BACKUP>` / `<DST>`.
+- Validates `manifest` size (`<= 64 MiB`), strict line grammar, and
+  self-checksum; rejects symlinks and unsafe paths before writing to `<DST>`.
+- Verifies exact byte length and SHA-256 for every file while streaming, syncs
+  every file, verifies `partitions` metadata matches the manifest.
+- **Superblock resealing:** for every restored `p<NNNN>/replica/meta`, `restore`
+  writes both `superblock` and `superblock.1` with `recovering = true`,
+  `view = 0`, `voted_view = 0`, `commit_lsn = base`, and
+  `commit_chain_hash = base_chain_hash` (preserving `cluster_id`, `partition`,
+  `store`, `carried`, and group `area`).
+- Syncs subdirectories bottom-up, `<DST>`, and the parent directory of a newly
+  created `<DST>`; rolls back on error.
+- For replicated groups, restore **one replica at a time** and start without
+  `new_group`.
+- Under `Durability::Relaxed`, restoring over an earlier restore limits
+  run-book validation for runs prior to the earlier restore (resumes may answer
+  `Lagged`; see [GUARANTEES.md](GUARANTEES.md)).
+
+### Upgrading from 0.2.0 to 0.3.0 and rolling back
+
+Cross-reference [FORMATS.md](FORMATS.md) (exact format matrix) and
+[RELEASING.md](RELEASING.md) (peer protocol version rules).
+
+#### Before upgrading
+
+1. **Take a verified backup of the 0.2.0 directory** (plus views, blobs, and
+   JSON Lines export directories) while stopped. Once 0.3.0 writes new data,
+   this backup is your rollback source.
+2. **Check disk capacity for batch padding.** 0.3.0 pads every WAL batch with
+   zeros to the directory's write unit (`4 KiB`–`64 KiB`; D501, D502). Small
+   unbatched single-command appends occupy far more space than in 0.2.0 (roughly
+   48× on a 4 KiB unit and 190× on a 16 KiB unit for tiny single-record
+   batches). Directories whose write unit exceeds `64 KiB` are refused at open.
+3. **Check Server-Sent Events (SSE) compatibility.** In a mixed 0.2.0 / 0.3.0
+   fleet (or if you may roll back with active browser subscribers), configure
+   `EventIds::Compatible` before upgrading. The 0.3.0 default (`EventIds::Marks`)
+   emits three-part `@run` event ids that 0.2.0 rejects with HTTP `400`. Switch
+   to `EventIds::Marks` only after every node runs 0.3.0.
+4. **Check token claim settings.** `TokenAuth::require_claims` defaults to
+   `true` in 0.3.0 (requiring audience, token id, and `iat`). Verify issuers
+   supply those claims (or configure `require_claims(false)` explicitly) before
+   cutting over.
+5. **Check for 0.2.0 crash leftovers.** Run `zr-ctl verify <DIR>` against the
+   stopped 0.2.0 directory. If it flags blank prepared segment(s) above a gap
+   from a stopped 0.2.0 open, resolve with `drop-prepared-above-gap` only when
+   confirmed safe ([Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync)).
+
+#### How 0.3.0 opens a 0.2.0 directory
+
+| Store | What 0.3.0 reads | When 0.3.0 writes a new format |
+|---|---|---|
+| `partitions` | Reads 0.2.0 decimal count; leaves file untouched (adds empty `lock`, ignored by 0.2.0). | Only fresh directories configured with a routing seed write a `seed siphash-1-3` line. |
+| WAL (`p<NNNN>/log/*.seg`) | Reads formats `1` (0.2.0), `2`, `3`, and `5`. Never rewrites or pools existing format-1 segments. | **First append** opens a new format-5 (`ZRWAL\0\0\x05`) segment with unit-aligned zero-padded batches (D293, D294). An open with no append and no crash recovery leaves format-1 segments and `closed` untouched. Crash recovery uses temporary `settle` (`settle.new` -> `settle`; D511). |
+| Records | Reads versions `1` and `2`. | Version `2` for commands with scoped idempotency keys (`EngineConfig::idem_scope`, on by default), written only inside format-5 segments. |
+| Snapshots (`snap-*.snap`) | Reads payload versions `2` and `3`. | Writes version `3` while remembering scoped idempotency keys, version `2` otherwise. Adds temporary `snap-<P>.unsynced` mark during creation. |
+| Views (`view-*`) | Reads journal v1/v2 and base v1/v2. Does not append to journal v1. | **First commit** moves the view to the next generation with a unit-aligned journal v2 (D503) and empty `view.open` mark. Incremental compaction writes base v2. |
+| Blobs (`00..ff/*.blob`) | Reads all 0.2.0 shared-naming blobs unchanged. **Do not switch an existing shared store to `BlobScope::TenantKeyed` in place** (no migration; old names return `NotFound`). | Writes `staged-*.blob`, `pinned-*.lsn`, and `swept.time` only when `App::TRACKS_BLOBS` enables staging. |
+| JSON Lines exports | Reads unchecksummed 0.2.0 files. | **At open**, immediately begins a new numbered `.jsonl` file with per-line `crc32c` checksums and unit-aligned space padding (D504), plus `<name>.lock`. |
+| Replicated groups (`replica/`) | New in 0.3.0 (not present in 0.2.0; D317). Peer protocol `Versions::RELEASED` is `2..=2` ([RELEASING.md](RELEASING.md), [WIRE.md](WIRE.md) section 11). | Refuses development-build superblock versions `1`–`3` and legacy layout-1 `<first:020>.batch` files (`Unsupported`; expected `.frame`). Replace one replica at a time on an empty directory without `new_group`. |
+
+Future releases that bump the peer protocol keep the preceding version in
+`Versions::RELEASED` for rolling upgrades; during such upgrades monitor
+`Health::unknown_messages`, `Health::unreadable_messages`, `LinkStats::stale`,
+`LinkStats::versions_refused`, and `LinkStats::skipped`.
+
+Native wire clients negotiate `CAP_MARKS` (capability bit `4`) and WebSocket
+subprotocol `zr.v3` automatically; 0.2.0 clients continue to interoperate.
+
+#### Upgrade steps
+
+1. Stop 0.2.0 cleanly and complete the backup and verification steps above.
+2. Verify `ServerConfig::shutdown_grace >= ServerConfig::linger` (both default
+   to `5 s`) and configure any new 0.3.0 settings (`stall_after`,
+   `scrub_interval`, `follower_slow_after`, `max_follower_lag_bytes`,
+   `admin_listeners`, `token_keys_loader`).
+3. Start the 0.3.0 binary against the data directory.
+4. Check `zr-ctl health` (exit `0`), `zr-ctl stats`, and run read/query smoke
+   checks matching pre-upgrade balances/state.
+5. Once traffic is healthy across every node, switch SSE `EventIds::Compatible`
+   to `EventIds::Marks` if applicable.
+
+#### Rolling back to 0.2.0
+
+- **After any 0.3.0 write (format-5 segment, snapshot payload v3, or view
+  journal/base v2):** 0.2.0 **cannot** open the directory (it refuses format-5
+  segments with `"segment N has a damaged header"`, snapshot payload `3` with
+  `"not a snapshot of this version"`, and view journal/base v2 by version).
+  Stop 0.3.0 and **restore the pre-upgrade 0.2.0 backup** taken before the
+  upgrade.
+- **If 0.3.0 opened and stopped cleanly with zero appends and no shutdown
+  snapshot (`snapshot_on_shutdown = false`):**
+  1. If 0.3.0 crashed mid-open and left a `settle` file in any `p<NNNN>/log`,
+     open and close cleanly **once with 0.3.0 first** so `settle` is applied and
+     removed — 0.2.0 ignores `settle` and could cut and overwrite the tail it
+     guards.
+  2. `partitions`, format-1 `.seg` files, payload-v2 snapshots, v1 views, and
+     shared `.blob` files remain readable by 0.2.0 (`lock` is ignored).
+  3. For JSON Lines exports, 0.3.0 creates a new empty header-only `.jsonl` file
+     at open, which 0.2.0 refuses (`"does not begin with a header this sink wrote"`).
+     Confirm that newest file contains only the header (no committed record
+     lines) and remove it (or restore the export directory from the pre-upgrade
+     backup) before starting 0.2.0.
+- **Caveats after rollback:**
+  - Under `Durability::Relaxed`, 0.2.0 keeps no record of runs (`Storage::runs`),
+    so a crash losing a record followed by a rewrite at the same position while
+    running 0.2.0 is not caught by run checks later.
+  - If staged blobs exist and 0.2.0 releases WAL segments past unpinned facts,
+    the next 0.3.0 start permanently keeps every remaining staged blob so none
+    is lost.
+
+### Blob storage and shared-store operations
+
+#### Permanent retention rule (`D200`)
+
+`BlobStore` has **no removal operation for permanent blobs** (D200). Any blob
+committed under a shared or tenant-keyed name when staging is disabled (or when
+an application does not set `App::TRACKS_BLOBS`), and any staged blob once
+pinned by a committed fact, **remains on disk permanently**. In particular, when
+staging is off, a blob uploaded by SMTP whose `smtp.message` command is later
+refused stays on disk; upload volume is bounded by `zr.blob.store` checks, rate
+limits, `max_blob` (default `64 MiB`, hard format ceiling `1 TiB`), credentials,
+and per-tenant quotas below. Plan long-term disk capacity accordingly.
+
+#### Staging, pinning, and sweeps
+
+Staging is active only when the application sets `App::TRACKS_BLOBS` (with
+deterministic `App::blob_refs`) and the store supports staging (`FileBlobStore`
+and `MemBlobStore` do):
+
+- Uploads land as `staged-<expires>-<name>-<length>.blob` expiring after
+  `RuntimeConfig::blob_ttl` (default `300 s`) measured from the later of wall
+  clock and the newest partition record timestamp. Commands naming a staged blob
+  must be decided before expiry; watch NTP/clock discipline because a forward
+  clock jump shortens the window.
+- Each partition runs a `blob_pins` follower (`FollowerKind::BlobPins`) that
+  durably pins referenced blobs and writes `pinned-<partition>.lsn` (`ZRPN`).
+  The log never releases past unpinned facts.
+- A blob worker sweeps expired unpinned blobs every `RuntimeConfig::sweep_every`
+  (default `60 s`) up to the lowest pinning horizon across **all** partitions,
+  recording `swept.time` (`ZRSW`). **One stopped partition pauses sweeps across
+  the entire blob store** until restarted, causing `staged-*.blob` files to
+  accumulate.
+- If WAL records are released while pinning is inactive (for example,
+  `TRACKS_BLOBS` disabled, running without a blob store, or running `0.2.0`),
+  the next staged start pins all existing staged blobs permanently so no
+  referenced blob can be swept.
+- Rising `missing_blobs` (`Health::last_missing`, up to 16 entries) means a
+  committed fact named a blob never uploaded or already swept past `blob_ttl`.
+
+#### Shared vs tenant-keyed naming
+
+- **`BlobScope::Shared` (default):** files are named by content SHA-256 across
+  all callers. Anyone knowing a blob's name can read it, so never expose
+  in-process `Health::last_blob_damage` or `Health::blob_workers` panic text to
+  untrusted clients (`/healthz` already redacts them).
+- **`BlobScope::TenantKeyed`:** names are keyed per tenant with HMAC using a
+  secret of at least 16 bytes (32 random bytes recommended). **There is no secret
+  rotation:** changing the secret leaves all existing blobs unreachable
+  (`NotFound`). Keying isolates *names*, not *content* (files remain plaintext
+  on disk with content SHA-256 in the header; encrypt with `zero-rs-seal` if
+  confidentiality at rest is required). Always pass `--keyed-blobs` to
+  `zr-ctl verify` and `zr-ctl backup` on a tenant-keyed store.
+
+#### Staging bounds and per-tenant quotas (`BlobConfig`)
+
+| Setting | Default | Scope | On breach | Notes |
+|---|---|---|---|---|
+| `max_blob` | `64 MiB` | Global (max `1 TiB`) | `TooLarge` (`413`) | Checked before staging or queue bounds. |
+| `max_staged` | `65,536` blobs | Global | `StoreError::Full` / `Overloaded` (`503`, SMTP `452`) | Duplicate already-held content takes no room. |
+| `max_staged_bytes` | `16 GiB` | Global | `StoreError::Full` / `Overloaded` (`503`, SMTP `452`) | Should be at least `max_blob`. |
+| `max_staged_per_tenant` | `None` | `TenantKeyed` only | `StoreError::Full` / `Overloaded` | Prevents one tenant from exhausting global staging slots; blobs found staged at open count toward global only. |
+| `max_staged_bytes_per_tenant` | `None` | `TenantKeyed` only | `StoreError::Full` / `Overloaded` | Prevents one tenant from exhausting global staging bytes. |
+| `max_added_bytes_per_tenant` | `None` | `TenantKeyed` only (staging off) | **`StoreError::Invalid`** (not `Full`) | In-memory byte counter per tenant since store open (resets to `0` on reopen); blobs pinned from staging do not count. Retrying fails until reopen. |
+| `max_counted_tenants` | `65,536` | With `max_added_bytes_per_tenant` | **`StoreError::Invalid`** | Max `16,777,216` (`2^24`). Memory cost is ~100 bytes per counted tenant (~6.1 MiB at default, ~1.5 GiB at max). |
+
+Query per-tenant usage in-process via `BlobStore::tenant_use(tenant)`
+(`TenantUse { staged, staged_bytes, added_bytes }`). Per-tenant usage is not
+emitted on `/metrics` because tenants are keyed by 32-byte HMAC and cannot be
+enumerated safely.
+
+#### Integrity checks and worker failures
+
+- `BlobConfig::read_back` (default `true`) reads written bytes back before
+  finalizing a blob name; `BlobConfig::verify_on_read` (default `false`) runs
+  full SHA-256 on file open in addition to per-64 KiB-chunk CRC-32C checks.
+- `RuntimeConfig::blob_workers` defaults to `4` threads (`blob_queue` default
+  `1,024`). If a worker's store panics, it stops serving and its index appears
+  in `/healthz` `blob_workers` (panic text in `Health::blob_workers`). Restart
+  the node after diagnosing; if every worker stops, all blob requests fail.
