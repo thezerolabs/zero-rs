@@ -104,13 +104,15 @@ pub struct ClusterConfig {
     /// last batch of the log is reported by itself either way; a run may go
     /// on past the superblock's commit point. With it set, damage to a
     /// batch's header in a run with faults takes both copies of the header,
-    /// and often those of the batches after it too.
+    /// and often those of the batches after it too; on segments, every part
+    /// that tells each of those headers, and the marks between the batches.
     pub runs_as_one: bool,
     /// The store each replica keeps its log in. A new group takes it from
     /// the setting `ZR_SIM_STORE` ([`LogStore::from_env`]): a file per
     /// batch unless it says otherwise. A store of segments reports a run of
-    /// batches whose headers and copies are lost as one batch by itself, so
-    /// for it `runs_as_one` changes only the damage.
+    /// batches whose headers, their copies and the marks between are lost
+    /// as one batch by itself, so for it `runs_as_one` changes only the
+    /// damage.
     pub store: LogStore,
 }
 
@@ -1611,13 +1613,79 @@ impl ClusterWorld {
         }
     }
 
+    /// Under the model of runs on segments: damage to the header of the
+    /// batch at `first` on replica `i`, whose batches start at `files`,
+    /// takes every part that tells it, the frame's own header and each copy
+    /// a mark holds, and in two cases of three those of the one or two
+    /// batches after it as well; and every mark between two batches of that
+    /// run that follow each other in one segment, a byte in each of its
+    /// units, since such a mark says where the later one starts. With less,
+    /// a part left whole tells the store where each batch starts, and its
+    /// report holds no run. So it holds the run as one batch, as the store's
+    /// own rule finds runs. The marks before the log's last batch are left
+    /// whole: with them lost too, a start keeps the run's first batch as the
+    /// log's open end and nothing after it.
+    fn lose_run_on_segments(&mut self, i: usize, shape: Shape, files: &[u64], first: u64) {
+        let more = self.rng.below(3) as usize;
+        let Some(at) = files.iter().position(|&f| f == first) else {
+            return;
+        };
+        let run = &files[at..files.len().min(at + 1 + more)];
+        let joined = match files.last() {
+            Some(last) if run.last() == Some(last) => &run[..run.len() - 1],
+            _ => run,
+        };
+        let unit = shape.unit() as u64;
+        let mut aimed: Vec<(u64, u64)> = Vec::new();
+        for (seq, parts) in store::parts_on(&self.nodes[i].disk, shape) {
+            // The marks since the last frame of the run, while no other
+            // frame came between.
+            let mut since: Option<Vec<Part>> = None;
+            for part in parts {
+                match part.kind {
+                    PartKind::FrameHeader { first } | PartKind::HeaderCopy { first }
+                        if run.contains(&first) =>
+                    {
+                        aimed.push((seq, part.at + part.len / 2));
+                    }
+                    _ => {}
+                }
+                match part.kind {
+                    PartKind::FrameHeader { first } if joined.contains(&first) => {
+                        for mark in since.take().unwrap_or_default() {
+                            let end = mark.at + mark.len;
+                            let mut at = mark.at;
+                            while at < end {
+                                aimed.push((seq, (at + 8).min(end - 1)));
+                                at = (at / unit + 1) * unit;
+                            }
+                        }
+                        since = Some(Vec::new());
+                    }
+                    PartKind::FrameHeader { .. } => since = None,
+                    PartKind::Mark => {
+                        if let Some(between) = since.as_mut() {
+                            between.push(part);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (seq, offset) in aimed {
+            let mask = 1u8 << self.rng.below(8);
+            self.corrupt_segment(i, seq, offset, mask);
+        }
+    }
+
     /// Damages one byte of replica `i`'s log of segments, as the seed
     /// draws: in one case of four a part that is not a frame's header or
     /// body (a segment header, a mark, a frame's padding, zeroed space); of
     /// the rest, in one case of five a frame's header or the copy of it in
     /// a mark, and otherwise a frame's body. Under the model of runs
-    /// (`runs_as_one`), damage to a header takes its copy too, and often
-    /// those of the frames after it.
+    /// (`runs_as_one`), damage to a header takes every part that tells it,
+    /// and often those of the frames after it, with the marks between them
+    /// ([`Self::lose_run_on_segments`]).
     fn damage_segments(&mut self, i: usize, shape: Shape) {
         let aim: fn(PartKind) -> bool = if self.rng.chance(1, 4) {
             |k| {
@@ -1654,12 +1722,23 @@ impl ClusterWorld {
         let (seq, part) = hits[self.rng.below(hits.len() as u64) as usize];
         let offset = part.at + self.rng.below(part.len);
         let mask = 1u8 << self.rng.below(8);
+        let lost = match part.kind {
+            PartKind::FrameHeader { first } | PartKind::HeaderCopy { first }
+                if self.cfg.runs_as_one =>
+            {
+                Some(first)
+            }
+            _ => None,
+        };
+        // The batches as the disk tells them before the damage, so that a
+        // frame the damage leaves untold still has its place in the run.
+        let files = match lost {
+            Some(_) => self.batch_files(i),
+            None => Vec::new(),
+        };
         self.corrupt_segment(i, seq, offset, mask);
-        if let PartKind::FrameHeader { first } | PartKind::HeaderCopy { first } = part.kind
-            && self.cfg.runs_as_one
-        {
-            let files = self.batch_files(i);
-            self.lose_headers(i, &files, first);
+        if let Some(first) = lost {
+            self.lose_run_on_segments(i, shape, &files, first);
         }
     }
 

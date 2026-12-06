@@ -34,6 +34,12 @@ const SETTLE: Nanos = 30_000 * MS;
 /// The seeds of each chaos scenario unless `ZR_SIM_SEEDS` says otherwise.
 const SEEDS_OF_THREE: u64 = 24;
 const SEEDS_OF_FIVE: u64 = 12;
+/// The group of five reading under leases meets a start checked against a
+/// cut, a count every run requires, in about one seed in eight on either
+/// store (85 and 76 of 720 seeds, on segments and on batches). Twelve seeds
+/// would miss it in about one fresh draw of five, and on segments its first
+/// twelve do; forty-eight miss it in about one in four hundred.
+const SEEDS_OF_FIVE_UNDER_LEASES: u64 = 48;
 /// How far each clock may run fast or slow, in millionths, when reads go
 /// under leases: within the bound of the default lease, which allows a
 /// backup's clock to run up to 100/90 times as fast as its primary's, so
@@ -200,6 +206,11 @@ const ACROSS: &str = "runs reported across the commit point";
 
 /// Of the counts a run may leave at zero, those that the default seeds of
 /// a chaos scenario reach on each store, and that a run of it requires.
+/// On segments a count is listed only with a margin: its default seeds
+/// meet it at least twice, and its rate over 720 seeds puts it in at least
+/// two of a fresh draw of as many. The tests that lose the headers of a
+/// run on purpose require the others there: batches split and joined, and
+/// runs learned from a peer.
 struct Reached {
     batches: &'static [&'static str],
     segments: &'static [&'static str],
@@ -282,7 +293,7 @@ fn a_cluster_of_three_keeps_every_rule_through_crashes_partitions_and_damage() {
         cfg,
         Reached {
             batches: &[SPLIT, JOINED, ACROSS],
-            segments: &[],
+            segments: &[JOINED],
         },
     );
 }
@@ -320,11 +331,11 @@ fn a_cluster_of_five_reading_under_leases_keeps_every_rule_while_clocks_drift_wi
     chaos(
         5,
         25_000_000,
-        SEEDS_OF_FIVE,
+        SEEDS_OF_FIVE_UNDER_LEASES,
         under_leases,
         Reached {
             batches: &[],
-            segments: &[],
+            segments: &[JOINED],
         },
     );
 }
@@ -1555,6 +1566,135 @@ fn a_cluster_replica_that_lost_the_headers_of_neighbouring_batches_has_each_writ
         "no run of lost headers was reported joined on segments in {} seeds",
         joined.len()
     );
+}
+
+/// Two batches of replica `i`'s log, whose batches start at `files`, that
+/// follow each other in one segment with no other frame between, neither
+/// the log's first batch nor its last; the first such pair.
+fn neighbours_in_one_segment(world: &ClusterWorld, i: usize, files: &[u64]) -> Option<[u64; 2]> {
+    let inner = &files[1..files.len() - 1];
+    world.segment_parts(i).into_iter().find_map(|(_, parts)| {
+        let frames: Vec<u64> = parts
+            .iter()
+            .filter_map(|part| match part.kind {
+                PartKind::FrameHeader { first } => Some(first),
+                _ => None,
+            })
+            .collect();
+        frames
+            .windows(2)
+            .find(|pair| {
+                inner
+                    .iter()
+                    .position(|&first| first == pair[0])
+                    .is_some_and(|k| inner.get(k + 1) == Some(&pair[1]))
+            })
+            .map(|pair| [pair[0], pair[1]])
+    })
+}
+
+/// Makes replica `i`'s store, on segments of `shape`, report the batches at
+/// `run`, which follow each other in one segment, as one batch without a
+/// header: every part that tells the header of either is damaged, and
+/// every mark between them.
+fn lose_run_on_segments(
+    world: &mut ClusterWorld,
+    i: usize,
+    run: &[u64; 2],
+    shape: Shape,
+    seed: u64,
+) {
+    let (marks, pairs) = marks_between(world, i, run, shape.unit() as u64);
+    assert_eq!(
+        pairs, 1,
+        "seed {seed}: the batches at {run:?} are not neighbours in one segment"
+    );
+    lose_headers(world, i, run, 0x01, seed);
+    for (seq, offset) in marks {
+        assert!(world.corrupt_segment(i, seq, offset, 0x01));
+    }
+}
+
+/// A calm group of `replicas` on segments of 128 units of 4096 bytes. The
+/// backup that leads the next view, `b`, loses the headers of two committed
+/// batches that follow each other in one segment in the middle of its log,
+/// with every mark between them, so that its store reports the two as one
+/// batch without a header. The primary crashes as `b` starts again, and `b`
+/// takes the next view with its own log: the logs it is chosen from are of
+/// the same view and head, and a tie keeps its own. It follows no log, so
+/// no sync shows it where the batches of its run end: it has to learn that
+/// from a peer's headers, proved by the chain, split the run there and have
+/// each batch of it written again, while it takes a write. The old primary
+/// comes back, the group settles on the log it had and the write, and every
+/// rule holds.
+fn primary_with_a_run_on_segments(seed: u64, replicas: u16) {
+    let mut cfg = calm_on_segments(seed, replicas, 128);
+    cfg.tune = |c| c.commit_every = 1;
+    let LogStore::Segments(shape) = cfg.store else {
+        panic!("seed {seed}: the group is not on segments");
+    };
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 14);
+    let before = settle(&mut world);
+    for _ in 0..100 {
+        world.advance(MS);
+    }
+    let view = world.replica(p).expect("the primary is up").view();
+    let b = ((view + 1) % u64::from(replicas)) as usize;
+    let files = world.batch_files(b);
+    assert_eq!(files.len(), before.len(), "seed {seed}: {files:?}");
+    let run = neighbours_in_one_segment(&world, b, &files).unwrap_or_else(|| {
+        panic!("seed {seed}: replica {b} holds no two neighbouring batches in one segment")
+    });
+    let joined = world.report().runs_joined;
+    world.crash(b);
+    lose_run_on_segments(&mut world, b, &run, shape, seed);
+    world.crash(p);
+    world.restart(b);
+    until(&mut world, 5_000 * MS, |w| w.primary() == Some(b));
+    commit_writes(&mut world, b, 1);
+    world.restart(p);
+    let after = settle(&mut world);
+    // The run is reported as one batch without a header, and with it the
+    // batches after it up to the next whole mark, as the store's rule finds
+    // them (the mark that covers the run's last batch holds a copy of its
+    // header, lost with it). Where the batches end is learned from a peer,
+    // each batch reported joined to the one before it is split off once,
+    // and every batch of the run is written again.
+    let counts = world.counters(b);
+    let joined = world.report().runs_joined - joined;
+    assert!(
+        joined >= 1 && counts.probed >= 1 && counts.splits == joined && counts.repaired > joined,
+        "seed {seed}: the batches at {run:?} on replica {b}: {joined} reported joined, \
+         {} runs learned from a peer, {} splits, {} repaired",
+        counts.probed,
+        counts.splits,
+        counts.repaired
+    );
+    assert_eq!(after.len(), before.len() + 1, "seed {seed}: {after:?}");
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "seed {seed}: the log after the repair"
+    );
+    assert_eq!(
+        world.report().truncated,
+        0,
+        "seed {seed}: batches were cut off"
+    );
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_cluster_primary_that_took_its_view_with_a_run_of_lost_headers_on_segments_learns_from_a_peer_where_its_batches_end()
+ {
+    each(soak_seeds(86_000_000, SEEDS_OF_THREE), |seed| {
+        primary_with_a_run_on_segments(seed, 3)
+    });
+    each(soak_seeds(88_000_000, SEEDS_OF_FIVE), |seed| {
+        primary_with_a_run_on_segments(seed, 5)
+    });
 }
 
 /// A calm group whose replicas keep their logs in segments of `units`
