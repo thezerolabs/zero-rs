@@ -689,10 +689,8 @@ impl Message {
                 }
                 Body::Commit {
                     commit, commit_mem, ..
-                } => {
-                    if *commit_mem != *commit {
-                        return no_form("a Commit with a memory commit point");
-                    }
+                } if *commit_mem != *commit => {
+                    return no_form("a Commit with a memory commit point");
                 }
                 Body::DoViewChange {
                     whole,
@@ -719,19 +717,15 @@ impl Message {
                     incarnation,
                     incarnation_at,
                     ..
-                } => {
-                    if *incarnation != 0 || *incarnation_at != 0 {
-                        return no_form("a StartView with an incarnation");
-                    }
+                } if *incarnation != 0 || *incarnation_at != 0 => {
+                    return no_form("a StartView with an incarnation");
                 }
                 Body::RecoveryResponse {
                     incarnation,
                     incarnation_at,
                     ..
-                } => {
-                    if *incarnation != 0 || *incarnation_at != 0 {
-                        return no_form("a RecoveryResponse with an incarnation");
-                    }
+                } if *incarnation != 0 || *incarnation_at != 0 => {
+                    return no_form("a RecoveryResponse with an incarnation");
                 }
                 _ => {}
             }
@@ -2784,12 +2778,10 @@ mod tests {
         for (label, body) in refused {
             let m = Message::new(7, 3, 2, 9, body);
             let mut out = vec![0xaa, 0xbb];
-            let err = m
-                .encode_at(1, &mut out)
-                .expect_err(&format!("{label} must fail at version 1"));
+            let res = m.encode_at(1, &mut out);
             assert!(
-                matches!(err, EncodeError::NoForm { version: 1, .. }),
-                "{label}: got {err:?}"
+                matches!(res, Err(EncodeError::NoForm { version: 1, .. })),
+                "{label}: got {res:?}"
             );
             assert_eq!(out, [0xaa, 0xbb], "{label} appended bytes on error");
 
