@@ -1362,7 +1362,7 @@ impl SegmentStore {
             parked: BTreeMap::new(),
             parked_parts: BTreeMap::new(),
             park_mark: DoubtMark::default(),
-            park_policy: MarkPolicy::BelowHighest,
+            park_policy: MarkPolicy::Every,
             park_highest: None,
         };
         // What the rule asks for, as steps.
@@ -1558,7 +1558,7 @@ impl SegmentStore {
             open_at: store.last.filter(|_| store.open),
         };
         let park_policy = store.disk.park_policy;
-        let walked = park::walk(&*store.disk.park, &ends, false, park_policy, |first| {
+        let walked = park::walk(&*store.disk.park, &ends, true, park_policy, |first| {
             store.find(first).is_some()
         })?;
         store.disk.park_mark.seed(&walked.mark_read);

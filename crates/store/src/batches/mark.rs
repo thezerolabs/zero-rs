@@ -30,7 +30,6 @@ pub(crate) enum MarkPolicy {
     /// Mark replaces, overwrites, and appends at or below the highest batch.
     BelowHighest,
     /// Mark every single-batch rename, including tail appends and relabels.
-    #[allow(dead_code)]
     Every,
     /// Mark nothing (used for bulk staging covered by another invariant).
     #[allow(dead_code)]
