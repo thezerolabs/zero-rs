@@ -126,6 +126,20 @@ pub trait ViewStore: Send + 'static {
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         None
     }
+
+    /// How many commits the store has taken, if it counts them. Every
+    /// commit that returns `Ok` raises the count, whoever made it: through
+    /// this value or through any other that shares the same entries, as a
+    /// clone of a store kept in memory does. So two reads that give the
+    /// same count show that nothing was committed between them, whatever
+    /// the checkpoint says. Where the count starts is the store's own
+    /// affair, and it need not survive a restart.
+    ///
+    /// The default is none: the store does not say. A store that wraps
+    /// another passes this on, or gives a count of its own.
+    fn commit_count(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Reads a view from any thread while its store goes on taking commits. A

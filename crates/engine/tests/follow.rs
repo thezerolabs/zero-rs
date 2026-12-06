@@ -558,6 +558,10 @@ impl ViewStore for View {
         Ok(())
     }
 
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.commits.load(Ordering::SeqCst))
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.map.get(key).cloned())
     }

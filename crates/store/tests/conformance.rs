@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use zero_rs_store::{FileSnapshotStore, FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
+use zr_core::{Lsn, ViewBatch, ViewStore};
 use zr_io::{Dir, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
 use zr_testkit::stores::{check_snapshot_store, check_view_store};
 
@@ -135,6 +136,38 @@ fn file_view_store_that_compacts_often_on_a_real_directory() {
         "one base file and one journal remain, found {names:?}"
     );
     clear(&*dir);
+}
+
+#[test]
+fn the_view_stores_of_this_crate_count_every_commit() {
+    let mut batch = ViewBatch::new();
+    batch.put("a", "1");
+
+    // A commit through a clone counts for every clone: they share the
+    // entries.
+    let mem = MemViewStore::new();
+    let mut clone = mem.clone();
+    let first = mem
+        .commit_count()
+        .expect("a store in memory counts its commits");
+    clone.commit(&batch, Lsn(1)).expect("commit");
+    clone.commit(&ViewBatch::new(), Lsn(1)).expect("commit");
+    assert_eq!(mem.commit_count(), Some(first + 2));
+    assert!(clone.commit(&batch, Lsn(0)).is_err());
+    assert_eq!(mem.commit_count(), Some(first + 2), "a refused commit");
+
+    // An empty batch at the checkpoint the store holds changes nothing,
+    // and counts all the same.
+    let disk = SimDisk::new(34, SimClock::new(0));
+    let mut file = FileViewStore::new(disk.dir("view")).expect("open");
+    let first = file
+        .commit_count()
+        .expect("a store on files counts its commits");
+    file.commit(&batch, Lsn(1)).expect("commit");
+    file.commit(&ViewBatch::new(), Lsn(1)).expect("commit");
+    assert_eq!(file.commit_count(), Some(first + 2));
+    assert!(file.commit(&batch, Lsn(0)).is_err());
+    assert_eq!(file.commit_count(), Some(first + 2), "a refused commit");
 }
 
 #[test]

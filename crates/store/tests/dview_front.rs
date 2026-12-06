@@ -42,6 +42,20 @@ pub(crate) fn the_conformance_suite_passes_with_the_default_settings<B: BackUnde
     check_view_store(&mut || Box::new(open::<B>(&disk, &back, &DiskViewConfig::default())));
 }
 
+pub(crate) fn the_store_counts_every_commit<B: BackUnderTest>() {
+    let disk = SimDisk::new(45, SimClock::new(0));
+    let back = B::fresh();
+    let mut store = open::<B>(&disk, &back, &DiskViewConfig::default());
+    let first = store.commit_count().expect("the store counts its commits");
+    let mut batch = ViewBatch::new();
+    batch.put("a", "1");
+    store.commit(&batch, Lsn(1)).expect("commit");
+    store.commit(&ViewBatch::new(), Lsn(1)).expect("commit");
+    assert_eq!(store.commit_count(), Some(first + 2));
+    assert!(store.commit(&batch, Lsn(0)).is_err());
+    assert_eq!(store.commit_count(), Some(first + 2), "a refused commit");
+}
+
 pub(crate) fn the_conformance_suite_passes_with_a_crash_before_every_reopening<B: BackUnderTest>() {
     let disk = SimDisk::new(42, SimClock::new(0));
     let back = B::fresh();
@@ -806,6 +820,11 @@ macro_rules! dview_front_over {
             #[test]
             fn the_conformance_suite_passes_with_the_default_settings() {
                 super::the_conformance_suite_passes_with_the_default_settings::<$back>();
+            }
+
+            #[test]
+            fn the_store_counts_every_commit() {
+                super::the_store_counts_every_commit::<$back>();
             }
 
             #[test]

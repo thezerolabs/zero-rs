@@ -316,6 +316,7 @@ struct Hasty {
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
     checkpoint: Lsn,
     held: Option<(ViewBatch, Lsn)>,
+    commits: u64,
 }
 
 impl Hasty {
@@ -331,6 +332,7 @@ impl Hasty {
             inner,
             entries,
             held: None,
+            commits: 0,
         }))
     }
 }
@@ -352,7 +354,12 @@ impl ViewStore for Hasty {
         }
         self.checkpoint = checkpoint;
         self.held = Some((batch.clone(), checkpoint));
+        self.commits += 1;
         Ok(())
+    }
+
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.commits)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

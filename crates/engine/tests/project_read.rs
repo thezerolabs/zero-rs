@@ -270,6 +270,10 @@ impl ViewStore for Plain {
         Ok(())
     }
 
+    fn commit_count(&self) -> Option<u64> {
+        Some(self.commits.load(Ordering::SeqCst))
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if take_one(&self.failing) {
             return Err(StoreError::Io(std::io::Error::other(
@@ -322,6 +326,42 @@ impl ViewStore for Recorded {
             bytes: puts.chain(deletes).sum(),
             keys: batch.puts.iter().map(|(k, _)| k.clone()).collect(),
         });
+        self.inner.commit(batch, checkpoint)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.inner.reader()
+    }
+
+    fn commit_count(&self) -> Option<u64> {
+        self.inner.commit_count()
+    }
+}
+
+/// Passes everything on to the store inside it but its count of commits:
+/// a store that does not count them.
+struct Uncounted {
+    inner: MemViewStore,
+}
+
+impl ViewStore for Uncounted {
+    fn checkpoint(&self) -> Lsn {
+        self.inner.checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
         self.inner.commit(batch, checkpoint)
     }
 
@@ -738,6 +778,66 @@ fn a_record_left_out_at_the_cap_is_projected_again_if_anything_else_commits_to_t
     let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
     assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3]);
     assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 14);
+    assert_eq!(view_checkpoint(&store), Lsn(3));
+}
+
+#[test]
+fn a_record_left_out_at_the_cap_is_projected_again_after_a_commit_that_leaves_the_checkpoint_where_it_was()
+ {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(
+        &mut e,
+        b"a",
+        (0..3).map(|_| Command::Memo(vec![7; 3 << 10])),
+    );
+    let beside = MemViewStore::new();
+    let store = SharedView::new(Box::new(beside.clone()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+
+    assert!(f.step().unwrap());
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    // Something else commits to the view: it sets the count to 10 and
+    // leaves the checkpoint where the follower put it.
+    let mut outside = beside;
+    let mut batch = ViewBatch::new();
+    batch.put(count_key(b"a"), "10");
+    outside.commit(&batch, Lsn(1)).unwrap();
+    assert_eq!(view_checkpoint(&store), Lsn(1));
+    catch_up(&mut f);
+
+    // The store's count of commits moved, so the second record is
+    // projected again, against the count of 10.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3]);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 14);
+    assert_eq!(view_checkpoint(&store), Lsn(3));
+}
+
+#[test]
+fn a_record_left_out_at_the_cap_is_projected_again_whenever_the_store_does_not_count_its_commits() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    run(
+        &mut e,
+        b"a",
+        (0..3).map(|_| Command::Memo(vec![7; 3 << 10])),
+    );
+    let store = SharedView::new(Box::new(Uncounted {
+        inner: MemViewStore::new(),
+    }));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+    catch_up(&mut f);
+
+    // Nothing tells the follower that the view is as it left it, so each
+    // record left out is projected again in the next step.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 6);
     assert_eq!(view_checkpoint(&store), Lsn(3));
 }
 

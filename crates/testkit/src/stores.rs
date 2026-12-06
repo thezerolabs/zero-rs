@@ -275,8 +275,17 @@ fn commit(
     checkpoint: u64,
     rule: &str,
 ) {
+    let before = store.commit_count();
     if let Err(e) = store.commit(batch, Lsn(checkpoint)) {
         panic!("view store: {rule}: commit at {checkpoint} failed: {e}");
+    }
+    match (before, store.commit_count()) {
+        (None, None) => {}
+        (Some(before), Some(after)) if after > before => {}
+        (before, after) => panic!(
+            "view store: a store that counts its commits raises the count with each commit: \
+             the count was {before:?} before a commit at {checkpoint} and {after:?} after it"
+        ),
     }
     model.apply(batch, checkpoint);
     expect_view(store, model, rule);
@@ -351,6 +360,10 @@ impl ViewStore for Agreed {
         self.store.commit(batch, checkpoint)
     }
 
+    fn commit_count(&self) -> Option<u64> {
+        self.store.commit_count()
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let got = self.store.get(key);
         if let Some(reader) = &self.reader {
@@ -420,7 +433,9 @@ impl ViewStore for Agreed {
 /// refused commit changes nothing; a scan visits the entries with a prefix
 /// in key order and stops when told to; everything survives reopening. A
 /// store that gives out a [`ViewReader`] is read through the one it gave out
-/// when it was opened as well, at every read, and the two must agree.
+/// when it was opened as well, at every read, and the two must agree. A
+/// store that counts its commits ([`ViewStore::commit_count`]) raises the
+/// count with each commit the suite makes.
 pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     let mut store = Agreed::open(open);
     let mut model = ViewModel {
