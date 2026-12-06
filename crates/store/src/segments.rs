@@ -1193,6 +1193,7 @@ impl SegmentStore {
         let boot = Boot {
             superblock: (trusted && classed.shown).then_some(state),
             batches,
+            repairs: false,
         };
         Ok(Some((store, boot, stats)))
     }
@@ -1430,6 +1431,7 @@ impl SegmentStore {
                 self.held.push(Held::Above { after });
                 (self.plan_cut(after), After::Nothing)
             }
+            DiskOp::Remove { .. } => return Err(refuse("a removal of a range of batches")),
             DiskOp::Release { upto } => {
                 self.held.push(Held::Below { upto });
                 let (ios, hidden, _) = self.release(upto);

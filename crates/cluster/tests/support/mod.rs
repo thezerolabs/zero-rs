@@ -121,6 +121,7 @@ impl Store {
         Boot {
             superblock: self.superblock.filter(|_| shown),
             batches,
+            repairs: true,
         }
     }
 
@@ -184,6 +185,10 @@ impl Store {
             DiskOp::Truncate { after } => {
                 let _ = self.batches.split_off(&(after + 1));
                 self.truncated.push(after);
+                DiskDone::Done
+            }
+            DiskOp::Remove { first, last } => {
+                self.batches.retain(|at, _| !(first..=last).contains(at));
                 DiskDone::Done
             }
             DiskOp::Read { first } => DiskDone::Read(self.batches.get(&first).cloned()),

@@ -130,6 +130,14 @@ pub enum Held {
         /// The last position released.
         upto: u64,
     },
+    /// The batches that start at a position from `first` to `last` are
+    /// being removed, each whole.
+    Between {
+        /// The first position of the range.
+        first: u64,
+        /// The last position of the range.
+        last: u64,
+    },
 }
 
 fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
@@ -251,6 +259,7 @@ fn what_of(op: &DiskOp) -> &'static str {
         DiskOp::Replace { .. } => "the write of a batch over a damaged one",
         DiskOp::Overwrite { .. } => "the write of a batch over one that cannot be read",
         DiskOp::Truncate { .. } => "the cut of the log",
+        DiskOp::Remove { .. } => "the removal of batches from the log",
         DiskOp::Read { .. } => "a read of a batch",
         DiskOp::Superblock(_) => "a write of the superblock",
         DiskOp::Release { .. } => "the release of the log",
@@ -390,6 +399,7 @@ impl BatchStore {
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
+            repairs: false,
         };
         let store = BatchStore {
             files,
@@ -530,6 +540,7 @@ impl BatchStore {
                 files.overwrite(first, frame, held, &mut self.stats)?
             }
             DiskOp::Truncate { after } => files.truncate(after, held)?,
+            DiskOp::Remove { .. } => return Ok(Job::Failed),
             DiskOp::Read { first } => FileJob::Read { first },
             DiskOp::Release { upto } => files.release(upto, held)?,
             DiskOp::Superblock(state) => {

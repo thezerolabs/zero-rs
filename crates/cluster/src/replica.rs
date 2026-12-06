@@ -5067,6 +5067,7 @@ mod tests {
                 ..SuperblockState::default()
             }),
             batches: Vec::new(),
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5142,6 +5143,7 @@ mod tests {
                 found(4, None),
                 found(5, Some(h5)),
             ],
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5192,6 +5194,7 @@ mod tests {
                 found(4, fourth),
                 found(5, Some(fifth)),
             ],
+            repairs: true,
         };
         let mut out = Vec::new();
         let r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
@@ -5280,6 +5283,7 @@ mod tests {
                 found(3, None),
                 found(6, Some(h6)),
             ],
+            repairs: true,
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");

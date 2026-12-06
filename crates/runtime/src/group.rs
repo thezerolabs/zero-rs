@@ -876,6 +876,7 @@ fn run_from(
         DiskOp::Append { .. }
             | DiskOp::Replace { .. }
             | DiskOp::Truncate { .. }
+            | DiskOp::Remove { .. }
             | DiskOp::Superblock(_)
             | DiskOp::Release { .. }
     );

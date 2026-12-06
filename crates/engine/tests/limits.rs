@@ -224,6 +224,10 @@ impl Node {
                 let _ = batches.split_off(&(after + 1));
                 DiskDone::Done
             }
+            DiskOp::Remove { first, last } => {
+                batches.retain(|at, _| !(first..=last).contains(at));
+                DiskDone::Done
+            }
             DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),
             DiskOp::Superblock(state) => {
                 self.superblock = Some(state);
@@ -309,6 +313,7 @@ impl Group {
             let boot = Boot {
                 superblock: Some(superblock),
                 batches: Vec::<Found>::new(),
+                repairs: true,
             };
             let mut out = Vec::new();
             let cfg = Config::new(CLUSTER, 0, i as u16, N as u16, 100 + i as u64);

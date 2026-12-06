@@ -68,6 +68,19 @@ pub enum DiskOp {
         /// The last position kept.
         after: u64,
     },
+    /// Remove every batch that starts at a position from `first` to
+    /// `last`, each whole, even where it holds positions after `last`, and
+    /// no batch that starts elsewhere. A batch without a header, whose end
+    /// the store cannot see, goes too if it starts there. It is durable once
+    /// answered. Where no batch starts there, the store answers
+    /// [`DiskDone::Done`] with no write and no sync. Until it is answered, a
+    /// start finds each of its batches as it was or not at all.
+    Remove {
+        /// The first position of the range.
+        first: u64,
+        /// The last position of the range.
+        last: u64,
+    },
     /// Read the batch that starts at `first`, as it is on disk.
     Read {
         /// The batch's first position.
@@ -188,6 +201,9 @@ pub struct Boot {
     pub superblock: Option<SuperblockState>,
     /// Every batch of the log, in order of position.
     pub batches: Vec<Found>,
+    /// Whether the store can remove a range of batches, append before later
+    /// ones, and tell where no batch starts from where it cannot tell.
+    pub repairs: bool,
 }
 
 /// Why a replica could not start from what its store found.

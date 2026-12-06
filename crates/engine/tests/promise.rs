@@ -565,6 +565,7 @@ impl Alone {
         let boot = Boot {
             superblock: Some(superblock),
             batches: Vec::<Found>::new(),
+            repairs: true,
         };
         let mut out = Vec::new();
         let replica = Replica::new(Config::new(9, 0, 0, 1, 5), boot, 0, &mut out).unwrap();
@@ -603,6 +604,10 @@ impl Alone {
             }
             DiskOp::Truncate { after } => {
                 let _ = batches.split_off(&(after + 1));
+                DiskDone::Done
+            }
+            DiskOp::Remove { first, last } => {
+                batches.retain(|at, _| !(first..=last).contains(at));
                 DiskDone::Done
             }
             DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),

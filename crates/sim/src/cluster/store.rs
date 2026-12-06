@@ -937,6 +937,7 @@ mod tests {
         let boot = |batches: Vec<Found>| Boot {
             superblock: None,
             batches,
+            repairs: true,
         };
         // Batches 2 to 4 as one, and 6 and 7 as one at the end of the log.
         let b = boot(vec![
