@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zero_rs_server::{ChangeError, Protocol, Server};
 use zr_auth::token::TokenId;
-use zr_auth::{Claims, Keys, TokenAuth, issue};
+use zr_auth::{Claims, Keys, MAX_REVOKED, TokenAuth, issue};
 use zr_client::{Client, RefusalCode, Reply};
 use zr_core::Timestamp;
-use zr_gateway::{Checks, Slot};
+use zr_gateway::{ChangeRefusal, Checks, Slot};
 use zr_runtime::{Outcome, Runtime};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Command;
@@ -451,6 +451,67 @@ fn with_a_cap_a_revoked_id_is_refused_on_every_edge_while_a_token_valid_at_the_r
     runtime.shutdown();
 }
 
+/// The id of sixteen bytes whose first eight are `n`, big-endian.
+fn nth_id(n: u64) -> [u8; 16] {
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+#[test]
+fn a_revoke_a_full_table_turns_down_is_refused_with_its_reason_and_every_id_stays_held() {
+    let runtime = runtime();
+    let keys = Keys::new(1, &[0x11; 32]).unwrap();
+    // Without a cap no revoked id runs out: the table each edge starts
+    // with is full for good.
+    let mut auth = TokenAuth::new(keys.clone());
+    let now = wall();
+    for n in 0..MAX_REVOKED as u64 {
+        auth.revoke(TokenId::new(nth_id(n)), after(now, HOUR), now)
+            .unwrap();
+    }
+    let server = serve_with(&runtime, auth);
+    let mut spare = Vec::new();
+    let mut clients = one_on_each_edge(&server, &mut spare);
+    let token = token(&keys, 7, after(wall(), HOUR));
+    let held = token_at(&keys, 0, wall(), after(wall(), HOUR));
+    assert_eq!(&nth_id(0), &[0; 16], "the first id held");
+    for (edge, client) in clients.iter_mut().enumerate() {
+        client.set_credential(token.clone());
+        answered_on(edge, &balance(client));
+    }
+
+    let refused = server.revoke_token([7; 16], after(wall(), HOUR));
+    assert_eq!(
+        refused,
+        Err(ChangeError::Refused {
+            edge: 0,
+            reason: ChangeRefusal::Full
+        })
+    );
+    println!("{}", refused.unwrap_err());
+    // The token was not revoked, and no id was dropped to make room.
+    for (edge, client) in clients.iter_mut().enumerate() {
+        answered_on(edge, &balance(client));
+        client.set_credential(held.clone());
+        assert_eq!(refused_on(edge, &balance(client)), "revoked credential");
+        client.set_credential(token.clone());
+    }
+    // An id unrevoked makes room for one, on every edge.
+    let applied = server.unrevoke_token(nth_id(1)).unwrap();
+    assert_eq!((applied.edges, applied.checks), (EDGES, EDGES));
+    let applied = server
+        .revoke_token([7; 16], after(wall(), HOUR))
+        .expect("room for one on every edge");
+    assert_eq!((applied.edges, applied.checks), (EDGES, EDGES));
+    for (edge, client) in clients.iter_mut().enumerate() {
+        assert_eq!(refused_on(edge, &balance(client)), "revoked credential");
+    }
+    drop((clients, spare));
+    server.shutdown();
+    runtime.shutdown();
+}
+
 #[test]
 fn a_revoke_until_a_time_is_refused_on_every_edge_only_once_the_leeway_after_it_has_passed() {
     let runtime = runtime();
@@ -469,11 +530,16 @@ fn a_revoke_until_a_time_is_refused_on_every_edge_only_once_the_leeway_after_it_
     }
 
     // A token that expired a leeway ago cannot pass now: the time is
-    // refused, and the token still passes.
-    match server.revoke_token([7; 16], before(wall(), leeway)) {
-        Err(ChangeError::NotApplied { edge }) => assert_eq!(edge, 0),
-        other => panic!("expected the revoke not to be applied, got {other:?}"),
-    }
+    // refused, the caller is told why, and the token still passes.
+    let refused = server.revoke_token([7; 16], before(wall(), leeway));
+    assert_eq!(
+        refused,
+        Err(ChangeError::Refused {
+            edge: 0,
+            reason: ChangeRefusal::Passed
+        })
+    );
+    println!("{}", refused.unwrap_err());
     for (edge, client) in clients.iter_mut().enumerate() {
         answered_on(edge, &balance(client));
     }
@@ -509,10 +575,16 @@ fn keys_that_bind_a_held_id_to_another_secret_are_refused_on_every_edge() {
     }
 
     let rebound = Keys::new(1, &[0x99; 32]).unwrap();
-    match server.rotate_token_keys(rebound.clone()) {
-        Err(ChangeError::NotApplied { edge }) => assert_eq!(edge, 0),
-        other => panic!("expected the keys not to be applied, got {other:?}"),
-    }
+    let refused = server.rotate_token_keys(rebound.clone());
+    assert_eq!(
+        refused,
+        Err(ChangeError::Refused {
+            edge: 0,
+            reason: ChangeRefusal::Rebound { key: 1 }
+        }),
+        "the caller is told which key"
+    );
+    println!("{}", refused.unwrap_err());
     // Nothing changed on any edge: the subscriptions made under the held
     // key go on, the held key verifies, and the new secret does not.
     match handle.command("acct", Command::Deposit(5)).wait() {

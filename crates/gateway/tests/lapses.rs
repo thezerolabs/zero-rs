@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use zero_rs_gateway::{
-    Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch, Gateway, Grant, Kind, Limits,
-    Message, Outbound, Reply, RequestId, Revoke, SharedCredential, Slot, Verdict,
+    Backend, ChangeRefusal, Changed, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch, Ends,
+    Gateway, Grant, Kind, Limits, Message, Outbound, Reply, RequestId, Revoke, SharedCredential,
+    Slot, Verdict,
 };
 use zr_core::{BlobRef, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
 
@@ -57,10 +58,12 @@ impl Backend for Fake {
 /// Passes a credential `<name>/<expires>/<id>` until the wall-clock time
 /// `<expires>`, as `<name>`, and grants it that expiry and an id of sixteen
 /// copies of the first byte of `<id>`, or no id if `<id>` is empty. It
-/// refuses an id it has been told is revoked, and counts what it is shown.
+/// refuses an id it has been told is revoked, and counts what it is shown
+/// and how many grants it is asked about.
 #[derive(Default)]
 struct Expiring {
     seen: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
     revoked: Vec<[u8; 16]>,
     last: Option<Grant>,
 }
@@ -94,14 +97,19 @@ impl Check for Expiring {
         self.last
     }
 
-    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> bool {
+    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> Changed {
         match change.downcast_ref::<Revoke>() {
             Some(revoke) => {
                 self.revoked.push(revoke.id);
-                true
+                Changed::Applied(Ends::Nothing)
             }
-            None => false,
+            None => Changed::NotMine,
         }
+    }
+
+    fn holds(&self, grant: &Grant) -> bool {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        grant.id.is_none_or(|id| !self.revoked.contains(&id))
     }
 }
 
@@ -138,9 +146,23 @@ impl Check for Fixed {
 /// Passes a credential `<name>/<key>` as `<name>` while it holds the key
 /// numbered `<key>`, and grants it that key, with no expiry and no id. It
 /// takes a list of key numbers as a change: the keys it holds from then on.
+/// It says the subscriptions under the keys a change removed may end, or,
+/// if `vague`, that any may; and counts how many grants it is asked about.
+#[derive(Default)]
 struct Keyed {
     keys: Vec<u32>,
+    vague: bool,
+    asked: Arc<AtomicUsize>,
     last: Option<Grant>,
+}
+
+impl Keyed {
+    fn new(keys: Vec<u32>) -> Keyed {
+        Keyed {
+            keys,
+            ..Keyed::default()
+        }
+    }
 }
 
 impl Check for Keyed {
@@ -168,18 +190,47 @@ impl Check for Keyed {
         self.last
     }
 
-    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> bool {
-        match change.downcast_ref::<Vec<u32>>() {
-            Some(keys) => {
-                self.keys.clone_from(keys);
-                true
-            }
-            None => false,
-        }
+    fn change(&mut self, change: &dyn Any, _wall: Timestamp) -> Changed {
+        let Some(keys) = change.downcast_ref::<Vec<u32>>() else {
+            return Changed::NotMine;
+        };
+        let removed: Vec<u32> = self
+            .keys
+            .iter()
+            .copied()
+            .filter(|key| !keys.contains(key))
+            .collect();
+        self.keys.clone_from(keys);
+        Changed::Applied(if self.vague {
+            Ends::Any
+        } else if removed.is_empty() {
+            Ends::Nothing
+        } else {
+            Ends::Keys(removed)
+        })
     }
 
     fn holds(&self, grant: &Grant) -> bool {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         grant.key.is_none_or(|key| self.keys.contains(&key))
+    }
+}
+
+/// Passes everything, and turns down every change with the reason it was
+/// made with.
+struct Refusing(ChangeRefusal);
+
+impl Check for Refusing {
+    fn name(&self) -> &'static str {
+        "refusing"
+    }
+
+    fn check(&mut self, _message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+
+    fn change(&mut self, _change: &dyn Any, _wall: Timestamp) -> Changed {
+        Changed::Refused(self.0.clone())
     }
 }
 
@@ -338,7 +389,7 @@ fn a_revoke_ends_every_subscription_made_under_its_id_at_the_next_round() {
     assert!(!g.lapsing());
 
     assert_eq!(
-        g.change(&Revoke::new([b'a'; 16], Timestamp(900))),
+        g.change(&Revoke::new([b'a'; 16], Timestamp(900))).applied,
         1,
         "the check took the revoke"
     );
@@ -367,11 +418,7 @@ fn a_revoke_ends_every_subscription_made_under_its_id_at_the_next_round() {
 
 #[test]
 fn a_change_after_which_a_check_no_longer_holds_a_grant_ends_its_subscriptions_at_the_next_round() {
-    let keyed = Keyed {
-        keys: vec![1, 2],
-        last: None,
-    };
-    let checks = Checks::new().with(Slot::Authenticate, Box::new(keyed));
+    let checks = Checks::new().with(Slot::Authenticate, Box::new(Keyed::new(vec![1, 2])));
     let mut g = Gateway::new(Fake::default(), checks, Limits::default());
     g.set_time(1, Timestamp(100));
     let mut c9 = ConnState::new(ConnInfo::memory(9));
@@ -381,11 +428,11 @@ fn a_change_after_which_a_check_no_longer_holds_a_grant_ends_its_subscriptions_a
     subscribe(&mut g, &mut c7, 5, "k1", "ann/1");
     assert!(!g.lapsing());
     // A change no check applies leaves every subscription as it was.
-    assert_eq!(g.change(&"a change no check knows"), 0);
+    assert_eq!(g.change(&"a change no check knows").applied, 0);
     assert!(!g.lapsing());
 
     // Key 1 is removed.
-    assert_eq!(g.change(&vec![2u32]), 1);
+    assert_eq!(g.change(&vec![2u32]).applied, 1);
     assert!(g.lapsing(), "with no time passing: at the next round");
     let given = round(&mut g, &mut [&mut c9, &mut c7]);
     let mut ended: Vec<(u64, RequestId)> = given
@@ -420,15 +467,153 @@ fn checks_say_how_many_of_them_applied_a_change() {
         .with(Slot::Authenticate, Box::new(Expiring::default()))
         .with(Slot::Authorize, Box::new(Plain))
         .with(Slot::Custom, Box::new(Expiring::default()));
+    let taken = checks.change(&Revoke::new([1; 16], Timestamp(5)), Timestamp(1));
     assert_eq!(
-        checks.change(&Revoke::new([1; 16], Timestamp(5)), Timestamp(1)),
-        2
+        (taken.applied, taken.refused, taken.ends),
+        (2, None, Ends::Nothing)
     );
-    assert_eq!(checks.change(&"a change no check knows", Timestamp(1)), 0);
     assert_eq!(
-        Checks::new().change(&Revoke::new([1; 16], Timestamp(5)), Timestamp(1)),
+        checks
+            .change(&"a change no check knows", Timestamp(1))
+            .applied,
         0
     );
+    assert_eq!(
+        Checks::new()
+            .change(&Revoke::new([1; 16], Timestamp(5)), Timestamp(1))
+            .applied,
+        0
+    );
+}
+
+#[test]
+fn checks_name_the_first_refusal_of_a_change_and_join_what_may_end() {
+    let mut checks = Checks::new()
+        .with(Slot::Authenticate, Box::new(Keyed::new(vec![1, 2, 3])))
+        .with(Slot::Authorize, Box::new(Refusing(ChangeRefusal::Passed)))
+        .with(Slot::Custom, Box::new(Keyed::new(vec![2, 4])))
+        .with(Slot::Custom, Box::new(Refusing(ChangeRefusal::Full)));
+    let taken = checks.change(&vec![2u32], Timestamp(1));
+    assert_eq!(taken.applied, 2, "the two that know keys applied them");
+    assert_eq!(
+        taken.refused,
+        Some(ChangeRefusal::Passed),
+        "the first refusal, in slot order"
+    );
+    assert_eq!(taken.ends, Ends::Keys(vec![1, 3, 4]));
+    assert_eq!(
+        ChangeRefusal::Rebound { key: 7 }.to_string(),
+        "key 7 is held with another secret: give the new secret a new id"
+    );
+    // A check that cannot say which grants it dropped makes it any.
+    let vague = Keyed {
+        keys: vec![1],
+        vague: true,
+        ..Keyed::default()
+    };
+    let mut checks = Checks::new()
+        .with(Slot::Authenticate, Box::new(Keyed::new(vec![1, 2])))
+        .with(Slot::Custom, Box::new(vague));
+    assert_eq!(checks.change(&vec![2u32], Timestamp(1)).ends, Ends::Any);
+}
+
+/// Makes `n` subscriptions on `state`, from the request `first` on, all
+/// under `credential`.
+fn subscribe_many(
+    gateway: &mut Gateway<Fake>,
+    state: &mut ConnState,
+    first: RequestId,
+    n: u64,
+    credential: &'static str,
+) {
+    for request in first..first + n {
+        subscribe(gateway, state, request, "k", credential);
+    }
+}
+
+#[test]
+fn a_revoke_asks_the_checks_about_no_subscription_and_ends_only_those_under_its_id() {
+    let check = Expiring::default();
+    let asked = check.asked.clone();
+    let checks = Checks::new().with(Slot::Authenticate, Box::new(check));
+    let mut g = Gateway::new(Fake::default(), checks, Limits::default());
+    g.set_time(1, Timestamp(100));
+    let mut c9 = ConnState::new(ConnInfo::memory(9));
+    let mut c7 = ConnState::new(ConnInfo::memory(7));
+    subscribe_many(&mut g, &mut c9, 1, 1_000, "bob/900/b");
+    subscribe(&mut g, &mut c9, 2_000, "k", "ann/900/a");
+    subscribe(&mut g, &mut c7, 5, "k", "ann/900/a");
+
+    assert_eq!(
+        g.change(&Revoke::new([b'a'; 16], Timestamp(900))).applied,
+        1
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        0,
+        "the subscriptions under the id are found by it, and no grant is asked about"
+    );
+    let given = round(&mut g, &mut [&mut c9, &mut c7]);
+    let mut ended: Vec<(u64, RequestId)> = given
+        .iter()
+        .map(|(conn, out)| (*conn, out.request))
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [(7, 5), (9, 2_000)]);
+    assert_eq!((c9.subscriptions(), c7.subscriptions()), (1_000, 0));
+}
+
+#[test]
+fn removing_a_key_asks_the_checks_about_the_subscriptions_under_it_only() {
+    let keyed = Keyed::new(vec![1, 2]);
+    let asked = keyed.asked.clone();
+    let checks = Checks::new().with(Slot::Authenticate, Box::new(keyed));
+    let mut g = Gateway::new(Fake::default(), checks, Limits::default());
+    g.set_time(1, Timestamp(100));
+    let mut c9 = ConnState::new(ConnInfo::memory(9));
+    let mut c7 = ConnState::new(ConnInfo::memory(7));
+    subscribe_many(&mut g, &mut c9, 1, 1_000, "bob/2");
+    subscribe(&mut g, &mut c9, 2_000, "k", "ann/1");
+    subscribe(&mut g, &mut c7, 5, "k", "ann/1");
+
+    // A change that removes no key asks about nothing.
+    assert_eq!(g.change(&vec![1u32, 2, 3]).applied, 1);
+    assert_eq!(asked.load(Ordering::Relaxed), 0);
+    assert!(!g.lapsing());
+    // Key 1 is removed: the two subscriptions under it are asked about,
+    // and the thousand under key 2 are not.
+    assert_eq!(g.change(&vec![2u32, 3]).applied, 1);
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    let given = round(&mut g, &mut [&mut c9, &mut c7]);
+    let mut ended: Vec<(u64, RequestId)> = given
+        .iter()
+        .map(|(conn, out)| (*conn, out.request))
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [(7, 5), (9, 2_000)]);
+    assert_eq!((c9.subscriptions(), c7.subscriptions()), (1_000, 0));
+}
+
+#[test]
+fn a_check_that_cannot_say_which_grants_a_change_dropped_is_asked_about_every_one() {
+    let keyed = Keyed {
+        keys: vec![1, 2],
+        vague: true,
+        ..Keyed::default()
+    };
+    let asked = keyed.asked.clone();
+    let checks = Checks::new().with(Slot::Authenticate, Box::new(keyed));
+    let mut g = Gateway::new(Fake::default(), checks, Limits::default());
+    g.set_time(1, Timestamp(100));
+    let mut c9 = ConnState::new(ConnInfo::memory(9));
+    subscribe_many(&mut g, &mut c9, 1, 100, "bob/2");
+    subscribe(&mut g, &mut c9, 2_000, "k", "ann/1");
+
+    assert_eq!(g.change(&vec![2u32]).applied, 1);
+    assert_eq!(asked.load(Ordering::Relaxed), 101);
+    let given = round(&mut g, &mut [&mut c9]);
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0].1.request, 2_000);
 }
 
 #[test]
@@ -510,7 +695,10 @@ fn a_subscription_that_ends_another_way_is_forgotten() {
 
     g.set_time(2, Timestamp(10_000));
     assert!(!g.lapsing());
-    assert_eq!(g.change(&Revoke::new([b'a'; 16], Timestamp(900))), 1);
+    assert_eq!(
+        g.change(&Revoke::new([b'a'; 16], Timestamp(900))).applied,
+        1
+    );
     assert!(!g.lapsing(), "no subscription is held under the id");
     let mut lapsed = Vec::new();
     g.lapsed(&mut lapsed);

@@ -7,7 +7,9 @@ use std::time::Duration;
 use zero_rs_auth::token::TokenId;
 use zero_rs_auth::{Claims, Keys, SetKeysError, TokenAuth, issue};
 use zr_core::{RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, ConnInfo, Grant, Message, Revoke, Verdict};
+use zr_gateway::{
+    ChangeRefusal, Changed, Check, CheckCtx, ConnInfo, Ends, Grant, Message, Revoke, Verdict,
+};
 
 const SECOND: u64 = 1_000_000_000;
 const HOUR: u64 = 3_600 * SECOND;
@@ -56,23 +58,31 @@ fn keys_sent_as_a_change_verify_tokens_made_under_them() {
     let under_new = token(&new, 7);
     assert_eq!(detail(send(&mut auth, &under_new)), "invalid credential");
 
-    assert!(auth.change(&both, NOW), "the check takes keys");
+    assert_eq!(
+        auth.change(&both, NOW),
+        Changed::Applied(Ends::Nothing),
+        "the check takes keys, and removes none"
+    );
     assert_eq!(send(&mut auth, &under_new), Verdict::Pass);
     assert_eq!(
         send(&mut auth, &token(&old, 8)),
         Verdict::Pass,
         "the old key is still one of them"
     );
-    // A key left out of the keys sent is refused from then on.
-    assert!(auth.change(&new, NOW));
+    // A key left out of the keys sent is refused from then on, and the
+    // subscriptions under it are the ones to ask about.
+    assert_eq!(
+        auth.change(&new, NOW),
+        Changed::Applied(Ends::Keys(vec![1]))
+    );
     assert_eq!(
         detail(send(&mut auth, &token(&old, 9))),
         "invalid credential"
     );
     assert_eq!(send(&mut auth, &under_new), Verdict::Pass);
     // A change of a type it does not know is not applied.
-    assert!(!auth.change(&"keys", NOW));
-    assert!(!auth.change(&Timestamp(5), NOW));
+    assert_eq!(auth.change(&"keys", NOW), Changed::NotMine);
+    assert_eq!(auth.change(&Timestamp(5), NOW), Changed::NotMine);
     assert_eq!(send(&mut auth, &under_new), Verdict::Pass);
 }
 
@@ -83,7 +93,10 @@ fn a_revoke_sent_as_a_change_refuses_the_id_from_then_on() {
     let revoked = token(&keys, 7);
     assert_eq!(send(&mut auth, &revoked), Verdict::Pass);
 
-    assert!(auth.change(&Revoke::new([7; 16], Timestamp(NOW.0 + HOUR)), NOW));
+    assert_eq!(
+        auth.change(&Revoke::new([7; 16], Timestamp(NOW.0 + HOUR)), NOW),
+        Changed::Applied(Ends::Nothing)
+    );
     assert_eq!(auth.revoked(), 1);
     assert_eq!(detail(send(&mut auth, &revoked)), "revoked credential");
     assert_eq!(
@@ -137,11 +150,17 @@ fn a_grant_is_held_while_its_key_is_kept_and_its_id_is_not_revoked() {
 
     // The key that signed the first token is removed: its grant is not
     // held any more, and the subscriptions made under it end.
-    assert!(auth.change(&new, NOW));
+    assert_eq!(
+        auth.change(&new, NOW),
+        Changed::Applied(Ends::Keys(vec![1]))
+    );
     assert!(!auth.holds(&under_old), "its key is gone");
     assert!(auth.holds(&under_new));
     // The second token's id is revoked: its grant is not held either.
-    assert!(auth.change(&Revoke::new([8; 16], Timestamp(NOW.0 + HOUR)), NOW));
+    assert_eq!(
+        auth.change(&Revoke::new([8; 16], Timestamp(NOW.0 + HOUR)), NOW),
+        Changed::Applied(Ends::Nothing)
+    );
     assert!(!auth.holds(&under_new), "its id is revoked");
     // A grant that names neither a key nor an id is held whatever changes.
     assert!(auth.holds(&Grant::new(Timestamp(NOW.0 + HOUR), None)));
@@ -165,7 +184,11 @@ fn keys_that_bind_a_held_id_to_another_secret_are_refused_and_change_nothing() {
         SetKeysError::Rebound(1).to_string(),
         "key 1 is held with another secret: give the new secret a new id"
     );
-    assert!(!auth.change(&rebound, NOW), "not applied as a change");
+    assert_eq!(
+        auth.change(&rebound, NOW),
+        Changed::Refused(ChangeRefusal::Rebound { key: 1 }),
+        "not applied as a change, which says why"
+    );
     // So also within a set that adds another key.
     let mut with_another = rebound.clone();
     with_another.add(2, &[0x22; 32]).unwrap();
@@ -173,7 +196,10 @@ fn keys_that_bind_a_held_id_to_another_secret_are_refused_and_change_nothing() {
         auth.set_keys(with_another.clone()),
         Err(SetKeysError::Rebound(1))
     );
-    assert!(!auth.change(&with_another, NOW));
+    assert_eq!(
+        auth.change(&with_another, NOW),
+        Changed::Refused(ChangeRefusal::Rebound { key: 1 })
+    );
     // Nothing changed: the held key verifies, the new secret does not,
     // and a subscription made under the held key is still held.
     assert_eq!(send(&mut auth, &under_held), Verdict::Pass);
@@ -187,7 +213,7 @@ fn keys_that_bind_a_held_id_to_another_secret_are_refused_and_change_nothing() {
     assert_eq!(auth.set_keys(held.clone()), Ok(()));
     let mut both = held.clone();
     both.add(2, &[0x22; 32]).unwrap();
-    assert!(auth.change(&both, NOW));
+    assert_eq!(auth.change(&both, NOW), Changed::Applied(Ends::Nothing));
     assert_eq!(
         send(&mut auth, &token(&Keys::new(2, &[0x22; 32]).unwrap(), 9)),
         Verdict::Pass

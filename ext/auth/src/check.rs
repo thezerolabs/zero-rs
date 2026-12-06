@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use zr_core::{Refusal, RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, Grant, Message, Revoke, Unrevoke, Verdict};
+use zr_gateway::{Changed, Check, CheckCtx, Ends, Grant, Message, Revoke, Unrevoke, Verdict};
 
 use crate::failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, Failures, Source};
 use crate::keys::Keys;
@@ -725,20 +725,28 @@ impl Check for TokenAuth {
     /// [`MAX_REVOKED`](crate::MAX_REVOKED) ids are held and none has run
     /// out. An unrevoke is applied whether or not the id is held, so that
     /// one that did not reach every edge core can be sent again.
-    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> bool {
+    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> Changed {
+        let applied = |ok: bool| {
+            if ok {
+                Changed::Applied(Ends::Any)
+            } else {
+                Changed::NotMine
+            }
+        };
         if let Some(keys) = change.downcast_ref::<Keys>() {
-            return self.set_keys(keys.clone()).is_ok();
+            return applied(self.set_keys(keys.clone()).is_ok());
         }
         if let Some(revoke) = change.downcast_ref::<Revoke>() {
-            return self
-                .revoke(TokenId::new(revoke.id), revoke.until, wall)
-                .is_ok();
+            return applied(
+                self.revoke(TokenId::new(revoke.id), revoke.until, wall)
+                    .is_ok(),
+            );
         }
         if let Some(unrevoke) = change.downcast_ref::<Unrevoke>() {
             self.unrevoke(TokenId::new(unrevoke.id));
-            return true;
+            return applied(true);
         }
-        false
+        Changed::NotMine
     }
 
     /// False for a grant whose key this check no longer has, or whose id

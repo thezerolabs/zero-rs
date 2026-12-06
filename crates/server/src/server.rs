@@ -12,7 +12,7 @@ use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
 use zr_core::{App, Timestamp};
-use zr_gateway::{Budget, Checks, Refused, Revoke, Unrevoke};
+use zr_gateway::{Budget, ChangeRefusal, Checks, Refused, Revoke, Taken, Unrevoke};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
@@ -163,13 +163,9 @@ pub struct Applied {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChangeError {
-    /// No check of edge `edge` applied the change: none of them knows a
-    /// change of its type, or the one that does turned it down, as a token
-    /// check turns down a revoke while its table of revoked ids is full of
-    /// ids that have not run out, a revoke whose time has passed, and keys
-    /// that bind the id of a key it holds to another secret. This is the
-    /// first such edge in the order of the edges; others may have applied
-    /// the change.
+    /// No check of edge `edge` applied the change: none of them takes a
+    /// change of its type. This is the first edge, in the order of the
+    /// edges, that did not apply it; others may have.
     NotApplied {
         /// The edge, by its place in the order of the edges.
         edge: usize,
@@ -185,6 +181,22 @@ pub enum ChangeError {
     /// Every edge has ended. Nothing serves, and nothing applied the
     /// change.
     NoEdge,
+    /// A check of edge `edge` takes changes of this type and turned this
+    /// one down, for `reason`, as a token check turns down a revoke while
+    /// its table of revoked ids is full of ids that have not run out
+    /// ([`ChangeRefusal::Full`]), a revoke whose time has passed
+    /// ([`ChangeRefusal::Passed`]), and keys that bind the id of a key it
+    /// holds to another secret ([`ChangeRefusal::Rebound`]). This is the
+    /// first edge, in the order of the edges, that did not apply the
+    /// change; others may have. Every edge's checks are handed the same
+    /// change and turn it down for the same reason, unless they hold
+    /// different state.
+    Refused {
+        /// The edge, by its place in the order of the edges.
+        edge: usize,
+        /// Why the first check of that edge to turn the change down did.
+        reason: ChangeRefusal,
+    },
 }
 
 impl fmt::Display for ChangeError {
@@ -199,6 +211,9 @@ impl fmt::Display for ChangeError {
                 applied.edges
             ),
             ChangeError::NoEdge => write!(f, "every edge has ended, and none applied the change"),
+            ChangeError::Refused { edge, reason } => {
+                write!(f, "a check of edge {edge} turned the change down: {reason}")
+            }
         }
     }
 }
@@ -216,9 +231,9 @@ pub(crate) struct Change {
     pub(crate) seq: u64,
     /// The change, shared by every edge it is sent to.
     pub(crate) what: Arc<dyn Any + Send + Sync>,
-    /// Where the edge says how many of its checks applied it, with its
-    /// place among the edges.
-    pub(crate) done: mpsc::Sender<(usize, usize)>,
+    /// Where the edge says what its checks did with it, with its place
+    /// among the edges.
+    pub(crate) done: mpsc::Sender<(usize, Taken)>,
 }
 
 /// The changes waiting for one edge's checks. The edge reads `waiting`
@@ -1189,15 +1204,15 @@ impl Server {
         // The edges hold the only senders left: once each has applied the
         // change or ended, the wait is over.
         drop(done);
-        let mut took: Vec<Option<usize>> = vec![None; inboxes.len()];
+        let mut took: Vec<Option<Taken>> = vec![None; inboxes.len()];
         let mut left = sent.iter().filter(|&&sent| sent).count();
         let deadline = Instant::now() + CHANGE_WAIT;
         while left > 0 {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let Ok((index, checks)) = acks.recv_timeout(wait) else {
+            let Ok((index, taken)) = acks.recv_timeout(wait) else {
                 break;
             };
-            if took[index].replace(checks).is_none() {
+            if took[index].replace(taken).is_none() {
                 left -= 1;
             }
         }
@@ -1205,15 +1220,18 @@ impl Server {
         let mut waiting = 0;
         for (index, took) in took.iter().enumerate() {
             match took {
-                Some(checks) => {
+                Some(taken) => {
                     applied.edges += 1;
-                    applied.checks += checks;
+                    applied.checks += taken.applied;
                 }
                 None if sent[index] && !inboxes[index].closed() => waiting += 1,
                 None => applied.dead += 1,
             }
         }
-        if let Some(edge) = took.iter().position(|&took| took == Some(0)) {
+        if let Some(edge) = took
+            .iter()
+            .position(|took| took.as_ref().is_some_and(|taken| taken.applied == 0))
+        {
             Err(ChangeError::NotApplied { edge })
         } else if waiting > 0 {
             Err(ChangeError::NotEverywhere { applied, waiting })

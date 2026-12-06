@@ -11,7 +11,9 @@ use zero_rs_auth::{
     TokenAuth, TokenError, issue, verify,
 };
 use zr_core::{RefusalCode, Timestamp};
-use zr_gateway::{Check, CheckCtx, ConnInfo, Message, Revoke, Unrevoke, Verdict};
+use zr_gateway::{
+    ChangeRefusal, Changed, Check, CheckCtx, ConnInfo, Ends, Message, Revoke, Unrevoke, Verdict,
+};
 
 const SECRET: [u8; 32] = [0x07; 32];
 const SECOND: u64 = 1_000_000_000;
@@ -316,6 +318,14 @@ fn without_a_cap_a_full_set_of_revoked_ids_stays_full_until_one_is_unrevoked() {
         auth.revoke(ID_A, at(1_001 * HOUR as i64), much_later),
         Err(RevokeError::Full)
     );
+    assert_eq!(
+        auth.change(
+            &Revoke::new(*ID_A.as_bytes(), at(1_001 * HOUR as i64)),
+            much_later
+        ),
+        Changed::Refused(ChangeRefusal::Full),
+        "nor is it applied as a change, which says why"
+    );
     assert_eq!(auth.revoked(), MAX_REVOKED);
     // An id unrevoked makes room for one.
     assert!(auth.unrevoke(nth(5)));
@@ -450,9 +460,10 @@ fn a_revoke_until_a_time_that_has_passed_is_refused() {
             "{until:?}"
         );
     }
-    assert!(
-        !auth.change(&Revoke::new(*ID_A.as_bytes(), NOW), NOW),
-        "nor is it applied as a change"
+    assert_eq!(
+        auth.change(&Revoke::new(*ID_A.as_bytes(), NOW), NOW),
+        Changed::Refused(ChangeRefusal::Passed),
+        "nor is it applied as a change, which says why"
     );
     assert_eq!(auth.revoked(), 0);
     // A time still to come is taken.
@@ -476,16 +487,23 @@ fn a_revoke_until_a_time_is_refused_only_once_the_leeway_after_it_has_passed() {
             "{until:?}"
         );
     }
-    assert!(!auth.change(&Revoke::new(*ID_A.as_bytes(), at(-30 * SECOND as i64)), NOW));
+    assert_eq!(
+        auth.change(&Revoke::new(*ID_A.as_bytes(), at(-30 * SECOND as i64)), NOW),
+        Changed::Refused(ChangeRefusal::Passed)
+    );
     assert_eq!(auth.revoked(), 0);
     // A nanosecond later it could still pass now, so the time is taken,
     // as the time given and as a change.
     auth.revoke(ID_A, at(-30 * SECOND as i64 + 1), NOW).unwrap();
     assert_eq!(refused(check(&mut auth, &token)), "revoked credential");
-    assert!(auth.change(
-        &Revoke::new(*ID_B.as_bytes(), at(-30 * SECOND as i64 + 1)),
-        NOW
-    ));
+    assert_eq!(
+        auth.change(
+            &Revoke::new(*ID_B.as_bytes(), at(-30 * SECOND as i64 + 1)),
+            NOW
+        ),
+        Changed::Applied(Ends::Nothing),
+        "the gateway ends the subscriptions under a revoked id itself"
+    );
     assert_eq!(auth.revoked(), 2);
 }
 
@@ -604,9 +622,13 @@ fn without_a_cap_a_revoked_id_is_held_on_every_check_until_it_is_unrevoked() {
     // Unrevoked, by a call or as a change, the token passes again.
     assert!(unseen.unrevoke(ID_A));
     assert!(!unseen.unrevoke(ID_A), "it is held no longer");
-    assert!(seen.change(&Unrevoke::new(*ID_A.as_bytes()), later));
-    assert!(
+    assert_eq!(
         seen.change(&Unrevoke::new(*ID_A.as_bytes()), later),
+        Changed::Applied(Ends::Nothing)
+    );
+    assert_eq!(
+        seen.change(&Unrevoke::new(*ID_A.as_bytes()), later),
+        Changed::Applied(Ends::Nothing),
         "an unrevoke of an id not held is taken, so that it can be sent again"
     );
     for auth in [&mut seen, &mut unseen] {

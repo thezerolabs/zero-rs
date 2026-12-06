@@ -9,6 +9,7 @@
 //! on anything; state it needs must already be in memory.
 
 use std::any::Any;
+use std::fmt;
 
 use zr_core::{Nanos, Refusal, Timestamp};
 
@@ -148,6 +149,122 @@ impl Unrevoke {
     }
 }
 
+/// What a check did with a change sent to it while the server runs: see
+/// [`Check::change`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Changed {
+    /// The check takes no change of this type, as the default says.
+    NotMine,
+    /// The check applied the change. [`Ends`] says which subscriptions it
+    /// may no longer hold the grant of from then on.
+    Applied(Ends),
+    /// The check takes changes of this type and turned this one down, for
+    /// the reason given. Nothing of it was applied.
+    Refused(ChangeRefusal),
+}
+
+/// The subscriptions whose grant a check may have stopped holding with a
+/// change it applied: those the gateway asks it about, with
+/// [`Check::holds`], and ends if it no longer holds them. The gateway asks
+/// about no other, so the work a change costs is in proportion to the
+/// subscriptions it can end.
+///
+/// There is no default: a check names what it may have dropped, since
+/// saying too little leaves subscriptions running under grants it no
+/// longer holds. One that cannot tell says [`Ends::Any`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ends {
+    /// None: the check holds every grant it held before. The subscriptions
+    /// made under the id of a [`Revoke`] end whatever a check says, so a
+    /// check that applied one says this.
+    Nothing,
+    /// Those whose grant names one of these keys: see [`Grant::key`].
+    Keys(Vec<u32>),
+    /// Any of them: the gateway asks about every grant its subscriptions
+    /// hold, a cost in proportion to all of them.
+    Any,
+}
+
+impl Ends {
+    /// What two checks may no longer hold, together.
+    fn and(self, other: Ends) -> Ends {
+        match (self, other) {
+            (Ends::Any, _) | (_, Ends::Any) => Ends::Any,
+            (Ends::Nothing, ends) | (ends, Ends::Nothing) => ends,
+            (Ends::Keys(mut keys), Ends::Keys(more)) => {
+                keys.extend(more);
+                Ends::Keys(keys)
+            }
+        }
+    }
+}
+
+/// Why a check turned down a change of a type it takes: see
+/// [`Changed::Refused`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeRefusal {
+    /// A [`Revoke`] cannot be held: the check holds as many revoked ids as
+    /// it can, and none of them has run out.
+    Full,
+    /// The time the change gives has passed: a [`Revoke`] whose `until`,
+    /// with the check's leeway, is not later than the time of the round.
+    Passed,
+    /// The change binds the id `key` of a key the check holds to another
+    /// secret. A new secret takes a new id.
+    Rebound {
+        /// The key's id.
+        key: u32,
+    },
+    /// Another reason, in the check's words.
+    Other(String),
+}
+
+impl fmt::Display for ChangeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChangeRefusal::Full => f.write_str(
+                "the table of revoked ids is full of ids that have not run out: unrevoke some, \
+                 or retire their key",
+            ),
+            ChangeRefusal::Passed => f.write_str("the time given, with the leeway, has passed"),
+            ChangeRefusal::Rebound { key } => write!(
+                f,
+                "key {key} is held with another secret: give the new secret a new id"
+            ),
+            ChangeRefusal::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// What the checks of one edge core did with a change: see
+/// [`Checks::change`]. The default is what no check did anything with:
+/// none applied it, none turned it down, and nothing ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Taken {
+    /// How many checks applied it.
+    pub applied: usize,
+    /// Why the first check, in slot order, that turned it down did, if one
+    /// did.
+    pub refused: Option<ChangeRefusal>,
+    /// Which subscriptions the checks that applied it may no longer hold
+    /// the grant of, together.
+    pub ends: Ends,
+}
+
+impl Default for Taken {
+    fn default() -> Taken {
+        Taken {
+            applied: 0,
+            refused: None,
+            ends: Ends::Nothing,
+        }
+    }
+}
+
 /// One check. Each edge core has its own instance, so a check needs no
 /// locking for its own state.
 pub trait Check: Send + 'static {
@@ -239,20 +356,24 @@ pub trait Check: Send + 'static {
     }
 
     /// Takes a change sent to the checks of every edge core while the
-    /// server runs, such as new keys or a [`Revoke`], and says whether it
-    /// applied it.
+    /// server runs, such as new keys or a [`Revoke`], and says what it did
+    /// with it.
     ///
     /// The edge core calls this between rounds of work, never while a
     /// message is being checked, so a check keeps reading its own state
     /// without a lock. `wall` is the time of the round. A check downcasts
-    /// `change` to the types it knows and returns false for any other, as
-    /// the default does: a server that sends a change no check applied
-    /// says so to its caller.
+    /// `change` to the types it knows and returns [`Changed::NotMine`] for
+    /// any other, as the default does: a server that sends a change no
+    /// check applied says so to its caller. A check that turns down a
+    /// change of a type it takes returns [`Changed::Refused`] with the
+    /// reason, which the server gives its caller. One that applies a change
+    /// says, with [`Ends`], which subscriptions it may no longer hold the
+    /// grant of: the gateway asks about those only.
     ///
     /// A check that wraps another passes this on to it.
-    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> bool {
+    fn change(&mut self, change: &dyn Any, wall: Timestamp) -> Changed {
         let _ = (change, wall);
-        false
+        Changed::NotMine
     }
 
     /// Whether the check still takes the credential a subscription was
@@ -260,12 +381,12 @@ pub trait Check: Send + 'static {
     /// default.
     ///
     /// After a change that some check of the edge core applied, the
-    /// gateway asks this of every check for each grant its subscriptions
-    /// hold, once for the change and never for a message, and ends with a
-    /// refusal each subscription whose grant a check no longer holds: a
-    /// token check, for one, holds no grant whose key it no longer has or
-    /// whose id it has revoked. The question is about the check's own
-    /// state, so it must be cheap: no allocation and no lock.
+    /// gateway asks this of every check for each grant the change may end
+    /// (see [`Ends`]), once for the change and never for a message, and
+    /// ends with a refusal each subscription whose grant a check no longer
+    /// holds: a token check, for one, holds no grant whose key it no longer
+    /// has or whose id it has revoked. The question is about the check's
+    /// own state, so it must be cheap: no allocation and no lock.
     ///
     /// A check that wraps another passes this on to it.
     fn holds(&self, grant: &Grant) -> bool {
@@ -353,14 +474,25 @@ impl Checks {
         self.checks.is_empty()
     }
 
-    /// Hands `change` to every check, in slot order, and returns how many
-    /// of them applied it: see [`Check::change`].
-    pub fn change(&mut self, change: &dyn Any, wall: Timestamp) -> usize {
-        let mut applied = 0;
+    /// Hands `change` to every check, in slot order, and returns what they
+    /// did with it: how many applied it, the reason of the first that
+    /// turned it down, and the subscriptions those that applied it may no
+    /// longer hold the grant of. See [`Check::change`].
+    pub fn change(&mut self, change: &dyn Any, wall: Timestamp) -> Taken {
+        let mut taken = Taken::default();
         for (_, check) in &mut self.checks {
-            applied += usize::from(check.change(change, wall));
+            match check.change(change, wall) {
+                Changed::NotMine => {}
+                Changed::Applied(ends) => {
+                    taken.applied += 1;
+                    taken.ends = std::mem::replace(&mut taken.ends, Ends::Nothing).and(ends);
+                }
+                Changed::Refused(reason) => {
+                    taken.refused.get_or_insert(reason);
+                }
+            }
         }
-        applied
+        taken
     }
 
     /// Whether every check still holds `grant`: see [`Check::holds`].

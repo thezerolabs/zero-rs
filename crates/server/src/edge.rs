@@ -30,7 +30,7 @@ use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
     Budget, Carrier, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
-    Outbound, RequestId, Transport, VerifiedName,
+    Outbound, RequestId, Taken, Transport, VerifiedName,
 };
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
@@ -683,7 +683,7 @@ impl<A: App> Edge<A> {
     }
 
     /// Hands the changes sent to the edge's checks to them, and tells the
-    /// sender of each how many applied it.
+    /// sender of each what they did with it.
     fn take_changes(&mut self) {
         #[cfg(test)]
         self.shared
@@ -694,13 +694,13 @@ impl<A: App> Edge<A> {
         for change in self.changes.drain(..) {
             // The server sends the changes in order; one older than a
             // change already taken in is never applied after it.
-            let applied = if change.seq > self.last_change {
+            let taken = if change.seq > self.last_change {
                 self.last_change = change.seq;
                 self.gateway.change(&*change.what)
             } else {
-                0
+                Taken::default()
             };
-            let _ = change.done.send((self.index, applied));
+            let _ = change.done.send((self.index, taken));
         }
     }
 
@@ -2531,8 +2531,12 @@ mod tests {
             zr_gateway::Verdict::Pass
         }
 
-        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> bool {
-            change.is::<Note>()
+        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> zr_gateway::Changed {
+            if change.is::<Note>() {
+                zr_gateway::Changed::Applied(zr_gateway::Ends::Nothing)
+            } else {
+                zr_gateway::Changed::NotMine
+            }
         }
     }
 
@@ -2600,13 +2604,13 @@ mod tests {
             zr_gateway::Verdict::Pass
         }
 
-        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> bool {
+        fn change(&mut self, change: &dyn Any, _wall: zr_core::Timestamp) -> zr_gateway::Changed {
             match change.downcast_ref::<Numbered>() {
                 Some(Numbered(n)) => {
                     self.taken.lock().unwrap()[self.edge].push(*n);
-                    true
+                    zr_gateway::Changed::Applied(zr_gateway::Ends::Nothing)
                 }
-                None => false,
+                None => zr_gateway::Changed::NotMine,
             }
         }
     }
@@ -2692,7 +2696,8 @@ mod tests {
             let answers = [
                 acks.recv_timeout(wait).unwrap(),
                 acks.recv_timeout(wait).unwrap(),
-            ];
+            ]
+            .map(|(edge, taken)| (edge, taken.applied));
             assert_eq!(answers, [(0, 1), (0, 0)], "the older change is not applied");
             assert_eq!(taken.lock().unwrap()[0], [2]);
         });
