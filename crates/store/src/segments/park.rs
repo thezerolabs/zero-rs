@@ -4,29 +4,28 @@
 //!
 //! The segments stay one run of positions, written only at their end.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use zr_io::Dir;
-use zr_wal::batch::{
-    BATCH_HEADER, BatchHeader, check_batch, decode_batch_header, encode_batch_header,
-};
+use zr_wal::batch::BatchHeader;
 
 use super::{Io, unsound};
-use crate::batches::files::{Record, record_for, record_of};
-use crate::batches::{BATCH_AT, SECTOR, batch_file, batch_of, read_all};
+#[cfg(test)]
+use crate::batches::files::record_for;
+use crate::batches::files::{classify_frame, sector_of};
+use crate::batches::{BATCH_AT, SECTOR, SPARE_MARK, batch_file, batch_of, part_of, read_all};
 
 /// The name of the park's directory inside the log's directory.
 pub(super) const PARK: &str = "park";
 
-/// The persist record of a parked batch whose header is lost: a sector
-/// that is neither zeros nor a header, which the batch store's walk takes
-/// for the record of a batch that was written whole and damaged since.
-pub(super) const NO_HEADER: [u8; SECTOR] = [0x5a; SECTOR];
+/// The first sector of a parked batch whose header is lost: matches the batch
+/// store's unknown-header copy sector.
+pub(super) const NO_HEADER: [u8; SECTOR] = SPARE_MARK;
 
-/// The bytes of the file of a parked batch: its persist record, then
-/// `frame`; or, for a batch whose header is lost, the record that says so,
-/// alone. Only tests call this shorthand.
+/// The bytes of the file of a parked batch: its header copy, then `frame`; or,
+/// for a batch whose header is lost, [`NO_HEADER`] alone. Only tests call this
+/// shorthand.
 #[cfg(test)]
 pub(super) fn entry(frame: Option<&[u8]>) -> Vec<u8> {
     match frame {
@@ -41,20 +40,17 @@ pub(super) fn entry(frame: Option<&[u8]>) -> Vec<u8> {
 
 /// The bytes of a parked file for a batch moved from the segments: where its
 /// header is known (from the frame or from a mark's copy), its encoded
-/// header as the persist record followed by `frame`; otherwise the pattern
-/// record alone.
+/// header as the first sector followed by `frame`; otherwise [`NO_HEADER`]
+/// alone.
+#[cfg(test)]
 pub(super) fn entry_for(header: Option<&BatchHeader>, frame: &[u8]) -> Vec<u8> {
-    match header {
-        Some(header) => {
-            let mut bytes = Vec::with_capacity(SECTOR + frame.len());
-            let mut sector = [0u8; SECTOR];
-            sector[..BATCH_HEADER].copy_from_slice(&encode_batch_header(header));
-            bytes.extend_from_slice(&sector);
-            bytes.extend_from_slice(frame);
-            bytes
-        }
-        None => NO_HEADER.to_vec(),
+    let sector = header.map_or(NO_HEADER, sector_of);
+    let mut bytes = Vec::with_capacity(SECTOR + frame.len());
+    bytes.extend_from_slice(&sector);
+    if header.is_some() {
+        bytes.extend_from_slice(frame);
     }
+    bytes
 }
 
 /// Steps that remove `firsts` from the park: each emptied and synced in the
@@ -71,7 +67,7 @@ pub(super) fn remove_ios(firsts: Vec<u64>) -> Vec<Io> {
     ios
 }
 
-/// The frame a file of the park holds, after its persist record.
+/// The frame a file of the park holds, after its header-copy sector.
 pub(super) fn frame_of(bytes: &[u8]) -> &[u8] {
     bytes.get(BATCH_AT as usize..).unwrap_or_default()
 }
@@ -147,18 +143,8 @@ pub(super) struct Walked {
     pub(super) leftovers: u64,
     /// Files without a byte, removed.
     pub(super) empty: u64,
-    /// The last file, whose write never completed, removed.
+    /// Temporary `.part` files without a matching `.frame`, removed.
     pub(super) dropped: u64,
-    /// Persist records written for whole frames that lacked one.
-    pub(super) recorded: u64,
-}
-
-/// The first positions of the batches whose files `dir` holds, lowest
-/// first.
-fn listed(dir: &dyn Dir) -> io::Result<Vec<u64>> {
-    let mut firsts: Vec<u64> = dir.list()?.iter().filter_map(|n| batch_of(n)).collect();
-    firsts.sort_unstable();
-    Ok(firsts)
 }
 
 /// One file of the park, as a start reads it.
@@ -167,20 +153,17 @@ struct Entry {
     header: Option<BatchHeader>,
     intact: bool,
     bytes: u64,
-    /// The record to write for a whole frame that lacks one.
-    record: Option<[u8; SECTOR]>,
 }
 
 /// Reads the park in `dir` as a start does, beside segments that stand at
 /// `ends` and hold a batch at each first position `holds` says, and says
 /// what to do about it.
 ///
-/// A whole frame is kept, with its record written if it lacks one. The
-/// last file, with no record and a frame that fails its checks, is a write
-/// that never completed, and is dropped. Any other file is kept as faulty,
-/// with the header its record or frame still holds, if any. A batch
-/// without a header reaches to the next file, and past the last without
-/// end. Then:
+/// Every `<first>.part` is removed (counted as dropped when no `.frame` of the
+/// same first exists), and every empty `.frame` is removed before reading.
+/// Every remaining `.frame` is classified without modifying it. A batch
+/// without a header reaches to the next file, and past the last without end.
+/// Then:
 ///
 /// - The last file named at or below the base, if it has no header and
 ///   reaches past the base, is named again after the base: a release whose
@@ -196,74 +179,55 @@ struct Entry {
 ///
 /// What goes is emptied, lowest first, and synced, before the names go:
 /// a removal a crash undid leaves files without a byte, and those are
-/// removed before any end is judged. Records are written last.
+/// removed before any end is judged.
 pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> io::Result<Walked> {
     let mut walked = Walked::default();
-    if listed(dir)?.is_empty() {
+    let listed = dir.list()?;
+    let mut parts: Vec<(u64, String)> = Vec::new();
+    let mut firsts: Vec<u64> = Vec::new();
+    for name in listed {
+        if let Some(first) = part_of(&name) {
+            parts.push((first, name));
+        } else if let Some(first) = batch_of(&name) {
+            firsts.push(first);
+        }
+    }
+    if parts.is_empty() && firsts.is_empty() {
         return Ok(walked);
     }
-    // A process that died with the machine up may have left changes to
-    // the directory that were never synced: they are made durable before
-    // anything is done on them.
-    dir.sync()?;
-    let mut files = Vec::new();
-    let mut zero = Vec::new();
-    for first in listed(dir)? {
-        let mut file = dir.open(&batch_file(first))?;
-        file.sync()?;
-        let bytes = read_all(&*file)?;
-        if bytes.is_empty() {
-            zero.push(first);
-        } else {
-            files.push((first, bytes));
+    parts.sort_unstable();
+    firsts.sort_unstable();
+    let frame_firsts: BTreeSet<u64> = firsts.iter().copied().collect();
+    for (first, name) in parts {
+        dir.remove(&name)?;
+        if !frame_firsts.contains(&first) {
+            walked.dropped += 1;
         }
     }
-    let last = files.last().map(|(first, _)| *first);
-    let mut entries = Vec::with_capacity(files.len());
-    let mut gone = Vec::new();
-    for (first, bytes) in &files {
-        let first = *first;
-        let file_bytes = bytes.len() as u64;
-        if bytes[..] == NO_HEADER[..] {
-            entries.push(Entry {
-                first,
-                header: None,
-                intact: false,
-                bytes: file_bytes,
-                record: None,
-            });
+    let mut entries = Vec::with_capacity(firsts.len());
+    let mut zero = Vec::new();
+    for first in firsts {
+        let name = batch_file(first);
+        let file = dir.open(&name)?;
+        let len = file.len()?;
+        if len == 0 {
+            drop(file);
+            zero.push(first);
             continue;
         }
-        let frame = frame_of(bytes);
-        let record = record_of(bytes, first);
-        let named = |h: &BatchHeader| h.first.0 == first;
-        match check_batch(frame) {
-            Ok(h) if named(&h) => entries.push(Entry {
-                first,
-                header: Some(h),
-                intact: true,
-                bytes: file_bytes,
-                record: (record != Record::Whole(h)).then(|| record_for(frame)),
-            }),
-            _ => {
-                let header = match record {
-                    Record::Whole(h) => Some(h),
-                    Record::Zero if Some(first) == last => {
-                        walked.dropped += 1;
-                        gone.push(first);
-                        continue;
-                    }
-                    Record::Zero | Record::Damaged => decode_batch_header(frame).ok().filter(named),
-                };
-                entries.push(Entry {
-                    first,
-                    header,
-                    intact: false,
-                    bytes: file_bytes,
-                    record: None,
-                });
-            }
+        let bytes = read_all(&*file)?;
+        drop(file);
+        if bytes.is_empty() {
+            zero.push(first);
+            continue;
         }
+        let (header, intact) = classify_frame(first, &bytes);
+        entries.push(Entry {
+            first,
+            header,
+            intact,
+            bytes: bytes.len() as u64,
+        });
     }
     // Where each ends: its header says, or else the next file's name, or
     // nothing past the last.
@@ -283,13 +247,12 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
             from: entries[i].first,
             to: after,
         });
-        // The new name takes the place of an empty file or a dropped last
-        // write there.
+        // The new name takes the place of an empty file there.
         zero.retain(|first| *first != after);
-        gone.retain(|first| *first != after);
         entries[i].first = after;
     }
     let held = base.max(ends.closed);
+    let mut gone = Vec::new();
     let mut kept = Vec::with_capacity(entries.len());
     for (entry, end) in entries.into_iter().zip(ends_of) {
         let first = entry.first;
@@ -330,15 +293,13 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
         unlinked.sort_unstable();
         walked.ios.push(Io::ParkUnlink { firsts: unlinked });
     }
+    if !matches!(
+        walked.ios.last(),
+        Some(Io::ParkSync | Io::ParkUnlink { .. } | Io::ParkRename { .. })
+    ) {
+        walked.ios.push(Io::ParkSync);
+    }
     for entry in kept {
-        if let Some(record) = entry.record {
-            walked.recorded += 1;
-            walked.ios.push(Io::ParkWrite {
-                first: entry.first,
-                at: 0,
-                bytes: record.to_vec(),
-            });
-        }
         let parked = Parked {
             header: entry.header,
             intact: entry.intact,
@@ -348,4 +309,9 @@ pub(super) fn walk(dir: &dyn Dir, ends: &Ends, holds: impl Fn(u64) -> bool) -> i
         walked.park.entries.insert(entry.first, parked);
     }
     Ok(walked)
+}
+
+/// The first sector of a parked entry with optional known header.
+pub(super) fn entry_sector(header: Option<&BatchHeader>) -> [u8; SECTOR] {
+    header.map_or(NO_HEADER, sector_of)
 }

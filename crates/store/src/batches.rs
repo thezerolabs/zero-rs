@@ -1,20 +1,26 @@
 //! The store that keeps one replica's log and superblock, for the
 //! replicated cluster (D317).
 //!
-//! The log is a file per batch, named by the batch's first position. The
-//! batch itself starts at byte 512. The sector before it holds the persist
-//! record: a copy of the batch's header, written only once the batch is
-//! durable. At start the record tells an append that never completed, which
-//! is dropped, from a batch that completed and was damaged since, which is
-//! faulty and never dropped.
+//! The log is a file per batch, named `<first:020>.frame` by the batch's
+//! first position. The batch itself starts at byte 512, after a sector that
+//! holds a copy of its header. Each append, replace or overwrite writes the
+//! header copy and the frame to `<first:020>.part` after setting its length,
+//! syncs the part, renames it to `<first:020>.frame`, and syncs the
+//! directory. No data is written to a `.frame` file after its rename: only a
+//! cut or a removal empties it before taking its name.
+//!
+//! At start, `<first:020>.batch` names from earlier development builds are
+//! refused before anything is written. Every `<first:020>.part` is removed
+//! (counted as dropped when no `.frame` of the same first exists), leftovers
+//! at or below the trusted base are removed, and every empty `.frame` is
+//! removed before reading. Every remaining `.frame` is reported intact or
+//! faulty, never dropped, with no data written into it.
 //!
 //! The store carries out [`DiskOp`]s in phases: [`BatchStore::begin`]
 //! makes the first writes, and each [`BatchStore::step`] the next syncs
 //! and writes, until the operation is done. A runtime runs every phase at
 //! once ([`BatchStore::run`]); the simulator spreads them over time, so
-//! that a crash can fall between any two. A write or a sync that fails is
-//! never retried: the store reports it and stops, and opening it again
-//! reads back what the files really hold.
+//! that a crash can fall between any two.
 //!
 //! The log is released from its front: once the superblock that names the
 //! last position released is durable, the store removes the files of the
@@ -27,18 +33,12 @@
 //! snapshot received from a peer, written to [`RECEIVED_SNAPSHOT`] and
 //! checked whole before it takes its place among the others.
 //!
-//! A batch is never written over in place unless the replica asks for it:
-//! [`DiskOp::Replace`] writes a damaged batch again with the bytes of the
-//! one that was there, in its own file, so a write torn by a crash harms no
-//! other batch, and the persist record of the file still tells the batch as
-//! one that completed (D350). [`DiskOp::Overwrite`] writes a batch over one
-//! that cannot be read, in that batch's file, and only where the file is
-//! the place of exactly that batch: the next file, if there is one, is
-//! named by the position after its last. The steps are a replace's, so
-//! the record, which a batch that completed left other than zeros, stays
-//! so from the first write to the last: a crash in between leaves a batch
-//! at that position, the old one or the new one, whole or faulty, and
-//! never an append to drop.
+//! [`DiskOp::Replace`] writes a damaged batch again into a fresh `.part` and
+//! renames it over the `.frame` once synced, so the old file stands whole
+//! until replaced atomically. [`DiskOp::Overwrite`] does the same over a
+//! batch that cannot be read, and only where the file is the place of
+//! exactly that batch: the next file, if there is one, is named by the
+//! position after its last.
 
 use std::io;
 use std::sync::Arc;
@@ -75,25 +75,63 @@ pub(crate) const SECTOR: usize = 512;
 /// it replaces. No batch's file has its name.
 const SPARE: &str = "spare.part";
 
-/// What a start writes over the first sector of the spare before it copies
-/// a batch into it: no persist record of any batch. If the write of the
-/// record that follows is lost, the copy's record reads as damaged, which
-/// a start never drops, rather than as never written.
-const SPARE_MARK: [u8; SECTOR] = [0xff; SECTOR];
+/// The sector written at offset 0 of a copy when no header is known for the
+/// batch.
+pub(crate) const SPARE_MARK: [u8; SECTOR] = [0xff; SECTOR];
+
+/// Parses a 20-digit decimal position followed by `suffix`.
+fn numbered(name: &str, suffix: &str) -> Option<u64> {
+    let digits = name.strip_suffix(suffix)?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 
 /// The name of the file of the batch that starts at `first`.
 pub fn batch_file(first: u64) -> String {
-    format!("{first:020}.batch")
+    format!("{first:020}.frame")
 }
 
 /// The first position of the batch whose file is `name`, if it is the file
 /// of a batch.
 pub fn batch_of(name: &str) -> Option<u64> {
-    let digits = name.strip_suffix(".batch")?;
-    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    numbered(name, ".frame")
+}
+
+/// The temporary name a batch at `first` is written to before it is synced
+/// and renamed to [`batch_file`].
+pub(crate) fn part_file(first: u64) -> String {
+    format!("{first:020}.part")
+}
+
+/// The first position of a temporary batch file, if `name` is one.
+pub(crate) fn part_of(name: &str) -> Option<u64> {
+    numbered(name, ".part")
+}
+
+/// The first position of an earlier-layout batch file, if `name` is one.
+pub(crate) fn legacy_batch_of(name: &str) -> Option<u64> {
+    numbered(name, ".batch")
+}
+
+/// Refuses a directory that holds any `<20 digits>.batch` file from an
+/// earlier development layout without writing anything.
+pub(crate) fn refuse_legacy(dir: &dyn Dir) -> io::Result<()> {
+    let mut names = dir.list()?;
+    names.sort_unstable();
+    if let Some(name) = names.into_iter().find(|n| legacy_batch_of(n).is_some()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the log holds {name}, a batch in the layout of an earlier build, which this \
+                 version does not read; move the replica's directory away and start the replica \
+                 on an empty one, without forming a new group, so that it recovers from its \
+                 peers; do this for one replica at a time, and never for more than f at once"
+            ),
+        ));
     }
-    digits.parse().ok()
+    Ok(())
 }
 
 /// A change in which batches a store holds durable, by chain hash, for
@@ -305,7 +343,11 @@ impl BatchStore {
         cluster_id: u64,
         partition: u32,
     ) -> io::Result<()> {
-        if log.list()?.iter().any(|name| batch_of(name).is_some()) {
+        if log
+            .list()?
+            .iter()
+            .any(|name| batch_of(name).is_some() || legacy_batch_of(name).is_some())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a new replica's log directory holds batches: remove them if the log they hold is not wanted, then format again",
@@ -373,6 +415,7 @@ impl BatchStore {
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
     ) -> io::Result<(BatchStore, Boot, BootStats)> {
+        refuse_legacy(&*log)?;
         let mut stats = BootStats::default();
         let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,

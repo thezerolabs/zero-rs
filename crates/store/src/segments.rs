@@ -69,8 +69,8 @@ use zr_wal::segments::{
 };
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
-use crate::batches::files::record_for;
-use crate::batches::{BATCH_AT, batch_file, read_all};
+use crate::batches::files::{record_for, write_part};
+use crate::batches::{BATCH_AT, SECTOR, batch_file, part_file, read_all, refuse_legacy};
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::util::{parse_number, read_full, remove_if_present};
@@ -363,15 +363,14 @@ enum Io {
     /// Whatever is being prepared has come to an end. A preparation that
     /// failed fails it.
     Quiet,
-    /// A new file of the park for the batch at `first` written at `at`,
-    /// then a sync of the file.
-    ParkCreate { first: u64, at: u64, bytes: Vec<u8> },
-    /// Replaces the frame in the park's file of the batch at `first` and
-    /// trims the file to its new length, then a sync of the file.
-    ParkReplace { first: u64, bytes: Vec<u8> },
-    /// One write to the park's file of the batch at `first`, then a sync
-    /// of the file.
-    ParkWrite { first: u64, at: u64, bytes: Vec<u8> },
+    /// Writes a batch for `first` into `<first>.part` (`sector` at 0 and
+    /// `frame` at `BATCH_AT`), then syncs the part and renames it to
+    /// `<first>.frame`.
+    ParkPart {
+        first: u64,
+        sector: [u8; SECTOR],
+        frame: Bytes,
+    },
     /// One sync of the park directory.
     ParkSync,
     /// The park's file of the batch at `first` emptied, then a sync of the
@@ -407,6 +406,8 @@ struct Disk {
     park: Arc<dyn Dir>,
     /// The park's files open now, by the first position of their batch.
     parked: BTreeMap<u64, Box<dyn File>>,
+    /// The park's `.part` files open now, by the first position of their batch.
+    parked_parts: BTreeMap<u64, Box<dyn File>>,
 }
 
 impl Disk {
@@ -555,18 +556,15 @@ impl Disk {
                 }
             }
             Io::Quiet => Ok(()),
-            Io::ParkCreate { first, at, bytes } => {
-                let mut file = self.park.create(&batch_file(*first))?;
-                file.write_at(*at, bytes)?;
-                self.parked.insert(*first, file);
+            Io::ParkPart {
+                first,
+                sector,
+                frame,
+            } => {
+                let file = write_part(&*self.park, *first, sector, frame)?;
+                self.parked_parts.insert(*first, file);
                 Ok(())
             }
-            Io::ParkReplace { first, bytes } => {
-                let file = self.parked(*first)?;
-                file.write_at(BATCH_AT, bytes)?;
-                file.set_len(BATCH_AT + bytes.len() as u64)
-            }
-            Io::ParkWrite { first, at, bytes } => self.parked(*first)?.write_at(*at, bytes),
             Io::ParkSync => Ok(()),
             Io::ParkEmpty { first } => self.parked(*first)?.set_len(0),
             Io::ParkUnlink { firsts } => {
@@ -628,10 +626,17 @@ impl Disk {
                     Spare::None | Spare::Ready(_) => Ok(true),
                 }
             }
-            Io::ParkCreate { first, .. }
-            | Io::ParkReplace { first, .. }
-            | Io::ParkWrite { first, .. }
-            | Io::ParkEmpty { first } => {
+            Io::ParkPart { first, .. } => {
+                let mut file = self.parked_parts.remove(first).ok_or_else(|| {
+                    io::Error::other("park temporary file handle missing before sync")
+                })?;
+                file.sync()?;
+                drop(file);
+                self.parked.remove(first);
+                self.park.rename(&part_file(*first), &batch_file(*first))?;
+                Ok(true)
+            }
+            Io::ParkEmpty { first } => {
                 self.parked(*first)?.sync()?;
                 Ok(true)
             }
@@ -766,9 +771,7 @@ fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
                 out.push_back(Piece::RemoveSegs { seqs });
                 out.push_back(Piece::SyncDir);
             }
-            Io::ParkCreate { .. }
-            | Io::ParkReplace { .. }
-            | Io::ParkWrite { .. }
+            Io::ParkPart { .. }
             | Io::ParkSync
             | Io::ParkEmpty { .. }
             | Io::ParkUnlink { .. }
@@ -1148,6 +1151,8 @@ impl SegmentStore {
                 },
             ));
         }
+        let park = log.subdir(PARK)?;
+        refuse_legacy(&*park)?;
         let mut stats = BootStats::default();
         let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
@@ -1181,9 +1186,8 @@ impl SegmentStore {
         let unit = shape.unit();
         let n = shape.segment_units;
 
-        // The park is made, if it is not there, by every start: the sync of
-        // the log's directory that follows makes it durable.
-        let park = log.subdir(PARK)?;
+        // Sync the log directory so the park directory, if just made, is
+        // durable.
         log.sync()?;
         let mut seqs: Vec<u64> = log
             .list()?
@@ -1290,6 +1294,7 @@ impl SegmentStore {
             in_flight: None,
             park: park.clone(),
             parked: BTreeMap::new(),
+            parked_parts: BTreeMap::new(),
         };
         // What the rule asks for, as steps.
         let mut ios: Vec<Io> = passed
@@ -1495,7 +1500,6 @@ impl SegmentStore {
         stats.leftovers += walked.leftovers;
         stats.empty += walked.empty;
         stats.dropped += walked.dropped;
-        stats.recorded += walked.recorded;
         store.disk.counters.start_steps = done;
 
         let kept: BTreeSet<(usize, u32)> = classed.batches.iter().map(|b| (b.seg, b.at)).collect();
@@ -2272,52 +2276,72 @@ impl SegmentStore {
         before.filter(|b| b.first > self.base)
     }
 
-    /// Reads `batch` from segment `seq` and encodes its file for the park.
-    fn read_for_park(&self, seq: u64, batch: Batch) -> io::Result<(Vec<u8>, park::Parked)> {
+    /// Reads `batch` from segment `seq` and encodes its sector and frame for
+    /// the park.
+    fn read_for_park(
+        &self,
+        seq: u64,
+        batch: Batch,
+    ) -> io::Result<([u8; SECTOR], Bytes, park::Parked)> {
         let since = self.stats.appended;
         let Some(header) = batch.header else {
-            let bytes = park::NO_HEADER.to_vec();
-            let len = bytes.len() as u64;
             return Ok((
-                bytes,
+                park::NO_HEADER,
+                Bytes::new(),
                 park::Parked {
                     header: None,
                     intact: false,
-                    bytes: len,
+                    bytes: SECTOR as u64,
                     since,
                 },
             ));
         };
+        let sector = park::entry_sector(Some(&header));
         let shape = self.disk.shape;
         let file = self.disk.dir.open(&segment_file(seq))?;
         let mut raw = vec![0u8; batch.units as usize * shape.unit()];
         if !raw.is_empty() && read_full(&*file, shape.at(batch.at), &mut raw)? {
             let extracted = replica_frame_batch(&raw, shape.layout);
-            if let Some(frame) = &extracted
-                && check_batch(frame).is_ok_and(|bh| bh == header)
-            {
-                let bytes = park::entry_for(Some(&header), frame);
-                let len = bytes.len() as u64;
+            if let Some(frame) = extracted {
+                if check_batch(&frame).is_ok_and(|bh| bh == header) {
+                    let len = (SECTOR + frame.len()) as u64;
+                    return Ok((
+                        sector,
+                        Bytes::from(frame),
+                        park::Parked {
+                            header: Some(header),
+                            intact: true,
+                            bytes: len,
+                            since,
+                        },
+                    ));
+                }
+                let payload = if check_batch(&frame).is_ok_and(|bh| bh.first.0 == batch.first) {
+                    Bytes::new()
+                } else {
+                    Bytes::from(frame)
+                };
+                let len = (SECTOR + payload.len()) as u64;
                 return Ok((
-                    bytes,
+                    sector,
+                    payload,
                     park::Parked {
                         header: Some(header),
-                        intact: true,
+                        intact: false,
                         bytes: len,
                         since,
                     },
                 ));
             }
-            let damaged = extracted.unwrap_or(raw);
-            let payload = if check_batch(&damaged).is_ok_and(|bh| bh.first.0 == batch.first) {
-                &[][..]
+            let payload = if check_batch(&raw).is_ok_and(|bh| bh.first.0 == batch.first) {
+                Bytes::new()
             } else {
-                &damaged[..]
+                Bytes::from(raw)
             };
-            let bytes = park::entry_for(Some(&header), payload);
-            let len = bytes.len() as u64;
+            let len = (SECTOR + payload.len()) as u64;
             return Ok((
-                bytes,
+                sector,
+                payload,
                 park::Parked {
                     header: Some(header),
                     intact: false,
@@ -2326,21 +2350,21 @@ impl SegmentStore {
                 },
             ));
         }
-        let bytes = park::entry_for(Some(&header), &[]);
-        let len = bytes.len() as u64;
         Ok((
-            bytes,
+            sector,
+            Bytes::new(),
             park::Parked {
                 header: Some(header),
                 intact: false,
-                bytes: len,
+                bytes: SECTOR as u64,
                 since,
             },
         ))
     }
 
-    /// Plans writing `tail` into the park and syncing each file and the park
-    /// directory. Skips any batch already held in the park with a header.
+    /// Plans writing `tail` into the park through temporary `.part` files and
+    /// syncing each part, renaming to `.frame`, and syncing the park directory
+    /// once. Skips any batch already held in the park with a header.
     fn park_tail(&self, tail: &[(u64, Batch)]) -> io::Result<ParkedTail> {
         let mut ios = Vec::with_capacity(tail.len() + 1);
         let mut parked = Vec::with_capacity(tail.len());
@@ -2353,11 +2377,11 @@ impl SegmentStore {
             {
                 continue;
             }
-            let (bytes, entry) = self.read_for_park(seq, batch)?;
-            ios.push(Io::ParkCreate {
+            let (sector, frame, entry) = self.read_for_park(seq, batch)?;
+            ios.push(Io::ParkPart {
                 first: batch.first,
-                at: 0,
-                bytes,
+                sector,
+                frame,
             });
             parked.push((batch.first, entry));
         }
@@ -2488,15 +2512,10 @@ impl SegmentStore {
         }
         let intact = check_batch(frame).is_ok_and(|h| h == header);
         let ios = vec![
-            Io::ParkCreate {
+            Io::ParkPart {
                 first,
-                at: BATCH_AT,
-                bytes: frame.to_vec(),
-            },
-            Io::ParkWrite {
-                first,
-                at: 0,
-                bytes: record_for(frame).to_vec(),
+                sector: record_for(frame),
+                frame: Bytes::copy_from_slice(frame),
             },
             Io::ParkSync,
         ];
@@ -2568,15 +2587,12 @@ impl SegmentStore {
             hash: header.hash(),
         });
         let ios = vec![
-            Io::ParkReplace {
+            Io::ParkPart {
                 first,
-                bytes: frame.to_vec(),
+                sector: record_for(frame),
+                frame: Bytes::copy_from_slice(frame),
             },
-            Io::ParkWrite {
-                first,
-                at: 0,
-                bytes: record_for(frame).to_vec(),
-            },
+            Io::ParkSync,
         ];
         let wrote = if over {
             ParkWrote::Overwritten
