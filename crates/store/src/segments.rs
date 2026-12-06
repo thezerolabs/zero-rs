@@ -51,7 +51,7 @@
 //! lists the directory ([`SegmentReader`]).
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -657,6 +657,115 @@ impl Disk {
 enum AppendAs {
     Append,
     Overwrite,
+    Unpark,
+}
+
+/// Maximum bytes written by a single un-park write piece (or one unit when a
+/// unit is larger).
+const TIDY_CHUNK: usize = 64 * 1024;
+
+/// One piece of un-park work: a write of at most [`TIDY_CHUNK`] bytes, a
+/// sync, or a single file or directory step.
+enum Piece {
+    Prepare {
+        seq: u64,
+        issued: bool,
+    },
+    Quiet,
+    Write {
+        seq: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    SyncSeg {
+        seq: u64,
+        spare: bool,
+    },
+    SetLen {
+        seq: u64,
+        units: u32,
+        spare: bool,
+    },
+    Fill {
+        seq: u64,
+        from: u32,
+    },
+    UnlinkSeg {
+        seq: u64,
+        spare: bool,
+    },
+    RemoveSegs {
+        seqs: Vec<u64>,
+    },
+    SyncDir,
+    ParkEmpty {
+        first: u64,
+    },
+    ParkSyncFile {
+        first: u64,
+    },
+    ParkUnlink {
+        first: u64,
+    },
+    ParkSyncDir,
+}
+
+/// One parked batch currently being moved back into the segments, piece by
+/// piece, followed by the removal of its park copy.
+struct Tidy {
+    first: u64,
+    pieces: VecDeque<Piece>,
+    after: Option<After>,
+    open_repair: bool,
+    follow_append: Option<(u64, Bytes)>,
+    drop_copy: bool,
+}
+
+/// Splits segment `ios` into individual un-park pieces so each write stays
+/// within [`TIDY_CHUNK`] bytes and each sync is a piece of its own.
+fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
+    let chunk_size = TIDY_CHUNK.max(shape.unit());
+    for io in ios {
+        match io {
+            Io::Prepare { seq } => out.push_back(Piece::Prepare { seq, issued: false }),
+            Io::Quiet => out.push_back(Piece::Quiet),
+            Io::Write { seq, at, bytes } => {
+                let mut offset = shape.at(at);
+                for chunk in bytes.chunks(chunk_size) {
+                    out.push_back(Piece::Write {
+                        seq,
+                        offset,
+                        bytes: chunk.to_vec(),
+                    });
+                    offset += chunk.len() as u64;
+                }
+                out.push_back(Piece::SyncSeg { seq, spare: false });
+            }
+            Io::SetLen { seq, units, spare } => {
+                out.push_back(Piece::SetLen { seq, units, spare });
+                out.push_back(Piece::SyncSeg { seq, spare });
+            }
+            Io::Fill { seq, from } => {
+                out.push_back(Piece::Fill { seq, from });
+                out.push_back(Piece::SyncSeg { seq, spare: false });
+            }
+            Io::Unlink { seq, spare } => {
+                out.push_back(Piece::UnlinkSeg { seq, spare });
+                out.push_back(Piece::SyncDir);
+            }
+            Io::Remove { seqs } => {
+                out.push_back(Piece::RemoveSegs { seqs });
+                out.push_back(Piece::SyncDir);
+            }
+            Io::ParkCreate { .. }
+            | Io::ParkReplace { .. }
+            | Io::ParkWrite { .. }
+            | Io::ParkSync
+            | Io::ParkEmpty { .. }
+            | Io::ParkUnlink { .. }
+            | Io::ParkRename { .. } => {}
+        }
+    }
 }
 
 /// Which operation wrote a batch file in the park.
@@ -772,6 +881,12 @@ enum Job {
         /// Whether what was received is synced and checked.
         checked: bool,
     },
+    /// One piece of background un-park work.
+    Tidy,
+    /// Finishes the un-park entry currently under way, then runs `op`.
+    FinishTidy {
+        op: Option<DiskOp>,
+    },
     /// A batch that does not take the place of the one it was to be
     /// written over: nothing is written.
     Unfit,
@@ -872,6 +987,12 @@ pub struct SegmentStore {
     /// The last position released: a batch that starts at or below it is
     /// hidden, whether its segment is still there or not.
     base: u64,
+    /// Whether `superblock` holds a trusted state (from start or from a
+    /// superblock write since).
+    trusted_sb: bool,
+    /// The chain hash at `base`, if known, used when un-parking into an
+    /// empty set of segments.
+    base_hash: Option<u64>,
     /// The last position of the log, `None` while no segment holds
     /// anything of it. When the log is open, the first position of its
     /// last batch.
@@ -893,6 +1014,8 @@ pub struct SegmentStore {
     beyond: Vec<u64>,
     /// The batches kept outside the segments, above what they hold.
     park: Park,
+    /// The parked batch currently being moved back into the segments.
+    tidy: Option<Tidy>,
 }
 
 impl SegmentStore {
@@ -1298,6 +1421,12 @@ impl SegmentStore {
             tracked: false,
             segs,
             base: 0,
+            trusted_sb: trusted,
+            base_hash: if trusted && base == 0 {
+                Some(state.base_chain_hash)
+            } else {
+                Some(0)
+            },
             last,
             hash,
             open,
@@ -1305,6 +1434,7 @@ impl SegmentStore {
             fresh_from: seqs.last().map_or(1, |seq| seq.saturating_add(1)),
             beyond: classed.beyond.iter().map(|i| scans[*i].seq).collect(),
             park: Park::default(),
+            tidy: None,
         };
         store.publish();
 
@@ -1420,7 +1550,28 @@ impl SegmentStore {
     /// sync, or one file removal), or returns `None` when nothing parked
     /// can move back to the segments.
     pub fn begin_tidy(&mut self) -> Option<Pending> {
-        None
+        if self.stopped {
+            return None;
+        }
+        if self.tidy.is_none() {
+            if !self.can_unpark_front(None) {
+                return None;
+            }
+            match self.start_tidy_front() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(_) => {
+                    return Some(Pending {
+                        job: Job::Failed,
+                        waiting: false,
+                    });
+                }
+            }
+        }
+        Some(Pending {
+            job: Job::Tidy,
+            waiting: false,
+        })
     }
 
     /// Takes the next step of `pending`: makes the step issued durable and
@@ -1624,6 +1775,233 @@ impl SegmentStore {
     }
 
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
+        if self.needs_finish_tidy(&op) {
+            return Ok(Job::FinishTidy { op: Some(op) });
+        }
+        self.job_after_tidy(op)
+    }
+
+    /// Whether `op` must finish the un-park entry currently under way before
+    /// starting. Read-only operations and appends going into the park above
+    /// the entry under way leave un-park paused so appends pay no un-park
+    /// work on their acknowledgement path.
+    fn needs_finish_tidy(&self, op: &DiskOp) -> bool {
+        let Some(tidy) = &self.tidy else {
+            return false;
+        };
+        match op {
+            DiskOp::Read { .. }
+            | DiskOp::Superblock(_)
+            | DiskOp::SnapRead { .. }
+            | DiskOp::SnapWrite { .. }
+            | DiskOp::SnapInstall { .. } => false,
+            DiskOp::Append { first, .. } => {
+                let park_first = self.park.entries.first_key_value().map(|(&at, _)| at);
+                let to_park = park_first.is_some_and(|pf| *first > pf) && *first != tidy.first;
+                !to_park
+            }
+            DiskOp::Replace { .. }
+            | DiskOp::Overwrite { .. }
+            | DiskOp::Remove { .. }
+            | DiskOp::Truncate { .. }
+            | DiskOp::Release { .. } => true,
+        }
+    }
+
+    /// Whether the park's lowest entry is intact with a header, starts at
+    /// or below `max_first` (when given), and chains onto the segments' end
+    /// (or replaces a hidden open tail, or starts at `base + 1` chaining
+    /// onto `base_hash` when no segments remain).
+    fn can_unpark_front(&self, max_first: Option<u64>) -> bool {
+        let Some((&first, &parked)) = self.park.entries.first_key_value() else {
+            return false;
+        };
+        if max_first.is_some_and(|max| first > max) || !parked.intact {
+            return false;
+        }
+        let Some(header) = parked.header else {
+            return false;
+        };
+        if self.open {
+            let Some((si, bi)) = self
+                .segs
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(si, seg)| seg.batches.len().checked_sub(1).map(|bi| (si, bi)))
+            else {
+                return false;
+            };
+            if self.segs[si].batches[bi].first != first {
+                return false;
+            }
+            match self.batch_before(si, bi) {
+                Some(prev) => prev.header.is_some_and(|ph| ph.hash() == header.parent),
+                None => {
+                    self.base.checked_add(1) == Some(first) && self.base_hash == Some(header.parent)
+                }
+            }
+        } else {
+            match self.last {
+                Some(last) => {
+                    last.checked_add(1) == Some(first) && self.hash == Some(header.parent)
+                }
+                None => {
+                    self.base.checked_add(1) == Some(first) && self.base_hash == Some(header.parent)
+                }
+            }
+        }
+    }
+
+    /// Reads the park's front entry and loads its segment write pieces into
+    /// `self.tidy`. Does not issue any disk writes yet.
+    fn start_tidy_front(&mut self) -> io::Result<bool> {
+        let Some((&first, &parked)) = self.park.entries.first_key_value() else {
+            return Ok(false);
+        };
+        let Some(header) = parked.header else {
+            return Ok(false);
+        };
+        let raw = read_all(&*self.disk.park.open(&batch_file(first))?)?;
+        let frame = frame_of(&raw);
+        if check_batch(frame).ok() != Some(header) {
+            return Err(unsound("a parked batch failed its checks during un-park"));
+        }
+        let shape = self.disk.shape;
+        let mut pieces = VecDeque::new();
+        let (after, open_repair, follow_append) = if self.open {
+            if let Some((ios, after)) = self.plan_repair(first, frame, true)? {
+                push_pieces(shape, ios, &mut pieces);
+                (Some(after), true, None)
+            } else {
+                let cut_ios = self.plan_cut(first.saturating_sub(1));
+                self.stats.removed = self.stats.removed.saturating_sub(1);
+                push_pieces(shape, cut_ios, &mut pieces);
+                (None, false, Some((first, Bytes::copy_from_slice(frame))))
+            }
+        } else {
+            let (ios, after) = self.plan_append_seg(first, frame, AppendAs::Unpark)?;
+            push_pieces(shape, ios, &mut pieces);
+            (Some(after), false, None)
+        };
+        self.tidy = Some(Tidy {
+            first,
+            pieces,
+            after,
+            open_repair,
+            follow_append,
+            drop_copy: true,
+        });
+        Ok(true)
+    }
+
+    /// Executes one piece of `self.tidy`. Returns `false` when still waiting
+    /// on a background segment preparation.
+    fn step_tidy_piece(&mut self) -> io::Result<bool> {
+        let Some(mut tidy) = self.tidy.take() else {
+            return Ok(true);
+        };
+        if let Some(front) = tidy.pieces.front_mut() {
+            match front {
+                Piece::Prepare { seq, issued } => {
+                    let seq = *seq;
+                    if !*issued {
+                        self.disk.issue(&Io::Prepare { seq })?;
+                        *issued = true;
+                    }
+                    if !self.disk.settle(&Io::Prepare { seq })? {
+                        self.tidy = Some(tidy);
+                        return Ok(false);
+                    }
+                    tidy.pieces.pop_front();
+                }
+                Piece::Quiet => {
+                    if !self.disk.settle(&Io::Quiet)? {
+                        self.tidy = Some(tidy);
+                        return Ok(false);
+                    }
+                    tidy.pieces.pop_front();
+                }
+                _ => {
+                    let piece = tidy.pieces.pop_front().unwrap();
+                    match piece {
+                        Piece::Write { seq, offset, bytes } => {
+                            self.disk.file(seq)?.write_at(offset, &bytes)?;
+                        }
+                        Piece::SyncSeg { seq, spare } => match self.disk.file(seq) {
+                            Ok(file) => file.sync()?,
+                            Err(e) if spare && e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        },
+                        Piece::SetLen { seq, units, spare } => {
+                            self.disk.issue(&Io::SetLen { seq, units, spare })?;
+                        }
+                        Piece::Fill { seq, from } => {
+                            self.disk.issue(&Io::Fill { seq, from })?;
+                        }
+                        Piece::UnlinkSeg { seq, spare } => {
+                            self.disk.issue(&Io::Unlink { seq, spare })?;
+                        }
+                        Piece::RemoveSegs { seqs } => {
+                            self.disk.issue(&Io::Remove { seqs })?;
+                        }
+                        Piece::SyncDir => {
+                            self.disk.dir.sync()?;
+                        }
+                        Piece::ParkEmpty { first } => {
+                            self.disk.parked(first)?.set_len(0)?;
+                        }
+                        Piece::ParkSyncFile { first } => {
+                            self.disk.parked(first)?.sync()?;
+                        }
+                        Piece::ParkUnlink { first } => {
+                            self.disk.parked.remove(&first);
+                            self.disk.park.remove(&batch_file(first))?;
+                        }
+                        Piece::ParkSyncDir => {
+                            self.disk.park.sync()?;
+                        }
+                        Piece::Prepare { .. } | Piece::Quiet => {}
+                    }
+                }
+            }
+        }
+        if tidy.pieces.is_empty() {
+            if let Some(after) = tidy.after.take() {
+                let prev_over = self.stats.overwritten;
+                self.finish(after);
+                if tidy.open_repair {
+                    self.stats.overwritten = prev_over;
+                    tidy.open_repair = false;
+                }
+            }
+            if let Some((first, frame)) = tidy.follow_append.take() {
+                let (ios, after) = self.plan_append_seg(first, &frame, AppendAs::Unpark)?;
+                push_pieces(self.disk.shape, ios, &mut tidy.pieces);
+                tidy.after = Some(after);
+                self.tidy = Some(tidy);
+            } else if tidy.drop_copy {
+                tidy.drop_copy = false;
+                // Segments now hold `first` durably and published; drop from
+                // the park index before emptying its file.
+                self.park.entries.remove(&tidy.first);
+                self.publish_park();
+                let first = tidy.first;
+                tidy.pieces.push_back(Piece::ParkEmpty { first });
+                tidy.pieces.push_back(Piece::ParkSyncFile { first });
+                tidy.pieces.push_back(Piece::ParkUnlink { first });
+                tidy.pieces.push_back(Piece::ParkSyncDir);
+                self.tidy = Some(tidy);
+            } else {
+                self.disk.parked.clear();
+            }
+        } else {
+            self.tidy = Some(tidy);
+        }
+        Ok(true)
+    }
+
+    fn job_after_tidy(&mut self, op: DiskOp) -> io::Result<Job> {
         let (ios, after, then) = match op {
             DiskOp::Append { first, frame } => {
                 let (ios, after) = self.plan_append(first, &frame)?;
@@ -2454,6 +2832,17 @@ impl SegmentStore {
     fn release(&mut self, upto: u64) -> (Vec<Io>, u64, u64) {
         let old = self.base;
         let base = old.max(upto);
+        if base > old {
+            if self.trusted_sb && self.superblock.state().base.0 == base {
+                self.base_hash = Some(self.superblock.state().base_chain_hash);
+            } else {
+                self.base_hash = self
+                    .segs
+                    .iter()
+                    .flat_map(|seg| &seg.batches)
+                    .find_map(|b| b.header.filter(|h| h.last().0 == base).map(|h| h.hash()));
+            }
+        }
         self.base = base;
         // Readers are turned away before anything goes.
         self.shared
@@ -2911,16 +3300,19 @@ impl SegmentStore {
                 if let Some(header) = batch.header {
                     self.last = Some(header.last().0);
                     self.hash = Some(header.hash());
-                    self.held.push(Held::Durable {
-                        first: batch.first,
-                        hash: header.hash(),
-                    });
+                    if kind != AppendAs::Unpark {
+                        self.held.push(Held::Durable {
+                            first: batch.first,
+                            hash: header.hash(),
+                        });
+                    }
                 }
                 self.open = false;
                 self.tail = Some(tail);
                 match kind {
                     AppendAs::Append => self.stats.appended += 1,
                     AppendAs::Overwrite => self.stats.overwritten += 1,
+                    AppendAs::Unpark => {}
                 }
                 let counters = &mut self.disk.counters;
                 counters.frame_writes += 1;
@@ -3025,6 +3417,32 @@ impl SegmentStore {
         match &mut pending.job {
             Job::Failed => Ok(Some(DiskDone::Failed)),
             Job::Unfit => Ok(Some(DiskDone::Refused)),
+            Job::Tidy => {
+                if !self.step_tidy_piece()? {
+                    pending.waiting = true;
+                    return Ok(None);
+                }
+                Ok(Some(DiskDone::Done))
+            }
+            Job::FinishTidy { op } => {
+                if self.tidy.is_some() {
+                    if !self.step_tidy_piece()? {
+                        pending.waiting = true;
+                    }
+                    return Ok(None);
+                }
+                let Some(next_op) = op.take() else {
+                    return Ok(Some(DiskDone::Done));
+                };
+                match self.job_after_tidy(next_op)? {
+                    Job::Failed => Ok(Some(DiskDone::Failed)),
+                    Job::Unfit => Ok(Some(DiskDone::Refused)),
+                    job => {
+                        pending.job = job;
+                        Ok(None)
+                    }
+                }
+            }
             Job::Steps {
                 ios,
                 at,
@@ -3069,6 +3487,11 @@ impl SegmentStore {
             Job::Superblock => match self.superblock.write_step().map_err(log_io)? {
                 None => Ok(None),
                 Some(_) => {
+                    self.trusted_sb = true;
+                    let state = self.superblock.state();
+                    if state.base.0 == self.base {
+                        self.base_hash = Some(state.base_chain_hash);
+                    }
                     self.stats.superblocks += 1;
                     Ok(Some(DiskDone::Done))
                 }

@@ -146,6 +146,13 @@ pub struct ReplicaStore {
     /// The superblock state and generation last reported done by
     /// [`ReplicaStore::advance`].
     sb_answered: Option<(SuperblockState, u64)>,
+    /// Whether the pending step is an un-park piece rather than a replica
+    /// disk operation.
+    tidying: bool,
+    /// Whether the operation under way is an append.
+    appending: bool,
+    /// Whether one un-park piece is granted next after a reported append.
+    grant_tidy: bool,
 }
 
 /// What a store began, or answered, that the check of cuts follows
@@ -244,6 +251,9 @@ impl ReplicaStore {
             over: false,
             sb_writing: None,
             sb_answered: None,
+            tidying: false,
+            appending: false,
+            grant_tidy: false,
         };
         Ok((store, boot, stats))
     }
@@ -385,6 +395,11 @@ impl ReplicaStore {
             Inner::Segments { pending, .. } => *pending = None,
         }
         self.due = None;
+        if std::mem::take(&mut self.tidying) {
+            self.start_next(now);
+            return None;
+        }
+        self.grant_tidy = std::mem::take(&mut self.appending) && done == DiskDone::Done;
         self.over = std::mem::take(&mut self.writing_over);
         self.sb_answered = match (self.sb_writing.take(), &done) {
             (Some((state, _)), DiskDone::Done) => Some((state, self.superblock_generation())),
@@ -425,10 +440,16 @@ impl ReplicaStore {
     }
 
     /// Starts the next operation: its first writes reach the cache now.
+    /// Grants one un-park piece after each reported append, and runs pieces
+    /// back to back while nothing is queued.
     fn start_next(&mut self, now: Nanos) {
+        if (std::mem::take(&mut self.grant_tidy) || self.queue.is_empty()) && self.start_tidy(now) {
+            return;
+        }
         let Some(op) = self.queue.pop_front() else {
             return;
         };
+        self.appending = matches!(op, DiskOp::Append { .. });
         self.writing_over = matches!(op, DiskOp::Overwrite { .. });
         self.sb_writing = match &op {
             DiskOp::Superblock(next) => {
@@ -463,6 +484,25 @@ impl ReplicaStore {
             Inner::Segments { store, pending } => *pending = Some(store.begin(op)),
         });
         self.due = Some(now + stalled + self.delay());
+    }
+
+    /// Starts one background un-park piece if the segment store has one.
+    fn start_tidy(&mut self, now: Nanos) -> bool {
+        let (started, stalled) = self.on_disk(now, |inner| match inner {
+            Inner::Batches { .. } => false,
+            Inner::Segments { store, pending } => match store.begin_tidy() {
+                Some(p) => {
+                    *pending = Some(p);
+                    true
+                }
+                None => false,
+            },
+        });
+        if started {
+            self.tidying = true;
+            self.due = Some(now + stalled + self.delay());
+        }
+        started
     }
 }
 
