@@ -228,6 +228,14 @@ pub const SEAL_ENVELOPE: Target = Target {
     time: millis(100, 10),
 };
 
+/// RDMA fragments and receive-buffer postings across three traffic lanes.
+pub const RDMA_RING: Target = Target {
+    name: "fuzz_rdma_ring",
+    run: targets::rdma_ring::run,
+    seeds: targets::rdma_ring::seeds,
+    time: millis(200, 60),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -249,4 +257,5 @@ pub const TARGETS: &[Target] = &[
     QUIC_GROUP,
     AUTH_TOKEN,
     SEAL_ENVELOPE,
+    RDMA_RING,
 ];

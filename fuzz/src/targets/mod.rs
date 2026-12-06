@@ -12,6 +12,7 @@ pub mod hcodec_diff;
 pub mod jmap;
 pub mod mqtt;
 pub mod quic_group;
+pub mod rdma_ring;
 pub mod record_wal;
 pub mod replica_segment;
 pub mod seal_envelope;

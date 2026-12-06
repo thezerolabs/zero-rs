@@ -24,7 +24,7 @@ serde_json = "1"
 sha2 = "0.10"
 zr-base = { package = "zero-rs-base", path = "../crates/base" }
 zr-core = { package = "zero-rs-core", path = "../crates/core" }
-zr-io = { package = "zero-rs-io", path = "../crates/io" }
+zr-io = { package = "zero-rs-io", path = "../crates/io", features = ["rdma-stand-in"] }
 zr-wal = { package = "zero-rs-wal", path = "../crates/wal", features = ["fuzzing"] }
 zr-store = { package = "zero-rs-store", path = "../crates/store" }
 zr-state = { package = "zero-rs-state", path = "../crates/state" }
@@ -260,6 +260,13 @@ bench = false
 [[bin]]
 name = "fuzz_seal_envelope"
 path = "fuzz_targets/fuzz_seal_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rdma_ring"
+path = "fuzz_targets/fuzz_rdma_ring.rs"
 test = false
 doc = false
 bench = false
