@@ -187,8 +187,10 @@ pub trait ViewStore: Send + 'static {
     /// returns `Ok` and of [`ViewStore::commit_if_count`] that returns
     /// `Ok(true)`, raises the count by one, whoever made it: through this
     /// value or through any other that shares the same entries, as a clone
-    /// of a store kept in memory does. So two reads that give the same count
-    /// show that nothing was committed between them, whatever the
+    /// of a store kept in memory does. So does every batch the store takes
+    /// through [`ViewStore::submit`] or [`ViewStore::submit_if_count`], as it
+    /// takes it and not once it is durable. So two reads that give the same
+    /// count show that nothing was committed between them, whatever the
     /// checkpoint says, and a caller that read the count just before its own
     /// commit knows the count that commit left. Where the count starts is
     /// the store's own affair, and it need not survive a restart.
@@ -228,6 +230,31 @@ pub trait ViewStore: Send + 'static {
         }
         self.commit(batch, checkpoint)?;
         Ok(true)
+    }
+
+    /// Hands `batch` over as [`ViewStore::submit`] does, but only if the
+    /// store's count of commits ([`ViewStore::commit_count`]) is `count`.
+    /// If the count is another, nothing is taken and the result is
+    /// `Ok(None)`; otherwise it is what `submit` gives. A batch taken raises
+    /// the count as it is taken, so a caller that hands over a batch while
+    /// those before it are still being written reads a count that holds
+    /// them, and one that read the count before them takes nothing.
+    ///
+    /// The default goes through [`ViewStore::commit_if_count`], so that a
+    /// store whose entries other values share compares the count under the
+    /// lock its commit takes. A store that writes in the background compares
+    /// it under `&mut self`. A store that wraps another passes this on.
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        if self.commit_if_count(&batch, checkpoint, count)? {
+            Ok(Some(Submitted::Taken))
+        } else {
+            Ok(None)
+        }
     }
 }
 

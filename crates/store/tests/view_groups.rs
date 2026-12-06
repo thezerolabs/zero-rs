@@ -791,3 +791,116 @@ fn a_failed_write_of_a_group_stops_the_store_and_applies_none_of_it() {
         assert!(read_back(&open(&disk, quiet())) == found, "{what}");
     }
 }
+
+/// A batch of one put.
+fn put_one(key: &str, value: &str) -> ViewBatch {
+    let mut batch = ViewBatch::new();
+    batch.put(key, value);
+    batch
+}
+
+#[test]
+fn each_batch_a_file_view_takes_raises_its_count_of_commits_as_it_takes_it() {
+    let (disk, clock) = sim(12);
+    // Room for one batch at a time.
+    let config = ViewConfig {
+        max_pending_bytes: 1,
+        ..quiet()
+    };
+    let mut store = open(&disk, config);
+    let start = store
+        .commit_count()
+        .expect("a file view counts its commits");
+    take(&mut store, put_one("a", "1"), 1);
+    // Counted while its write is still in flight.
+    assert_eq!(store.checkpoint(), Lsn(0));
+    assert_eq!(store.commit_count(), Some(start + 1));
+    // A batch given back, and one refused, are not counted.
+    assert!(matches!(
+        store.submit(put_one("b", "2"), Lsn(2)),
+        Ok(Submitted::Full(_))
+    ));
+    assert!(matches!(
+        store.submit(put_one("b", "2"), Lsn(0)),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(store.commit_count(), Some(start + 1));
+    // An empty batch at the newest checkpoint counts, as such a commit does.
+    take(&mut store, ViewBatch::new(), 1);
+    assert_eq!(store.commit_count(), Some(start + 2));
+    clock.advance(LATER);
+    assert_eq!(store.poll_durable().expect("poll"), Lsn(1));
+    // Being made durable adds nothing.
+    assert_eq!(store.commit_count(), Some(start + 2));
+    store.commit(&put_one("b", "2"), Lsn(2)).expect("commit");
+    assert_eq!(store.commit_count(), Some(start + 3));
+}
+
+#[test]
+fn a_batch_handed_to_a_file_view_at_a_count_of_commits_that_moved_is_not_taken() {
+    let (disk, clock) = sim(13);
+    let steps = IoSteps::new();
+    let mut store = FileViewStore::open(steps.wrap(disk.dir(DIR)), quiet()).expect("open");
+    let opened = steps.trace().len();
+    let count = store
+        .commit_count()
+        .expect("a file view counts its commits");
+    // At a count that is not the store's, nothing is taken or written.
+    assert!(matches!(
+        store.submit_if_count(put_one("a", "1"), Lsn(1), count + 1),
+        Ok(None)
+    ));
+    assert_eq!(steps.trace().len(), opened);
+    assert_eq!(store.commit_count(), Some(count));
+    // At the store's count the batch is taken, and counted, while its
+    // write is in flight.
+    assert!(matches!(
+        store.submit_if_count(put_one("a", "1"), Lsn(1), count),
+        Ok(Some(Submitted::Taken))
+    ));
+    assert_eq!(store.checkpoint(), Lsn(0));
+    assert_eq!(store.commit_count(), Some(count + 1));
+    // A step that read the count after the first batch was taken has its
+    // batch taken, to wait for that write; one that read it before has not.
+    assert!(matches!(
+        store.submit_if_count(put_one("b", "2"), Lsn(2), count + 1),
+        Ok(Some(Submitted::Taken))
+    ));
+    assert!(matches!(
+        store.submit_if_count(put_one("c", "3"), Lsn(3), count + 1),
+        Ok(None)
+    ));
+    assert_eq!(steps.trace()[opened..], [StepKind::WriteSync]);
+    clock.advance(LATER);
+    assert_eq!(store.poll_durable().expect("poll"), Lsn(1));
+    clock.advance(LATER);
+    assert_eq!(store.poll_durable().expect("poll"), Lsn(2));
+    assert_eq!(store.get(b"b").expect("get"), Some(b"2".to_vec()));
+    assert_eq!(store.get(b"c").expect("get"), None);
+    assert_eq!(store.commit_count(), Some(count + 2));
+}
+
+#[test]
+fn a_store_kept_in_memory_takes_a_batch_at_a_count_of_commits_only_at_that_count() {
+    let store = MemViewStore::new();
+    let mut mine = store.clone();
+    let mut other = store.clone();
+    let count = mine
+        .commit_count()
+        .expect("a store kept in memory counts its commits");
+    assert!(matches!(
+        mine.submit_if_count(put_one("a", "1"), Lsn(1), count),
+        Ok(Some(Submitted::Taken))
+    ));
+    // Durable and applied as it is taken.
+    assert_eq!(mine.checkpoint(), Lsn(1));
+    assert_eq!(store.get(b"a").expect("get"), Some(b"1".to_vec()));
+    other.commit(&put_one("b", "2"), Lsn(2)).expect("commit");
+    assert!(matches!(
+        mine.submit_if_count(put_one("c", "3"), Lsn(3), count + 1),
+        Ok(None)
+    ));
+    assert_eq!(store.get(b"c").expect("get"), None);
+    assert_eq!(store.checkpoint(), Lsn(2));
+    assert_eq!(store.commit_count(), Some(count + 2));
+}
