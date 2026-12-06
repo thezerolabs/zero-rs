@@ -48,7 +48,7 @@ use zr_cluster::{Boot, DiskDone, DiskOp, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
 use zr_wal::batch::{BATCH_HEADER, batch_records, check_batch, decode_batch_header};
-use zr_wal::{SUPERBLOCK_NAME, StoreKind, Superblock, SuperblockState};
+use zr_wal::{StoreKind, Superblock, SuperblockState};
 
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};

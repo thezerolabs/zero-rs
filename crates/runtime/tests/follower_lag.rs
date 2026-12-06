@@ -320,7 +320,10 @@ impl PeerLinks for SoloLinks {
     fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
         Ok(())
     }
-    fn send(&self, _to: u16, _message: Bytes) -> bool {
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+    fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
         false
     }
     fn stop(&self) {}

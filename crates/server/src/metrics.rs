@@ -1125,7 +1125,13 @@ mod tests {
             limit: None,
             refused: Refused::default(),
         };
-        let text = render(&[p0], &[edge(0)], memory);
+        let text = render(
+            &[p0],
+            Latency::default(),
+            &[edge(0)],
+            Latency::default(),
+            memory,
+        );
         let snap = "{partition=\"0\",kind=\"snapshot\",follower=\"snapshots\"}";
         let sink = "{partition=\"0\",kind=\"sink\",follower=\"a\\\"b\\\\c\\nd\"}";
         assert_eq!(sample(&text, &format!("zr_follower_lag_records{snap}")), 3);

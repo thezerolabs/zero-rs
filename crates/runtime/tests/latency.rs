@@ -294,7 +294,7 @@ fn deterministic_simclock_quantiles_max_zero_timestamp_and_out_of_order_answers(
 }
 
 enum Slot {
-    Waiting(VecDeque<Bytes>),
+    Waiting(VecDeque<(u16, Bytes)>),
     Running(Arc<dyn Inbound>),
 }
 
@@ -325,25 +325,29 @@ impl PeerLinks for NodeLink {
             };
             q
         };
-        for msg in waiting {
-            inbound.deliver(msg);
+        for (version, msg) in waiting {
+            inbound.deliver(version, msg);
         }
         Ok(())
     }
 
-    fn send(&self, to: u16, message: Bytes) -> bool {
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         let inbound = {
             let mut nodes = self.net.nodes.lock().unwrap();
             match nodes.get_mut(usize::from(to)) {
                 Some(Slot::Running(inbound)) => inbound.clone(),
                 Some(Slot::Waiting(q)) => {
-                    q.push_back(message);
+                    q.push_back((version, message));
                     return true;
                 }
                 None => return false,
             }
         };
-        inbound.deliver(message);
+        inbound.deliver(version, message);
         true
     }
 
