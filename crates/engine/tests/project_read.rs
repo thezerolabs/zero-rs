@@ -21,8 +21,8 @@ use zero_rs_engine::{
 
 type E = Engine<Ledger, u64>;
 
-/// The most bytes of changes a view follower gathers before it stops taking
-/// records in a step.
+/// The most bytes of changes a view follower takes into one step, but for a
+/// record whose changes alone pass it, which goes in a step of its own.
 const CAP: usize = 4 << 20;
 
 fn open(log: &MemLog) -> E {
@@ -201,6 +201,43 @@ impl Projection<Ledger> for Copies {
             };
             out.put(at, bytes.clone());
         }
+    }
+}
+
+/// Counts every fact on each account under `count/<account>`, reading the
+/// count through the view it is given, and for a padded fact puts a KiB for
+/// each of its bytes under the account and the position: a record of a few
+/// KiB asks for changes of a few MiB.
+struct Tally {
+    /// The position of each fact it was given, in order.
+    seen: Arc<Mutex<Vec<Lsn>>>,
+}
+
+impl Projection<Ledger> for Tally {
+    fn name(&self) -> &str {
+        "tally"
+    }
+
+    fn project(&mut self, _: Lsn, _: Timestamp, _: &[u8], _: &Fact, _: &mut ViewBatch) {
+        unreachable!("the follower gives every fact to project_read");
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        fact: &Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        self.seen.lock().unwrap().push(lsn);
+        let now = view.get(&count_key(key))?;
+        out.put(count_key(key), (number(now) + 1).to_string());
+        if let Fact::Padded(bytes) = fact {
+            out.put(entry(key, lsn.0), vec![0xCD; bytes.len() << 10]);
+        }
+        Ok(())
     }
 }
 
@@ -529,18 +566,15 @@ fn records_whose_changes_pass_the_cap_are_committed_in_steps_that_each_end_at_th
     catch_up(&mut f);
 
     // The changes of one record. Six stay under the cap and seven pass it,
-    // so each step takes seven records but the last.
+    // so each step takes six: the seventh is left to the next step.
     let one = 8 + entry(b"a", 1).len() + PAD;
-    assert!(6 * one < CAP && 7 * one >= CAP);
+    assert!(6 * one <= CAP && 7 * one > CAP);
     let commits = commits.lock().unwrap();
     let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
-    assert_eq!(checkpoints, [7, 14, 21, 24]);
+    assert_eq!(checkpoints, [6, 12, 18, 24]);
     let mut before = 0;
     for commit in commits.iter() {
-        assert!(
-            commit.bytes < CAP + one,
-            "a step passes the cap by less than one record: {commit:?}"
-        );
+        assert!(commit.bytes <= CAP, "a step passes the cap: {commit:?}");
         // A commit holds the records after the one before it, up to its
         // checkpoint and no further.
         let want: Vec<Vec<u8>> = (before + 1..=commit.checkpoint.0)
@@ -555,6 +589,86 @@ fn records_whose_changes_pass_the_cap_are_committed_in_steps_that_each_end_at_th
     for lsn in 1..=RECORDS {
         let value = view_get(&store, &entry(b"a", lsn)).unwrap();
         assert_eq!(value, Some(vec![0xAB; PAD]), "the entry of record {lsn}");
+    }
+}
+
+fn recorded(commits: &Arc<Mutex<Vec<Commit>>>) -> SharedView {
+    SharedView::new(Box::new(Recorded {
+        inner: Box::new(MemViewStore::new()),
+        commits: commits.clone(),
+    }))
+}
+
+#[test]
+fn a_record_whose_changes_alone_pass_the_cap_is_committed_in_a_step_of_its_own() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    // Records whose changes come to 1, 1, 5, 1 and 1 MiB.
+    run(
+        &mut e,
+        b"a",
+        [1, 1, 5, 1, 1].map(|mib| Command::Pad(mib << 10)),
+    );
+    assert_eq!(e.durable(), Lsn(5));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = recorded(&commits);
+    let tally = Tally {
+        seen: Arc::default(),
+    };
+    let mut f = follower(&log, Box::new(tally), &store);
+    catch_up(&mut f);
+
+    // The third record would take the first step past the cap, so it is
+    // left to the next, where it goes alone.
+    let commits = commits.lock().unwrap();
+    let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
+    assert_eq!(checkpoints, [2, 3, 5]);
+    assert_eq!(commits[1].keys, [entry(b"a", 3), count_key(b"a")]);
+    assert!(commits[1].bytes > CAP);
+    assert!(commits[0].bytes <= CAP && commits[2].bytes <= CAP);
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 5);
+    for lsn in 1..=5 {
+        let value = view_get(&store, &entry(b"a", lsn)).unwrap();
+        assert!(value.is_some(), "the entry of record {lsn}");
+    }
+}
+
+#[test]
+fn a_record_left_to_the_next_step_at_the_cap_is_projected_again_there_and_counted_once() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    // Each record holds two facts, a deposit and 3 KiB of padding, and its
+    // changes come to 3 MiB: two records pass the cap.
+    run(
+        &mut e,
+        b"a",
+        (0..3).map(|_| Command::Memo(vec![7; 3 << 10])),
+    );
+    assert_eq!(e.durable(), Lsn(3));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let store = recorded(&commits);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let tally = Tally { seen: seen.clone() };
+    let mut f = follower(&log, Box::new(tally), &store);
+    catch_up(&mut f);
+
+    let commits = commits.lock().unwrap();
+    let checkpoints: Vec<u64> = commits.iter().map(|c| c.checkpoint.0).collect();
+    assert_eq!(checkpoints, [1, 2, 3]);
+    // The second and the third record are each projected in the step that
+    // leaves them out and again in the next.
+    let seen: Vec<u64> = seen.lock().unwrap().iter().map(|lsn| lsn.0).collect();
+    assert_eq!(seen, [1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    // Each fact counts once: the second fact of a record reads the count
+    // the first left, and the changes of a record left out are dropped.
+    assert_eq!(number(view_get(&store, &count_key(b"a")).unwrap()), 6);
+    for lsn in 1..=3 {
+        let value = view_get(&store, &entry(b"a", lsn)).unwrap();
+        assert_eq!(
+            value,
+            Some(vec![0xCD; 3 << 20]),
+            "the entry of record {lsn}"
+        );
     }
 }
 
@@ -594,8 +708,9 @@ fn after_a_step_that_stops_at_the_cap_the_next_reads_at_most_twice_the_records_t
 
     // A record's changes are 8 bytes, a key of 6 and 128 KiB: 31 of them
     // stay under the cap and 32 pass it.
+    const _: () = assert!(31 * (8 + 6 + PAD) <= CAP && 32 * (8 + 6 + PAD) > CAP);
     let taken: Vec<u64> = steps.iter().map(|&(_, taken)| taken).collect();
-    assert_eq!(taken, [32, 32, 32, 32, 32, 32, 8]);
+    assert_eq!(taken, [31, 31, 31, 31, 31, 31, 14]);
     assert!(commits.lock().unwrap().iter().all(|c| c.keys.len() <= 4));
     // The first step reads as far as a step may; each after a step that
     // stopped at the cap reads no more than twice what that step took.
