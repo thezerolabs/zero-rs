@@ -27,12 +27,16 @@
 //!
 //! A tree counts the bytes it stops sharing with its snapshots: a node it
 //! copies, a node or a long value it lets go that a snapshot still holds.
-//! From then on only older versions keep those bytes alive, so the count of
-//! the newest tree less the count a snapshot was taken at bounds what that
-//! snapshot keeps beyond the newest; with no other snapshot between, it is
-//! exactly that. A node is counted by its own size, about: the node, its
-//! bytes as long as they are, and its count; a long value by its length and
-//! its count.
+//! From then on only snapshots keep those bytes alive, so the count of the
+//! tree less the count a snapshot was taken at bounds what that snapshot
+//! keeps beyond the tree. With no other snapshot taken between, it is
+//! exactly that. Each snapshot taken between adds the copies it alone came
+//! to keep: a store that keeps a snapshot of each version it publishes
+//! counts every node a step first writes, so the bound grows with the
+//! writes made since, while what the old snapshot keeps stops growing once
+//! it shares nothing more. A node is counted by its own size, about: the
+//! node, its bytes as long as they are, and its counts; a long value by its
+//! length and its counts.
 
 use std::cmp::Ordering;
 use std::ops::{Bound, Range};
@@ -1753,5 +1757,129 @@ mod tests {
         drop(snap);
         let dropped = tally::take();
         assert_eq!(dropped.touched, copied.counts, "{dropped:?}");
+    }
+    /// Every allocation of a tree, by its address: each node and each long
+    /// value, with its bytes as the count measures them.
+    fn allocations(tree: &Tree) -> std::collections::HashMap<usize, u64> {
+        fn walk(node: &Arc<Node>, into: &mut std::collections::HashMap<usize, u64>) {
+            into.insert(Arc::as_ptr(node) as usize, node.own());
+            match &**node {
+                Node::Leaf(leaf) => {
+                    for value in &leaf.long {
+                        into.insert(Arc::as_ptr(value) as *const u8 as usize, long_size(value));
+                    }
+                }
+                Node::Inner(inner) => {
+                    for kid in inner.kids[..inner.len].iter().flatten() {
+                        walk(kid, into);
+                    }
+                }
+            }
+        }
+        let mut all = std::collections::HashMap::new();
+        if let Some(root) = &tree.root {
+            walk(root, &mut all);
+        }
+        all
+    }
+
+    /// The bytes `old` keeps alive that `new` does not hold.
+    fn kept(old: &Tree, new: &Tree) -> u64 {
+        let new = allocations(new);
+        allocations(old)
+            .into_iter()
+            .filter(|(at, _)| !new.contains_key(at))
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// A value short enough for the leaf's bytes, or long enough for a
+    /// buffer of its own.
+    fn some_value(rng: &mut Rng) -> Vec<u8> {
+        let len = match rng.below(2) {
+            0 => rng.below(SHORT as u64 + 1),
+            _ => SHORT as u64 + 1 + rng.below(150),
+        };
+        vec![b'a' + rng.below(26) as u8; len as usize]
+    }
+
+    /// Puts, deletes and deletes of ranges over `space` keys, `steps` of
+    /// them.
+    fn churn(tree: &mut Tree, rng: &mut Rng, space: u64, steps: u64) {
+        for _ in 0..steps {
+            match rng.below(10) {
+                0..=5 => tree.put(&key(rng, space), &some_value(rng)),
+                6..=8 => {
+                    tree.delete(&key(rng, space));
+                }
+                _ => {
+                    let from = format!("{:06}", rng.below(space));
+                    let to = format!("{:06}", rng.below(space));
+                    tree.delete_range(from.as_bytes(), to.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// With one snapshot, what the tree has stopped sharing since it was
+    /// taken is, byte for byte, what the snapshot alone keeps: every node
+    /// copied, and every node and long value let go while it held them, by
+    /// puts, deletes, deletes of ranges, merges and the root taken down.
+    #[test]
+    fn what_a_tree_stops_sharing_is_what_its_one_snapshot_keeps() {
+        for seed in 0..30 {
+            let mut rng = Rng::new(seed);
+            let space = [40, 600, 6000][seed as usize % 3];
+            let mut tree = Tree::default();
+            churn(&mut tree, &mut rng, space, space * 2);
+            for _ in 0..4 {
+                let snapshot = tree.clone();
+                let steps = rng.below(space * 2);
+                churn(&mut tree, &mut rng, space, steps);
+                assert_eq!(
+                    tree.unshared() - snapshot.unshared(),
+                    kept(&snapshot, &tree),
+                    "seed {seed}"
+                );
+                check(&tree);
+            }
+        }
+    }
+
+    /// With a snapshot taken at every write, as a store that publishes each
+    /// step keeps one, the count still bounds what an old snapshot keeps,
+    /// but counts as well the copies the later snapshots alone held. How
+    /// far above it goes, for one key written over and over and for keys
+    /// spread over the table, is printed.
+    #[test]
+    fn with_a_snapshot_at_every_write_the_count_bounds_what_an_old_snapshot_keeps() {
+        let value = [b'v'; 100];
+        for (name, space) in [("one key", 1), ("ten keys", 10), ("spread", 100_000)] {
+            let mut rng = Rng::new(11);
+            let mut tree = Tree::default();
+            for n in 0..20_000u64 {
+                tree.put(format!("{:06}", n * 5).as_bytes(), &value);
+            }
+            let old = tree.clone();
+            let mut latest = tree.clone();
+            let mut ratios = Vec::new();
+            for writes in 1..=2_000u64 {
+                let n = rng.below(space) * 5;
+                tree.put(format!("{n:06}").as_bytes(), &[b'w'; 100]);
+                // The snapshot of this write takes the place of the last.
+                drop(std::mem::replace(&mut latest, tree.clone()));
+                if writes % 500 == 0 {
+                    let counted = tree.unshared() - old.unshared();
+                    let exact = kept(&old, &tree);
+                    assert!(counted >= exact, "{name}: {counted} below {exact}");
+                    ratios.push(format!(
+                        "{writes} writes: counted {counted}, kept {exact}, {:.1}x",
+                        counted as f64 / exact as f64
+                    ));
+                }
+            }
+            drop(latest);
+            println!("{name}: {}", ratios.join("; "));
+        }
     }
 }

@@ -75,8 +75,13 @@ impl Version {
     /// made this one, counted from its start: the nodes it copied to write
     /// them, and the nodes and long values it let go, that an older version
     /// still held. This version keeps alive at most the newest version's
-    /// figure less its own beyond what the newest keeps; with no version
-    /// kept between the two, exactly that, about.
+    /// figure less its own beyond what the newest keeps.
+    ///
+    /// A bound, not a measure: the store keeps each version it publishes
+    /// until the next, so the figure also counts the first write after each
+    /// publish to every node, which only those versions kept. Under writes
+    /// it grows with the nodes each step writes, while what an old version
+    /// keeps stops growing once it shares nothing more with the newest.
     pub fn replaced(&self) -> u64 {
         self.replaced
     }

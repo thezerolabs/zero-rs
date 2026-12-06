@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zero_rs_state::{
-    Behind, MemStore, Page, ReadError, Reader, ReaderSettings, Readers, TablesVersion, View,
+    Behind, ExpiredReason, MemStore, Page, ReadError, Reader, ReaderSettings, Readers,
+    TablesVersion, View,
 };
 use zr_base::Rng;
-use zr_core::{KeyRange, Lsn, StateStore, StateVersion, TableId, TableKind, TableSpec};
+use zr_core::{
+    KeyRange, Lsn, NotLoaded, StateStore, StateVersion, StoreError, TableId, TableKind, TableSpec,
+};
 use zr_io::{Clock, SimClock};
 
 const ITEMS: TableId = TableId(1);
@@ -113,8 +116,12 @@ struct Node {
 
 impl Node {
     fn new(clock: &SimClock) -> Node {
+        Node::with(clock, ReaderSettings::default())
+    }
+
+    fn with(clock: &SimClock, settings: ReaderSettings) -> Node {
         let tables = tables();
-        let readers = Readers::new(ReaderSettings::default(), Arc::new(clock.clone()));
+        let readers = Readers::new(settings, Arc::new(clock.clone()));
         let reader = readers.reader();
         Node {
             store: MemStore::new(&tables),
@@ -127,7 +134,18 @@ impl Node {
 
     /// Applies the record at `lsn` and publishes the version it makes.
     fn apply(&mut self, lsn: Lsn, change: &Change) -> Lsn {
-        apply(&mut self.store, lsn, change);
+        self.apply_all(lsn, std::slice::from_ref(change))
+    }
+
+    /// Applies `changes` as the records from `first` on, and publishes the
+    /// one version they make, as a step of the store does. Returns the
+    /// position of the last.
+    fn apply_all(&mut self, first: Lsn, changes: &[Change]) -> Lsn {
+        let mut lsn = first;
+        for (n, change) in changes.iter().enumerate() {
+            lsn = Lsn(first.0 + n as u64);
+            apply(&mut self.store, lsn, change);
+        }
         let version = self.store.publish().expect("a record changed the store");
         let read = Arc::new(TablesVersion::new(version, self.kinds.clone()));
         assert!(self.readers.publish(read, self.clock.now()).is_ok());
@@ -458,4 +476,176 @@ fn views_of_two_versions_each_read_their_own_position() {
     let version: Arc<dyn StateVersion> = node.store.newest().clone();
     assert_eq!(version.position(), Lsn(2));
     assert_eq!(StateStore::position(&node.store), Lsn(2));
+}
+
+#[test]
+fn a_view_of_the_store_is_revoked_once_the_store_has_stopped_sharing_more_than_the_budget() {
+    // Two thousand records of 100 bytes, each in a buffer of its own: a
+    // view of them, then writes after it. The store counts what it stops
+    // sharing with the versions it published; the view is revoked by the
+    // budget at the first publish after which that count, since the view's
+    // version, is past the budget, and not before.
+    const BUDGET: u64 = 64 << 10;
+    let clock = SimClock::new(0);
+    let mut settings = ReaderSettings::default();
+    settings.view_bytes = BUDGET;
+    let mut node = Node::with(&clock, settings);
+    let load: Vec<Change> = (0..2_000)
+        .map(|n| Change::Put(key(n), vec![b'a'; 100]))
+        .collect();
+    let mut lsn = node.apply_all(Lsn(1), &load);
+    let held = node.reader.view().unwrap();
+    let since = node.store.newest().replaced();
+    let mut out = Vec::new();
+
+    // Ten records in one step: the leaves and paths they copy, and the ten
+    // values let go, are far below the budget.
+    let step: Vec<Change> = (0..10)
+        .map(|n| Change::Put(key(n * 200), vec![b'b'; 100]))
+        .collect();
+    lsn = node.apply_all(Lsn(lsn.0 + 1), &step);
+    let stats = node.readers.stats();
+    assert_eq!(stats.revoked_budget, 0, "{stats:?}");
+    let counted = node.store.replaced() - since;
+    assert!(counted > 0 && counted <= BUDGET / 2, "{counted}");
+    assert_eq!(stats.held_bytes, counted, "{stats:?}");
+    assert!(held.get(ITEMS, &key(0), &mut out).unwrap());
+    assert_eq!(out, vec![b'a'; 100], "the view reads its own version");
+
+    // Then one record a step, each a publish: the count grows by what each
+    // first write after a publish copies, until it passes the budget.
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        assert!(steps < 2_000, "the budget never revoked the view");
+        let change = Change::Put(key((steps * 37) % 2_000), vec![b'c'; 100]);
+        lsn = node.apply(Lsn(lsn.0 + 1), &change);
+        let over = node.store.replaced() - since > BUDGET;
+        let stats = node.readers.stats();
+        if !over {
+            assert_eq!(
+                stats.revoked_budget, 0,
+                "revoked under the budget: {stats:?}"
+            );
+            assert!(held.get(ITEMS, &key(0), &mut out).is_ok());
+            continue;
+        }
+        assert_eq!(stats.revoked_budget, 1, "{stats:?}");
+        match held.get(ITEMS, &key(0), &mut out) {
+            Err(ReadError::Expired(expired)) => {
+                assert_eq!(expired.reason, ExpiredReason::Budget);
+                assert_eq!(expired.position, held.position());
+            }
+            other => panic!("a view past the budget read: {other:?}"),
+        }
+        break;
+    }
+    // A view of the newest version reads on.
+    let newest = node.reader.view().unwrap();
+    assert_eq!(newest.position(), lsn);
+    assert!(newest.get(ITEMS, &key(0), &mut out).unwrap());
+    assert_eq!(out, vec![b'b'; 100]);
+    println!("revoked by the budget after {steps} steps of one record");
+}
+
+/// A version of the store none of whose pages are loaded: every read from
+/// memory is refused, and each read of the disk is counted, or fails as a
+/// damaged disk does.
+struct Cold {
+    inner: Arc<dyn StateVersion>,
+    disk: std::sync::atomic::AtomicUsize,
+    damaged: bool,
+}
+
+impl StateVersion for Cold {
+    fn position(&self) -> Lsn {
+        self.inner.position()
+    }
+
+    fn replaced(&self) -> u64 {
+        self.inner.replaced()
+    }
+
+    fn get_in_memory(&self, _table: TableId, _key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        Err(NotLoaded)
+    }
+
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, StoreError> {
+        self.disk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.damaged {
+            return Err(StoreError::Corrupt("a page failed its checksum".into()));
+        }
+        self.inner.get(table, key, out)
+    }
+
+    fn range(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        limit: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError> {
+        self.inner.range(table, range, limit, visit)
+    }
+}
+
+#[test]
+fn a_read_of_a_page_not_loaded_reads_the_disk_and_tells_a_damaged_one() {
+    let mut store = MemStore::new(&tables());
+    let mut lsn = 0;
+    let mut reference = Reference::default();
+    for change in log(3, 400) {
+        lsn += 1;
+        apply(&mut store, Lsn(lsn), &change);
+        reference.apply(&change);
+    }
+    let version = store.publish().expect("the store changed");
+    let kinds = TablesVersion::kinds(&tables());
+    let cold = |damaged: bool| {
+        Arc::new(Cold {
+            inner: version.clone(),
+            disk: std::sync::atomic::AtomicUsize::new(0),
+            damaged,
+        })
+    };
+
+    // Every record and counter is read as it is in memory, each from the
+    // disk.
+    let sound = cold(false);
+    let readers = Readers::new(ReaderSettings::default(), Arc::new(SimClock::new(0)));
+    let read = Arc::new(TablesVersion::new(sound.clone(), kinds.clone()));
+    assert!(readers.publish(read, 0).is_ok());
+    let view = readers.reader().view().unwrap();
+    let mut out = Vec::new();
+    let mut reads = 0;
+    for n in 0..210 {
+        let found = view.get(ITEMS, &key(n), &mut out).unwrap();
+        assert_eq!(found.then_some(&out), reference.items.get(&key(n)), "{n}");
+        let mut lanes = [7i128; 2];
+        let found = view.count(COUNTS, &key(n), &mut lanes).unwrap();
+        let counter = reference.counts.get(&key(n));
+        assert_eq!(found, counter.is_some(), "{n}");
+        assert_eq!(lanes, counter.copied().unwrap_or_default(), "{n}");
+        reads += 2;
+    }
+    assert_eq!(sound.disk.load(std::sync::atomic::Ordering::Relaxed), reads);
+    assert_eq!(read_all(&view, 7), reference);
+
+    // A damaged page is told as a failed read, not as a record missing.
+    let damaged = cold(true);
+    let readers = Readers::new(ReaderSettings::default(), Arc::new(SimClock::new(0)));
+    let read = Arc::new(TablesVersion::new(damaged.clone(), kinds));
+    assert!(readers.publish(read, 0).is_ok());
+    let view = readers.reader().view().unwrap();
+    let present = reference.items.keys().next().expect("a record").clone();
+    for result in [
+        view.get(ITEMS, &present, &mut out),
+        view.get(ITEMS, b"absent", &mut out),
+        view.count(COUNTS, &key(0), &mut [0i128; 2]),
+    ] {
+        match result {
+            Err(ReadError::Failed(why)) => assert!(why.contains("checksum"), "{why}"),
+            other => panic!("a damaged page read as {other:?}"),
+        }
+    }
 }
