@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
-use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions};
+use zr_io::{Dir, DirLock, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
 use zr_wal::{LogSecret, Wal, WalConfig};
 
@@ -17,6 +17,22 @@ use crate::error::RuntimeError;
 /// The runtime ships [`DirStorage`]. Implement this to put partitions
 /// somewhere else.
 pub trait Storage: Send + 'static {
+    /// Takes the storage for one runtime: a lock that no other runtime, in
+    /// this process or another, can take while it is held. The runtime asks
+    /// for it as it starts, before it reads anything, does not wait for it,
+    /// and refuses to start without it
+    /// ([`RuntimeError::StorageInUse`]). Every thread the runtime starts
+    /// holds the lock until it ends, a thread that a shutdown leaves running
+    /// too: a runtime opened on the same storage after a shutdown that left
+    /// one is refused until it ends, and never has its files written over by
+    /// it.
+    ///
+    /// The default takes nothing: a storage that cannot be opened twice, as
+    /// one in memory, has nothing to guard.
+    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Checks that this storage was made for `partitions` partitions, and
     /// records the number if the storage is new.
     ///
@@ -96,6 +112,8 @@ pub struct DirStorage {
 
 const PARTITIONS: &str = "partitions";
 const PARTITIONS_TMP: &str = "partitions.tmp";
+/// The file whose lock a runtime holds while its threads run.
+const LOCK: &str = "lock";
 
 /// A secret for a log this storage creates: 64 bits that no client can
 /// learn or guess. They come from the operating system's source of
@@ -211,6 +229,21 @@ fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
 }
 
 impl Storage for DirStorage {
+    /// The lock of the file `lock` in the storage's directory, where the
+    /// directory can lock a file: a directory of the operating system can,
+    /// one of a simulated disk cannot.
+    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
+        match self.root.lock(LOCK) {
+            Ok(lock) => Ok(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(RuntimeError::StorageInUse(format!(
+                    "another runtime holds it, or a thread a shutdown left running ({e})"
+                )))
+            }
+            Err(e) => Err(RuntimeError::Storage(StoreError::Io(e))),
+        }
+    }
+
     fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {
         if self.root.exists(PARTITIONS)? {
             let file = self.root.open(PARTITIONS)?;

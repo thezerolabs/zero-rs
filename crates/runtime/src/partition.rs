@@ -18,13 +18,16 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 use crate::config::Profile;
 use crate::edge::EdgeEvent;
 use crate::request::{Request, Token};
-use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, shutting_down};
+use crate::shared::{AWAKE, IN_RING, PARKED, Shared, from_embedding, later, shutting_down};
 use crate::stream::Offer;
 
 /// How long the thread sleeps at a time while a write is on its way to the
 /// disk, in a log whose wait the thread's bell cannot end, and nothing else
 /// is happening.
 const FLIGHT_NAP: Duration = Duration::from_micros(50);
+
+/// Why a partition stops when a shutdown gives up on its disk.
+const GAVE_UP: &str = "shutdown gave up waiting for the disk";
 
 pub(crate) struct Partition<A: App, H: Hooks<A>> {
     id: PartitionId,
@@ -51,6 +54,8 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// after the last durable one while a write is outstanding, 0 while none
     /// is. See [`Partition::note_write`].
     stamped: u64,
+    /// What the rings of the log entered again, as last published.
+    resubmits: zr_io::Resubmits,
 }
 
 /// What a panic said, for whoever is told of it.
@@ -89,17 +94,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             arriving: false,
             published: EngineStats::default(),
             stamped: 0,
+            resubmits: zr_io::Resubmits::default(),
         }
     }
 
     /// Publishes the engine's counters for other threads, if they have
-    /// changed since they were last published (D448).
+    /// changed since they were last published (D448), and what the log's
+    /// rings entered again, which this thread counts.
     fn publish(&mut self) {
         let stats = self.engine.stats();
+        let me = &self.shared.parts[self.id as usize];
         if stats != self.published {
-            self.shared.parts[self.id as usize].stats.store(&stats);
+            me.stats.store(&stats);
             self.published = stats;
         }
+        me.note_resubmits(&mut self.resubmits);
     }
 
     /// The thread's body. Returns when the runtime shuts down, or once the
@@ -625,12 +634,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // Whoever learns of the stop from the health report finds it in the
         // counters too.
         self.publish();
-        let me = &self.shared.parts[self.id as usize];
         let reason = self.engine.stop_reason().unwrap_or("stopped").to_string();
-        *me.reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
-        me.stopped.store(true, Ordering::SeqCst);
+        self.shared.parts[self.id as usize].report_stop(reason);
     }
 
     /// Leaves in order: no request is left without an answer, and what was
@@ -661,12 +666,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
         // Nothing more comes in, so what is built is written as it is.
         self.engine.stop_gathering();
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let deadline = Instant::now() + self.shared.cfg.shutdown_grace;
+            let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
             while !self.engine.is_idle() && !self.engine.is_stopped() {
+                // A shutdown that left this thread running has given up on
+                // the disk: the call it was held in has ended, and no other
+                // is made.
+                if me.is_left() {
+                    self.engine.halt(GAVE_UP);
+                    break;
+                }
                 if !self.turn(false) {
                     if Instant::now() >= deadline {
-                        self.engine.halt("shutdown gave up waiting for the disk");
+                        self.engine.halt(GAVE_UP);
                         break;
                     }
                     self.engine.wait(FLIGHT_NAP);
@@ -674,7 +688,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
             self.engine.end_subscriptions(shutting_down());
             self.release();
-            if self.engine.is_idle() && !self.engine.is_stopped() {
+            if self.engine.is_idle() && !self.engine.is_stopped() && !me.is_left() {
                 // Everything is durable and nothing more comes: the log is
                 // told, so that it opens faster next time (D201). If it
                 // cannot record that, its next open does the full work of

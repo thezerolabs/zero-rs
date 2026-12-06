@@ -150,6 +150,20 @@ pub fn resubmits() -> Resubmits {
     RESUBMITS.get()
 }
 
+/// Counts a submission the calling thread's ring enters again, after
+/// pausing `paused` for it.
+#[cfg(target_os = "linux")]
+pub(crate) fn note_resubmit(paused: Duration) {
+    let Resubmits {
+        count,
+        paused: before,
+    } = RESUBMITS.get();
+    RESUBMITS.set(Resubmits {
+        count: count + 1,
+        paused: before.saturating_add(paused),
+    });
+}
+
 /// Keeps the kernel's threads that work for the io_uring rings the calling
 /// thread makes from now on on `cores` (Linux). They run each data sync of
 /// a ring, and the write linked before it. Left alone, they may run where
@@ -829,6 +843,30 @@ impl Dir for StdDir {
             self.counters.clone(),
             self.flush.clone(),
         )))
+    }
+
+    /// An exclusive `flock` of the file, whose open file description is
+    /// its own: it conflicts with every other open of the file, this
+    /// process's included, on Linux and on macOS. The kernel lets it go when
+    /// the file is closed, as when the process ends. On a file system that
+    /// emulates `flock` with record locks (NFS, on Linux), two opens in one
+    /// process do not conflict.
+    fn lock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
+        check_name(name)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.join(name))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(crate::fs::DirLock::new(Box::new(file)))),
+            Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("{} is locked", self.path.join(name).display()),
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 }
 

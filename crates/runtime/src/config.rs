@@ -11,6 +11,10 @@ use crate::error::RuntimeError;
 /// sleeps, in the latency profile.
 pub const LATENCY_CALL_SPIN: Duration = Duration::from_micros(50);
 
+/// The least [`RuntimeConfig::stall_after`] taken: a healthy write-and-sync
+/// can take a few milliseconds, and a stall must be told from it.
+const MIN_STALL_AFTER: Duration = Duration::from_millis(10);
+
 /// How a runtime's partitions wait for work, and what that costs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
@@ -335,9 +339,13 @@ pub struct RuntimeConfig {
     /// unhealthy, and counted once in
     /// [`PartitionStats::stalls`](crate::PartitionStats::stalls). A thread
     /// of the runtime's own looks a quarter of this apart, and at least four
-    /// times a second, so a stall shows at most that much after it. Nothing
-    /// is retried or answered for it: a stall is only told. Default two
-    /// seconds; zero is refused at start.
+    /// times a second, so a stall shows at most that much after it, if the
+    /// write is still outstanding then: one that ends between two looks is
+    /// not told. Only a write-and-sync of the log is watched: a snapshot
+    /// written or installed and a read are not. Nothing is retried or
+    /// answered for it: a stall is only told. Default two seconds; less
+    /// than 10 milliseconds is refused at start, as a time a healthy write
+    /// can take.
     pub stall_after: Duration,
 }
 
@@ -419,10 +427,12 @@ impl RuntimeConfig {
 
     /// Checks that a stall can be told from a write in flight.
     pub(crate) fn check_stall(&self) -> Result<(), RuntimeError> {
-        if self.stall_after.is_zero() {
-            return Err(RuntimeError::Config(
-                "stall_after must be more than zero".to_string(),
-            ));
+        if self.stall_after < MIN_STALL_AFTER {
+            return Err(RuntimeError::Config(format!(
+                "stall_after must be at least {MIN_STALL_AFTER:?}, a time a healthy write can \
+                 take; it is {:?}",
+                self.stall_after
+            )));
         }
         Ok(())
     }

@@ -11,27 +11,41 @@
 //! how long each has waited.
 //!
 //! Nothing is retried and nothing is answered early: the watch only tells.
-//! The cost on the command path is the stamp: two stores to a line of its
-//! own for each write, and in a turn that begins or ends none, one compare.
+//! The cost on the command path is the stamp: a reading of the clock
+//! (`Instant::now()`) as a write-and-sync begins and two stores to a line of
+//! its own for each write, and in a turn that begins or ends none, one
+//! compare. A replica's disk thread reads the clock for each operation
+//! anyway, for its counts, and the stamp reuses that reading.
+//!
+//! What is stamped is a write-and-sync of the log, and nothing else: a
+//! partition's appends and the operations of a replica that write and sync
+//! its log or its superblock. A snapshot written or installed, and a read,
+//! take as long as their size asks, and are not stamped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use zr_base::CachePadded;
 use zr_core::App;
 
+use crate::held::{Lease, Thread};
 use crate::shared::Shared;
 
 /// The most time between two looks at the stamps.
 const MAX_TICK: Duration = Duration::from_millis(250);
 
+/// The least time between two looks at the stamps. A
+/// [`stall_after`](crate::RuntimeConfig::stall_after) short enough to ask
+/// for less is refused at start, so this holds only for a look made in a
+/// test.
+const MIN_TICK: Duration = Duration::from_millis(1);
+
 /// How often the watch looks at the stamps: a quarter of `stall_after`, so
 /// that a stall shows within a quarter more than it, and at least four
-/// times a second.
+/// times a second, and never more than a thousand.
 pub(crate) fn tick(stall_after: Duration) -> Duration {
-    (stall_after / 4).min(MAX_TICK)
+    (stall_after / 4).clamp(MIN_TICK, MAX_TICK)
 }
 
 /// The instant stamps are counted from: the first time anything here asks
@@ -116,13 +130,17 @@ impl Stall {
         }
     }
 
-    /// If the watch has marked the partition stalled, how long its write
-    /// has been waited for at `now`.
+    /// If the watch has marked the partition stalled and the write it
+    /// marked is still outstanding, how long it has been waited for at
+    /// `now`. The stamp is read as well as the mark: a write that ended
+    /// after the watch stopped, at a shutdown, is not listed, nor one whose
+    /// log is gone.
     pub(crate) fn stalled(&self, now: Instant) -> Option<Duration> {
-        match self.found.stalled.load(Ordering::Relaxed) {
-            0 => None,
-            stamp => Some(since(stamp, now)),
+        let marked = self.found.stalled.load(Ordering::Relaxed);
+        if marked == 0 || self.since.load(Ordering::Relaxed) != marked {
+            return None;
         }
+        Some(since(marked, now))
     }
 
     /// The writes marked stalled since the start.
@@ -158,9 +176,9 @@ impl Stall {
 
 /// Starts the watch: a thread, kept off the partitions' cores, that looks
 /// at every partition's stamp once a tick until the runtime's workers stop.
-pub(crate) fn spawn<A: App>(shared: &Arc<Shared<A>>) -> std::io::Result<JoinHandle<()>> {
+pub(crate) fn spawn<A: App>(lease: &Lease, shared: &Arc<Shared<A>>) -> std::io::Result<Thread> {
     let shared = shared.clone();
-    zr_io::thread::spawn("zr-watch", None, move || run(&shared))
+    lease.spawn("zr-watch", None, move || run(&shared))
 }
 
 fn run<A: App>(shared: &Shared<A>) {

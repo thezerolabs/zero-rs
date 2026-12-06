@@ -94,6 +94,11 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// Queues one message for replica `to`. It never blocks. Returns false
     /// if the message was dropped: the link is full or down, or there is no
     /// such peer.
+    ///
+    /// It must be harmless after [`stop`](Self::stop): the message is
+    /// dropped, and the call neither blocks nor panics. A
+    /// partition's thread that a shutdown left running may still send as it
+    /// ends, after the runtime has stopped the links.
     fn send(&self, to: u16, message: Bytes) -> bool;
 
     /// Stops carrying messages. The link threads end soon after.

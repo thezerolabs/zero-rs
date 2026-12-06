@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zr_base::{CachePadded, mpsc};
 use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
@@ -67,6 +67,16 @@ pub(crate) struct PartShared<A: App> {
     /// what the watch found of it: two lines of their own, which no edge
     /// and no sender writes.
     pub(crate) stall: Stall,
+    /// A shutdown gave up waiting for the thread that writes the
+    /// partition's log, and left it running: it ends the call it is in and
+    /// makes no other of its disk. A stop it reports from then on is told
+    /// after the note that it was left, not over it.
+    pub(crate) left: AtomicBool,
+    /// The submissions of the log's rings entered again, and the time paused
+    /// for them in nanoseconds, as the thread that writes the log last
+    /// published them. Written when they change, which is rare.
+    resubmits: AtomicU64,
+    resubmit_pause: AtomicU64,
 }
 
 impl<A: App> PartShared<A> {
@@ -87,7 +97,50 @@ impl<A: App> PartShared<A> {
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
             stall: Stall::new(),
+            left: AtomicBool::new(false),
+            resubmits: AtomicU64::new(0),
+            resubmit_pause: AtomicU64::new(0),
         }
+    }
+
+    /// Publishes what the rings of the calling thread, the one that writes
+    /// the partition's log, entered again, if it changed since `seen`, the
+    /// figures it published last: a read of the thread's own counts and a
+    /// compare otherwise.
+    pub(crate) fn note_resubmits(&self, seen: &mut zr_io::Resubmits) {
+        self.publish_resubmits(zr_io::resubmits(), seen);
+    }
+
+    /// Publishes `now`, what the rings entered again, if it is not `seen`.
+    fn publish_resubmits(&self, now: zr_io::Resubmits, seen: &mut zr_io::Resubmits) {
+        if now == *seen {
+            return;
+        }
+        *seen = now;
+        let pause = u64::try_from(now.paused.as_nanos()).unwrap_or(u64::MAX);
+        self.resubmit_pause.store(pause, Ordering::Relaxed);
+        self.resubmits.store(now.count, Ordering::Relaxed);
+    }
+
+    /// Whether a shutdown left the thread that writes the log running.
+    pub(crate) fn is_left(&self) -> bool {
+        self.left.load(Ordering::SeqCst)
+    }
+
+    /// Records why the partition stopped. A thread left running at shutdown
+    /// is told of first, and stays told.
+    pub(crate) fn report_stop(&self, reason: String) {
+        let mut held = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Under the lock that the note of a thread left is written under:
+        // whichever comes first, neither is lost.
+        *held = Some(match held.take() {
+            Some(note) if self.is_left() => format!("{note}; {reason}"),
+            _ => reason,
+        });
+        self.stopped.store(true, Ordering::SeqCst);
     }
 
     /// Records a setting the system refused, for health.
@@ -113,8 +166,8 @@ impl<A: App> PartShared<A> {
             scrub_bytes: self.scrub.bytes.load(Ordering::Relaxed),
             scrub_damage: self.scrub.damage.load(Ordering::Relaxed),
             stalls: self.stall.stalls(),
-            resubmits: 0,
-            resubmit_pause: Duration::ZERO,
+            resubmits: self.resubmits.load(Ordering::Relaxed),
+            resubmit_pause: Duration::from_nanos(self.resubmit_pause.load(Ordering::Relaxed)),
         }
     }
 
@@ -454,6 +507,26 @@ pub(crate) struct Shared<A: App> {
     pub(crate) follower_errors: Mutex<Vec<(PartitionId, String, String)>>,
     /// How many follower threads there are.
     pub(crate) follower_threads: usize,
+    /// When the followers stop catching up at a shutdown: the time by which
+    /// the partitions must have ended, set before the followers are told to
+    /// stop. A follower still catching up leaves then, with half a second
+    /// left of the time the shutdown waits for it.
+    pub(crate) followers_by: OnceLock<Instant>,
+    /// The threads a shutdown left running that have not ended yet. Each
+    /// takes itself off as it ends, once it has let go of the storage.
+    pub(crate) left_running: Arc<AtomicUsize>,
+}
+
+/// The time `by` after `at`, or the latest that can be told before it: a
+/// time too far ahead to count is one that is never reached.
+pub(crate) fn later(at: Instant, by: Duration) -> Instant {
+    let mut by = by;
+    loop {
+        if let Some(then) = at.checked_add(by) {
+            return then;
+        }
+        by /= 2;
+    }
 }
 
 impl<A: App> Shared<A> {
@@ -1145,5 +1218,38 @@ mod model {
         }
         waiting.gone(gone);
         sent.fetch_add(gone, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_testkit::ledger::Ledger;
+
+    /// What the rings entered again reaches the partition's counters when
+    /// it changes, and only then.
+    #[test]
+    fn what_the_rings_entered_again_reaches_the_partitions_counters() {
+        let (tx, _rx) = mpsc::channel(4);
+        let part = PartShared::<Ledger>::new(tx);
+        let mut seen = zr_io::Resubmits::default();
+        part.note_resubmits(&mut seen);
+        assert_eq!(part.snapshot().resubmits, 0);
+        let now = zr_io::Resubmits {
+            count: 3,
+            paused: Duration::from_micros(7_500),
+        };
+        part.publish_resubmits(now, &mut seen);
+        assert_eq!(seen, now);
+        let stats = part.snapshot();
+        assert_eq!(
+            (stats.resubmits, stats.resubmit_pause),
+            (3, Duration::from_micros(7_500))
+        );
+        // Unchanged, nothing is written: what another value would have
+        // stored is not seen.
+        part.resubmits.store(99, Ordering::Relaxed);
+        part.publish_resubmits(now, &mut seen);
+        assert_eq!(part.snapshot().resubmits, 99);
     }
 }

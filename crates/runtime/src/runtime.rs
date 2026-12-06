@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,10 +24,11 @@ use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::group::GroupConfig;
+use crate::held::{Lease, Thread};
 use crate::links::PeerLinks;
 use crate::partition::Partition;
 use crate::request::{Request, Token};
-use crate::shared::{EmbeddedShare, PartShared, Shared, Sleeps, shutting_down};
+use crate::shared::{EmbeddedShare, PartShared, Shared, Sleeps, later, shutting_down};
 use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
@@ -293,6 +293,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             return bad("no storage was given: call dir(), memory() or storage()");
         };
         let mut storage = storage?;
+        // Before anything of the storage is read: no other runtime has it,
+        // nor any thread one left running at its shutdown.
+        let lease = Lease::new(storage.lock()?);
         storage.check_partitions(cfg.partitions)?;
         // Before any log is opened. A replica keeps its log apart, as files
         // of batches, which the setting does not reach.
@@ -333,8 +336,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 group: setup.cfg,
                 links: setup.links,
                 threads,
+                lease,
             })?;
-            let watch = crate::watch::spawn(&runtime.shared).map_err(RuntimeError::Thread)?;
+            let watch = crate::watch::spawn(&runtime.lease, &runtime.shared)
+                .map_err(RuntimeError::Thread)?;
             runtime.workers.push(watch);
             note_refused(&runtime, &notes);
             note_refused(&runtime, &settle_memory(&runtime.shared.cfg));
@@ -543,6 +548,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             workers_stop: AtomicBool::new(false),
             follower_errors: Mutex::new(Vec::new()),
             follower_threads: threads.min(cfg.partitions as usize),
+            followers_by: OnceLock::new(),
+            left_running: lease.left(),
             cfg,
         });
 
@@ -551,6 +558,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             partitions: Vec::new(),
             workers: Vec::new(),
             links: None,
+            lease,
             down: false,
         };
         note_refused(&runtime, &notes);
@@ -558,9 +566,17 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         for (partition, (engine, rx)) in engines.into_iter().zip(queues).enumerate() {
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx);
-            let handle =
-                zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
-                    .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
+            let after = shared.clone();
+            let handle = runtime
+                .lease
+                .spawn(&format!("zr-part-{partition}"), core, move || {
+                    part.run();
+                    // The log is dropped with the partition: no write of it
+                    // is outstanding any more, whatever the partition last
+                    // noted.
+                    after.parts[partition].stall.end();
+                })
+                .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
             runtime.partitions.push(handle);
         }
         // Every partition has a follower thread, if only to catch
@@ -575,23 +591,26 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 continue;
             }
             let shared = shared.clone();
-            let handle = zr_io::thread::spawn(&format!("zr-follow-{at}"), None, move || {
-                follow::run(shared, group)
-            })
-            .map_err(thread)?;
+            let handle = runtime
+                .lease
+                .spawn(&format!("zr-follow-{at}"), None, move || {
+                    follow::run(shared, group)
+                })
+                .map_err(thread)?;
             runtime.workers.push(handle);
         }
         for (index, blobs) in blob_stores.into_iter().enumerate() {
             let shared = shared.clone();
-            let handle = zr_io::thread::spawn(&format!("zr-blobs-{index}"), None, move || {
-                blob::run(shared, index, blobs)
-            })
-            .map_err(thread)?;
+            let handle = runtime
+                .lease
+                .spawn(&format!("zr-blobs-{index}"), None, move || {
+                    blob::run(shared, index, blobs)
+                })
+                .map_err(thread)?;
             runtime.workers.push(handle);
         }
-        runtime
-            .workers
-            .push(crate::watch::spawn(&shared).map_err(thread)?);
+        let watch = crate::watch::spawn(&runtime.lease, &shared).map_err(thread)?;
+        runtime.workers.push(watch);
         // Last, so that every thread's stack is there to be touched.
         note_refused(&runtime, &settle_memory(&shared.cfg));
         Ok(runtime)
@@ -733,10 +752,13 @@ fn clone_error(error: &std::io::Error) -> std::io::Error {
 /// Dropping the runtime shuts it down.
 pub struct Runtime<A: App> {
     pub(crate) shared: Arc<Shared<A>>,
-    pub(crate) partitions: Vec<JoinHandle<()>>,
-    pub(crate) workers: Vec<JoinHandle<()>>,
+    pub(crate) partitions: Vec<Thread>,
+    pub(crate) workers: Vec<Thread>,
     /// The links to the rest of the group, for a replica of one.
     pub(crate) links: Option<Arc<dyn PeerLinks>>,
+    /// What the runtime's threads are started with: the storage's lock,
+    /// held by the runtime until it has stopped.
+    pub(crate) lease: Lease,
     pub(crate) down: bool,
 }
 
@@ -825,25 +847,49 @@ impl<A: App> Runtime<A> {
 
     /// Stops the runtime: requests still queued are refused, what was
     /// decided is given time to reach the disk, subscribers are told, the
-    /// followers catch up and every thread is joined.
+    /// followers catch up, and the threads that end in time are joined.
     ///
     /// It waits for the threads it stops for at most
     /// [`shutdown_grace`](RuntimeConfig::shutdown_grace) and a second from
     /// the call: the partitions' threads for the grace and half a second,
-    /// the other threads (followers, blob workers, a replica's disk
-    /// threads) until the second is up. A replica of a group then stops its
-    /// links to the others, outside that bound: the links of this crate end
-    /// within a poll of 50 ms, unless one is connecting to a peer or writing
-    /// to one that does not read, which their connect and write timeouts
-    /// (1 s and 2 s a call) cut short.
+    /// and the other threads until the second is up. The followers catch up
+    /// until the partitions' half second is up, and end in the other half.
+    ///
+    /// A single node returns within that bound. A replica of a group then
+    /// stops its links to the others, which this bound does not hold: the
+    /// links of this crate end within a poll of 50 ms, unless one is
+    /// connecting to a peer or writing to one that does not read, which
+    /// their connect and write timeouts (1 s and 2 s a call) cut short. A
+    /// replica so returns within the grace and a second, and, with these
+    /// links, at most a write's timeout and four polls (2.2 s) more; with
+    /// links of its own, what their `stop` takes.
     ///
     /// A thread that has not ended by then (one that waits for a disk that
     /// does not answer, say) is left running, and [`Handle::health`] says
     /// so: a partition's thread or a replica's disk thread lists its
     /// partition as stopped, with the reason; a follower thread lists
-    /// itself as failing for each partition it follows. Such a thread ends
-    /// when what it waits for does, or with the process. Nothing it waits
-    /// for is acknowledged meanwhile.
+    /// itself as failing for each partition it follows; and
+    /// [`Health::left_running`] counts the threads left that have not ended
+    /// yet. What is left of such a thread:
+    ///
+    /// - The call it waits in is not taken back. A write the disk holds may
+    ///   still land, and nothing that waits for it is acknowledged.
+    /// - The thread that writes a partition's log (the partition's own, or
+    ///   a replica's disk thread) starts no other operation on it: a
+    ///   partition left gives up as its call returns, and a replica's disk
+    ///   thread ends the operation it is in and runs none of those queued
+    ///   behind it. Another thread left (a follower, a blob worker) may
+    ///   still write its own files: a view's, a snapshot, a blob.
+    /// - It may still call the application's code as it ends: hooks, the
+    ///   ends of subscriptions, sinks, views, and an edge's
+    ///   [`Notify`](crate::Notify).
+    /// - It holds the storage's lock ([`Storage::lock`]) until it ends, so
+    ///   a runtime started on the same storage meanwhile, in this process or
+    ///   another, is refused with [`RuntimeError::StorageInUse`] and never
+    ///   has its files written over. Once `left_running` reads 0, no thread
+    ///   of this runtime holds the storage.
+    ///
+    /// Such a thread ends when what it waits for does, or with the process.
     pub fn shutdown(mut self) {
         self.stop();
     }
@@ -857,10 +903,15 @@ impl<A: App> Runtime<A> {
         // on its disk at the grace and has not ended half a second later is
         // held where nothing it does can end it; the other threads still
         // get the other half to finish, even then.
+        // A grace too long to count is one that never ends.
         let call = Instant::now();
         let grace = self.shared.cfg.shutdown_grace;
-        let (partitions_by, deadline) =
-            (call + grace + STOP_MARGIN / 2, call + grace + STOP_MARGIN);
+        let by = |margin: Duration| later(call, grace.saturating_add(margin));
+        let (partitions_by, deadline) = (by(STOP_MARGIN / 2), by(STOP_MARGIN));
+        // Before the followers are told to stop: they end their catching up
+        // when the partitions' time is up, and so have the other half of the
+        // margin to end in: one still making progress is not left.
+        let _ = self.shared.followers_by.set(partitions_by);
         self.shared.shutdown.store(true, Ordering::SeqCst);
         // A thread asleep in its log is woken by its bell, not by an unpark.
         for part in &self.shared.parts {
@@ -885,27 +936,30 @@ impl<A: App> Runtime<A> {
         // told.
         for handle in left {
             if let Some(handle) = join_by(handle, deadline) {
-                report_left(&self.shared, handle.thread().name().unwrap_or_default());
+                leave(&self.shared, handle);
             }
         }
         // Last, so that a replica winding down could still reach its group.
         if let Some(links) = &self.links {
             links.stop();
         }
+        // The threads left keep the storage; the runtime lets it go.
+        self.lease.let_go();
     }
 }
 
 /// How long past its grace a shutdown waits for the threads it stops, at
 /// most: half for a partition that has given up on its disk to answer what
-/// waited and end, and the rest for the followers to catch up and end.
+/// waited and end, and the rest for the other threads to end, the
+/// followers among them, which catch up no further than the first half.
 const STOP_MARGIN: Duration = Duration::from_secs(1);
 
 /// Joins the thread if it ends by `deadline`, and otherwise hands it back,
-/// still running, for its handle to be let go.
-fn join_by(handle: JoinHandle<()>, deadline: Instant) -> Option<JoinHandle<()>> {
+/// still running, to be left.
+fn join_by(handle: Thread, deadline: Instant) -> Option<Thread> {
     loop {
         if handle.is_finished() {
-            let _ = handle.join();
+            handle.join();
             return None;
         }
         let now = Instant::now();
@@ -916,16 +970,39 @@ fn join_by(handle: JoinHandle<()>, deadline: Instant) -> Option<JoinHandle<()>> 
     }
 }
 
+/// The partition whose thread, or whose disk thread, is called `name`,
+/// with which of the two it is.
+fn partition_thread(name: &str) -> Option<(usize, &'static str)> {
+    let number = |prefix: &str| name.strip_prefix(prefix)?.parse::<usize>().ok();
+    number("zr-part-")
+        .map(|p| (p, "its thread"))
+        .or_else(|| number("zr-disk-").map(|p| (p, "its disk thread")))
+}
+
+/// Leaves a thread running that has not ended by the shutdown's deadline,
+/// and says so in health. The thread of a partition, or its disk thread, is
+/// told first that it is left: the call it is in is the last it makes of
+/// the disk. One that ended meanwhile is joined, and not told of.
+fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
+    let name = thread.name();
+    if let Some(part) = partition_thread(&name).and_then(|(p, _)| shared.parts.get(p)) {
+        part.left.store(true, Ordering::SeqCst);
+    }
+    if thread.leave() {
+        report_left(shared, &name);
+    }
+}
+
 /// Says in health that the thread called `name` was left running at
 /// shutdown: for a partition's thread or a replica's disk thread, as the
 /// partition's stop, after the reason it gave if it gave one; for a
 /// follower thread, as a failing follower of each partition it follows.
+/// A stop the partition reports later is told after this, not over it
+/// ([`PartShared::report_stop`](crate::shared::PartShared::report_stop)):
+/// both are written under the same lock.
 fn report_left<A: App>(shared: &Shared<A>, name: &str) {
     let number = |prefix: &str| name.strip_prefix(prefix)?.parse::<usize>().ok();
-    let partition = number("zr-part-")
-        .map(|p| (p, "its thread"))
-        .or_else(|| number("zr-disk-").map(|p| (p, "its disk thread")));
-    if let Some((partition, what)) = partition {
+    if let Some((partition, what)) = partition_thread(name) {
         let Some(part) = shared.parts.get(partition) else {
             return;
         };
@@ -1068,7 +1145,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         blob_damage,
         last_blob_damage,
         stalled,
-        left_running: 0,
+        left_running: shared.left_running.load(Ordering::SeqCst),
     }
 }
 
@@ -1136,21 +1213,25 @@ pub struct Health {
     /// than [`stall_after`](RuntimeConfig::stall_after), each with how long
     /// it has waited. A partition is listed within a quarter of
     /// `stall_after` past it (at most a quarter second), and leaves the list
-    /// once the write ends, as it does when the write fails. Meanwhile
-    /// nothing is retried and nothing that waits for the write is
-    /// acknowledged: a disk that never answers keeps its partition here,
-    /// through a shutdown too. Each stall is counted once in
+    /// once the write ends, as it does when the write fails, or once the
+    /// partition's log is dropped. Meanwhile nothing is retried and nothing
+    /// that waits for the write is acknowledged: a disk that never answers
+    /// keeps its partition here, through a shutdown too, until the thread
+    /// left waiting for it ends. Each stall is counted once in
     /// [`PartitionStats::stalls`](crate::PartitionStats::stalls).
     pub stalled: Vec<(PartitionId, Duration)>,
-    /// The threads a shutdown left running that have not ended yet.
+    /// The threads a shutdown left running that have not ended yet
+    /// ([`Runtime::shutdown`]). Each holds the storage until it ends; at 0
+    /// none does, and the storage can be opened again. Each takes itself off
+    /// as it ends, after it has let go of the storage.
     pub left_running: usize,
 }
 
 impl Health {
     /// Whether every partition is running and none is stalled, no
     /// follower is failing, the last sweep of staged blobs did not fail,
-    /// no blob worker has lost its store and the scrub has found no
-    /// damage.
+    /// no blob worker has lost its store, the scrub has found no damage and
+    /// no thread a shutdown left is running.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
@@ -1159,6 +1240,7 @@ impl Health {
             && self.log_damage.is_empty()
             && self.blob_damage == 0
             && self.stalled.is_empty()
+            && self.left_running == 0
     }
 }
 

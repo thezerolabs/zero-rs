@@ -594,7 +594,7 @@ fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
 }
 
 /// Says what a health report holds, one line for the whole and one for
-/// each partition or follower named.
+/// each partition stopped or stalled and each follower failing.
 fn describe(report: &Json, status: &str, out: &mut String) {
     let partitions = number_at(report, "partitions");
     let noun = if partitions == "1" {
@@ -613,6 +613,18 @@ fn describe(report: &Json, status: &str, out: &mut String) {
             "  partition {} has stopped: {}",
             number_at(stopped, "partition"),
             text_at(stopped, "reason")
+        );
+    }
+    for stalled in report
+        .get("stalled")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {} is stalled: its write has waited {} ms",
+            number_at(stalled, "partition"),
+            number_at(stalled, "waited_ms")
         );
     }
     for failing in report

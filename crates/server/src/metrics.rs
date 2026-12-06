@@ -353,6 +353,18 @@ const PARTITION: &[Family<PartitionStats>] = &[
         help: "Writes to the partition's log found outstanding for longer than stall_after.",
         value: |p| p.stalls,
     },
+    Family {
+        name: "zr_partition_resubmits_total",
+        kind: COUNTER,
+        help: "Submissions of the partition's log to the kernel made again after it refused them.",
+        value: |p| p.resubmits,
+    },
+    Family {
+        name: "zr_partition_resubmit_pause_microseconds_total",
+        kind: COUNTER,
+        help: "Microseconds the partition's log paused before it made a refused submission again.",
+        value: |p| u64::try_from(p.resubmit_pause.as_micros()).unwrap_or(u64::MAX),
+    },
 ];
 
 /// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,

@@ -28,7 +28,7 @@ use crate::group::{self, StandbyStart};
 use crate::partition::panic_text;
 use crate::request::Token;
 use crate::scrub::Paced;
-use crate::shared::Shared;
+use crate::shared::{Shared, later};
 
 /// How long a follower that failed waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
@@ -538,9 +538,17 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
         }
         if stopping {
             // The partitions have left. Read what they wrote last, but do
-            // not hold the shutdown up for long.
-            let deadline = *deadline.get_or_insert(now + shared.cfg.shutdown_grace);
-            if !progress || now >= deadline {
+            // not hold the shutdown up for long: for the grace at most, and
+            // never past the time the shutdown set before it told the
+            // followers to stop, half a second before it stops waiting for
+            // them.
+            let deadline = *deadline.get_or_insert_with(|| {
+                let own = later(now, shared.cfg.shutdown_grace);
+                shared.followers_by.get().map_or(own, |by| own.min(*by))
+            });
+            // The clock is read again: a round can be long, and the one
+            // after it would end past the deadline.
+            if !progress || Instant::now() >= deadline {
                 break;
             }
             continue;

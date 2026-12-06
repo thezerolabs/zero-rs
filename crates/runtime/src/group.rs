@@ -81,12 +81,13 @@ use crate::config::RuntimeConfig;
 use crate::edge::EdgeEvent;
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
+use crate::held::Lease;
 use crate::links::{Inbound, PeerLinks};
 use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
 use crate::shared::{
-    AWAKE, EmbeddedShare, PARKED, PartShared, Shared, from_embedding, shutting_down,
+    AWAKE, EmbeddedShare, PARKED, PartShared, Shared, from_embedding, later, shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
@@ -776,9 +777,12 @@ impl Pending for CountedPending {
 /// `began`, and counts it and how long it took. Returns when it ended
 /// beside its report. The clock is read as the thread takes an operation,
 /// here as the operation ends, and at the store's calls of its files, once
-/// before and once after each: never for a command. The partition's stall
-/// stamp says from `began` until the end that an operation is outstanding,
-/// for the watch: two stores, and no reading of the clock.
+/// before and once after each: never for a command. For an operation that
+/// writes and syncs the log (an append, a replacement, a truncation or the
+/// superblock), the partition's stall stamp says from `began` until the end
+/// that it is outstanding, for the watch: two stores, and no reading of the
+/// clock. Reads, and the work of snapshots, take as long as they take, and
+/// are not stamped.
 fn run_from(
     store: &mut BatchStore,
     tally: &AtomicDiskStats,
@@ -787,9 +791,20 @@ fn run_from(
     stall: &Stall,
 ) -> (DiskDone, Instant) {
     tally.begin(matches!(op, DiskOp::Append { .. }));
-    stall.begin(began);
+    let stamped = matches!(
+        op,
+        DiskOp::Append { .. }
+            | DiskOp::Replace { .. }
+            | DiskOp::Truncate { .. }
+            | DiskOp::Superblock(_)
+    );
+    if stamped {
+        stall.begin(began);
+    }
     let done = store.run(op);
-    stall.end();
+    if stamped {
+        stall.end();
+    }
     let ended = Instant::now();
     tally.end(nanos_between(began, ended));
     (done, ended)
@@ -808,7 +823,14 @@ fn disk_run<A: App>(
 ) {
     let part = &shared.parts[partition as usize];
     let counts = &inbox.counts;
+    let mut resubmits = zr_io::Resubmits::default();
     while let Some(next) = queue.next(&shared.workers_stop) {
+        // A shutdown that left this thread running has given up on the
+        // disk: the operation it was held in has ended, and none queued
+        // after it is run.
+        if part.is_left() {
+            break;
+        }
         // The two readings of the clock around the operation also say how
         // long it waited to be taken, and when its report was ready.
         let began = Instant::now();
@@ -823,6 +845,7 @@ fn disk_run<A: App>(
             }
             None => (DiskDone::Failed, began),
         };
+        part.note_resubmits(&mut resubmits);
         lock(&inbox.disk).push_back(report);
         if part.wake_noting(|| counts.found_asleep()) {
             bump(&counts.disk_side.woke, 1);
@@ -1539,9 +1562,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn stopped(&mut self, reason: String) {
         self.reported_stop = true;
         self.publish();
-        let me = &self.shared.parts[self.id as usize];
-        *lock(&me.reason) = Some(reason);
-        me.stopped.store(true, Ordering::SeqCst);
+        self.shared.parts[self.id as usize].report_stop(reason);
     }
 
     /// After the application panicked on this thread: the engine halts,
@@ -1687,17 +1708,28 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if let Some(payload) = failed {
             resume_unwind(payload);
         }
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let deadline = Instant::now() + self.shared.cfg.shutdown_grace;
+            let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
+            let gave_up = "shutdown gave up waiting for the group to commit";
             while self
                 .member
                 .engine()
                 .is_some_and(|e| !e.is_idle() && !e.is_stopped())
             {
+                // Left running by the shutdown: nothing more is given the
+                // disk.
+                if me.is_left() {
+                    if let Some(engine) = self.member.engine_mut() {
+                        engine.halt(gave_up);
+                    }
+                    break;
+                }
                 if !self.turn() {
                     if Instant::now() >= deadline {
                         if let Some(engine) = self.member.engine_mut() {
-                            engine.halt("shutdown gave up waiting for the group to commit");
+                            engine.halt(gave_up);
                         }
                         break;
                     }
@@ -1737,6 +1769,8 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
     pub(crate) group: GroupConfig,
     pub(crate) links: Arc<dyn PeerLinks>,
     pub(crate) threads: usize,
+    /// What the runtime's threads are started with: the storage's lock.
+    pub(crate) lease: Lease,
 }
 
 /// One partition, opened and ready for its threads.
@@ -1771,6 +1805,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         group,
         links,
         threads,
+        lease,
     } = s;
     let rc = group.replica_config(0, 0);
     if let Err(why) = rc.check() {
@@ -1948,6 +1983,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         workers_stop: AtomicBool::new(false),
         follower_errors: Mutex::new(Vec::new()),
         follower_threads: threads.min(cfg.partitions as usize),
+        followers_by: OnceLock::new(),
+        left_running: lease.left(),
         cfg,
     });
     let mut runtime = Runtime {
@@ -1955,6 +1992,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         partitions: Vec::new(),
         workers: Vec::new(),
         links: Some(links.clone()),
+        lease,
         down: false,
     };
     let thread = RuntimeError::Thread;
@@ -1964,10 +2002,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         let disk = Arc::new(DiskQueue::new(group.disk_queue));
         let (shared2, inbox2, disk2, store) =
             (shared.clone(), inbox.clone(), disk.clone(), o.store);
-        let handle = zr_io::thread::spawn(&format!("zr-disk-{partition}"), None, move || {
-            disk_run(shared2, inbox2, id, store, disk2)
-        })
-        .map_err(thread)?;
+        let handle = runtime
+            .lease
+            .spawn(&format!("zr-disk-{partition}"), None, move || {
+                disk_run(shared2, inbox2, id, store, disk2)
+            })
+            .map_err(thread)?;
         runtime.workers.push(handle);
         let part = GroupPart {
             id,
@@ -1998,9 +2038,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             published: EngineStats::default(),
         };
         let core = shared.cfg.pin_from.map(|first| first + partition);
-        let handle =
-            zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
-                .map_err(thread)?;
+        let handle = runtime
+            .lease
+            .spawn(&format!("zr-part-{partition}"), core, move || part.run())
+            .map_err(thread)?;
         runtime.partitions.push(handle);
         followers.push(o.followers);
     }
@@ -2013,10 +2054,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             continue;
         }
         let shared = shared.clone();
-        let handle = zr_io::thread::spawn(&format!("zr-follow-{at}"), None, move || {
-            follow::run(shared, parts)
-        })
-        .map_err(thread)?;
+        let handle = runtime
+            .lease
+            .spawn(&format!("zr-follow-{at}"), None, move || {
+                follow::run(shared, parts)
+            })
+            .map_err(thread)?;
         runtime.workers.push(handle);
     }
     let inbound = Arc::new(GroupInbound {

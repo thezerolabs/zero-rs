@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue, types};
 
@@ -337,8 +337,7 @@ pub(crate) struct UringFile {
     /// must never run, so the ring takes nothing more.
     spoiled: bool,
     /// Tests only: the most entries the next submission may hand the
-    /// kernel. `Some(0)` refuses it as the kernel does when it is short of
-    /// memory; `Some(1)` hands over the write alone.
+    /// kernel: `Some(1)` hands over the write alone.
     #[cfg(test)]
     take_at_most: Option<u32>,
     /// Tests only: the entries handed to the submission queue so far.
@@ -766,7 +765,9 @@ impl UringFile {
     /// queued again, so nothing can run twice. A call that takes some
     /// entries and not all is not made again: what is left is no longer
     /// linked to what was taken. Any other error, or a refusal past the
-    /// bound, is returned, and the ring is given up.
+    /// bound, is returned, and the ring is given up. Each entry made again,
+    /// and the time paused for it, is counted for the thread
+    /// ([`resubmits`](crate::resubmits)).
     fn submit_queued(&mut self) -> io::Result<usize> {
         let mut refused = 0;
         let mut pause = RESUBMIT_PAUSE;
@@ -781,10 +782,14 @@ impl UringFile {
                     }
                     refused += 1;
                     self.collect();
+                    let mut paused = Duration::ZERO;
                     if errno == Some(libc::EAGAIN) {
+                        let began = Instant::now();
                         std::thread::sleep(pause);
+                        paused = began.elapsed();
                         pause *= 2;
                     }
+                    crate::std_fs::note_resubmit(paused);
                 }
                 Err(e) => return Err(e),
             }
@@ -804,7 +809,6 @@ impl UringFile {
         }
         match self.take_at_most.take() {
             None => self.ring().submit(),
-            Some(0) => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
             // SAFETY: the arguments ask the kernel to take `n` queued
             // entries and wait for nothing.
             Some(n) => unsafe {

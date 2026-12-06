@@ -148,6 +148,7 @@ mod edge;
 mod error;
 mod follow;
 mod group;
+mod held;
 mod links;
 mod partition;
 mod request;
