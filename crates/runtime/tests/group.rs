@@ -559,7 +559,8 @@ fn a_new_group_whose_clock_stands_still_forms_and_commits_and_answers_without_a_
 fn a_replica_places_keys_with_its_groups_seed_and_one_given_another_is_refused_by_name() {
     const OTHER: RoutingSeed = RoutingSeed::from_bytes([9; 16]);
     let disk = disk();
-    let net = Net::new(1);
+    // Each start has a network of its own: one that has stopped is not
+    // started again.
     let begin = |seed: RoutingSeed, new_group: bool| {
         let mut cfg = GroupConfig::new(9, 0, 1, seed);
         cfg.new_group = new_group;
@@ -567,7 +568,7 @@ fn a_replica_places_keys_with_its_groups_seed_and_one_given_another_is_refused_b
         Runtime::builder(Ledger)
             .partitions(4)
             .storage(DirStorage::new(disk.dir("node")))
-            .group(cfg, net.links(0))
+            .group(cfg, Net::new(1).links(0))
             .start()
     };
     let placed = Partitioner::new(4, GROUP_SEED);

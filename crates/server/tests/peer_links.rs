@@ -1208,21 +1208,21 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
                 .unwrap()
         })
         .collect();
-    // Between them the keys fall in all four partitions, so that the
-    // group of each has commands to decide.
-    let keys = ["erin", "frank", "gina", "hal", "ida", "ned"];
-    let mut owners: Vec<u32> = keys
-        .iter()
-        .map(|key| nodes[0].handle().partition_of(key.as_bytes()))
-        .collect();
-    owners.sort_unstable();
-    owners.dedup();
-    assert_eq!(owners, vec![0, 1, 2, 3]);
-    let mut sums = [0u64; 6];
+    // Two keys in each of the four partitions, as the group's seed places
+    // them, so that the group of each has commands to decide.
+    let mut keys = Vec::new();
+    for partition in 0..4 {
+        let handle = nodes[0].handle();
+        let its = (0..)
+            .map(|i| format!("key-{i}"))
+            .filter(|key| handle.partition_of(key.as_bytes()) == partition);
+        keys.extend(its.take(2));
+    }
+    let mut sums = vec![0u64; keys.len()];
     for i in 0..60u64 {
-        let at = (i % 6) as usize;
+        let at = (i % keys.len() as u64) as usize;
         sums[at] += i;
-        assert_eq!(deposit(&nodes, keys[at], u128::from(i) + 1, i), sums[at]);
+        assert_eq!(deposit(&nodes, &keys[at], u128::from(i) + 1, i), sums[at]);
     }
     for (key, sum) in keys.iter().zip(sums) {
         assert_eq!(balance(&nodes, key), sum);
