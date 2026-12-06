@@ -21,7 +21,7 @@ use std::time::Duration;
 use zero_rs_store::batches::{BatchStore, BootStats};
 use zr_cluster::{Boot, DiskDone, DiskOp};
 use zr_core::Lsn;
-use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_wal::SuperblockState;
 
 const LOG: &str = "log";
@@ -185,6 +185,16 @@ impl Dir for CutDir {
 
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.cut.alive()?;
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.cut.alive()?;
+        self.inner.lock_anywhere(name)
     }
 
     fn write_unit(&self) -> usize {

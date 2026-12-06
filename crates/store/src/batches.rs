@@ -48,7 +48,7 @@ use zr_cluster::{Boot, DiskDone, DiskOp, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
 use zr_wal::batch::{batch_records, check_batch};
-use zr_wal::{SUPERBLOCK_NAME, Superblock, SuperblockState};
+use zr_wal::{StoreKind, Superblock, SuperblockState};
 
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
@@ -217,7 +217,7 @@ pub struct StoreStats {
 enum Job {
     /// Work on the files of batches.
     Files(FileJob),
-    Superblock(SuperblockState),
+    Superblock,
     SnapRead {
         lsn: u64,
         offset: u64,
@@ -300,20 +300,19 @@ impl BatchStore {
                 "a new replica's log directory holds batches: remove them if the log they hold is not wanted, then format again",
             ));
         }
-        let mut superblock = Superblock::open(meta).map_err(log_io)?;
         let state = SuperblockState {
             cluster_id,
             partition,
             ..SuperblockState::default()
         };
-        superblock.write(&state).map_err(log_io)?;
+        Superblock::format(meta, &state, StoreKind::BatchFiles).map_err(log_io)?;
         log.sync()
     }
 
     /// Whether `meta` holds a superblock: whether a replica was ever
     /// formatted there.
     pub fn formatted(meta: &dyn Dir) -> io::Result<bool> {
-        meta.exists(SUPERBLOCK_NAME)
+        Superblock::formatted(meta).map_err(log_io)
     }
 
     /// Opens the store as a replica starts, and says what it
@@ -364,19 +363,18 @@ impl BatchStore {
         meta: Arc<dyn Dir>,
     ) -> io::Result<(BatchStore, Boot, BootStats)> {
         let mut stats = BootStats::default();
-        let superblock = match Superblock::open(meta.clone()) {
+        let mut superblock = match Superblock::open(meta.clone()) {
             Ok(sb) => sb,
             Err(LogError::Io(e)) => return Err(e),
             Err(_) => {
                 // Neither copy is whole: nothing in it can be used, and a
                 // new one lets the replica write the view it recovers.
                 stats.remade += 1;
-                meta.remove(SUPERBLOCK_NAME)?;
-                meta.sync()?;
-                Superblock::open(meta.clone()).map_err(log_io)?
+                Superblock::remake(meta.clone()).map_err(log_io)?
             }
         };
-        let trusted = !superblock.damaged_copy() && superblock.generation() > 0;
+        superblock.set_store(StoreKind::BatchFiles);
+        let trusted = superblock.trusted();
         if !trusted {
             stats.untrusted += 1;
         }
@@ -498,6 +496,16 @@ impl BatchStore {
         &self.stats
     }
 
+    /// The generation of the superblock state held durable.
+    pub fn superblock_generation(&self) -> u64 {
+        self.superblock.generation()
+    }
+
+    /// The superblock state held durable.
+    pub fn superblock_state(&self) -> &SuperblockState {
+        self.superblock.state()
+    }
+
     /// Keeps every change in which batches the store holds durable, from
     /// its start, until [`BatchStore::take_held`] takes them. Without it
     /// the store keeps only those of the operation under way, so that a
@@ -524,7 +532,10 @@ impl BatchStore {
             DiskOp::Truncate { after } => files.truncate(after, held)?,
             DiskOp::Read { first } => FileJob::Read { first },
             DiskOp::Release { upto } => files.release(upto, held)?,
-            DiskOp::Superblock(state) => return Ok(Job::Superblock(state)),
+            DiskOp::Superblock(state) => {
+                self.superblock.begin_write(&state, None).map_err(log_io)?;
+                return Ok(Job::Superblock);
+            }
             DiskOp::SnapRead { lsn, offset, len } => return Ok(Job::SnapRead { lsn, offset, len }),
             DiskOp::SnapWrite { offset, bytes } => return Ok(Job::SnapWrite { offset, bytes }),
             DiskOp::SnapInstall { lsn, len } => return Ok(Job::SnapInstall { lsn, len }),
@@ -538,12 +549,13 @@ impl BatchStore {
             Job::Files(job) => self
                 .files
                 .phase(job, phase, &mut self.held, &mut self.stats),
-            Job::Superblock(state) => {
-                let state = *state;
-                self.superblock.write(&state).map_err(log_io)?;
-                self.stats.superblocks += 1;
-                Ok(Some(DiskDone::Done))
-            }
+            Job::Superblock => match self.superblock.write_step().map_err(log_io)? {
+                None => Ok(None),
+                Some(_) => {
+                    self.stats.superblocks += 1;
+                    Ok(Some(DiskDone::Done))
+                }
+            },
             Job::SnapRead { lsn, offset, len } => {
                 let none = DiskDone::Chunk {
                     total: 0,
@@ -745,7 +757,7 @@ mod tests {
     use zr_core::{Lsn, Records};
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
     use zr_wal::batch::BATCH_HEADER;
-    use zr_wal::encode_batch;
+    use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, encode_batch};
 
     const LOG: &str = "log";
     const META: &str = "meta";
@@ -781,6 +793,16 @@ mod tests {
 
     fn boot(disk: &SimDisk) -> (BatchStore, Boot, BootStats) {
         BatchStore::boot(disk.dir(LOG), disk.dir(META)).unwrap()
+    }
+
+    /// Corrupts both superblock files so the next start finds no whole copy
+    /// and cannot trust the superblock.
+    fn damage_superblock(disk: &SimDisk) {
+        for name in [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME] {
+            let mut sb = disk.dir(META).open(name).unwrap();
+            sb.write_at(100, &[0xa5; 8]).unwrap();
+            sb.sync().unwrap();
+        }
     }
 
     /// Appends batches of one record each at 1, 2, ... and returns their
@@ -839,6 +861,9 @@ mod tests {
         // them its log.
         let meta = disk.dir(META);
         meta.remove(SUPERBLOCK_NAME).unwrap();
+        meta.sync().unwrap();
+        assert!(BatchStore::formatted(&*disk.dir(META)).unwrap());
+        meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
         meta.sync().unwrap();
         let before = disk.dir(LOG).list().unwrap();
         assert!(!before.is_empty());
@@ -995,10 +1020,7 @@ mod tests {
             let gap = back.windows(2).any(|w| w[1] > w[0] + 1)
                 || back.last().is_some_and(|&last| last < 4);
             gaps += u32::from(gap);
-            let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-            sb.write_at(100, &[0xa5; 8]).unwrap();
-            sb.sync().unwrap();
-            drop(sb);
+            damage_superblock(&disk);
             let (_, found, _) = boot(&disk);
             assert!(found.superblock.is_none(), "seed {seed}");
             let reported = firsts(&found);
@@ -1430,11 +1452,8 @@ mod tests {
             disk.fail_next_dir_syncs_in(LOG, 1);
             assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Failed);
             drop(store);
-            // A copy of the superblock is damaged: the start knows no base.
-            let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-            sb.write_at(100, &[0xa5; 8]).unwrap();
-            sb.sync().unwrap();
-            drop(sb);
+            // Both copies of the superblock are damaged: the start knows no base.
+            damage_superblock(&disk);
             disk.crash_process();
             let (store, found, stats) = boot(&disk);
             assert_eq!(stats.untrusted, 1, "seed {seed}");
@@ -2476,5 +2495,91 @@ mod tests {
                 assert_eq!(stats.dropped, 0, "{lost} lost, start {start}");
             }
         }
+    }
+
+    #[test]
+    fn a_store_that_lost_the_first_name_but_holds_a_whole_twin_stays_formatted_and_trusted() {
+        let disk = formatted(1325);
+        let (mut store, _, _) = boot(&disk);
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 4,
+            voted_view: 5,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        drop(store);
+
+        // Single-copy corruption stays trusted and repairs the damaged copy.
+        assert!(disk.corrupt(META, SUPERBLOCK_NAME, 100, 0x01));
+        assert!(BatchStore::formatted(&*disk.dir(META)).unwrap());
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+        drop(store);
+
+        // Removing the first name alone keeps the store formatted and trusted.
+        let meta = disk.dir(META);
+        meta.remove(SUPERBLOCK_NAME).unwrap();
+        meta.sync().unwrap();
+        assert!(BatchStore::formatted(&*meta).unwrap());
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+        drop(store);
+        assert!(meta.exists(SUPERBLOCK_NAME).unwrap());
+
+        // Losing the twin next still trusts the recreated first file.
+        meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
+        meta.sync().unwrap();
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+    }
+
+    #[test]
+    fn a_superblock_write_runs_one_call_per_phase() {
+        let disk = formatted(1326);
+        let (mut store, _, _) = boot(&disk);
+        let vote = SuperblockState {
+            cluster_id: 9,
+            view: 2,
+            voted_view: 2,
+            ..SuperblockState::default()
+        };
+        let before = disk.stats_in(META);
+        let mut pending = store.begin(DiskOp::Superblock(vote));
+        let mut phases = 0;
+        let mut saw_unsynced = false;
+        loop {
+            phases += 1;
+            let done = store.step(&mut pending);
+            let s = disk.stats_in(META);
+            if s.writes - before.writes > s.syncs - before.syncs {
+                saw_unsynced = true;
+            }
+            if let Some(done) = done {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+        }
+        assert_eq!(phases, 6);
+        assert!(saw_unsynced);
+
+        let commit = SuperblockState {
+            commit_lsn: Lsn(7),
+            commit_chain_hash: 0x77,
+            ..vote
+        };
+        let mut pending = store.begin(DiskOp::Superblock(commit));
+        let mut phases = 0;
+        loop {
+            phases += 1;
+            if let Some(done) = store.step(&mut pending) {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+        }
+        assert_eq!(phases, 4);
     }
 }

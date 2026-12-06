@@ -67,7 +67,7 @@ use zr_wal::segments::{
     check_replica_frame, class_log_with, encode_replica_frame, frame_fits, replica_frame_batch,
     scan_segment,
 };
-use zr_wal::{LogSecret, SUPERBLOCK_NAME, Superblock, SuperblockState};
+use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
 pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
@@ -617,7 +617,7 @@ enum Job {
     Read {
         first: u64,
     },
-    Superblock(SuperblockState),
+    Superblock,
     SnapRead {
         lsn: u64,
         offset: u64,
@@ -774,20 +774,19 @@ impl SegmentStore {
                 "a new replica's log directory holds segments: remove them if the log they hold is not wanted, then format again",
             ));
         }
-        let mut superblock = Superblock::open(meta).map_err(log_io)?;
         let state = SuperblockState {
             cluster_id,
             partition,
             ..SuperblockState::default()
         };
-        superblock.write(&state).map_err(log_io)?;
+        Superblock::format(meta, &state, StoreKind::Segments).map_err(log_io)?;
         log.sync()
     }
 
     /// Whether `meta` holds a superblock: whether a replica was ever
     /// formatted there.
     pub fn formatted(meta: &dyn Dir) -> io::Result<bool> {
-        meta.exists(SUPERBLOCK_NAME)
+        Superblock::formatted(meta).map_err(log_io)
     }
 
     /// Opens the store as a replica starts, and says what it found.
@@ -865,12 +864,11 @@ impl SegmentStore {
                 // Neither copy is whole: nothing in it can be used, and a
                 // new one lets the replica write the view it recovers.
                 stats.remade += 1;
-                meta.remove(SUPERBLOCK_NAME)?;
-                meta.sync()?;
-                Superblock::open(meta.clone()).map_err(log_io)?
+                Superblock::remake(meta.clone()).map_err(log_io)?
             }
         };
-        let trusted = !superblock.damaged_copy() && superblock.generation() > 0;
+        superblock.set_store(StoreKind::Segments);
+        let trusted = superblock.trusted();
         if !trusted {
             stats.untrusted += 1;
         }
@@ -1280,6 +1278,16 @@ impl SegmentStore {
         &self.stats
     }
 
+    /// The generation of the superblock state held durable.
+    pub fn superblock_generation(&self) -> u64 {
+        self.superblock.generation()
+    }
+
+    /// The superblock state held durable.
+    pub fn superblock_state(&self) -> &SuperblockState {
+        self.superblock.state()
+    }
+
     /// What only this kind of store counts.
     pub fn counters(&self) -> &SegmentCounters {
         &self.disk.counters
@@ -1429,7 +1437,10 @@ impl SegmentStore {
                 (ios, After::Nothing)
             }
             DiskOp::Read { first } => return Ok(Job::Read { first }),
-            DiskOp::Superblock(state) => return Ok(Job::Superblock(state)),
+            DiskOp::Superblock(state) => {
+                self.superblock.begin_write(&state, None).map_err(log_io)?;
+                return Ok(Job::Superblock);
+            }
             DiskOp::SnapRead { lsn, offset, len } => {
                 return Ok(Job::SnapRead { lsn, offset, len });
             }
@@ -2260,12 +2271,13 @@ impl SegmentStore {
                 let first = *first;
                 self.read(first).map(Some)
             }
-            Job::Superblock(state) => {
-                let state = *state;
-                self.superblock.write(&state).map_err(log_io)?;
-                self.stats.superblocks += 1;
-                Ok(Some(DiskDone::Done))
-            }
+            Job::Superblock => match self.superblock.write_step().map_err(log_io)? {
+                None => Ok(None),
+                Some(_) => {
+                    self.stats.superblocks += 1;
+                    Ok(Some(DiskDone::Done))
+                }
+            },
             Job::SnapRead { lsn, offset, len } => {
                 let none = DiskDone::Chunk {
                     total: 0,
@@ -2805,7 +2817,7 @@ mod tests {
     use zr_core::Records;
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
     use zr_wal::segments::MAX_UNIT;
-    use zr_wal::{check_batch, encode_batch};
+    use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, check_batch, encode_batch};
 
     const LOG: &str = "log";
     const META: &str = "meta";
@@ -2843,6 +2855,16 @@ mod tests {
     /// Starts a store on segments of `n` units.
     fn boot_n(disk: &SimDisk, n: u32) -> Started {
         SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(n)).unwrap()
+    }
+
+    /// Corrupts both superblock files so the next start finds no whole copy
+    /// and cannot trust the superblock.
+    fn damage_superblock(disk: &SimDisk) {
+        for name in [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME] {
+            let mut sb = disk.dir(META).open(name).unwrap();
+            sb.write_at(100, &[0xa5; 8]).unwrap();
+            sb.sync().unwrap();
+        }
     }
 
     /// Starts a store on segments of sixteen units, which hold four batches
@@ -3116,6 +3138,9 @@ mod tests {
         let meta = disk.dir(META);
         meta.remove(SUPERBLOCK_NAME).unwrap();
         meta.sync().unwrap();
+        assert!(SegmentStore::formatted(&*disk.dir(META)).unwrap());
+        meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
+        meta.sync().unwrap();
         let before = disk.dir(LOG).list().unwrap();
         assert!(!before.is_empty());
         let refused = SegmentStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap_err();
@@ -3198,9 +3223,7 @@ mod tests {
             // Whether its superblock can be trusted or not, the replica
             // starts, and takes nothing of what it released.
             if seed % 2 == 1 {
-                let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-                sb.write_at(100, &[0xa5; 8]).unwrap();
-                sb.sync().unwrap();
+                damage_superblock(&disk);
             }
             let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
             let (_, found, _) = started.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
@@ -3232,9 +3255,7 @@ mod tests {
             disk.crash();
             assert!(disk.dir(LOG).exists(&segment_file(2)).unwrap());
             if !trusted {
-                let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-                sb.write_at(100, &[0xa5; 8]).unwrap();
-                sb.sync().unwrap();
+                damage_superblock(&disk);
             }
             // A start that cannot trust its superblock knows nothing of the
             // release, and still takes nothing of the segment it removed.
@@ -4005,42 +4026,29 @@ mod tests {
     #[test]
     fn a_start_beside_a_superblock_it_cannot_trust_never_reports_a_log_that_starts_after_a_batch_it_held()
      {
-        // A start writes a damaged copy of the superblock again: with the
-        // damage once, only the first start cannot trust it; with the damage
-        // made again before each, no start can.
-        for again in [false, true] {
-            let disk = formatted(33);
-            let (mut store, _, _) = boot_n(&disk, 12);
-            append(&mut store, 3, b"start");
-            drop(store);
-            // The damage of the test before, and a superblock that cannot be
-            // trusted: nothing says where the log starts. A log that starts
-            // at 2 would be taken as one released through 1, past the
-            // snapshot the replica restores from; one that is lost is
-            // recovered from peers.
-            assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
-            for unit in 1..=3 {
-                assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
-            }
-            for start in 0..2 {
-                if start == 0 || again {
-                    let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-                    sb.write_at(100, &[0xa5; 8]).unwrap();
-                    sb.sync().unwrap();
-                }
-                let (_, found, _) = boot_n(&disk, 12);
-                assert_eq!(
-                    found.superblock.is_none(),
-                    start == 0 || again,
-                    "again {again}, start {start}"
-                );
-                assert!(
-                    found.batches.first().is_none_or(|b| b.first == 1),
-                    "again {again}: start {start} reported a log that starts after a batch it \
-                     held: {:?}",
-                    firsts(&found)
-                );
-            }
+        let disk = formatted(33);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        append(&mut store, 3, b"start");
+        drop(store);
+        // The damage of the test before, and both copies of the superblock
+        // damaged so it cannot be trusted: nothing says where the log starts.
+        // A log that starts at 2 would be taken as one released through 1,
+        // past the snapshot the replica restores from; one that is lost is
+        // recovered from peers. The first start remakes generation 0, so the
+        // second start cannot trust it either.
+        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+        for unit in 1..=3 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        damage_superblock(&disk);
+        for start in 0..2 {
+            let (_, found, _) = boot_n(&disk, 12);
+            assert!(found.superblock.is_none(), "start {start}");
+            assert!(
+                found.batches.first().is_none_or(|b| b.first == 1),
+                "start {start} reported a log that starts after a batch it held: {:?}",
+                firsts(&found)
+            );
         }
     }
 
@@ -5544,35 +5552,35 @@ mod tests {
     fn a_first_file_that_lost_only_its_header_beside_an_untrusted_superblock_reports_from_the_mark_at_its_head()
      {
         // Three batches to a segment, the first segment released. The
-        // second file, now the first, loses its header, and the superblock
-        // cannot be trusted. The mark at the head of its first write says
-        // where the log there starts, as a start takes it today. A start
-        // writes a damaged copy of the superblock again: with the damage
-        // once, only the first start cannot trust it; with the damage made
-        // again before each, no start can.
-        for again in [false, true] {
+        // second file, now the first, loses its header. With one superblock
+        // copy damaged the start stays trusted; with both damaged it remakes
+        // generation 0 and stays untrusted across restarts, reading the log
+        // start from the mark at the head of its first write.
+        for both in [false, true] {
             let disk = formatted(55);
             let (mut store, _, _) = boot_n(&disk, 12);
             let frames = append(&mut store, 6, b"released");
             release(&mut store, &frames, 3);
             drop(store);
             lose(&disk, 2, 0, Loss::Rot);
+            if both {
+                damage_superblock(&disk);
+            } else {
+                let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+                sb.write_at(100, &[0xa5; 8]).unwrap();
+                sb.sync().unwrap();
+            }
             for start in 0..2 {
-                if start == 0 || again {
-                    let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-                    sb.write_at(100, &[0xa5; 8]).unwrap();
-                    sb.sync().unwrap();
-                }
                 let (store, found, _) = boot_n(&disk, 12);
                 assert_eq!(
                     found.superblock.is_none(),
-                    start == 0 || again,
-                    "again {again}, start {start}: the superblock was trusted or not"
+                    both,
+                    "both {both}, start {start}: the superblock was trusted or not"
                 );
                 assert_eq!(
                     report(&found),
                     want(&frames[3..]),
-                    "again {again}, start {start}"
+                    "both {both}, start {start}"
                 );
                 drop(store);
                 disk.crash();
@@ -5812,9 +5820,7 @@ mod tests {
         // The superblock cannot be trusted, and the first file left has lost
         // its header alone: the mark at the head of its first write says
         // the log reached 3 before it.
-        let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
-        sb.write_at(100, &[0xa5; 8]).unwrap();
-        sb.sync().unwrap();
+        damage_superblock(&disk);
         assert!(disk.corrupt(LOG, &segment_file(2), 2000, 0x01));
         let (store, found, _) = boot_n(&disk, 12);
         assert!(found.superblock.is_none());
@@ -7556,5 +7562,91 @@ mod tests {
         if histories >= 8 {
             assert!(tally.cut_short > 0, "no start had a step to cut short");
         }
+    }
+
+    #[test]
+    fn a_store_that_lost_the_first_name_but_holds_a_whole_twin_stays_formatted_and_trusted() {
+        let disk = formatted(1325);
+        let (mut store, _, _) = boot(&disk);
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 4,
+            voted_view: 5,
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        drop(store);
+
+        // Single-copy corruption stays trusted and repairs the damaged copy.
+        assert!(disk.corrupt(META, SUPERBLOCK_NAME, 100, 0x01));
+        assert!(SegmentStore::formatted(&*disk.dir(META)).unwrap());
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+        drop(store);
+
+        // Removing the first name alone keeps the store formatted and trusted.
+        let meta = disk.dir(META);
+        meta.remove(SUPERBLOCK_NAME).unwrap();
+        meta.sync().unwrap();
+        assert!(SegmentStore::formatted(&*meta).unwrap());
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+        drop(store);
+        assert!(meta.exists(SUPERBLOCK_NAME).unwrap());
+
+        // Losing the twin next still trusts the recreated first file.
+        meta.remove(SUPERBLOCK_TWIN_NAME).unwrap();
+        meta.sync().unwrap();
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(found.superblock, Some(state));
+        assert_eq!(stats.untrusted, 0);
+    }
+
+    #[test]
+    fn a_superblock_write_runs_one_call_per_phase() {
+        let disk = formatted(1326);
+        let (mut store, _, _) = boot(&disk);
+        let vote = SuperblockState {
+            cluster_id: 9,
+            view: 2,
+            voted_view: 2,
+            ..SuperblockState::default()
+        };
+        let before = disk.stats_in(META);
+        let mut pending = store.begin(DiskOp::Superblock(vote));
+        let mut phases = 0;
+        let mut saw_unsynced = false;
+        loop {
+            phases += 1;
+            let done = store.step(&mut pending);
+            let s = disk.stats_in(META);
+            if s.writes - before.writes > s.syncs - before.syncs {
+                saw_unsynced = true;
+            }
+            if let Some(done) = done {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+        }
+        assert_eq!(phases, 6);
+        assert!(saw_unsynced);
+
+        let commit = SuperblockState {
+            commit_lsn: Lsn(7),
+            commit_chain_hash: 0x77,
+            ..vote
+        };
+        let mut pending = store.begin(DiskOp::Superblock(commit));
+        let mut phases = 0;
+        loop {
+            phases += 1;
+            if let Some(done) = store.step(&mut pending) {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+        }
+        assert_eq!(phases, 4);
     }
 }
