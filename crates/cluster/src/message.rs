@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn a_do_view_change_that_is_not_whole_has_no_version_one_form_and_ends_with_zero_at_version_two()
-    {
+     {
         let m = Message::new(
             7,
             3,

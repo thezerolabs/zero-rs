@@ -2504,7 +2504,25 @@ mod tests {
         assert_eq!(Hello::read(&with(&[1, 3, 0xaa, 0xbb])), None);
         assert_eq!(Hello::read(&with(&[1])), None);
         // A repeated placement field, or one of another length, is no hello.
-        assert_eq!(Hello::read(&with(&[FIELD_PLACEMENT, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
+        assert_eq!(
+            Hello::read(&with(&[
+                FIELD_PLACEMENT,
+                12,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ])),
+            None
+        );
         let with_bare = |fields: &[u8]| {
             let mut frame = bare.clone();
             frame.extend_from_slice(fields);
@@ -2512,8 +2530,44 @@ mod tests {
             frame[2..6].copy_from_slice(&crc);
             frame
         };
-        assert_eq!(Hello::read(&with_bare(&[FIELD_PLACEMENT, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
-        assert_eq!(Hello::read(&with_bare(&[FIELD_PLACEMENT, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), None);
+        assert_eq!(
+            Hello::read(&with_bare(&[
+                FIELD_PLACEMENT,
+                11,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ])),
+            None
+        );
+        assert_eq!(
+            Hello::read(&with_bare(&[
+                FIELD_PLACEMENT,
+                13,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ])),
+            None
+        );
         // A later version of the kind is read by its fixed part; version 0 is refused.
         let mut later = with(&[]);
         later[1] = 2;
