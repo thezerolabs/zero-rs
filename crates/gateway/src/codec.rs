@@ -569,6 +569,8 @@ fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
         key,
         payload,
         idem,
+        // Never on the wire: what a client sends is a key.
+        idem_input: None,
         after,
         after_incarnation,
         promise,
@@ -807,6 +809,25 @@ mod tests {
             encode_message(&m, &mut buf);
             let got = decode_message(&Bytes::from(buf)).unwrap();
             assert_eq!(got, m);
+        }
+    }
+
+    #[test]
+    fn what_a_key_is_derived_from_is_never_on_the_wire() {
+        // A native client sends a key; only a protocol's binding hands the
+        // gateway something to derive one from.
+        let bare = Message::command(7, "deposit", "acct-1", "5");
+        let given = bare
+            .clone()
+            .with_idem_input(zr_core::IdemDomain::Http, "order-42");
+        for promised in [false, true] {
+            let (mut with_input, mut without) = (Vec::new(), Vec::new());
+            put_message(&given, promised, &mut with_input);
+            put_message(&bare, promised, &mut without);
+            assert_eq!(with_input, without);
+            let got = decode_message(&Bytes::from(with_input)).unwrap();
+            assert_eq!(got.idem_input, None);
+            assert_eq!(got.idem, None);
         }
     }
 

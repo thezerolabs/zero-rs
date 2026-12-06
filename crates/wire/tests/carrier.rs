@@ -2623,6 +2623,10 @@ impl Backend for Takes {
         0
     }
 
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::NONE.derive(domain, input)
+    }
+
     fn route(&mut self, _: u64, message: Message) -> Result<(), Refusal> {
         self.0.push(message);
         Ok(())
@@ -3264,6 +3268,10 @@ struct Told {
 impl Backend for Told {
     fn partition_of(&self, _: &[u8]) -> PartitionId {
         0
+    }
+
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::NONE.derive(domain, input)
     }
 
     fn route(&mut self, _: u64, message: Message) -> Result<(), Refusal> {

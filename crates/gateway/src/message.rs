@@ -1,7 +1,7 @@
 //! The gateway message: the one shape every protocol is turned into.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Lsn, Position, Promise, Refusal};
+use zr_core::{BlobRef, IdemDomain, IdemKey, Lsn, Position, Promise, Refusal};
 
 /// Identifies a request within one connection.
 ///
@@ -60,6 +60,24 @@ pub const BLOB_STORE: &str = "zr.blob.store";
 /// The name the checks see on a request to load a blob. It comes as a query.
 pub const BLOB_LOAD: &str = "zr.blob.load";
 
+/// What a protocol carries in place of an idempotency key, from which the
+/// gateway derives one: an HTTP or MQTT value that is not 32 hex digits, an
+/// SMTP message's content and envelope, or a JMAP request's id and the place
+/// of a call in it.
+///
+/// The gateway derives the key with the deployment's derivation key, which
+/// no protocol holds, sets [`Message::idem`] to it and clears
+/// [`Message::idem_input`], before the checks or anything else look at the
+/// message. A message that carries a key of its own keeps it. The input is
+/// never sent on the wire: what a native client sends is a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdemInput {
+    /// The protocol that carried it.
+    pub domain: IdemDomain,
+    /// The bytes the key is derived from.
+    pub input: Bytes,
+}
+
 /// A message on its way in. The embedded handle takes the same thing, typed
 /// and without the connection details.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +95,9 @@ pub struct Message {
     pub payload: Bytes,
     /// Makes a command safe to repeat.
     pub idem: Option<IdemKey>,
+    /// What the command's idempotency key is derived from, when its
+    /// protocol carries no key of its own. See [`IdemInput`].
+    pub idem_input: Option<IdemInput>,
     /// For a query: do not answer before this position has been applied.
     /// For a subscription: push first everything published for the key
     /// after this position, read from the log, then what is published from
@@ -120,6 +141,7 @@ impl Message {
             key: Bytes::new(),
             payload: Bytes::new(),
             idem: None,
+            idem_input: None,
             after: None,
             after_incarnation: None,
             promise: Some(Promise::Durable),
@@ -214,6 +236,16 @@ impl Message {
     /// Sets the idempotency key.
     pub fn with_idem(mut self, idem: IdemKey) -> Message {
         self.idem = Some(idem);
+        self
+    }
+
+    /// Sets what the idempotency key is derived from: `input`, carried by
+    /// the protocol `domain`.
+    pub fn with_idem_input(mut self, domain: IdemDomain, input: impl Into<Bytes>) -> Message {
+        self.idem_input = Some(IdemInput {
+            domain,
+            input: input.into(),
+        });
         self
     }
 

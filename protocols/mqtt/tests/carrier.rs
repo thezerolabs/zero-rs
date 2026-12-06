@@ -10,10 +10,12 @@ use support::{
     subscribed, text, unsubscribe,
 };
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode, Will, encode};
-use zero_rs_mqtt::{MqttCarrier, MqttConfig, idem_key};
-use zr_core::{IdemKey, RefusalCode, hash64};
+use zero_rs_mqtt::{MqttCarrier, MqttConfig};
+use zr_core::{IdemDomain, IdemKey, RefusalCode};
 use zr_gateway::testing::{MemConn, Recorder};
-use zr_gateway::{Budget, Carrier, ConnEvent, Connection, Message, Reply, StreamId, StreamKind};
+use zr_gateway::{
+    Budget, Carrier, ConnEvent, Connection, IdemInput, Message, Reply, StreamId, StreamKind,
+};
 
 /// A harness with one subscription to `t/room` in place. Returns the request
 /// of the subscription too.
@@ -311,14 +313,51 @@ fn the_fourth_level_of_a_command_topic_is_the_idempotency_key() {
         messages[1].idem,
         Some(IdemKey(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef))
     );
-    let high = u128::from(hash64(b"\x01order-42"));
-    let low = u128::from(hash64(b"\x02order-42"));
-    assert_eq!(messages[2].idem, Some(IdemKey((high << 64) | low)));
-    assert_eq!(messages[2].idem, Some(idem_key(b"order-42")));
+    assert_eq!(messages[1].idem_input, None);
+    // Anything else is handed to the gateway, which derives the key.
+    assert_eq!(messages[2].idem, None);
+    assert_eq!(messages[2].idem_input, Some(mqtt_input("order-42")));
     for message in &messages {
         assert_eq!(message.name, "pay");
         assert_eq!(message.key, "acct-1");
     }
+}
+
+/// What the gateway is handed to derive a key from, for a fourth level of
+/// `level`.
+fn mqtt_input(level: &'static str) -> IdemInput {
+    IdemInput {
+        domain: IdemDomain::Mqtt,
+        input: Bytes::from_static(level.as_bytes()),
+    }
+}
+
+#[test]
+fn only_exactly_thirty_two_hex_digits_in_a_topic_are_a_key() {
+    let mut h = Harness::connected(MqttConfig::default());
+    let levels = [
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "gggggggggggggggggggggggggggggggg",
+        "ffffffffffffffffffffffffffffffff",
+    ];
+    for level in levels {
+        h.send(&publish(&format!("c/pay/acct-1/{level}"), "x"));
+    }
+    let messages = h.gateway.take();
+    let sent: Vec<_> = messages
+        .iter()
+        .map(|m| (m.idem, m.idem_input.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (None, Some(mqtt_input(levels[0]))),
+            (None, Some(mqtt_input(levels[1]))),
+            (None, Some(mqtt_input(levels[2]))),
+            (Some(IdemKey(u128::MAX)), None),
+        ]
+    );
 }
 
 #[test]

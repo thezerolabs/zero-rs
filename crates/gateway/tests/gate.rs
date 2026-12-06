@@ -7,7 +7,18 @@ use zero_rs_gateway::{
     Gateway, Kind, Limits, MAX_KEY_PREFIX, Message, Outbound, Reply, RequestId, SharedCredential,
     Slot, Verdict,
 };
-use zr_core::{BlobRef, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
+use zr_core::{
+    BlobRef, IdemDeriver, IdemDomain, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode,
+    RoutingSeed, Timestamp,
+};
+
+/// The routing seed the fake backend derives idempotency keys with.
+const SEED: [u8; 16] = *b"a gate test seed";
+
+/// The key the fake backend derives from `input` carried by `domain`.
+fn derived(domain: IdemDomain, input: &[u8]) -> IdemKey {
+    IdemDeriver::new(RoutingSeed::from_bytes(SEED)).derive(domain, input)
+}
 
 /// A backend that records what reaches it.
 #[derive(Default)]
@@ -24,6 +35,10 @@ struct Fake {
 impl Backend for Fake {
     fn partition_of(&self, key: &[u8]) -> PartitionId {
         if key.starts_with(b"b") { 1 } else { 0 }
+    }
+
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::new(zr_core::RoutingSeed::from_bytes(SEED)).derive(domain, input)
     }
 
     fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
@@ -228,6 +243,139 @@ fn early_data_is_taken_only_for_what_is_safe_to_repeat() {
     d.submit(early(Message::subscribe(5, "k"))).unwrap();
     let routed: Vec<_> = g.backend().routed.iter().map(|(_, m)| m.request).collect();
     assert_eq!(routed, vec![3, 4, 5]);
+}
+
+#[test]
+fn a_command_is_routed_with_the_key_the_backend_derives_from_what_its_protocol_carried() {
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(seen)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let mut d = g.conn(&mut c);
+    let domains = [
+        IdemDomain::Http,
+        IdemDomain::Mqtt,
+        IdemDomain::Smtp,
+        IdemDomain::Jmap,
+    ];
+    for (request, domain) in (1..).zip(domains) {
+        let command = Message::command(request, "n", "k", "")
+            .with_credential("c")
+            .with_idem_input(domain, "order-42");
+        d.submit(command).unwrap();
+    }
+    let keys = domains.map(|domain| Some(derived(domain, b"order-42")));
+    let routed: Vec<_> = g.backend().routed.iter().map(|(_, m)| m.idem).collect();
+    assert_eq!(routed, keys);
+    assert!(
+        g.backend()
+            .routed
+            .iter()
+            .all(|(_, m)| m.idem_input.is_none())
+    );
+    // The checks see the key, and not what it was derived from.
+    let checked: Vec<_> = log.lock().unwrap().iter().map(|m| m.idem).collect();
+    assert_eq!(checked, keys);
+    assert!(log.lock().unwrap().iter().all(|m| m.idem_input.is_none()));
+}
+
+#[test]
+fn a_command_that_carries_a_key_keeps_it_and_what_one_would_be_derived_from_goes() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let mut d = g.conn(&mut c);
+    let command = Message::command(1, "n", "k", "")
+        .with_idem(IdemKey(7))
+        .with_idem_input(IdemDomain::Http, "order-42");
+    d.submit(command).unwrap();
+    let (_, routed) = &g.backend().routed[0];
+    assert_eq!((routed.idem, &routed.idem_input), (Some(IdemKey(7)), &None));
+}
+
+#[test]
+fn a_judged_message_shows_the_checks_the_derived_key_and_not_what_it_came_from() {
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(seen)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let mut d = g.conn(&mut c);
+    let command = Message::command(1, "n", "k", "")
+        .with_credential("c")
+        .with_idem_input(IdemDomain::Jmap, "order-42");
+    d.judge(command).unwrap();
+    assert!(g.backend().routed.is_empty());
+    let checked: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| (m.idem, m.idem_input.clone()))
+        .collect();
+    assert_eq!(
+        checked,
+        [(Some(derived(IdemDomain::Jmap, b"order-42")), None)]
+    );
+}
+
+#[test]
+fn a_blob_request_carries_nothing_to_derive_a_key_from() {
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(seen)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    let mut d = g.conn(&mut c);
+    let ask = |request| {
+        Message::command(request, "n", "k", "")
+            .with_credential("c")
+            .with_idem_input(IdemDomain::Smtp, "order-42")
+    };
+    d.store_blob(ask(1), Bytes::from_static(b"abc")).unwrap();
+    d.load_blob(ask(2), blob).unwrap();
+    let checked: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| (m.idem, m.idem_input.clone()))
+        .collect();
+    assert_eq!(checked, [(None, None), (None, None)]);
+}
+
+#[test]
+fn early_data_is_taken_for_a_command_whose_key_is_derived() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let mut d = g.conn(&mut c);
+    let mut command =
+        Message::command(1, "n", "k", "").with_idem_input(IdemDomain::Mqtt, "order-42");
+    // Safe to repeat as a carrier sees it, before the gateway derives its key.
+    assert!(command.safe_to_repeat());
+    command.early = true;
+    d.submit(command).unwrap();
+    let mut shared = SharedCredential::new(Bytes::from_static(b"c"));
+    let mut batched =
+        Message::command(2, "n", "k", "").with_idem_input(IdemDomain::Http, "order-43");
+    batched.early = true;
+    d.submit_shared(batched, &mut shared).unwrap();
+    let routed: Vec<_> = g.backend().routed.iter().map(|(_, m)| m.idem).collect();
+    assert_eq!(
+        routed,
+        [
+            Some(derived(IdemDomain::Mqtt, b"order-42")),
+            Some(derived(IdemDomain::Http, b"order-43"))
+        ]
+    );
 }
 
 #[test]

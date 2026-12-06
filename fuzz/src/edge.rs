@@ -432,6 +432,10 @@ impl Backend for Waiting {
         0
     }
 
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::NONE.derive(domain, input)
+    }
+
     fn route(&mut self, _conn: u64, message: Message) -> Result<(), Refusal> {
         let subscribe = message.kind == Kind::Subscribe;
         self.take(Ask::Message {

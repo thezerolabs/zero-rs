@@ -268,4 +268,4 @@ mod reply;
 
 pub use carrier::SmtpCarrier;
 pub use config::SmtpConfig;
-pub use envelope::{AUTH_NAME, COMMAND_NAME, ENVELOPE_NAME, idem_key};
+pub use envelope::{AUTH_NAME, COMMAND_NAME, ENVELOPE_NAME, idem_input, idem_key};

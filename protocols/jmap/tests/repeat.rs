@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use serde_json::json;
 use support::*;
 use zero_rs_jmap::JmapBinding;
-use zr_core::IdemKey;
-use zr_gateway::{Kind, Message, Reply};
+use zr_core::{IdemDeriver, IdemDomain, IdemKey};
+use zr_gateway::{IdemInput, Kind, Message, Reply};
 use zr_http::HttpRequest;
 
 /// A request of five calls: three commands, a query and an echo.
@@ -30,6 +30,15 @@ fn five(id: Option<&str>) -> HttpRequest {
     request
 }
 
+/// The key a message is routed with: its own, or the one a gateway with no
+/// routing seed derives from what the binding handed it.
+fn key_of(message: &Message) -> Option<IdemKey> {
+    let derived = |given: &IdemInput| IdemDeriver::NONE.derive(given.domain, &given.input);
+    message
+        .idem
+        .or_else(|| message.idem_input.as_ref().map(derived))
+}
+
 /// The keys the calls of a request were given, in order.
 fn keys(binding: &JmapBinding, request: HttpRequest) -> Vec<(String, Option<IdemKey>)> {
     let outcome = exchange(binding, request, |message| match message.kind {
@@ -38,8 +47,44 @@ fn keys(binding: &JmapBinding, request: HttpRequest) -> Vec<(String, Option<Idem
     });
     let messages = outcome.messages.iter();
     messages
-        .map(|message| (message.name_str().to_string(), message.idem))
+        .map(|message| (message.name_str().to_string(), key_of(message)))
         .collect()
+}
+
+#[test]
+fn a_command_hands_the_gateway_the_id_and_its_place_to_derive_its_key_from() {
+    let outcome = exchange(
+        &binding(),
+        five(Some("request-1")),
+        |message| match message.kind {
+            Kind::Query => answered("{}"),
+            _ => accepted("{}"),
+        },
+    );
+    let handed: Vec<_> = outcome
+        .messages
+        .iter()
+        .map(|message| (message.idem, message.idem_input.clone()))
+        .collect();
+    // The place of a call counts every call before it, the query and the
+    // echo too, from 0.
+    let input = |place: u64| {
+        let mut input = place.to_be_bytes().to_vec();
+        input.extend_from_slice(b"request-1");
+        Some(IdemInput {
+            domain: IdemDomain::Jmap,
+            input: input.into(),
+        })
+    };
+    assert_eq!(
+        handed,
+        [
+            (None, input(0)),
+            (None, None),
+            (None, input(2)),
+            (None, input(4))
+        ]
+    );
 }
 
 #[test]
@@ -101,7 +146,7 @@ impl Application {
         if message.kind == Kind::Query {
             return answered(r#"{"list":[]}"#);
         }
-        if let Some(idem) = message.idem
+        if let Some(idem) = key_of(message)
             && let Some(reply) = self.done.get(&(idem, message.key.to_vec()))
         {
             return reply.clone();
@@ -114,7 +159,7 @@ impl Application {
         *self.made.entry(what).or_default() += 1;
         self.counter += 1;
         let reply = accepted(format!(r#"{{"made":{}}}"#, self.counter));
-        if let Some(idem) = message.idem {
+        if let Some(idem) = key_of(message) {
             self.done
                 .insert((idem, message.key.to_vec()), reply.clone());
         }

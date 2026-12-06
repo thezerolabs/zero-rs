@@ -5,11 +5,11 @@ mod support;
 
 use bytes::Bytes;
 use support::*;
-use zero_rs_smtp::{COMMAND_NAME, SmtpConfig, idem_key};
-use zr_core::{BlobRef, Lsn, Position, RefusalCode};
+use zero_rs_smtp::{COMMAND_NAME, SmtpConfig, idem_input};
+use zr_core::{BlobRef, IdemDomain, Lsn, Position, RefusalCode};
 use zr_gateway::testing::MemConn;
 use zr_gateway::{
-    Budget, Carrier, ConnEvent, Connection, Kind, Message, Reply, StreamId, StreamKind,
+    Budget, Carrier, ConnEvent, Connection, IdemInput, Kind, Message, Reply, StreamId, StreamKind,
 };
 
 /// The payload of a command, parsed.
@@ -137,9 +137,11 @@ fn a_full_session() {
         Bytes::from_static(b"Jones@Foo.example"),
         Bytes::from_static(b"Green@foo.example"),
     ];
+    // The gateway derives the key from the message and its envelope.
+    assert_eq!(command.idem, None);
     assert_eq!(
-        command.idem,
-        Some(idem_key(&blob, b"Smith@bar.example", &to))
+        command.idem_input,
+        Some(smtp_input(&blob, b"Smith@bar.example", &to))
     );
     assert_eq!(command.after, None);
     assert!(command.credential.is_empty());
@@ -298,7 +300,8 @@ fn the_null_reverse_path_is_an_empty_sender() {
     let blob = blob_of(&content);
     assert_eq!(payload(&message)["from"], "");
     let to = [Bytes::from_static(b"a@foo.example")];
-    assert_eq!(message.idem, Some(idem_key(&blob, b"", &to)));
+    assert_eq!(message.idem, None);
+    assert_eq!(message.idem_input, Some(smtp_input(&blob, b"", &to)));
 }
 
 #[test]
@@ -1499,8 +1502,9 @@ fn a_message_sent_again_has_the_same_idempotency_key() {
     let first = command_for("bar.example", "a@bar.example", &to, "hello\r\n");
     // From another host and on another connection: the same message.
     let again = command_for("other.example", "a@bar.example", &to, "hello\r\n");
-    assert!(first.idem.is_some());
-    assert_eq!(first.idem, again.idem);
+    assert_eq!(first.idem, None);
+    assert!(first.idem_input.is_some());
+    assert_eq!(first.idem_input, again.idem_input);
     assert_eq!(first.key, again.key);
 
     // Other content, another sender, other recipients or another order of
@@ -1519,30 +1523,48 @@ fn a_message_sent_again_has_the_same_idempotency_key() {
         command_for("bar.example", "A@bar.example", &to, "hello\r\n"),
     ];
     for other in &others {
-        assert!(other.idem.is_some());
-        assert_ne!(first.idem, other.idem, "{:?}", other.payload);
+        assert!(other.idem_input.is_some());
+        assert_ne!(first.idem_input, other.idem_input, "{:?}", other.payload);
     }
 }
 
 #[test]
-fn the_idempotency_key_is_made_as_documented() {
+fn what_the_idempotency_key_is_derived_from_is_made_as_documented() {
     let blob = BlobRef {
         hash: [7u8; 32],
         len: 5,
     };
-    let to = [Bytes::from_static(b"b@foo.example")];
-    let mut input = vec![1u8];
+    let to = [
+        Bytes::from_static(b"b@foo.example"),
+        Bytes::from_static(b"c@foo.example"),
+    ];
+    let mut input = Vec::new();
     input.extend_from_slice(&[7u8; 32]);
     input.extend_from_slice(&5u64.to_be_bytes());
     input.extend_from_slice(&13u32.to_be_bytes());
     input.extend_from_slice(b"a@bar.example");
     input.extend_from_slice(&13u32.to_be_bytes());
     input.extend_from_slice(b"b@foo.example");
-    let high = zr_core::hash64(&input);
-    input[0] = 2;
-    let low = zr_core::hash64(&input);
-    let key = idem_key(&blob, b"a@bar.example", &to);
-    assert_eq!(key.0, (u128::from(high) << 64) | u128::from(low));
+    input.extend_from_slice(&13u32.to_be_bytes());
+    input.extend_from_slice(b"c@foo.example");
+    assert_eq!(idem_input(&blob, b"a@bar.example", &to), input);
+    // The null reverse-path is an empty sender, still behind its length.
+    let mut input = Vec::new();
+    input.extend_from_slice(&[7u8; 32]);
+    input.extend_from_slice(&5u64.to_be_bytes());
+    input.extend_from_slice(&0u32.to_be_bytes());
+    input.extend_from_slice(&13u32.to_be_bytes());
+    input.extend_from_slice(b"b@foo.example");
+    assert_eq!(idem_input(&blob, b"", &to[..1]), input);
+}
+
+/// What the gateway is handed to derive the key of the command for a
+/// message from.
+fn smtp_input(blob: &BlobRef, from: &[u8], to: &[Bytes]) -> IdemInput {
+    IdemInput {
+        domain: IdemDomain::Smtp,
+        input: idem_input(blob, from, to),
+    }
 }
 
 // ---------------------------------------------------------------------

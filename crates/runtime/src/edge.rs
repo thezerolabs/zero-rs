@@ -211,7 +211,9 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
-use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode};
+use zr_core::{
+    App, BlobRef, IdemDeriver, IdemDomain, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
+};
 use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, LoadTo, StoreTo, too_large};
@@ -514,6 +516,13 @@ impl<A: App> EdgePort<A> {
     /// The partition that owns `key`.
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.shared.partition_of(key)
+    }
+
+    /// The idempotency key that `input`, carried by the protocol `domain`,
+    /// gives: derived with the derivation key of the routing seed the
+    /// storage keeps, which the port never hands out.
+    pub fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
+        IdemDeriver::NONE.derive(domain, input)
     }
 
     /// How many requests are waiting for their answer.

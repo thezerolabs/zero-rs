@@ -216,6 +216,79 @@ impl std::fmt::Debug for Partitioner {
     }
 }
 
+/// The protocol whose bytes an idempotency key is derived from. Its number
+/// is the first byte of what is hashed, so one value carried by two
+/// protocols gives two keys. The numbers are part of the on-disk contract
+/// of a directory with a seed, since a derived key is kept with its command.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum IdemDomain {
+    /// The value of an HTTP `idempotency-key` header field.
+    Http = 1,
+    /// The fourth level of an MQTT command topic.
+    Mqtt = 2,
+    /// An SMTP message: its content and its envelope.
+    Smtp = 3,
+    /// A JMAP request's id and the place of a call in the request.
+    Jmap = 4,
+}
+
+/// Makes idempotency keys from what a protocol carries in place of one,
+/// with the derivation key of a directory's routing seed
+/// ([`RoutingSeed::derivation_key`]), which it never shows. One is made
+/// where the seed is known, and the gateway asks it for a key whenever a
+/// protocol hands it bytes to derive one from.
+#[derive(Clone, Copy)]
+pub struct IdemDeriver {
+    /// The seed's derivation key; none for [`RoutingSeed::NONE`], whose keys
+    /// are derived as 0.2.0 derived them.
+    key: Option<[u8; 16]>,
+}
+
+impl IdemDeriver {
+    /// The deriver of a directory made before seeds, which derives keys as
+    /// 0.2.0 did.
+    pub const NONE: IdemDeriver = IdemDeriver { key: None };
+
+    /// The deriver of a directory whose routing seed is `seed`.
+    pub fn new(seed: RoutingSeed) -> IdemDeriver {
+        IdemDeriver {
+            key: (!seed.is_none()).then(|| seed.derivation_key()),
+        }
+    }
+
+    /// Whether keys are derived with a seed: false for a directory made
+    /// before seeds.
+    pub fn is_seeded(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The idempotency key that `input` gives in `domain`.
+    pub fn derive(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
+        let (first, second) = match domain {
+            IdemDomain::Jmap => (3, 4),
+            _ => (1, 2),
+        };
+        let mut prefixed = Vec::with_capacity(input.len() + 1);
+        prefixed.push(first);
+        prefixed.extend_from_slice(input);
+        let high = hash64(&prefixed);
+        prefixed[0] = second;
+        let low = hash64(&prefixed);
+        IdemKey((u128::from(high) << 64) | u128::from(low))
+    }
+}
+
+/// What a deriver prints says whether it is seeded, never its key.
+impl std::fmt::Debug for IdemDeriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdemDeriver")
+            .field("seeded", &self.is_seeded())
+            .finish()
+    }
+}
+
 /// The labels of a seed's subkeys and fingerprint: part of the on-disk
 /// contract of a directory with a seed, as the hashes are.
 const ROUTING_LABEL: &[u8] = b"zero-rs routing key";
@@ -736,5 +809,204 @@ mod tests {
             seen[p as usize] += 1;
         }
         assert!(seen.iter().all(|&n| n > 700), "uneven spread: {seen:?}");
+    }
+
+    /// The four protocols, each with the number it puts first.
+    const DOMAINS: [(IdemDomain, u8); 4] = [
+        (IdemDomain::Http, 1),
+        (IdemDomain::Mqtt, 2),
+        (IdemDomain::Smtp, 3),
+        (IdemDomain::Jmap, 4),
+    ];
+
+    /// What keys are derived from here: short values, the empty one, 31 hex
+    /// digits, and values on both sides of 256 bytes and well past it.
+    fn inputs() -> Vec<Vec<u8>> {
+        let mut inputs: Vec<Vec<u8>> = [
+            "order-42",
+            "retry-1",
+            "",
+            "a",
+            "0123456789abcdef0123456789abcde",
+        ]
+        .iter()
+        .map(|value| value.as_bytes().to_vec())
+        .collect();
+        inputs.push(vec![b'x'; 254]);
+        inputs.push(vec![b'x'; 255]);
+        inputs.push(vec![b'x'; 256]);
+        inputs.push((0..1000u32).map(|i| i as u8).collect());
+        inputs
+    }
+
+    /// 0.2.0's key for `input`: [`hash64`] of the input behind `first` for
+    /// the high half, and behind `first + 1` for the low half.
+    fn unseeded(first: u8, input: &[u8]) -> IdemKey {
+        let behind = |byte: u8| {
+            let mut prefixed = vec![byte];
+            prefixed.extend_from_slice(input);
+            hash64(&prefixed)
+        };
+        IdemKey((u128::from(behind(first)) << 64) | u128::from(behind(first + 1)))
+    }
+
+    /// The raw key that `value` is, if it is 32 hex digits.
+    fn raw(value: &[u8]) -> Option<u128> {
+        let text = std::str::from_utf8(value).ok()?;
+        (value.len() == 32 && value.iter().all(u8::is_ascii_hexdigit))
+            .then(|| u128::from_str_radix(text, 16).unwrap())
+    }
+
+    #[test]
+    fn no_seed_derives_keys_as_0_2_0_did() {
+        // These values are part of the on-disk contract of a directory made
+        // before seeds: a command sent before an upgrade and sent again
+        // after it must find its key.
+        let none = IdemDeriver::NONE;
+        assert!(!none.is_seeded());
+        for domain in [IdemDomain::Http, IdemDomain::Mqtt, IdemDomain::Smtp] {
+            assert_eq!(
+                none.derive(domain, b"order-42"),
+                IdemKey(0x232a_4f46_f09a_f65a_f5d6_af6a_9a95_5546),
+                "{domain:?}"
+            );
+        }
+        assert_eq!(
+            none.derive(IdemDomain::Jmap, b"order-42"),
+            IdemKey(0x1570_1e95_7d34_0140_e039_0c4d_b554_e487)
+        );
+        let made = IdemDeriver::new(RoutingSeed::NONE);
+        assert!(!made.is_seeded());
+        for input in inputs() {
+            for deriver in [none, made] {
+                for domain in [IdemDomain::Http, IdemDomain::Mqtt, IdemDomain::Smtp] {
+                    assert_eq!(deriver.derive(domain, &input), unseeded(1, &input));
+                }
+                assert_eq!(
+                    deriver.derive(IdemDomain::Jmap, &input),
+                    unseeded(3, &input)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_seed_derives_keys_by_its_derivation_key() {
+        let seed = RoutingSeed::from_bytes(SEED);
+        let deriver = IdemDeriver::new(seed);
+        assert!(deriver.is_seeded());
+        // The protocol's number and then the input, under the derivation key.
+        let key = seed.derivation_key();
+        for input in inputs() {
+            for (domain, number) in DOMAINS {
+                let mut hashed = vec![number];
+                hashed.extend_from_slice(&input);
+                assert_eq!(
+                    deriver.derive(domain, &input),
+                    IdemKey(siphash24_128(&key, &hashed)),
+                    "{domain:?}, {} bytes",
+                    input.len()
+                );
+            }
+        }
+        // These values are part of the on-disk contract of a directory with
+        // a seed.
+        let pinned = [
+            (IdemDomain::Http, 0x3400_e798_4a81_c1e7_ba7e_6b70_17a6_7ea6),
+            (IdemDomain::Mqtt, 0xdc62_d1e0_1629_305a_3df7_81fb_78ba_6715),
+            (IdemDomain::Smtp, 0x3a08_87d4_6615_8186_38bf_0afe_07e6_7769),
+            (IdemDomain::Jmap, 0x15e3_a3e5_e5c6_3bb5_ca9c_3b92_615a_869a),
+        ];
+        for (domain, value) in pinned {
+            assert_eq!(
+                deriver.derive(domain, b"order-42"),
+                IdemKey(value),
+                "{domain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_value_gives_four_keys_in_the_four_protocols() {
+        let deriver = IdemDeriver::new(RoutingSeed::from_bytes(SEED));
+        for input in inputs() {
+            let keys: std::collections::HashSet<IdemKey> = DOMAINS
+                .iter()
+                .map(|&(domain, _)| deriver.derive(domain, &input))
+                .collect();
+            assert_eq!(keys.len(), 4, "{} bytes", input.len());
+        }
+    }
+
+    #[test]
+    fn no_derived_key_is_the_raw_key_of_a_value_in_its_set() {
+        // Beside each value, the set holds the 32 hex digits of each key
+        // 0.2.0 derived from it: what a client that knows 0.2.0's
+        // derivation sends to meet the key another caller's value gives.
+        let mut set = inputs();
+        for input in inputs() {
+            for first in [1, 3] {
+                set.push(format!("{:032x}", unseeded(first, &input).0).into_bytes());
+            }
+        }
+        let raws: std::collections::HashSet<u128> = set.iter().filter_map(|v| raw(v)).collect();
+        assert_eq!(raws.len(), 2 * inputs().len());
+        // A value of 32 hex digits is a key, not something to derive one
+        // from.
+        let derived = |deriver: IdemDeriver| {
+            let mut keys = Vec::new();
+            for value in set.iter().filter(|v| raw(v).is_none()) {
+                for (domain, _) in DOMAINS {
+                    keys.push(deriver.derive(domain, value).0);
+                }
+            }
+            keys
+        };
+        // Without a seed they meet, so the set can tell.
+        assert!(derived(IdemDeriver::NONE).iter().any(|k| raws.contains(k)));
+        let seeded = derived(IdemDeriver::new(RoutingSeed::from_bytes(SEED)));
+        assert_eq!(seeded.len(), 4 * inputs().len());
+        let met: Vec<&u128> = seeded.iter().filter(|k| raws.contains(*k)).collect();
+        assert!(met.is_empty(), "{met:x?}");
+    }
+
+    #[test]
+    fn two_seeds_give_two_keys_in_every_protocol_and_place_keys_apart() {
+        let mut other = SEED;
+        other[15] ^= 1;
+        let (a, b) = (
+            RoutingSeed::from_bytes(SEED),
+            RoutingSeed::from_bytes(other),
+        );
+        let (from_a, from_b) = (IdemDeriver::new(a), IdemDeriver::new(b));
+        for input in inputs() {
+            for (domain, _) in DOMAINS {
+                assert_ne!(
+                    from_a.derive(domain, &input),
+                    from_b.derive(domain, &input),
+                    "{domain:?}, {} bytes",
+                    input.len()
+                );
+            }
+        }
+        let (place_a, place_b) = (Partitioner::new(8, a), Partitioner::new(8, b));
+        let apart = (0..1000)
+            .map(|i| format!("key-{i}"))
+            .filter(|key| {
+                place_a.partition_of(key.as_bytes()) != place_b.partition_of(key.as_bytes())
+            })
+            .count();
+        // Seven in eight by chance.
+        assert!(apart > 800, "{apart} of 1000 placed apart");
+    }
+
+    #[test]
+    fn a_deriver_does_not_print_its_key() {
+        let seeded = IdemDeriver::new(RoutingSeed::from_bytes(SEED));
+        assert_eq!(format!("{seeded:?}"), "IdemDeriver { seeded: true }");
+        assert_eq!(
+            format!("{:?}", IdemDeriver::NONE),
+            "IdemDeriver { seeded: false }"
+        );
     }
 }

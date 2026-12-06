@@ -55,6 +55,37 @@ pub fn idem_key(blob: &BlobRef, from: &[u8], to: &[Bytes]) -> IdemKey {
     IdemKey((u128::from(high) << 64) | u128::from(low))
 }
 
+/// What the idempotency key of the command for a message is derived from,
+/// in [`IdemDomain::Smtp`](zr_core::IdemDomain::Smtp): the blob's hash, its
+/// length as eight big-endian bytes, and then the sender and each recipient
+/// in turn, each behind its own length as four big-endian bytes.
+///
+/// It depends on the content of the message, through its blob, and on the
+/// envelope, so the same message sent again to the same recipients gets the
+/// same key and is applied once. `from` is the sender's mailbox, empty for
+/// the null reverse-path, and `to` holds the recipients' mailboxes in the
+/// order they were given. Both are taken as the client wrote them: letter
+/// case matters, and so does the order of the recipients.
+pub fn idem_input(blob: &BlobRef, from: &[u8], to: &[Bytes]) -> Bytes {
+    let addresses = to
+        .iter()
+        .map(|recipient| recipient.len() + 4)
+        .sum::<usize>();
+    let mut input = Vec::with_capacity(32 + 8 + 4 + from.len() + addresses);
+    input.extend_from_slice(&blob.hash);
+    input.extend_from_slice(&blob.len.to_be_bytes());
+    let mut field = |bytes: &[u8]| {
+        // No address is anywhere near four gigabytes long.
+        input.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        input.extend_from_slice(bytes);
+    };
+    field(from);
+    for recipient in to {
+        field(recipient);
+    }
+    Bytes::from(input)
+}
+
 /// The routing key of the command for a message: the first recipient's
 /// mailbox in lower case.
 pub(crate) fn routing_key(to: &[Bytes]) -> Bytes {

@@ -30,5 +30,5 @@ pub use conn::{
     Transport, VerifiedName,
 };
 pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits, MAX_KEY_PREFIX};
-pub use message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
+pub use message::{BLOB_LOAD, BLOB_STORE, IdemInput, Kind, Message, Outbound, Reply, RequestId};
 pub use pace::Pace;

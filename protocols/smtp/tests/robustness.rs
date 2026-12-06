@@ -8,8 +8,8 @@ use zero_rs_smtp::SmtpConfig;
 use zr_core::{IdemKey, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::testing::MemConn;
 use zr_gateway::{
-    Carrier, ConnEvent, ConnInfo, Connection, Read, Reply, RequestId, StreamError, StreamId,
-    StreamKind,
+    Carrier, ConnEvent, ConnInfo, Connection, IdemInput, Read, Reply, RequestId, StreamError,
+    StreamId, StreamKind,
 };
 
 /// A session that uses every command and holds two messages.
@@ -45,12 +45,13 @@ fn session_output() -> String {
 }
 
 /// What came of a session: what the server said, what it had stored, and
-/// the routing key, payload and idempotency key of each command.
+/// the routing key, payload, and idempotency key or what one is derived
+/// from, of each command.
 #[derive(Debug, Default, PartialEq)]
 struct Outcome {
     output: String,
     contents: Vec<Bytes>,
-    commands: Vec<(Bytes, Bytes, Option<IdemKey>)>,
+    commands: Vec<(Bytes, Bytes, (Option<IdemKey>, Option<IdemInput>))>,
 }
 
 /// Lets a gateway that stores and accepts everything answer, and the
@@ -65,9 +66,11 @@ fn turn(h: &mut Harness, outcome: &mut Outcome) {
         outcome.contents.extend(contents);
         for command in commands {
             assert_eq!(command.name, "smtp.message");
-            outcome
-                .commands
-                .push((command.key, command.payload, command.idem));
+            outcome.commands.push((
+                command.key,
+                command.payload,
+                (command.idem, command.idem_input),
+            ));
         }
         outcome.output.push_str(&output);
     }

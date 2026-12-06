@@ -26,6 +26,10 @@ impl Backend for Fake {
         0
     }
 
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::NONE.derive(domain, input)
+    }
+
     fn route(&mut self, _conn: u64, _message: Message) -> Result<(), Refusal> {
         Ok(())
     }

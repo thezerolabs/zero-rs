@@ -44,6 +44,10 @@ impl Backend for LetsGo {
         0
     }
 
+    fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
+        zr_core::IdemDeriver::NONE.derive(domain, input)
+    }
+
     fn route(&mut self, _: u64, message: Message) -> Result<(), Refusal> {
         if message.kind == Kind::Subscribe {
             self.subscribes += 1;

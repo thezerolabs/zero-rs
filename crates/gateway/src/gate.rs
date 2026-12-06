@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
+use zr_core::{BlobRef, IdemDomain, IdemKey, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
@@ -50,6 +50,13 @@ use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, Requ
 pub trait Backend {
     /// The partition that owns `key`.
     fn partition_of(&self, key: &[u8]) -> PartitionId;
+
+    /// The idempotency key that `input`, carried by the protocol `domain`,
+    /// gives: derived as [`IdemDeriver::derive`](zr_core::IdemDeriver::derive)
+    /// derives it with the deployment's routing seed, which the backend
+    /// holds and never hands out. The gateway asks for one for each message
+    /// with an [`IdemInput`](crate::IdemInput).
+    fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey;
 
     /// Queues a message that passed every step for the partition that owns
     /// its key. Its outcome comes back later, carrying `conn` and the

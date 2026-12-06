@@ -676,7 +676,8 @@ impl WsSession for PlainSession {
 
 #[cfg(test)]
 mod tests {
-    use zr_core::{Refusal, RefusalCode};
+    use zr_core::{IdemDomain, Refusal, RefusalCode};
+    use zr_gateway::IdemInput;
     use zr_http::Version;
 
     use super::*;
@@ -775,7 +776,16 @@ mod tests {
         assert_eq!(&message.key[..], b"acct-1");
         assert_eq!(&message.payload[..], b"{\"owner\":\"ann\"}");
         assert_eq!(&message.credential[..], b"s3cret");
-        assert_eq!(message.idem, Some(idem_key(b"retry-1")));
+        // A value that is not 32 hex digits is handed to the gateway, which
+        // derives the key.
+        assert_eq!(message.idem, None);
+        assert_eq!(
+            message.idem_input,
+            Some(IdemInput {
+                domain: IdemDomain::Http,
+                input: Bytes::from_static(b"retry-1"),
+            })
+        );
         assert_eq!(message.after, None);
         assert!(!message.early);
     }
@@ -824,44 +834,49 @@ mod tests {
 
     #[test]
     fn idempotency_keys() {
-        let idem = |value: &'static str| {
-            submitted(with(request("POST", "/c/x"), &[("idempotency-key", value)])).idem
+        let sent = |value: &'static str| {
+            let message = submitted(with(request("POST", "/c/x"), &[("idempotency-key", value)]));
+            (message.idem, message.idem_input)
         };
+        // Exactly 32 hex digits, in either case, are the key itself.
         assert_eq!(
-            idem("000000000000000000000000000000ff"),
-            Some(IdemKey(0xff))
+            sent("000000000000000000000000000000ff"),
+            (Some(IdemKey(0xff)), None)
         );
         assert_eq!(
-            idem("0123456789abcdefFEDCBA9876543210"),
-            Some(IdemKey(0x0123456789abcdef_fedcba9876543210))
+            sent("0123456789abcdefFEDCBA9876543210"),
+            (Some(IdemKey(0x0123456789abcdef_fedcba9876543210)), None)
         );
         assert_eq!(
-            idem("ffffffffffffffffffffffffffffffff"),
-            Some(IdemKey(u128::MAX))
+            sent("ffffffffffffffffffffffffffffffff"),
+            (Some(IdemKey(u128::MAX)), None)
         );
-        // Anything else is hashed, each half with its own prefix.
-        let hashed = idem("order-42").unwrap().0;
-        assert_eq!((hashed >> 64) as u64, hash64(b"\x01order-42"));
-        assert_eq!(hashed as u64, hash64(b"\x02order-42"));
-        assert_ne!((hashed >> 64) as u64, hashed as u64);
-        // Thirty-one or thirty-three digits are not a key in hex.
-        let short = "0123456789abcdef0123456789abcde";
-        assert_eq!(
-            idem_key(short.as_bytes()).0 as u64,
-            hash64(format!("\x02{short}").as_bytes())
-        );
-        let dashed = "01234567-89ab-cdef-0123-456789abcdef";
-        assert_eq!(
-            idem_key(dashed.as_bytes()).0 as u64,
-            hash64(format!("\x02{dashed}").as_bytes())
-        );
-        assert_eq!(idem("  padded  "), Some(idem_key(b"padded")));
-        assert_eq!(idem(""), None);
-        assert_eq!(idem("   "), None);
-        assert_eq!(submitted(request("POST", "/c/x")).idem, None);
+        // Anything else is handed to the gateway, which derives the key:
+        // 31 or 33 hex digits, 32 characters that are not all hex, a UUID.
+        let derived = |input: &'static str| {
+            let input = IdemInput {
+                domain: IdemDomain::Http,
+                input: Bytes::from_static(input.as_bytes()),
+            };
+            (None::<IdemKey>, Some(input))
+        };
+        for value in [
+            "order-42",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "gggggggggggggggggggggggggggggggg",
+            "01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            assert_eq!(sent(value), derived(value), "{value}");
+        }
+        assert_eq!(sent("  padded  "), derived("padded"));
+        assert_eq!(sent(""), (None, None));
+        assert_eq!(sent("   "), (None, None));
+        let bare = submitted(request("POST", "/c/x"));
+        assert_eq!((bare.idem, bare.idem_input), (None, None));
         // Only a command has one.
         let signal = submitted(with(request("POST", "/s/x"), &[("idempotency-key", "k")]));
-        assert_eq!(signal.idem, None);
+        assert_eq!((signal.idem, signal.idem_input), (None, None));
     }
 
     #[test]
