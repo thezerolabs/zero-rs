@@ -2179,20 +2179,27 @@ impl<A: App> Handle<A> {
     ///
     /// Refused if `after` is from another partition than the key's, or the
     /// partition has not reached it, with the same refusal either way, the
-    /// one a client of a server is given. If the log no longer holds the records
-    /// after it, as after a snapshot let them go, the subscription ends at
-    /// once with [`Outcome::Lagged`]: read the state again, and subscribe
-    /// from its position.
+    /// one a client of a server is given. If the log no longer holds the
+    /// records after it, as after a snapshot let them go, the subscription
+    /// ends at once with [`Outcome::Lagged`]: read the state again, and
+    /// subscribe from its position.
     ///
-    /// A record that publishes several items gives them all its position, so
-    /// a subscriber that resumes after a position gets none of that record's
-    /// items again. Signals are not in the log and are not caught up on.
-    pub fn subscribe_after(&self, key: impl Into<SmallBytes>, after: Position) -> Subscription<A> {
+    /// Accepts a [`Mark`](zr_core::Mark) or a [`Position`]. A record that
+    /// publishes several items gives each its fact index, so a subscriber that
+    /// resumes after a whole-record mark gets none of that record's items
+    /// again, and one that resumes after a fact gets the remaining facts of
+    /// that record first. Signals are not in the log and are not caught up on.
+    pub fn subscribe_after(
+        &self,
+        key: impl Into<SmallBytes>,
+        after: impl Into<zr_core::Mark>,
+    ) -> Subscription<A> {
         let key = key.into();
-        if after.partition != self.shared.partition_of(&key) {
+        let after = after.into();
+        if after.partition() != self.shared.partition_of(&key) {
             return Subscription::refused(&self.shared, key, Refusal::no_such_position());
         }
-        Subscription::open(&self.shared, key, Some(after.lsn))
+        Subscription::open(&self.shared, key, Some(after))
     }
 
     /// Stores `data` as a blob and resolves to its name, for no tenant in

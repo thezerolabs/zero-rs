@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use zr_base::{SmallBytes, WaitCell, Waiter};
-use zr_core::{App, Lsn, PartitionId, Refusal, RefusalCode};
+use zr_core::{App, Follow, Mark, PartitionId, Refusal, RefusalCode};
 use zr_engine::{Delivery, Outcome};
 
 use crate::request::{Request, Token};
@@ -217,7 +217,7 @@ impl<A: App> Drop for StreamTx<A> {
 /// subscription could not be made. Then come [`Outcome::Push`] items in the
 /// order they were published: for a subscription made with
 /// [`Handle::subscribe_after`](crate::Handle::subscribe_after), first those
-/// published after the position it asked for, read from the log. The
+/// published after the mark it asked for, read from the log. The
 /// subscription ends with [`Outcome::Lagged`] if the subscriber read too
 /// slowly and items had to be dropped, or the log no longer held what it
 /// was to catch up from, or [`Outcome::Ended`] if the partition stopped;
@@ -230,14 +230,16 @@ pub struct Subscription<A: App> {
     shared: Arc<Shared<A>>,
     partition: PartitionId,
     key: SmallBytes,
+    follow: Follow,
 }
 
 impl<A: App> Subscription<A> {
     pub(crate) fn open(
         shared: &Arc<Shared<A>>,
         key: SmallBytes,
-        after: Option<Lsn>,
+        after: Option<Mark>,
     ) -> Subscription<A> {
+        let follow = after.map_or_else(Follow::new, Follow::from_mark);
         let stream = Arc::new(Stream::new(shared.cfg.subscription_buffer));
         let token = Arc::new(StreamTx {
             stream: stream.clone(),
@@ -246,7 +248,7 @@ impl<A: App> Subscription<A> {
         let request = Request::Subscribe {
             to: Token::Stream(token.clone()),
             key: key.clone(),
-            after,
+            after: after.map(Box::new),
         };
         let token = match shared.send(partition, request) {
             Ok(()) => Some(token),
@@ -262,6 +264,7 @@ impl<A: App> Subscription<A> {
             shared: shared.clone(),
             partition,
             key,
+            follow,
         }
     }
 
@@ -279,6 +282,7 @@ impl<A: App> Subscription<A> {
             shared: shared.clone(),
             partition: shared.partition_of(&key),
             key,
+            follow: Follow::new(),
         }
     }
 
@@ -287,11 +291,24 @@ impl<A: App> Subscription<A> {
         &self.key
     }
 
+    /// The subscription's [`Follow`] tracker, updated with every outcome
+    /// returned by [`try_recv`](Subscription::try_recv),
+    /// [`recv`](Subscription::recv),
+    /// [`recv_timeout`](Subscription::recv_timeout), or
+    /// [`next`](Subscription::next).
+    pub fn follow(&self) -> &Follow {
+        &self.follow
+    }
+
     /// The next item if one is waiting. `None` means nothing is waiting
     /// right now, or the subscription has ended: see
     /// [`Subscription::is_ended`].
     pub fn try_recv(&mut self) -> Option<Outcome<A>> {
-        self.stream.lock().items.pop_front()
+        let item = self.stream.lock().items.pop_front();
+        if let Some(ref outcome) = item {
+            outcome.follow(&mut self.follow);
+        }
+        item
     }
 
     /// Whether the subscription has ended and every item has been read.
@@ -302,7 +319,11 @@ impl<A: App> Subscription<A> {
 
     /// Blocks until the next item. `None` once the subscription has ended.
     pub fn recv(&mut self) -> Option<Outcome<A>> {
-        self.stream.recv()
+        let item = self.stream.recv();
+        if let Some(ref outcome) = item {
+            outcome.follow(&mut self.follow);
+        }
+        item
     }
 
     /// Blocks until the next item or until `timeout` has passed.
@@ -310,7 +331,11 @@ impl<A: App> Subscription<A> {
     /// `Ok(None)` means the subscription has ended; `Err(TimedOut)` that
     /// nothing came in time.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Outcome<A>>, TimedOut> {
-        self.stream.recv_timeout(timeout)
+        let item = self.stream.recv_timeout(timeout)?;
+        if let Some(ref outcome) = item {
+            outcome.follow(&mut self.follow);
+        }
+        Ok(item)
     }
 
     /// The next item, as a future for any executor. Resolves to `None` once
@@ -322,6 +347,7 @@ impl<A: App> Subscription<A> {
     pub fn next(&mut self) -> Next<'_, A> {
         Next {
             stream: &self.stream,
+            follow: &mut self.follow,
         }
     }
 }
@@ -349,13 +375,18 @@ pub struct TimedOut;
 /// The future returned by [`Subscription::next`].
 pub struct Next<'a, A: App> {
     stream: &'a Stream<A>,
+    follow: &'a mut Follow,
 }
 
 impl<A: App> Future for Next<'_, A> {
     type Output = Option<Outcome<A>>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outcome<A>>> {
-        self.stream.poll_next(cx)
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outcome<A>>> {
+        let poll = self.stream.poll_next(cx);
+        if let Poll::Ready(Some(ref outcome)) = poll {
+            outcome.follow(self.follow);
+        }
+        poll
     }
 }
 
@@ -366,7 +397,7 @@ mod tests {
     use std::task::{Wake, Waker};
 
     use bytes::Bytes;
-    use zr_core::Position;
+    use zr_core::{Lsn, Position};
     use zr_testkit::ledger::Ledger;
 
     use crate::slot::WAKES;

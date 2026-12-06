@@ -82,7 +82,7 @@ impl Backend for Port {
             }
             Kind::Signal => self.0.signal(conn, request, key, payload),
             Kind::Subscribe => match after {
-                Some(at) => self.0.subscribe_after(conn, request, key, at.lsn),
+                Some(at) => self.0.subscribe_after(conn, request, key, at),
                 None => self.0.subscribe(conn, request, key),
             },
             Kind::Unsubscribe => self.0.unsubscribe(conn, request, key),

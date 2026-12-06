@@ -625,7 +625,8 @@ fn a_panic_while_a_subscription_catches_up_shows_in_health_and_ends_it_as_lagged
 
     let mut port = runtime.edge(|| {}).unwrap();
     let mut seen = Seen::new();
-    port.subscribe_after(1, 1, "doomed", Lsn::ZERO).unwrap();
+    port.subscribe_after(1, 1, "doomed", zr_core::Position::default())
+        .unwrap();
     until(
         &mut port,
         &mut seen,
@@ -645,7 +646,8 @@ fn a_panic_while_a_subscription_catches_up_shows_in_health_and_ends_it_as_lagged
     });
 
     // The thread that catches subscriptions up is there for the next one.
-    port.subscribe_after(1, 2, "fine", Lsn::ZERO).unwrap();
+    port.subscribe_after(1, 2, "fine", zr_core::Position::default())
+        .unwrap();
     until(
         &mut port,
         &mut seen,
@@ -676,7 +678,8 @@ fn an_unsubscribe_that_waits_on_a_follower_is_answered_when_the_follower_panics(
 
     let mut port = runtime.edge(|| {}).unwrap();
     let mut seen = Seen::new();
-    port.subscribe_after(1, 1, "held", Lsn::ZERO).unwrap();
+    port.subscribe_after(1, 1, "held", zr_core::Position::default())
+        .unwrap();
     wait_for("the follower to start on the history", LONG, || {
         mood.held.load(Ordering::SeqCst) == 1
     });

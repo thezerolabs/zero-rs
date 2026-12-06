@@ -28,8 +28,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
 use zr_core::{
-    App, Hooks, IdemKey, Lsn, Nanos, Position, Records, Refusal, RefusalCode, StateVersion,
-    Timestamp,
+    App, Hooks, IdemKey, Lsn, Mark, Nanos, Records, Refusal, RefusalCode, StateVersion, Timestamp,
 };
 
 use crate::engine::{Caller, Engine, EngineConfig, Outcome};
@@ -530,16 +529,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
     }
 
-    /// Subscribes to `key` from the item after position `after`, as a
+    /// Subscribes to `key` from the item after mark `after`, as a
     /// subscriber does that resumes after its primary stepped down, or
-    /// refuses.
-    pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
-        let position = Position {
-            partition: self.cfg.partition,
-            lsn: after,
-        };
+    /// refuses. `replica` supplies the in-memory view history used to judge
+    /// the mark's run.
+    pub fn subscribe_after(
+        &mut self,
+        _replica: &Replica,
+        token: T,
+        key: &[u8],
+        after: impl Into<Mark>,
+    ) {
         match self.seat.as_mut() {
-            Some(seat) => seat.engine.subscribe_after(token, key, position),
+            Some(seat) => seat.engine.subscribe_after(token, key, after),
             None => self.refuse(token),
         }
     }

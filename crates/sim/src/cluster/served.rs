@@ -1422,7 +1422,15 @@ impl Served {
                     .query(replica, now, token, &caller, None, query, out);
             }
             What::Subscribe { key, after } => match after {
-                Some(after) => host.member.subscribe_after(token, &key, after),
+                Some(after) => host.member.subscribe_after(
+                    replica,
+                    token,
+                    &key,
+                    zr_core::Position {
+                        partition: 0,
+                        lsn: after,
+                    },
+                ),
                 None => host.member.subscribe(token, &key),
             },
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::SmallBytes;
-use zr_core::{App, IdemKey, Lsn, Nanos, Refusal, RefusalCode};
+use zr_core::{App, IdemKey, Lsn, Mark, Nanos, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
 use crate::slot::{Abandoned, SlotTx};
@@ -191,8 +191,8 @@ pub(crate) enum Request<A: App> {
     Subscribe {
         to: Token<A>,
         key: SmallBytes,
-        /// Catch up from the log on everything after this position first.
-        after: Option<Lsn>,
+        /// Catch up from the log on everything after this mark first.
+        after: Option<Box<Mark>>,
     },
     Unsubscribe {
         to: Token<A>,
@@ -259,5 +259,16 @@ impl<A: App> Abandoned for Outcome<A> {
 impl<T> Abandoned for Result<T, Refusal> {
     fn abandoned() -> Result<T, Refusal> {
         Err(gone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_testkit::ledger::Ledger;
+
+    #[test]
+    fn request_keeps_its_size_at_base() {
+        assert_eq!(std::mem::size_of::<Request<Ledger>>(), 192);
     }
 }

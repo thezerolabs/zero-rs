@@ -72,7 +72,7 @@ impl<A: App> Backend for EdgeBackend<A> {
             }
             Kind::Signal => self.port.signal_for(conn, request, tenant, key, payload),
             Kind::Subscribe => {
-                let after = after.map(|at| at.lsn);
+                let after = after.map(zr_core::Mark::from);
                 self.port.subscribe_for(conn, request, tenant, key, after)
             }
             Kind::Unsubscribe => self.port.unsubscribe_for(conn, request, tenant, key),

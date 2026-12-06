@@ -829,19 +829,19 @@ impl<A: App> EdgePort<A> {
         self.subscribe_for(conn, request, SmallBytes::new(), key, None)
     }
 
-    /// Subscribes the request to `key` from after `after`, a position of
-    /// the key's partition: the items published for the key since come
-    /// first, read from the log, then the live ones, under the same
-    /// connection and request. See
-    /// [`Handle::subscribe_after`](crate::Handle::subscribe_after).
+    /// Subscribes the request to `key` from after `after`, a
+    /// [`Mark`](zr_core::Mark) (or [`Position`](zr_core::Position)) of the
+    /// key's partition: the items published for the key since come first, read
+    /// from the log, then the live ones, under the same connection and
+    /// request. See [`Handle::subscribe_after`](crate::Handle::subscribe_after).
     pub fn subscribe_after(
         &mut self,
         conn: u64,
         request: u64,
         key: impl Into<SmallBytes>,
-        after: Lsn,
+        after: impl Into<zr_core::Mark>,
     ) -> Result<(), Refusal> {
-        self.subscribe_for(conn, request, SmallBytes::new(), key, Some(after))
+        self.subscribe_for(conn, request, SmallBytes::new(), key, Some(after.into()))
     }
 
     /// Subscribes the request to `key`, as [`EdgePort::subscribe`] does, or
@@ -859,7 +859,7 @@ impl<A: App> EdgePort<A> {
         request: u64,
         tenant: impl Into<SmallBytes>,
         key: impl Into<SmallBytes>,
-        after: Option<Lsn>,
+        after: Option<zr_core::Mark>,
     ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
@@ -868,7 +868,11 @@ impl<A: App> EdgePort<A> {
         let tenant = tenant.into();
         let slot = self.admit(partition, &tenant)?;
         let waiting = self.waiting(&tenant);
-        let message = Request::Subscribe { to, key, after };
+        let message = Request::Subscribe {
+            to,
+            key,
+            after: after.map(Box::new),
+        };
         self.send((conn, request), partition, slot, waiting, message)?;
         if slot != NO_TENANT {
             self.subscribed.insert((conn, request), (tenant, false));

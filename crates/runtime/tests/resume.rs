@@ -525,7 +525,7 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
 
     // The history is more than the port has room for, and items published
     // meanwhile come after it.
-    port.subscribe_after(1, 100, alice(), Lsn::ZERO).unwrap();
+    port.subscribe_after(1, 100, alice(), at(0)).unwrap();
     assert!(
         matches!(next(&mut port), (1, 100, Outcome::Subscribed { mark }) if mark.position() == at(0))
     );
@@ -561,7 +561,7 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
     // only once the catch-up has ended. Until then no more of the history
     // goes out than the port has room for, however late the partition comes
     // to the unsubscribe, so the catch-up can only have ended because of it.
-    port.subscribe_after(2, 200, alice(), Lsn::ZERO).unwrap();
+    port.subscribe_after(2, 200, alice(), at(0)).unwrap();
     assert!(matches!(
         next(&mut port),
         (2, 200, Outcome::Subscribed { .. })
@@ -594,7 +594,7 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
     assert_eq!(subscriptions(&handle), 1);
 
     // A connection that goes in the middle of the history leaves nothing.
-    port.subscribe_after(3, 300, alice(), Lsn::ZERO).unwrap();
+    port.subscribe_after(3, 300, alice(), at(0)).unwrap();
     assert!(matches!(
         next(&mut port),
         (3, 300, Outcome::Subscribed { .. })
@@ -609,7 +609,7 @@ fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_p
     }
 
     // And so does a port that is dropped in the middle of one.
-    port.subscribe_after(4, 400, alice(), Lsn::ZERO).unwrap();
+    port.subscribe_after(4, 400, alice(), at(0)).unwrap();
     assert!(matches!(
         next(&mut port),
         (4, 400, Outcome::Subscribed { .. })
@@ -655,4 +655,162 @@ fn a_runtime_shuts_down_while_a_subscriber_does_not_read_its_history() {
     }
     assert!(items < 1_000, "{items} items");
     assert!(stuck.recv().is_none());
+}
+
+#[derive(Clone, Copy)]
+struct MultiFact;
+
+impl zr_core::App for MultiFact {
+    type Command = Vec<(u8, bool)>;
+    type Query = ();
+    type Fact = (u8, bool);
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: zr_core::PartitionId) -> Self::State {}
+
+    fn decide(
+        &self,
+        _state: &Self::State,
+        command: &Self::Command,
+        _ctx: &zr_core::DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        facts.extend_from_slice(command);
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        _state: &mut Self::State,
+        _fact: &Self::Fact,
+        _ctx: &mut zr_core::ApplyCtx<'_>,
+    ) {
+    }
+
+    fn query(
+        &self,
+        _state: &Self::State,
+        _query: &Self::Query,
+        _ctx: &zr_core::QueryCtx<'_>,
+    ) -> Self::Answer {
+    }
+
+    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
+        if fact.1 {
+            out.push(fact.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+        out.push(fact.0);
+        out.push(u8::from(fact.1));
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, zr_core::CodecError> {
+        if bytes.len() != 2 {
+            return Err(zr_core::CodecError::new("expected 2 bytes"));
+        }
+        Ok((bytes[0], bytes[1] != 0))
+    }
+
+    fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, zr_core::CodecError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_resume_after_a_fact_after_a_restart_gets_the_rest_of_the_record() {
+    let disk = disk();
+    let rt1 = Runtime::builder(MultiFact)
+        .storage(DirStorage::new(disk.dir("data")))
+        .start()
+        .unwrap();
+    let h1 = rt1.handle();
+    let mut sub = h1.subscribe("room");
+    assert!(matches!(
+        sub.recv_timeout(LONG),
+        Ok(Some(Outcome::Subscribed { .. }))
+    ));
+    let _ = h1
+        .command(
+            "room",
+            vec![(b'a', true), (b'b', false), (b'c', true), (b'd', true)],
+        )
+        .wait();
+    let first = sub.recv_timeout(LONG).unwrap().unwrap();
+    let Outcome::Push { place, body, .. } = first else {
+        panic!("expected first push, got {first:?}");
+    };
+    assert_eq!(
+        (place.lsn(), place.fact(), &body[..]),
+        (Lsn(1), zr_core::Fact::index(0), &b"a"[..])
+    );
+    let mark_after_first = sub.follow().mark().expect("mark updated by first push");
+    assert_eq!(mark_after_first.place, place);
+    drop(sub);
+    rt1.shutdown();
+
+    let rt2 = Runtime::builder(MultiFact)
+        .storage(DirStorage::new(disk.dir("data")))
+        .start()
+        .unwrap();
+    let h2 = rt2.handle();
+    let mut resumed = h2.subscribe_after("room", mark_after_first);
+    match resumed.recv_timeout(LONG) {
+        Ok(Some(Outcome::Subscribed { mark })) => assert_eq!(mark.place, mark_after_first.place),
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        match resumed.recv_timeout(LONG) {
+            Ok(Some(Outcome::Push { place, body, .. })) => {
+                got.push((place.lsn().0, place.fact(), body[0]));
+            }
+            other => panic!("expected Push, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            (1, zr_core::Fact::index(2), b'c'),
+            (1, zr_core::Fact::index(3), b'd'),
+        ]
+    );
+    assert_eq!(
+        resumed.follow().mark().unwrap().place,
+        zr_core::Place::index(at(1), 3)
+    );
+    rt2.shutdown();
+}
+
+#[test]
+fn subscription_follow_tracks_mark_and_lagged_rule() {
+    let rt = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = rt.handle();
+    let mut sub = handle.subscribe("alice");
+    assert!(matches!(
+        sub.recv_timeout(LONG),
+        Ok(Some(Outcome::Subscribed { .. }))
+    ));
+    assert_eq!(sub.follow().mark(), Some(zr_core::Mark::whole(at(0))));
+    assert_eq!(sub.follow().lagged(at(0)), zr_core::Next::ReadState(at(0)));
+
+    deposit(&handle, "alice", std::iter::once(5));
+    assert!(matches!(
+        sub.recv_timeout(LONG),
+        Ok(Some(Outcome::Push { .. }))
+    ));
+    assert_eq!(
+        sub.follow().lagged(at(2)),
+        zr_core::Next::ResumeAfter(zr_core::Mark::index(at(1), 0))
+    );
+    rt.shutdown();
 }

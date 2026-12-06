@@ -541,14 +541,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             Request::Subscribe { to, key, after } => {
                 let stamped = Stamped::plain(to);
                 match after {
-                    Some(after) => self.engine.subscribe_after(
-                        stamped,
-                        &key,
-                        zr_core::Position {
-                            partition: self.engine.partition(),
-                            lsn: after,
-                        },
-                    ),
+                    Some(after) => self.engine.subscribe_after(stamped, &key, *after),
                     None => self.engine.subscribe(stamped, &key),
                 }
             }
