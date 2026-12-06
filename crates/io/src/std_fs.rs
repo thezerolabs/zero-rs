@@ -1,6 +1,7 @@
 //! Files of the operating system.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
@@ -879,6 +880,14 @@ impl Dir for StdDir {
     /// is let go only when no process can still write through it. The
     /// kernel lets it go when the last is closed, as when the process ends.
     ///
+    /// In this process the lock is kept by a record of its own as well, by
+    /// the directory's device and inode and the file's name, which is looked
+    /// at before the file is opened: a second taker of this process is
+    /// refused even where the file's lock would let it in, as on a file
+    /// system that takes `flock` as a lock of the process (Linux's NFS) or
+    /// with the file removed under the lock. Let go, the file is closed
+    /// before the record is.
+    ///
     /// A directory on a file system whose locks may not keep out a process
     /// on another machine, one of a network (NFS, SMB, 9p, Ceph, BeeGFS and
     /// the like), a virtual machine's shared folder (vboxsf) or one in user
@@ -908,7 +917,9 @@ impl Dir for StdDir {
     }
 
     /// The lock as [`lock`](Dir::lock) takes it, also on a file system
-    /// `lock` refuses, whose type it then names.
+    /// `lock` refuses, whose type it then names. There it keeps out another
+    /// taker of this process by this process's record, and one of another
+    /// process of this machine only as far as that file system's lock does.
     fn lock_anywhere(
         &self,
         name: &str,
@@ -921,8 +932,24 @@ impl Dir for StdDir {
 
 impl StdDir {
     /// The exclusive `flock` of the file `name`, created empty if it is not
-    /// there, without waiting ([`Dir::lock`]).
+    /// there, without waiting ([`Dir::lock`]), once this process's record of
+    /// the locks it holds ([`HELD`]) has taken its place: a lock of this
+    /// process is refused there before the file is opened.
     fn flock(&self, name: &str) -> io::Result<Option<crate::fs::DirLock>> {
+        let dir = fs::metadata(&self.path)?;
+        let place = (dir.dev(), dir.ino(), name.to_string());
+        if !held_locks().insert(place.clone()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{} is locked by this process",
+                    self.path.join(name).display()
+                ),
+            ));
+        }
+        // Gives the place back as it drops, whatever ends the try: declared
+        // before the file, so that it drops after the file is closed.
+        let mut held = HeldLock { file: None, place };
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -930,13 +957,47 @@ impl StdDir {
             .truncate(false)
             .open(self.path.join(name))?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(crate::fs::DirLock::new(Box::new(file)))),
+            Ok(()) => {
+                held.file = Some(file);
+                Ok(Some(crate::fs::DirLock::new(Box::new(held))))
+            }
             Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("{} is locked", self.path.join(name).display()),
             )),
             Err(fs::TryLockError::Error(e)) => Err(e),
         }
+    }
+}
+
+/// The places of the locks this process holds through [`StdDir::flock`]:
+/// the device and inode of the directory and the name of the file. A lock
+/// is kept out of this process by this record, not only by the file's
+/// `flock`, which on some file systems keeps out no other open of this
+/// process (Linux takes it on NFS as a lock of the process's own, and drops
+/// that at any close of the file), and which a file removed under it no
+/// longer guards.
+static HELD: Mutex<BTreeSet<(u64, u64, String)>> = Mutex::new(BTreeSet::new());
+
+/// The record of this process's locks: a panic of another holder of it
+/// left it whole, since each change is one call.
+fn held_locks() -> MutexGuard<'static, BTreeSet<(u64, u64, String)>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A lock [`StdDir::flock`] took, or is taking: its file, and its place in
+/// [`HELD`], given back only once the file is closed, so that the next
+/// taker of this process opens the file only then, and no close of the file
+/// drops a lock of the next.
+struct HeldLock {
+    file: Option<fs::File>,
+    place: (u64, u64, String),
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        held_locks().remove(&self.place);
     }
 }
 

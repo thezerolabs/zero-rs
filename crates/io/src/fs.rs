@@ -103,8 +103,11 @@ pub trait Dir: Send + Sync + 'static {
     /// directory may not keep out a process on another machine, which
     /// `lock` refuses: there it is taken all the same, and returned with the
     /// type of the file system, so that the caller can say what it holds.
-    /// Such a lock keeps out the processes of this machine, but may not
-    /// keep out one on another, or be lost without a word while it is held.
+    /// Such a lock may not keep out a process on another machine, or may be
+    /// lost without a word while it is held; whether it keeps out another
+    /// process of this machine rests on that file system's lock. A
+    /// directory of the operating system keeps out another taker of this
+    /// process all the same, by a record of its own.
     ///
     /// The default is `lock`'s, with no type: a directory that does not say
     /// otherwise, as one that wraps another and passes on only `lock`,

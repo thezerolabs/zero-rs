@@ -924,7 +924,7 @@ fn a_storage_whose_lock_may_not_keep_out_another_machine_is_refused() {
 
 /// A storage allowed where its directory's lock may not keep out another
 /// machine starts: the lock is taken all the same, so that a second runtime
-/// of this machine is refused, and the health names the file system for as
+/// of this process is refused, and the health names the file system for as
 /// long as the runtime runs, without making it unhealthy. Not allowed, as
 /// by default, it is refused, and the refusal names the setting. On a local
 /// file system, allowed or not, there is nothing to name.

@@ -32,7 +32,10 @@ pub trait Storage: Send + 'static {
     /// [`RuntimeError::StorageNotLocal`]: the runtime does not start on it,
     /// unless the storage was allowed on it, as
     /// [`DirStorage::allow_not_local`](DirStorage::allow_not_local()) allows,
-    /// and then says so in [`Storage::not_local`].
+    /// and then says so in [`Storage::not_local`]. There the lock of a
+    /// directory of the operating system keeps out another runtime of this
+    /// process, and one of another process only as far as that file
+    /// system's lock does.
     ///
     /// The default takes nothing: a storage that cannot be opened twice, as
     /// one in memory, has nothing to guard.
@@ -136,8 +139,11 @@ pub struct DirStorage {
     /// [`RuntimeError::StorageNotLocal`].
     ///
     /// On, the runtime takes the lock all the same, which keeps out every
-    /// other runtime of this machine, and names the file system in its
-    /// health for as long as it runs
+    /// other runtime of this process (a directory of the operating system
+    /// keeps a record of its own of the locks the process holds), and one
+    /// of another process of this machine only as far as that file system's
+    /// lock does, and names the file system in its health for as long as
+    /// it runs
     /// ([`Health::storage_not_local`](crate::Health::storage_not_local)).
     /// The risk is the one the refusal keeps out: two machines, a virtual
     /// machine and its host among them, may both believe they hold the
