@@ -6,7 +6,7 @@
 use zero_rs_store::{FileViewStore, ViewConfig};
 use zr_base::crc::crc32c_append;
 use zr_base::crc32c;
-use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
+use zr_core::{Lsn, StoreError, Submitted, ViewBatch, ViewStore};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
 
@@ -454,4 +454,62 @@ fn an_open_that_must_copy_the_last_record_on_a_full_disk_is_refused_until_there_
     assert_eq!(store.checkpoint(), Lsn(commits));
     assert!(holds(&store, seed));
     assert_eq!(store.journal_bytes(), (commits + 1) * UNIT);
+}
+
+/// `close` makes every batch taken by `submit` durable and applied and
+/// removes the mark, so that the next open writes nothing into the journal.
+/// A store that has failed keeps the mark, and its close says so; so does a
+/// store dropped with a write in flight. The next open copies the last
+/// record.
+#[test]
+fn close_lands_what_was_submitted_and_leaves_the_mark_only_after_a_failure_or_a_write_in_flight() {
+    let seed = 31;
+    let disk = SimDisk::new(seed, SimClock::new(0));
+    // A write taken by `submit` ends at once, rather than when the clock,
+    // which stands still here, moves on.
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let mut store = open(&disk).unwrap();
+    store.commit(&batch(seed, 1), Lsn(1)).unwrap();
+    for n in 2..=4 {
+        let taken = store.submit(batch(seed, n), Lsn(n)).unwrap();
+        assert!(matches!(taken, Submitted::Taken));
+    }
+    store.close().unwrap();
+    assert_eq!(names(&disk), [JOURNAL]);
+
+    let steps = IoSteps::new();
+    let mut store = FileViewStore::open(steps.wrap(disk.dir(DIR)), ViewConfig::default()).unwrap();
+    let trace = steps.trace();
+    assert!(!trace.contains(&StepKind::Write), "{trace:?}");
+    assert_eq!(store.checkpoint(), Lsn(4));
+    assert!(holds(&store, seed));
+    let len = store.journal_bytes();
+    disk.fail_next_syncs(1);
+    assert!(store.commit(&batch(seed, 5), Lsn(5)).is_err());
+    assert!(store.close().is_err());
+    assert_eq!(names(&disk), [JOURNAL, "view.open"]);
+
+    // The record whose sync failed is whole in the cache: the open gives
+    // it out, and so copies it.
+    let mut store = open(&disk).unwrap();
+    assert_eq!(store.checkpoint(), Lsn(5));
+    assert!(holds(&store, seed));
+    assert_eq!(store.journal_bytes(), len + 2 * UNIT);
+    store.close().unwrap();
+    assert_eq!(names(&disk), [JOURNAL]);
+
+    let mut store = open(&disk).unwrap();
+    let taken = store.submit(batch(seed, 6), Lsn(6)).unwrap();
+    assert!(matches!(taken, Submitted::Taken));
+    drop(store);
+    assert_eq!(names(&disk), [JOURNAL, "view.open"]);
+    let store = open(&disk).unwrap();
+    assert!(holds(&store, seed));
+    assert_eq!(
+        store.journal_bytes(),
+        len + 3 * UNIT + (store.checkpoint().0 - 5) * UNIT
+    );
 }

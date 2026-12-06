@@ -12,6 +12,8 @@ use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::IoSteps;
 
 const DIR: &str = "view";
+/// The empty file that an open store keeps in its directory.
+const MARK: &str = "view.open";
 
 /// What a view holds: its entries and its checkpoint.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -296,7 +298,7 @@ fn a_journal_of_version_1_takes_no_more_records() {
         0,
         "the open moved to another generation"
     );
-    assert_eq!(names(&disk), vec![journal_name(0)]);
+    assert_eq!(names(&disk), vec![journal_name(0), MARK.to_string()]);
     assert_eq!(
         disk.read_file(DIR, &journal_name(0)).unwrap(),
         journal,
@@ -310,7 +312,10 @@ fn a_journal_of_version_1_takes_no_more_records() {
         1,
         "the commit did not move to the next generation"
     );
-    assert_eq!(names(&disk), vec![base_name(1), journal_name(1)]);
+    assert_eq!(
+        names(&disk),
+        vec![base_name(1), journal_name(1), MARK.to_string()]
+    );
     let journal = disk.read_file(DIR, &journal_name(1)).unwrap();
     assert_eq!(journal[4..8], 2u32.to_le_bytes());
     assert_eq!(journal.len(), 2 * 4096);

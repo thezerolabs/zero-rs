@@ -268,7 +268,10 @@ Four cases cannot be told apart from a torn write:
 
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
-torn by a crash costs only its own batch (D503). A view store of 0.2 is
+torn by a crash costs only its own batch (D503), and an open never writes
+over its records: after a stop that was not clean, it writes a copy of the
+last record after the journal's end, which stands for that record if the
+device did not keep it (D514). A view store of 0.2 is
 moved to a new journal by its first commit in this version, and 0.2 cannot
 open it after that. A JSON Lines sink ends every batch on the unit, with
 spaces before the last line feed, so a crash in a batch leaves every
@@ -672,14 +675,14 @@ writes before the later stores are checked.
   place.** It can lose acknowledged commands even on one replica of a
   group.
 - **A unit left as noise by the few writes that still go into a unit
-  holding acknowledged bytes.** An open writes the view store's last
-  journal record again (D503, D514), with no copy of it such as the log
-  keeps of its last batch (D511), and in a journal of 0.2, until its first
-  commit moves it to a new one, into a unit it shares with the records
-  before it, as 0.2 did; and a replica writes the persist record of its
-  batch file into the sector before the batch, in the batch's unit. A
-  drive without power-loss protection that leaves such a unit as noise can
-  cost what it held (D502).
+  holding acknowledged bytes.** An open of a view store whose journal is of
+  0.2, or laid out on a unit smaller than its directory's, writes the last
+  record again in place, into a unit it shares with the records before
+  it, as 0.2 did, until the store's first commit moves it to a new journal
+  (D513, D514); and a replica writes the persist record of its batch file
+  into the sector before the batch, in the batch's unit. A drive without
+  power-loss protection that leaves such a unit as noise can cost what it
+  held (D502).
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).

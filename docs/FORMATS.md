@@ -24,7 +24,8 @@ the code named in its row; this page does not repeat it.
 | A partition's snapshot | the payload of a snapshot file | 2 and 3: `ZRSNAP\0` and the version; 3 while the partition remembers an idempotency key with its scope | writes and reads 2, refuses 3 | writes, reads both | `crates/engine/src/part.rs` |
 | Record | the payload of a log record | 1 and 2, its first byte; 2 for a command with an idempotency key and its scope | writes, reads 1 | writes, reads both | `crates/core/src/record.rs` |
 | View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | reads, never appends to | `crates/store/src/view.rs` |
-| View journal | as above | 2: the write unit in the header, records on units | refuses | writes, reads | as above |
+| View journal | as above | 2: the write unit in the header, records on units, copies `ZRVC` | refuses | writes, reads | as above |
+| View mark | `view.open`, empty | none | none | writes, reads | `crates/store/src/view.rs` |
 | View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
 | Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp` | 1: `ZRBL` | writes, reads | writes, reads | `crates/blob/src/file.rs` |
 | Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
@@ -258,6 +259,14 @@ version 2 on a smaller unit, and appends nothing to it: the first commit
 moves the view to the next generation, a new base and a journal of version
 2. An open with nothing committed leaves it as it was. From then on 0.2
 cannot open the view; it names the journal's version.
+
+A journal of version 2 holds copies among its records. An open that finds
+the empty mark `view.open`, which every open makes and a clean stop
+removes, writes a copy of the last record after the journal's end: the
+record's header with the magic `ZRVC`, and a payload of the offset of the
+record copied and then that record's payload (D514). The mark is new in
+this version; 0.2 does not look at it, and never meets a copy, since it
+refuses the journals that hold them.
 
 A view's base is version 1 when a compaction is done in one step, in 0.2
 and in this version, and version 2 when this version spreads a compaction

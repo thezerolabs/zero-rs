@@ -15,6 +15,8 @@ use zr_cluster::{DiskDone, Found};
 use zr_io::{Dir, File};
 use zr_wal::batch::{BATCH_HEADER, BatchHeader, check_batch, decode_batch_header};
 
+use crate::util::no_room;
+
 use super::{
     BATCH_AT, BootStats, Held, SECTOR, SPARE, SPARE_MARK, StoreStats, batch_file, batch_of,
     read_all,
@@ -62,15 +64,6 @@ fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
     decode_batch_header(frame)
         .ok()
         .map(|h| (h.first.0, h.hash()))
-}
-
-/// Whether `e` says the disk has no room: it is full, or the quota of the
-/// user or the volume is used up.
-fn no_room(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-    )
 }
 
 /// Writes `bytes`, all of the file of a batch, into the spare as an append

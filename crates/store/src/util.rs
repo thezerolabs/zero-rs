@@ -46,6 +46,15 @@ pub(crate) fn read_full(file: &dyn File, mut offset: u64, mut buf: &mut [u8]) ->
     Ok(true)
 }
 
+/// Whether `e` says the disk has no room: it is full, or the quota of the
+/// user or the volume is used up.
+pub(crate) fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Removes a file. A file that is already gone is not an error.
 pub(crate) fn remove_if_present(dir: &dyn Dir, name: &str) -> io::Result<()> {
     match dir.remove(name) {

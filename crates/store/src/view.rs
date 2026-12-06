@@ -22,6 +22,9 @@
 //!   Each gets its final name only after it has been synced. A base file
 //!   that is written over several commits keeps its temporary name through
 //!   all of them.
+//! * `view.open`, the mark, is an empty file that every open makes before it
+//!   changes anything and that a clean stop removes: see Opening and
+//!   Stopping.
 //!
 //! The store touches no other file in its directory. All numbers in the
 //! files are little-endian.
@@ -64,6 +67,12 @@
 //!
 //! Because the header checksum covers the generation and the offset, bytes
 //! that were a record somewhere else are not taken for a record here.
+//!
+//! A copy is a record that an open writes after a stop that was not clean
+//! (see Opening). Its header is a record's, with the magic `ZRVC`, and its
+//! payload, of at most [`MAX_BATCH_BYTES`] and 8 bytes, is the offset of
+//! the record whose batch it holds (8 bytes) followed by that record's
+//! payload. A copy of a copy names the record the first one copied.
 //!
 //! The payload is:
 //!
@@ -289,30 +298,54 @@
 //! journal due.
 //!
 //! Replaying the journal stops at the first record that is incomplete or
-//! fails a checksum. If the header of any record follows it, at a place
-//! where a record can start, the damage is in the middle of the journal and
-//! opening fails with [`StoreError::Corrupt`]. Otherwise it is a tail torn
-//! by a crash: the batch was never acknowledged, and the file is cut back to
-//! where that record starts. The zeros after a record that another follows
-//! are checked, since they were synced with it; those after the last record
-//! are not, since a torn write may have left them otherwise. A damaged base
-//! file, a damaged journal header, a record that cannot be parsed and a
-//! checkpoint that goes backwards are also [`StoreError::Corrupt`].
+//! fails a checksum. What follows it, at places where a record can start,
+//! says what the damage is:
 //!
-//! Before opening returns, the last good record is written again in place,
-//! with the zeros after it (in a journal not laid out on units, together
-//! with the file header when it is the first record), and the journal is
-//! synced. This matters after a sync has failed without a crash: the record
-//! then still looks complete in the cache, but the failed sync may not have
-//! saved it, and no later sync would. Only the last record can be in that
-//! state, because nothing is appended after a failure.
+//! * A whole copy, with nothing but damaged copies between: the damage is a
+//!   write that a failed sync did not save, or a copy that an open could
+//!   not sync, and the copy stands for it. It must name the damaged record,
+//!   or, where the damage is a copy or has no header left, the last whole
+//!   record before it. Replaying goes on from the copy.
+//! * The header of the record of a batch, whole or not: the damage is in
+//!   the middle of the journal, and opening fails with
+//!   [`StoreError::Corrupt`].
+//! * Neither: it is a tail torn by a crash. The batch was never
+//!   acknowledged, and the file is cut back to where that record starts.
+//!
+//! The zeros after a record that another follows are checked, since they
+//! were synced with it; those after the last record are not, since a torn
+//! write may have left them otherwise. A copy right after the record it
+//! names, or after another copy of it, must hold the same batch, and is not
+//! applied again. A copy anywhere else, a damaged base file, a damaged
+//! journal header, a record that cannot be parsed and a checkpoint that
+//! goes backwards are [`StoreError::Corrupt`].
+//!
+//! Then, before it cuts or writes a journal or creates one, opening makes
+//! the mark, unless it is there; a directory that refuses an empty file refuses the open, naming
+//! the view. A clean stop removes the mark (see Stopping), so finding it
+//! means that the store before stopped otherwise: its process died, or a
+//! write or a sync failed. A record whose sync failed without a crash still
+//! looks whole in the cache, but the failed sync may not have saved it, and
+//! a later sync does not write it again: the system no longer counts it as
+//! changed. Only the last record can be in that state, because nothing is
+//! appended after a failure. So an open that finds the mark writes a copy of
+//! the last record after the end of the journal, padded to the unit, and
+//! syncs the journal (D514). It never writes over a record. The copy needs
+//! room: on a full disk the open is refused, naming the view, until there
+//! is room. An open that finds no mark writes nothing into the journal, and
+//! syncs it only to make a cut durable: the store before stopped cleanly,
+//! or a crash of the machine has emptied the cache since, and what the open
+//! read is on the device.
 //!
 //! A journal laid out on a unit smaller than the directory's, which is
 //! every journal of version 1, is replayed and then retired: it takes no
-//! more records. Opening it writes what opening any journal writes, its
-//! last record again in place, the same bytes, and nothing else, so a store
-//! that is opened and closed with nothing committed leaves its files as it
-//! found them, and one that refuses to open leaves them so too. The first
+//! more records, copies included. Opening it writes its last record again
+//! in place, the same bytes, with the zeros after it (in a journal not laid
+//! out on units, together with the file header when it is the first
+//! record), whether or not it finds the mark, and syncs it, as 0.2.0 does
+//! (D514). It writes nothing else into it, so a store that is opened and
+//! stopped cleanly with nothing committed leaves its files as it found
+//! them, and one that refuses to open leaves them so too. The first
 //! commit moves the store to the next generation before it writes anything,
 //! as a compaction in one step does, so the journal's records are in the
 //! new base file and every record from then on goes into a journal laid out
@@ -336,7 +369,18 @@
 //! again. The batches it held and had not made durable are never applied.
 //! Reads keep answering from the map, which holds exactly the batches known
 //! to be durable. Opening the store again starts from what the files really
-//! hold.
+//! hold, and finds the mark.
+//!
+//! # Stopping
+//!
+//! [`FileViewStore::close`] stops the store cleanly: it makes every batch
+//! taken by `submit` durable and applied, removes the mark and syncs the
+//! directory, so that the next open writes nothing into the journal.
+//! Dropping the store does the same, but for the waiting: a store dropped
+//! with a write in flight keeps the mark. A store that has failed keeps it,
+//! as does one that can no longer reach its journal. A stop is clean only
+//! because every storage error stops the store before it writes again: a
+//! store that has not failed has had every write it made synced.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -350,8 +394,8 @@ use zr_core::{Lsn, StoreError, Submitted, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Dir, File};
 
 use crate::util::{
-    Reader, le_u32, le_u64, out_of_memory, parse_number, read_full, remove_if_present, stopped,
-    zeroed,
+    Reader, le_u32, le_u64, no_room, out_of_memory, parse_number, read_full, remove_if_present,
+    stopped, zeroed,
 };
 
 /// The largest batch the journal format can hold, measured as the payload of
@@ -361,6 +405,15 @@ pub const MAX_BATCH_BYTES: usize = 1 << 30;
 const BASE_MAGIC: [u8; 4] = *b"ZRVB";
 const JOURNAL_MAGIC: [u8; 4] = *b"ZRVJ";
 const RECORD_MAGIC: [u8; 4] = *b"ZRVR";
+/// The magic of a copy of a record, which an open writes after a stop that
+/// was not clean.
+const COPY_MAGIC: [u8; 4] = *b"ZRVC";
+/// The bytes of a copy's payload before the payload it copies: the offset
+/// of the record whose batch it holds.
+const COPY_PREFIX: usize = 8;
+/// The mark: an empty file that every open makes before it changes anything
+/// and that a clean stop removes.
+const MARK_NAME: &str = "view.open";
 const VERSION: u32 = 1;
 /// The version of a base file that holds parts.
 const BASE_VERSION_PARTS: u32 = 2;
@@ -723,6 +776,19 @@ fn finish_record(buf: &mut [u8], generation: u64, offset: u64) {
     buf[12..16].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// Fills in the header of the copy in `buf`, whose payload follows the room
+/// left for the header, as it is written at `offset` of the journal of
+/// `generation`: a record's, with the magic of a copy.
+fn encode_copy(buf: &mut [u8], generation: u64, offset: u64) {
+    let payload_len = (buf.len() - RECORD_HEADER) as u32;
+    let payload_crc = crc32c(&buf[RECORD_HEADER..]);
+    buf[0..4].copy_from_slice(&COPY_MAGIC);
+    buf[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    buf[8..12].copy_from_slice(&payload_crc.to_le_bytes());
+    let crc = record_header_crc(generation, offset, &buf[..12]);
+    buf[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
 /// A batch taken by [`ViewStore::submit`] and not yet applied, with its
 /// checkpoint and its size as a record's payload.
 struct Pending {
@@ -860,42 +926,98 @@ fn apply_record(payload: &[u8], state: &mut State) -> Result<(), String> {
     Ok(())
 }
 
+/// The kind of a record of the journal, by its magic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordKind {
+    /// The record of a batch, or of a group of batches, as a commit writes.
+    Batch,
+    /// A copy of a record, as an open writes after a stop that was not
+    /// clean: its payload is the offset of the record copied and then that
+    /// record's payload.
+    Copy,
+}
+
+/// The kind of record whose header is `header`, if it is the header of one
+/// at `offset` of the journal of `generation`: its magic is one of the two
+/// and its checksum fits.
+fn record_kind(header: &[u8], generation: u64, offset: u64) -> Option<RecordKind> {
+    let kind = if header[0..4] == RECORD_MAGIC {
+        RecordKind::Batch
+    } else if header[0..4] == COPY_MAGIC {
+        RecordKind::Copy
+    } else {
+        return None;
+    };
+    (le_u32(header, 12) == record_header_crc(generation, offset, &header[..12])).then_some(kind)
+}
+
+/// A record read whole.
+#[derive(Clone, Copy, Debug)]
+struct Whole {
+    kind: RecordKind,
+    /// Its length, header included.
+    total: u64,
+    /// The checksum of its payload.
+    crc: u32,
+}
+
 /// Reads the record that `reader` stands at, which is at `offset` of the
-/// journal, into `payload`. Returns the record's whole length, or `None` if
-/// no intact record starts there.
+/// journal, into `payload`. Returns its kind, its whole length and the
+/// checksum of its payload, or `None` if no intact record starts there.
 fn read_record(
     reader: &mut Reader<'_>,
     generation: u64,
     offset: u64,
     payload: &mut Vec<u8>,
-) -> Result<Option<u64>, StoreError> {
+) -> Result<Option<Whole>, StoreError> {
     let mut header = [0u8; RECORD_HEADER];
     if !reader.read(&mut header)? {
         return Ok(None);
     }
-    if header[0..4] != RECORD_MAGIC
-        || le_u32(&header, 12) != record_header_crc(generation, offset, &header[..12])
-    {
+    let Some(kind) = record_kind(&header, generation, offset) else {
         return Ok(None);
-    }
+    };
+    let most = match kind {
+        RecordKind::Batch => MAX_BATCH_BYTES,
+        RecordKind::Copy => MAX_BATCH_BYTES + COPY_PREFIX,
+    };
     let len = le_u32(&header, 4) as usize;
-    if len > MAX_BATCH_BYTES || len as u64 > reader.remaining() {
+    if len > most || len as u64 > reader.remaining() {
         return Ok(None);
     }
     payload.clear();
     payload.try_reserve(len).map_err(|_| out_of_memory(len))?;
     payload.resize(len, 0);
-    if !reader.read(payload)? || crc32c(payload) != le_u32(&header, 8) {
+    let crc = le_u32(&header, 8);
+    if !reader.read(payload)? || crc32c(payload) != crc {
         return Ok(None);
     }
-    Ok(Some((RECORD_HEADER + len) as u64))
+    Ok(Some(Whole {
+        kind,
+        total: (RECORD_HEADER + len) as u64,
+        crc,
+    }))
 }
 
-/// Looks for the header of a record of this journal at any multiple of
-/// `step` in `from..len`, where a record of its layout can start, and
-/// returns the offset of the first one.
+/// The kind of record whose header is at `offset` of the file, if one is.
+fn record_kind_at(
+    file: &dyn File,
+    generation: u64,
+    offset: u64,
+    len: u64,
+) -> io::Result<Option<RecordKind>> {
+    let mut header = [0u8; RECORD_HEADER];
+    if len.saturating_sub(offset) < RECORD_HEADER as u64 || !read_full(file, offset, &mut header)? {
+        return Ok(None);
+    }
+    Ok(record_kind(&header, generation, offset))
+}
+
+/// Looks for the header of a record of this journal, of either kind, at any
+/// multiple of `step` in `from..len`, where a record of its layout can
+/// start, and returns the offset of the first one.
 ///
-/// A header counts when its magic is right and its checksum fits the
+/// A header counts when its magic is one of the two and its checksum fits the
 /// generation and the offset it is found at. Each offset costs a comparison
 /// and, where the magic matches, one small checksum, so the search is linear
 /// in the bytes searched whatever they hold.
@@ -921,9 +1043,7 @@ fn find_record_header(
                 continue;
             }
             let header = &window[i..i + RECORD_HEADER];
-            if header[0..4] == RECORD_MAGIC
-                && le_u32(header, 12) == record_header_crc(generation, at + i as u64, &header[..12])
-            {
+            if record_kind(header, generation, at + i as u64).is_some() {
                 return Ok(Some(at + i as u64));
             }
         }
@@ -1036,12 +1156,71 @@ struct OpenedJournal {
     /// directory's: it then takes no more records, and the store moves to
     /// the next generation before it commits anything (D501).
     retired: bool,
+    /// Whether the file goes on after `end` with a tail torn by a crash.
+    torn: bool,
+    /// The last record replayed.
+    last: Option<Last>,
 }
 
-/// Opens the journal of `generation` and replays it onto `state`. A torn
-/// tail is cut off and the last record is made durable again, in a retired
-/// journal as well; see the module documentation. `unit` is the write unit
-/// of the directory.
+/// The last whole record that replaying a journal applied.
+#[derive(Clone, Copy, Debug)]
+struct Last {
+    offset: u64,
+    kind: RecordKind,
+    /// Its length, header included.
+    total: u64,
+    /// The offset of the record whose batch it holds: its own, or the one
+    /// that a copy names.
+    original: u64,
+    /// The checksum of the batch it holds.
+    crc: u32,
+}
+
+/// What a copy after the damaged record at `at` may name: the damaged
+/// record, if it was the record of a batch, or the record before it, if the
+/// damage was a copy of that record. Where nothing of its header is left,
+/// either.
+struct Damage {
+    at: u64,
+    names: [Option<u64>; 2],
+}
+
+/// Looks past the damaged record at `end` for a whole copy, which an open
+/// wrote after it and which then stands for it, skipping damaged copies.
+/// Returns where the copy is, with its payload in `payload`, or `None` when
+/// no record follows, which is a tail torn by a crash. The header of a
+/// record of a batch after the damage is [`StoreError::Corrupt`]: the
+/// damage is in the middle of the journal.
+fn copy_after_damage(
+    file: &dyn File,
+    generation: u64,
+    layout: Layout,
+    end: u64,
+    len: u64,
+    payload: &mut Vec<u8>,
+    corrupt: &dyn Fn(String) -> StoreError,
+) -> Result<Option<(u64, Whole)>, StoreError> {
+    let mut from = layout.next(end + 1);
+    while let Some(found) = find_record_header(file, generation, from, len, layout.unit)? {
+        if record_kind_at(file, generation, found, len)? == Some(RecordKind::Batch) {
+            return Err(corrupt(format!(
+                "the record at offset {end} is damaged and another record follows it at offset \
+                 {found}"
+            )));
+        }
+        let mut reader = Reader::new(file, len, found, READ_BUFFER);
+        if let Some(whole) = read_record(&mut reader, generation, found, payload)? {
+            return Ok(Some((found, whole)));
+        }
+        from = layout.next(found + 1);
+    }
+    Ok(None)
+}
+
+/// Opens the journal of `generation` and replays it onto `state`, reading
+/// only: what it writes is left to [`repair_journal`], which the caller
+/// calls once the mark is made. `unit` is the write unit of the directory.
+/// See the module documentation, Opening.
 fn open_journal(
     dir: &dyn Dir,
     generation: u64,
@@ -1050,82 +1229,224 @@ fn open_journal(
 ) -> Result<OpenedJournal, StoreError> {
     let name = journal_name(generation);
     let corrupt = |what: String| StoreError::Corrupt(format!("journal {name}: {what}"));
-    let mut file = dir.open(&name)?;
+    let file = dir.open(&name)?;
     let len = file.len()?;
     let layout = read_journal_header(&*file, len, generation, &corrupt)?;
 
     let mut end = layout.start;
-    let mut last = None;
+    let mut last: Option<Last> = None;
     let mut torn = false;
     {
         let mut reader = Reader::new(&*file, len, end, READ_BUFFER);
         let mut payload = Vec::new();
         let mut padding = Vec::new();
         while end < len {
-            let Some(total) = read_record(&mut reader, generation, end, &mut payload)? else {
-                torn = true;
-                break;
+            let (at, whole, damage) = match read_record(&mut reader, generation, end, &mut payload)?
+            {
+                Some(whole) => (end, whole, None),
+                None => {
+                    let found = copy_after_damage(
+                        &*file,
+                        generation,
+                        layout,
+                        end,
+                        len,
+                        &mut payload,
+                        &corrupt,
+                    )?;
+                    let Some((at, whole)) = found else {
+                        torn = true;
+                        break;
+                    };
+                    let before = last.map(|last| last.original);
+                    let names = match record_kind_at(&*file, generation, end, len)? {
+                        Some(RecordKind::Batch) => [Some(end), None],
+                        Some(RecordKind::Copy) => [before, None],
+                        None => [Some(end), before],
+                    };
+                    reader = Reader::new(&*file, len, at + whole.total, READ_BUFFER);
+                    (at, whole, Some(Damage { at: end, names }))
+                }
             };
-            apply_record(&payload, state)
-                .map_err(|what| corrupt(format!("the record at offset {end} {what}")))?;
-            last = Some((end, total));
-            let next = layout.next(end + total);
+            last = Some(match whole.kind {
+                RecordKind::Batch => {
+                    apply_record(&payload, state)
+                        .map_err(|what| corrupt(format!("the record at offset {at} {what}")))?;
+                    Last {
+                        offset: at,
+                        kind: RecordKind::Batch,
+                        total: whole.total,
+                        original: at,
+                        crc: whole.crc,
+                    }
+                }
+                RecordKind::Copy => {
+                    if payload.len() < COPY_PREFIX {
+                        return Err(corrupt(format!(
+                            "the copy at offset {at} is too short to name a record"
+                        )));
+                    }
+                    let named = le_u64(&payload, 0);
+                    let batch = &payload[COPY_PREFIX..];
+                    let crc = crc32c(batch);
+                    // The record it follows, if that holds the batch it
+                    // copies: the record it names, or another copy of it.
+                    let follows = last.filter(|last| last.original == named);
+                    match &damage {
+                        None if follows.is_none() => {
+                            return Err(corrupt(format!(
+                                "the copy at offset {at} names offset {named}, not the record \
+                                 before it"
+                            )));
+                        }
+                        Some(damage) if !damage.names.contains(&Some(named)) => {
+                            return Err(corrupt(format!(
+                                "the record at offset {} is damaged, and the copy after it at \
+                                 offset {at} names offset {named}",
+                                damage.at
+                            )));
+                        }
+                        _ => {}
+                    }
+                    match follows {
+                        // The batch is applied already.
+                        Some(follows) if follows.crc != crc => {
+                            return Err(corrupt(format!(
+                                "the copy at offset {at} holds another batch than the record \
+                                 at offset {named}"
+                            )));
+                        }
+                        Some(_) => {}
+                        // It stands for the damaged record it names.
+                        None => apply_record(batch, state)
+                            .map_err(|what| corrupt(format!("the copy at offset {at} {what}")))?,
+                    }
+                    Last {
+                        offset: at,
+                        kind: RecordKind::Copy,
+                        total: whole.total,
+                        original: named,
+                        crc,
+                    }
+                }
+            });
+            let next = layout.next(at + whole.total);
             if next < len {
                 // Another record follows: the zeros between the two were
                 // synced with this one, and nothing has written there since.
-                padding.resize((next - end - total) as usize, 0);
+                padding.resize((next - at - whole.total) as usize, 0);
                 if !reader.read(&mut padding)? || padding.iter().any(|&b| b != 0) {
                     return Err(corrupt(format!(
-                        "the padding after the record at offset {end} is damaged"
+                        "the padding after the record at offset {at} is damaged"
                     )));
                 }
             }
             end = next;
         }
     }
-    if torn {
-        let from = layout.next(end + 1);
-        if let Some(found) = find_record_header(&*file, generation, from, len, layout.unit)? {
-            return Err(corrupt(format!(
-                "the record at offset {end} is damaged and another record follows it at offset \
-                 {found}"
-            )));
-        }
-        file.set_len(end)?;
-    }
-    // A journal on a smaller unit takes no more records: the first commit
-    // moves the store to the next generation. Until then its last record is
-    // made durable again here, as in any journal, which writes the bytes it
-    // holds and so changes nothing a reader sees.
-    let retired = layout.unit < unit;
-    if let Some((offset, total)) = last {
-        // The record and the zeros after it, from where it starts: in a
-        // journal laid out on units, its own units and nothing else. In
-        // one that is not, the file header too when it is the first.
-        let from = if layout.unit == 1 && offset == layout.start {
-            0
-        } else {
-            offset
-        };
-        let mut bytes = zeroed((end - from) as usize)?;
-        let held = (offset + total - from) as usize;
-        if !read_full(&*file, from, &mut bytes[..held])? {
-            return Err(StoreError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("journal {name} changed while it was being opened"),
-            )));
-        }
-        file.write_at(from, &bytes)?;
-    }
-    if torn || last.is_some() {
-        file.sync()?;
-    }
     Ok(OpenedJournal {
         file,
         end,
         layout,
-        retired,
+        // A journal on a smaller unit takes no more records: the first
+        // commit moves the store to the next generation.
+        retired: layout.unit < unit,
+        torn,
+        last,
     })
+}
+
+/// Makes what [`open_journal`] read durable before the store gives it out,
+/// once the mark is made: cuts off a torn tail, writes the last record
+/// again and syncs the journal. The record goes after the journal's end as
+/// a copy when the store before stopped otherwise than cleanly (`unclean`),
+/// and in place, the same bytes, in a retired journal, which takes no copy.
+/// See the module documentation, Opening.
+fn repair_journal(
+    opened: &mut OpenedJournal,
+    generation: u64,
+    unclean: bool,
+) -> Result<(), StoreError> {
+    let name = journal_name(generation);
+    let changed = || {
+        StoreError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("journal {name} changed while it was being opened"),
+        ))
+    };
+    let full = |e: io::Error| {
+        if no_room(&e) {
+            StoreError::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "the view cannot be opened: its last record must be written again after a \
+                     stop that was not clean, and the disk has no room for it ({e}); make room \
+                     and start again"
+                ),
+            ))
+        } else {
+            StoreError::Io(e)
+        }
+    };
+    let OpenedJournal {
+        file,
+        end,
+        layout,
+        retired,
+        torn,
+        last,
+    } = opened;
+    if *torn {
+        file.set_len(*end)?;
+    }
+    let wrote = match *last {
+        Some(last) if *retired => {
+            // The record and the zeros after it, from where it starts: in a
+            // journal laid out on units, its own units and nothing else. In
+            // one that is not, the file header too when it is the first.
+            let from = if layout.unit == 1 && last.offset == layout.start {
+                0
+            } else {
+                last.offset
+            };
+            let mut bytes = zeroed((*end - from) as usize)?;
+            let held = (last.offset + last.total - from) as usize;
+            if !read_full(&**file, from, &mut bytes[..held])? {
+                return Err(changed());
+            }
+            file.write_at(from, &bytes)?;
+            true
+        }
+        Some(last) if unclean => {
+            // A copy of a copy holds its payload as it is, which names the
+            // record the first copy copied.
+            let prefix = match last.kind {
+                RecordKind::Batch => COPY_PREFIX,
+                RecordKind::Copy => 0,
+            };
+            let size = RECORD_HEADER + prefix + (last.total as usize - RECORD_HEADER);
+            let mut bytes = zeroed((layout.next(*end + size as u64) - *end) as usize)?;
+            bytes[RECORD_HEADER..RECORD_HEADER + prefix]
+                .copy_from_slice(&last.original.to_le_bytes()[..prefix]);
+            if !read_full(
+                &**file,
+                last.offset + RECORD_HEADER as u64,
+                &mut bytes[RECORD_HEADER + prefix..size],
+            )? || crc32c(&bytes[RECORD_HEADER + COPY_PREFIX..size]) != last.crc
+            {
+                return Err(changed());
+            }
+            encode_copy(&mut bytes[..size], generation, *end);
+            file.write_at(*end, &bytes).map_err(full)?;
+            *end += bytes.len() as u64;
+            true
+        }
+        _ => false,
+    };
+    if *torn || wrote {
+        file.sync().map_err(full)?;
+    }
+    Ok(())
 }
 
 /// The header of a base file. `count` is the number of entries or of
@@ -1544,6 +1865,9 @@ pub struct FileViewStore {
     /// every journal of version 1 is: it takes no record, and the next
     /// commit moves the store to the next generation first.
     retired: bool,
+    /// Set by every error of a write, a sync or another storage operation,
+    /// before the store writes again: a store that has not failed has had
+    /// every write it made synced, which is what lets it stop cleanly.
     failed: bool,
     /// The commits this store has taken since it was opened.
     commits: u64,
@@ -1576,6 +1900,8 @@ pub struct FileViewStore {
     work: Work,
     /// Where the last commit spent its time, in the tests.
     marks: Marks,
+    /// The mark is there for this store to remove at a clean stop.
+    marked: bool,
 }
 
 impl FileViewStore {
@@ -1584,12 +1910,17 @@ impl FileViewStore {
         FileViewStore::open(dir, ViewConfig::default())
     }
 
-    /// Opens the store in `dir`, reading back what its files hold.
+    /// Opens the store in `dir`, reading back what its files hold, and makes
+    /// the mark, which [`FileViewStore::close`] or a clean drop removes.
     ///
     /// A `max_batch_bytes` over [`MAX_BATCH_BYTES`] is
-    /// [`StoreError::Invalid`]. Damage other than a torn tail of the journal
-    /// is [`StoreError::Corrupt`]. The limits of `config` apply to new
-    /// batches only: entries already stored are read whatever their size.
+    /// [`StoreError::Invalid`]. Damage other than a torn tail of the journal,
+    /// or than a record that a copy after it stands for, is
+    /// [`StoreError::Corrupt`]. A directory that refuses the mark, and a disk
+    /// with no room for the copy that an open after a stop that was not
+    /// clean writes, are [`StoreError::Io`] that names the view, and leave
+    /// every record as it was. The limits of `config` apply to new batches
+    /// only: entries already stored are read whatever their size.
     pub fn open(dir: Arc<dyn Dir>, config: ViewConfig) -> Result<FileViewStore, StoreError> {
         if config.max_batch_bytes > MAX_BATCH_BYTES {
             return Err(StoreError::Invalid(format!(
@@ -1599,7 +1930,9 @@ impl FileViewStore {
         }
         let mut bases = BTreeSet::new();
         let mut journals = BTreeSet::new();
+        let mut unclean = false;
         for name in dir.list()? {
+            unclean |= name == MARK_NAME;
             match parse_name(&name) {
                 Some((generation, Kind::Base)) => {
                     bases.insert(generation);
@@ -1627,23 +1960,15 @@ impl FileViewStore {
             Some(generation) => load_base(&*dir, generation)?,
             None => State::default(),
         };
-        let opened = if journals.contains(&generation) {
-            open_journal(&*dir, generation, unit, &mut state)?
+        let replayed = if journals.contains(&generation) {
+            Some(open_journal(&*dir, generation, unit, &mut state)?)
         } else {
-            if newest_base.is_some() {
-                // As in a compaction: the base file is durable before the
-                // journal gets its name.
-                dir.sync()?;
-            }
-            let layout = Layout::new(unit);
-            OpenedJournal {
-                file: create_journal(&*dir, generation, unit)?,
-                end: layout.start,
-                layout,
-                retired: false,
-            }
+            None
         };
-        if opened.retired && generation == u64::MAX {
+        if let Some(opened) = &replayed
+            && opened.retired
+            && generation == u64::MAX
+        {
             return Err(StoreError::Invalid(format!(
                 "journal {} is laid out on a write unit of {} bytes, less than the directory's \
                  {unit}, and the store is at its last generation, so it cannot move to a new one",
@@ -1651,6 +1976,42 @@ impl FileViewStore {
                 opened.layout.unit
             )));
         }
+        // Nothing is changed before the mark is made: an open refused for
+        // what the files hold leaves them as they were.
+        if !unclean {
+            dir.create(MARK_NAME).map_err(|e| {
+                StoreError::Io(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the view cannot be opened: its directory refuses an empty file, which \
+                         every open makes as its mark ({e})"
+                    ),
+                ))
+            })?;
+        }
+        let opened = match replayed {
+            Some(mut opened) => {
+                repair_journal(&mut opened, generation, unclean)?;
+                opened
+            }
+            None => {
+                if newest_base.is_some() {
+                    // As in a compaction: the base file is durable before
+                    // the journal gets its name.
+                    dir.sync()?;
+                }
+                let layout = Layout::new(unit);
+                OpenedJournal {
+                    file: create_journal(&*dir, generation, unit)?,
+                    end: layout.start,
+                    layout,
+                    retired: false,
+                    torn: false,
+                    last: None,
+                }
+            }
+        };
+        // The mark, as well as the journal.
         dir.sync()?;
         // Superseded files are removed on a best-effort basis: one that stays
         // is ignored by every later open and removed by one of them.
@@ -1684,7 +2045,27 @@ impl FileViewStore {
             #[cfg(test)]
             work: Work::default(),
             marks: Marks::default(),
+            marked: true,
         })
+    }
+
+    /// Stops the store cleanly: makes every batch taken by
+    /// [`ViewStore::submit`] durable and applied, on this thread, which must
+    /// be the one that submitted them, then removes the mark and syncs the
+    /// directory, so that the next open writes nothing into the journal.
+    /// See the module documentation, Stopping.
+    ///
+    /// A store that has failed, or that fails here, keeps the mark, and the
+    /// next open writes its last record again: the error says why.
+    pub fn close(mut self) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        self.drain()?;
+        self.marked = false;
+        remove_if_present(&*self.dir, MARK_NAME)?;
+        self.dir.sync()?;
+        Ok(())
     }
 
     /// The limits and compaction settings the store was opened with.
@@ -2109,6 +2490,23 @@ impl FileViewStore {
                 return Ok(());
             }
             self.journal.wait_write_sync(DRAIN_WAIT);
+        }
+    }
+}
+
+impl Drop for FileViewStore {
+    /// Removes the mark if the stop is clean: the store has not failed, no
+    /// write is in flight, and its journal can still be reached, which it
+    /// cannot after its process has died in the simulator. Otherwise the
+    /// mark stays, and the next open writes the last record again.
+    fn drop(&mut self) {
+        if self.marked
+            && !self.failed
+            && self.flying.is_empty()
+            && self.journal.len().is_ok()
+            && remove_if_present(&*self.dir, MARK_NAME).is_ok()
+        {
+            let _ = self.dir.sync();
         }
     }
 }
@@ -2690,7 +3088,7 @@ mod tests {
         assert_eq!(store.journal_bytes(), 0);
         assert_eq!(store.live_bytes(), 0);
         assert_eq!(store.config(), &ViewConfig::default());
-        assert_eq!(names(&dir), vec![journal_name(0)]);
+        assert_eq!(names(&dir), vec![journal_name(0), MARK_NAME.to_string()]);
         // The header alone in the first write unit of the disk's files.
         let mut first = journal_header(0, 4096).to_vec();
         first.resize(4096, 0);
@@ -2809,10 +3207,16 @@ mod tests {
         store.compact().unwrap();
         assert_eq!(store.generation(), 1);
         assert_eq!(store.journal_bytes(), 0);
-        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(1), journal_name(1), MARK_NAME.to_string()]
+        );
         store.commit(&batch(&[("d", "4")], &[]), Lsn(7)).unwrap();
         store.compact().unwrap();
-        assert_eq!(names(&dir), vec![base_name(2), journal_name(2)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(2), journal_name(2), MARK_NAME.to_string()]
+        );
         store.commit(&batch(&[], &["a"]), Lsn(8)).unwrap();
         let expected = pairs(&[("b", "two"), ("d", "4")]);
         assert_eq!(entries(&store), expected);
@@ -2858,7 +3262,8 @@ mod tests {
             names(&dir),
             vec![
                 base_name(store.generation()),
-                journal_name(store.generation())
+                journal_name(store.generation()),
+                MARK_NAME.to_string()
             ]
         );
         let generation = store.generation();
@@ -2895,7 +3300,12 @@ mod tests {
         assert_eq!(entries(&store), pairs(&[("a", "1")]));
         assert_eq!(
             names(&dir),
-            vec!["unrelated.txt".to_string(), base_name(2), journal_name(2)]
+            vec![
+                "unrelated.txt".to_string(),
+                base_name(2),
+                journal_name(2),
+                MARK_NAME.to_string()
+            ]
         );
     }
 
@@ -2912,7 +3322,10 @@ mod tests {
         assert_eq!(store.generation(), 1);
         assert_eq!(store.checkpoint(), Lsn(4));
         assert_eq!(entries(&store), pairs(&[("a", "1")]));
-        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(1), journal_name(1), MARK_NAME.to_string()]
+        );
         store.commit(&batch(&[("b", "2")], &[]), Lsn(5)).unwrap();
         drop(store);
         let store = FileViewStore::new(dir).unwrap();
@@ -3387,7 +3800,14 @@ mod tests {
         held.insert("key-00".into(), value("a"));
         assert!(store.is_compacting());
         assert_eq!(store.generation(), 0);
-        assert_eq!(names(&dir), vec![journal_name(0), temp_name(&base_name(1))]);
+        assert_eq!(
+            names(&dir),
+            vec![
+                journal_name(0),
+                temp_name(&base_name(1)),
+                MARK_NAME.to_string()
+            ]
+        );
         // The second puts a key the copy has not reached, and the third
         // deletes one it has not reached.
         store
@@ -3414,7 +3834,10 @@ mod tests {
         assert_eq!(store.generation(), 1);
         // The record and the zeros that pad it to the write unit.
         assert_eq!(store.journal_bytes(), 4096);
-        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(1), journal_name(1), MARK_NAME.to_string()]
+        );
         assert_eq!(listed(&held), entries(&store));
 
         // The base file holds seven parts: the entries each of the four
@@ -3453,7 +3876,7 @@ mod tests {
         // Only a temporary file is left of it, and opening removes that.
         assert!(names(&dir).contains(&temp_name(&base_name(1))));
         let mut store = FileViewStore::open(dir.clone(), stepping(1000)).unwrap();
-        assert_eq!(names(&dir), vec![journal_name(0)]);
+        assert_eq!(names(&dir), vec![journal_name(0), MARK_NAME.to_string()]);
         assert_eq!(store.generation(), 0);
         assert!(!store.is_compacting());
         assert_eq!(store.checkpoint(), Lsn(3));
@@ -3467,7 +3890,10 @@ mod tests {
         assert!(!store.is_compacting());
         assert_eq!(store.generation(), 1);
         assert_eq!(store.journal_bytes(), 0);
-        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(1), journal_name(1), MARK_NAME.to_string()]
+        );
         let base = bytes_of(&dir, &base_name(1));
         assert_eq!(le_u32(&base, 4), BASE_VERSION_PARTS);
         assert_eq!(le_u64(&base, 16), 4);
@@ -3499,7 +3925,10 @@ mod tests {
         held.insert("key-00".into(), "w".repeat(86));
         assert!(!store.is_compacting());
         assert_eq!(store.generation(), 1);
-        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(
+            names(&dir),
+            vec![base_name(1), journal_name(1), MARK_NAME.to_string()]
+        );
         let base = bytes_of(&dir, &base_name(1));
         assert_eq!(le_u32(&base, 4), VERSION);
         assert_eq!(le_u64(&base, 24), 40);
