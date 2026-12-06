@@ -3486,7 +3486,7 @@ mod tests {
                     "parts {parts:?} add up to more than {whole:?}"
                 );
             }
-            timed.sort_by(|a, b| b.0.cmp(&a.0));
+            timed.sort_by_key(|(whole, _)| std::cmp::Reverse(*whole));
             let us = |d: Duration| d.as_secs_f64() * 1e6;
             eprintln!(
                 "{entries} entries {order}, {} commits, {} generations, {reads} reads beside; \
