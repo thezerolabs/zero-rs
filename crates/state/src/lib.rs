@@ -35,6 +35,7 @@ pub mod format;
 pub mod index;
 pub mod levels;
 pub mod listing;
+pub mod merge;
 pub mod parity;
 pub mod reader;
 pub mod rule;
