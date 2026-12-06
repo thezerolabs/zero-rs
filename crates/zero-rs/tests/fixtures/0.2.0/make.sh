@@ -22,10 +22,11 @@
 #           itself is left as it is.
 # against   runs, in <tree of this build>, the upgrade test of the zero-rs
 #           crate, which leaves in <work>/against a directory it upgraded
-#           from the fixtures (upgraded) and one it wrote from nothing
-#           (fresh), each with what this build read from it; then has 0.2.0
-#           read and compare each, as read does. It fails if 0.2.0 misreads
-#           a store it does not refuse.
+#           from the fixtures (upgraded), the fixtures as it leaves them
+#           when it opens them and stops with nothing appended (opened),
+#           and one it wrote from nothing (fresh), each with what this build
+#           read from it; then has 0.2.0 read and compare each, as read
+#           does. It fails if 0.2.0 misreads a store it does not refuse.
 #
 # The steps:
 #   1. Copy <tree> to <work>/v0.2.0, leaving out its target directory and
@@ -115,7 +116,7 @@ case $mode in
     (cd "$this" && ZR_UPGRADE_KEEP="$work/against" cargo test --locked --offline \
       -p zero-rs --test upgrade_0_2 a_data_directory_of_0_2_0)
     failed=0
-    for name in upgraded fresh; do
+    for name in upgraded opened fresh; do
       echo "make.sh: 0.2.0 reads the directory $name"
       read_copy "$work/against/$name" "$work/against/$name.txt" || failed=1
     done

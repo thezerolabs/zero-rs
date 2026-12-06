@@ -19,9 +19,10 @@
 //!
 //! With `ZR_UPGRADE_KEEP` set to a directory, the first test also leaves
 //! there, for the release before to read with `make.sh read`: `upgraded`,
-//! the copy as this build left it; `fresh`, a directory of the same layout
-//! that this build wrote from nothing; and for each, what this build reads
-//! from it (`upgraded.txt`, `fresh.txt`).
+//! the copy as this build left it; `opened`, a copy that this build opened
+//! and stopped with nothing appended; `fresh`, a directory of the same
+//! layout that this build wrote from nothing; and for each, what this build
+//! reads from it (`upgraded.txt`, `opened.txt`, `fresh.txt`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -322,16 +323,21 @@ impl Scratch {
         Scratch(path)
     }
 
-    /// A copy of the fixture's data directory, at `name` in this directory,
-    /// as 0.2.0 left it: with the 256 directories of the blob store, the
-    /// empty ones too, which the repository does not keep.
+    /// A copy of the fixture's data directory, at `name` in this directory.
     fn copy(&self, name: &str) -> PathBuf {
         let to = self.0.join(name);
-        copy_dir(&fixtures().join("data"), &to);
-        for shard in 0..=255u8 {
-            fs::create_dir_all(to.join("blobs").join(format!("{shard:02x}"))).unwrap();
-        }
+        copy_fixture(&to);
         to
+    }
+}
+
+/// Copies the fixture's data directory to `to`, as 0.2.0 left it: with the
+/// 256 directories of the blob store, the empty ones too, which the
+/// repository does not keep.
+fn copy_fixture(to: &Path) {
+    copy_dir(&fixtures().join("data"), to);
+    for shard in 0..=255u8 {
+        fs::create_dir_all(to.join("blobs").join(format!("{shard:02x}"))).unwrap();
     }
 }
 
@@ -807,7 +813,8 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
 }
 
 /// Leaves, for the release before to read, the directory this build has
-/// upgraded and one it writes from nothing, if `ZR_UPGRADE_KEEP` names a
+/// upgraded, the fixture as this build leaves it after an open with nothing
+/// appended, and one it writes from nothing, if `ZR_UPGRADE_KEEP` names a
 /// directory.
 fn keep(upgraded: &Path, holds: &Holds, x: &Expected) {
     let Some(to) = std::env::var_os("ZR_UPGRADE_KEEP") else {
@@ -818,6 +825,16 @@ fn keep(upgraded: &Path, holds: &Holds, x: &Expected) {
     let _ = fs::remove_dir_all(to.join("upgraded"));
     copy_dir(upgraded, &to.join("upgraded"));
     fs::write(to.join("upgraded.txt"), holds.lines()).unwrap();
+
+    // The fixture as this build leaves it when it opens it, answers, and
+    // stops, with nothing appended.
+    let opened = to.join("opened");
+    let _ = fs::remove_dir_all(&opened);
+    copy_fixture(&opened);
+    let open = Open::start(&opened, x, Snapshots::OnShutdown).unwrap();
+    open.check(&x.holds, "opened with nothing appended");
+    open.stop();
+    fs::write(to.join("opened.txt"), x.holds.lines()).unwrap();
 
     // A directory of the same layout, written by this build alone: several
     // segments, snapshots, a view compacted at least once, blobs and a sink

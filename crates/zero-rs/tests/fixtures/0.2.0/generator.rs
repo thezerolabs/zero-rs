@@ -35,7 +35,11 @@
 //! wrote what it read from the directory (the upgrade test of the `zero-rs`
 //! crate writes them), it also compares each store it read with them, and
 //! fails if one differs: a store this release opens and reads otherwise
-//! than its writer is misread, where one it refuses is not.
+//! than its writer is misread, where one it refuses is not. Last, it opens
+//! another copy with a runtime of this release, as an application would,
+//! with every store but the sink, and prints whether it opened or what it
+//! refused with; given the lines, it asks the runtime for each balance in
+//! them, and fails if one differs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -1115,29 +1119,113 @@ fn compare(back: &ReadBack, wrote: &Wrote) -> (Vec<String>, bool) {
     (lines, misread)
 }
 
+/// Opens a copy of the directory with a runtime of this release, as an
+/// application would, with every store but the sink (whose files `read`
+/// reads on their own), and asks it for each balance the writer read.
+/// Returns the lines it printed, and whether a balance it answered differs.
+fn open_runtime(dir: &Path, wrote: Option<&Wrote>) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    let copy = dir.with_extension("runtime");
+    let _ = fs::remove_dir_all(&copy);
+    if let Err(e) = copy_dir(dir, &copy) {
+        lines.push(format!("runtime: not tried, the copy failed: {e}"));
+        return (lines, true);
+    }
+    let started = (|| -> Result<Runtime<Ledger>, String> {
+        let storage = DirStorage::open(&copy).map_err(text)?.segment_size(SEGMENT);
+        let blobs = FileBlobStore::open(
+            std_dir(&copy.join("blobs")).map_err(text)?,
+            BlobConfig::default(),
+        )
+        .map_err(text)?;
+        let views = copy.join("views");
+        Runtime::builder(Ledger)
+            .partitions(PARTITIONS)
+            .configure(|c| {
+                c.snapshot_every = 0;
+                c.snapshot_on_shutdown = false;
+            })
+            .storage(storage)
+            .blobs(blobs)
+            .view(move |partition| {
+                let store = FileViewStore::open(
+                    std_dir(&partition_dir(&views, partition))?,
+                    view_config(),
+                )?;
+                let projection: Box<dyn Projection<Ledger>> = Box::new(Balances);
+                let store: Box<dyn ViewStore> = Box::new(store);
+                Ok((projection, store))
+            })
+            .start()
+            .map_err(text)
+    })();
+    let runtime = match started {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            lines.push(format!("runtime: refused: {e}"));
+            return (lines, false);
+        }
+    };
+    let handle = runtime.handle();
+    let (mut answered, mut misread) = (0, false);
+    for (key, balance) in wrote
+        .iter()
+        .flat_map(|wrote| wrote.accounts.values())
+        .flatten()
+    {
+        match answer(&handle, key, Query::Balance) {
+            Ok(n) if n == *balance => answered += 1,
+            Ok(n) => {
+                misread = true;
+                lines.push(format!(
+                    "runtime: MISREAD the balance of {key}: {n}, not {balance}"
+                ));
+            }
+            Err(e) => {
+                misread = true;
+                lines.push(format!("runtime: MISREAD {e}"));
+            }
+        }
+    }
+    lines.push(format!(
+        "runtime: opened; {answered} balances answered as the writer read them"
+    ));
+    drop(handle);
+    runtime.shutdown();
+    (lines, misread)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("write") if args.len() == 4 => write(Path::new(&args[2]), Path::new(&args[3])),
         Some("read") if args.len() == 3 || args.len() == 4 => {
-            let back = read_all(Path::new(&args[2]));
+            let dir = Path::new(&args[2]);
+            let back = read_all(dir);
             for line in &back.lines {
                 println!("{line}");
             }
-            match args.get(3) {
-                None => Ok(()),
-                Some(wrote) => Wrote::load(Path::new(wrote)).and_then(|wrote| {
-                    let (lines, misread) = compare(&back, &wrote);
-                    for line in &lines {
-                        println!("{line}");
-                    }
-                    if misread {
-                        Err("this release misread a store it did not refuse".to_string())
-                    } else {
-                        Ok(())
-                    }
-                }),
-            }
+            let wrote = match args.get(3) {
+                None => Ok(None),
+                Some(wrote) => Wrote::load(Path::new(wrote)).map(Some),
+            };
+            wrote.and_then(|wrote| {
+                let (mut lines, mut misread) = match &wrote {
+                    Some(wrote) => compare(&back, wrote),
+                    None => (Vec::new(), false),
+                };
+                let (opened, differs) = open_runtime(dir, wrote.as_ref());
+                lines.extend(opened);
+                misread |= differs;
+                for line in &lines {
+                    println!("{line}");
+                }
+                if misread {
+                    Err("this release misread a store it did not refuse".to_string())
+                } else {
+                    Ok(())
+                }
+            })
         }
         _ => Err(
             "usage: upgrade_fixtures write <new data directory> <records directory> \
