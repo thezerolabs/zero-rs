@@ -917,6 +917,35 @@ fn noise_at(file: &dyn File, offset: u64, seal: Seal) -> io::Result<bool> {
     Ok(noise(&h, seal))
 }
 
+/// The blocks a disk writes whole, or leaves as noise whole when a crash
+/// cuts a write short: 4 KiB, the least write unit of any file. A larger
+/// unit is several of them.
+const BLOCK: u64 = zr_io::MIN_WRITE_UNIT as u64;
+
+/// Whether what a torn batch whose header is at `offset` left is the end of
+/// the log, on a write unit `unit` of several blocks, where zeros had to
+/// start at `at` inside the unit of the header: zeros from `at` to the end
+/// of its block and from the end of the unit to `size`, whatever the other
+/// blocks of the unit hold, and no batch at `next` or after from `at` on.
+fn zeros_around_the_unit(
+    file: &dyn File,
+    at: u64,
+    offset: u64,
+    unit: u64,
+    size: u64,
+    next: Lsn,
+    seal: Seal,
+) -> io::Result<bool> {
+    let unit_end = size.min((offset / unit + 1) * unit);
+    if at >= unit_end {
+        return Ok(false);
+    }
+    let block_end = unit_end.min((at / BLOCK + 1) * BLOCK);
+    Ok(last_data(file, at, block_end)?.is_none()
+        && last_data(file, unit_end, size)?.is_none()
+        && !batch_after(file, at, size, next, &[seal])?)
+}
+
 /// Where the last segment ends.
 struct End {
     file: Box<dyn File>,
@@ -957,6 +986,18 @@ struct End {
 /// goes is the end of the log, as long as no batch that goes on from it
 /// follows, whatever follows it, and no close in order says the log ended
 /// there (D510).
+///
+/// On a unit of several blocks, as a page of 16 KiB over blocks of 4 KiB,
+/// each write over the unit of a torn header covers all of it, the open's
+/// own steps among them (D509), and a crash in the middle of one can leave
+/// any other block of the unit as noise while the block of the header holds
+/// a header a write stopped inside of. In a segment whose batches all end on
+/// the unit, nothing but the torn batch lies in that unit. So where zeros
+/// had to start inside it, they are looked for to the end of the block they
+/// start in and from the end of the unit on, and the other blocks of the
+/// unit may hold anything, as long as no batch that goes on from the log
+/// lies there. A header written whole and damaged since in its last byte
+/// still has its body after it in its own block, and is reported.
 ///
 /// A batch whose header and body pass their checksums is whole, whatever its
 /// padding holds: a crash or a bit that rotted can leave padding that is not
@@ -1024,7 +1065,14 @@ fn find_end(
                     } => {
                         let file = reader.file();
                         let zeros = match zeros_from {
-                            Some(at) => last_data(file, at, info.size)?.is_none(),
+                            Some(at) => {
+                                last_data(file, at, info.size)?.is_none()
+                                    || (on_unit
+                                        && unit > BLOCK
+                                        && zeros_around_the_unit(
+                                            file, at, offset, unit, info.size, next, seal,
+                                        )?)
+                            }
                             None => true,
                         };
                         let no_batch = match batch_from {

@@ -8,7 +8,8 @@
 //! no acknowledged record: the open kept a copy first (D511). In a log of
 //! format 1, whose batches are not padded, a crash that leaves a block of
 //! that write as noise can leave a log the next open refuses, but never one
-//! it cuts short quietly.
+//! it cuts short quietly. On a unit of several blocks, noise that a crash
+//! leaves in the other blocks of the unit of a torn header is no damage.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -37,10 +38,17 @@ struct Plan {
     /// The write that fails, counted from 0, and the bytes of it that land.
     cut: Option<(usize, usize)>,
     /// A file and an offset in it: the first write to the file that covers
-    /// the offset leaves the block that holds it as noise, durable, and
-    /// nothing else of itself, and fails, as a crash in the middle of the
-    /// write leaves it on a disk that writes in blocks.
+    /// the offset, but for those `noise_after` lets through, leaves the
+    /// block that holds it as noise, durable, and nothing else of itself
+    /// unless `noise_and_rest` says so, and fails, as a crash in the middle
+    /// of the write leaves it on a disk that writes in blocks.
     noise: Option<(String, u64)>,
+    /// How many writes that cover the offset of `noise` go through before
+    /// the one that leaves its block as noise.
+    noise_after: usize,
+    /// Whether the rest of that write lands, as a crash can keep the other
+    /// blocks of a write it leaves one block of as noise.
+    noise_and_rest: bool,
     /// A call that fails once an open has written its copy of the end of
     /// the log, struck through the disk, which settles what the call was
     /// to make durable as it settles it for a failed call.
@@ -110,11 +118,19 @@ impl File for CutFile {
     }
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut plan = self.plan.lock().unwrap();
-        let hit = plan.noise.as_ref().is_some_and(|(name, at)| {
+        let covers = plan.noise.as_ref().is_some_and(|(name, at)| {
             *name == self.name && (offset..offset + data.len() as u64).contains(at)
         });
+        let hit = covers && plan.noise_after == 0;
+        if covers && !hit {
+            plan.noise_after -= 1;
+        }
         if let Some((_, at)) = plan.noise.take_if(|_| hit) {
+            let rest = plan.noise_and_rest;
             drop(plan);
+            if rest {
+                self.inner.write_at(offset, data)?;
+            }
             return self.leave_noise(at);
         }
         let this = plan.made;
@@ -993,4 +1009,101 @@ fn a_block_left_as_noise_while_an_open_settles_a_log_of_format_1_is_refused_or_c
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A log of two acknowledged batches of one record of [`RECORD`] bytes on a
+/// disk whose files report the write unit `unit`, each padded to it, and a
+/// third, torn by a crash after its first sector, its header left as `slot`
+/// says. Returns the disk, the records acknowledged, the name of the
+/// segment, and where the torn header is.
+fn torn_on_unit(unit: u64, slot: Slot) -> (SimDisk, Vec<Vec<u8>>, String, u64) {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(unit, clock.clone());
+    disk.set_write_unit(unit as usize);
+    let mut wal = Wal::open(disk.dir("wal"), config()).unwrap();
+    let mut model = Vec::new();
+    for i in 0..3 {
+        let payload = vec![i as u8 + 1; RECORD];
+        append(&mut wal, &clock, &payload);
+        model.push(payload);
+    }
+    drop(wal);
+    disk.crash();
+    model.pop();
+    let (name, bytes) = last_segment(&disk);
+    let header = 2 * unit;
+    assert_eq!(&bytes[header as usize..header as usize + 3], b"ZRB");
+    zero(&disk, &name, header + 512..header + unit);
+    if !matches!(slot, Slot::Whole) {
+        zero(&disk, &name, header + 47..header + 512);
+    }
+    if matches!(slot, Slot::ZerosInTheCacheAlone) {
+        let mut file = disk.dir("wal").open(&name).unwrap();
+        file.write_at(header, &[0u8; 48]).unwrap();
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        disk.fail_next_syncs_in("wal", 1);
+        assert!(file.sync().is_err());
+        disk.set_faults(Faults::default());
+    }
+    (disk, model, name, header)
+}
+
+/// On a unit of several blocks, as a page of 16 KiB over blocks of 4 KiB,
+/// each write of the open over the unit of a torn header covers all of it:
+/// the zeros after the header, and the header steps of D509. A crash in the
+/// middle of one can leave any block of the unit as noise, and the others
+/// as they were or as the write made them, while the block of the header
+/// holds a header a write stopped inside of, left by the torn write or by
+/// the step before. Nothing but the torn batch lies in that unit, in a log
+/// whose batches end on it, so the next open takes the batch as torn, and
+/// refuses nothing: the log lost nothing.
+#[test]
+fn a_block_of_the_unit_of_a_torn_header_left_as_noise_never_makes_the_next_open_refuse() {
+    const UNIT: u64 = 16 * 1024;
+    let mut failed = Vec::new();
+    let mut cases = 0;
+    for slot in [Slot::Whole, Slot::StoppedInside, Slot::ZerosInTheCacheAlone] {
+        for block in 0..UNIT / BLOCK {
+            // The first write over the unit, or one after it.
+            for after in 0..3 {
+                for rest in [false, true] {
+                    let what = format!("{slot:?}, block {block}, write {after}, rest {rest}");
+                    let (disk, model, name, header) = torn_on_unit(UNIT, slot);
+                    let (wal, plan) = open_planned(
+                        &disk,
+                        Plan {
+                            noise: Some((name.clone(), header + block * BLOCK)),
+                            noise_after: after,
+                            noise_and_rest: rest,
+                            ..Plan::default()
+                        },
+                    );
+                    if plan.lock().unwrap().noise.is_some() {
+                        // The open made fewer writes over the unit.
+                        assert!(
+                            after > 0 && wal.is_ok(),
+                            "{what}: the open did not write it"
+                        );
+                        continue;
+                    }
+                    assert!(wal.is_err(), "{what}: the open went on");
+                    cases += 1;
+                    disk.crash();
+                    if let Err(e) = opens_holding(&disk, &model) {
+                        failed.push(format!("{what}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {cases} failed, the first: {:?}",
+        failed.len(),
+        &failed[..failed.len().min(8)]
+    );
 }
