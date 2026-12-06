@@ -1775,13 +1775,12 @@ fn mix64(mut x: u64) -> u64 {
 
 #[cfg(any(test, feature = "rdma-stand-in"))]
 fn absorb(h0: &mut u64, h1: &mut u64, data: &[u8]) {
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+    let (chunks, tail) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
         *h0 = mix64(*h0 ^ word);
         *h1 = mix64(h1.wrapping_add(word.rotate_left(13)));
     }
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut last = [0u8; 8];
         last[..tail.len()].copy_from_slice(tail);
