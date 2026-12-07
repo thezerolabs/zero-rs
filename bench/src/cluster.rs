@@ -402,6 +402,15 @@ impl LocalGroup {
             sum.misplaced += s.misplaced;
             sum.versions_refused += s.versions_refused;
             sum.skipped += s.skipped;
+            sum.direct_send_attempts += s.direct_send_attempts;
+            sum.direct_send_hits += s.direct_send_hits;
+            sum.direct_send_partial += s.direct_send_partial;
+            sum.direct_send_fallbacks += s.direct_send_fallbacks;
+            sum.direct_send_contended += s.direct_send_contended;
+            sum.direct_send_queued += s.direct_send_queued;
+            sum.reader_wakes_coalesced += s.reader_wakes_coalesced;
+            sum.busy_poll_applied += s.busy_poll_applied;
+            sum.busy_poll_unset += s.busy_poll_unset;
         }
         sum
     }

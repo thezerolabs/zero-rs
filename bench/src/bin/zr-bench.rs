@@ -754,9 +754,30 @@ fn cluster(args: &Args, options: &Options) {
         print_storage(&format!("storage of node {node}"), dir, "");
     }
     let s = group.link_stats();
+    let busy_poll = if s.busy_poll_applied > 0 || s.busy_poll_unset > 0 {
+        format!(
+            "; busy poll {} applied, {} unset",
+            s.busy_poll_applied, s.busy_poll_unset
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "links: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
-        s.sent, s.received, s.dropped, s.connects, s.refused
+        "links: {} messages sent, {} received, {} dropped; {} connections made, {} refused; \
+         direct sends {}/{} ({} partial, {} fallback: {} contended, {} queued), {} reader wakes \
+         coalesced{busy_poll}",
+        s.sent,
+        s.received,
+        s.dropped,
+        s.connects,
+        s.refused,
+        s.direct_send_hits,
+        s.direct_send_attempts,
+        s.direct_send_partial,
+        s.direct_send_fallbacks,
+        s.direct_send_contended,
+        s.direct_send_queued,
+        s.reader_wakes_coalesced,
     );
     drop(subscribers);
     group.shutdown();
