@@ -519,7 +519,10 @@ pub struct SegmentDiskStats {
     pub groups_submitted: u64,
     /// Completion marks piggybacked onto a following grouped frame write.
     pub shared_marks: u64,
-    /// Largest number of batches coalesced into a single frame-carrying write.
+    /// Cumulative lifetime high-water mark of batches coalesced into a single
+    /// frame-carrying write. Across an interval (`since`), returns this
+    /// cumulative peak when at least one new group was submitted, or `0`
+    /// otherwise.
     pub max_group_size: u64,
     /// Steps that returned waiting for an asynchronous write or segment preparation.
     pub step_waits: u64,
@@ -604,6 +607,8 @@ impl SegmentDiskStats {
                 .groups_submitted
                 .saturating_sub(earlier.groups_submitted),
             shared_marks: self.shared_marks.saturating_sub(earlier.shared_marks),
+            // Cumulative lifetime high-water mark (not a per-interval peak);
+            // zeroed only when no new group was submitted since `earlier`.
             max_group_size: if self.groups_submitted > earlier.groups_submitted {
                 self.max_group_size
             } else {

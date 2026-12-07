@@ -2497,3 +2497,141 @@ fn grouped_wave_relaxation_never_drops_above_commit_anchor() {
         "committed grouped batches must never be dropped silently"
     );
 }
+
+#[test]
+fn failure_message_is_none_until_stopped_and_reports_write_and_sync_errors() {
+    // 1. Grouped write failure populates `failure_message()` only once stopped.
+    let (disk, _) = formatted_disk(0x22b2_0001);
+    let (log, meta) = (disk.dir(LOG), disk.dir(META));
+    let shape = shape_for(&*log, 16);
+    let cfg = SegmentConfig {
+        data_sync_writes: true,
+        ..SegmentConfig::default()
+    };
+    let (mut store, _, _) = SegmentStore::boot_with_config(log, meta, shape, cfg).unwrap();
+    assert!(!store.stopped());
+    assert_eq!(store.failure_message(), None);
+
+    let frames = make_frames(1, 0, 2, 64);
+    assert_eq!(
+        store.run_append_group(vec![frames[0].clone()]).unwrap(),
+        vec![(1, DiskDone::Done)]
+    );
+    assert_eq!(store.failure_message(), None);
+
+    // Wait for background next-segment prep so the injected write failure hits the frame write.
+    while !store.poll_spare() {
+        store.wait_append();
+    }
+    disk.fail_next_writes_in(LOG, 1);
+    let res = store.run_append_group(vec![frames[1].clone()]).unwrap();
+    assert_eq!(res, vec![(2, DiskDone::Failed)]);
+    assert!(store.stopped());
+    let msg = store
+        .failure_message()
+        .expect("stopped store must report write failure text");
+    assert!(
+        msg.contains("simulated write failure"),
+        "unexpected write failure message: {msg:?}"
+    );
+
+    // 2. Standalone sync failure populates `failure_message()`.
+    let (disk2, _) = formatted_disk(0x22b2_0002);
+    let (log2, meta2) = (disk2.dir(LOG), disk2.dir(META));
+    let shape2 = shape_for(&*log2, 16);
+    let cfg2 = SegmentConfig {
+        data_sync_writes: false,
+        ..SegmentConfig::default()
+    };
+    let (mut store2, _, _) = SegmentStore::boot_with_config(log2, meta2, shape2, cfg2).unwrap();
+    let f2 = make_frames(1, 0, 2, 64);
+    assert_eq!(
+        store2.run(DiskOp::Append {
+            first: f2[0].0,
+            frame: f2[0].1.clone(),
+        }),
+        DiskDone::Done
+    );
+    while !store2.poll_spare() {
+        store2.wait_append();
+    }
+    assert_eq!(store2.failure_message(), None);
+    disk2.fail_next_syncs_in(LOG, 1);
+    assert_eq!(
+        store2.run(DiskOp::Append {
+            first: f2[1].0,
+            frame: f2[1].1.clone(),
+        }),
+        DiskDone::Failed
+    );
+    assert!(store2.stopped());
+    let sync_msg = store2
+        .failure_message()
+        .expect("stopped store must report sync failure text");
+    assert!(
+        sync_msg.contains("simulated sync failure"),
+        "unexpected sync failure message: {sync_msg:?}"
+    );
+
+    // 3. Background spare failure remains hidden until the store actually stops.
+    let (disk3, _) = formatted_disk(0x22b2_0003);
+    let (log3, meta3) = (disk3.dir(LOG), disk3.dir(META));
+    let shape3 = shape_for(&*log3, 16);
+    let (mut store3, _, _) = SegmentStore::boot_with_config(log3, meta3, shape3, cfg).unwrap();
+    disk3.fail_next_creates_in(LOG, 1);
+    store3.warm_spare();
+    let _ = store3.poll_spare();
+    assert!(!store3.stopped());
+    assert_eq!(
+        store3.failure_message(),
+        None,
+        "running store must not report stale spare error before stop"
+    );
+}
+
+#[test]
+fn case_b_withholds_superblock_on_disconnected_torn_unit_after_zero_gap() {
+    let (disk, _) = formatted_disk(0x22b2_0004);
+    let (log, meta) = (disk.dir(LOG), disk.dir(META));
+    let shape = shape_for(&*log, 16);
+    let u = shape.unit();
+    let cfg = SegmentConfig {
+        data_sync_writes: true,
+        max_group_batches: 4,
+        max_in_flight: 8,
+        max_in_flight_bytes: 16 * u,
+        ..SegmentConfig::default()
+    };
+    let (mut store, _, _) =
+        SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();
+    let all = make_frames(1, 0, 3, 64);
+    assert_eq!(
+        store.run_append_group(vec![all[0].clone()]).unwrap(),
+        vec![(1, DiskDone::Done)]
+    );
+    assert_eq!(
+        store
+            .run_append_group(vec![all[1].clone(), all[2].clone()])
+            .unwrap(),
+        vec![(2, DiskDone::Done), (3, DiskDone::Done)]
+    );
+    drop(store);
+
+    // Zero M_next (unit 4) and U (unit 7), leaving whole adjacent frames at units 5 and 6,
+    // plus a disconnected torn unit at unit 9 after a zero gap (units 7 and 8).
+    let mut f = log.open(&segment_file(1)).unwrap();
+    f.write_at((4 * u) as u64, &vec![0u8; u]).unwrap();
+    f.write_at((7 * u) as u64, &vec![0u8; u]).unwrap();
+    let mut junk = vec![0u8; u];
+    junk[0] = 0xde;
+    junk[1] = 0xad;
+    f.write_at((9 * u) as u64, &junk).unwrap();
+    f.sync().unwrap();
+    drop(f);
+
+    let (_, boot, _) = SegmentStore::boot_with_config(log, meta, shape, cfg).unwrap();
+    assert!(
+        boot.superblock.is_none(),
+        "disconnected torn unit after zero gap must stay withheld (recovering)"
+    );
+}

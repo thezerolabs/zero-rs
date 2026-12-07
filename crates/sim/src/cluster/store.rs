@@ -365,7 +365,6 @@ impl ReplicaStore {
                     SegmentStore::boot_with_config(log, meta, shape, config)?;
                 store.keep_snapshots(snap)?;
                 store.track_held();
-                store.enable_data_sync_writes();
                 let inner = Inner::Segments {
                     store: Box::new(store),
                     pending: None,

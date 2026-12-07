@@ -748,7 +748,7 @@ fn every_in_process_stats_field_is_documented() {
         other: _,
         reader_lists: _,
         uncopied: _,
-        segments,
+        segments: _,
     } = DiskStats::default();
     for field in [
         "appends",
@@ -765,58 +765,15 @@ fn every_in_process_stats_field_is_documented() {
     ] {
         assert_backticked(&doc, field, "DiskStats field");
     }
-    let _ = (
-        segments.frame_writes,
-        segments.frames,
-        segments.marks_at_head,
-        segments.marks_alone,
-        segments.waited_for_segment,
-        segments.prepared,
-        segments.append_syncs,
-        segments.start_steps,
-        segments.park_entries,
-        segments.park_bytes,
-        segments.park_oldest_age,
-        segments.write_through_bytes,
-        segments.segments_zeroed,
-        segments.segments_reused,
-        segments.durable_writes,
-        segments.direct_writes,
-        segments.data_syncs,
-        segments.dir_syncs,
-        segments.append_dir_syncs,
-        segments.grouped_batches,
-        segments.groups_submitted,
-        segments.shared_marks,
-        segments.max_group_size,
-        segments.step_waits,
+    let stats_rs = read_workspace(root, "crates/runtime/src/stats.rs");
+    let seg_fields = extract_pub_struct_fields(production_source(&stats_rs), "SegmentDiskStats");
+    assert_eq!(
+        seg_fields.len(),
+        24,
+        "expected 24 SegmentDiskStats fields, parsed {}",
+        seg_fields.len()
     );
-    for field in [
-        "frame_writes",
-        "frames",
-        "marks_at_head",
-        "marks_alone",
-        "waited_for_segment",
-        "prepared",
-        "append_syncs",
-        "start_steps",
-        "park_entries",
-        "park_bytes",
-        "park_oldest_age",
-        "write_through_bytes",
-        "segments_zeroed",
-        "segments_reused",
-        "durable_writes",
-        "direct_writes",
-        "data_syncs",
-        "dir_syncs",
-        "append_dir_syncs",
-        "grouped_batches",
-        "groups_submitted",
-        "shared_marks",
-        "max_group_size",
-        "step_waits",
-    ] {
+    for field in &seg_fields {
         assert_backticked(&doc, field, "SegmentDiskStats field");
     }
 

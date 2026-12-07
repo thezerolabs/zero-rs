@@ -85,7 +85,7 @@ use zr_store::segments::{
     MAX_SEGMENT_UNITS, SegmentConfig, SegmentStore, Shape, pool_of, segment_of,
 };
 use zr_wal::segments::{MIN_SEGMENT_UNITS, ReplicaSegment};
-use zr_wal::{LogSecret, StoreKind, Superblock};
+use zr_wal::{LogSecret, StoreKind, verify_superblock};
 
 use crate::blob::{self, BlobShared, GroupBlobs, GroupBlobsInit};
 
@@ -1139,8 +1139,9 @@ fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<Sha
 }
 
 /// Decides whether `dirs` should be opened with [`SegmentStore`] (`true`) or
-/// [`BatchStore`] (`false`), preferring the superblock's recorded store kind
-/// and falling back to on-disk file names if the superblock cannot be decoded.
+/// [`BatchStore`] (`false`) without mutating on-disk state, preferring the
+/// active superblock copy's recorded store kind and falling back to log
+/// directory file names only when no active superblock copy is readable.
 fn detect_store_kind(
     dirs: &crate::storage::ReplicaDirs,
     default_segments: bool,
@@ -1148,21 +1149,20 @@ fn detect_store_kind(
     if !BatchStore::formatted(&*dirs.meta)? {
         return Ok(default_segments);
     }
-    match Superblock::open_with_area(dirs.meta.clone()) {
-        Ok(sb) => Ok(sb.store() == StoreKind::Segments),
-        Err(_) => {
-            let names = dirs.log.list()?;
-            if names
-                .iter()
-                .any(|name| segment_of(name).is_some() || pool_of(name).is_some())
-            {
-                Ok(true)
-            } else if names.iter().any(|name| batch_of(name).is_some()) {
-                Ok(false)
-            } else {
-                Ok(default_segments)
-            }
-        }
+    let report = verify_superblock(&*dirs.meta)?;
+    if let Some((_, _, _, store)) = report.active {
+        return Ok(store == StoreKind::Segments);
+    }
+    let names = dirs.log.list()?;
+    if names
+        .iter()
+        .any(|name| segment_of(name).is_some() || pool_of(name).is_some())
+    {
+        Ok(true)
+    } else if names.iter().any(|name| batch_of(name).is_some()) {
+        Ok(false)
+    } else {
+        Ok(default_segments)
     }
 }
 
@@ -2076,10 +2076,23 @@ fn run_segment_append_group<A: App>(
     counts.disk.begin(true);
     part.stall.begin(began);
     let mut left = false;
+    let mut carry_retryable = false;
+    let mut can_retry_carry = false;
     loop {
-        while !part.is_left() && !store.stopped() && carry.is_none() {
-            let Some(extra) = queue.pop_front_append() else {
-                break;
+        while !part.is_left() && !store.stopped() {
+            let extra = if carry.is_some() {
+                if !can_retry_carry {
+                    break;
+                }
+                match carry.take() {
+                    Some(held) => held,
+                    None => break,
+                }
+            } else {
+                match queue.pop_front_append() {
+                    Some(next) => next,
+                    None => break,
+                }
             };
             let Given {
                 op: extra_op,
@@ -2088,24 +2101,33 @@ fn run_segment_append_group<A: App>(
             } = extra;
             match extra_op {
                 DiskOp::Append { first, frame } => {
-                    if store.enqueue_append(first, frame.clone()).is_ok() {
-                        let taken = Instant::now();
-                        let waited = nanos_between(extra_at, taken);
-                        counts.disk_side.queue.record(waited);
-                        if extra_woke {
-                            counts.disk_side.wake.record(waited);
+                    match store.enqueue_append(first, frame.clone()) {
+                        Ok(()) => {
+                            carry_retryable = false;
+                            can_retry_carry = false;
+                            let taken = Instant::now();
+                            let waited = nanos_between(extra_at, taken);
+                            counts.disk_side.queue.record(waited);
+                            if extra_woke {
+                                counts.disk_side.wake.record(waited);
+                            }
+                            inflight_starts.push_back(taken);
                         }
-                        inflight_starts.push_back(taken);
-                    } else {
-                        *carry = Some(Given {
-                            op: DiskOp::Append { first, frame },
-                            at: extra_at,
-                            woke: extra_woke,
-                        });
-                        break;
+                        Err(err) => {
+                            carry_retryable = err.kind() == io::ErrorKind::WouldBlock;
+                            can_retry_carry = false;
+                            *carry = Some(Given {
+                                op: DiskOp::Append { first, frame },
+                                at: extra_at,
+                                woke: extra_woke,
+                            });
+                            break;
+                        }
                     }
                 }
                 other => {
+                    carry_retryable = false;
+                    can_retry_carry = false;
                     *carry = Some(Given {
                         op: other,
                         at: extra_at,
@@ -2118,6 +2140,9 @@ fn run_segment_append_group<A: App>(
         let step = store.step_appends();
         counts.disk.set_segments(store.counters());
         if !step.done.is_empty() {
+            if carry_retryable && carry.is_some() {
+                can_retry_carry = true;
+            }
             let ended = Instant::now();
             let mut woke_any = false;
             for (_, done) in step.done {

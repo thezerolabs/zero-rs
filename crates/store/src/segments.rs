@@ -240,7 +240,9 @@ fn zero_tail_clone(scans: &[Scanned], seg: usize, from: u32) -> Option<Vec<Scann
 }
 
 /// Ensures `steps` zeroes and syncs `seg` from `from` onward strictly before
-/// writing any completion mark at or past `from`, unless `seg` is removed.
+/// writing any completion mark at or past `from`, unless `seg` is removed, and
+/// drops redundant later fills covering a suffix of `from..` unless a shorten
+/// intervenes.
 fn ensure_fill_before_marks(steps: &mut Vec<Step>, seg: usize, from: u32) {
     if steps
         .iter()
@@ -252,12 +254,29 @@ fn ensure_fill_before_marks(steps: &mut Vec<Step>, seg: usize, from: u32) {
         .iter()
         .position(|st| matches!(st, Step::Marks { seg: s, at, .. } if *s == seg && *at >= from))
         .unwrap_or(steps.len());
-    let already = steps[..insert_at]
+    let keep_at = if let Some(pos) = steps[..insert_at]
         .iter()
-        .any(|st| matches!(st, Step::Fill { seg: s, from: f } if *s == seg && *f <= from));
-    if !already {
+        .position(|st| matches!(st, Step::Fill { seg: s, from: f } if *s == seg && *f <= from))
+    {
+        pos
+    } else {
         steps.insert(insert_at, Step::Fill { seg, from });
-    }
+        insert_at
+    };
+    let mut idx = 0;
+    let mut shortened = false;
+    steps.retain(|st| {
+        let cur = idx;
+        idx += 1;
+        if cur <= keep_at {
+            return true;
+        }
+        if matches!(st, Step::Shorten { seg: s, .. } if *s == seg) {
+            shortened = true;
+            return true;
+        }
+        shortened || !matches!(st, Step::Fill { seg: s, from: f } if *s == seg && *f >= from)
+    });
 }
 
 /// Relaxes a withheld tail classification when on-disk items unmistakably show
@@ -424,6 +443,8 @@ fn relax_incomplete_grouped_wave(
     let mut expect_at = uu.saturating_add(1);
     let mut count = 0usize;
     let mut chain_ended = false;
+    let mut saw_zero_after_chain = false;
+    let mut saw_tail_torn = false;
     for it in &scans[us].items {
         if it.at.saturating_add(it.units) <= uu.saturating_add(1) {
             continue;
@@ -445,11 +466,14 @@ fn relax_incomplete_grouped_wave(
             continue;
         }
         chain_ended = true;
-        if matches!(
-            it.kind,
-            ItemKind::Mark(_) | ItemKind::Frame { whole: true, .. }
-        ) {
-            return classed;
+        match it.kind {
+            ItemKind::Zero => saw_zero_after_chain = true,
+            ItemKind::Other | ItemKind::Frame { whole: false, .. }
+                if !saw_zero_after_chain && !saw_tail_torn && it.at == expect_at =>
+            {
+                saw_tail_torn = true;
+            }
+            _ => return classed,
         }
     }
     if (2..=layout.copies()).contains(&count) {
@@ -1847,6 +1871,7 @@ pub struct SegmentStore {
     sending: Option<(u64, Box<dyn File>)>,
     superblock: Superblock,
     stopped: bool,
+    stop_error: Option<String>,
     stats: StoreStats,
     held: Vec<Held>,
     tracked: bool,
@@ -2407,6 +2432,7 @@ impl SegmentStore {
             sending: None,
             superblock,
             stopped: false,
+            stop_error: None,
             stats: StoreStats::default(),
             held: Vec::new(),
             tracked: false,
@@ -2563,7 +2589,13 @@ impl SegmentStore {
         let job = if self.stopped {
             Job::Failed
         } else {
-            self.job(op).unwrap_or(Job::Failed)
+            match self.job(op) {
+                Ok(job) => job,
+                Err(e) => {
+                    self.record_stop_error(&e);
+                    Job::Failed
+                }
+            }
         };
         if !matches!(job, Job::Failed) {
             self.standalone_active = true;
@@ -2588,7 +2620,8 @@ impl SegmentStore {
             match self.start_tidy_front() {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(_) => {
+                Err(e) => {
+                    self.record_stop_error(&e);
                     return Some(Pending {
                         job: Job::Failed,
                         waiting: false,
@@ -2609,13 +2642,21 @@ impl SegmentStore {
     /// stopped.
     pub fn step(&mut self, pending: &mut Pending) -> Option<DiskDone> {
         pending.waiting = false;
-        let done = if self.stopped || !self.group.is_idle() {
+        let done = if self.stopped {
+            DiskDone::Failed
+        } else if !self.group.is_idle() {
+            self.stop_error.get_or_insert_with(|| {
+                "cannot step standalone operation while grouped appends are pending".to_string()
+            });
             DiskDone::Failed
         } else {
             match self.advance(pending) {
                 Ok(None) => return None,
                 Ok(Some(done)) => done,
-                Err(_) => DiskDone::Failed,
+                Err(e) => {
+                    self.record_stop_error(&e);
+                    DiskDone::Failed
+                }
             }
         };
         self.standalone_active = false;
@@ -2628,6 +2669,10 @@ impl SegmentStore {
             }
         }
         Some(done)
+    }
+
+    fn record_stop_error(&mut self, err: &io::Error) {
+        self.stop_error.get_or_insert_with(|| err.to_string());
     }
 
     /// Carries out `op` from start to end.
@@ -2648,9 +2693,16 @@ impl SegmentStore {
         self.stopped
     }
 
-    /// A description of the storage error that stopped the store, if recorded.
+    /// A description of the storage error that stopped the store, or `None`
+    /// while the store is still running.
     pub fn failure_message(&self) -> Option<String> {
-        self.disk.failure.as_ref().map(ToString::to_string)
+        self.stopped
+            .then(|| {
+                self.stop_error
+                    .clone()
+                    .or_else(|| self.disk.failure.as_ref().map(ToString::to_string))
+            })
+            .flatten()
     }
 
     /// Waits for the asynchronous write or background segment preparation
@@ -2870,11 +2922,14 @@ impl SegmentStore {
                         active: !self.group.is_idle(),
                     }
                 }
-                Err(_) => AppendStep {
-                    done: self.fail_group(),
-                    waiting: false,
-                    active: false,
-                },
+                Err(e) => {
+                    self.record_stop_error(&e);
+                    AppendStep {
+                        done: self.fail_group(),
+                        waiting: false,
+                        active: false,
+                    }
+                }
             };
         };
         match current {
@@ -2899,17 +2954,23 @@ impl SegmentStore {
                             active: !self.group.is_idle(),
                         }
                     }
-                    Err(_) => AppendStep {
+                    Err(e) => {
+                        self.record_stop_error(&e);
+                        AppendStep {
+                            done: self.fail_group(),
+                            waiting: false,
+                            active: false,
+                        }
+                    }
+                },
+                Err(e) => {
+                    self.record_stop_error(&e);
+                    AppendStep {
                         done: self.fail_group(),
                         waiting: false,
                         active: false,
-                    },
-                },
-                Err(_) => AppendStep {
-                    done: self.fail_group(),
-                    waiting: false,
-                    active: false,
-                },
+                    }
+                }
             },
             GroupIo::Write(write) => match self.disk.settle_write(write.seq) {
                 Ok(false) => {
@@ -2921,7 +2982,8 @@ impl SegmentStore {
                         active: true,
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.record_stop_error(&e);
                     self.group.in_flight = Some(GroupIo::Write(write));
                     AppendStep {
                         done: self.fail_group(),
@@ -2990,7 +3052,8 @@ impl SegmentStore {
                                 active: !self.group.is_idle(),
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            self.record_stop_error(&e);
                             done.extend(self.fail_group());
                             AppendStep {
                                 done,
