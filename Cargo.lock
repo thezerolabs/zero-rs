@@ -1248,6 +1248,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "loom",
+ "zero-rs-archive",
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-cluster",
