@@ -728,7 +728,7 @@ fn served_replicated_answers_default_isolation_retry_and_stale_position_refusal(
             break;
         }
     }
-    assert_eq!(saw_balance, Some(Answer::Balance(150)));
+    assert_eq!(saw_balance, Some(Answer(150)));
 
     world.settle(SETTLE).expect("final settle");
     held(world.check());
