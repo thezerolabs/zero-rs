@@ -1489,6 +1489,7 @@ pub struct AppendStep {
 struct QueuedAppend {
     first: u64,
     header: BatchHeader,
+    marked: bool,
     units: u32,
     padded_bytes: usize,
     frame: Bytes,
@@ -2513,7 +2514,7 @@ impl SegmentStore {
             ));
         }
         let (prev_last, prev_hash) = self.expected_group_tip();
-        let (header, units, padded_bytes) =
+        let (header, marked, units, padded_bytes) =
             self.validate_group_append(first, &frame, prev_last, prev_hash)?;
         if padded_bytes > self.config.max_in_flight_bytes {
             return Err(refuse(
@@ -2532,13 +2533,14 @@ impl SegmentStore {
         self.group.queue.push_back(QueuedAppend {
             first,
             header,
+            marked,
             units,
             padded_bytes,
             frame,
         });
         self.group.pending_count += 1;
         self.group.pending_bytes = self.group.pending_bytes.saturating_add(padded_bytes);
-        self.group.enqueued_tip = Some((header.last().0, header.hash()));
+        self.group.enqueued_tip = Some((header.last().0, batch_header_hash(&header, marked)));
         Ok(())
     }
 
@@ -2773,7 +2775,7 @@ impl SegmentStore {
         }
         let (mut prev_last, mut prev_hash) = self.expected_group_tip();
         for (first, frame) in &appends {
-            let (header, _, padded_bytes) =
+            let (header, marked, _, padded_bytes) =
                 self.validate_group_append(*first, frame, prev_last, prev_hash)?;
             if padded_bytes > self.config.max_in_flight_bytes {
                 return Err(refuse(
@@ -2781,7 +2783,7 @@ impl SegmentStore {
                 ));
             }
             prev_last = Some(header.last().0);
-            prev_hash = Some(header.hash());
+            prev_hash = Some(batch_header_hash(&header, marked));
         }
         let mut iter = appends.into_iter().peekable();
         let mut out = Vec::new();
@@ -2842,14 +2844,14 @@ impl SegmentStore {
         frame: &[u8],
         prev_last: Option<u64>,
         prev_hash: Option<u64>,
-    ) -> io::Result<(BatchHeader, u32, usize)> {
+    ) -> io::Result<(BatchHeader, bool, u32, usize)> {
         if self.open || !self.park.entries.is_empty() || self.tidy.is_some() {
             return Err(refuse(
                 "grouped appends require a closed segment tail with no parked batches or active un-park",
             ));
         }
         let shape = self.disk.shape;
-        let header = decode_batch_header(frame).map_err(refuse)?;
+        let (header, marked) = decode_replica_batch_header(frame).map_err(refuse)?;
         let ends = first.checked_add(u64::from(header.count)).is_some();
         if header.first.0 != first || first == 0 || !ends || frame.len() != header.len() {
             return Err(refuse("an append whose frame is not the batch it names"));
@@ -2869,7 +2871,7 @@ impl SegmentStore {
         let padded_bytes = (units as usize)
             .checked_mul(shape.unit())
             .ok_or_else(|| refuse("append frame size overflows memory"))?;
-        Ok((header, units, padded_bytes))
+        Ok((header, marked, units, padded_bytes))
     }
 
     /// Pops contiguous queued batches fitting starting at unit `at` in a
@@ -2944,12 +2946,13 @@ impl SegmentStore {
         let mut batches = Vec::with_capacity(taken.len());
         let mut padded_bytes = 0usize;
         for q in taken {
-            encode_replica_frame(&mut bytes, layout, &q.frame).map_err(refuse)?;
+            encode_replica_frame_marked(&mut bytes, layout, &q.frame).map_err(refuse)?;
             batches.push(Batch {
                 first: q.first,
                 at: frame_at,
                 units: q.units,
                 header: Some(q.header),
+                marked: q.marked,
             });
             frame_at += q.units;
             padded_bytes = padded_bytes.saturating_add(q.padded_bytes);
@@ -2970,16 +2973,25 @@ impl SegmentStore {
     fn wave_copies(wave: &Wave) -> Vec<HeaderCopy> {
         wave.batches
             .iter()
-            .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+            .filter_map(|b| {
+                b.header.map(|header| HeaderCopy {
+                    unit: b.at,
+                    header,
+                    marked: b.marked,
+                })
+            })
             .collect()
     }
 
     /// Returns `(last_position, chain_hash)` of the final batch in `wave`.
     fn wave_end(wave: &Wave) -> io::Result<(u64, u64)> {
-        let Some(h) = wave.batches.last().and_then(|b| b.header) else {
+        let Some(last) = wave.batches.last() else {
             return Err(io::Error::other("append wave is missing its last header"));
         };
-        Ok((h.last().0, h.hash()))
+        let Some(h) = last.header else {
+            return Err(io::Error::other("append wave is missing its last header"));
+        };
+        Ok((h.last().0, batch_header_hash(&h, last.marked)))
     }
 
     /// Issues `write` at unit `at` and records it as `in_flight` even on error
@@ -3243,11 +3255,12 @@ impl SegmentStore {
         }
         for batch in &wave.batches {
             if let Some(header) = batch.header {
+                let hash = batch_header_hash(&header, batch.marked);
                 self.last = Some(header.last().0);
-                self.hash = Some(header.hash());
+                self.hash = Some(hash);
                 self.held.push(Held::Durable {
                     first: batch.first,
-                    hash: header.hash(),
+                    hash,
                 });
             }
             done.push((batch.first, DiskDone::Done));
