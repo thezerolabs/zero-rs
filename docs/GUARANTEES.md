@@ -965,6 +965,40 @@ directions over loopback.
   between nodes is initiated explicitly by an operator or operator tooling;
   zero-rs never rebalances or migrates partitions automatically.
 
+## Cryptographic erasure
+
+When an application wraps its partition state with per-scope sealing and
+commits an erasure record at position `q` naming a placement key through
+`App::erases`:
+
+- **Subscriber delivery.** A subscriber receives every fact published under its
+  topic whose placement key matches the command's placement key byte for byte,
+  except facts erased by a later committed erasure record, which are skipped
+  during catch-up and view projection.
+- **Key destruction bound.** The key of a placement key is destroyed at most
+  `erase_deadline` (default 24 hours) after its erasure commits and becomes
+  durable, or sooner once every group member's reported replay low-water mark
+  passes `q`. Under replicated-memory acknowledgements, tombstoning and key
+  destruction wait until `q` reaches the durable commit point.
+- **Lagging reads before `q`.** Before an erasure position `q`, a replica that
+  skipped erased facts may differ in that placement key only; a read on a
+  replica behind an erasure may show the erased data without its last changes.
+  At `q` and every position after `q`, saved partition state (application
+  state, idempotency table, and durable timers) and placement-keyed blob pins
+  converge byte for byte.
+- **Values-only boundary.** Cryptographic erasure covers sealed values only
+  (facts, replies, and tombstoned scopes' data). Routing keys and timer keys
+  remain in plain text in logs, archives, and store keys, so layers above must
+  keep personal data out of keys. Repeated idempotent commands decided before
+  `q` under an erased placement key return `ReplyErased` to clients advertising
+  `CAP_REPLY_ERASED` and `Internal` (code 12) to earlier clients.
+- **Replica recovery behind `q`.** A live group member that falls behind an
+  erasure whose key was tombstoned or destroyed returns via peer snapshot or
+  checkpoint install at or past `q` rather than replaying across the destroyed
+  key. Offline archive restores skip erased pre-`q` facts and verify that
+  record `q` names every pending placement key, persisting pending expectations
+  in `pending_erasures.bin` beside the checkpoint with no entry-count cap.
+
 ## What is not promised
 
 - **A runtime built without `Builder::group` is one node:** a disk that is
