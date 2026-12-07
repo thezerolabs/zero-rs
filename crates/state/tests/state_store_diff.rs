@@ -121,6 +121,8 @@ enum DiffOp {
     },
 }
 
+type Entry = (Vec<u8>, Vec<u8>);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RefState {
     records: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -204,14 +206,9 @@ impl RefState {
         }
     }
 
-    fn range(
-        &self,
-        table: TableId,
-        range: KeyRange<'_>,
-        limit: usize,
-    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool) {
+    fn range(&self, table: TableId, range: KeyRange<'_>, limit: usize) -> (Vec<Entry>, bool) {
         let map = self.table_entries(table);
-        let matches: Vec<(Vec<u8>, Vec<u8>)> = if range.is_reverse() {
+        let matches: Vec<Entry> = if range.is_reverse() {
             map.into_iter()
                 .rev()
                 .filter(|(k, _)| in_bounds(k, range.start(), range.end()))
@@ -571,7 +568,6 @@ fn run_diff_seed(seed: u64) {
     let mut reference = RefStore::new();
     let mut pinned_snaps: Vec<(Arc<DiskVersion>, RefState)> = Vec::new();
     let mut last_sealed_lsn = Lsn::ZERO;
-    let mut next_lsn = 1u64;
 
     for step in 0..72u64 {
         // Generate 1..=3 mixed operations in one logical record.
@@ -613,8 +609,7 @@ fn run_diff_seed(seed: u64) {
             }
         }
 
-        let lsn = Lsn(next_lsn);
-        next_lsn += 1;
+        let lsn = Lsn(step + 1);
         write_ops_to_store(&mut store, lsn, &ops);
         reference.apply_record(lsn, ops);
         let _ = store.publish();

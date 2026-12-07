@@ -189,7 +189,9 @@ fn scan_version(version: &dyn StateVersion, table: TableId) -> BTreeMap<Vec<u8>,
     out
 }
 
-fn scan_version_rev(version: &dyn StateVersion, table: TableId) -> Vec<(Vec<u8>, Vec<u8>)> {
+type Entry = (Vec<u8>, Vec<u8>);
+
+fn scan_version_rev(version: &dyn StateVersion, table: TableId) -> Vec<Entry> {
     let mut out = Vec::new();
     let done = version
         .range(table, KeyRange::all().rev(), usize::MAX, &mut |k, v| {
@@ -394,6 +396,13 @@ fn drain_disk_store(store: &mut DiskStore) {
 // and simulated disk faults on the store's files.
 // ===========================================================================
 
+struct HeldView {
+    view: View,
+    pos: Lsn,
+    dump: TableDump,
+    files: BTreeSet<FileId>,
+}
+
 struct SingleNodeEnv {
     store: DiskStore,
     standby_core: Core<Shelf>,
@@ -484,7 +493,7 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
     let mut replies: Vec<(Lsn, u64)> = Vec::new();
     let mut answers: Vec<(Lsn, Query, Answer)> = Vec::new();
     let mut checked_views: Vec<(Lsn, TableDump)> = Vec::new();
-    let mut held_views: Vec<(View, Lsn, TableDump, BTreeSet<FileId>)> = Vec::new();
+    let mut held_views: Vec<HeldView> = Vec::new();
     let mut stats = SingleStats {
         accepted: 0,
         queries: 0,
@@ -712,29 +721,28 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
                 break;
             }
         }
-        let sync_published =
-            |store: &mut DiskStore,
-             engine: &mut Engine<Shelf, u64, ()>,
-             readers: &Readers,
-             now: Nanos,
-             latest_ver: &mut Arc<DiskVersion>,
-             latest_published_files: &mut BTreeSet<FileId>,
-             held_views: &[(View, Lsn, TableDump, BTreeSet<FileId>)]| {
-                let _ = store.publish();
-                let next_ver = store.disk_version();
-                if !Arc::ptr_eq(latest_ver, &next_ver) {
-                    *latest_ver = next_ver.clone();
-                    latest_published_files.clear();
-                    next_ver.extend_file_ids(latest_published_files);
-                    let mut pins = latest_published_files.clone();
-                    for (_, _, _, fids) in held_views {
-                        pins.extend(fids.iter().copied());
-                    }
-                    store.set_reader_pins(pins);
-                    drop(engine.take_version(next_ver.clone()));
-                    let _ = readers.publish(Arc::new(DiskSnapshot::new(next_ver)), now);
+        let sync_published = |store: &mut DiskStore,
+                              engine: &mut Engine<Shelf, u64, ()>,
+                              readers: &Readers,
+                              now: Nanos,
+                              latest_ver: &mut Arc<DiskVersion>,
+                              latest_published_files: &mut BTreeSet<FileId>,
+                              held_views: &[HeldView]| {
+            let _ = store.publish();
+            let next_ver = store.disk_version();
+            if !Arc::ptr_eq(latest_ver, &next_ver) {
+                *latest_ver = next_ver.clone();
+                latest_published_files.clear();
+                next_ver.extend_file_ids(latest_published_files);
+                let mut pins = latest_published_files.clone();
+                for h in held_views {
+                    pins.extend(h.files.iter().copied());
                 }
-            };
+                store.set_reader_pins(pins);
+                drop(engine.take_version(next_ver.clone()));
+                let _ = readers.publish(Arc::new(DiskSnapshot::new(next_ver)), now);
+            }
+        };
         sync_published(
             &mut store,
             &mut engine,
@@ -757,14 +765,23 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
             {
                 let pos = view.position();
                 checked_views.push((pos, dump.clone()));
-                held_views.push((view, pos, dump, view_files));
+                held_views.push(HeldView {
+                    view,
+                    pos,
+                    dump,
+                    files: view_files,
+                });
                 stats.views_checked += 1;
             }
         }
         // Re-read held views and assert immutable snapshots.
-        held_views.retain(|(view, pos, saved, _)| match read_view_dump(view) {
+        held_views.retain(|h| match read_view_dump(&h.view) {
             Ok(now_dump) => {
-                assert_eq!(now_dump, *saved, "seed {seed}: held view at {pos} mutated");
+                assert_eq!(
+                    now_dump, h.dump,
+                    "seed {seed}: held view at {} mutated",
+                    h.pos
+                );
                 stats.views_checked += 1;
                 true
             }
@@ -773,8 +790,8 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
         });
         {
             let mut pins = latest_published_files.clone();
-            for (_, _, _, fids) in &held_views {
-                pins.extend(fids.iter().copied());
+            for h in &held_views {
+                pins.extend(h.files.iter().copied());
             }
             store.set_reader_pins(pins);
         }
