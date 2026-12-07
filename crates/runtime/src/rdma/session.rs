@@ -4174,8 +4174,7 @@ impl<V: Verbs> Node<V> {
             generation: 0,
             qp_num: 0,
         }; 3];
-        let mut created = 0usize;
-        for lane in Lane::ALL {
+        for (created, lane) in Lane::ALL.into_iter().enumerate() {
             let idx = lane.index();
             let slot = slots[idx];
             let Ok(posting) = owner.create_pair(slot) else {
@@ -4198,7 +4197,6 @@ impl<V: Verbs> Node<V> {
                 rollback_pairs(&mut owner, &postings[..=created], now);
                 return None;
             }
-            created += 1;
         }
         Some(postings)
     }

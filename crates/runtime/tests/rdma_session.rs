@@ -1451,7 +1451,7 @@ fn a_message_over_tcp_closes_the_rdma_side_first() {
                 unknown: false,
                 delivered,
             });
-            shared1.ask.set(AskWord::FALL_BACK_ALL);
+            shared1.ask().set(AskWord::FALL_BACK_ALL);
         }),
     );
 
@@ -2250,7 +2250,7 @@ fn required_against_unable_is_no() {
     .enumerate()
     {
         let ledger = Arc::new(Mutex::new(SealLedger::default()));
-        let k = TestKeys::new(64, Arc::clone(&ledger));
+        let k: Arc<dyn RdmaKeys> = TestKeys::new(64, Arc::clone(&ledger));
         let mut h = PairHarness::with_configs(140 + idx as u64, |c0, c1| {
             c0.sealing = s0;
             c1.sealing = s1;
