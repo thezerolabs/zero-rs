@@ -455,7 +455,7 @@ impl Wanted {
     /// `out` and moves its pending partitions into the submitted set for that
     /// round.
     pub fn drain_unsubmitted(&self, out: &mut Vec<BlobRef>) {
-        self.dirty.store(false, Ordering::AcqRel);
+        self.dirty.swap(false, Ordering::AcqRel);
         let mut entries = self
             .entries
             .lock()
