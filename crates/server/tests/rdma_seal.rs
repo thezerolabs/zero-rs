@@ -191,6 +191,7 @@ impl Authority {
 fn hw_provider(fabric: &Fabric, sysfs: &TempSysfs, skip_self_test: bool) -> RdmaProvider {
     let mut cfg = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
     cfg.skip_self_test = skip_self_test;
+    cfg.guard_tcp_bias_ns = 2_000_000;
     RdmaProvider::custom(cfg)
 }
 
@@ -305,11 +306,25 @@ fn bring_up_rdma(what: &str, a: &TlsLinks, b: &TlsLinks, in_a: &Collector, in_b:
     wait_until("initial TLS proof messages delivered", || {
         in_a.len() == 1 && in_b.len() == 1
     });
-    wait_until(what, || {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
         let sa = a.stats();
         let sb = b.stats();
-        sa.rdma_peers == 1 && sb.rdma_peers == 1 && sa.rdma_switches >= 3 && sb.rdma_switches >= 3
-    });
+        if sa.rdma_peers == 1
+            && sb.rdma_peers == 1
+            && sa.rdma_switches >= 3
+            && sb.rdma_switches >= 3
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for: {what} (a={:?}, b={:?})",
+            a.rdma().peers,
+            b.rdma().peers
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     in_a.clear();
     in_b.clear();
 }
