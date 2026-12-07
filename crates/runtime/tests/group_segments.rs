@@ -496,6 +496,9 @@ fn queued_segment_appends_group_in_one_round_with_fifo_prefix_ordering() {
     assert_eq!(delta.segments.append_dir_syncs, 0, "delta={delta:?}");
     assert_eq!(delta.reader_lists, 0, "delta={delta:?}");
 
+    wait_until("backup PrepareOk reaches LSN 7", || {
+        net.prepare_oks_from(backup).last().copied().unwrap_or(0) >= 7
+    });
     let oks = net.prepare_oks_from(backup);
     assert!(
         oks.windows(2).all(|w| w[0] <= w[1]),
