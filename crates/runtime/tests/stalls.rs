@@ -1177,9 +1177,14 @@ fn a_disk_thread_left_at_shutdown_runs_only_the_operation_it_is_held_in() {
     };
 
     gate.shut();
+    let mut calls = vec![handle.command_once("k0", IdemKey(10), Command::Deposit(1))];
+    let start = Instant::now();
+    while gate.holding() == 0 {
+        assert!(start.elapsed() < PATIENCE, "the disk thread did not block");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let before = given();
-    let mut calls = Vec::new();
-    for n in 0..4u64 {
+    for n in 1..4u64 {
         let key = format!("k{n}");
         calls.push(handle.command_once(
             key.as_str(),
@@ -1187,7 +1192,7 @@ fn a_disk_thread_left_at_shutdown_runs_only_the_operation_it_is_held_in() {
             Command::Deposit(1),
         ));
         let start = Instant::now();
-        while given() <= before + n {
+        while given() < before + n {
             assert!(start.elapsed() < PATIENCE, "the replica gave no operation");
             std::thread::sleep(Duration::from_millis(1));
         }
