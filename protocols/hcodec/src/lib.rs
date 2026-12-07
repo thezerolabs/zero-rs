@@ -440,11 +440,10 @@ mod tests {
 
     fn pack_bits(bits: &[u8], pad_bit: u8, out: &mut Vec<u8>) {
         out.clear();
-        let mut chunks = bits.chunks_exact(8);
-        for chunk in &mut chunks {
+        let (chunks, rem) = bits.as_chunks::<8>();
+        for chunk in chunks {
             out.push(chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b));
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut last = rem.iter().fold(0u8, |acc, &b| (acc << 1) | b);
             for _ in rem.len()..8 {
