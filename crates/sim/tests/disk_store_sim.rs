@@ -887,7 +887,7 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
                     &Caller::key(&k),
                     Some(IdemKey(next_idem)),
                     Command::Put {
-                        item: k,
+                        item: k.clone(),
                         value: vec![0xA5; 512],
                     },
                 );
