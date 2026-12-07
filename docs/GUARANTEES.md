@@ -954,6 +954,17 @@ directions over loopback.
   `ClusterRule::Anomaly`, while malformed frames of known tags remain
   anomalies.
 
+## Placement and partitions
+
+- **The partition count is fixed when a deployment is formatted.** Partitions
+  are not split or merged, and a key's partition never changes unless the
+  application's router names another.
+- **There are no transactions across partitions.** A command touches one
+  partition, the one that owns its routing key.
+- **No partition move starts by itself on load.** Every move of a partition
+  between nodes is initiated explicitly by an operator or operator tooling;
+  zero-rs never rebalances or migrates partitions automatically.
+
 ## What is not promised
 
 - **A runtime built without `Builder::group` is one node:** a disk that is
@@ -1016,8 +1027,14 @@ directions over loopback.
   replays the whole log on the partition's thread before it serves, without
   ticking its replica meanwhile; a replay that outlasts the election timeout
   lets the others choose another primary, which does the same (D353).
+- **Splitting, merging, or changing the partition count in place.** The count
+  of partitions is fixed when a deployment is formatted; partitions are not
+  split or merged, and a key's partition never changes unless the
+  application's router names another.
 - **There are no transactions across partitions.** A command touches one
   partition, the one that owns its routing key.
+- **Automatic partition moves on load.** No partition move starts by itself;
+  every move is initiated explicitly by an operator or operator tooling.
 - **Latency figures are measurements, not promises.** They depend on the
   machine, the disk and the load. `zr-bench` measures them on yours.
 - **Going back to 0.2 after this version has opened a data directory.**
