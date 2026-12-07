@@ -5,7 +5,7 @@
 //!
 //! Environment overrides for the multi-seed chaos test:
 //! `ZR_SIM_SEED` runs one seed alone; `ZR_SIM_SEEDS` sets how many seeds run
-//! (default 6); `ZR_SIM_STEPS` sets how many steps each seed runs (default
+//! (default 8); `ZR_SIM_STEPS` sets how many steps each seed runs (default
 //! 300).
 
 #![forbid(unsafe_code)]
@@ -27,7 +27,7 @@ use zr_engine::Outcome;
 use zr_testkit::inbox::Command;
 
 const MS: Nanos = 1_000_000;
-const DEFAULT_SEEDS: u64 = 6;
+const DEFAULT_SEEDS: u64 = 8;
 const DEFAULT_STEPS: u64 = 300;
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -196,8 +196,13 @@ fn propose_until_accepted(world: &mut ClusterWorld, change: MemberChange, within
             continue;
         };
         match world.propose_change(p_node, change.clone(), DEFAULT_CHANGE_HOLD) {
-            Ok(ChangeAccepted::UnderWay | ChangeAccepted::Already) => return,
-            Err(ChangeError::NotPrimary { .. } | ChangeError::Busy | ChangeError::EntryOpen) => {
+            Ok(ChangeAccepted::UnderWay | ChangeAccepted::Done) => return,
+            Err(
+                ChangeError::NotPrimary { .. }
+                | ChangeError::AnotherInProgress
+                | ChangeError::HandedOut
+                | ChangeError::EntryOpen,
+            ) => {
                 world.advance(5 * MS);
             }
             Err(e) => panic!("unexpected propose_change error: {e:?}"),
@@ -257,6 +262,9 @@ fn replace_three_node_group_copies_blob_from_surviving_pair_to_fresh_learner_at_
     assert!(world.blob_stat_local(b1_slot, &blob2).is_none());
     world.heal_links();
 
+    // Crash b2 (C) permanently before Replace(b2 -> 3) so only {p, b1} are live!
+    world.crash(b2_slot);
+
     // Join fresh learner 3 at base == 0: it MUST start NotWhole even at base == 0!
     let rec0 = world.active_record().cloned().unwrap();
     let stint3 = world.next_stint();
@@ -269,12 +277,14 @@ fn replace_three_node_group_copies_blob_from_surviving_pair_to_fresh_learner_at_
         "fresh learner 3 must start NotWhole at base == 0"
     );
 
-    // Replace b2 with learner 3: Clause 3 must copy both B1 and B2 before handoff.
+    // Replace dead b2 with learner 3: Clause 3 must copy both B1 and B2 before
+    // handoff while b2 remains crashed.
     propose_until_accepted(
         &mut world,
         MemberChange::Replace {
-            remove: b2_node,
-            add: ClusterConfig::member_for(3, stint3),
+            old_node: b2_node,
+            old_stint: 0,
+            new: ClusterConfig::member_for(3, stint3),
         },
         2_000 * MS,
     );
@@ -282,8 +292,20 @@ fn replace_three_node_group_copies_blob_from_surviving_pair_to_fresh_learner_at_
     assert_eq!(rec1.members.len(), 3);
     assert!(rec1.members.position_of(3, stint3).is_some());
     assert!(rec1.members.position_of_node(b2_node).is_none());
+    // While dead C (b2) stayed down, both B (b1) and fresh learner D (3) MUST
+    // already hold staged B2 locally before epoch-1 adoption.
+    assert!(
+        world.blob_stat_local(b1_slot, &blob2).is_some(),
+        "surviving backup b1 must hold staged B2 before epoch 1"
+    );
+    assert!(
+        world.blob_stat_local(slot3, &blob2).is_some(),
+        "fresh learner 3 must hold staged B2 before epoch 1"
+    );
 
-    // Retire old member b2 statelessly and confirm it never serves uploads.
+    // Bring old member b2 back so it learns epoch 1, retires, and switches to
+    // stateless retired mode.
+    world.restart(b2_slot);
     let deadline = world.now() + 3_000 * MS;
     while !world.retire_stateless(b2_node, false) && world.now() < deadline {
         world.advance(5 * MS);
@@ -333,7 +355,14 @@ fn shrink_three_to_two_with_removed_member_dead_never_deadlocks_wholeness() {
     // Shrink {p, keep, dead} -> {p, keep} with dead_slot down: Clause 3
     // QuestionRound must complete without dropping `self.whole` and must copy
     // B1 from `p` to `keep_slot` before handoff!
-    propose_until_accepted(&mut world, MemberChange::Remove(dead_node), 2_000 * MS);
+    propose_until_accepted(
+        &mut world,
+        MemberChange::Remove {
+            node: dead_node,
+            stint: 0,
+        },
+        2_000 * MS,
+    );
     let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
     assert_eq!(rec1.members.len(), 2);
     assert!(rec1.members.position_of_node(dead_node).is_none());
@@ -392,7 +421,14 @@ fn single_node_grows_to_pair_and_shrinks_back_with_blobs() {
     assert_eq!(load_bytes(&mut world, slot1, blob1, 2_000 * MS), body1);
 
     // Shrink {0, 1} -> {0}.
-    propose_until_accepted(&mut world, MemberChange::Remove(1), 2_000 * MS);
+    propose_until_accepted(
+        &mut world,
+        MemberChange::Remove {
+            node: 1,
+            stint: stint1,
+        },
+        2_000 * MS,
+    );
     let rec2 = wait_epoch(&mut world, 2, 10_000 * MS);
     assert_eq!(rec2.members.len(), 1);
     assert!(rec2.members.position_of_node(0).is_some());
@@ -434,8 +470,9 @@ fn pair_replaces_member_and_four_node_group_tolerates_one_down() {
     propose_until_accepted(
         &mut world,
         MemberChange::Replace {
-            remove: 1,
-            add: ClusterConfig::member_for(2, stint2),
+            old_node: 1,
+            old_stint: 0,
+            new: ClusterConfig::member_for(2, stint2),
         },
         2_000 * MS,
     );
@@ -504,7 +541,7 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
 
     let p = wait_primary(&mut world, 2_000 * MS);
     let p_node = world.node_id(p);
-    let body0 = make_body(0x61, 4_000);
+    let body0 = make_body(0x61, 16_384);
     let blob0 = upload_ok(&mut world, p, body0.clone(), 2_000 * MS);
     commit_deliver(&mut world, b"alice", 1, blob0, 2_000 * MS);
 
@@ -516,8 +553,9 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     propose_until_accepted(
         &mut world,
         MemberChange::Replace {
-            remove: p_node,
-            add: ClusterConfig::member_for(3, stint3),
+            old_node: p_node,
+            old_stint: 0,
+            new: ClusterConfig::member_for(3, stint3),
         },
         2_000 * MS,
     );
@@ -529,12 +567,12 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     let mut answered = Vec::new();
     for k in 0..6u8 {
         if let Some(cur_p) = world.primary() {
-            let body = make_body(0x70 + k, 2_048 + usize::from(k) * 256);
+            let body = make_body(0x70 + k, 1_024 + usize::from(k) * 128);
             if let Ok(id) = world.store_blob(cur_p, body.clone()) {
                 pending.push((id, body));
             }
         }
-        world.advance(5 * MS);
+        world.advance(MS);
     }
     let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
     assert!(rec1.members.position_of_node(p_node).is_none());
@@ -545,6 +583,10 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
             answered.push((blob, body));
         }
     }
+    assert!(
+        !answered.is_empty(),
+        "at least one concurrent upload must complete during primary self-removal dual-list window"
+    );
 
     // Retire and completely wipe the former primary's partition!
     let deadline = world.now() + 3_000 * MS;
@@ -575,6 +617,10 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     let mut w_stay = ClusterWorld::served_blobs(cfg_stay, calm_blob_config());
     w_stay.set_blob_auto_stamp(false);
     let ps = wait_primary(&mut w_stay, 2_000 * MS);
+    let stay_seed_body = make_body(0x62, 16_384);
+    let stay_seed_blob = upload_ok(&mut w_stay, ps, stay_seed_body, 2_000 * MS);
+    commit_deliver(&mut w_stay, b"stay", 1, stay_seed_blob, 2_000 * MS);
+
     let rec_s0 = w_stay.active_record().cloned().unwrap();
     let stint_s3 = w_stay.next_stint();
     w_stay
@@ -588,12 +634,12 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     let mut stay_pending = Vec::new();
     for k in 0..8u8 {
         if let Some(cur_p) = w_stay.primary() {
-            let body = make_body(0x80 + k, 1_536 + usize::from(k) * 128);
+            let body = make_body(0x80 + k, 1_024 + usize::from(k) * 128);
             if let Ok(id) = w_stay.store_blob(cur_p, body.clone()) {
                 stay_pending.push((id, body));
             }
         }
-        w_stay.advance(4 * MS);
+        w_stay.advance(MS);
     }
     let rec_s1 = wait_epoch(&mut w_stay, 1, 10_000 * MS);
     assert_eq!(rec_s1.members.len(), 4);
@@ -602,7 +648,7 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
         ps,
         "stay_primary adoption keeps the same primary into epoch 1"
     );
-    let mut idem = 1u128;
+    let mut idem = 10u128;
     let mut stay_answered = Vec::new();
     for (id, body) in stay_pending {
         if let Ok(blob) = wait_upload(&mut w_stay, id, 3_000 * MS) {
@@ -611,6 +657,10 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
             stay_answered.push((blob, body));
         }
     }
+    assert!(
+        !stay_answered.is_empty(),
+        "at least one concurrent upload must complete during stay-primary adoption dual-list window"
+    );
     w_stay
         .settle_blobs(10_000 * MS)
         .expect("4-node stay settles");
@@ -624,7 +674,16 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     w_stay.check().expect("stay-primary adoption rules hold");
 }
 
-fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
+#[derive(Default)]
+struct ChaosStats {
+    uploads_answered: u64,
+    commands_committed: u64,
+    loads_succeeded: u64,
+    non_primary_refused: u64,
+    epochs_advanced: u64,
+}
+
+fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<ChaosStats, String> {
     let mut rng = Rng::new(seed ^ 0x51a0_b10b_0000_0001);
     let spares = [3u16, 4u16];
     let mut cfg = ClusterConfig::with_spares(seed, 3, &spares);
@@ -648,6 +707,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
     world.damage_blob_chunks((1, 30), BlobChunkDamage::Mixed);
 
     let all_nodes = [0u16, 1, 2, 3, 4];
+    let mut stats = ChaosStats::default();
     let mut next_idem = 1u128;
     let mut pending_uploads: Vec<(u64, Bytes, Option<u64>)> = Vec::new();
     let mut answered: Vec<(BlobRef, Bytes, Option<u64>)> = Vec::new();
@@ -666,6 +726,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         for (id, body, min_exp) in pending_uploads.drain(..) {
             match world.take_blob_stored(id) {
                 Some(Ok(blob)) => {
+                    stats.uploads_answered += 1;
                     if answered.len() < 96 {
                         answered.push((blob, body, min_exp));
                     }
@@ -681,6 +742,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         for (tok, blob, body, exp_opt) in pending_cmds.drain(..) {
             match world.take_inbox_outcome(tok) {
                 Some(Outcome::Accepted { .. }) => {
+                    stats.commands_committed += 1;
                     let guaranteed_in_time = match exp_opt {
                         None => true,
                         Some(exp) => (0..world.node_count()).all(|i| world.clock(i) <= exp),
@@ -703,6 +765,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                     if got != body {
                         return Err(format!("seed {seed}: load {blob} returned wrong bytes"));
                     }
+                    stats.loads_succeeded += 1;
                 }
                 Some(Err(r)) if r.code == RefusalCode::NotFound => {
                     return Err(format!(
@@ -753,13 +816,19 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                     .store_blob(slot, body.clone())
                     .map(|id| (id, Some(exp_floor)))
             };
-            if let Ok((id, exp_opt)) = res {
-                if is_non_primary {
-                    return Err(format!(
-                        "seed {seed}: non-primary slot {slot} accepted upload {id}"
-                    ));
+            match res {
+                Ok((id, exp_opt)) => {
+                    if is_non_primary {
+                        return Err(format!(
+                            "seed {seed}: non-primary slot {slot} accepted upload {id}"
+                        ));
+                    }
+                    pending_uploads.push((id, body, exp_opt));
                 }
-                pending_uploads.push((id, body, exp_opt));
+                Err(r) if is_non_primary && r.code == RefusalCode::NotLeader => {
+                    stats.non_primary_refused += 1;
+                }
+                Err(_) => {}
             }
         }
 
@@ -820,7 +889,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
             }
             let rec = world.active_record().cloned();
             if let Some(rec) = rec {
-                let n = active_nodes.len();
+                let n = rec.members.len();
                 let op = rng.below(4);
                 match op {
                     0 if n < 4 && !free.is_empty() => {
@@ -839,15 +908,18 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                         }
                     }
                     1 if n > 2 => {
-                        let rem = active_nodes[rng.below(n as u64) as usize];
+                        let rem = &rec.members.as_slice()[rng.below(n as u64) as usize];
                         let _ = world.propose_change(
                             p_node,
-                            MemberChange::Remove(rem),
+                            MemberChange::Remove {
+                                node: rem.node,
+                                stint: rem.stint,
+                            },
                             DEFAULT_CHANGE_HOLD,
                         );
                     }
                     2 if !free.is_empty() && n >= 2 => {
-                        let rem = active_nodes[rng.below(n as u64) as usize];
+                        let rem = rec.members.as_slice()[rng.below(n as u64) as usize].clone();
                         let cand = free[rng.below(free.len() as u64) as usize];
                         let stint = world.next_stint();
                         if let Ok(dec) = world.join_learner(cand, stint, rec) {
@@ -858,15 +930,16 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                             let _ = world.propose_change(
                                 p_node,
                                 MemberChange::Replace {
-                                    remove: rem,
-                                    add: ClusterConfig::member_for(cand, actual),
+                                    old_node: rem.node,
+                                    old_stint: rem.stint,
+                                    new: ClusterConfig::member_for(cand, actual),
                                 },
                                 DEFAULT_CHANGE_HOLD,
                             );
                         }
                     }
                     _ => {
-                        let target = active_nodes[rng.below(n as u64) as usize];
+                        let target = &rec.members.as_slice()[rng.below(n as u64) as usize];
                         addr_port = addr_port.wrapping_add(1).max(19_000);
                         if let Ok(addr) = zr_cluster::MemberAddress::new(
                             zr_cluster::AddressUse::Peer,
@@ -875,7 +948,8 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                             let _ = world.propose_change(
                                 p_node,
                                 MemberChange::NewAddress {
-                                    node: target,
+                                    node: target.node,
+                                    stint: target.stint,
                                     addresses: vec![addr],
                                 },
                                 DEFAULT_CHANGE_HOLD,
@@ -908,7 +982,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         if healthy_active.len() > quorum && rng.chance(1, 50) {
             let victim = healthy_active[rng.below(healthy_active.len() as u64) as usize];
             let is_formation = world.replica(victim).is_some_and(|r| r.stint() == 0);
-            if is_formation && n_active >= 3 && rng.chance(1, 5) {
+            if is_formation && n_active >= 3 && world.can_lose_anchor(victim) && rng.chance(1, 5) {
                 world.lose_disk(victim);
                 world.restart_after(victim, rng.range(20 * MS, 120 * MS));
             } else if rng.chance(1, 2) {
@@ -928,6 +1002,7 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
     let rec = world
         .active_record()
         .ok_or_else(|| format!("seed {seed}: missing active record"))?;
+    stats.epochs_advanced = u64::from(rec.epoch);
     for m in rec.members.iter() {
         let slot = world
             .slot(m.node)
@@ -941,25 +1016,39 @@ fn run_membership_blob_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[test]
 fn seeded_blob_membership_chaos_preserves_every_answered_in_time_blob() {
     let steps = env_u64("ZR_SIM_STEPS").unwrap_or(DEFAULT_STEPS);
     if let Some(one) = env_u64("ZR_SIM_SEED") {
-        run_membership_blob_chaos_seed(one, steps).unwrap_or_else(|e| panic!("{e}"));
+        let stats = run_membership_blob_chaos_seed(one, steps).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            stats.uploads_answered > 0 && stats.commands_committed > 0,
+            "seed {one} exercised no blob workload"
+        );
         return;
     }
     let count = env_u64("ZR_SIM_SEEDS").unwrap_or(DEFAULT_SEEDS);
     let mut failed = 0u64;
     let mut first = String::new();
+    let mut total = ChaosStats::default();
     for seed in 1..=count {
-        if let Err(err) = run_membership_blob_chaos_seed(seed, steps) {
-            if failed == 0 {
-                first = err;
+        match run_membership_blob_chaos_seed(seed, steps) {
+            Ok(s) => {
+                total.uploads_answered += s.uploads_answered;
+                total.commands_committed += s.commands_committed;
+                total.loads_succeeded += s.loads_succeeded;
+                total.non_primary_refused += s.non_primary_refused;
+                total.epochs_advanced += s.epochs_advanced;
             }
-            failed += 1;
+            Err(err) => {
+                if failed == 0 {
+                    first = err;
+                }
+                failed += 1;
+            }
         }
     }
     assert_eq!(
@@ -967,4 +1056,26 @@ fn seeded_blob_membership_chaos_preserves_every_answered_in_time_blob() {
         "{failed} of {count} seeds failed. The first of them:\n{first}\n\
          (ZR_SIM_SEED=<seed> ZR_SIM_STEPS={steps} runs a seed alone)"
     );
+    if count >= 4 && steps >= 100 {
+        assert!(
+            total.uploads_answered > 0,
+            "chaos seeds answered zero blob uploads"
+        );
+        assert!(
+            total.commands_committed > 0,
+            "chaos seeds committed zero inbox commands"
+        );
+        assert!(
+            total.loads_succeeded > 0,
+            "chaos seeds completed zero blob loads"
+        );
+        assert!(
+            total.non_primary_refused > 0,
+            "chaos seeds exercised zero non-primary upload refusals"
+        );
+        assert!(
+            total.epochs_advanced > 0,
+            "chaos seeds advanced zero membership epochs"
+        );
+    }
 }

@@ -152,6 +152,7 @@ struct AnsweredUpload {
 }
 
 struct OpenOffer {
+    epoch: u32,
     blob: BlobRef,
     required: u64,
     data: Bytes,
@@ -159,8 +160,9 @@ struct OpenOffer {
     /// with expiry covering `required` while this offer was open (kept even if
     /// a replica later loses its disk or sweeps after acknowledging).
     holders: BTreeSet<(u16, u64)>,
-    /// Active member list(s) (`current`, plus `next` while a membership change
-    /// is proposed) whose R1 quorum(s) must hold `blob` before acknowledgement.
+    /// Independent oracle copy of the active member list(s) (`current`, plus
+    /// `next` while a membership change is proposed) derived directly from
+    /// `Replica` outputs rather than `BlobCopier::members()`.
     required_members: BlobMembers,
 }
 
@@ -175,6 +177,8 @@ struct BlobHost {
     member_role: MemberRole,
     role: Role,
     loading_open_entry: bool,
+    oracle_epoch: u32,
+    oracle_members: BlobMembers,
     member: Member<Inbox, u64>,
     standby: Standby<Inbox>,
     open: OpenReader,
@@ -608,6 +612,8 @@ impl ServedBlobs {
                 return;
             }
         };
+        let oracle_epoch = replica.epoch();
+        let oracle_members = members.clone();
         let mut copier = match BlobCopier::new(bc, PARTITION, members, start) {
             Ok(c) => c,
             Err(why) => {
@@ -669,6 +675,8 @@ impl ServedBlobs {
             member_role,
             role,
             loading_open_entry,
+            oracle_epoch,
+            oracle_members,
             member,
             standby,
             open,
@@ -749,21 +757,52 @@ impl ServedBlobs {
             host.member_role = role;
             if role == MemberRole::Retired {
                 host.pins.set_active(PARTITION, false);
+                host.oracle_epoch = host.oracle_epoch.max(record.epoch);
+                host.oracle_members = host.oracle_members.without_next();
+            } else if record.epoch >= host.oracle_epoch {
+                match BlobMembers::from_members(&record.members) {
+                    Ok(single) => {
+                        if record.epoch > host.oracle_epoch {
+                            host.oracle_epoch = record.epoch;
+                            host.oracle_members = single;
+                        } else if host.role == Role::Primary
+                            && role == MemberRole::Member
+                            && let Some(next) = host.oracle_members.next()
+                        {
+                            if let Ok(joint) = BlobMembers::joint_stints(
+                                single.current().iter().copied(),
+                                next.iter().copied(),
+                            ) {
+                                host.oracle_members = joint;
+                            }
+                        } else {
+                            host.oracle_members = single;
+                        }
+                    }
+                    Err(why) => {
+                        protocol.broke(
+                            ClusterRule::Blobs,
+                            format!("replica {i}: invalid group record for oracle: {why}"),
+                        );
+                    }
+                }
             }
-            if host.stopped_err.is_none() && !host.copier.is_stopped() {
-                if let Err(why) = host
+            if host.stopped_err.is_none()
+                && !host.copier.is_stopped()
+                && let Err(why) = host
                     .copier
                     .set_group_record(now, record, role, stint, fence_view, &mut out)
-                {
-                    protocol.broke(
-                        ClusterRule::Blobs,
-                        format!("replica {i}: failed to update blob members: {why}"),
-                    );
-                } else {
-                    let members = host.copier.members().clone();
-                    for offer in host.open_offers.values_mut() {
-                        offer.required_members = members.clone();
-                    }
+            {
+                protocol.broke(
+                    ClusterRule::Blobs,
+                    format!("replica {i}: failed to update blob members: {why}"),
+                );
+            }
+            let oracle_epoch = host.oracle_epoch;
+            let oracle_members = host.oracle_members.clone();
+            for offer in host.open_offers.values_mut() {
+                if offer.epoch == oracle_epoch {
+                    offer.required_members = oracle_members.clone();
                 }
             }
         }
@@ -782,20 +821,49 @@ impl ServedBlobs {
         protocol: &mut History,
     ) {
         let mut out = Vec::new();
-        if let Some(host) = self.hosts[i].as_mut()
-            && host.stopped_err.is_none()
-            && !host.copier.is_stopped()
-        {
-            if let Err(why) = host.copier.set_proposed(now, epoch, proposed, &mut out) {
+        if let Some(host) = self.hosts[i].as_mut() {
+            if epoch == host.oracle_epoch {
+                match proposed {
+                    Some(next)
+                        if host.role == Role::Primary && host.member_role == MemberRole::Member =>
+                    {
+                        match BlobMembers::joint_stints(
+                            host.oracle_members.current().iter().copied(),
+                            next.as_slice().iter().map(|m| (m.node, m.stint)),
+                        ) {
+                            Ok(joint) => {
+                                host.oracle_members = joint;
+                            }
+                            Err(why) => {
+                                protocol.broke(
+                                    ClusterRule::Blobs,
+                                    format!(
+                                        "replica {i}: invalid proposed members for oracle: {why}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        host.oracle_members = host.oracle_members.without_next();
+                    }
+                }
+                let oracle_members = host.oracle_members.clone();
+                for offer in host.open_offers.values_mut() {
+                    if offer.epoch == epoch {
+                        offer.required_members = oracle_members.clone();
+                    }
+                }
+            }
+            if host.stopped_err.is_none()
+                && !host.copier.is_stopped()
+                && let Err(why) = host.copier.set_proposed(now, epoch, proposed, &mut out)
+            {
                 protocol.broke(
                     ClusterRule::Blobs,
                     format!("replica {i}: failed to update proposed blob members: {why}"),
                 );
-            } else {
-                let members = host.copier.members().clone();
-                for offer in host.open_offers.values_mut() {
-                    offer.required_members = members.clone();
-                }
             }
         }
         if !out.is_empty() {
@@ -820,6 +888,9 @@ impl ServedBlobs {
         if let Some(host) = self.hosts[i].as_mut() {
             host.role = role;
             host.loading_open_entry = loading_open_entry;
+            if role != Role::Primary {
+                host.oracle_members = host.oracle_members.without_next();
+            }
             if let Some((_, Some(lead))) = host.sink.as_mut() {
                 lead.set_view(if role == Role::Primary { view } else { 0 });
             }
@@ -841,6 +912,8 @@ impl ServedBlobs {
             host.member_role = MemberRole::Retired;
             host.role = Role::Backup;
             host.loading_open_entry = false;
+            host.oracle_epoch = host.oracle_epoch.max(epoch);
+            host.oracle_members = host.oracle_members.without_next();
             host.pins.set_active(PARTITION, false);
             if host.stopped_err.is_none() && !host.copier.is_stopped() {
                 host.copier.set_retired(epoch, &mut out);
@@ -870,6 +943,9 @@ impl ServedBlobs {
         if let Some(host) = self.hosts[i].as_mut() {
             host.role = role;
             host.loading_open_entry = loading_open_entry;
+            if role != Role::Primary {
+                host.oracle_members = host.oracle_members.without_next();
+            }
             if host.stopped_err.is_none() && !host.copier.is_stopped() {
                 if !self.cfg.staging {
                     let _ = host.copier.set_pin(PARTITION, commit_lsn);
@@ -1247,21 +1323,36 @@ impl ServedBlobs {
                         ops.push_back((id, op));
                     }
                     BlobOutput::Held { id, blob, expires } => {
-                        let (entry, is_valid_primary, node_id) = match self.hosts[i].as_mut() {
-                            Some(h) => (
-                                h.open_offers.remove(&id),
-                                h.role == Role::Primary && h.member_role == MemberRole::Member,
-                                h.node_id,
-                            ),
-                            None => (None, false, self.node_ids[i]),
-                        };
+                        let (entry, is_valid_primary, oracle_epoch, node_id) =
+                            match self.hosts[i].as_mut() {
+                                Some(h) => (
+                                    h.open_offers.remove(&id),
+                                    h.role == Role::Primary
+                                        && h.member_role == MemberRole::Member
+                                        && !h.loading_open_entry,
+                                    h.oracle_epoch,
+                                    h.node_id,
+                                ),
+                                None => (None, false, 0, self.node_ids[i]),
+                            };
                         if let Some(offer) = entry {
                             if !is_valid_primary {
                                 protocol.broke(
                                     ClusterRule::Blobs,
                                     format!(
-                                        "non-primary node {node_id} acknowledged upload {}",
+                                        "non-primary or open-entry-loading node {node_id} \
+                                         acknowledged upload {}",
                                         offer.blob
+                                    ),
+                                );
+                            }
+                            if offer.epoch != oracle_epoch {
+                                protocol.broke(
+                                    ClusterRule::Blobs,
+                                    format!(
+                                        "node {node_id} acknowledged upload {} from stale epoch {} \
+                                         at epoch {oracle_epoch}",
+                                        offer.blob, offer.epoch
                                     ),
                                 );
                             }
@@ -1467,9 +1558,10 @@ impl ServedBlobs {
         }
         // Refuse non-primaries and open-entry loaders via `BlobCopier::offer`
         // before writing any bytes to the local blob store.
-        if !host.copier.is_primary()
-            || host.copier.member_role() != MemberRole::Member
+        if host.role != Role::Primary
+            || host.member_role != MemberRole::Member
             || host.loading_open_entry
+            || !host.copier.is_primary()
         {
             let id = self.next_offer;
             self.next_offer += 1;
@@ -1478,9 +1570,23 @@ impl ServedBlobs {
                 hash: [0u8; 32],
                 len: data.len() as u64,
             };
-            let res = host.copier.offer(now, id, probe, [0u8; 32], 0, &mut out);
-            debug_assert!(res.is_err());
-            return Err(res.expect_err("non-primary or loading offer must be refused"));
+            match host.copier.offer(now, id, probe, [0u8; 32], 0, &mut out) {
+                Err(r) => return Err(r),
+                Ok(()) => {
+                    protocol.broke(
+                        ClusterRule::Blobs,
+                        format!(
+                            "node {} accepted upload offer while not an eligible primary \
+                             (role={:?}, member_role={:?}, loading_open_entry={})",
+                            host.node_id, host.role, host.member_role, host.loading_open_entry
+                        ),
+                    );
+                    return Err(Refusal::not_leader(
+                        None,
+                        "uploads are only accepted by the primary",
+                    ));
+                }
+            }
         }
         let expires_opt = match explicit_expiry {
             Some(exp) => exp.map(|t| Timestamp(t.0.max(1))),
@@ -1510,7 +1616,8 @@ impl ServedBlobs {
         let mut out = Vec::new();
         host.copier
             .offer(now, id, blob, stat.sha256, required, &mut out)?;
-        let required_members = host.copier.members().clone();
+        let offer_epoch = host.oracle_epoch;
+        let required_members = host.oracle_members.clone();
         let mut holders = BTreeSet::new();
         if let Some(map) = self.currently_durable.get(&blob_key(&blob)) {
             for (&peer, &held) in map {
@@ -1522,6 +1629,7 @@ impl ServedBlobs {
         host.open_offers.insert(
             id,
             OpenOffer {
+                epoch: offer_epoch,
                 blob,
                 required,
                 data,

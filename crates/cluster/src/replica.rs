@@ -5765,10 +5765,10 @@ impl Replica {
     /// Highest view number this replica has participated in or voted for in
     /// the current epoch, used to fence stale-view blob replication messages.
     pub fn fence_view(&self) -> u64 {
-        if self.adopting.is_some() {
-            self.view
-        } else {
+        if self.adopting.is_none() && self.durable_record.epoch == self.record.epoch {
             self.view.max(self.sb_durable.voted_view)
+        } else {
+            self.view
         }
     }
 
@@ -12730,6 +12730,7 @@ impl Replica {
         if can_r4 {
             // Re-expose any suffix above `id.base` for strict R4 cut-then-pair order.
             if head > id.base {
+                let was_stay_primary = self.adopting.as_ref().is_some_and(|a| a.stay_primary);
                 let _ = self.log.truncate_after(id.base);
                 self.truncate_incarnations(id.base);
                 self.truncate_queued_at(id.base);
@@ -12740,6 +12741,8 @@ impl Replica {
                 self.stop_acting_in_old_epoch(out);
                 if self.status != Status::Crossing {
                     self.note_left_normal(now);
+                }
+                if self.status != Status::Crossing || was_stay_primary {
                     self.status = Status::Crossing;
                     out.push(Output::Role {
                         epoch: self.record.epoch,
@@ -14753,5 +14756,48 @@ mod tests {
         assert_eq!(r.serving, 4);
         assert_eq!(r.non_member_serving.get(&77), Some(&1));
         assert_eq!(r.last_heard, 10);
+    }
+
+    #[test]
+    fn fence_view_resets_on_r10_entry_before_superblock_lands() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 21);
+        let sb = SuperblockState {
+            cluster_id: CLUSTER,
+            view: 5,
+            voted_view: 5,
+            ..SuperblockState::default()
+        };
+        let boot = Boot {
+            superblock: Some(sb),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        assert_eq!(r.epoch(), 0);
+        assert_eq!(r.durable_record.epoch, 0);
+        assert_eq!(r.sb_durable.voted_view, 5);
+        assert_eq!(r.fence_view(), 5);
+
+        let rec1 = GroupRecord {
+            epoch: 1,
+            q: 1,
+            hash: 0x1234,
+            first_view: 0,
+            members: Members::formation(3).expect("members"),
+        };
+        let raw1 = rec1.to_bytes();
+        out.clear();
+        r.begin_r10(100, rec1, raw1, MemberRole::Member, None, &mut out);
+
+        assert_eq!(r.epoch(), 1);
+        assert_eq!(r.durable_record.epoch, 0);
+        assert_eq!(r.sb_durable.voted_view, 5);
+        assert_eq!(
+            r.fence_view(),
+            0,
+            "old epoch sb_durable.voted_view must not leak into new epoch fence_view"
+        );
     }
 }

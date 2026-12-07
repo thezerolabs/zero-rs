@@ -1,5 +1,5 @@
 //! `fuzz_blob_message`: the peer blob-replication wire messages
-//! ([`zr_cluster::BlobMessage`] and [`zr_cluster::BlobBody`], tags 64 to 70).
+//! ([`zr_cluster::BlobMessage`] and [`zr_cluster::BlobBody`], tags 64 to 72).
 //!
 //! Arbitrary bytes are decoded. Every message fills its buffer exactly and has
 //! one canonical encoding, so what decodes must satisfy `BlobMessage::is_blob`,
@@ -110,6 +110,9 @@ pub fn run(data: &[u8]) {
             );
             assert_eq!(data.len(), BlobMessage::names_bytes(entries.len()));
         }
+        BlobBody::WholeCheck { nonce, .. } | BlobBody::WholeStatement { nonce } => {
+            assert!(*nonce != 0, "wholeness message nonce must be nonzero");
+        }
         BlobBody::Have { .. } | BlobBody::Held { .. } | BlobBody::None { .. } => {}
     }
 
@@ -133,11 +136,14 @@ fn blob_ref(fill: u8, len: u64) -> BlobRef {
     }
 }
 
-fn encode_msg(body: BlobBody) -> Vec<u8> {
+fn encode_msg_with_meta(epoch: u32, stint: u64, view: u64, body: BlobBody) -> Vec<u8> {
     let msg = BlobMessage {
         cluster_id: 0x5eed_b10b,
         partition: 3,
         from: 1,
+        epoch,
+        stint,
+        view,
         ask: 42,
         body,
     };
@@ -146,10 +152,14 @@ fn encode_msg(body: BlobBody) -> Vec<u8> {
     out
 }
 
+fn encode_msg(body: BlobBody) -> Vec<u8> {
+    encode_msg_with_meta(0, 0, 0, body)
+}
+
 /// The seeds: every valid `BlobBody` variant plus one damaged frame for each
 /// decoder rejection rule.
 pub fn seeds() -> Vec<Vec<u8>> {
-    // 0..14: valid messages covering every variant and boundary shape.
+    // 0..18: valid messages covering every variant and boundary shape.
     let valid = [
         BlobBody::Have {
             scope: 0,
@@ -239,41 +249,55 @@ pub fn seeds() -> Vec<Vec<u8>> {
                 },
             ],
         },
+        BlobBody::WholeCheck {
+            nonce: 1,
+            pin_lsn: 0,
+        },
+        BlobBody::WholeCheck {
+            nonce: u64::MAX,
+            pin_lsn: 12_345,
+        },
+        BlobBody::WholeStatement { nonce: 1 },
+        BlobBody::WholeStatement { nonce: u64::MAX },
     ];
     let mut seeds: Vec<Vec<u8>> = valid.into_iter().map(encode_msg).collect();
 
-    // 14: tag below FIRST_TAG (63).
+    // 18: valid message with non-zero epoch, stint, and view header fields.
+    seeds.push(encode_msg_with_meta(
+        7,
+        0x1234_5678_9abc_def0,
+        9,
+        BlobBody::None {
+            blob: blob_ref(8, 64),
+        },
+    ));
+
+    // 19: tag below FIRST_TAG (63).
     let mut low_tag = seeds[9].clone();
     low_tag[0] = BlobMessage::FIRST_TAG - 1;
     seeds.push(low_tag);
 
-    // 15: tag above NAMES (71).
+    // 20: tag above LAST_TAG (73).
     let mut high_tag = seeds[9].clone();
-    high_tag[0] = 71;
+    high_tag[0] = BlobMessage::LAST_TAG + 1;
     seeds.push(high_tag);
 
-    // 16: non-zero epoch in header (bytes 15..19).
-    let mut bad_epoch = seeds[9].clone();
-    bad_epoch[15] = 1;
-    seeds.push(bad_epoch);
+    // 21: WholeCheck with zero nonce.
+    seeds.push(encode_msg(BlobBody::WholeCheck {
+        nonce: 0,
+        pin_lsn: 5,
+    }));
 
-    // 17: non-zero stint in header (bytes 19..27).
-    let mut bad_stint = seeds[9].clone();
-    bad_stint[19] = 1;
-    seeds.push(bad_stint);
+    // 22: WholeStatement with zero nonce.
+    seeds.push(encode_msg(BlobBody::WholeStatement { nonce: 0 }));
 
-    // 18: non-zero view in header (bytes 27..35).
-    let mut bad_view = seeds[9].clone();
-    bad_view[27] = 1;
-    seeds.push(bad_view);
-
-    // 19: Want offset past body length.
+    // 23: Want offset past body length.
     seeds.push(encode_msg(BlobBody::Want {
         blob: blob_ref(3, 10),
         offset: 11,
     }));
 
-    // 20: Chunk extending past body length.
+    // 24: Chunk extending past body length.
     seeds.push(encode_msg(BlobBody::Chunk {
         blob: blob_ref(4, 10),
         sha256: [0; 32],
@@ -283,7 +307,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         chunk: Bytes::from_static(b"abcd"),
     }));
 
-    // 21: empty Chunk before end of body.
+    // 25: empty Chunk before end of body.
     seeds.push(encode_msg(BlobBody::Chunk {
         blob: blob_ref(4, 10),
         sha256: [0; 32],
@@ -293,56 +317,56 @@ pub fn seeds() -> Vec<Vec<u8>> {
         chunk: Bytes::new(),
     }));
 
-    // 22: Chunk length field larger than remaining bytes (offset 135..139).
+    // 26: Chunk length field larger than remaining bytes (offset 135..139).
     let mut long_chunk = seeds[7].clone();
     long_chunk[135..139].copy_from_slice(&1u32.to_le_bytes());
     seeds.push(long_chunk);
 
-    // 23: List with invalid `after` flag (2).
+    // 27: List with invalid `after` flag (2).
     let mut bad_list_flag = seeds[10].clone();
     bad_list_flag[43] = 2;
     seeds.push(bad_list_flag);
 
-    // 24: List with max == 0.
+    // 28: List with max == 0.
     seeds.push(encode_msg(BlobBody::List {
         after: None,
         max: 0,
         pins: Vec::new(),
     }));
 
-    // 25: List declaring more pins than MAX_PINS (offset 48..52 for after=None).
+    // 29: List declaring more pins than MAX_PINS (offset 48..52 for after=None).
     let mut too_many_pins = seeds[10].clone();
     too_many_pins[48..52].copy_from_slice(&(BlobMessage::MAX_PINS as u32 + 1).to_le_bytes());
     seeds.push(too_many_pins);
 
-    // 26: List declaring more pins than bytes remaining.
+    // 30: List declaring more pins than bytes remaining.
     let mut short_pins = seeds[10].clone();
     short_pins[48..52].copy_from_slice(&1u32.to_le_bytes());
     seeds.push(short_pins);
 
-    // 27: List with out-of-order partition pins.
+    // 31: List with out-of-order partition pins.
     seeds.push(encode_msg(BlobBody::List {
         after: None,
         max: 8,
         pins: vec![(3, 1), (3, 2)],
     }));
 
-    // 28: Names with invalid `end` flag (2).
+    // 32: Names with invalid `end` flag (2).
     let mut bad_names_flag = seeds[12].clone();
     bad_names_flag[44] = 2;
     seeds.push(bad_names_flag);
 
-    // 29: Names declaring more entries than MAX_NAMES (offset 45..49).
+    // 33: Names declaring more entries than MAX_NAMES (offset 45..49).
     let mut too_many_names = seeds[12].clone();
     too_many_names[45..49].copy_from_slice(&(BlobMessage::MAX_NAMES as u32 + 1).to_le_bytes());
     seeds.push(too_many_names);
 
-    // 30: Names declaring more entries than bytes remaining.
+    // 34: Names declaring more entries than bytes remaining.
     let mut short_names = seeds[12].clone();
     short_names[45..49].copy_from_slice(&1u32.to_le_bytes());
     seeds.push(short_names);
 
-    // 31: Names with out-of-order entries.
+    // 35: Names with out-of-order entries.
     seeds.push(encode_msg(BlobBody::Names {
         covers: true,
         end: true,
@@ -358,15 +382,15 @@ pub fn seeds() -> Vec<Vec<u8>> {
         ],
     }));
 
-    // 32: trailing byte after valid message.
+    // 36: trailing byte after valid message.
     let mut trailing = seeds[9].clone();
     trailing.push(0);
     seeds.push(trailing);
 
-    // 33: truncated message.
+    // 37: truncated message.
     seeds.push(seeds[9][..seeds[9].len() - 1].to_vec());
 
-    // 34: empty input.
+    // 38: empty input.
     seeds.push(Vec::new());
 
     seeds
@@ -381,14 +405,14 @@ mod tests {
     #[test]
     fn every_seed_runs_clean() {
         let corpus = seeds();
-        assert_eq!(corpus.len(), 35);
+        assert_eq!(corpus.len(), 39);
         for (i, seed) in corpus.iter().enumerate() {
             assert!(
                 seed.len() <= 65_536,
                 "seed {i} is {} bytes, above target max_len 65536",
                 seed.len()
             );
-            if i < 14 {
+            if i < 19 {
                 assert!(
                     BlobMessage::decode(&Bytes::from(seed.clone())).is_ok(),
                     "valid seed {i} failed decode"
@@ -404,71 +428,67 @@ mod tests {
         let refused = |at: usize| {
             BlobMessage::decode(&Bytes::from(corpus[at].clone())).expect_err("a damaged seed")
         };
-        assert_eq!(refused(14), DecodeError::Malformed("not a blob message"));
-        assert_eq!(refused(15), DecodeError::Malformed("not a blob message"));
-        assert_eq!(
-            refused(16),
-            DecodeError::Malformed("a blob message that names an epoch")
-        );
-        assert_eq!(
-            refused(17),
-            DecodeError::Malformed("a blob message that names a stint")
-        );
-        assert_eq!(
-            refused(18),
-            DecodeError::Malformed("a blob message that names a view")
-        );
-        assert_eq!(
-            refused(19),
-            DecodeError::Malformed("an offset past the end of its body")
-        );
-        assert_eq!(
-            refused(20),
-            DecodeError::Malformed("a chunk past the end of its body")
-        );
+        assert_eq!(refused(19), DecodeError::Malformed("not a blob message"));
+        assert_eq!(refused(20), DecodeError::Malformed("not a blob message"));
         assert_eq!(
             refused(21),
-            DecodeError::Malformed("an empty chunk before the end of its body")
+            DecodeError::Malformed("a wholeness check with a zero nonce")
         );
         assert_eq!(
             refused(22),
-            DecodeError::Malformed("chunk longer than the message")
+            DecodeError::Malformed("a wholeness statement with a zero nonce")
         );
         assert_eq!(
             refused(23),
-            DecodeError::Malformed("a flag is neither 0 nor 1")
+            DecodeError::Malformed("an offset past the end of its body")
         );
         assert_eq!(
             refused(24),
-            DecodeError::Malformed("a list that asks for no names")
+            DecodeError::Malformed("a chunk past the end of its body")
         );
         assert_eq!(
             refused(25),
-            DecodeError::Malformed("more positions than a list may carry")
+            DecodeError::Malformed("an empty chunk before the end of its body")
         );
         assert_eq!(
             refused(26),
-            DecodeError::Malformed("more positions than bytes")
+            DecodeError::Malformed("chunk longer than the message")
         );
         assert_eq!(
             refused(27),
-            DecodeError::Malformed("positions out of order")
-        );
-        assert_eq!(
-            refused(28),
             DecodeError::Malformed("a flag is neither 0 nor 1")
         );
         assert_eq!(
-            refused(29),
-            DecodeError::Malformed("more names than a page may carry")
+            refused(28),
+            DecodeError::Malformed("a list that asks for no names")
         );
-        assert_eq!(refused(30), DecodeError::Malformed("more names than bytes"));
-        assert_eq!(refused(31), DecodeError::Malformed("names out of order"));
+        assert_eq!(
+            refused(29),
+            DecodeError::Malformed("more positions than a list may carry")
+        );
+        assert_eq!(
+            refused(30),
+            DecodeError::Malformed("more positions than bytes")
+        );
+        assert_eq!(
+            refused(31),
+            DecodeError::Malformed("positions out of order")
+        );
         assert_eq!(
             refused(32),
+            DecodeError::Malformed("a flag is neither 0 nor 1")
+        );
+        assert_eq!(
+            refused(33),
+            DecodeError::Malformed("more names than a page may carry")
+        );
+        assert_eq!(refused(34), DecodeError::Malformed("more names than bytes"));
+        assert_eq!(refused(35), DecodeError::Malformed("names out of order"));
+        assert_eq!(
+            refused(36),
             DecodeError::Malformed("bytes after the message")
         );
-        assert_eq!(refused(33), DecodeError::Malformed("message cut short"));
-        assert_eq!(refused(34), DecodeError::Malformed("message cut short"));
+        assert_eq!(refused(37), DecodeError::Malformed("message cut short"));
+        assert_eq!(refused(38), DecodeError::Malformed("message cut short"));
     }
 }

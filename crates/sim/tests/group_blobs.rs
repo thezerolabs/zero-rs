@@ -6,6 +6,8 @@
 //! (default 20); `ZR_SIM_STEPS` sets how many steps each seed runs (default
 //! 400).
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

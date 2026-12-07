@@ -7,14 +7,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zero_rs_cluster::{
     AddressUse, AreaMark, BlobBody, BlobConfig, BlobCopier, BlobDone, BlobMembers, BlobMessage,
     BlobName, BlobOp, BlobOutput, BlobRead, BlobStart, BlobStat, BlobWholeQuestion, Body, Boot,
-    ChangeAccepted, Config, DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, GroupArea, GroupRecord, Member,
-    MemberAddress, MemberChange, MemberRole, Members, Message, Output, Replica, Role,
-    retired_blob_notice,
+    ChangeAccepted, Config, DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, Found, GroupArea, GroupRecord,
+    Member, MemberAddress, MemberChange, MemberRole, Members, Message, Output, Replica, Role,
+    decode_replica_batch_header, retired_blob_notice,
 };
 use zr_base::crc32c;
 use zr_core::record::put_group_record;
@@ -84,35 +85,41 @@ fn copier_cfg(replica: u16, seed: u64) -> BlobConfig {
     cfg
 }
 
-/// Minimal in-memory blob store keyed by `BlobRef` for deterministic copier
+/// Minimal in-memory blob store keyed by `(hash, len)` for deterministic copier
 /// unit tests.
 #[derive(Default)]
 struct MemBlobStore {
-    blobs: BTreeMap<BlobRef, (Bytes, [u8; 32], u64)>,
+    blobs: BTreeMap<([u8; 32], u64), (Bytes, [u8; 32], u64)>,
     next_write: u64,
-    writes: BTreeMap<BlobWriteId, Vec<u8>>,
+    writes: BTreeMap<u64, Vec<u8>>,
 }
 
 impl MemBlobStore {
+    fn key(blob: &BlobRef) -> ([u8; 32], u64) {
+        (blob.hash, blob.len)
+    }
+
     fn put(&mut self, blob: BlobRef, sha256: [u8; 32], data: &[u8], expires: u64) {
-        self.blobs
-            .insert(blob, (Bytes::copy_from_slice(data), sha256, expires));
+        self.blobs.insert(
+            Self::key(&blob),
+            (Bytes::copy_from_slice(data), sha256, expires),
+        );
     }
 
     fn contains(&self, blob: &BlobRef) -> bool {
-        self.blobs.contains_key(blob)
+        self.blobs.contains_key(&Self::key(blob))
     }
 
     fn exec(&mut self, op: BlobOp) -> BlobDone {
         match op {
-            BlobOp::Stat { blob } => match self.blobs.get(&blob) {
+            BlobOp::Stat { blob } => match self.blobs.get(&Self::key(&blob)) {
                 Some((_, sha256, expires)) => BlobDone::Stat(Some(BlobStat {
                     sha256: *sha256,
                     expires: *expires,
                 })),
                 None => BlobDone::Stat(None),
             },
-            BlobOp::ReadRaw { blob, offset, len } => match self.blobs.get(&blob) {
+            BlobOp::ReadRaw { blob, offset, len } => match self.blobs.get(&Self::key(&blob)) {
                 Some((data, sha256, expires)) => {
                     let start = (offset as usize).min(data.len());
                     let end = start.saturating_add(len).min(data.len());
@@ -129,11 +136,11 @@ impl MemBlobStore {
             BlobOp::Begin => {
                 self.next_write += 1;
                 let id = BlobWriteId(self.next_write);
-                self.writes.insert(id, Vec::new());
+                self.writes.insert(id.0, Vec::new());
                 BlobDone::Begun(id)
             }
             BlobOp::Write { id, data } => {
-                if let Some(buf) = self.writes.get_mut(&id) {
+                if let Some(buf) = self.writes.get_mut(&id.0) {
                     buf.extend_from_slice(&data);
                     BlobDone::Done
                 } else {
@@ -146,15 +153,16 @@ impl MemBlobStore {
                 sha256,
                 expires,
             } => {
-                let Some(buf) = self.writes.remove(&id) else {
+                let Some(buf) = self.writes.remove(&id.0) else {
                     return BlobDone::Failed;
                 };
                 if buf.len() as u64 != blob.len {
                     return BlobDone::Mismatch;
                 }
+                let k = Self::key(&blob);
                 let eff = self
                     .blobs
-                    .get(&blob)
+                    .get(&k)
                     .map(|(_, _, old)| {
                         if *old == 0 || expires == 0 {
                             0
@@ -163,19 +171,19 @@ impl MemBlobStore {
                         }
                     })
                     .unwrap_or(expires);
-                self.blobs.insert(blob, (Bytes::from(buf), sha256, eff));
+                self.blobs.insert(k, (Bytes::from(buf), sha256, eff));
                 BlobDone::Finished { expires: eff }
             }
             BlobOp::Abort { id } => {
-                self.writes.remove(&id);
+                self.writes.remove(&id.0);
                 BlobDone::Done
             }
             BlobOp::Names { after, max } => {
                 let mut entries = Vec::new();
                 let mut more = false;
-                for (&blob, &(_, _, expires)) in &self.blobs {
+                for (&(hash, len), &(_, _, expires)) in &self.blobs {
                     if let Some(prev) = after
-                        && (blob.hash, blob.len) <= (prev.hash, prev.len)
+                        && (hash, len) <= (prev.hash, prev.len)
                     {
                         continue;
                     }
@@ -183,7 +191,10 @@ impl MemBlobStore {
                         more = true;
                         break;
                     }
-                    entries.push(BlobName { blob, expires });
+                    entries.push(BlobName {
+                        blob: BlobRef { hash, len },
+                        expires,
+                    });
                 }
                 BlobDone::Names {
                     entries,
@@ -199,6 +210,8 @@ impl MemBlobStore {
 struct MiniNode {
     replica: Replica,
     batches: BTreeMap<u64, Bytes>,
+    superblock: Option<SuperblockState>,
+    area: Option<Arc<[u8]>>,
     pending_disk: VecDeque<DiskOp>,
     hold_disk: bool,
     proposed_log: Vec<(u32, Option<Members>)>,
@@ -257,6 +270,8 @@ impl MiniNet {
                 MiniNode {
                     replica,
                     batches: BTreeMap::new(),
+                    superblock: Some(sb),
+                    area: None,
                     pending_disk: VecDeque::new(),
                     hold_disk: false,
                     proposed_log: Vec::new(),
@@ -268,6 +283,19 @@ impl MiniNet {
             net.apply(id, out);
         }
         net.drain_all();
+        // Run two heartbeat intervals so backups echo PrepareOk and populate
+        // `peer_heard` on the primary (satisfying catch-up Clause 2).
+        for _ in 0..2 {
+            net.now += 10 * MS;
+            let now = net.now;
+            let ids: Vec<u16> = net.nodes.keys().copied().collect();
+            for id in ids {
+                let mut out = Vec::new();
+                net.nodes.get_mut(&id).unwrap().replica.tick(now, &mut out);
+                net.apply(id, out);
+            }
+            net.drain_all();
+        }
         net
     }
 
@@ -351,7 +379,15 @@ impl MiniNet {
                     n.batches.retain(|&f, _| f > upto);
                     DiskDone::Done
                 }
-                DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _) => DiskDone::Done,
+                DiskOp::Superblock(sb) => {
+                    n.superblock = Some(sb);
+                    DiskDone::Done
+                }
+                DiskOp::SuperblockWithArea(sb, area) => {
+                    n.superblock = Some(sb);
+                    n.area = Some(area);
+                    DiskDone::Done
+                }
                 DiskOp::Read { first } => DiskDone::Read(n.batches.get(&first).cloned()),
                 _ => DiskDone::Done,
             }
@@ -401,6 +437,44 @@ impl MiniNet {
             .iter()
             .find(|(&id, n)| !self.down.contains(&id) && n.replica.role() == Role::Primary)
             .map(|(&id, _)| id)
+    }
+
+    fn restart_from_disk(&mut self, id: u16) {
+        let old = self.nodes.get(&id).expect("known node");
+        let batches: Vec<Found> = old
+            .batches
+            .iter()
+            .map(|(&first, frame)| {
+                let (header, marked) = match decode_replica_batch_header(frame) {
+                    Ok((h, m)) => (Some(h), m),
+                    Err(_) => (None, false),
+                };
+                Found {
+                    first,
+                    header,
+                    intact: header.is_some(),
+                    marked,
+                }
+            })
+            .collect();
+        let boot = Boot {
+            superblock: old.superblock,
+            area: old.area.clone(),
+            batches,
+            repairs: true,
+        };
+        let cfg = old.replica.config().clone();
+        let mut out = Vec::new();
+        let replica = Replica::new(cfg, boot, self.now, &mut out).expect("replica restarts");
+        let n = self.nodes.get_mut(&id).unwrap();
+        n.replica = replica;
+        n.pending_disk.clear();
+        n.proposed_log.clear();
+        n.members_log.clear();
+        n.roles_log.clear();
+        n.hand_outs.clear();
+        self.down.remove(&id);
+        self.apply(id, out);
     }
 }
 
@@ -526,7 +600,7 @@ fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
     assert_eq!(
         net.nodes.get_mut(&0).unwrap().replica.change(
             net.now,
-            MemberChange::Remove(2),
+            MemberChange::Remove { node: 2, stint: 0 },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
@@ -549,8 +623,9 @@ fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
     net.drain_all();
     // Node 0 wrote the marked entry at LSN 1 and sent Prepare to node 1; node 1
     // has the marked batch queued in `pending_disk`. Flush ONLY node 1's Append
-    // so node 1 has the uncommitted marked entry durably on disk, then drop its
-    // PrepareOk and crash node 0.
+    // so node 1 has the uncommitted marked entry durably on disk, drop its
+    // PrepareOk, crash node 0, and restart node 1 from disk (empty RAM cache)
+    // so electing node 1 in view 1 must issue `DiskOp::Read(1)`.
     assert!(net.nodes[&0].replica.head().0 >= 1);
     assert_eq!(net.nodes[&0].replica.commit().0, 0);
     net.nodes.get_mut(&1).unwrap().hold_disk = false;
@@ -559,8 +634,10 @@ fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
     assert!(net.nodes[&1].batches.contains_key(&1));
     assert_eq!(net.nodes[&1].replica.commit().0, 0);
 
-    // Crash node 0, bring node 2 back, and elect node 1 in view 1.
+    // Crash node 0, restart node 1 from disk (clears RAM cache), bring node 2 back,
+    // and elect node 1 in view 1.
     net.down.insert(0);
+    net.restart_from_disk(1);
     net.down.remove(&2);
     // Drive view change until node 1 enters view 1 and queues Read(1) to load
     // the inherited open entry. Hold disk on node 1 once it becomes Primary!
@@ -724,6 +801,30 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
             .any(|o| matches!(o, BlobOutput::Held { id: 7, .. })),
         "live primary completes eligible offer on next tick after drop_change, got {out:?}"
     );
+
+    // Calling `set_members` with a member set excluding self clears `is_primary`
+    // and cancels open offers with `NotLeader`.
+    out.clear();
+    live.offer(50, 8, blob, sha, 0, &mut out).unwrap();
+    let _ = exec_all_store_ops(&mut live, &mut store, 50, out);
+    assert_eq!(live.open_offers(), 1);
+    out.clear();
+    live.set_members(
+        60,
+        BlobMembers::single_stints(vec![(1, 0), (2, 0), (3, 10)]).unwrap(),
+        &mut out,
+    )
+    .unwrap();
+    assert!(!live.is_primary());
+    assert_eq!(live.member_role(), MemberRole::Learner);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::TimedOut { id: 8, refusal, .. } if refusal.code == RefusalCode::NotLeader
+        )),
+        "set_members dropping self from current must cancel open offers with NotLeader, got {out:?}"
+    );
+    assert_eq!(live.open_offers(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -982,7 +1083,7 @@ fn race_a_view_fencing_blocks_stale_primary_have_and_outdated_list_for_three_and
                 message: BlobMessage {
                     body: BlobBody::Names {
                         covers: false,
-                        end: true,
+                        end: false,
                         ..
                     },
                     ..
@@ -1007,7 +1108,7 @@ fn race_b_stay_primary_adoption_keeps_proposed_active_until_epoch_advances() {
     assert_eq!(
         net.nodes.get_mut(&0).unwrap().replica.change(
             net.now,
-            MemberChange::Remove(2),
+            MemberChange::Remove { node: 2, stint: 0 },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
@@ -1372,7 +1473,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     assert_eq!(
         net.nodes.get_mut(&0).unwrap().replica.change(
             net.now,
-            MemberChange::Remove(2),
+            MemberChange::Remove { node: 2, stint: 0 },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
@@ -1398,7 +1499,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     assert_eq!(
         net.nodes.get_mut(&0).unwrap().replica.change(
             net.now,
-            MemberChange::Remove(2),
+            MemberChange::Remove { node: 2, stint: 0 },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
@@ -1445,15 +1546,15 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     let mut out = Vec::new();
     net.nodes.get_mut(&0).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: PARTITION,
-            from: 1,
-            epoch: q2.epoch,
-            stint: 0,
-            view: q2.view,
-            body: Body::Recovery { nonce: 777 },
-        },
+        Message::in_epoch(
+            CLUSTER,
+            PARTITION,
+            1,
+            q2.epoch,
+            0,
+            q2.view,
+            Body::Recovery { nonce: 777 },
+        ),
         &mut out,
     );
     net.apply(0, out);
@@ -1489,6 +1590,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
             net2.now,
             MemberChange::NewAddress {
                 node: 1,
+                stint: 0,
                 addresses: vec![peer_addr(1, 9100)],
             },
             DEFAULT_CHANGE_HOLD,
@@ -1543,15 +1645,15 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     let mut out = Vec::new();
     net3.nodes.get_mut(&0).unwrap().replica.receive(
         net3.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: PARTITION,
-            from: 3,
-            epoch: ql.epoch,
-            stint: 88,
-            view: ql.view,
-            body: Body::Recovery { nonce: 999 },
-        },
+        Message::in_epoch(
+            CLUSTER,
+            PARTITION,
+            3,
+            ql.epoch,
+            88,
+            ql.view,
+            Body::Recovery { nonce: 999 },
+        ),
         &mut out,
     );
     net3.apply(0, out);

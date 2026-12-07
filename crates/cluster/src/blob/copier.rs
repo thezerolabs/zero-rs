@@ -589,14 +589,15 @@ pub enum BlobOutput {
         /// Effective local expiry (`0` = kept permanently).
         expires: u64,
     },
-    /// An upload passed to [`BlobCopier::offer`] could not reach quorum within
-    /// `offer_timeout` (or was not locally durable on confirmation).
+    /// An upload passed to [`BlobCopier::offer`] did not reach quorum (timed
+    /// out, failed local confirmation, or was cancelled on step-down or epoch
+    /// advance).
     TimedOut {
         /// Caller offer identifier.
         id: u64,
-        /// Blob reference that timed out.
+        /// Blob reference that did not complete.
         blob: BlobRef,
-        /// Refusal reason (`RefusalCode::Overloaded`).
+        /// Refusal reason (`RefusalCode::Overloaded` or `RefusalCode::NotLeader`).
         refusal: Refusal,
     },
     /// A blob requested via [`BlobCopier::want`] is now durable locally and
@@ -607,8 +608,8 @@ pub enum BlobOutput {
         /// Effective local expiry (`0` = kept permanently).
         expires: u64,
     },
-    /// A blob requested via [`BlobCopier::want`] is absent on `f + 1` whole
-    /// replicas in every active member set.
+    /// A blob requested via [`BlobCopier::want`] is absent on `w(n) = n - q(n) + 1`
+    /// whole members of the `current` member list.
     Absent {
         /// Missing blob reference.
         blob: BlobRef,
@@ -2160,6 +2161,18 @@ impl BlobCopier {
                 MemberRole::Learner
             };
         }
+        if self.member_role != MemberRole::Member && self.is_primary {
+            self.is_primary = false;
+            self.cancel_all_offers(self.not_leader(), out);
+            self.active_question = None;
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+            {
+                self.clear_question_round(out);
+            }
+        }
         self.apply_members_update(now, members, out);
         Ok(())
     }
@@ -3441,6 +3454,10 @@ impl BlobCopier {
             self.counters.dropped_messages += 1;
             return;
         }
+        // Under the crash-stop peer model, only the current view's primary
+        // issues `WholeCheck` messages (with strictly monotonic nonces per
+        // `(epoch, view)`), so keying monotonicity by `(msg_view, nonce)`
+        // safely fences older rounds without risking peer-spoofed jumps.
         let key = (msg_view, nonce);
         if key < self.highest_question {
             self.counters.dropped_messages += 1;
