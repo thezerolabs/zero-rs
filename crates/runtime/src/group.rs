@@ -54,7 +54,7 @@
 //! (DX22016).
 
 use std::any::Any;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -71,8 +71,12 @@ use zr_cluster::{
     Config as ReplicaConfig, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp,
     FoundIncarnation, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
     Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, MemoryAcks,
-    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadPoint, Replica, Role, Versions,
-    check_join, retired_notice, valid_address,
+    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadPoint, Replica, Role,
+    TransferStatus, Versions, check_join, retired_notice, valid_address,
+};
+use zr_core::placement::{
+    Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeEntry,
+    Table as PlacementTable, USE_ADMIN, USE_CLIENT, USE_PEER,
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
@@ -99,7 +103,7 @@ use zr_wal::{
 use crate::admin::{
     ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue, ExpectedChange,
     ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError, NewGroupResult,
-    PartitionMembers, PartitionSlotState, PublishedNode, run_worker,
+    PartitionMembers, PartitionSlotState, PublishedNode, RebuildViewResult, run_worker,
 };
 use crate::archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
@@ -109,6 +113,9 @@ use crate::blob::{
     self, BlobControlEvent, BlobShared, GroupBlobs, GroupBlobsInit, PartitionBlobCounters,
     PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport,
 };
+use crate::gossip::{
+    GossipConfig, GossipOutbound, GossipStats, PlacementGossip, PlacementSnapshot,
+};
 use crate::transfer::{DiskTransferHub, PartitionTransferHandle};
 
 use crate::catchup::deliver as deliver_item;
@@ -116,7 +123,8 @@ use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::error::RuntimeError;
 use crate::follow::{
-    self, FollowerInbox, FollowerLagTable, GroupPinCap, OpenedViewsStart, PartFollowers, open_view,
+    self, FollowerInbox, FollowerLagTable, GroupPinCap, OpenedViewsStart, PartFollowers,
+    RebuildableViewCell, SharedProjection, ViewMeta, ViewSeed, open_view,
 };
 use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
@@ -124,7 +132,7 @@ use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesSha
 use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
 use crate::request::{Request, Stamped, Token};
 use crate::runtime::{
-    MakeSink, MakeView, Notes, Runtime, check_sink_caps, check_sink_modes, note, open_sink,
+    MakeSink, MakeView, Notes, Runtime, View, check_sink_caps, check_sink_modes, note, open_sink,
     touch_local,
 };
 use crate::shared::{
@@ -268,6 +276,8 @@ pub struct GroupConfig {
     /// Optional shared per-device disk checkpoint transfer hub (`None` disables
     /// transfer hooks on group replicas).
     transfer_hub: Option<Arc<DiskTransferHub>>,
+    /// Timing and framing settings for node-wide [`PlacementGossip`].
+    gossip: GossipConfig,
 }
 
 impl fmt::Debug for GroupConfig {
@@ -304,6 +314,7 @@ impl fmt::Debug for GroupConfig {
             .field("restart_quorum", &self.restart_quorum)
             .field("archive", &self.archive)
             .field("transfer_hub", &self.transfer_hub.is_some())
+            .field("gossip", &self.gossip)
             .finish()
     }
 }
@@ -380,6 +391,7 @@ impl GroupConfig {
             restart_quorum: None,
             archive: None,
             transfer_hub: None,
+            gossip: GossipConfig::default(),
         }
     }
 
@@ -636,6 +648,13 @@ impl GroupConfig {
     /// this replication group.
     pub fn with_transfer_hub(mut self, hub: Arc<DiskTransferHub>) -> Self {
         self.transfer_hub = Some(hub);
+        self
+    }
+
+    /// Configures timing and framing parameters for the node's
+    /// [`PlacementGossip`] service.
+    pub fn with_gossip_config(mut self, cfg: GossipConfig) -> Self {
+        self.gossip = cfg;
         self
     }
 
@@ -1232,6 +1251,763 @@ impl AddressBook {
             links.peer(node, addr.as_deref());
         }
     }
+
+    fn peer_addr(&self, node: u16) -> Option<String> {
+        let st = lock(&self.state);
+        if let Some(addr) = st.published.get(&node) {
+            return Some(addr.clone());
+        }
+        if node == self.me {
+            return st.configured_self_peer.clone();
+        }
+        for slot in &st.partitions {
+            if let Some(addr) = slot.active.get(&node) {
+                return Some(addr.clone());
+            }
+        }
+        None
+    }
+
+    fn known_peers(&self) -> Vec<u16> {
+        let st = lock(&self.state);
+        let mut peers = BTreeSet::new();
+        for &node in st.published.keys() {
+            if node != self.me && node != NO_NODE {
+                peers.insert(node);
+            }
+        }
+        for slot in &st.partitions {
+            for &node in slot.active.keys().chain(slot.proposed.keys()) {
+                if node != self.me && node != NO_NODE {
+                    peers.insert(node);
+                }
+            }
+        }
+        peers.into_iter().collect()
+    }
+}
+
+/// Converts a consensus [`GroupRecord`] and leader/view metadata into a valid
+/// [`PlacementEntry`] for [`PlacementGossip`], falling back to the address book
+/// or a synthetic peer tag when fixed-formation tests carry no addresses.
+fn record_to_placement_entry(
+    partition: PartitionId,
+    record: &GroupRecord,
+    view: u64,
+    leader: Option<u16>,
+    address_book: &AddressBook,
+    published_node: &PublishedNode,
+) -> Option<PlacementEntry> {
+    let own_node = published_node.node();
+    let own_addrs = published_node.own_addresses();
+    let mut members = Vec::with_capacity(record.members.len());
+    for m in record.members.iter() {
+        let mut addrs: Vec<PlacementAddress> = Vec::new();
+        let mut push_addr = |usage: u8, text: &str| {
+            if addrs.len() < 3
+                && !addrs.iter().any(|a| a.usage() == usage)
+                && let Ok(a) = PlacementAddress::new(usage, text)
+            {
+                addrs.push(a);
+            }
+        };
+        for a in &m.addresses {
+            let usage = match a.use_kind {
+                AddressUse::Peer => USE_PEER,
+                AddressUse::Client => USE_CLIENT,
+                AddressUse::Admin => USE_ADMIN,
+            };
+            push_addr(usage, &a.address);
+        }
+        if m.node == own_node {
+            for a in &own_addrs {
+                let usage = match a.use_kind {
+                    AddressUse::Peer => USE_PEER,
+                    AddressUse::Client => USE_CLIENT,
+                    AddressUse::Admin => USE_ADMIN,
+                };
+                push_addr(usage, &a.address);
+            }
+        }
+        if addrs.is_empty()
+            && let Some(peer) = address_book.peer_addr(m.node)
+        {
+            push_addr(USE_PEER, &peer);
+        }
+        if addrs.is_empty() {
+            push_addr(USE_PEER, &format!("node-{}", m.node));
+        }
+        members.push(PlacementMember::new(m.node, m.stint, addrs).ok()?);
+    }
+    let valid_leader = leader.filter(|&n| members.iter().any(|m| m.node() == n));
+    let view_opt = valid_leader.map(|_| view.min(u64::MAX - 1));
+    PlacementEntry::new(
+        partition,
+        0,
+        u64::from(record.epoch),
+        view_opt,
+        valid_leader,
+        members,
+    )
+    .ok()
+}
+
+/// Thread-safe runtime coordinator driving one node-wide [`PlacementGossip`]
+/// instance over [`PeerLinks`].
+struct GroupGossip {
+    inner: Mutex<PlacementGossip>,
+    address_book: Arc<AddressBook>,
+    published_node: Arc<PublishedNode>,
+    static_replicas: u16,
+    digest_interval: Nanos,
+    node_counter: AtomicU64,
+    next_digest_at: AtomicU64,
+}
+
+impl GroupGossip {
+    fn new(
+        me: u16,
+        cluster_id: u64,
+        partitions: u32,
+        routing_seed: RoutingSeed,
+        static_replicas: u16,
+        cfg: GossipConfig,
+        address_book: Arc<AddressBook>,
+        published_node: Arc<PublishedNode>,
+        started: Nanos,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let table = PlacementTable::new(partitions)
+            .map_err(|why| RuntimeError::Config(format!("placement table: {why}")))?;
+        let mut gossip = PlacementGossip::new(me, cluster_id, routing_seed, table, cfg)
+            .map_err(|why| RuntimeError::Config(format!("placement gossip: {why}")))?;
+        if let Ok(node_entry) = NodeEntry::new(me, 1, 0, false, true, Vec::new()) {
+            let _ = gossip.note_own_node(node_entry, false, &[]);
+        }
+        let digest_interval = cfg.table_interval_ns.max(MIN_TICK);
+        Ok(Arc::new(Self {
+            inner: Mutex::new(gossip),
+            address_book,
+            published_node,
+            static_replicas,
+            digest_interval,
+            node_counter: AtomicU64::new(0),
+            next_digest_at: AtomicU64::new(started.saturating_add(digest_interval)),
+        }))
+    }
+
+    fn known_peers_locked(&self, gossip: &PlacementGossip) -> Vec<u16> {
+        let me = gossip.node_id();
+        let mut peers = BTreeSet::new();
+        for node in self.address_book.known_peers() {
+            if node != me && node != NO_NODE {
+                peers.insert(node);
+            }
+        }
+        for node in 0..self.static_replicas {
+            if node != me && node != NO_NODE {
+                peers.insert(node);
+            }
+        }
+        for p in 0..gossip.partitions() {
+            if let Some(slot) = gossip.table().get(p) {
+                for m in slot.entry().members() {
+                    if m.node() != me && m.node() != NO_NODE {
+                        peers.insert(m.node());
+                    }
+                }
+            }
+        }
+        for slot in gossip.table().nodes() {
+            let n = slot.entry().node();
+            if n != me && n != NO_NODE {
+                peers.insert(n);
+            }
+        }
+        peers.into_iter().collect()
+    }
+
+    fn send_outbound(links: &dyn PeerLinks, outbound: Vec<GossipOutbound>) {
+        if outbound.is_empty() {
+            return;
+        }
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        links.versions(&mut versions);
+        let mut buf = Vec::new();
+        for item in outbound {
+            let version = versions
+                .get(usize::from(item.to))
+                .copied()
+                .filter(|&v| v != 0)
+                .unwrap_or_else(|| Versions::RELEASED.highest());
+            buf.clear();
+            if item.message.encode_at(version, &mut buf).is_ok() {
+                let _ = links.send(item.to, version, Bytes::copy_from_slice(&buf));
+            }
+        }
+    }
+
+    fn seed_partition(
+        &self,
+        partition: PartitionId,
+        record: &GroupRecord,
+        view: u64,
+        leader: Option<u16>,
+    ) {
+        let Some(entry) = record_to_placement_entry(
+            partition,
+            record,
+            view,
+            leader,
+            &self.address_book,
+            &self.published_node,
+        ) else {
+            return;
+        };
+        let mut gossip = lock(&self.inner);
+        let _ = gossip.note_own_partition(entry, &[]);
+    }
+
+    fn note_partition(
+        &self,
+        partition: PartitionId,
+        record: &GroupRecord,
+        view: u64,
+        leader: Option<u16>,
+        is_primary: bool,
+        links: &dyn PeerLinks,
+    ) {
+        let Some(entry) = record_to_placement_entry(
+            partition,
+            record,
+            view,
+            leader,
+            &self.address_book,
+            &self.published_node,
+        ) else {
+            return;
+        };
+        let outbound = {
+            let mut gossip = lock(&self.inner);
+            let peers = self.known_peers_locked(&gossip);
+            let mut out = match gossip.note_own_partition(entry.clone(), &peers) {
+                Ok((_, msgs)) => msgs,
+                Err(_) => Vec::new(),
+            };
+            if is_primary
+                && gossip.disagrees_with_own(&entry)
+                && let Ok((_, more)) = gossip.correct_own_partition(entry, &peers)
+            {
+                out.extend(more);
+            }
+            out
+        };
+        Self::send_outbound(links, outbound);
+    }
+
+    fn note_partition_dropped(&self, partition: PartitionId) {
+        let mut gossip = lock(&self.inner);
+        let mut held = gossip.held_partitions().clone();
+        if held.remove(&partition) {
+            gossip.set_held_partitions(held);
+        }
+    }
+
+    fn handle_inbound(&self, msg: &Message, now: Nanos, links: &dyn PeerLinks) {
+        let outbound = {
+            let mut gossip = lock(&self.inner);
+            let peers = self.known_peers_locked(&gossip);
+            gossip.handle_peer_message(msg, now, &peers).outbound
+        };
+        Self::send_outbound(links, outbound);
+    }
+
+    fn broadcast_initial(&self, links: &dyn PeerLinks) {
+        let outbound = {
+            let mut gossip = lock(&self.inner);
+            let peers = self.known_peers_locked(&gossip);
+            peers
+                .into_iter()
+                .map(|peer| gossip.on_link_up(peer))
+                .collect()
+        };
+        Self::send_outbound(links, outbound);
+    }
+
+    fn maybe_tick_digest(&self, now: Nanos, links: &dyn PeerLinks) {
+        let due = self.next_digest_at.load(Ordering::Relaxed);
+        if now < due {
+            return;
+        }
+        let next = now.saturating_add(self.digest_interval);
+        if self
+            .next_digest_at
+            .compare_exchange(due, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let counter = self.node_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let outbound = {
+            let mut gossip = lock(&self.inner);
+            let peers = self.known_peers_locked(&gossip);
+            let mut out = Vec::new();
+            if let Ok(node_entry) =
+                NodeEntry::new(gossip.node_id(), 1, counter, false, true, vec![])
+            {
+                let (_, push) = gossip.note_own_node(node_entry, true, &peers);
+                out.extend(push);
+            }
+            if let Some(digest) = gossip.next_digest_peer(&peers) {
+                out.push(digest);
+            }
+            out
+        };
+        Self::send_outbound(links, outbound);
+    }
+
+    fn snapshot(&self) -> PlacementSnapshot {
+        lock(&self.inner).placement_snapshot_basic()
+    }
+
+    fn stats(&self) -> GossipStats {
+        lock(&self.inner).stats()
+    }
+}
+
+/// Runtime-internal peer frame tag requesting a point-in-time view snapshot
+/// for online skipped-view rebuilds (`D380`). Distinct from cluster (`1..=22`)
+/// and blob (`64..=72`) tags.
+const VIEW_REQ_TAG: u8 = 96;
+/// Runtime-internal peer frame tag delivering one page of a view snapshot.
+const VIEW_REP_TAG: u8 = 97;
+/// Maximum payload bytes packed into a single view transfer page frame.
+const VIEW_TRANSFER_PAGE_BYTES: usize = 256 * 1024;
+/// Maximum entries decoded from a single view transfer page frame.
+const VIEW_TRANSFER_MAX_PAGE_ENTRIES: usize = 1_000_000;
+/// Maximum total pages accepted for a single peer view transfer.
+const VIEW_TRANSFER_MAX_PAGES: u32 = 65_536;
+/// Per-peer timeout while fetching a view snapshot over peer links.
+const VIEW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct PendingViewTransfer {
+    from_peer: u16,
+    checkpoint: Option<Lsn>,
+    total_pages: Option<u32>,
+    pages: BTreeMap<u32, Vec<(Vec<u8>, Vec<u8>)>>,
+    done: bool,
+    failed: bool,
+}
+
+/// Coordinates peer-to-peer view snapshot requests and paginated replies over
+/// [`PeerLinks`] for [`Runtime::rebuild_view`].
+struct PeerViewExchange {
+    next_req: AtomicU64,
+    pending: Mutex<HashMap<u64, PendingViewTransfer>>,
+    cv: Condvar,
+}
+
+impl PeerViewExchange {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_req: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn encode_request(
+        cluster_id: u64,
+        partition: PartitionId,
+        from: u16,
+        req_id: u64,
+        min_checkpoint: Lsn,
+        name: &str,
+    ) -> Option<Bytes> {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).ok()?;
+        let mut out = Vec::with_capacity(33 + name_bytes.len());
+        out.push(VIEW_REQ_TAG);
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        out.extend_from_slice(&partition.to_le_bytes());
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&req_id.to_le_bytes());
+        out.extend_from_slice(&min_checkpoint.0.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        Some(Bytes::from(out))
+    }
+
+    fn encode_unavailable_reply(
+        cluster_id: u64,
+        partition: PartitionId,
+        from: u16,
+        req_id: u64,
+    ) -> Bytes {
+        let mut out = Vec::with_capacity(44);
+        out.push(VIEW_REP_TAG);
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        out.extend_from_slice(&partition.to_le_bytes());
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&req_id.to_le_bytes());
+        out.push(1); // unavailable
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        Bytes::from(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_page_reply(
+        cluster_id: u64,
+        partition: PartitionId,
+        from: u16,
+        req_id: u64,
+        page_idx: u32,
+        total_pages: u32,
+        checkpoint: Lsn,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Option<Bytes> {
+        let count = u32::try_from(entries.len()).ok()?;
+        let mut out = Vec::with_capacity(44);
+        out.push(VIEW_REP_TAG);
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        out.extend_from_slice(&partition.to_le_bytes());
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&req_id.to_le_bytes());
+        out.push(0); // ok
+        out.extend_from_slice(&page_idx.to_le_bytes());
+        out.extend_from_slice(&total_pages.to_le_bytes());
+        out.extend_from_slice(&checkpoint.0.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for (k, v) in entries {
+            let k_len = u32::try_from(k.len()).ok()?;
+            let v_len = u32::try_from(v.len()).ok()?;
+            out.extend_from_slice(&k_len.to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&v_len.to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        Some(Bytes::from(out))
+    }
+
+    fn handle_request(
+        bytes: &[u8],
+        cluster_id: u64,
+        me: u16,
+        view_cells: &[(String, Vec<Arc<RebuildableViewCell>>)],
+        links: &dyn PeerLinks,
+    ) {
+        if bytes.len() < 33 || bytes[0] != VIEW_REQ_TAG {
+            return;
+        }
+        let cid = u64::from_le_bytes(match bytes[1..9].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        if cid != cluster_id {
+            return;
+        }
+        let partition = u32::from_le_bytes(match bytes[9..13].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let from = u16::from_le_bytes(match bytes[13..15].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let req_id = u64::from_le_bytes(match bytes[15..23].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let min_cp = Lsn(u64::from_le_bytes(match bytes[23..31].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        }));
+        let name_len = usize::from(u16::from_le_bytes(match bytes[31..33].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        }));
+        if bytes.len() != 33 + name_len {
+            return;
+        }
+        let Ok(name) = std::str::from_utf8(&bytes[33..33 + name_len]) else {
+            return;
+        };
+        let version = Versions::RELEASED.highest();
+        let Some(cell) = view_cells
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, parts)| parts.get(partition as usize))
+        else {
+            let _ = links.send(
+                from,
+                version,
+                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+            );
+            return;
+        };
+        let Ok(seed) = cell.snapshot_atomic() else {
+            let _ = links.send(
+                from,
+                version,
+                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+            );
+            return;
+        };
+        if seed.checkpoint < min_cp {
+            let _ = links.send(
+                from,
+                version,
+                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+            );
+            return;
+        }
+        let mut pages: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
+        let mut cur: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut cur_bytes = 0usize;
+        for (k, v) in seed.entries {
+            let entry_bytes = 8usize.saturating_add(k.len()).saturating_add(v.len());
+            if !cur.is_empty() && cur_bytes.saturating_add(entry_bytes) > VIEW_TRANSFER_PAGE_BYTES {
+                pages.push(std::mem::take(&mut cur));
+                cur_bytes = 0;
+            }
+            cur.push((k, v));
+            cur_bytes = cur_bytes.saturating_add(entry_bytes);
+        }
+        if !cur.is_empty() || pages.is_empty() {
+            pages.push(cur);
+        }
+        let Ok(total_pages) = u32::try_from(pages.len()) else {
+            let _ = links.send(
+                from,
+                version,
+                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+            );
+            return;
+        };
+        for (idx, page) in pages.iter().enumerate() {
+            if let Some(frame) = Self::encode_page_reply(
+                cluster_id,
+                partition,
+                me,
+                req_id,
+                idx as u32,
+                total_pages,
+                seed.checkpoint,
+                page,
+            ) {
+                let _ = links.send(from, version, frame);
+            }
+        }
+    }
+
+    fn handle_reply(&self, bytes: &[u8], cluster_id: u64) {
+        if bytes.len() < 44 || bytes[0] != VIEW_REP_TAG {
+            return;
+        }
+        let cid = u64::from_le_bytes(match bytes[1..9].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        if cid != cluster_id {
+            return;
+        }
+        let from = u16::from_le_bytes(match bytes[13..15].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let req_id = u64::from_le_bytes(match bytes[15..23].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let status = bytes[23];
+        let page_idx = u32::from_le_bytes(match bytes[24..28].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let total_pages = u32::from_le_bytes(match bytes[28..32].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
+        let checkpoint = Lsn(u64::from_le_bytes(match bytes[32..40].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        }));
+        let entry_count = u32::from_le_bytes(match bytes[40..44].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        }) as usize;
+
+        if status != 0 {
+            let mut pending = lock(&self.pending);
+            if let Some(slot) = pending.get_mut(&req_id)
+                && slot.from_peer == from
+            {
+                slot.failed = true;
+                self.cv.notify_all();
+            }
+            return;
+        }
+        if total_pages == 0
+            || total_pages > VIEW_TRANSFER_MAX_PAGES
+            || page_idx >= total_pages
+            || entry_count > VIEW_TRANSFER_MAX_PAGE_ENTRIES
+        {
+            return;
+        }
+        let mut cursor = 44usize;
+        let mut entries = Vec::with_capacity(entry_count.min(1024));
+        for _ in 0..entry_count {
+            let Some(k_end) = cursor.checked_add(4) else {
+                return;
+            };
+            if k_end > bytes.len() {
+                return;
+            }
+            let k_len = u32::from_le_bytes(match bytes[cursor..k_end].try_into() {
+                Ok(a) => a,
+                Err(_) => return,
+            }) as usize;
+            cursor = k_end;
+            let Some(k_data_end) = cursor.checked_add(k_len) else {
+                return;
+            };
+            if k_data_end > bytes.len() {
+                return;
+            }
+            let key = bytes[cursor..k_data_end].to_vec();
+            cursor = k_data_end;
+            let Some(v_end) = cursor.checked_add(4) else {
+                return;
+            };
+            if v_end > bytes.len() {
+                return;
+            }
+            let v_len = u32::from_le_bytes(match bytes[cursor..v_end].try_into() {
+                Ok(a) => a,
+                Err(_) => return,
+            }) as usize;
+            cursor = v_end;
+            let Some(v_data_end) = cursor.checked_add(v_len) else {
+                return;
+            };
+            if v_data_end > bytes.len() {
+                return;
+            }
+            let val = bytes[cursor..v_data_end].to_vec();
+            cursor = v_data_end;
+            entries.push((key, val));
+        }
+        if cursor != bytes.len() {
+            return;
+        }
+        let mut pending = lock(&self.pending);
+        if let Some(slot) = pending.get_mut(&req_id) {
+            if slot.from_peer != from {
+                return;
+            }
+            if let Some(prev_cp) = slot.checkpoint
+                && prev_cp != checkpoint
+            {
+                slot.failed = true;
+                self.cv.notify_all();
+                return;
+            }
+            if let Some(prev_total) = slot.total_pages
+                && prev_total != total_pages
+            {
+                slot.failed = true;
+                self.cv.notify_all();
+                return;
+            }
+            slot.checkpoint = Some(checkpoint);
+            slot.total_pages = Some(total_pages);
+            slot.pages.insert(page_idx, entries);
+            if slot.pages.len() == total_pages as usize {
+                slot.done = true;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_from_peer(
+        &self,
+        links: &dyn PeerLinks,
+        cluster_id: u64,
+        me: u16,
+        partition: PartitionId,
+        peer: u16,
+        name: &str,
+        min_checkpoint: Lsn,
+        shutdown: &AtomicBool,
+    ) -> Option<ViewSeed> {
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let frame = Self::encode_request(cluster_id, partition, me, req_id, min_checkpoint, name)?;
+        {
+            let mut pending = lock(&self.pending);
+            pending.insert(
+                req_id,
+                PendingViewTransfer {
+                    from_peer: peer,
+                    checkpoint: None,
+                    total_pages: None,
+                    pages: BTreeMap::new(),
+                    done: false,
+                    failed: false,
+                },
+            );
+        }
+        struct RemoveOnDrop<'a>(&'a PeerViewExchange, u64);
+        impl Drop for RemoveOnDrop<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.pending).remove(&self.1);
+            }
+        }
+        let _guard = RemoveOnDrop(self, req_id);
+        let version = Versions::RELEASED.highest();
+        if !links.send(peer, version, frame) {
+            return None;
+        }
+        let deadline = Instant::now() + VIEW_TRANSFER_TIMEOUT;
+        let mut pending = lock(&self.pending);
+        loop {
+            if shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
+            let Some(slot) = pending.get(&req_id) else {
+                return None;
+            };
+            if slot.failed {
+                return None;
+            }
+            if slot.done {
+                let cp = slot.checkpoint?;
+                if cp < min_checkpoint {
+                    return None;
+                }
+                let mut entries = Vec::new();
+                for page in slot.pages.values() {
+                    entries.extend(page.iter().cloned());
+                }
+                return Some(ViewSeed {
+                    checkpoint: cp,
+                    entries,
+                });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            let (guard, _) = self
+                .cv
+                .wait_timeout(pending, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            pending = guard;
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1387,6 +2163,13 @@ enum PartCmd<A: App> {
     ArchiveFlush {
         reply: std_mpsc::SyncSender<Result<Option<SegmentMeta>, MembershipError>>,
     },
+    TransferLeadership {
+        target: u16,
+        reply: std_mpsc::SyncSender<Result<TransferStatus, MembershipError>>,
+    },
+    ViewRebuildContext {
+        reply: std_mpsc::SyncSender<(Lsn, Vec<u16>)>,
+    },
 }
 
 /// Published read-only snapshot of one partition's [`PartitionArchive`], read
@@ -1468,6 +2251,7 @@ struct BootBlobMeta {
     member_role: MemberRole,
     stint: u64,
     view: u64,
+    leader: Option<u16>,
     consensus_role: Role,
     fence_view: u64,
     loading_open_entry: bool,
@@ -1483,6 +2267,7 @@ impl BootBlobMeta {
             member_role: replica.member_role(),
             stint: replica.stint(),
             view: replica.view(),
+            leader: replica.leader(),
             consensus_role: replica.role(),
             fence_view: replica.fence_view(),
             loading_open_entry: replica.is_loading_open_entry(),
@@ -3643,17 +4428,25 @@ fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogR
 }
 
 /// Takes what arrives over the links and hands it to its partition (or to the
-/// bounded peer blob inbox for blob frames).
+/// bounded peer blob inbox, placement gossip, or peer view exchange).
 struct GroupInbound<A: App> {
     shared: Arc<Shared<A>>,
     cluster_id: u64,
+    me: u16,
     /// How this replica places keys.
     told: KeyPlacement,
     /// Bounded peer blob inbox when this node replicates blobs over links.
     blobs: Option<Arc<GroupBlobs>>,
+    /// Node-wide placement gossip service receiving tags `20..=22`.
+    gossip: Arc<GroupGossip>,
+    /// Peer-to-peer view rebuild exchange handling internal tags `96` and `97`.
+    view_exchange: Arc<PeerViewExchange>,
+    /// Per-view rebuild cells indexed by registered view name and partition.
+    view_cells: Arc<Vec<(String, Vec<Arc<RebuildableViewCell>>)>>,
     /// Weak reference back to the peer links used only on the cold path when
     /// answering lower-epoch peer messages for a slot that booted retired
-    /// (without spawning a partition thread). Weak avoids a reference cycle.
+    /// (without spawning a partition thread), or replying to gossip/view frames.
+    /// Weak avoids a reference cycle.
     links: Weak<dyn PeerLinks>,
 }
 
@@ -3663,6 +4456,24 @@ const PEERS_REFUSED_KEPT: usize = 16;
 
 impl<A: App> GroupInbound<A> {
     fn push_inbound(&self, version: u16, bytes: Bytes) -> Option<u32> {
+        if let Some(&first_tag) = bytes.first() {
+            if first_tag == VIEW_REQ_TAG {
+                if let Some(links) = self.links.upgrade() {
+                    PeerViewExchange::handle_request(
+                        &bytes,
+                        self.cluster_id,
+                        self.me,
+                        &self.view_cells,
+                        &*links,
+                    );
+                }
+                return None;
+            }
+            if first_tag == VIEW_REP_TAG {
+                self.view_exchange.handle_reply(&bytes, self.cluster_id);
+                return None;
+            }
+        }
         if BlobMessage::is_blob(&bytes)
             && bytes.first().is_some_and(|&tag| tag <= blob::LAST_BLOB_TAG)
             && let Some(group_blobs) = self.blobs.as_ref()
@@ -3692,6 +4503,16 @@ impl<A: App> GroupInbound<A> {
             }
         };
         if message.cluster_id != self.cluster_id {
+            return None;
+        }
+        if matches!(
+            message.body,
+            Body::GossipPush { .. } | Body::GossipDigest { .. } | Body::GossipDiff { .. }
+        ) {
+            if let Some(links) = self.links.upgrade() {
+                self.gossip
+                    .handle_inbound(&message, self.shared.clock.now(), &*links);
+            }
             return None;
         }
         let partition = message.partition;
@@ -3901,6 +4722,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Last `(epoch, view, nonce, missing_len)` blob-wholeness question pushed
     /// to `zr-blob-copy`.
     last_blob_whole_q: Option<(u32, u64, u64, usize)>,
+    /// Node-wide placement gossip coordinator updated on role/membership changes.
+    gossip: Arc<GroupGossip>,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -3942,6 +4765,7 @@ struct PartShell<A: App, H: Hooks<A>> {
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
     transfer: Option<Arc<PartitionTransferHandle>>,
+    gossip: Arc<GroupGossip>,
 }
 
 struct ClosePartCmdsOnDrop<'a, A: App>(&'a GroupInbox<A>);
@@ -4172,6 +4996,14 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let initial_record = replica.group_record().clone();
         self.address_book
             .update_members(self.id, &initial_record, &*self.links);
+        self.gossip.note_partition(
+            self.id,
+            &initial_record,
+            replica.view(),
+            replica.leader(),
+            replica.role() == Role::Primary,
+            &*self.links,
+        );
         if let Some(pins) = &self.shared.pins {
             pins.set_active(self.id, true);
         }
@@ -4228,6 +5060,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             transfer: self.transfer,
             last_blob_role: None,
             last_blob_whole_q: None,
+            gossip: self.gossip,
         };
         part.publish_members(true);
         part
@@ -4357,9 +5190,19 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                         let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
                         continue;
                     }
+                    PartCmd::TransferLeadership { reply, .. } => {
+                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
+                        continue;
+                    }
+                    PartCmd::ViewRebuildContext { reply } => {
+                        let _ = reply.send((Lsn(1), Vec::new()));
+                        continue;
+                    }
                     PartCmd::Start(start) => return Some(*start),
                 }
             }
+            self.gossip
+                .maybe_tick_digest(self.shared.clock.now(), &*self.links);
             if self.inbox.take_peers(&mut self.peers).is_some() {
                 if let Some(area) = retired.as_ref() {
                     while let Some((_, message)) = self.peers.pop_front() {
@@ -4545,6 +5388,7 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     };
                     shell.inbox.set_retired(retired.is_some());
                     shell.address_book.clear_partition(shell.id, &*shell.links);
+                    shell.gossip.note_partition_dropped(shell.id);
                     if let Some(area) = retired.as_ref() {
                         shell.published_node.set_slot(
                             shell.id,
@@ -5062,6 +5906,39 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     let result = self.flush_archive_segment();
                     let _ = reply.send(result);
                 }
+                PartCmd::TransferLeadership { target, reply } => {
+                    let now = self.now();
+                    let result = match self.replica.transfer_leadership(target, now, &mut self.out)
+                    {
+                        Ok(status) => {
+                            self.after();
+                            Ok(status)
+                        }
+                        Err(error) => {
+                            let leader = self.replica.leader();
+                            let leader_admin = self.leader_admin_for_node(leader);
+                            Err(MembershipError::Transfer {
+                                error,
+                                leader,
+                                leader_admin,
+                            })
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
+                PartCmd::ViewRebuildContext { reply } => {
+                    let first = self.replica.base().next();
+                    let local = self.replica.config().replica;
+                    let peers: Vec<u16> = self
+                        .replica
+                        .group_record()
+                        .members
+                        .iter()
+                        .map(|m| m.node)
+                        .filter(|&node| node != local)
+                        .collect();
+                    let _ = reply.send((first, peers));
+                }
             }
         }
         None
@@ -5170,6 +6047,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             address_book: self.address_book,
             published_node: self.published_node,
             transfer: self.transfer,
+            gossip: self.gossip,
         }
     }
 
@@ -5407,6 +6285,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.address_book
                 .sweep_farewells(Instant::now(), &*self.links);
             self.tick_archive(now);
+            self.gossip.maybe_tick_digest(now, &*self.links);
             if let Some(ref xfer) = self.transfer {
                 let _ = xfer.check_pacing_time(now);
             }
@@ -5636,6 +6515,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let mut read = false;
         self.send_queue.clear();
         let mut archive_commit_moved = false;
+        let mut gossip_dirty = false;
         for output in self.out.drain(..) {
             match output {
                 Output::Send { to, mut message } => {
@@ -5718,6 +6598,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     role,
                 } => {
                     publish_force = true;
+                    gossip_dirty = true;
                     if let Some(lead) = &self.sink_lead {
                         let next = if role == Role::Primary { view } else { 0 };
                         lead.set_view(next);
@@ -5746,6 +6627,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     record,
                 } => {
                     publish_force = true;
+                    gossip_dirty = true;
                     self.last_peer_versions.fill(0);
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.address_book
@@ -5800,6 +6682,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         self.flush_sends();
         self.sync_blob_hub();
+        if gossip_dirty {
+            self.gossip.note_partition(
+                self.id,
+                self.replica.group_record(),
+                self.replica.view(),
+                self.replica.leader(),
+                self.replica.role() == Role::Primary,
+                &*self.links,
+            );
+        }
         if archive_commit_moved {
             self.poll_archive_now();
         }
@@ -6954,6 +7846,7 @@ struct GroupStartMsg<A: App> {
     sink_lead: Option<SinkLead>,
     archive: Option<Box<GroupArchiveState>>,
     transfer: Option<Arc<PartitionTransferHandle>>,
+    gossip: Arc<GroupGossip>,
 }
 
 /// Channel sender handing `Shared`, the disk queue, and table handles to a
@@ -7036,6 +7929,7 @@ struct PartBootArgs<A: App> {
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
     transfer: Option<Arc<PartitionTransferHandle>>,
+    gossip: Arc<GroupGossip>,
     first_start: StartPayload<A>,
 }
 
@@ -7069,6 +7963,7 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
                 address_book: args.address_book,
                 published_node: args.published_node,
                 transfer: args.transfer,
+                gossip: args.gossip,
             };
             match catch_unwind(AssertUnwindSafe(|| {
                 shell.prepare_part(args.first_start, args.touch_memory)
@@ -7220,6 +8115,8 @@ pub(crate) struct GroupControl<A: App> {
     slots: Vec<SlotControl<A>>,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
+    gossip: Arc<GroupGossip>,
+    view_exchange: Arc<PeerViewExchange>,
     links: Weak<dyn PeerLinks>,
     lease: Arc<Mutex<Lease>>,
     spawned_partitions: Mutex<Vec<Thread>>,
@@ -8030,6 +8927,7 @@ impl<A: App> GroupControl<A> {
                 address_book: self.address_book.clone(),
                 published_node: self.published_node.clone(),
                 transfer: self.transfers.get(partition as usize).cloned().flatten(),
+                gossip: self.gossip.clone(),
                 first_start: payload,
             };
             // Step 2: spawn the permanent partition thread to build Replica and Member.
@@ -9254,6 +10152,205 @@ impl<A: App> GroupControl<A> {
         self.transfers.get(partition as usize).cloned().flatten()
     }
 
+    pub(crate) fn placement_snapshot(&self) -> PlacementSnapshot {
+        self.gossip.snapshot()
+    }
+
+    pub(crate) fn gossip_stats(&self) -> GossipStats {
+        self.gossip.stats()
+    }
+
+    fn transfer_leadership(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        target: u16,
+    ) -> Result<TransferStatus, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::TransferLeadership {
+                target,
+                reply: reply_tx,
+            })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    fn view_rebuild_context(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<(Lsn, Vec<u16>), MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::ViewRebuildContext { reply: reply_tx })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)
+    }
+
+    fn rebuild_view(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        name: &str,
+    ) -> Result<RebuildViewResult, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let _ = self.slot_checked(partition)?;
+        if !shared.views.iter().any(|(n, _)| n == name) {
+            return Err(MembershipError::Invalid(format!(
+                "no view named {name:?} is registered on this runtime"
+            )));
+        }
+        let (first, peers) = self.view_rebuild_context(shared, partition)?;
+        let seed = if first <= Lsn(1) {
+            ViewSeed {
+                checkpoint: Lsn::ZERO,
+                entries: Vec::new(),
+            }
+        } else {
+            let min_cp = Lsn(first.0.saturating_sub(1));
+            let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
+            let mut fetched = None;
+            'outer: for _ in 0..3 {
+                for &peer in &peers {
+                    if shared.shutdown.load(Ordering::SeqCst) {
+                        return Err(MembershipError::ShuttingDown);
+                    }
+                    if let Some(seed) = self.view_exchange.fetch_from_peer(
+                        &*links,
+                        self.group.cluster_id,
+                        self.group.me,
+                        partition,
+                        peer,
+                        name,
+                        min_cp,
+                        &shared.shutdown,
+                    ) {
+                        fetched = Some(seed);
+                        break 'outer;
+                    }
+                }
+            }
+            fetched.ok_or_else(|| {
+                MembershipError::Failed(format!(
+                    "no healthy peer supplied view {name:?} for partition {partition} at \
+                     checkpoint >= {min_cp}"
+                ))
+            })?
+        };
+        let checkpoint =
+            self.follower_for(partition)
+                .rebuild_view(partition, name.to_string(), seed)?;
+        Ok(RebuildViewResult {
+            partition,
+            name: name.to_string(),
+            checkpoint,
+        })
+    }
+
+    fn rebuild_view_from(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        name: &str,
+        source: &View,
+    ) -> Result<RebuildViewResult, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let _ = self.slot_checked(partition)?;
+        if !shared.views.iter().any(|(n, _)| n == name) {
+            return Err(MembershipError::Invalid(format!(
+                "no view named {name:?} is registered on this runtime"
+            )));
+        }
+        let (first, _) = self.view_rebuild_context(shared, partition)?;
+        let min_cp = Lsn(first.0.saturating_sub(1));
+        let mut seed = None;
+        for _ in 0..8 {
+            let cp_before = source.checkpoint(partition).map_err(|e| {
+                MembershipError::Failed(format!("read source view checkpoint: {e}"))
+            })?;
+            let mut entries = Vec::new();
+            source
+                .scan(partition, b"", |k, v| {
+                    entries.push((k.to_vec(), v.to_vec()));
+                    true
+                })
+                .map_err(|e| MembershipError::Failed(format!("scan source view: {e}")))?;
+            let cp_after = source.checkpoint(partition).map_err(|e| {
+                MembershipError::Failed(format!("read source view checkpoint: {e}"))
+            })?;
+            if cp_before == cp_after {
+                seed = Some(ViewSeed {
+                    checkpoint: cp_before,
+                    entries,
+                });
+                break;
+            }
+        }
+        let seed = seed.ok_or_else(|| {
+            MembershipError::Busy(format!(
+                "source view {name:?} for partition {partition} moved continuously while reading"
+            ))
+        })?;
+        if seed.checkpoint < min_cp {
+            return Err(MembershipError::Invalid(format!(
+                "source view {name:?} for partition {partition} is at checkpoint {}, behind the \
+                 local log start {}",
+                seed.checkpoint, first
+            )));
+        }
+        let checkpoint =
+            self.follower_for(partition)
+                .rebuild_view(partition, name.to_string(), seed)?;
+        Ok(RebuildViewResult {
+            partition,
+            name: name.to_string(),
+            checkpoint,
+        })
+    }
+
     fn execute(
         &self,
         shared: &Arc<Shared<A>>,
@@ -9293,6 +10390,12 @@ impl<A: App> GroupControl<A> {
             AdminCommand::NewGroup { partition, members } => self
                 .new_group(shared, partition, members)
                 .map(AdminOutcome::Formed),
+            AdminCommand::TransferLeadership { partition, target } => self
+                .transfer_leadership(shared, partition, target)
+                .map(|status| AdminOutcome::TransferredLeadership { partition, status }),
+            AdminCommand::RebuildView { partition, name } => self
+                .rebuild_view(shared, partition, &name)
+                .map(AdminOutcome::RebuiltView),
         }
     }
 }
@@ -9525,6 +10628,64 @@ impl<A: App> Runtime<A> {
             .as_ref()
             .and_then(|b| b.group.as_ref())
             .map(|gb| gb.hub_counters())
+    }
+
+    /// Returns a point-in-time [`PlacementSnapshot`] of this node's live
+    /// placement gossip table, or `None` on a single-node runtime.
+    pub fn placement_snapshot(&self) -> Option<PlacementSnapshot> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .map(|control| control.placement_snapshot())
+    }
+
+    /// Returns cumulative [`GossipStats`] counters from this node's placement
+    /// gossip service, or `None` on a single-node runtime.
+    pub fn gossip_stats(&self) -> Option<GossipStats> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .map(|control| control.gossip_stats())
+    }
+
+    /// Requests a graceful leadership transfer of `partition` from this node's
+    /// active primary to voting member `target`.
+    pub fn transfer_leadership(
+        &self,
+        partition: PartitionId,
+        target: u16,
+    ) -> Result<TransferStatus, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.transfer_leadership(&self.shared, partition, target)
+    }
+
+    /// Rebuilds a skipped or out-of-service view named `name` on `partition`,
+    /// replaying from genesis when the local log still begins at position `1`
+    /// or fetching a consistent snapshot from a healthy peer over peer links
+    /// when a snapshot replaced the start of the log, then catching up to the
+    /// committed log and clearing health errors.
+    pub fn rebuild_view(
+        &self,
+        partition: PartitionId,
+        name: &str,
+    ) -> Result<RebuildViewResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.rebuild_view(&self.shared, partition, name)
+    }
+
+    /// Rebuilds view `name` on `partition` by seeding directly from an
+    /// in-process healthy `source` [`View`] handle and catching up from the
+    /// local committed log.
+    pub fn rebuild_view_from(
+        &self,
+        partition: PartitionId,
+        name: &str,
+        source: &View,
+    ) -> Result<RebuildViewResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.rebuild_view_from(&self.shared, partition, name, source)
     }
 
     /// Starts a replica in `partition` while the group runtime is running.
@@ -9893,7 +11054,25 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
         views.iter().map(|_| (String::new(), Vec::new())).collect();
+    let mut view_cells: Vec<(String, Vec<Arc<RebuildableViewCell>>)> =
+        views.iter().map(|_| (String::new(), Vec::new())).collect();
     let mut views_start = OpenedViewsStart::default();
+    let gossip = GroupGossip::new(
+        group.me,
+        group.cluster_id,
+        cfg.partitions,
+        group.routing_seed,
+        group.replicas,
+        group.gossip,
+        address_book.clone(),
+        published_node.clone(),
+        clock.now(),
+    )?;
+    let view_exchange = PeerViewExchange::new();
+    {
+        let gossip_for_admin = gossip.clone();
+        published_node.set_placement_reader(Arc::new(move || gossip_for_admin.snapshot()));
+    }
     for partition in 0..cfg.partitions {
         if !initial_active[partition as usize] {
             if let Some(ref p) = pins {
@@ -10145,6 +11324,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             sink_lead,
                             archive,
                             transfer,
+                            gossip,
                         } = start_msg;
                         if let Some(t) = shared.parts[partition as usize].tables.get() {
                             member.set_residency(t.residency());
@@ -10206,6 +11386,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             transfer,
                             last_blob_role: None,
                             last_blob_whole_q: None,
+                            gossip,
                         };
                         part.run();
                     })
@@ -10285,6 +11466,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     })),
                 )
             };
+        gossip.seed_partition(
+            partition,
+            &blob_meta.record,
+            blob_meta.view,
+            blob_meta.leader,
+        );
         let initial_archive_role = if blob_meta.consensus_role == Role::Primary {
             ArchiveRole::Primary
         } else {
@@ -10351,7 +11538,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;
             let view_name = projection.name().to_string();
-            let (store, out_of_service) = open_view(
+            let shared_proj = SharedProjection::new(projection);
+            let (store, cell, out_of_service) = open_view(
                 partition,
                 &view_name,
                 store,
@@ -10360,18 +11548,34 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 &mut part_has_pin_capable,
             )?;
             if view_stores[at].0.is_empty() {
-                view_stores[at].0 = view_name;
+                view_stores[at].0 = view_name.clone();
             }
             view_stores[at].1.push(store.clone());
+            if view_cells[at].0.is_empty() {
+                view_cells[at].0 = view_name.clone();
+            }
+            view_cells[at].1.push(cell.clone());
+            let open_for_view = open.clone();
+            let point_for_view = point.clone();
+            let meta = ViewMeta::new(
+                view_name,
+                shared_proj.clone(),
+                cell,
+                store.clone(),
+                Box::new(move || {
+                    committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
+                }),
+            );
             part.push_view(
                 Box::new(ViewFollower::new(
                     app.clone(),
                     partition,
-                    projection,
+                    Box::new(shared_proj),
                     store,
                     reader()?,
                 )),
                 out_of_service,
+                Some(meta),
             );
         }
         if part_has_pin_capable {
@@ -10681,6 +11885,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         slots: slot_controls,
         address_book: address_book.clone(),
         published_node: published_node.clone(),
+        gossip: gossip.clone(),
+        view_exchange: view_exchange.clone(),
         links: Arc::downgrade(&links),
         lease: lease.clone(),
         spawned_partitions: Mutex::new(Vec::new()),
@@ -10796,6 +12002,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     sink_lead,
                     archive,
                     transfer,
+                    gossip: gossip.clone(),
                 }) {
                     runtime.partitions.push(handle);
                 }
@@ -10861,6 +12068,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     transfer,
                     last_blob_role: None,
                     last_blob_whole_q: None,
+                    gossip: gossip.clone(),
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -10937,17 +12145,23 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         runtime.admin_thread = Some(admin_handle_thread);
     }
     address_book.sync_links(&*links);
+    let view_cells = Arc::new(view_cells);
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
+        me: group.me,
         told,
         blobs: group_blobs,
+        gossip: gossip.clone(),
+        view_exchange,
+        view_cells,
         links: Arc::downgrade(&links),
     });
     if shared.cfg.profile == Profile::Latency {
         links.set_spin(crate::config::LATENCY_LINK_SPIN);
     }
     links.start(inbound).map_err(thread)?;
+    gossip.broadcast_initial(&*links);
     Ok(runtime)
 }
 

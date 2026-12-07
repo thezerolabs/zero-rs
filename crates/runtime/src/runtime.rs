@@ -880,7 +880,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
                 let view_name = projection.name().to_string();
-                let (store, out_of_service) = open_view(
+                let (store, _cell, out_of_service) = open_view(
                     partition,
                     &view_name,
                     store,
@@ -901,6 +901,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                         reader()?,
                     )),
                     out_of_service,
+                    None,
                 );
             }
             if part_has_pin_capable {

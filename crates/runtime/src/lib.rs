@@ -192,7 +192,7 @@ pub use admin::{
     ActiveMembers, AdminCommand, AdminCommandStatus, AdminHandle, AdminNodeSnapshot, AdminOutcome,
     AdminQueueError, ExpectedChange, ForgetResult, JoinResult, KEPT_ADMIN_OUTCOMES, LearnerMove,
     LearnerMoveInfo, MAX_ADMIN_QUEUE, MembershipError, NewGroupResult, NodePartitionRole,
-    PartitionMembers, PartitionSlotState,
+    PartitionMembers, PartitionSlotState, RebuildViewResult,
 };
 pub use archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
@@ -255,7 +255,8 @@ pub use zr_cluster::{
     DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, GroupArea, GroupRecord, HealingMark,
     IncarnationCause, IncarnationChange, JoinError, MAX_CHANGE_HOLD, Member, MemberAddress,
     MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryQuorum, MemoryStats, NO_NODE,
-    NotConverging, OnLoss, OpenEntryInfo, PendingChangeInfo, QueryMode, Role, quorum,
+    NotConverging, OnLoss, OpenEntryInfo, PendingChangeInfo, QueryMode, Role, TransferError,
+    TransferStatus, plan_drain_transfers, plan_leader_transfers, quorum,
 };
 pub use zr_core::{Promise, SinkEvent, SinkMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};

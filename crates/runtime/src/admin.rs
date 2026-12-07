@@ -13,13 +13,15 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use zr_cluster::{
     AddressUse, ChangeAccepted, ChangeError, GroupRecord, JoinError, MemberAddress, MemberChange,
-    MemberRole, Members, MembersInfo, NO_NODE, Role,
+    MemberRole, Members, MembersInfo, NO_NODE, Role, TransferError, TransferStatus,
 };
-use zr_core::{Nanos, PartitionId};
+use zr_core::{Lsn, Nanos, PartitionId};
+
+use crate::gossip::PlacementSnapshot;
 
 /// Maximum number of membership administration commands allowed to wait in the
 /// runtime admin queue at once before further submissions are refused as full.
@@ -309,6 +311,17 @@ pub struct NewGroupResult {
     pub already_formed: bool,
 }
 
+/// Outcome of a successful view rebuild on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebuildViewResult {
+    /// Partition whose view was rebuilt.
+    pub partition: PartitionId,
+    /// Registered name of the rebuilt view.
+    pub name: String,
+    /// Checkpoint position reached after seeding and catching up.
+    pub checkpoint: Lsn,
+}
+
 /// Why a membership administration operation was refused or failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipError {
@@ -330,6 +343,15 @@ pub enum MembershipError {
         error: ChangeError,
         /// Administration address of the leader named by `ChangeError::NotPrimary`,
         /// when known from the local epoch record.
+        leader_admin: Option<String>,
+    },
+    /// Core leadership transfer validation refused the request.
+    Transfer {
+        /// Underlying leadership transfer refusal.
+        error: TransferError,
+        /// Current leader node number, when known locally.
+        leader: Option<u16>,
+        /// Administration address of `leader`, when known from the local epoch record.
         leader_admin: Option<String>,
     },
     /// A learner already exists on this node for a different move or add.
@@ -402,6 +424,26 @@ impl MembershipError {
                 ..
             } => "drop_refused_counted",
             Self::Change { .. } => "change_refused",
+            Self::Transfer {
+                error: TransferError::NotPrimary,
+                ..
+            } => "not_primary",
+            Self::Transfer {
+                error: TransferError::UnknownTarget,
+                ..
+            } => "unknown_target",
+            Self::Transfer {
+                error: TransferError::Busy,
+                ..
+            } => "busy",
+            Self::Transfer {
+                error: TransferError::ChangeInProgress,
+                ..
+            } => "change_in_progress",
+            Self::Transfer {
+                error: TransferError::ViewExhausted,
+                ..
+            } => "view_exhausted",
             Self::ConflictingMove { .. } => "conflicting_move",
             Self::ChangeMismatch { .. } => "change_mismatch",
             Self::DropRefused(_) => "drop_refused",
@@ -411,11 +453,16 @@ impl MembershipError {
     }
 
     /// Returns `(leader_node, leader_admin_addr)` when this error is
-    /// [`ChangeError::NotPrimary`].
+    /// [`ChangeError::NotPrimary`] or [`TransferError::NotPrimary`].
     pub fn leader_hint(&self) -> (Option<u16>, Option<&str>) {
         match self {
             Self::Change {
                 error: ChangeError::NotPrimary { leader },
+                leader_admin,
+            } => (*leader, leader_admin.as_deref()),
+            Self::Transfer {
+                error: TransferError::NotPrimary,
+                leader,
                 leader_admin,
             } => (*leader, leader_admin.as_deref()),
             _ => (None, None),
@@ -438,6 +485,7 @@ impl fmt::Display for MembershipError {
             }
             Self::Join(e) => write!(f, "{e}"),
             Self::Change { error, .. } => write!(f, "{error}"),
+            Self::Transfer { error, .. } => write!(f, "{error}"),
             Self::ConflictingMove {
                 partition,
                 node,
@@ -520,6 +568,20 @@ pub enum AdminCommand {
         /// Ordered epoch-0 member list (odd count, stint 0, including this node).
         members: Members,
     },
+    /// Transfer leadership of `partition` to voting member `target`.
+    TransferLeadership {
+        /// Target partition.
+        partition: PartitionId,
+        /// Voting member node number to transfer leadership to.
+        target: u16,
+    },
+    /// Rebuild a skipped or out-of-service view named `name` on `partition`.
+    RebuildView {
+        /// Target partition.
+        partition: PartitionId,
+        /// Registered view name.
+        name: String,
+    },
 }
 
 /// Successful completion payload of an [`AdminCommand`].
@@ -537,6 +599,15 @@ pub enum AdminOutcome {
     Forgotten(ForgetResult),
     /// Result of [`AdminCommand::NewGroup`].
     Formed(NewGroupResult),
+    /// Result of [`AdminCommand::TransferLeadership`].
+    TransferredLeadership {
+        /// Partition whose leadership transfer was initiated or satisfied.
+        partition: PartitionId,
+        /// Transfer outcome reported by consensus.
+        status: TransferStatus,
+    },
+    /// Result of [`AdminCommand::RebuildView`].
+    RebuiltView(RebuildViewResult),
 }
 
 /// Polling status of an asynchronous command submitted to [`AdminHandle`].
@@ -609,6 +680,8 @@ pub(crate) struct PublishedNode {
     /// Node's own advertised addresses (configured via `GroupConfig` plus
     /// optional listener addresses attached when `Server` binds).
     own_addresses: Mutex<Vec<MemberAddress>>,
+    /// Non-blocking reader for the node's live [`PlacementSnapshot`].
+    placement_reader: OnceLock<Arc<dyn Fn() -> PlacementSnapshot + Send + Sync>>,
 }
 
 impl PublishedNode {
@@ -626,7 +699,19 @@ impl PublishedNode {
             cluster_id,
             slots,
             own_addresses: Mutex::new(own_addresses),
+            placement_reader: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_placement_reader(
+        &self,
+        reader: Arc<dyn Fn() -> PlacementSnapshot + Send + Sync>,
+    ) {
+        let _ = self.placement_reader.set(reader);
+    }
+
+    pub(crate) fn placement_snapshot(&self) -> Option<PlacementSnapshot> {
+        self.placement_reader.get().map(|f| f())
     }
 
     pub(crate) fn node(&self) -> u16 {
@@ -939,10 +1024,37 @@ impl AdminHandle {
         self.published.set_listener_addresses(client, admin);
     }
 
+    /// Non-blocking snapshot of this node's live placement gossip table, if
+    /// placement gossip is active on this node.
+    pub fn placement(&self) -> Option<PlacementSnapshot> {
+        self.published.placement_snapshot()
+    }
+
     /// Queues an asynchronous administration command on the runtime's
     /// `zr-rt-admin` thread without blocking, returning its command number.
     pub fn submit(&self, command: AdminCommand) -> Result<u64, AdminQueueError> {
         self.queue.submit(command)
+    }
+
+    /// Convenience helper queuing [`AdminCommand::TransferLeadership`].
+    pub fn transfer_leadership(
+        &self,
+        partition: PartitionId,
+        target: u16,
+    ) -> Result<u64, AdminQueueError> {
+        self.submit(AdminCommand::TransferLeadership { partition, target })
+    }
+
+    /// Convenience helper queuing [`AdminCommand::RebuildView`].
+    pub fn rebuild_view(
+        &self,
+        partition: PartitionId,
+        name: impl Into<String>,
+    ) -> Result<u64, AdminQueueError> {
+        self.submit(AdminCommand::RebuildView {
+            partition,
+            name: name.into(),
+        })
     }
 
     /// Polls the current status of command `id` without blocking.

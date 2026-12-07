@@ -23,10 +23,12 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zr_core::{
-    App, CodecError, LogAnchor, LogError, LogReader, Lsn, PartitionId, StateStore, StoreError,
-    ViewBatch, ViewReader, ViewStore,
+    App, CodecError, LogAnchor, LogError, LogReader, Lsn, PartitionId, Projection, StateStore,
+    StoreError, Submitted, Timestamp, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
-use zr_engine::{CatchUpFollower, Core, EngineError, Follower, Replica, SharedView, SinkLead};
+use zr_engine::{
+    CatchUpFollower, Core, EngineError, Follower, Replica, SharedView, SinkLead, ViewFollower,
+};
 use zr_io::Dir;
 use zr_state::DiskStore;
 use zr_state::damage::RepairDisposition;
@@ -35,6 +37,9 @@ use zr_state::merge::{
     effective_device_rate,
 };
 use zr_state::reader::default_export_bytes;
+use zr_store::MemViewStore;
+
+use crate::admin::MembershipError;
 
 use crate::catchup::deliver;
 use crate::config::RuntimeConfig;
@@ -216,6 +221,396 @@ impl OpenedViewsStart {
     }
 }
 
+/// Point-in-time key-value snapshot used to seed a view store during an online
+/// rebuild after a peer snapshot skipped past the view or a damage mark took
+/// the view out of service.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewSeed {
+    pub(crate) checkpoint: Lsn,
+    pub(crate) entries: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+const REBUILD_CHUNK_OPS: usize = 512;
+const REBUILD_CHUNK_BYTES: usize = 1 << 20;
+
+fn commit_seed_to_store(
+    store: &mut dyn ViewStore,
+    seed: &ViewSeed,
+    clear_existing: bool,
+) -> Result<(), StoreError> {
+    let mut deletes: Vec<Vec<u8>> = Vec::new();
+    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    if clear_existing {
+        let mut existing: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        store.scan(b"", &mut |k, v| {
+            existing.insert(k.to_vec(), v.to_vec());
+            true
+        })?;
+        let mut want: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+        for (k, v) in &seed.entries {
+            want.insert(k.as_slice(), v.as_slice());
+        }
+        for k in existing.keys() {
+            if !want.contains_key(k.as_slice()) {
+                deletes.push(k.clone());
+            }
+        }
+        for (k, v) in want {
+            if existing.get(k).map(Vec::as_slice) != Some(v) {
+                puts.push((k.to_vec(), v.to_vec()));
+            }
+        }
+    } else {
+        puts.clone_from(&seed.entries);
+    }
+
+    let cur_cp = store.checkpoint();
+    let mut batches: Vec<ViewBatch> = Vec::new();
+    let mut cur = ViewBatch::new();
+    let mut cur_ops = 0usize;
+    let mut cur_bytes = 0usize;
+    for key in deletes {
+        let bytes = key.len();
+        if cur_ops > 0
+            && (cur_ops >= REBUILD_CHUNK_OPS
+                || cur_bytes.saturating_add(bytes) > REBUILD_CHUNK_BYTES)
+        {
+            batches.push(std::mem::take(&mut cur));
+            cur_ops = 0;
+            cur_bytes = 0;
+        }
+        cur.delete(key);
+        cur_ops += 1;
+        cur_bytes = cur_bytes.saturating_add(bytes);
+    }
+    for (key, val) in puts {
+        let bytes = key.len().saturating_add(val.len());
+        if cur_ops > 0
+            && (cur_ops >= REBUILD_CHUNK_OPS
+                || cur_bytes.saturating_add(bytes) > REBUILD_CHUNK_BYTES)
+        {
+            batches.push(std::mem::take(&mut cur));
+            cur_ops = 0;
+            cur_bytes = 0;
+        }
+        cur.put(key, val);
+        cur_ops += 1;
+        cur_bytes = cur_bytes.saturating_add(bytes);
+    }
+    if !cur.is_empty() {
+        batches.push(cur);
+    }
+    if batches.is_empty() {
+        if seed.checkpoint > cur_cp {
+            store.commit(&ViewBatch::new(), seed.checkpoint)?;
+        }
+        return Ok(());
+    }
+    let last_idx = batches.len() - 1;
+    for (idx, batch) in batches.iter().enumerate() {
+        let cp = if idx == last_idx {
+            seed.checkpoint
+        } else {
+            cur_cp
+        };
+        store.commit(batch, cp)?;
+    }
+    Ok(())
+}
+
+/// Shared indirection cell wrapping a partition's [`ViewStore`] so online view
+/// rebuilds can atomically seed or swap the backing store without invalidating
+/// existing [`SharedView`] / [`crate::View`] handles.
+pub(crate) struct RebuildableViewCell {
+    store: Mutex<Box<dyn ViewStore>>,
+    reader: Mutex<Option<Arc<dyn ViewReader>>>,
+}
+
+impl RebuildableViewCell {
+    pub(crate) fn new(store: Box<dyn ViewStore>) -> Arc<Self> {
+        let reader = store.reader();
+        Arc::new(Self {
+            store: Mutex::new(store),
+            reader: Mutex::new(reader),
+        })
+    }
+
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, Box<dyn ViewStore>> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_reader(&self) -> std::sync::MutexGuard<'_, Option<Arc<dyn ViewReader>>> {
+        self.reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Takes an atomic point-in-time snapshot of this view store, refusing if
+    /// the view is currently damaged or out of service.
+    pub(crate) fn snapshot_atomic(&self) -> Result<ViewSeed, StoreError> {
+        let store = self.lock_store();
+        if let Some(reason) = store.damage() {
+            return Err(StoreError::Corrupt(reason));
+        }
+        let checkpoint = store.checkpoint();
+        let mut entries = Vec::new();
+        store.scan(b"", &mut |k, v| {
+            entries.push((k.to_vec(), v.to_vec()));
+            true
+        })?;
+        Ok(ViewSeed {
+            checkpoint,
+            entries,
+        })
+    }
+
+    /// Applies `seed` onto the backing store in place when undamaged and
+    /// monotonic, or atomically swaps in a freshly seeded [`MemViewStore`]
+    /// when the previous store was out of service, damaged, or ahead of `seed`.
+    pub(crate) fn apply_seed(&self, seed: &ViewSeed) -> Result<(), StoreError> {
+        let new_reader = {
+            let mut store = self.lock_store();
+            let in_place = store.damage().is_none() && seed.checkpoint >= store.checkpoint();
+            if in_place && commit_seed_to_store(&mut **store, seed, true).is_ok() {
+                store.reader()
+            } else {
+                let mut fresh = MemViewStore::new();
+                commit_seed_to_store(&mut fresh, seed, false)?;
+                let reader = fresh.reader();
+                *store = Box::new(fresh);
+                reader
+            }
+        };
+        *self.lock_reader() = new_reader;
+        Ok(())
+    }
+}
+
+struct RebuildableViewReader {
+    cell: Arc<RebuildableViewCell>,
+}
+
+impl ViewReader for RebuildableViewReader {
+    fn checkpoint(&self) -> Lsn {
+        let reader = self.cell.lock_reader().clone();
+        match reader {
+            Some(r) => r.checkpoint(),
+            None => self.cell.lock_store().checkpoint(),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let reader = self.cell.lock_reader().clone();
+        match reader {
+            Some(r) => r.get(key),
+            None => self.cell.lock_store().get(key),
+        }
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        let reader = self.cell.lock_reader().clone();
+        match reader {
+            Some(r) => r.scan(prefix, visit),
+            None => self.cell.lock_store().scan(prefix, visit),
+        }
+    }
+}
+
+struct RebuildableViewStore {
+    cell: Arc<RebuildableViewCell>,
+}
+
+impl ViewStore for RebuildableViewStore {
+    fn checkpoint(&self) -> Lsn {
+        self.cell.lock_store().checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.cell.lock_store().commit(batch, checkpoint)
+    }
+
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        self.cell.lock_store().submit(batch, checkpoint)
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        self.cell.lock_store().poll_durable()
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        self.cell.lock_store().wait_durable(timeout)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.cell.lock_store().get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.cell.lock_store().scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        Some(Arc::new(RebuildableViewReader {
+            cell: self.cell.clone(),
+        }))
+    }
+
+    fn commit_count(&self) -> Option<u64> {
+        self.cell.lock_store().commit_count()
+    }
+
+    fn commit_if_count(
+        &mut self,
+        batch: &ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<bool, StoreError> {
+        self.cell
+            .lock_store()
+            .commit_if_count(batch, checkpoint, count)
+    }
+
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        self.cell
+            .lock_store()
+            .submit_if_count(batch, checkpoint, count)
+    }
+
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        self.cell.lock_store().set_catching_up(catching_up)
+    }
+
+    fn damage(&self) -> Option<String> {
+        self.cell.lock_store().damage()
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        self.cell.lock_store().pin()
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        self.cell.lock_store().marks_cleared()
+    }
+
+    fn isolates_behind(&self) -> bool {
+        self.cell.lock_store().isolates_behind()
+    }
+
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<LogAnchor>,
+    ) -> Result<(), StoreError> {
+        self.cell.lock_store().serve(anchor)
+    }
+}
+
+/// Cloneable projection handle allowing a rebuilt [`ViewFollower`] to reuse
+/// the partition's original [`Projection`] instance without requiring
+/// `MakeView` to be `Send`.
+pub(crate) struct SharedProjection<A: App> {
+    name: String,
+    inner: Arc<Mutex<Box<dyn Projection<A>>>>,
+}
+
+impl<A: App> Clone for SharedProjection<A> {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<A: App> SharedProjection<A> {
+    pub(crate) fn new(projection: Box<dyn Projection<A>>) -> Self {
+        let name = projection.name().to_string();
+        Self {
+            name,
+            inner: Arc::new(Mutex::new(projection)),
+        }
+    }
+}
+
+impl<A: App> Projection<A> for SharedProjection<A> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn project(
+        &mut self,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &[u8],
+        fact: &A::Fact,
+        out: &mut ViewBatch,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .project(lsn, at, key, fact, out);
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &[u8],
+        fact: &A::Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .project_read(view, lsn, at, key, fact, out)
+    }
+}
+
+/// Per-view metadata kept on [`PartFollowers`] so an out-of-service or skipped
+/// view can be reseeded and restarted online.
+pub(crate) struct ViewMeta<A: App> {
+    at: usize,
+    name: String,
+    projection: SharedProjection<A>,
+    cell: Arc<RebuildableViewCell>,
+    shared_view: SharedView,
+    open_reader: Box<dyn Fn() -> Result<Box<dyn LogReader>, EngineError> + Send>,
+}
+
+impl<A: App> ViewMeta<A> {
+    pub(crate) fn new(
+        name: String,
+        projection: SharedProjection<A>,
+        cell: Arc<RebuildableViewCell>,
+        shared_view: SharedView,
+        open_reader: Box<dyn Fn() -> Result<Box<dyn LogReader>, EngineError> + Send>,
+    ) -> Self {
+        Self {
+            at: 0,
+            name,
+            projection,
+            cell,
+            shared_view,
+            open_reader,
+        }
+    }
+}
+
 /// Inspects a freshly opened view store at startup before the first step.
 ///
 /// * Reads `marks_cleared()` and `pin()` for health and startup free-space checks.
@@ -230,7 +625,7 @@ pub(crate) fn open_view(
     first: Lsn,
     start: &mut OpenedViewsStart,
     part_has_pin_capable: &mut bool,
-) -> Result<(SharedView, bool), RuntimeError> {
+) -> Result<(SharedView, Arc<RebuildableViewCell>, bool), RuntimeError> {
     let cleared = store.marks_cleared();
     if cleared > 0 {
         start
@@ -249,7 +644,9 @@ pub(crate) fn open_view(
             name.to_string(),
             format!("out of service: {mark_text}"),
         ));
-        return Ok((SharedView::new(store), true));
+        let cell = RebuildableViewCell::new(store);
+        let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
+        return Ok((shared, cell, true));
     }
     let at = store.checkpoint();
     if at.next() < first {
@@ -273,11 +670,15 @@ pub(crate) fn open_view(
                 name.to_string(),
                 format!("out of service: {reason}"),
             ));
-            return Ok((SharedView::new(wrapped), true));
+            let cell = RebuildableViewCell::new(wrapped);
+            let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
+            return Ok((shared, cell, true));
         }
         crate::runtime::reaches(partition, "view", name, at, first)?;
     }
-    Ok((SharedView::new(store), false))
+    let cell = RebuildableViewCell::new(store);
+    let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
+    Ok((shared, cell, false))
 }
 
 /// Parses `<first:020>.frame` batch filenames written by a replica's batch store.
@@ -611,6 +1012,12 @@ impl FollowerSlot {
 
     fn deactivate(&self) {
         self.active.store(false, Ordering::Relaxed);
+    }
+
+    fn activate(&self, pos: Lsn, log_last: Lsn, now_stamp: u64) {
+        self.active.store(true, Ordering::Relaxed);
+        self.cut.store(false, Ordering::Relaxed);
+        self.record(pos, log_last, true, now_stamp);
     }
 
     fn set_cut(&self, cut: bool) {
@@ -1190,6 +1597,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// Newest verified durable snapshot position found when this partition
     /// opened, retained in case snapshots are disabled during this run.
     pub(crate) initial_snapshot: Lsn,
+    /// Per-view metadata kept so an out-of-service or skipped view can be
+    /// reseeded and restarted online.
+    view_meta: Vec<ViewMeta<A>>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -1229,6 +1639,7 @@ impl<A: App> PartFollowers<A> {
             unfed: false,
             sink_lead: None,
             initial_snapshot: Lsn::ZERO,
+            view_meta: Vec::new(),
         }
     }
 
@@ -1252,7 +1663,13 @@ impl<A: App> PartFollowers<A> {
 
     /// Registers a view follower, marking it already out of service when
     /// startup found a damage mark or isolated a behind disk view.
-    pub(crate) fn push_view(&mut self, follower: Box<dyn Follower>, out_of_service: bool) {
+    pub(crate) fn push_view(
+        &mut self,
+        follower: Box<dyn Follower>,
+        out_of_service: bool,
+        meta: Option<ViewMeta<A>>,
+    ) {
+        let at = self.others.len();
         self.others.push(follower);
         self.kinds.push(FollowerKind::View);
         self.caps.push(None);
@@ -1261,6 +1678,94 @@ impl<A: App> PartFollowers<A> {
         self.dropped_pins.push(None);
         self.checked_pins.push(None);
         self.waits.push(Backoff::default());
+        if let Some(mut meta) = meta {
+            meta.at = at;
+            self.view_meta.push(meta);
+        }
+    }
+
+    /// Reseeds view `name` with `seed`, constructs a fresh [`ViewFollower`]
+    /// from its projection and log reader, clears any out-of-service state or
+    /// follower health error, and advances the rebuilt follower to catch up
+    /// with the local committed log.
+    fn rebuild_view(
+        &mut self,
+        shared: &Shared<A>,
+        name: &str,
+        seed: ViewSeed,
+    ) -> Result<Lsn, MembershipError> {
+        let meta_idx = self
+            .view_meta
+            .iter()
+            .position(|m| m.name == name)
+            .ok_or_else(|| {
+                MembershipError::Invalid(format!(
+                    "no view named {name:?} on partition {}",
+                    self.partition
+                ))
+            })?;
+        let at = self.view_meta[meta_idx].at;
+        let projection = self.view_meta[meta_idx].projection.clone();
+        let cell = self.view_meta[meta_idx].cell.clone();
+        let shared_view = self.view_meta[meta_idx].shared_view.clone();
+        let reader = (self.view_meta[meta_idx].open_reader)().map_err(|err| {
+            MembershipError::Failed(format!(
+                "failed to open log reader while rebuilding view {name:?} on partition {}: {err}",
+                self.partition
+            ))
+        })?;
+        cell.apply_seed(&seed).map_err(|err| {
+            MembershipError::Failed(format!(
+                "failed to seed view {name:?} on partition {}: {err}",
+                self.partition
+            ))
+        })?;
+        let mut rebuilt = ViewFollower::new(
+            shared.app.clone(),
+            self.partition,
+            Box::new(projection),
+            shared_view,
+            reader,
+        );
+        // Catch up immediately against any batches already committed past `seed.checkpoint`.
+        for _ in 0..64 {
+            match guarded(|| rebuilt.step()) {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => break,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        let cp = rebuilt.settled();
+        let log_last = rebuilt.log_last().unwrap_or(cp);
+        self.others[at] = Box::new(rebuilt);
+        if self.out_of_service.len() <= at {
+            self.out_of_service.resize(at + 1, false);
+        }
+        if self.out_of_service[at] {
+            self.out_of_service[at] = false;
+            let _ = shared.views_out_of_service.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| Some(n.saturating_sub(1)),
+            );
+        }
+        if let Some(wait) = self.waits.get_mut(at) {
+            *wait = Backoff::default();
+        }
+        if let Some(cut_note) = self.cut_notes.get_mut(at) {
+            *cut_note = None;
+        }
+        if let Some(pin) = self.dropped_pins.get_mut(at) {
+            *pin = None;
+        }
+        if let Some(checked) = self.checked_pins.get_mut(at) {
+            *checked = None;
+        }
+        if let Some(slot) = self.other_slot(at) {
+            slot.activate(cp, log_last, watch::stamp(Instant::now()));
+        }
+        self.set_note(shared, name, None);
+        Ok(cp)
     }
 
     /// Builds and attaches the shared lag table once every follower of this
@@ -2846,6 +3351,12 @@ enum FollowerCmd<A: App> {
         partition: PartitionId,
         reply: std_mpsc::SyncSender<bool>,
     },
+    RebuildView {
+        partition: PartitionId,
+        name: String,
+        seed: ViewSeed,
+        reply: std_mpsc::SyncSender<Result<Lsn, MembershipError>>,
+    },
 }
 
 struct FollowerPending<A: App> {
@@ -2944,6 +3455,35 @@ impl<A: App> FollowerInbox<A> {
         rx.recv().unwrap_or(false)
     }
 
+    /// Reseeds and restarts view `name` on `partition`'s follower thread using
+    /// `seed`, returning the checkpoint reached after catch-up.
+    pub(crate) fn rebuild_view(
+        &self,
+        partition: PartitionId,
+        name: String,
+        seed: ViewSeed,
+    ) -> Result<Lsn, MembershipError> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.closed {
+                return Err(MembershipError::ShuttingDown);
+            }
+            pending.queue.push_back(FollowerCmd::RebuildView {
+                partition,
+                name,
+                seed,
+                reply: tx,
+            });
+            self.has_cmd.store(true, Ordering::Release);
+        }
+        self.wake();
+        rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
     fn drain(&self, shared: &Shared<A>, parts: &mut Vec<PartFollowers<A>>, stopping: bool) -> bool {
         if !self.has_cmd.load(Ordering::Acquire) {
             return false;
@@ -2990,6 +3530,21 @@ impl<A: App> FollowerInbox<A> {
                     } else {
                         let _ = reply.send(false);
                     }
+                }
+                FollowerCmd::RebuildView {
+                    partition,
+                    name,
+                    seed,
+                    reply,
+                } => {
+                    let res = if stopping {
+                        Err(MembershipError::ShuttingDown)
+                    } else if let Some(part) = parts.iter_mut().find(|p| p.partition == partition) {
+                        part.rebuild_view(shared, &name, seed)
+                    } else {
+                        Err(MembershipError::NotHeld(partition))
+                    };
+                    let _ = reply.send(res);
                 }
             }
         }

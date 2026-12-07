@@ -38,13 +38,14 @@ use std::time::Instant;
 
 use mio::Waker;
 use zr_core::Timestamp;
+use zr_core::placement::Source as PlacementSource;
 use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::{
     ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminHandle, AdminOutcome,
     AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, GroupRecord,
     LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange, MemberRole, Members,
-    PartitionMembers, PartitionSlotState, Role,
+    PartitionMembers, PartitionSlotState, PlacementSnapshot, Role, TransferStatus,
 };
 use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
 use zr_transport::rustls;
@@ -75,17 +76,21 @@ pub(crate) const REVOKE_TOKEN: &str = "/admin/revoke-token";
 /// The operator's path that clears a token id revocation.
 pub(crate) const UNREVOKE_TOKEN: &str = "/admin/unrevoke-token";
 
+/// Common path prefix for administration routes.
+const ADMIN_PREFIX: &str = "/admin/";
 /// Prefix for read-only per-partition membership snapshots (`GET /admin/members/<partition>`).
 const MEMBERS_PREFIX: &str = "/admin/members/";
 /// Prefix for polling asynchronous runtime membership commands (`GET /admin/commands/<id>`).
 const COMMANDS_PREFIX: &str = "/admin/commands/";
-/// Multi-segment POST routes for runtime membership operations.
+/// Multi-segment POST routes for runtime membership and view operations.
 const MEMBER_JOIN: &str = "/admin/members/join";
 const MEMBER_CHANGE: &str = "/admin/members/change";
 const MEMBER_DROP_CHANGE: &str = "/admin/members/drop-change";
 const MEMBER_DROP_PARTITION: &str = "/admin/members/drop-partition";
 const MEMBER_FORGET: &str = "/admin/members/forget";
 const MEMBER_NEW_GROUP: &str = "/admin/members/new-group";
+const MEMBER_TRANSFER_LEADERSHIP: &str = "/admin/members/transfer-leadership";
+const VIEW_REBUILD: &str = "/admin/views/rebuild";
 
 /// Maximum request body size accepted by membership administration POST routes.
 const MAX_MEMBER_BODY: usize = 16_384;
@@ -179,6 +184,12 @@ pub(crate) trait AdminRuntime: Send + Sync {
         None
     }
 
+    /// Returns the latest published placement gossip snapshot, or `None` on a
+    /// standalone runtime.
+    fn placement(&self) -> Option<PlacementSnapshot> {
+        None
+    }
+
     /// Submits a membership command to the runtime's administration worker
     /// without blocking, or returns `None` on a standalone runtime.
     fn submit_command(&self, _command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
@@ -223,6 +234,10 @@ impl AdminRuntime for RuntimeAdminBridge {
 
     fn members(&self, partition: u32) -> Option<PartitionMembers> {
         self.handle.members(partition)
+    }
+
+    fn placement(&self) -> Option<PlacementSnapshot> {
+        self.handle.placement()
     }
 
     fn submit_command(&self, command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
@@ -556,6 +571,7 @@ fn format_node_report(mut snapshot: NodeSnapshot) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     Node,
+    Placement,
     ReloadTls,
     Token(TokenOpKind),
     Members(u32),
@@ -566,6 +582,8 @@ enum Route {
     MemberDropPartition,
     MemberForget,
     MemberNewGroup,
+    MemberTransferLeadership,
+    ViewRebuild,
 }
 
 fn parse_strict_u32(text: &str) -> Option<u32> {
@@ -603,11 +621,15 @@ impl Route {
             MEMBER_DROP_PARTITION => Some(Route::MemberDropPartition),
             MEMBER_FORGET => Some(Route::MemberForget),
             MEMBER_NEW_GROUP => Some(Route::MemberNewGroup),
+            MEMBER_TRANSFER_LEADERSHIP => Some(Route::MemberTransferLeadership),
+            VIEW_REBUILD => Some(Route::ViewRebuild),
             _ => {
                 if let Some(rest) = path.strip_prefix(MEMBERS_PREFIX) {
                     parse_strict_u32(rest).map(Route::Members)
                 } else if let Some(rest) = path.strip_prefix(COMMANDS_PREFIX) {
                     parse_strict_positive_u64(rest).map(Route::CommandStatus)
+                } else if path.strip_prefix(ADMIN_PREFIX) == Some("placement") {
+                    Some(Route::Placement)
                 } else {
                     None
                 }
@@ -618,7 +640,7 @@ impl Route {
     fn is_read_only(self) -> bool {
         matches!(
             self,
-            Route::Node | Route::Members(_) | Route::CommandStatus(_)
+            Route::Node | Route::Placement | Route::Members(_) | Route::CommandStatus(_)
         )
     }
 
@@ -631,6 +653,8 @@ impl Route {
                 | Route::MemberDropPartition
                 | Route::MemberForget
                 | Route::MemberNewGroup
+                | Route::MemberTransferLeadership
+                | Route::ViewRebuild
         )
     }
 }
@@ -2393,6 +2417,70 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
                 members: members.ok_or_else(|| bad_json("missing required field 'members'"))?,
             })
         }
+        Route::MemberTransferLeadership => {
+            let mut partition: Option<u32> = None;
+            let mut target: Option<u16> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "target" => {
+                        if target.is_some() {
+                            return Err("duplicate field 'target'");
+                        }
+                        let node = c.parse_u16()?;
+                        if node == NO_NODE {
+                            return Err("target node 65535 is reserved");
+                        }
+                        target = Some(node);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in transfer-leadership request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::TransferLeadership {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                target: target.ok_or_else(|| bad_json("missing required field 'target'"))?,
+            })
+        }
+        Route::ViewRebuild => {
+            let mut partition: Option<u32> = None;
+            let mut name: Option<String> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "name" => {
+                        if name.is_some() {
+                            return Err("duplicate field 'name'");
+                        }
+                        let text = c.parse_plain_string()?;
+                        if text.is_empty() {
+                            return Err("field 'name' must not be empty");
+                        }
+                        name = Some(text.to_string());
+                        Ok(())
+                    }
+                    _ => Err("unknown field in view rebuild request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::RebuildView {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                name: name.ok_or_else(|| bad_json("missing required field 'name'"))?,
+            })
+        }
         _ => Err(error_response(404, "notfound", "no such resource")),
     }
 }
@@ -2677,6 +2765,114 @@ fn format_partition_members(snap: &PartitionMembers) -> String {
     out
 }
 
+fn placement_source_name(source: PlacementSource) -> &'static str {
+    match source {
+        PlacementSource::Formation => "formation",
+        PlacementSource::Hint => "hint",
+        PlacementSource::Sent => "sent",
+        PlacementSource::Own => "own",
+    }
+}
+
+fn format_placement_snapshot(snap: &PlacementSnapshot) -> String {
+    let mut out = String::with_capacity(
+        160 + snap.nodes.len().saturating_mul(64) + snap.entries.len().saturating_mul(128),
+    );
+    let seed_fp = format!("{:016x}", snap.routing_seed.fingerprint());
+    let _ = write!(
+        out,
+        "{{\"cluster_id\":{},\"node_id\":{},\"partitions\":{},\"routing_seed\":",
+        snap.cluster_id, snap.node_id, snap.partitions
+    );
+    json_string(&mut out, &seed_fp);
+    let _ = write!(out, ",\"table_version\":{},\"nodes\":[", snap.table_version);
+    for (i, node) in snap.nodes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"node\":{},\"version\":{},\"counter\":{},\"draining\":{},\"caught_up\":{},\"unheard\":[",
+            node.node, node.version, node.counter, node.draining, node.caught_up
+        );
+        for (j, u) in node.unheard.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{u}");
+        }
+        let _ = write!(
+            out,
+            "],\"source\":\"{}\"}}",
+            placement_source_name(node.source)
+        );
+    }
+    out.push_str("],\"entries\":[");
+    for (i, entry) in snap.entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"partition\":{},\"count\":{},\"epoch\":{},\"view\":",
+            entry.partition, entry.count, entry.epoch
+        );
+        match entry.view {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"primary\":");
+        match entry.primary {
+            Some(p) => {
+                let _ = write!(out, "{p}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"source\":\"{}\",\"held_locally\":{},\"version\":{},\"members\":[",
+            placement_source_name(entry.source),
+            entry.held_locally,
+            entry.version
+        );
+        for (j, m) in entry.members.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"node\":{},\"stint\":{},\"peer_addr\":",
+                m.node, m.stint
+            );
+            push_opt_str(&mut out, m.peer_addr.as_deref());
+            out.push_str(",\"client_addr\":");
+            push_opt_str(&mut out, m.client_addr.as_deref());
+            out.push_str(",\"admin_addr\":");
+            push_opt_str(&mut out, m.admin_addr.as_deref());
+            out.push_str(",\"lag_batches\":");
+            match m.lag_batches {
+                Some(b) => {
+                    let _ = write!(out, "{b}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"lag_bytes\":");
+            match m.lag_bytes {
+                Some(b) => {
+                    let _ = write!(out, "{b}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
+}
+
 fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
     match status {
         AdminCommandStatus::Pending => {
@@ -2742,6 +2938,29 @@ fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
                     );
                     push_members(&mut out, &f.members);
                     out.push('}');
+                }
+                AdminOutcome::TransferredLeadership { partition, status } => match status {
+                    TransferStatus::Started { target, view } => {
+                        let _ = write!(
+                            out,
+                            "{{\"kind\":\"transferred_leadership\",\"partition\":{partition},\"state\":\"started\",\"target\":{target},\"view\":{view}}}"
+                        );
+                    }
+                    TransferStatus::AlreadyLeader => {
+                        let _ = write!(
+                            out,
+                            "{{\"kind\":\"transferred_leadership\",\"partition\":{partition},\"state\":\"already_leader\",\"target\":null,\"view\":null}}"
+                        );
+                    }
+                },
+                AdminOutcome::RebuiltView(rebuilt) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"rebuilt_view\",\"partition\":{},\"name\":",
+                        rebuilt.partition
+                    );
+                    json_string(&mut out, &rebuilt.name);
+                    let _ = write!(out, ",\"checkpoint\":{}}}", rebuilt.checkpoint.0);
                 }
             }
             out.push('}');
@@ -3028,6 +3247,7 @@ impl HttpBinding for AdminBinding {
         match Route::from_path(head.path_str()) {
             Some(
                 Route::Node
+                | Route::Placement
                 | Route::Members(_)
                 | Route::CommandStatus(_)
                 | Route::ReloadTls
@@ -3093,6 +3313,14 @@ impl HttpBinding for AdminBinding {
             ("GET" | "HEAD", Route::Node) => {
                 HttpResponse::json(200, format_node_report(self.runtime.node_snapshot()))
             }
+            ("GET" | "HEAD", Route::Placement) => match self.runtime.placement() {
+                Some(snap) => HttpResponse::json(200, format_placement_snapshot(&snap)),
+                None => error_response(
+                    404,
+                    "notfound",
+                    "placement table is only available on a replication group runtime",
+                ),
+            },
             ("GET" | "HEAD", Route::Members(partition)) => match self.runtime.members(partition) {
                 Some(snap) => HttpResponse::json(200, format_partition_members(&snap)),
                 None => error_response(
@@ -3672,12 +3900,17 @@ mod tests {
 
     #[test]
     fn membership_admin_routes_parse_and_format_strictly() {
-        use super::{Route, format_command_status, format_partition_members, parse_member_command};
+        use super::{
+            Route, format_command_status, format_partition_members, format_placement_snapshot,
+            parse_member_command,
+        };
+        use zr_core::{Lsn, RoutingSeed};
         use zr_runtime::{
             ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminOutcome, AreaMark,
             ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, ForgetResult, GroupRecord,
             JoinResult, LearnerMove, LearnerMoveInfo, Member, MemberAddress, MemberChange,
-            MemberRole, Members, MembersInfo, PartitionMembers, PartitionSlotState, Role,
+            MemberRole, Members, MembersInfo, PartitionMembers, PartitionSlotState,
+            PlacementSnapshot, RebuildViewResult, Role, TransferStatus,
         };
 
         assert_eq!(
@@ -3721,6 +3954,15 @@ mod tests {
             Route::from_path("/admin/members/new-group"),
             Some(Route::MemberNewGroup)
         );
+        assert_eq!(
+            Route::from_path("/admin/members/transfer-leadership"),
+            Some(Route::MemberTransferLeadership)
+        );
+        assert_eq!(
+            Route::from_path("/admin/views/rebuild"),
+            Some(Route::ViewRebuild)
+        );
+        assert_eq!(Route::from_path("/admin/placement"), Some(Route::Placement));
 
         let join_body = br#"{"partition":0,"record":{"epoch":1,"q":5,"hash":99,"first_view":2,"members":[{"node":0,"stint":0,"addresses":[{"use":"peer","address":"127.0.0.1:7000"},{"use":"admin","address":"127.0.0.1:8000"}]}]},"replace":{"node":2,"stint":0}}"#;
         let cmd = parse_member_command(Route::MemberJoin, join_body).unwrap();
@@ -3892,5 +4134,78 @@ mod tests {
             serde_json::from_slice(forget_resp.body.as_ref()).unwrap();
         assert_eq!(forget_json["outcome"]["kept_tombstone"], true);
         assert_eq!(forget_json["outcome"]["epoch"], 2);
+
+        let transfer_body = br#"{"partition":1,"target":2}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberTransferLeadership, transfer_body).unwrap(),
+            AdminCommand::TransferLeadership {
+                partition: 1,
+                target: 2,
+            }
+        );
+        let bad_target = br#"{"partition":1,"target":65535}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberTransferLeadership, bad_target)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let transfer_resp = format_command_status(
+            8,
+            AdminCommandStatus::Done(AdminOutcome::TransferredLeadership {
+                partition: 1,
+                status: TransferStatus::Started { target: 2, view: 5 },
+            }),
+        );
+        let transfer_json: serde_json::Value =
+            serde_json::from_slice(transfer_resp.body.as_ref()).unwrap();
+        assert_eq!(transfer_json["outcome"]["kind"], "transferred_leadership");
+        assert_eq!(transfer_json["outcome"]["state"], "started");
+        assert_eq!(transfer_json["outcome"]["target"], 2);
+        assert_eq!(transfer_json["outcome"]["view"], 5);
+
+        let rebuild_body = br#"{"partition":0,"name":"balances"}"#;
+        assert_eq!(
+            parse_member_command(Route::ViewRebuild, rebuild_body).unwrap(),
+            AdminCommand::RebuildView {
+                partition: 0,
+                name: "balances".to_string(),
+            }
+        );
+        let empty_name = br#"{"partition":0,"name":""}"#;
+        assert_eq!(
+            parse_member_command(Route::ViewRebuild, empty_name)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let rebuild_resp = format_command_status(
+            9,
+            AdminCommandStatus::Done(AdminOutcome::RebuiltView(RebuildViewResult {
+                partition: 0,
+                name: "balances".to_string(),
+                checkpoint: Lsn(42),
+            })),
+        );
+        let rebuild_json: serde_json::Value =
+            serde_json::from_slice(rebuild_resp.body.as_ref()).unwrap();
+        assert_eq!(rebuild_json["outcome"]["kind"], "rebuilt_view");
+        assert_eq!(rebuild_json["outcome"]["name"], "balances");
+        assert_eq!(rebuild_json["outcome"]["checkpoint"], 42);
+
+        let placement_json = format_placement_snapshot(&PlacementSnapshot {
+            cluster_id: 7,
+            node_id: 0,
+            partitions: 2,
+            routing_seed: RoutingSeed::NONE,
+            table_version: 3,
+            entries: Vec::new(),
+            nodes: Vec::new(),
+        });
+        let placement_val: serde_json::Value = serde_json::from_str(&placement_json).unwrap();
+        assert_eq!(placement_val["cluster_id"], 7);
+        assert_eq!(placement_val["node_id"], 0);
+        assert_eq!(placement_val["partitions"], 2);
+        assert_eq!(placement_val["table_version"], 3);
     }
 }
