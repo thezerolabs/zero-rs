@@ -115,6 +115,32 @@ pub(crate) struct BackStats {
     pub work_written_bytes: u64,
     /// Estimated work bytes currently owed by the back.
     pub owed_bytes: u64,
+    /// Exact bytes currently held in the block cache across both shares.
+    pub cache_bytes: u64,
+    /// Exact bytes currently held in the metadata cache share (top, filter, index).
+    pub cache_meta_bytes: u64,
+    /// Exact bytes currently held in the data cache share.
+    pub cache_data_bytes: u64,
+    /// Highest total block cache bytes observed since open.
+    pub peak_cache_bytes: u64,
+    /// Block cache lookups satisfied without disk I/O.
+    pub cache_hits: u64,
+    /// Block cache lookups that missed and read from disk.
+    pub cache_misses: u64,
+    /// Metadata blocks evicted for capacity by other metadata blocks.
+    pub cache_meta_evictions: u64,
+    /// Data blocks evicted for capacity by data blocks or metadata reclamation.
+    pub cache_data_evictions: u64,
+    /// Blocks not admitted because caching is disabled or the block exceeded its share.
+    pub cache_bypasses: u64,
+    /// Per-run point-lookup probes rejected as absent by a Bloom filter.
+    pub filter_rejects: u64,
+    /// Point lookups that performed more than one sorted-run disk read.
+    pub multi_read_lookups: u64,
+    /// Open sorted-run file handles currently retained in the handle cache.
+    pub open_files: u64,
+    /// Open sorted-run file handles evicted to stay within `open_files`.
+    pub open_file_evictions: u64,
 }
 
 /// The batch of the log that holds a position: where a backup taken at

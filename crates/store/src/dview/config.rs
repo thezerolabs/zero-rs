@@ -4,6 +4,7 @@ use zr_core::{PartitionId, StoreError};
 use zr_io::MIN_WRITE_UNIT;
 
 use super::block::MAX_BLOCK_BYTES;
+use super::cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES};
 use super::filter::{DEFAULT_FILTER_BITS, MAX_FILTER_BITS};
 use super::levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
 use super::pace::DEFAULT_PACE;
@@ -103,6 +104,21 @@ pub struct DiskViewConfig {
     /// Write batching buffer size for flushing and merging sorted runs, in
     /// bytes (at least the directory's write unit). Default 1 MiB.
     pub step_bytes: usize,
+    /// Total memory budget for the sorted-run block cache, in bytes. Index,
+    /// filter, and top blocks occupy up to `cache_meta_share` percent of this
+    /// budget; data blocks occupy the rest and may borrow unused metadata space
+    /// without ever evicting metadata blocks. Setting `0` disables block
+    /// caching cleanly. Default 256 MiB.
+    pub cache_bytes: u64,
+    /// Percentage (`0..=100`) of `cache_bytes` reserved for metadata blocks
+    /// (top index, filter, and index blocks). Values above `100` are refused at
+    /// open with [`StoreError::Invalid`]. Default 75 (three quarters).
+    pub cache_meta_share: u8,
+    /// Maximum number of idle open sorted-run file handles retained in the LRU
+    /// handle cache. Runs beyond this limit are opened on demand and evicted in
+    /// turn; active reads never fail when the cache is full. Setting `0`
+    /// disables idle handle caching. Default 512.
+    pub open_files: usize,
 }
 
 impl Default for DiskViewConfig {
@@ -130,6 +146,9 @@ impl Default for DiskViewConfig {
             level_ratio: DEFAULT_LEVEL_RATIO,
             pace: DEFAULT_PACE,
             step_bytes: DEFAULT_WRITE_BUFFER_BYTES,
+            cache_bytes: DEFAULT_CACHE_BYTES,
+            cache_meta_share: DEFAULT_CACHE_META_SHARE,
+            open_files: DEFAULT_OPEN_FILES,
         }
     }
 }
@@ -197,6 +216,12 @@ impl DiskViewConfig {
             return Err(StoreError::Invalid(format!(
                 "step_bytes of {} must be at least {MIN_WRITE_UNIT}",
                 self.step_bytes
+            )));
+        }
+        if self.cache_meta_share > 100 {
+            return Err(StoreError::Invalid(format!(
+                "cache_meta_share of {} must be between 0 and 100",
+                self.cache_meta_share
             )));
         }
         Ok(())

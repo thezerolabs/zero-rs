@@ -325,13 +325,14 @@ mod tests {
     use zr_io::{SimClock, SimDisk};
 
     use super::*;
+    use crate::dview::cache::RunCaches;
     use crate::dview::manifest::run_header_crc;
     use crate::dview::run::{RunHeader, RunMeta};
 
     fn fake_run(
         dir: &Arc<dyn zr_io::Dir>,
         num: u64,
-        level: u8,
+        _level: u8,
         units: u32,
         first: &[u8],
         last: &[u8],
@@ -356,7 +357,13 @@ mod tests {
             first_key: first.to_vec(),
             last_key: last.to_vec(),
         };
-        Arc::new(LazyRun::new(Arc::clone(dir), level, meta, 4096, [0u8; 16]))
+        Arc::new(LazyRun::new(
+            Arc::clone(dir),
+            meta,
+            4096,
+            [0u8; 16],
+            Arc::new(RunCaches::new(0, 75, 0)),
+        ))
     }
 
     fn empty_levels() -> Vec<Vec<Arc<LazyRun>>> {

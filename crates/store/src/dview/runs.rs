@@ -41,6 +41,7 @@ use super::back::{
     Back, BackError, BackStats, BackVersion, BackupInfo, ChangeIter, Damage, Entry, FoundBy,
     Identity, JournalMark, LogAnchor, Owed,
 };
+use super::cache::RunCaches;
 use super::levels::{LevelPicker, LevelPolicy, MergePlan};
 use super::manifest::{
     MANIFEST_TMP, MAX_LEVELS, Manifest, ManifestIdentity, ManifestRun, is_zero_manifest_name,
@@ -83,6 +84,9 @@ pub(crate) struct RunBackSettings {
     pub level_ratio: u32,
     pub step_cap_bytes: u64,
     pub write_buffer_bytes: usize,
+    pub cache_bytes: u64,
+    pub cache_meta_share: u8,
+    pub open_files: usize,
 }
 
 impl RunBackSettings {
@@ -99,6 +103,9 @@ impl RunBackSettings {
             level_ratio: config.level_ratio,
             step_cap_bytes: config.step_cap_bytes,
             write_buffer_bytes: config.step_bytes,
+            cache_bytes: config.cache_bytes,
+            cache_meta_share: config.cache_meta_share,
+            open_files: config.open_files,
         }
     }
 
@@ -132,6 +139,12 @@ impl RunBackSettings {
             return Err(StoreError::Invalid(format!(
                 "level_ratio of {} must be at least 2",
                 self.level_ratio
+            )));
+        }
+        if self.cache_meta_share > 100 {
+            return Err(StoreError::Invalid(format!(
+                "cache_meta_share of {} must be between 0 and 100",
+                self.cache_meta_share
             )));
         }
         let dir_unit = unit_for_dir(dir)?;
@@ -275,6 +288,7 @@ pub(crate) struct RunBack {
     settings: RunBackSettings,
     identity: ManifestIdentity,
     manifest: Manifest,
+    caches: Arc<RunCaches>,
     version: Arc<RunVersion>,
     next_run: u64,
     flush: Option<PendingFlush>,
@@ -424,7 +438,8 @@ impl RunBack {
             }
         }
 
-        let new_version = RunVersion::from_manifest(&self.dir, &new_manifest, Some(&self.version));
+        let new_version =
+            RunVersion::from_manifest(&self.dir, &new_manifest, &self.caches, Some(&self.version));
         let old_version = mem::replace(&mut self.version, new_version);
         if !old_version.is_empty() {
             self.old_versions.push(Arc::downgrade(&old_version));
@@ -490,12 +505,21 @@ impl RunBack {
             removed = true;
         }
         for r in orphan_runs.into_iter().rev() {
+            self.caches.evict_run(r);
             self.remove_or_stop(&run_file_name(r))?;
             self.pending_unlinks.remove(&r);
             removed = true;
         }
         // Any remaining unpinned ID was already absent from `dir.list()`.
-        self.pending_unlinks.retain(|r| keep.contains(r));
+        let caches = &self.caches;
+        self.pending_unlinks.retain(|r| {
+            if keep.contains(r) {
+                true
+            } else {
+                caches.evict_run(*r);
+                false
+            }
+        });
         for r in orphan_tmps.into_iter().rev() {
             self.remove_or_stop(&run_tmp_name(r))?;
             removed = true;
@@ -1005,12 +1029,18 @@ impl Back for RunBack {
             drop(file);
             dir.rename(MANIFEST_TMP, &manifest_file_name(1))?;
             dir.sync()?;
-            let version = RunVersion::from_manifest(&dir, &manifest, None);
+            let caches = Arc::new(RunCaches::new(
+                settings.cache_bytes,
+                settings.cache_meta_share,
+                settings.open_files,
+            ));
+            let version = RunVersion::from_manifest(&dir, &manifest, &caches, None);
             return Ok(Self {
                 dir,
                 settings: *settings,
                 identity: requested_id,
                 manifest,
+                caches,
                 version,
                 next_run: 1,
                 flush: None,
@@ -1143,12 +1173,18 @@ impl Back for RunBack {
 
         let mut stored_identity = manifest.identity.clone();
         stored_identity.declared = requested_id.declared;
-        let version = RunVersion::from_manifest(&dir, &manifest, None);
+        let caches = Arc::new(RunCaches::new(
+            settings.cache_bytes,
+            settings.cache_meta_share,
+            settings.open_files,
+        ));
+        let version = RunVersion::from_manifest(&dir, &manifest, &caches, None);
         Ok(Self {
             dir,
             settings: *settings,
             identity: stored_identity,
             manifest,
+            caches,
             version,
             next_run,
             flush: None,
@@ -1509,6 +1545,7 @@ impl Back for RunBack {
                 level_bytes[lvl] = level_bytes[lvl].saturating_add(run_bytes);
             }
         }
+        let cs = self.caches.stats();
         BackStats {
             entries,
             bytes,
@@ -1520,6 +1557,19 @@ impl Back for RunBack {
             work_read_bytes: self.work_read_bytes,
             work_written_bytes: self.work_written_bytes,
             owed_bytes: self.compute_owed(),
+            cache_bytes: cs.cache_bytes,
+            cache_meta_bytes: cs.cache_meta_bytes,
+            cache_data_bytes: cs.cache_data_bytes,
+            peak_cache_bytes: cs.peak_cache_bytes,
+            cache_hits: cs.cache_hits,
+            cache_misses: cs.cache_misses,
+            cache_meta_evictions: cs.cache_meta_evictions,
+            cache_data_evictions: cs.cache_data_evictions,
+            cache_bypasses: cs.cache_bypasses,
+            filter_rejects: cs.filter_rejects,
+            multi_read_lookups: cs.multi_read_lookups,
+            open_files: cs.open_files,
+            open_file_evictions: cs.open_file_evictions,
         }
     }
 
@@ -1540,6 +1590,7 @@ impl Back for RunBack {
             .collect();
         let mut removed = false;
         for run in to_remove.into_iter().rev() {
+            self.caches.evict_run(run);
             self.remove_or_stop(&run_file_name(run))?;
             self.pending_unlinks.remove(&run);
             removed = true;
@@ -2031,6 +2082,7 @@ mod tests {
     use zr_io::{SimClock, SimDisk};
 
     use super::*;
+    use crate::dview::cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES};
 
     fn test_identity() -> Identity {
         Identity {
@@ -2055,6 +2107,9 @@ mod tests {
             level_ratio: 10,
             step_cap_bytes: 32 << 20,
             write_buffer_bytes: 4096,
+            cache_bytes: DEFAULT_CACHE_BYTES,
+            cache_meta_share: DEFAULT_CACHE_META_SHARE,
+            open_files: DEFAULT_OPEN_FILES,
         }
     }
 

@@ -32,6 +32,7 @@
 
 mod back;
 pub mod block;
+mod cache;
 mod config;
 pub mod filter;
 mod iter;
@@ -50,6 +51,7 @@ mod table;
 mod under_test;
 mod version;
 
+pub use cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES};
 pub use config::DiskViewConfig;
 pub use levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
 pub use mem_back::MemBackDisk;

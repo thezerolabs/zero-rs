@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::back::{BackError, ChangeIter, Entry, FoundBy};
 use super::run::{BudgetedEntry, OwnedRunIter};
-use super::version::{LazyRun, map_run_error};
+use super::version::{CachedRunIter, LazyRun, map_run_error};
 
 /// Returns whether the key range `(from, to)` is provably empty.
 pub(crate) fn is_empty_range(from: Bound<&[u8]>, to: Bound<&[u8]>) -> bool {
@@ -100,12 +100,19 @@ enum SingleStep {
     Done(u64),
 }
 
+enum RunStream {
+    /// Uncached direct reader used for sequential once-only merge reads.
+    Direct(Box<OwnedRunIter>),
+    /// Cache-backed reader used for user scans; holds no open handle between reads.
+    Cached(CachedRunIter),
+}
+
 struct LazyRunIter {
     run: Arc<LazyRun>,
     from: OwnedBound,
     to: OwnedBound,
     found_by: FoundBy,
-    iter: Option<OwnedRunIter>,
+    iter: Option<RunStream>,
     done: bool,
 }
 
@@ -131,8 +138,20 @@ impl LazyRunIter {
         }
         let mut read = 0u64;
         let mut allow = allow_oversized;
-        let mut iter = match self.iter.take() {
-            Some(iter) => iter,
+        let mut stream = match self.iter.take() {
+            Some(stream) => stream,
+            None if self.found_by == FoundBy::Scan => {
+                match self
+                    .run
+                    .open_cached_iter(self.from.as_ref(), self.to.as_ref(), self.found_by)
+                {
+                    Ok(iter) => RunStream::Cached(iter),
+                    Err(e) => {
+                        self.done = true;
+                        return Err(e);
+                    }
+                }
+            }
             None => {
                 let open_cost = self.run.open_read_bytes();
                 if open_cost > remaining && !allow {
@@ -145,7 +164,7 @@ impl LazyRunIter {
                     Ok(iter) => {
                         read = read.saturating_add(open_cost);
                         allow = false;
-                        iter
+                        RunStream::Direct(Box::new(iter))
                     }
                     Err(e) => {
                         self.done = true;
@@ -154,26 +173,45 @@ impl LazyRunIter {
                 }
             }
         };
-        match iter.next_entry_budgeted(remaining.saturating_sub(read), allow) {
-            Ok(BudgetedEntry::Entry {
-                entry: (key, val),
-                bytes_read,
-            }) => {
-                let owned = (key.to_vec(), val.map(<[u8]>::to_vec));
-                self.iter = Some(iter);
-                Ok(SingleStep::Entry(owned, read.saturating_add(bytes_read)))
-            }
-            Ok(BudgetedEntry::Paused { bytes_read }) => {
-                self.iter = Some(iter);
-                Ok(SingleStep::Paused(read.saturating_add(bytes_read)))
-            }
-            Ok(BudgetedEntry::Done { bytes_read }) => {
-                self.done = true;
-                Ok(SingleStep::Done(read.saturating_add(bytes_read)))
-            }
-            Err(e) => {
-                self.done = true;
-                Err(map_run_error(e, self.run.meta(), self.found_by))
+        match &mut stream {
+            RunStream::Cached(iter) => match iter.next_entry() {
+                Ok(Some((key, val))) => {
+                    let owned = (key.to_vec(), val.map(<[u8]>::to_vec));
+                    self.iter = Some(stream);
+                    Ok(SingleStep::Entry(owned, 0))
+                }
+                Ok(None) => {
+                    self.done = true;
+                    Ok(SingleStep::Done(0))
+                }
+                Err(e) => {
+                    self.done = true;
+                    Err(map_run_error(e, self.run.meta(), self.found_by))
+                }
+            },
+            RunStream::Direct(iter) => {
+                match iter.next_entry_budgeted(remaining.saturating_sub(read), allow) {
+                    Ok(BudgetedEntry::Entry {
+                        entry: (key, val),
+                        bytes_read,
+                    }) => {
+                        let owned = (key.to_vec(), val.map(<[u8]>::to_vec));
+                        self.iter = Some(stream);
+                        Ok(SingleStep::Entry(owned, read.saturating_add(bytes_read)))
+                    }
+                    Ok(BudgetedEntry::Paused { bytes_read }) => {
+                        self.iter = Some(stream);
+                        Ok(SingleStep::Paused(read.saturating_add(bytes_read)))
+                    }
+                    Ok(BudgetedEntry::Done { bytes_read }) => {
+                        self.done = true;
+                        Ok(SingleStep::Done(read.saturating_add(bytes_read)))
+                    }
+                    Err(e) => {
+                        self.done = true;
+                        Err(map_run_error(e, self.run.meta(), self.found_by))
+                    }
+                }
             }
         }
     }
@@ -599,6 +637,9 @@ mod tests {
     use zr_io::{Dir, DirLock, File, Pending, SimClock, SimDisk};
 
     use super::*;
+    use crate::dview::cache::{
+        DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES, RunCaches,
+    };
     use crate::dview::run::{RunConfig, RunWriter, parse_run_name};
 
     struct CountOpens {
@@ -654,7 +695,7 @@ mod tests {
     fn write_run(
         dir: &Arc<dyn Dir>,
         num: u64,
-        level: u8,
+        _level: u8,
         entries: &[(&[u8], &[u8])],
     ) -> Arc<LazyRun> {
         let cfg = RunConfig {
@@ -670,7 +711,12 @@ mod tests {
             w.push(k, Some(v)).expect("push");
         }
         let meta = w.finish().expect("finish");
-        Arc::new(LazyRun::new(Arc::clone(dir), level, meta, 4096, [0u8; 16]))
+        let caches = Arc::new(RunCaches::new(
+            DEFAULT_CACHE_BYTES,
+            DEFAULT_CACHE_META_SHARE,
+            DEFAULT_OPEN_FILES,
+        ));
+        Arc::new(LazyRun::new(Arc::clone(dir), meta, 4096, [0u8; 16], caches))
     }
 
     #[test]

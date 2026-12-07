@@ -140,6 +140,42 @@ pub struct DiskViewStats {
     pub work_written_bytes: u64,
     /// Unpaid pacing work credit currently carried forward to subsequent commits.
     pub carried_work_bytes: u64,
+    /// Exact bytes currently held in the sorted-run block cache across both
+    /// shares (`cache_meta_bytes + cache_data_bytes`), always at most
+    /// [`DiskViewConfig::cache_bytes`].
+    pub cache_bytes: u64,
+    /// Exact bytes currently held in the metadata share of the block cache
+    /// (top index, filter, and index blocks).
+    pub cache_meta_bytes: u64,
+    /// Exact bytes currently held in the data share of the block cache.
+    pub cache_data_bytes: u64,
+    /// Highest total bytes held in the block cache since the store was opened,
+    /// always at most [`DiskViewConfig::cache_bytes`].
+    pub peak_cache_bytes: u64,
+    /// Block cache lookups satisfied without disk I/O since open.
+    pub cache_hits: u64,
+    /// Block cache lookups that missed and read from disk since open (excluding
+    /// merge and check reads, which bypass the cache).
+    pub cache_misses: u64,
+    /// Metadata blocks evicted for capacity by other metadata blocks since open.
+    pub cache_meta_evictions: u64,
+    /// Data blocks evicted for capacity by data blocks or metadata reclamation
+    /// since open.
+    pub cache_data_evictions: u64,
+    /// Blocks not admitted to the cache because caching is disabled or the
+    /// block exceeded its available share bound.
+    pub cache_bypasses: u64,
+    /// Per-run point-lookup probes rejected as absent by a Bloom filter without
+    /// reading index or data blocks.
+    pub filter_rejects: u64,
+    /// Point lookups that performed more than one sorted-run disk read since open.
+    pub multi_read_lookups: u64,
+    /// Open sorted-run file handles currently retained in the handle cache,
+    /// always at most [`DiskViewConfig::open_files`].
+    pub open_files: u64,
+    /// Open sorted-run file handles evicted to stay within
+    /// [`DiskViewConfig::open_files`].
+    pub open_file_evictions: u64,
     /// The times damage was found in the view, a mark found at open
     /// counting as one. Only the first is written down.
     pub findings: u64,
@@ -588,6 +624,19 @@ impl Front {
             work_read_bytes: back.work_read_bytes,
             work_written_bytes: back.work_written_bytes,
             carried_work_bytes: self.pacer.carried(),
+            cache_bytes: back.cache_bytes,
+            cache_meta_bytes: back.cache_meta_bytes,
+            cache_data_bytes: back.cache_data_bytes,
+            peak_cache_bytes: back.peak_cache_bytes,
+            cache_hits: back.cache_hits,
+            cache_misses: back.cache_misses,
+            cache_meta_evictions: back.cache_meta_evictions,
+            cache_data_evictions: back.cache_data_evictions,
+            cache_bypasses: back.cache_bypasses,
+            filter_rejects: back.filter_rejects,
+            multi_read_lookups: back.multi_read_lookups,
+            open_files: back.open_files,
+            open_file_evictions: back.open_file_evictions,
             findings: 0,
         }
     }
