@@ -810,21 +810,23 @@ pub fn open_fleet_block(dir: &dyn Dir) -> Result<FleetOpen, FleetError> {
             },
         ) => {
             if b0.generation > b1.generation {
+                let to_generation = b0.generation;
                 write_copy_atomic(dir, FLEET_BLOCK_TWIN_NAME, FLEET_BLOCK_TEMP_NAME, &raw0)?;
                 Ok(FleetOpen::Formatted {
                     block: b0,
                     repair: Some(FleetRepair::SyncedLaggingCopy1 {
                         from_generation: b1.generation,
-                        to_generation: b0.generation,
+                        to_generation,
                     }),
                 })
             } else if b1.generation > b0.generation {
+                let to_generation = b1.generation;
                 write_copy_atomic(dir, FLEET_BLOCK_NAME, FLEET_BLOCK_TEMP_NAME, &raw1)?;
                 Ok(FleetOpen::Formatted {
                     block: b1,
                     repair: Some(FleetRepair::SyncedLaggingCopy0 {
                         from_generation: b0.generation,
-                        to_generation: b1.generation,
+                        to_generation,
                     }),
                 })
             } else if raw0 != raw1 {
