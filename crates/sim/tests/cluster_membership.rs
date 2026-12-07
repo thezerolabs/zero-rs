@@ -1597,8 +1597,8 @@ fn scenario_pair_both_schedules_marks_and_engine_replay() {
         let pr = w1a.replica_by_id(p).expect("p after");
         let br = w1a.replica_by_id(b).expect("b after");
         assert!(pr.is_anchored());
-        assert!(pr.view() >= w + 1);
-        assert!(br.view() >= w + 1);
+        assert!(pr.view() > w);
+        assert!(br.view() > w);
         let expected_m2 = HealingMark {
             view: w + 1,
             position: h,
@@ -1640,8 +1640,8 @@ fn scenario_pair_both_schedules_marks_and_engine_replay() {
         let xr = w2b.replica_by_id(x).expect("x after");
         let pr = w2b.replica_by_id(p).expect("p after");
         assert!(xr.is_anchored());
-        assert!(xr.view() >= w_vc + 1);
-        assert!(pr.view() >= w_vc + 1);
+        assert!(xr.view() > w_vc);
+        assert!(pr.view() > w_vc);
         let expected_m2b = HealingMark {
             view: w_vc + 1,
             position: h,
@@ -1685,8 +1685,8 @@ fn scenario_pair_both_schedules_marks_and_engine_replay() {
         let xr = w2a.replica_by_id(x).expect("x after");
         let br = w2a.replica_by_id(b).expect("b after");
         assert!(xr.is_anchored());
-        assert!(xr.view() >= w_vc + 1);
-        assert!(br.view() >= w_vc + 1);
+        assert!(xr.view() > w_vc);
+        assert!(br.view() > w_vc);
         let expected_m2a = HealingMark {
             view: w_vc + 1,
             position: h,
