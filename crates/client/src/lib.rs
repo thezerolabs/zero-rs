@@ -190,6 +190,33 @@
 //! [`Client::set_write_timeout`]. Under TLS, sending is seen to progress one
 //! TLS record at a time, which is up to 16 KiB.
 //!
+//! # Partition-affine connections
+//!
+//! When a server is started with `attach_to_partitions` enabled, a client may
+//! hand a native TCP or TLS connection directly to one partition's thread by
+//! calling [`Client::attach`] before its first request. Commands and queries
+//! targeting that partition then execute without crossing between an edge
+//! thread and the partition thread.
+//!
+//! [`AffineClient`] manages this automatically for a single server address: it
+//! keeps one ordinary connection and lazily opens one attached connection for
+//! each partition a key maps to, routing keys with the partition count, hash
+//! seed, and partition rule announced in the server's hello (or via
+//! [`AffineClient::set_key_rewrite`] when server checks rewrite keys). Call
+//! [`AffineClient::warm`] to open and attach every partition connection up
+//! front before timing or steady-state traffic.
+//!
+//! Use [`AffineClient`] when talking to a server that has `attach_to_partitions`
+//! enabled (and `tell_routing` enabled on seeded listeners so the client learns
+//! the routing seed). Each [`AffineClient`] holds up to one connection per
+//! active partition in addition to its ordinary connection, so size the
+//! server's `max_attached` and `max_connections` limits accordingly. Against a
+//! server that does not advertise the capability, [`AffineClient`] falls back
+//! transparently to its single ordinary connection and opens no extra sockets.
+//! Requests larger than an attached connection's limits (such as frames over
+//! 64 KiB) and all blob operations are routed transparently over the ordinary
+//! connection.
+//!
 //! # Asking a server how it is
 //!
 //! The `zr-ctl` binary of this crate asks a server's HTTP listener for its
@@ -200,6 +227,7 @@
 #![cfg_attr(not(feature = "tls"), doc = "[`Client::connect_tls`]: #tls")]
 #![forbid(unsafe_code)]
 
+mod affine;
 pub mod ctl;
 mod group;
 mod inbox;
@@ -234,6 +262,7 @@ use crate::promise::PromiseState;
 use crate::replay::Replay;
 use crate::stream::Stream;
 
+pub use affine::{AffineClient, AffinePipeline, DEFAULT_ATTACH_BACKOFF, MAX_ATTACH_BACKOFF};
 pub use group::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES, DEFAULT_EXCEPTION_CACHE_TTL,
     GroupClient,
@@ -254,6 +283,7 @@ pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 #[cfg(unix)]
 pub use zr_io::shm::{PeerUidRule, ShmWakeMode};
+pub use zr_wire::frame::Attached;
 pub use zr_wire::{ClientConfig, FrameLimits};
 
 /// How many replies and pushes may wait to be received, unless
@@ -994,6 +1024,10 @@ pub struct Client {
     lost: BTreeSet<RequestId>,
     /// Kept `Replicated` answers and incarnation-change loss tracking.
     promises: PromiseState,
+    /// Partition this client attached to, so reconnected sockets send `ATTACH`
+    /// and wait for `ATTACHED` before re-sending requests or resuming
+    /// subscriptions.
+    attach_to: Option<PartitionId>,
 }
 
 impl fmt::Debug for Client {
@@ -1002,6 +1036,7 @@ impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
             .field("peer", &self.stream.peer_addr().ok())
+            .field("attached", &self.codec.attached_partition())
             .field("last_request", &self.last_request)
             .field("unsent", &self.codec.output().len())
             .field("waiting", &self.inbox.len())
@@ -1289,7 +1324,10 @@ impl Client {
         stream.set_write_timeout(Some(STALL_TICK))?;
         let mut client = Client {
             stream,
-            codec: ClientCodec::asking(config.clone(), zr_wire::frame::CAP_PROMISE),
+            codec: ClientCodec::asking(
+                config.clone(),
+                zr_wire::frame::CAP_PROMISE | zr_wire::frame::CAP_AFFINE,
+            ),
             inbox: Inbox::new(DEFAULT_MAX_QUEUED),
             autoflush: true,
             rbuf: vec![0; READ_BUF],
@@ -1320,6 +1358,7 @@ impl Client {
             replay: Replay::default(),
             lost: BTreeSet::new(),
             promises: PromiseState::default(),
+            attach_to: None,
         };
         client.inbox.set_max_bytes(DEFAULT_MAX_QUEUED_BYTES);
         client.codec.hello().map_err(wire_error)?;
@@ -1390,6 +1429,129 @@ impl Client {
     /// 2+ negotiation.
     pub(crate) fn server_hello(&self) -> Option<&zr_wire::frame::ServerHello> {
         self.codec.server_hello()
+    }
+
+    /// Whether both sides negotiated partition-affine attachment (`CAP_AFFINE`)
+    /// on the active connection.
+    pub fn supports_affine(&self) -> bool {
+        self.codec.reads_affine()
+    }
+
+    /// The partition this connection is currently attached to, if [`attach`](Client::attach)
+    /// succeeded on the active connection.
+    pub fn attached_partition(&self) -> Option<PartitionId> {
+        self.codec.attached_partition()
+    }
+
+    /// The active outbound frame limits enforced on this connection, tightened
+    /// by the server's hello and (once attached) by the server's `ATTACHED`
+    /// answer.
+    pub fn limits(&self) -> &FrameLimits {
+        self.codec.limits()
+    }
+
+    /// Sends an `ATTACH` frame requesting that the server hand this connection
+    /// directly to `partition`'s serving thread, and waits for `ATTACHED` for
+    /// at most [`HELLO_WAIT`] (or the client's shorter read timeout).
+    ///
+    /// Must be called after a hello that negotiated `CAP_AFFINE` and before the
+    /// first request on the connection.
+    ///
+    /// Both an accepted attachment (`attached.is_ok()`) and a server refusal
+    /// (`attached.refusal.is_some()`) return `Ok(attached)`. When accepted, the
+    /// connection adopts the tightened attached frame limits (at most 64 KiB
+    /// frames, no blob frames) and remembers `partition` so that any subsequent
+    /// reconnect completes `HELLO` and `ATTACH`/`ATTACHED` before re-sending
+    /// requests or resuming subscriptions. When refused, the connection remains
+    /// an ordinary edge connection with its hello limits.
+    ///
+    /// Returns an `Err` of kind [`io::ErrorKind::InvalidInput`] (without ending
+    /// the connection) if the server did not advertise `CAP_AFFINE`, a request
+    /// has already been queued, or `attach` was already called on this
+    /// connection. Returns a connection or timeout error if the transport fails
+    /// or `ATTACHED` does not arrive in time.
+    pub fn attach(&mut self, partition: PartitionId) -> io::Result<Attached> {
+        let wait = self.read_timeout.map_or(HELLO_WAIT, |t| t.min(HELLO_WAIT));
+        self.attach_within(partition, wait)
+    }
+
+    /// Sends `ATTACH(partition)` and waits for `ATTACHED` for at most `wait`.
+    fn attach_within(&mut self, partition: PartitionId, wait: Duration) -> io::Result<Attached> {
+        if let Some(failure) = self.failed.as_ref().or(self.write_end.as_ref()) {
+            return Err(failure.to_error());
+        }
+        if self.down {
+            self.redial(self.deadline(Instant::now()))?;
+        }
+        self.codec
+            .attach(partition)
+            .map_err(|error| self.wire_failure(error))?;
+        let started = Instant::now();
+        let prev_read = self.read_timeout;
+        self.read_timeout = Some(wait);
+        let answered = self.attach_answer(started);
+        self.read_timeout = prev_read;
+        if let Err(error) = answered {
+            // Once ATTACH was queued, the wire protocol forbids sending any
+            // other frame until ATTACHED arrives; do not leave a half-attached
+            // connection usable on timeout or I/O failure.
+            if self.codec.awaiting_attach() && self.failed.is_none() {
+                self.failed = Some(Failure::from_io(&error));
+            }
+            return Err(error);
+        }
+        let Some(&attached) = self.codec.attached() else {
+            let error = io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attach completed without an ATTACHED answer",
+            );
+            self.failed = Some(Failure::from_io(&error));
+            return Err(error);
+        };
+        if attached.is_ok() {
+            self.attach_to = Some(partition);
+        }
+        Ok(attached)
+    }
+
+    /// Flushes a queued `ATTACH` frame and reads until `ATTACHED` has been
+    /// decoded (or the connection errors or times out).
+    fn attach_answer(&mut self, started: Instant) -> io::Result<()> {
+        while self.codec.awaiting_attach() {
+            if !self.codec.output().is_empty() {
+                if let Some(failure) = &self.write_end {
+                    return Err(failure.to_error());
+                }
+                let _ = self.send_queued(Some(started))?;
+            }
+            let event = match self.next_event() {
+                Ok(event) => event,
+                Err(_) if !self.codec.awaiting_attach() => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            match event {
+                Some(WireEvent::GoAway { code, detail }) => {
+                    let error = self.wire_failure(ClientError::GoneAway { code, detail });
+                    if self.codec.awaiting_attach() {
+                        return Err(error);
+                    }
+                }
+                Some(WireEvent::Outbound(outbound)) => {
+                    if self.inbox.is_full() {
+                        return Err(self.queue_full());
+                    }
+                    self.inbox.push(outbound);
+                }
+                Some(_) => {}
+                None if self.codec.awaiting_attach() => {
+                    if self.codec.output().is_empty() {
+                        self.fill(started)?;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
     }
 
     /// Chooses whether each request is sent as soon as it is queued, which
@@ -1936,6 +2098,24 @@ impl Client {
         self.call_outbound(message).map(|outbound| outbound.reply)
     }
 
+    /// Sends one message and waits for its reply and promise metadata.
+    pub(crate) fn call_promised(&mut self, message: Message) -> io::Result<PromisedReply> {
+        self.call_outbound(message).map(PromisedReply::from)
+    }
+
+    /// Whether the connection has been quiet long enough that an idle close
+    /// race with the server is plausible (at least a quarter of the server's
+    /// advertised idle timeout).
+    pub(crate) fn near_idle(&self) -> bool {
+        let idle = self
+            .codec
+            .server_hello()
+            .and_then(|hello| hello.idle_timeout_ms)
+            .map_or(SERVER_IDLE, Duration::from_millis);
+        let threshold = (idle / 4).max(Duration::from_millis(1));
+        self.last_sent.elapsed() >= threshold
+    }
+
     /// Sends one message with an explicit requested [`Promise`] (for commands)
     /// or read point (for queries and subscriptions) and waits for its reply,
     /// returning both the reply and its promise wrapper metadata.
@@ -2381,6 +2561,150 @@ impl Client {
     /// The address of the server.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.stream.peer_addr()
+    }
+
+    /// Sets the next request id assigned by this connection's codec.
+    pub(crate) fn set_next_request(&mut self, request: RequestId) {
+        self.codec.set_next_request(request);
+    }
+
+    /// Returns the next request id this connection's codec will assign.
+    pub(crate) fn next_request(&self) -> RequestId {
+        self.codec.next_request()
+    }
+
+    /// Whether the connection has failed or can no longer be written to.
+    pub(crate) fn is_over(&self) -> bool {
+        self.failed.is_some() || self.write_end.is_some()
+    }
+
+    /// Whether reconnect is enabled on this connection.
+    pub(crate) fn has_reconnect(&self) -> bool {
+        self.again.is_some()
+    }
+
+    /// Whether the connection is currently lost and awaiting redial.
+    pub(crate) fn is_down(&self) -> bool {
+        self.down
+    }
+
+    /// Whether this connection has no waiting replies, no unsent bytes, and no
+    /// in-flight requests or active subscriptions tracked for reconnect.
+    pub(crate) fn is_idle_clean(&self) -> bool {
+        self.waiting() == 0
+            && self.unsent() == 0
+            && self.again.as_deref().is_none_or(|a| {
+                a.open.is_empty()
+                    && a.subs.is_empty()
+                    && a.ending.is_empty()
+                    && a.backlog.is_empty()
+            })
+    }
+
+    /// Checks without blocking whether an idle connection has already been
+    /// closed by the server (`GOAWAY` or EOF) before writing a new request.
+    ///
+    /// Performs zero syscalls when the connection was active within half the
+    /// server's advertised idle timeout. Returns `true` when the connection is
+    /// dead and cannot reconnect on its own (so [`AffineClient`] can forget
+    /// and recreate it). When reconnect is enabled and a reconnectable close is
+    /// observed, transitions the connection to `down` so the next call redials
+    /// and re-attaches before sending.
+    pub(crate) fn probe_idle_closed(&mut self) -> bool {
+        if self.failed.is_some() || self.write_end.is_some() {
+            return self.again.is_none();
+        }
+        if self.down {
+            return false;
+        }
+        let idle = self
+            .codec
+            .server_hello()
+            .and_then(|hello| hello.idle_timeout_ms)
+            .map_or(SERVER_IDLE, Duration::from_millis);
+        let threshold = (idle / 2).max(Duration::from_millis(1));
+        if self.last_sent.elapsed() < threshold {
+            return false;
+        }
+        let read_res = self.read_ahead().and_then(|_| self.take_arrived());
+        if let Err(error) = read_res {
+            if self.again.is_some() && self.recover(error).is_ok() {
+                return false;
+            }
+            return true;
+        }
+        if self.rpos == self.rlen
+            && self.codec.pending() == 0
+            && let Some(error) = self.read_ended()
+        {
+            if self.again.is_some() && self.recover(error).is_ok() {
+                return false;
+            }
+            return true;
+        }
+        self.failed.is_some() || self.write_end.is_some()
+    }
+
+    /// Attempts to return one already-arrived or non-blockingly readable
+    /// outbound message without waiting for the server.
+    pub(crate) fn try_recv_nonblocking(&mut self) -> io::Result<Option<Outbound>> {
+        if let Some(outbound) = self.inbox.pop() {
+            return self.delivered(outbound).map(Some);
+        }
+        while let Some(event) = self.replay.pop() {
+            if let WireEvent::Outbound(outbound) = event {
+                return self.delivered(outbound).map(Some);
+            }
+        }
+        if let Some(failure) = &self.failed {
+            return Err(failure.to_error());
+        }
+        if self.down {
+            return Ok(None);
+        }
+        let read_res = self.read_ahead().and_then(|_| self.take_arrived());
+        if let Err(error) = read_res {
+            self.recover(error)?;
+            if let Some(outbound) = self.inbox.pop() {
+                return self.delivered(outbound).map(Some);
+            }
+            while let Some(event) = self.replay.pop() {
+                if let WireEvent::Outbound(outbound) = event {
+                    return self.delivered(outbound).map(Some);
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(outbound) = self.inbox.pop() {
+            return self.delivered(outbound).map(Some);
+        }
+        if self.rpos == self.rlen
+            && self.codec.pending() == 0
+            && let Some(error) = self.read_ended()
+        {
+            self.recover(error)?;
+            if let Some(outbound) = self.inbox.pop() {
+                return self.delivered(outbound).map(Some);
+            }
+            while let Some(event) = self.replay.pop() {
+                if let WireEvent::Outbound(outbound) = event {
+                    return self.delivered(outbound).map(Some);
+                }
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    /// Waits for the next outbound message for at most `timeout` (clamped by
+    /// any shorter read timeout already configured on this client).
+    pub(crate) fn recv_within(&mut self, timeout: Duration) -> io::Result<Outbound> {
+        let prev = self.read_timeout;
+        let bound = prev.map_or(timeout, |limit| limit.min(timeout));
+        self.read_timeout = Some(bound.max(Duration::from_millis(1)));
+        let res = self.recv();
+        self.read_timeout = prev;
+        res
     }
 
     /// Checks that requests can still be sent, and sends what is queued if
@@ -2877,20 +3201,23 @@ impl Client {
     }
 
     /// Makes a new connection to where this one was made. Connecting, the
-    /// handshake under TLS and the answer to the hello together have `left`,
-    /// and at most [`HELLO_WAIT`]: one deadline, fixed before connecting.
+    /// handshake under TLS, the answer to the hello and, for an attached
+    /// client, the `ATTACH` / `ATTACHED` exchange together have `left`, and at
+    /// most [`HELLO_WAIT`]: one deadline, fixed before connecting.
     fn dial_again(&self, left: Duration) -> io::Result<Client> {
         let budget = left.min(HELLO_WAIT).max(Duration::from_millis(1));
         let deadline = Instant::now() + budget;
         let config = self.config.clone();
-        match &self.dial {
-            None => Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "the address the connection was made to is not known",
-            )),
+        let mut fresh = match &self.dial {
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the address the connection was made to is not known",
+                ));
+            }
             Some(Dial::Plain(addr)) => {
                 let stream = TcpStream::connect_timeout(addr, budget)?;
-                Client::plain(stream, config, left_until(deadline))
+                Client::plain(stream, config, left_until(deadline))?
             }
             #[cfg(feature = "tls")]
             Some(Dial::Tls {
@@ -2900,17 +3227,31 @@ impl Client {
             }) => {
                 let stream = TcpStream::connect_timeout(addr, budget)?;
                 let (name, settings) = (name.clone(), Arc::clone(settings));
-                Client::over_tls(stream, name, settings, config, Some(deadline))
+                Client::over_tls(stream, name, settings, config, Some(deadline))?
             }
             #[cfg(unix)]
             Some(Dial::Shm {
                 path,
                 wake,
                 peer_uid,
-            }) => {
-                Client::connect_shm_configured(path, config, *wake, *peer_uid, left_until(deadline))
-            }
+            }) => Client::connect_shm_configured(
+                path,
+                config,
+                *wake,
+                *peer_uid,
+                left_until(deadline),
+            )?,
+        };
+        if fresh.failed.is_none()
+            && let Some(partition) = self.attach_to
+            && fresh.supports_affine()
+        {
+            // A refused ATTACH is not an error: the connection remains an
+            // ordinary one and still carries every kept request because
+            // attached limits are no larger than hello limits.
+            let _ = fresh.attach_within(partition, left_until(deadline))?;
         }
+        Ok(fresh)
     }
 
     /// Takes over the connection of `fresh`, made to replace the one that
@@ -3044,13 +3385,18 @@ impl Client {
                 self.rbuf.shrink_to_fit();
             }
             let quiet = |every: Duration| self.last_sent.elapsed() >= every;
-            if may_ping && self.write_end.is_none() && self.keepalive().is_some_and(quiet) {
+            let can_ping = !self.codec.awaiting_attach() && !self.codec.awaiting_hello();
+            if may_ping
+                && can_ping
+                && self.write_end.is_none()
+                && self.keepalive().is_some_and(quiet)
+            {
                 self.keepalive_ping(started)?;
                 may_ping = false;
                 continue;
             }
             may_ping = true;
-            let mut wait = self.keepalive();
+            let mut wait = can_ping.then(|| self.keepalive()).flatten();
             // Whether the server has been silent for too long is decided by
             // a read that begins once the wait for it has passed.
             let overdue = self.pong_overdue();
