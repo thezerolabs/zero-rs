@@ -32,10 +32,16 @@ pub(crate) const SEG_HEADER: usize = 64;
 pub(crate) const FRAME_HEADER: usize = 48;
 /// How much is read at a time when scanning a segment.
 pub(crate) const READ_AHEAD: usize = 256 * 1024;
-/// Where in the flags of a batch header of formats 2 and 3 the length of its
+/// Where in the flags of a batch header of formats 2, 3 and 5 the length of its
 /// padding starts: the high 16 bits are the number of zero bytes that follow
-/// the body, and the low 16 bits are not defined (D401).
+/// the body (D401). In format 5 single-node segments, bits 0..4 hold `c`
+/// (batches already in flight at begin, 0..=15), bits 4..8 hold `k` (maximum
+/// writes in flight minus one, 0..=15), and bits 8..16 must be zero.
 const PAD_SHIFT: u32 = 16;
+const IN_FLIGHT_MASK: u32 = 0x0f;
+const MAX_IN_FLIGHT_SHIFT: u32 = 4;
+const MAX_IN_FLIGHT_MASK: u32 = 0x0f;
+const FLIGHT_LOW_MASK: u32 = 0xff;
 /// The most padding a batch can carry.
 pub(crate) const MAX_PAD: u64 = u16::MAX as u64;
 
@@ -658,8 +664,30 @@ pub(crate) fn encode_frame(
     records: &Records,
     pad: usize,
 ) -> u64 {
+    encode_frame_with_flight(out, seal, first, view, parent, records, pad, 0, 0)
+}
+
+/// Like [`encode_frame`], also recording the format-5 in-flight counts:
+/// `in_flight` (`c`, batches already in flight when this batch began) and
+/// `max_in_flight` (`k`, maximum writes in flight minus one). Both are zero
+/// when writing with one write in flight (`K = 1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_with_flight(
+    out: &mut Vec<u8>,
+    seal: Seal,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    records: &Records,
+    pad: usize,
+    in_flight: u8,
+    max_in_flight: u8,
+) -> u64 {
     debug_assert!(pad as u64 <= MAX_PAD);
     debug_assert!(seal.format.chained());
+    debug_assert!(in_flight <= max_in_flight);
+    debug_assert!(usize::from(max_in_flight) < zr_io::MAX_WRITES_IN_FLIGHT);
+    debug_assert!(seal.format == Format::V5 || (in_flight == 0 && max_in_flight == 0));
     let start = out.len();
     out.resize(start + FRAME_HEADER, 0);
     for r in records.iter() {
@@ -680,6 +708,8 @@ pub(crate) fn encode_frame(
         body_crc,
         pad: pad as u32,
         marked: false,
+        in_flight,
+        max_in_flight,
     };
     out[start..start + FRAME_HEADER].copy_from_slice(&encode_frame_header(seal, &header));
     batch_chain_hash(parent, view, first.0, count, body_crc)
@@ -694,14 +724,18 @@ pub(crate) fn encode_frame_header(seal: Seal, header: &FrameHeader) -> [u8; FRAM
     h[24..32].copy_from_slice(&header.parent.to_le_bytes());
     h[32..36].copy_from_slice(&header.body_len.to_le_bytes());
     h[36..40].copy_from_slice(&header.body_crc.to_le_bytes());
-    // Bytes 40..44 are flags: the length of the padding in the high half, and
-    // the group-entry mark in bit 0 for replica frames (bit 1 reserved).
-    let flags = (header.pad << PAD_SHIFT)
-        | if header.marked {
-            batch::BATCH_FLAG_GROUP
-        } else {
-            0
-        };
+    // Bytes 40..44 are flags: padding length in the high half, the group-entry
+    // mark in bit 0 for replica frames, or format-5 in-flight counts `(c, k)`
+    // in bits 0..8 for single-node logs (all zero at `K = 1`).
+    debug_assert!(header.in_flight <= header.max_in_flight);
+    debug_assert!(usize::from(header.max_in_flight) < zr_io::MAX_WRITES_IN_FLIGHT);
+    debug_assert!(!header.marked || (header.in_flight == 0 && header.max_in_flight == 0));
+    let low = if header.marked {
+        batch::BATCH_FLAG_GROUP
+    } else {
+        u32::from(header.in_flight) | (u32::from(header.max_in_flight) << MAX_IN_FLIGHT_SHIFT)
+    };
+    let flags = (header.pad << PAD_SHIFT) | low;
     h[40..44].copy_from_slice(&flags.to_le_bytes());
     // Nothing is written under a seal whose secret is not known.
     seal_frame_header(&mut h, seal);
@@ -747,6 +781,12 @@ pub(crate) struct FrameHeader {
     /// Whether bit 0 ([`batch::BATCH_FLAG_GROUP`]) is set. Always `false` in
     /// single-node logs and in format 1.
     pub marked: bool,
+    /// Number of batches already in flight when this batch began (`c`, 0..=15).
+    /// Always 0 in formats 1 to 3 and when `K = 1`.
+    pub in_flight: u8,
+    /// Maximum writes in flight minus one (`k`, 0..=15). Always 0 in formats 1
+    /// to 3 and when `K = 1`.
+    pub max_in_flight: u8,
 }
 
 /// What the bytes where a batch header would be turned out to hold.
@@ -812,14 +852,23 @@ fn peek_frame_inner(h: &[u8], seal: Seal, allow_group_mark: bool) -> Peek {
             body_crc: u32_at(h, 20),
             pad: 0,
             marked: false,
+            in_flight: 0,
+            max_in_flight: 0,
         },
         Format::V2 | Format::V3 | Format::V5 => {
             let flags = u32_at(h, 40);
             let low = flags & ((1 << PAD_SHIFT) - 1);
-            let marked = if low == 0 {
-                false
+            let (marked, in_flight, max_in_flight) = if low == 0 {
+                (false, 0, 0)
             } else if allow_group_mark && low == batch::BATCH_FLAG_GROUP {
-                true
+                (true, 0, 0)
+            } else if !allow_group_mark && format == Format::V5 && (low & !FLIGHT_LOW_MASK) == 0 {
+                let c = (low & IN_FLIGHT_MASK) as u8;
+                let k = ((low >> MAX_IN_FLIGHT_SHIFT) & MAX_IN_FLIGHT_MASK) as u8;
+                if c > k {
+                    return Peek::Wrong("batch header names more writes in flight than its limit");
+                }
+                (false, c, k)
             } else {
                 return Peek::Wrong("batch header has flags this version does not know");
             };
@@ -832,6 +881,8 @@ fn peek_frame_inner(h: &[u8], seal: Seal, allow_group_mark: bool) -> Peek {
                 body_crc: u32_at(h, 36),
                 pad: flags >> PAD_SHIFT,
                 marked,
+                in_flight,
+                max_in_flight,
             }
         }
     };
@@ -912,6 +963,9 @@ pub(crate) enum Torn {
     Maybe {
         zeros_from: Option<u64>,
         batch_from: Option<u64>,
+        /// For a format-5 batch whose own header passed its seal (e.g. torn
+        /// body), its recorded `max_in_flight` (`k = K - 1`).
+        max_in_flight: Option<u8>,
     },
 }
 
@@ -929,6 +983,10 @@ pub(crate) struct Batch {
     pub hash: u64,
     /// The offset just after it.
     pub end: u64,
+    /// Batches already in flight when this batch began (`c`, 0..=15).
+    pub in_flight: u8,
+    /// Maximum writes in flight minus one (`k`, 0..=15).
+    pub max_in_flight: u8,
 }
 
 impl Batch {
@@ -1001,6 +1059,7 @@ pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
             return Torn::Maybe {
                 zeros_from: len_kept.then(|| body_at + u32_at(h, body_len.start) as u64),
                 batch_from: Some(body_at),
+                max_in_flight: None,
             };
         }
     }
@@ -1010,6 +1069,7 @@ pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
         return Torn::Maybe {
             zeros_from: Some(offset + len as u64),
             batch_from: None,
+            max_in_flight: None,
         };
     }
     Torn::No
@@ -1135,6 +1195,81 @@ pub(crate) fn batch_after(
             break;
         }
         // The windows overlap, so that no header is missed where two meet.
+        at += (n - span + 1) as u64;
+    }
+    Ok(false)
+}
+
+/// Whether sealed batch headers in `from..size` prove that the hole at position
+/// `next` was already durable before a later batch began.
+///
+/// Scans in offset order without double-counting across chunk boundaries. Any
+/// header of formats 1 to 3 at or past `next`, or any header whose `first`
+/// equals `next`, is unconditional damage. For format-5 headers with
+/// `first > next`, let `seen` be the number of such headers encountered before
+/// header `m`: if `m.in_flight <= seen`, then `m` started strictly after the
+/// hole was durable (`m - h >= seen + 1 > c_m`), so the hole is damage. At
+/// `K = 1` every `in_flight` is `0`, matching [`batch_after`] identically.
+pub(crate) fn hole_is_damage(
+    file: &dyn File,
+    from: u64,
+    size: u64,
+    next: Lsn,
+    seals: &[Seal],
+) -> io::Result<bool> {
+    const CHUNK: usize = 1 << 20;
+    let lens = || seals.iter().map(|s| s.format.frame_header());
+    let span = lens().max().unwrap_or(0);
+    let shortest = lens().min().unwrap_or(0);
+    if shortest == 0 || from >= size {
+        return Ok(false);
+    }
+    let mut buf = vec![0u8; CHUNK + span];
+    let mut scanned_to = vec![from; seals.len()];
+    let mut seen: usize = 0;
+    let mut at = from;
+    while at + shortest as u64 <= size {
+        let want = buf.len().min((size - at) as usize);
+        let mut n = 0usize;
+        while n < want {
+            let got = file.read_at(at + n as u64, &mut buf[n..want])?;
+            if got == 0 {
+                break;
+            }
+            n += got;
+        }
+        if n < shortest {
+            break;
+        }
+        let window = &buf[..n];
+        for i in 0..=n - shortest {
+            let abs = at + i as u64;
+            for (si, seal) in seals.iter().enumerate() {
+                if abs < scanned_to[si] {
+                    continue;
+                }
+                let len = seal.format.frame_header();
+                if i + len <= n {
+                    scanned_to[si] = abs + 1;
+                    let magic_at = if seal.is_reused() { i + len - 4 } else { i };
+                    if window[magic_at..magic_at + 4] == seal.magic()
+                        && let Peek::Header(h) = peek_frame(&window[i..i + len], *seal)
+                        && h.first >= next
+                    {
+                        if h.first == next || seal.format != Format::V5 {
+                            return Ok(true);
+                        }
+                        if usize::from(h.in_flight) <= seen {
+                            return Ok(true);
+                        }
+                        seen = seen.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if at + n as u64 >= size || n <= span {
+            break;
+        }
         at += (n - span + 1) as u64;
     }
     Ok(false)
@@ -1305,6 +1440,7 @@ impl SegReader {
                 torn: Torn::Maybe {
                     zeros_from: Some(end),
                     batch_from: None,
+                    max_in_flight: (self.format == Format::V5).then_some(header.max_in_flight),
                 },
             });
         }
@@ -1379,6 +1515,8 @@ impl SegReader {
             parent: header.parent,
             hash,
             end,
+            in_flight: header.in_flight,
+            max_in_flight: header.max_in_flight,
         }
     }
 
@@ -3643,6 +3781,7 @@ mod tests {
             Torn::Maybe {
                 zeros_from: Some(body_at + u32_at(h, 32) as u64),
                 batch_from: Some(body_at),
+                max_in_flight: None,
             }
         );
         let mut second_lost = h.to_vec();
@@ -3652,6 +3791,7 @@ mod tests {
             Torn::Maybe {
                 zeros_from: None,
                 batch_from: Some(body_at),
+                max_in_flight: None,
             }
         );
     }
@@ -4221,5 +4361,157 @@ mod tests {
         assert_eq!(fresh_hash, hash);
         seal_frame_header(&mut fresh[..FRAME_HEADER], seal);
         assert_eq!(fresh, frame);
+    }
+
+    #[test]
+    fn format_5_in_flight_flags_round_trip_and_reject_invalid_values() {
+        let records = three_records();
+        for seal in [Seal::new(Format::V5, SECRET), Seal::reused(SECRET, 7)] {
+            let mut plain = Vec::new();
+            let mut zero_flight = Vec::new();
+            let h1 = super::encode_frame(&mut plain, seal, Lsn(10), 1, 0x55aa, &records, 32);
+            let h2 = super::encode_frame_with_flight(
+                &mut zero_flight,
+                seal,
+                Lsn(10),
+                1,
+                0x55aa,
+                &records,
+                32,
+                0,
+                0,
+            );
+            assert_eq!(h1, h2);
+            assert_eq!(plain, zero_flight);
+            assert_eq!(&plain[40..42], &[0, 0]);
+
+            for (c, k) in [(0, 0), (0, 3), (2, 3), (3, 3), (15, 15)] {
+                let mut frame = Vec::new();
+                super::encode_frame_with_flight(
+                    &mut frame,
+                    seal,
+                    Lsn(10),
+                    1,
+                    0x55aa,
+                    &records,
+                    32,
+                    c,
+                    k,
+                );
+                let low = u16::from_le_bytes([frame[40], frame[41]]);
+                assert_eq!(low, u16::from(c) | (u16::from(k) << 4));
+                match super::peek_frame(&frame[..FRAME_HEADER], seal) {
+                    Peek::Header(ph) => {
+                        assert_eq!(ph.in_flight, c);
+                        assert_eq!(ph.max_in_flight, k);
+                        assert_eq!(ph.pad, 32);
+                    }
+                    other => panic!("expected Header for ({c}, {k}), got {other:?}"),
+                }
+            }
+
+            // c > k is refused as Peek::Wrong even when freshly sealed.
+            let mut bad_ck = plain.clone();
+            bad_ck[40] = (3 << 4) | 4;
+            seal_frame_header(&mut bad_ck[..FRAME_HEADER], seal);
+            assert!(matches!(
+                super::peek_frame(&bad_ck[..FRAME_HEADER], seal),
+                Peek::Wrong(_)
+            ));
+
+            // Reserved bits 8..16 must remain zero.
+            let mut bad_hi = plain.clone();
+            bad_hi[41] = 0x01;
+            seal_frame_header(&mut bad_hi[..FRAME_HEADER], seal);
+            assert!(matches!(
+                super::peek_frame(&bad_hi[..FRAME_HEADER], seal),
+                Peek::Wrong(_)
+            ));
+        }
+
+        // Earlier single-node formats still refuse any non-zero low flag bits.
+        for seal in [
+            Seal::without_secret(Format::V2),
+            Seal::new(Format::V3, SECRET),
+        ] {
+            let mut frame = Vec::new();
+            super::encode_frame(&mut frame, seal, Lsn(4), 0, 0, &records, 0);
+            frame[40] = 0x10;
+            seal_frame_header(&mut frame[..FRAME_HEADER], seal);
+            assert!(matches!(
+                super::peek_frame(&frame[..FRAME_HEADER], seal),
+                Peek::Wrong(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn hole_is_damage_distinguishes_in_flight_tails_from_durable_holes() {
+        let records = three_records();
+        let disk = zr_io::SimDisk::new(7, zr_io::SimClock::new(0));
+        let dir = disk.dir("holes");
+
+        for (tag, seal) in [
+            ("fresh", Seal::new(Format::V5, SECRET)),
+            ("reused", Seal::reused(SECRET, 9)),
+        ] {
+            // Empty tail has no damage.
+            let mut empty = dir.create(&format!("{tag}-empty")).unwrap();
+            empty.set_len(16_384).unwrap();
+            assert!(!super::hole_is_damage(&*empty, 4096, 16_384, Lsn(10), &[seal]).unwrap());
+
+            // In-flight tail: batches at Lsn(13) (c=1, k=3) and Lsn(16) (c=2, k=3)
+            // could both have started while Lsn(10) was still in flight.
+            let mut flight = dir.create(&format!("{tag}-flight")).unwrap();
+            flight.set_len(16_384).unwrap();
+            let mut b1 = Vec::new();
+            super::encode_frame_with_flight(&mut b1, seal, Lsn(13), 0, 0, &records, 0, 1, 3);
+            let mut b2 = Vec::new();
+            super::encode_frame_with_flight(&mut b2, seal, Lsn(16), 0, 0, &records, 0, 2, 3);
+            flight.write_at(4096, &b1).unwrap();
+            flight.write_at(8192, &b2).unwrap();
+            assert!(!super::hole_is_damage(&*flight, 4096, 16_384, Lsn(10), &[seal]).unwrap());
+
+            // Batch starting right at `next` (Lsn(10)) is always damage.
+            let mut at_next = dir.create(&format!("{tag}-next")).unwrap();
+            at_next.set_len(16_384).unwrap();
+            let mut bn = Vec::new();
+            super::encode_frame_with_flight(&mut bn, seal, Lsn(10), 0, 0, &records, 0, 3, 3);
+            at_next.write_at(4096, &bn).unwrap();
+            assert!(super::hole_is_damage(&*at_next, 4096, 16_384, Lsn(10), &[seal]).unwrap());
+
+            // First batch past hole with c=0 proves the missing batch was durable.
+            let mut c0 = dir.create(&format!("{tag}-c0")).unwrap();
+            c0.set_len(16_384).unwrap();
+            let mut bc0 = Vec::new();
+            super::encode_frame_with_flight(&mut bc0, seal, Lsn(13), 0, 0, &records, 0, 0, 3);
+            c0.write_at(4096, &bc0).unwrap();
+            assert!(super::hole_is_damage(&*c0, 4096, 16_384, Lsn(10), &[seal]).unwrap());
+
+            // Second batch past hole with c=1 (seen==1 => c <= seen) is durable damage.
+            let mut c11 = dir.create(&format!("{tag}-c11")).unwrap();
+            c11.set_len(16_384).unwrap();
+            let mut b2_bad = Vec::new();
+            super::encode_frame_with_flight(&mut b2_bad, seal, Lsn(16), 0, 0, &records, 0, 1, 3);
+            c11.write_at(4096, &b1).unwrap();
+            c11.write_at(8192, &b2_bad).unwrap();
+            assert!(super::hole_is_damage(&*c11, 4096, 16_384, Lsn(10), &[seal]).unwrap());
+
+            // A single batch spanning the 1 MiB scan chunk boundary is counted once.
+            let big_size = (1 << 20) + 8192;
+            let mut span = dir.create(&format!("{tag}-span")).unwrap();
+            span.set_len(big_size).unwrap();
+            span.write_at((1 << 20) - 16, &b1).unwrap();
+            assert!(!super::hole_is_damage(&*span, 0, big_size, Lsn(10), &[seal]).unwrap());
+        }
+
+        // Format V3 never overlaps writes, so any V3 batch past a hole is damage.
+        let v3 = Seal::new(Format::V3, SECRET);
+        let mut f_v3 = dir.create("v3-hole").unwrap();
+        f_v3.set_len(16_384).unwrap();
+        let mut bv3 = Vec::new();
+        super::encode_frame(&mut bv3, v3, Lsn(13), 0, 0, &records, 0);
+        f_v3.write_at(4096, &bv3).unwrap();
+        assert!(super::hole_is_damage(&*f_v3, 4096, 16_384, Lsn(10), &[v3]).unwrap());
     }
 }

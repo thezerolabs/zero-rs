@@ -150,6 +150,8 @@ pub fn encode_marked_batch_header(header: &BatchHeader, marked: bool) -> [u8; BA
         body_crc: header.body_crc,
         pad: 0,
         marked,
+        in_flight: 0,
+        max_in_flight: 0,
     };
     format::encode_frame_header(seal(), &raw)
 }

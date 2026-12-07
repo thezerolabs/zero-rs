@@ -164,6 +164,7 @@ pub fn torn_header(h: &[u8], offset: u64, format: u8) -> Option<(Option<u64>, Op
         Torn::Maybe {
             zeros_from,
             batch_from,
+            ..
         } => Some((zeros_from, batch_from)),
     }
 }

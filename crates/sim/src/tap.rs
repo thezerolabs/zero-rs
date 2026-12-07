@@ -61,6 +61,10 @@ impl Log for Tap {
         self.inner.max_batch()
     }
 
+    fn appends_in_flight(&self) -> usize {
+        self.inner.appends_in_flight()
+    }
+
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
         {
             // The copy is taken before the log is asked: a batch the log
@@ -195,6 +199,10 @@ mod tests {
             Lsn(1)
         }
 
+        fn appends_in_flight(&self) -> usize {
+            4
+        }
+
         fn begin_append(&mut self, _: &Records) -> Result<(), LogError> {
             Err(LogError::Busy)
         }
@@ -238,6 +246,7 @@ mod tests {
         let tap = Tap::new(Box::new(Everything { last: 5 }), Written::default());
         assert_eq!(tap.last(), Lsn(5));
         assert_eq!(tap.durable(), Lsn(3));
+        assert_eq!(tap.appends_in_flight(), 4);
         assert_eq!(tap.damage_at_open(), Some(kept()));
         let Some(mut scrub) = tap.scrubber() else {
             panic!("the tap hid the log's scrubber");

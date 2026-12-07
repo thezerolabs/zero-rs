@@ -171,10 +171,22 @@ pub trait Log: Send + 'static {
         1 << 30
     }
 
+    /// How many appends this log may carry in flight at once, at least 1.
+    ///
+    /// One by default. When greater than 1, [`Log::begin_append`] accepts up
+    /// to this many overlapping appends before returning [`LogError::Busy`],
+    /// and [`Log::poll_append`] still returns their outcomes strictly in the
+    /// order begun.
+    fn appends_in_flight(&self) -> usize {
+        1
+    }
+
     /// Starts appending `records` after the current end and syncing them.
-    /// They get the positions `last() + 1` onwards. Only one append may be in
-    /// flight; a second call before the first completes returns
-    /// [`LogError::Busy`].
+    /// They get consecutive positions following the last append begun. Up to
+    /// [`Log::appends_in_flight`] appends may be in flight at once (one by
+    /// default); a call that cannot start because the limit is reached or an
+    /// append must run alone (such as a segment roll or the first append after
+    /// open) returns [`LogError::Busy`].
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError>;
 
     /// Starts appending one group record, as
