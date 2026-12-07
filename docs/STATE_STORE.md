@@ -665,6 +665,13 @@ wait until repaired.
   After the **third sealed checkpoint** following the fact, no store file holds
   any byte of the deleted range (except files still pinned by an active view,
   export, or transfer, and cached blocks until evicted).
+- **Cryptographic-erasure replica convergence.** Because deterministic run files
+  require every replica to apply identical facts, a live group member whose
+  local replay would cross a cryptographically erased placement key (where
+  `App::decode_fact` returns `DecodeOutcome::Erased { by }`) does not replay
+  across the erasure position `q`; it converges by installing a peer sealed
+  checkpoint at or past `q` via [Section 9.1](#91-streaming-sealed-checkpoints)
+  (see [ERASURE.md](ERASURE.md), Section 8).
 
 ## 6. Cross-thread reads at a committed position
 

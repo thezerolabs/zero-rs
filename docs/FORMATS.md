@@ -33,7 +33,7 @@ the code named in its row; this page does not repeat it.
 | Pin mark | `pinned-<partition>.lsn`, `pinned-<partition>.tmp` | 1: `ZRPN` | none | writes, reads | `crates/blob/src/file.rs` |
 | Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | `crates/blob/src/file.rs` |
 | JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in this version every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export this version has opened | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
-| Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1, its first byte | writes, reads | writes, reads | `ext/seal/src/envelope.rs` |
+| Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1 and 2, its first byte; 2 binds the item's key id, partition, position, domain and (for facts and replies) routing key into the authenticated data | writes and reads 1, refuses 2 | reads 1 and 2, writes 2 | `ext/seal/src/envelope.rs` |
 | Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed; then, when the directory has a routing seed, `seed siphash-1-3 ` and the seed's 16 bytes in 32 lowercase hex digits and a line feed, written with the count in one write | writes and reads the count; refuses a seed line as damage | writes, reads both; leaves a count alone as it is; refuses another routing scheme by name | `crates/runtime/src/storage.rs` |
 | Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | `crates/runtime/src/storage.rs` |
 
@@ -412,9 +412,25 @@ reads its newest file's header at a start, so it refuses an export once
 this version has opened it: "does not begin with a header this sink
 wrote".
 
-The sealed envelope is version 1 in both: the version byte, a key id, a
-nonce, the ciphertext and a tag, with the version, the kind of item and the
-key id as additional authenticated data.
+The sealed envelope is version 1 in 0.2 and version 2 in this version, with the
+same 17-byte header and 16-byte authentication tag (`33` bytes overhead: the
+version byte, a big-endian `u32` key id, a 12-byte nonce, the ciphertext and a
+tag):
+
+- **Version 1** (`0.2`) authenticates the version byte, the kind of item
+  (`Fact`, `Reply` or `Snapshot`), and the key id as additional authenticated
+  data.
+- **Version 2** (this version) binds each item to its storage context via
+  canonical little-endian additional authenticated data: the ASCII domain tag
+  (`zr-seal-fact-v2`, `zr-seal-reply-v2` or `zr-seal-snap-v2`), the `key_id`
+  (`u32`), `partition` (`u32`), `lsn` (`u64`), and — for facts and replies —
+  `key_len` (`u32`) followed by the routing key bytes (see
+  [ERASURE.md](ERASURE.md)). Moving a version-2 fact, reply or snapshot to
+  another partition, position, domain or routing key fails authentication.
+
+This version reads both version 1 and version 2 envelopes (preserving upgrades
+from 0.2 data directories) and writes version 2. 0.2 reads version 1 only and
+refuses version 2 with an unsupported-version error.
 
 ## Tested against 0.2
 
