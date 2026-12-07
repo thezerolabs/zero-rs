@@ -4,9 +4,14 @@
 //! All nine timestamps on a request come from one process-wide monotonic clock
 //! ([`stamp_now`]), so intervals across edge threads, partition threads, and
 //! partition residents compare cleanly without clock-epoch skew.
+//!
+//! When enabled, each [`EdgePort`](crate::EdgePort) pre-allocates a bounded
+//! `InFlightStamps` table (`64 * 256` slots, roughly 1.5 MiB) so hot-path
+//! stamping never allocates. Partition-side stamping currently covers the
+//! standalone single-node `Partition` loop.
 
 use std::fmt::{self, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -49,7 +54,9 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 #[inline]
 pub fn stamp_now() -> Nanos {
     let base = *EPOCH.get_or_init(Instant::now);
-    (base.elapsed().as_nanos() as Nanos).saturating_add(1)
+    u64::try_from(base.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
 }
 
 #[inline]
@@ -339,8 +346,8 @@ impl BreakdownHistogram {
 /// Lock-free single-writer atomic backing for [`BreakdownHistogram`].
 struct AtomicBreakdownHistogram {
     counts: Box<[AtomicU64]>,
-    total: AtomicU64,
     max: AtomicU64,
+    sum_seq: AtomicU64,
     sum_lo: AtomicU64,
     sum_hi: AtomicU64,
 }
@@ -356,8 +363,8 @@ impl AtomicBreakdownHistogram {
         let counts: Box<[AtomicU64]> = (0..BUCKETS).map(|_| AtomicU64::new(0)).collect();
         AtomicBreakdownHistogram {
             counts,
-            total: AtomicU64::new(0),
             max: AtomicU64::new(0),
+            sum_seq: AtomicU64::new(0),
             sum_lo: AtomicU64::new(0),
             sum_hi: AtomicU64::new(0),
         }
@@ -373,15 +380,19 @@ impl AtomicBreakdownHistogram {
         }
         let lo = self.sum_lo.load(relaxed);
         let (next, carry) = lo.overflowing_add(value);
-        self.sum_lo.store(next, relaxed);
         if carry {
             let hi = self.sum_hi.load(relaxed);
+            let s = self.sum_seq.load(relaxed);
+            self.sum_seq.store(s.wrapping_add(1), relaxed);
+            fence(Ordering::Release);
+            self.sum_lo.store(next, relaxed);
             self.sum_hi.store(hi.wrapping_add(1), relaxed);
+            self.sum_seq.store(s.wrapping_add(2), Ordering::Release);
+        } else {
+            self.sum_lo.store(next, relaxed);
         }
         let slot = &self.counts[bucket(value)];
         slot.store(slot.load(relaxed).wrapping_add(1), relaxed);
-        let total = self.total.load(relaxed);
-        self.total.store(total.wrapping_add(1), Ordering::Release);
     }
 
     /// Merges all visible samples into `dst` without locking or allocating.
@@ -402,17 +413,21 @@ impl AtomicBreakdownHistogram {
         }
         dst.total += added;
         let max = self.max.load(relaxed);
-        let (mut hi, mut lo) = (0u64, 0u64);
-        for _ in 0..4 {
-            let h1 = self.sum_hi.load(relaxed);
-            let l = self.sum_lo.load(relaxed);
-            let h2 = self.sum_hi.load(relaxed);
-            hi = h2;
-            lo = l;
-            if h1 == h2 {
-                break;
+        let (lo, hi) = loop {
+            let s1 = self.sum_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
             }
-        }
+            let lo = self.sum_lo.load(relaxed);
+            let hi = self.sum_hi.load(relaxed);
+            fence(Ordering::Acquire);
+            let s2 = self.sum_seq.load(relaxed);
+            if s1 == s2 {
+                break (lo, hi);
+            }
+            std::hint::spin_loop();
+        };
         dst.sum = dst
             .sum
             .wrapping_add((u128::from(hi) << 64) | u128::from(lo));
@@ -580,6 +595,7 @@ pub struct AtomicLatencyBreakdown {
     steps: [AtomicBreakdownHistogram; STEP_COUNT],
     total: AtomicBreakdownHistogram,
     monotone_violations: AtomicU64,
+    count: AtomicU64,
 }
 
 impl Default for AtomicLatencyBreakdown {
@@ -591,7 +607,7 @@ impl Default for AtomicLatencyBreakdown {
 impl fmt::Debug for AtomicLatencyBreakdown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AtomicLatencyBreakdown")
-            .field("count", &self.total.total.load(Ordering::Relaxed))
+            .field("count", &self.count.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -603,6 +619,7 @@ impl AtomicLatencyBreakdown {
             steps: std::array::from_fn(|_| AtomicBreakdownHistogram::new()),
             total: AtomicBreakdownHistogram::new(),
             monotone_violations: AtomicU64::new(0),
+            count: AtomicU64::new(0),
         }
     }
 
@@ -623,14 +640,21 @@ impl AtomicLatencyBreakdown {
             hist.record(dur);
         }
         self.total.record(stamps.total());
+        let prev = self.count.load(Ordering::Relaxed);
+        self.count.store(prev.wrapping_add(1), Ordering::Release);
     }
 
     /// Merges every visible sample into `dst`.
+    ///
+    /// Synchronizes with the single `Ordering::Release` store at the end of
+    /// [`Self::record`], so once the owning thread is quiescent every completed
+    /// sample has all eight step histograms, sums, and violation counts
+    /// visible. Exact cross-step conservation
+    /// (`step_sum_nanos() == total_nanos()`) requires a quiescent collector,
+    /// since a live writer updates the nine histograms one at a time without
+    /// blocking.
     pub fn merge_into(&self, dst: &mut LatencyBreakdown) {
-        // Synchronizes with the `Ordering::Release` store to `self.total.total`
-        // at the end of `record` so every completed sample visible in `total`
-        // also has all eight step histograms, sums, and violation counts visible.
-        let _ = self.total.total.load(Ordering::Acquire);
+        let _ = self.count.load(Ordering::Acquire);
         for (src, out) in self.steps.iter().zip(dst.steps.iter_mut()) {
             src.merge_into(out);
         }
@@ -739,7 +763,9 @@ impl InFlightStamps {
         }
     }
 
-    /// Records step 3 (`dequeue_partition`) on the partition thread.
+    /// Records step 3 (`dequeue_partition`) on the partition thread (write-once
+    /// so a later request reusing the same ids cannot overwrite an already
+    /// dequeued stamp).
     pub(crate) fn stamp_dequeue_partition(
         &self,
         generation: u16,
@@ -751,7 +777,9 @@ impl InFlightStamps {
         let mut shard = self.shards[idx]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = shard.find(generation, conn, request) {
+        if let Some(pos) = shard.find(generation, conn, request)
+            && shard.entries[pos].stamps.dequeue_partition == 0
+        {
             shard.entries[pos].stamps.dequeue_partition = now;
         }
     }
@@ -933,5 +961,43 @@ mod tests {
         table.clear_generation(2);
         assert!(table.take_dequeue_edge(2, 1, 1, 4).is_none());
         assert!(table.take_dequeue_edge(3, 1, 1, 4).is_some());
+    }
+
+    #[test]
+    fn stamp_dequeue_partition_is_write_once() {
+        let table = InFlightStamps::new();
+        table.insert(1, 7, 42, 10, 20, 30);
+        table.stamp_dequeue_partition(1, 7, 42, 40);
+        table.stamp_dequeue_partition(1, 7, 42, 99);
+        table.stamp_engine_and_reply_enqueue(1, 7, 42, 50, 60);
+        let taken = table.take_dequeue_edge(1, 7, 42, 70).unwrap();
+        assert_eq!(taken.dequeue_partition, 40);
+        assert!(taken.is_monotonic());
+    }
+
+    #[test]
+    fn atomic_histogram_handles_sum_lo_carry_through_merge_and_delta() {
+        let atomic = AtomicBreakdownHistogram::new();
+        let first = u64::MAX - 25;
+        let second = 100;
+        atomic.record(first);
+        assert_eq!(atomic.sum_seq.load(Ordering::Relaxed), 0);
+
+        let mut before = BreakdownHistogram::new();
+        atomic.merge_into(&mut before);
+        assert_eq!(before.count(), 1);
+        assert_eq!(before.sum_nanos(), u128::from(first));
+
+        atomic.record(second);
+        assert_eq!(atomic.sum_seq.load(Ordering::Relaxed), 2);
+
+        let mut after = BreakdownHistogram::new();
+        atomic.merge_into(&mut after);
+        assert_eq!(after.count(), 2);
+        assert_eq!(after.sum_nanos(), u128::from(first) + u128::from(second));
+
+        let diff = after.delta(&before);
+        assert_eq!(diff.count(), 1);
+        assert_eq!(diff.sum_nanos(), u128::from(second));
     }
 }

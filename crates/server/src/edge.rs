@@ -3181,6 +3181,10 @@ impl<A: App> Edge<A> {
                 budget_read_blocked: false,
                 failed: false,
             };
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at = self.last_read_at.get(&id).copied();
+            }
             let before = mark(&self.gateway, &self.web);
             carrier.drive(
                 &mut held,
@@ -3192,6 +3196,10 @@ impl<A: App> Edge<A> {
                 ),
                 now,
             );
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at = None;
+            }
             write_failed = held.failed;
             write_blocked = held.budget_write_blocked;
             read_blocked = held.budget_read_blocked;
@@ -4773,6 +4781,11 @@ impl<A: App> Edge<A> {
                         budget_write_blocked: false,
                         budget_read_blocked: false,
                     };
+                    #[cfg(feature = "latency-breakdown")]
+                    {
+                        self.gateway.backend_mut().current_read_at =
+                            self.last_read_at.get(&id).copied();
+                    }
                     let before = mark(&self.gateway, &self.web);
                     carrier.drive(
                         &mut held,
@@ -4784,6 +4797,10 @@ impl<A: App> Edge<A> {
                         ),
                         now,
                     );
+                    #[cfg(feature = "latency-breakdown")]
+                    {
+                        self.gateway.backend_mut().current_read_at = None;
+                    }
                     write_blocked = held.budget_write_blocked;
                     read_blocked = held.budget_read_blocked;
                     report.plaintext_written = report
@@ -5663,6 +5680,10 @@ impl<A: App> Edge<A> {
             .is_some_and(|&(saved, _, _)| saved == id)
         {
             self.deferred_outcome = None;
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.deferred_outcome_stamps = None;
+            }
         }
         self.quic_finished[q.side].retain(|&(entry_id, _)| entry_id != id);
         let side = &mut self.quic[q.side];

@@ -924,7 +924,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let incarnation = self.engine.incarnation();
         while let Some((token, outcome, release)) = self.engine.next_released() {
             #[cfg(feature = "latency-breakdown")]
-            {
+            if outcome.is_answer() && matches!(token.token, Token::Edge { .. }) {
                 self.engine_at = stamp_now();
             }
             any = true;
@@ -1073,6 +1073,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
 
     #[cfg(feature = "latency-breakdown")]
     fn stamp_dequeue_partition(&self, request: &Request<A>) {
+        if matches!(request, Request::Drop { .. }) {
+            return;
+        }
         if let Token::Edge {
             edge,
             generation,
