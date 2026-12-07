@@ -1892,7 +1892,7 @@ fn one_partition_uses_every_merge_thread() {
               opts: &MergeOptions<'_>| {
             if a_clone.fetch_add(1, Ordering::SeqCst) < 8 {
                 b_clone.wait();
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(300));
             }
             merge::execute_piece(dir, piece, s, reads, opts)
         },
