@@ -792,8 +792,12 @@ fn run_randomized_seed(seed: u64) -> (u64, u64, u64) {
             for fi in 0..nfacts {
                 msg_seq += 1;
                 let body = format!("s{seed}-e{msg_seq}").into_bytes();
-                let target_topic = if fi == 1 && topics.len() >= 2 {
-                    topics[rng.below(topics.len() as u64) as usize].0
+                let target_topic = if fi == 1 {
+                    let same_pk: Vec<&[u8]> = topics
+                        .iter()
+                        .filter_map(|&(t, t_pk)| (t_pk == pk).then_some(t))
+                        .collect();
+                    same_pk[rng.below(same_pk.len() as u64) as usize]
                 } else {
                     topic
                 };
@@ -1253,6 +1257,13 @@ fn run_in_flight_removal_seed(seed: u64) {
 
     // Confirm zero `Subscribed` answers have escaped yet while WAL sync is held.
     drain_events(&mut e, &mut events);
+    for &tok in subs.keys() {
+        let got = events.get(&tok).map(Vec::as_slice).unwrap_or(&[]);
+        assert!(
+            !got.iter().any(|ev| matches!(ev, Event::Subscribed(_))),
+            "seed {seed} tok {tok}: Subscribed escaped before RemoveMember while WAL sync held: {got:?}"
+        );
+    }
 
     // NOW remove alice BEFORE `SimClock` advances!
     assigned += 1;
