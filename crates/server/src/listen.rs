@@ -482,6 +482,8 @@ mod tests {
         let (listener, id) = unix(&sock_path, 16, 0o600).unwrap();
         let meta = fs::symlink_metadata(&sock_path).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(id.dev, meta.dev());
+        assert_eq!(id.ino, meta.ino());
 
         let err = unix(&sock_path, 16, 0o600).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
@@ -490,11 +492,19 @@ mod tests {
         drop(listener);
         assert!(fs::symlink_metadata(&sock_path).is_ok());
 
-        // Stale socket is cleaned and rebound cleanly with a new inode.
+        // Stale socket is cleaned and rebound cleanly.
         let (listener2, id2) = unix(&sock_path, 16, 0o600).unwrap();
-        // Old id must NOT remove the newer listener's socket.
-        remove_unix(&sock_path, id);
+        // A different live socket's id (guaranteed distinct inode while both
+        // exist) must NOT remove `listener2`'s socket.
+        let other_path = dir.join("other.sock");
+        let (other_listener, other_id) = unix(&other_path, 16, 0o600).unwrap();
+        assert_ne!(id2, other_id);
+        remove_unix(&sock_path, other_id);
         assert!(fs::symlink_metadata(&sock_path).is_ok());
+        drop(other_listener);
+        remove_unix(&other_path, other_id);
+        assert!(fs::symlink_metadata(&other_path).is_err());
+
         drop(listener2);
         remove_unix(&sock_path, id2);
         assert!(fs::symlink_metadata(&sock_path).is_err());
