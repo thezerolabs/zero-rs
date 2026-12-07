@@ -568,7 +568,7 @@ fn warm_leader(nodes: &[Runtime<Ledger>]) -> usize {
                 Some(Promise::Replicated),
             )
             .wait_timeout(PATIENCE)
-            .expect("warm-up call timed out")
+            .unwrap_or_else(|_| panic!("warm-up call timed out"))
         {
             Outcome::Accepted {
                 reply: Balance(_), ..
