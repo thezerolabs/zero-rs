@@ -158,6 +158,7 @@ mod config;
 pub mod dir_tools;
 mod edge;
 mod error;
+pub mod fleet;
 mod follow;
 mod group;
 mod held;
@@ -186,6 +187,7 @@ pub use config::{
 };
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
+pub use fleet::{FleetBlock, FleetError, FleetHintStats, FleetMember, FleetOpen, FleetRepair};
 pub use group::{GroupConfig, GroupTimeNote};
 #[doc(hidden)]
 pub use links::message_class_for_tag;
