@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -278,6 +280,15 @@ fn backup_by_hardlinks_writes_record_sync_order_pin_and_replaces_older() {
     assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
     assert!(empty_dir.list().expect("list").is_empty());
 
+    // Offline backup also refuses a directory holding only unrelated files without creating any view file.
+    let foreign_dir = disk.dir("unrelated");
+    write_file_bytes(&*foreign_dir, "notes.txt", b"not a view");
+    let err = DiskViewStore::backup_offline(Arc::clone(&foreign_dir), &cfg, 1, |_| None)
+        .expect_err("unrelated dir refused");
+    assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+    assert_eq!(foreign_dir.list().expect("list"), vec!["notes.txt"]);
+    assert!(foreign_dir.open_subdir("journal").expect("j").is_none());
+
     let steps = IoSteps::new();
     let wrapped = steps.wrap(disk.dir(DIR));
     let mut store =
@@ -427,11 +438,26 @@ fn backup_by_hardlinks_writes_record_sync_order_pin_and_replaces_older() {
     let report =
         DiskViewStore::check_dir_with_clock(&*disk.dir(DIR), &disk.clock()).expect("check_dir");
     assert!(report.mark_written);
-    let marked =
+    let mut marked =
         DiskViewStore::open_runs_with_clock(disk.dir(DIR), cfg.clone(), Arc::new(disk.clock()))
             .expect("marked open");
-    assert!(marked.damage().is_some());
+    let marked_text = marked.damage().expect("marked damage text");
     assert_eq!(marked.pin(), Some(Lsn(8)));
+    // On a damaged store, backup_linked and backup_copy refuse with Corrupt BEFORE validating anchor.
+    let err_lnk = marked
+        .backup_linked(1, Some(bad_anchor))
+        .expect_err("damaged store refuses backup_linked");
+    assert!(
+        matches!(err_lnk, StoreError::Corrupt(ref t) if t == &marked_text),
+        "{err_lnk:?}"
+    );
+    let err_cp = marked
+        .backup_copy(&*disk.dir("unused_cp"), 1, Some(bad_anchor))
+        .expect_err("damaged store refuses backup_copy");
+    assert!(
+        matches!(err_cp, StoreError::Corrupt(ref t) if t == &marked_text),
+        "{err_cp:?}"
+    );
     drop(marked);
 
     // If the newest backup's manifest header itself is corrupt, marked open still succeeds with
@@ -474,6 +500,15 @@ fn backup_crash_at_every_step_leaves_either_no_complete_backup_or_whole_one() {
                 crash_tear: (1, 2),
                 crash_tear_block: (1, 1),
                 crash_scramble: (1, 1),
+                ..Faults::default()
+            },
+        ),
+        (
+            "lose_dir",
+            Faults {
+                crash_keep_cache: (1, 1),
+                crash_keep: (1, 2),
+                crash_lose_dir: (1, 2),
                 ..Faults::default()
             },
         ),
@@ -918,12 +953,12 @@ fn offline_and_online_check_read_outside_cache_report_counts_and_write_mark() {
     assert_eq!(store.damage(), None);
     assert!(!disk.dir(DIR).exists("DAMAGE").expect("exists"));
 
-    // Offline check on stopped clean view yields whole-view proof.
+    // Offline check on an unmarked stopped clean view is clean and does NOT grant a mark-clearing proof.
     drop(store);
     let offline =
         DiskViewStore::check_dir_with_clock(&*disk.dir(DIR), &disk.clock()).expect("offline check");
     assert!(offline.is_clean(), "{offline}");
-    assert!(offline.has_whole_view_proof());
+    assert!(!offline.has_whole_view_proof());
     assert!(!offline.already_marked);
     assert!(!offline.mark_written);
     assert_eq!(offline.checkpoint, Lsn(8));
@@ -1791,6 +1826,15 @@ fn restore_crash_at_every_step_and_halfway_rerun_always_recovers() {
                 ..Faults::default()
             },
         ),
+        (
+            "lose_dir",
+            Faults {
+                crash_keep_cache: (1, 1),
+                crash_keep: (1, 2),
+                crash_lose_dir: (1, 2),
+                ..Faults::default()
+            },
+        ),
     ];
 
     #[derive(Clone, Copy)]
@@ -1944,7 +1988,13 @@ fn restore_crash_at_every_step_and_halfway_rerun_always_recovers() {
 
                 let opened =
                     DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open after crash");
-                if opened.damage().is_some() {
+                if let Some(dmg_text) = opened.damage() {
+                    if matches!(mode, Mode::UnmarkedPathB) {
+                        assert!(
+                            !dmg_text.contains("record 0 of epoch 0"),
+                            "restore guard mark must not use journal-mark wording: {dmg_text}"
+                        );
+                    }
                     saw_marked += 1;
                     drop(opened);
                     // Re-running a stopped-halfway restore must accept earlier steps and finish repaired.
@@ -1953,32 +2003,35 @@ fn restore_crash_at_every_step_and_halfway_rerun_always_recovers() {
                             panic!("{m_name}/{f_name} step {step}/{total}: rerun failed: {e}")
                         });
                     assert_eq!(rep.position, expected_cp);
-                    let mut fixed =
-                        DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open fixed");
-                    assert_eq!(fixed.damage(), None, "{m_name}/{f_name} step {step}");
-                    assert_eq!(fixed.checkpoint(), expected_cp);
-                    assert_eq!(read_all(&fixed), expected_model);
+                    assert!(!rep.marks_cleared_reset);
                     assert!(
                         DiskViewStore::check_dir(&*disk.dir(DIR))
                             .expect("chk fixed")
                             .is_clean()
                     );
+                    let mut fixed =
+                        DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open fixed");
+                    assert_eq!(fixed.damage(), None, "{m_name}/{f_name} step {step}");
+                    assert_eq!(fixed.checkpoint(), expected_cp);
+                    assert_eq!(read_all(&fixed), expected_model);
                     fixed
                         .commit(&put_batch("post/key", b"ok"), Lsn(expected_cp.0 + 1))
                         .expect("commit post rerun");
+                    drop(fixed);
                 } else {
                     saw_repaired += 1;
                     // For an originally unmarked view crashing before the guard mark lands,
                     // the view must remain intact at Lsn(4); once repaired, it matches expected_cp.
                     let contents = read_all(&opened);
-                    let ok = (opened.checkpoint() == expected_cp && contents == expected_model)
+                    let cp = opened.checkpoint();
+                    drop(opened);
+                    let ok = (cp == expected_cp && contents == expected_model)
                         || (matches!(mode, Mode::UnmarkedPathB)
-                            && opened.checkpoint() == Lsn(4)
+                            && cp == Lsn(4)
                             && contents == full_model);
                     assert!(
                         ok,
-                        "{m_name}/{f_name} step {step}: unmarked inconsistent view at {}",
-                        opened.checkpoint()
+                        "{m_name}/{f_name} step {step}: unmarked inconsistent view at {cp}",
                     );
                     assert!(
                         DiskViewStore::check_dir(&*disk.dir(DIR))
@@ -2018,7 +2071,8 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     let root = disk.dir(DIR);
     let clean_report = DiskViewStore::check_dir(&*root).expect("offline check");
     assert!(clean_report.is_clean());
-    assert!(clean_report.has_whole_view_proof());
+    // Unmarked check does NOT grant a mark-clearing proof.
+    assert!(!clean_report.has_whole_view_proof());
     let good_confirm = LogPositionConfirmation::ChainHashMatched {
         checkpoint: Lsn(3),
         anchor: a3,
@@ -2034,6 +2088,12 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     // Plant a false/transient mark (both DAMAGE and DAMAGE.tmp).
     plant_damage_mark(&*root, "DAMAGE", 64);
     plant_damage_mark(&*root, "DAMAGE.tmp", 16);
+
+    // Pre-damage unmarked CheckReport CANNOT be replayed to clear a later mark.
+    assert!(matches!(
+        DiskViewStore::clear_damage_mark(&*root, &clean_report, good_confirm),
+        Err(StoreError::Invalid(_))
+    ));
 
     // Refused with an online CheckReport.
     assert!(matches!(
@@ -2053,13 +2113,16 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
         Err(StoreError::Invalid(_))
     ));
 
-    // Refused with mismatched confirmation checkpoint or anchor not covering checkpoint.
+    // Take a clean proof on the marked view, then test mismatched confirmation and altered mark.
+    let marked_proof = DiskViewStore::check_dir(&*root).expect("marked check");
+    assert!(marked_proof.is_clean());
+    assert!(marked_proof.has_whole_view_proof());
     let wrong_cp = LogPositionConfirmation::ChainHashMatched {
         checkpoint: Lsn(2),
         anchor: anchor_for(Lsn(2), 901),
     };
     assert!(matches!(
-        DiskViewStore::clear_damage_mark(&*root, &clean_report, wrong_cp),
+        DiskViewStore::clear_damage_mark(&*root, &marked_proof, wrong_cp),
         Err(StoreError::Invalid(_))
     ));
     let wrong_anchor = LogPositionConfirmation::ChainHashMatched {
@@ -2071,9 +2134,16 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
         },
     };
     assert!(matches!(
-        DiskViewStore::clear_damage_mark(&*root, &clean_report, wrong_anchor),
+        DiskViewStore::clear_damage_mark(&*root, &marked_proof, wrong_anchor),
         Err(StoreError::Invalid(_))
     ));
+    // Mutating DAMAGE bytes invalidates the earlier proof.
+    plant_damage_mark(&*root, "DAMAGE", 72);
+    assert!(matches!(
+        DiskViewStore::clear_damage_mark(&*root, &marked_proof, good_confirm),
+        Err(StoreError::Invalid(_))
+    ));
+    plant_damage_mark(&*root, "DAMAGE", 64);
 
     // Refused when the view actually has a damaged block (check report has first_finding).
     let (_, mf) = highest_manifest(&*root);
@@ -2081,6 +2151,7 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     assert!(disk.corrupt(DIR, &rname, unit as u64 + 40, 0x01));
     let bad_report = DiskViewStore::check_dir(&*root).expect("bad check");
     assert!(!bad_report.is_clean());
+    assert!(!bad_report.has_whole_view_proof());
     assert!(matches!(
         DiskViewStore::clear_damage_mark(&*root, &bad_report, good_confirm),
         Err(StoreError::Invalid(_))
@@ -2092,23 +2163,61 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     let whole1 = DiskViewStore::check_dir(&*root).expect("whole check 1");
     assert!(whole1.is_clean());
     assert!(whole1.already_marked);
+    assert!(whole1.has_whole_view_proof());
     let c1 = DiskViewStore::clear_damage_mark(&*root, &whole1, good_confirm).expect("clear 1");
     assert_eq!(c1, 1);
     assert!(!root.exists("DAMAGE").expect("no DAMAGE"));
     assert!(!root.exists("DAMAGE.tmp").expect("no DAMAGE.tmp"));
 
+    // Re-planting byte-identical DAMAGE + DAMAGE.tmp still rejects replaying `whole1`
+    // because MARKS_CLEARED changed from 0 to 1.
+    plant_damage_mark(&*root, "DAMAGE", 64);
+    plant_damage_mark(&*root, "DAMAGE.tmp", 16);
+    assert!(matches!(
+        DiskViewStore::clear_damage_mark(&*root, &whole1, good_confirm),
+        Err(StoreError::Invalid(_))
+    ));
+    root.remove("DAMAGE").expect("rm");
+    root.remove("DAMAGE.tmp").expect("rm tmp");
+    root.sync().expect("sync");
+
     // Survives crash and reopen, visible on store, stats, handle, and marks_cleared_at.
     disk.crash();
-    let mut s1 = DiskViewStore::open_runs(Arc::clone(&root), cfg.clone()).expect("reopen 1");
+    let s1 = DiskViewStore::open_runs(Arc::clone(&root), cfg.clone()).expect("reopen 1");
     assert_eq!(s1.damage(), None);
     assert_eq!(s1.marks_cleared(), 1);
     assert_eq!(s1.stats().marks_cleared, 1);
     assert_eq!(s1.handle().marks_cleared(), 1);
     assert_eq!(DiskViewStore::marks_cleared_at(&*root).expect("at 1"), 1);
 
+    // Appending a journal record without changing the manifest also invalidates a prior proof.
+    drop(s1);
+    plant_damage_mark(&*root, "DAMAGE", 48);
+    let before_j_append = DiskViewStore::check_dir(&*root).expect("chk before j append");
+    assert!(before_j_append.has_whole_view_proof());
+    root.remove("DAMAGE").expect("rm temp");
+    root.sync().expect("sync");
+    let big_tbl_cfg = DiskViewConfig {
+        table_bytes: (unit as u64) * 8,
+        ..cfg.clone()
+    };
+    {
+        let mut sj = DiskViewStore::open_runs(Arc::clone(&root), big_tbl_cfg).expect("open sj");
+        sj.commit(&put_batch("jtail/only", b"unflushed"), Lsn(4))
+            .expect("journal-only commit");
+    }
+    plant_damage_mark(&*root, "DAMAGE", 48);
+    assert!(matches!(
+        DiskViewStore::clear_damage_mark(&*root, &before_j_append, good_confirm),
+        Err(StoreError::Invalid(_))
+    ));
+    root.remove("DAMAGE").expect("rm temp 2");
+    root.sync().expect("sync");
+
     // Advance manifest (commit + flush) -> stale `whole1` report is refused!
-    s1.commit(&put_batch("k/04", vec![4u8; 600]), Lsn(4))
-        .expect("c4");
+    let mut s1 = DiskViewStore::open_runs(Arc::clone(&root), cfg.clone()).expect("reopen 1b");
+    s1.commit(&put_batch("k/05", vec![5u8; 600]), Lsn(5))
+        .expect("c5");
     while s1.step().expect("step") > 0 {}
     drop(s1);
     plant_damage_mark(&*root, "DAMAGE", 40);
@@ -2128,7 +2237,7 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     let c2 = DiskViewStore::clear_damage_mark(
         &*root,
         &whole2,
-        LogPositionConfirmation::LogDoesNotReach { checkpoint: Lsn(4) },
+        LogPositionConfirmation::LogDoesNotReach { checkpoint: Lsn(5) },
     )
     .expect("clear 2");
     assert_eq!(c2, 2);
@@ -2139,15 +2248,24 @@ fn clear_damage_mark_requires_whole_check_and_persists_count_across_reopen() {
     drop(s2);
 
     // Restore preserves `marks_cleared() == 2` without incrementing it.
-    let oracle = StaticLogOracle::new(Some(Lsn(1)), Lsn(4)).with_anchor(Lsn(3), a3);
-    DiskViewStore::restore_from_backup(&*root, bk.generation, &cfg, 1, &oracle)
+    let oracle = StaticLogOracle::new(Some(Lsn(1)), Lsn(5)).with_anchor(Lsn(3), a3);
+    let rep_keep = DiskViewStore::restore_from_backup(&*root, bk.generation, &cfg, 1, &oracle)
         .expect("restore preserves marks_cleared");
+    assert!(!rep_keep.marks_cleared_reset);
     let s3 = DiskViewStore::open_runs(Arc::clone(&root), cfg.clone()).expect("reopen 3");
     assert_eq!(s3.marks_cleared(), 2);
     drop(s3);
 
-    // Corrupting MARKS_CLEARED causes unmarked open to mark damage instead of panicking.
+    // Corrupting MARKS_CLEARED is caught by both open and check_dir.
     assert!(disk.corrupt(DIR, "MARKS_CLEARED", 8, 0x01));
+    let chk_bad = DiskViewStore::check_dir(&*root).expect("check corrupt counter");
+    assert!(!chk_bad.is_clean());
+    assert!(!chk_bad.has_whole_view_proof());
+    assert!(chk_bad.mark_written);
+    let f = chk_bad.first_finding.as_ref().expect("counter finding");
+    assert_eq!(f.kind, CheckFileKind::MarksCleared);
+    assert_eq!(f.file, "MARKS_CLEARED");
+    assert_ne!(f.expected_crc, f.found_crc);
     let s_bad = DiskViewStore::open_runs(Arc::clone(&root), cfg).expect("corrupt counter open");
     assert!(s_bad.damage().is_some());
 }
@@ -2272,4 +2390,479 @@ fn real_std_dir_backup_check_restore_and_mark_clear() {
     drop(final_open);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn corrupt_marks_cleared_detected_by_check_and_repaired_by_all_restore_paths() {
+    let unit = 4096usize;
+    let cfg = config_for_unit(unit);
+    let peer_cfg = DiskViewConfig {
+        journal_secret: 0x2233_4455_6677_8899,
+        ..cfg.clone()
+    };
+    let a2 = anchor_for(Lsn(2), 1101);
+    let oracle = StaticLogOracle::new(Some(Lsn(1)), Lsn(2)).with_anchor(Lsn(2), a2);
+
+    // Prepare a clean peer backup for path (c).
+    let peer_disk = SimDisk::new(1100, SimClock::new(0));
+    {
+        let mut ps = DiskViewStore::open_runs(peer_disk.dir(DIR), peer_cfg).expect("open peer");
+        ps.commit(&put_batch("k1", vec![1u8; 560]), Lsn(1))
+            .expect("pc1");
+        ps.commit(&put_batch("k2", vec![2u8; 560]), Lsn(2))
+            .expect("pc2");
+        ps.backup_copy(&*peer_disk.dir("peer_bk"), 2, Some(a2))
+            .expect("peer backup");
+    }
+
+    // Online check also catches a rotted MARKS_CLEARED counter file.
+    let online_disk = SimDisk::new(1101, SimClock::new(0));
+    {
+        let mut s = DiskViewStore::open_runs(online_disk.dir(DIR), cfg.clone()).expect("open");
+        s.commit(&put_batch("k1", vec![1u8; 560]), Lsn(1))
+            .expect("c1");
+    }
+    plant_damage_mark(&*online_disk.dir(DIR), "DAMAGE", 32);
+    let r = DiskViewStore::check_dir(&*online_disk.dir(DIR)).expect("chk");
+    DiskViewStore::clear_damage_mark(
+        &*online_disk.dir(DIR),
+        &r,
+        LogPositionConfirmation::LogDoesNotReach { checkpoint: Lsn(1) },
+    )
+    .expect("seed MARKS_CLEARED");
+    let s_live = DiskViewStore::open_runs(online_disk.dir(DIR), cfg.clone()).expect("reopen live");
+    assert_eq!(s_live.marks_cleared(), 1);
+    assert!(online_disk.corrupt(DIR, "MARKS_CLEARED", 8, 0x04));
+    let bad_online = s_live.handle().check().expect("online check");
+    assert!(!bad_online.is_clean());
+    assert!(bad_online.mark_written);
+    assert_eq!(
+        bad_online.first_finding.as_ref().expect("finding").kind,
+        CheckFileKind::MarksCleared
+    );
+    drop(s_live);
+
+    // Verify all four restore paths (a), (b), (b'), and (c) repair a corrupt
+    // MARKS_CLEARED so subsequent open_runs succeeds cleanly unmarked.
+    for (idx, path_name) in ["a", "b", "b_prime", "c"].into_iter().enumerate() {
+        let disk = SimDisk::new(1110 + idx as u64, SimClock::new(0));
+        let copy = SimDisk::new(1150 + idx as u64, SimClock::new(0));
+        let mut model = ModelMap::new();
+        let bk_gen = {
+            let mut s = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+            let c1 = put_batch("k1", vec![1u8; 560]);
+            let c2 = put_batch("k2", vec![2u8; 560]);
+            apply_model(&mut model, &c1);
+            apply_model(&mut model, &c2);
+            s.commit(&c1, Lsn(1)).expect("c1");
+            s.commit(&c2, Lsn(2)).expect("c2");
+            let bk = s.backup_linked(1, Some(a2)).expect("bk");
+            let bk_sub = disk
+                .dir(DIR)
+                .open_subdir(&backup_dir_name(bk.generation))
+                .expect("open bk")
+                .expect("bk");
+            copy_dir_files(&*bk_sub, &*copy.dir("cp"));
+            bk.generation
+        };
+        // Create valid MARKS_CLEARED == 1, then corrupt a byte inside its count.
+        plant_damage_mark(&*disk.dir(DIR), "DAMAGE", 32);
+        let clean = DiskViewStore::check_dir(&*disk.dir(DIR)).expect("clean");
+        DiskViewStore::clear_damage_mark(
+            &*disk.dir(DIR),
+            &clean,
+            LogPositionConfirmation::ChainHashMatched {
+                checkpoint: Lsn(2),
+                anchor: a2,
+            },
+        )
+        .expect("clear to create MARKS_CLEARED");
+        assert!(disk.corrupt(DIR, "MARKS_CLEARED", 8, 0x10));
+
+        // Unmarked open writes DAMAGE because MARKS_CLEARED failed its CRC.
+        let bad_open = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open bad");
+        assert!(bad_open.damage().is_some(), "{path_name}");
+        drop(bad_open);
+
+        // Offline check reports CheckFileKind::MarksCleared and withholds proof.
+        let chk = DiskViewStore::check_dir(&*disk.dir(DIR)).expect("chk bad");
+        assert!(!chk.is_clean());
+        assert!(!chk.has_whole_view_proof());
+        assert_eq!(
+            chk.first_finding.as_ref().expect("f").kind,
+            CheckFileKind::MarksCleared
+        );
+        assert!(matches!(
+            DiskViewStore::clear_damage_mark(
+                &*disk.dir(DIR),
+                &chk,
+                LogPositionConfirmation::ChainHashMatched {
+                    checkpoint: Lsn(2),
+                    anchor: a2,
+                },
+            ),
+            Err(StoreError::Invalid(_))
+        ));
+
+        // A refused restore must leave corrupt MARKS_CLEARED untouched.
+        let snap = snapshot_tree(&*disk.dir(DIR), &[bk_gen]);
+        let bad_oracle = StaticLogOracle::new(Some(Lsn(1)), Lsn(1));
+        assert!(
+            DiskViewStore::restore_from_copy(
+                &*disk.dir(DIR),
+                &*copy.dir("cp"),
+                &cfg,
+                1,
+                &bad_oracle,
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot_tree(&*disk.dir(DIR), &[bk_gen]), snap);
+
+        let (_, mf) = highest_manifest(&*disk.dir(DIR));
+        let run_id = mf.runs[0].meta.header.run;
+        let rep = match path_name {
+            "a" => DiskViewStore::restore_from_backup(&*disk.dir(DIR), bk_gen, &cfg, 1, &oracle)
+                .expect("restore a"),
+            "b" => DiskViewStore::restore_from_copy(
+                &*disk.dir(DIR),
+                &*copy.dir("cp"),
+                &cfg,
+                1,
+                &oracle,
+            )
+            .expect("restore b"),
+            "b_prime" => DiskViewStore::put_run(&*disk.dir(DIR), &*copy.dir("cp"), run_id)
+                .expect("restore b'"),
+            _ => DiskViewStore::restore_from_peer(
+                &*disk.dir(DIR),
+                &*peer_disk.dir("peer_bk"),
+                &cfg,
+                &oracle,
+            )
+            .expect("restore c"),
+        };
+        assert!(
+            rep.marks_cleared_reset,
+            "{path_name}: expected marks_cleared_reset == true"
+        );
+        assert!(
+            rep.to_string().contains("corrupt MARKS_CLEARED reset"),
+            "{rep}"
+        );
+        assert!(
+            DiskViewStore::check_dir(&*disk.dir(DIR))
+                .expect("post check")
+                .is_clean(),
+            "{path_name}"
+        );
+        let reopened =
+            DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("reopen repaired");
+        assert_eq!(reopened.damage(), None, "{path_name}: must not re-mark!");
+        assert_eq!(reopened.marks_cleared(), 0, "{path_name}");
+        assert_eq!(read_all(&reopened), model, "{path_name}");
+    }
+}
+
+#[test]
+fn backup_copy_refuses_overwrite_of_different_generation_and_corrupt_index_recovers() {
+    let disk = SimDisk::new(1201, SimClock::new(0));
+    let unit = disk.dir(DIR).write_unit();
+    let cfg = config_for_unit(unit);
+    let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+    store
+        .commit(&put_batch("k1", vec![1u8; 560]), Lsn(1))
+        .expect("c1");
+    let copy_dir = disk.dir("off_copy");
+    let a1 = anchor_for(Lsn(1), 12);
+    let c1 = store.backup_copy(&*copy_dir, 1, Some(a1)).expect("copy 1");
+    let snap_c1 = snapshot_tree(&*copy_dir, &[]);
+
+    // Advance generation and try to copy into the same target dir: must refuse
+    // without touching a single byte of generation 1's complete backup.
+    store
+        .commit(&put_batch("k2", vec![2u8; 560]), Lsn(2))
+        .expect("c2");
+    let a2 = anchor_for(Lsn(2), 12);
+    let err = store
+        .backup_copy(&*copy_dir, 1, Some(a2))
+        .expect_err("overwrite different generation refused");
+    assert!(matches!(err, StoreError::Invalid(_)), "{err:?}");
+    assert!(!store.is_failed());
+    assert_eq!(snapshot_tree(&*copy_dir, &[]), snap_c1);
+    assert!(
+        DiskViewStore::check_backup(&*copy_dir)
+            .expect("prior backup intact")
+            .is_clean()
+    );
+
+    // Take hard-linked backup, then corrupt BACKUPS index: next backup_linked recovers cleanly.
+    let bk1 = store.backup_linked(1, Some(a2)).expect("linked 1");
+    assert!(bk1.generation > c1.generation);
+    assert!(disk.corrupt(DIR, BACKUP_INDEX_NAME, 8, 0x01));
+    assert!(matches!(
+        list_complete_backups(&*disk.dir(DIR)),
+        Err(StoreError::Corrupt(_))
+    ));
+    store
+        .commit(&put_batch("k3", vec![3u8; 560]), Lsn(3))
+        .expect("c3");
+    let a3 = anchor_for(Lsn(3), 12);
+    let bk2 = store
+        .backup_linked(1, Some(a3))
+        .expect("backup_linked recovers corrupt BACKUPS index");
+    let listed = list_complete_backups(&*disk.dir(DIR)).expect("index repaired");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].generation, bk2.generation);
+
+    // Tamper with a stray BACKUP.tmp inside backup-<bk2.generation> and corrupt its
+    // manifest body -> re-running backup_linked detects the mismatch and rebuilds cleanly.
+    let bk2_name = backup_dir_name(bk2.generation);
+    let bk2_dir = disk
+        .dir(DIR)
+        .open_subdir(&bk2_name)
+        .expect("open bk2")
+        .expect("bk2");
+    write_file_bytes(&*bk2_dir, "BACKUP.tmp", b"stale");
+    // Replace backup's manifest link with a separate tampered file (so the view's
+    // own hard-linked manifest inode stays intact).
+    let bk2_mname = manifest_file_name(bk2.generation);
+    let mut bad_mf = read_file_bytes(&*bk2_dir, &bk2_mname);
+    bad_mf[120] ^= 0x40;
+    write_file_bytes(&*bk2_dir, &bk2_mname, &bad_mf);
+    let bk2_rebuilt = store
+        .backup_linked(1, Some(a3))
+        .expect("rebuild mismatched backup");
+    assert_eq!(bk2_rebuilt.generation, bk2.generation);
+    assert!(!bk2_dir.exists("BACKUP.tmp").expect("stray tmp cleaned"));
+    assert!(
+        DiskViewStore::check_backup(&*bk2_dir)
+            .expect("rebuilt clean")
+            .is_clean()
+    );
+    drop(store);
+
+    // Remove local manifests so only BACKUPS records bk2.generation, proving
+    // restore advances restored_generation strictly past BACKUPS's maximum.
+    for name in disk.dir(DIR).list().expect("list view") {
+        if parse_manifest_name(&name).is_some() {
+            disk.dir(DIR).remove(&name).expect("remove local manifest");
+        }
+    }
+    disk.dir(DIR).sync().expect("sync view");
+    let oracle = StaticLogOracle::new(Some(Lsn(1)), Lsn(3)).with_anchor(Lsn(1), a1);
+    let rep = DiskViewStore::restore_from_copy(&*disk.dir(DIR), &*copy_dir, &cfg, 1, &oracle)
+        .expect("restore earlier copy");
+    assert!(
+        rep.restored_generation > bk2.generation,
+        "restored gen {} must exceed indexed backup gen {}",
+        rep.restored_generation,
+        bk2.generation
+    );
+}
+
+#[test]
+fn panicking_anchor_callback_wakes_waiting_backup_ticket() {
+    let disk = SimDisk::new(1301, SimClock::new(0));
+    let cfg = config_for_unit(disk.dir(DIR).write_unit());
+    let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg).expect("open");
+    store
+        .commit(&put_batch("p/1", b"val"), Lsn(1))
+        .expect("commit");
+    let handle = store.handle();
+    let bg = store.handle();
+    let worker = thread::spawn(move || bg.backup(0));
+    while !handle.has_pending_backup() {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = store.serve(|_| panic!("simulated anchor lookup panic"));
+    }));
+    assert!(panicked.is_err());
+    let err = worker
+        .join()
+        .expect("worker thread must not deadlock")
+        .expect_err("aborted backup returns BrokenPipe");
+    assert!(
+        matches!(err, StoreError::Io(ref io) if io.kind() == io::ErrorKind::BrokenPipe),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn concurrent_online_check_under_commits_flushes_merges_and_journal_releases() {
+    let disk = SimDisk::new(1401, SimClock::new(1_700_000_000_000_000_000));
+    let unit = disk.dir(DIR).write_unit();
+    let u = unit as u64;
+    let cfg = DiskViewConfig {
+        table_bytes: u,
+        journal_segment_bytes: u * 12,
+        level0_runs: 2,
+        l0_stop: 6,
+        run_bytes: u * 4,
+        ..config_for_unit(unit)
+    };
+    let mut store = DiskViewStore::open_runs_with_clock(disk.dir(DIR), cfg, Arc::new(disk.clock()))
+        .expect("open");
+    let done = Arc::new(AtomicBool::new(false));
+    let clean_count = Arc::new(AtomicU64::new(0));
+    let interrupted_count = Arc::new(AtomicU64::new(0));
+
+    let mut checkers = Vec::new();
+    for _ in 0..2 {
+        let h = store.handle();
+        let d = Arc::clone(&done);
+        let ok_n = Arc::clone(&clean_count);
+        let int_n = Arc::clone(&interrupted_count);
+        checkers.push(thread::spawn(move || {
+            while !d.load(Ordering::Acquire) {
+                match h.check() {
+                    Ok(rep) => {
+                        assert!(rep.is_clean(), "false damage during online check: {rep}");
+                        assert!(!rep.mark_written);
+                        ok_n.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::Interrupted => {
+                        int_n.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("unexpected online check error: {other:?}"),
+                }
+            }
+        }));
+    }
+
+    for i in 1..=90u64 {
+        let key = format!("k/{:02}", i % 25);
+        let val = vec![(i & 0xff) as u8; 280];
+        store.commit(&put_batch(key, val), Lsn(i)).expect("commit");
+        if i.is_multiple_of(5) {
+            let _ = store.step().expect("step");
+        }
+    }
+    while store.step().expect("drain step") > 0 {}
+    // Run at least a few checks against the settled view too so clean_count > 0.
+    for _ in 0..5 {
+        let rep = store.check_online().expect("final online check");
+        assert!(rep.is_clean(), "{rep}");
+        clean_count.fetch_add(1, Ordering::Relaxed);
+    }
+    done.store(true, Ordering::Release);
+    for t in checkers {
+        t.join().expect("checker joined");
+    }
+    assert_eq!(store.damage(), None, "healthy concurrency must never mark");
+    assert!(clean_count.load(Ordering::Relaxed) >= 5);
+    let _ = interrupted_count.load(Ordering::Relaxed);
+    drop(store);
+    assert!(
+        DiskViewStore::check_dir(&*disk.dir(DIR))
+            .expect("final offline check")
+            .is_clean()
+    );
+}
+
+#[test]
+fn clear_damage_mark_crash_at_every_step_never_leaves_uncounted_clear() {
+    let unit = 4096usize;
+    let cfg = config_for_unit(unit);
+    let a2 = anchor_for(Lsn(2), 1501);
+    let confirm = LogPositionConfirmation::ChainHashMatched {
+        checkpoint: Lsn(2),
+        anchor: a2,
+    };
+    let crash_faults = [
+        (
+            "lose",
+            Faults {
+                crash_keep: (0, 1),
+                crash_tear: (0, 1),
+                ..Faults::default()
+            },
+        ),
+        (
+            "keep_tear",
+            Faults {
+                crash_keep_cache: (1, 1),
+                crash_keep: (1, 2),
+                crash_tear_block: (1, 1),
+                crash_scramble: (1, 1),
+                ..Faults::default()
+            },
+        ),
+        (
+            "lose_dir",
+            Faults {
+                crash_keep_cache: (1, 1),
+                crash_keep: (1, 2),
+                crash_lose_dir: (1, 2),
+                ..Faults::default()
+            },
+        ),
+    ];
+
+    let build = |seed: u64| -> SimDisk {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        {
+            let mut s = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+            s.commit(&put_batch("k1", vec![1u8; 400]), Lsn(1))
+                .expect("c1");
+            s.commit(&put_batch("k2", vec![2u8; 400]), Lsn(2))
+                .expect("c2");
+        }
+        plant_damage_mark(&*disk.dir(DIR), "DAMAGE", 64);
+        plant_damage_mark(&*disk.dir(DIR), "DAMAGE.tmp", 16);
+        disk
+    };
+
+    let p_disk = build(1500);
+    let p_rep = DiskViewStore::check_dir(&*p_disk.dir(DIR)).expect("probe chk");
+    let probe = IoSteps::new();
+    let cleared = DiskViewStore::clear_damage_mark(&*probe.wrap(p_disk.dir(DIR)), &p_rep, confirm)
+        .expect("probe clear");
+    assert_eq!(cleared, 1);
+    let total = probe.count();
+    assert!(total >= 6, "too few clear_damage_mark steps: {total}");
+
+    for (f_idx, (f_name, faults)) in crash_faults.iter().enumerate() {
+        for step in 1..=total {
+            let disk = build(30_000 + f_idx as u64 * 100 + step);
+            let rep = DiskViewStore::check_dir(&*disk.dir(DIR)).expect("chk");
+            disk.set_faults(faults.clone());
+            let cd = disk.clone();
+            let steps = IoSteps::crash_at(step, move || cd.crash());
+            let _ = DiskViewStore::clear_damage_mark(&*steps.wrap(disk.dir(DIR)), &rep, confirm);
+            assert!(steps.crashed(), "{f_name} step {step}/{total} did not fire");
+            disk.set_faults(Faults::default());
+
+            let count = DiskViewStore::marks_cleared_at(&*disk.dir(DIR)).unwrap_or_else(|e| {
+                panic!("{f_name} step {step}: corrupt MARKS_CLEARED after crash: {e}")
+            });
+            assert!(count <= 1, "{f_name} step {step}: unexpected count {count}");
+            let opened =
+                DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("reopen after crash");
+            if opened.damage().is_some() {
+                assert_eq!(opened.marks_cleared(), count);
+                drop(opened);
+                // Re-running offline check + clear finishes cleanly unmarked.
+                let retry_rep = DiskViewStore::check_dir(&*disk.dir(DIR)).expect("retry chk");
+                assert!(retry_rep.is_clean());
+                assert!(retry_rep.has_whole_view_proof());
+                let final_c =
+                    DiskViewStore::clear_damage_mark(&*disk.dir(DIR), &retry_rep, confirm)
+                        .expect("retry clear");
+                assert_eq!(final_c, count + 1);
+                let ok_open =
+                    DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open cleared");
+                assert_eq!(ok_open.damage(), None);
+                assert_eq!(ok_open.marks_cleared(), final_c);
+            } else {
+                // An unmarked view MUST have durably recorded count == 1 (never uncounted!).
+                assert_eq!(
+                    count, 1,
+                    "{f_name} step {step}: mark removed without durable MARKS_CLEARED increment!"
+                );
+                assert_eq!(opened.marks_cleared(), 1);
+            }
+        }
+    }
 }
