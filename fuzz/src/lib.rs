@@ -347,6 +347,14 @@ pub const BLOB_MESSAGE: Target = Target {
     time: millis(100, 10),
 };
 
+/// Static HPACK and QPACK Huffman nibble decoder against the bit-by-bit oracle.
+pub const HCODEC_HUFFMAN: Target = Target {
+    name: "fuzz_hcodec_huffman",
+    run: targets::hcodec_huffman::run,
+    seeds: targets::hcodec_huffman::seeds,
+    time: millis(100, 20),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -383,4 +391,5 @@ pub const TARGETS: &[Target] = &[
     STATE_DAMAGE,
     STATE_TRAILER,
     BLOB_MESSAGE,
+    HCODEC_HUFFMAN,
 ];

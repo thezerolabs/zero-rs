@@ -10,6 +10,7 @@ pub mod h2;
 pub mod h3;
 pub mod hcodec;
 pub mod hcodec_diff;
+pub mod hcodec_huffman;
 pub mod jmap;
 pub mod mqtt;
 pub mod quic_group;

@@ -291,3 +291,10 @@ path = "fuzz_targets/fuzz_blob_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_hcodec_huffman"
+path = "fuzz_targets/fuzz_hcodec_huffman.rs"
+test = false
+doc = false
+bench = false
