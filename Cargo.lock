@@ -1039,6 +1039,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-rs-archive"
+version = "0.2.0"
+dependencies = [
+ "sha2",
+ "zero-rs-core",
+ "zero-rs-io",
+]
+
+[[package]]
 name = "zero-rs-auth"
 version = "0.2.0"
 dependencies = [
