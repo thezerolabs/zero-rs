@@ -1277,8 +1277,7 @@ impl Connection for ShmLink {
 
 /// Server side of the Unix-socket shared-memory handshake.
 ///
-/// Authenticates the connected peer via kernel
-/// [`peer_credentials`](zr_io::shm::peer_credentials), reads and
+/// Authenticates the connected peer via kernel [`peer_credentials`], reads and
 /// validates the 16-byte client request (rejecting any unexpected `SCM_RIGHTS`
 /// descriptors), creates the owner-only (`0600`) mapping (a pre-allocated,
 /// size-sealed `memfd` on Linux unless [`ShmServerConfig::dir`] is set),
@@ -1384,8 +1383,7 @@ pub fn accept_shm(
 
 /// Client side of the Unix-socket shared-memory handshake.
 ///
-/// Checks the server's kernel
-/// [`peer_credentials`](zr_io::shm::peer_credentials), sends the 16-byte client
+/// Checks the server's kernel [`peer_credentials`], sends the 16-byte client
 /// request, receives the 24-byte server response and `SCM_RIGHTS` descriptors,
 /// checks `ring_cap` against [`ShmClientConfig::max_ring_cap`] and validates
 /// the received descriptor's regular-file type, owner UID, and exact byte
