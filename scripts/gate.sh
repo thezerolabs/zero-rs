@@ -51,6 +51,38 @@ logs="${GATE_LOGS:-$root/target/gate}"
 steps="lock fmt clippy test doc fuzz msrv"
 limit="${GATE_TEST_LIMIT:-2700}"
 
+# raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
+# limit allows it, so tests using the default 100,000 connections per edge pass without lowering a
+# higher soft limit.
+raise_open_files() {
+  [ "$(uname -s 2> /dev/null || true)" = Linux ] || return 0
+  _fd_want=524288
+  _fd_soft="$(ulimit -S -n 2> /dev/null || true)"
+  _fd_hard="$(ulimit -H -n 2> /dev/null || true)"
+  case "$_fd_soft" in
+    unlimited | '' | *[!0-9]*) return 0 ;;
+  esac
+  if [ "${#_fd_soft}" -gt 9 ] || [ "$_fd_soft" -ge "$_fd_want" ]; then
+    return 0
+  fi
+  _fd_target="$_fd_want"
+  case "$_fd_hard" in
+    unlimited) ;;
+    '' | *[!0-9]*) return 0 ;;
+    *)
+      if [ "${#_fd_hard}" -le 9 ]; then
+        if [ "$_fd_hard" -le "$_fd_soft" ]; then
+          return 0
+        fi
+        if [ "$_fd_hard" -lt "$_fd_target" ]; then
+          _fd_target="$_fd_hard"
+        fi
+      fi
+      ;;
+  esac
+  ulimit -S -n "$_fd_target" 2> /dev/null || true
+}
+
 # limited <command>...: the command, under the time limit of the tests when there is one. Exit 124
 # (or 137, when it had to be killed) means the limit was hit.
 limited() {
@@ -76,6 +108,7 @@ step_clippy() {
 }
 
 step_test() {
+  raise_open_files
   limited cargo test --workspace --all-features --no-fail-fast
 }
 
@@ -132,6 +165,7 @@ step_msrv() {
     return 0
   fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
+  raise_open_files
   limited env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
 }
 

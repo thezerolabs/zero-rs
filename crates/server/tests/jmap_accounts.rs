@@ -184,6 +184,7 @@ fn start() -> (Runtime<Changes>, Server, SocketAddr) {
         .unwrap();
     let server = Server::builder(&runtime)
         .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .configure(|c| c.max_connections = 2_048)
         .binding(Arc::new(JmapBinding::new(config())))
         .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Bearer)))
         .start()

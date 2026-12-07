@@ -168,7 +168,10 @@ fn an_accept_that_fails_for_want_of_file_descriptors_is_counted_and_tried_again(
     let runtime = runtime();
     let server = Server::builder(&runtime)
         .listen(Protocol::Http, local())
-        .configure(|config| config.edges = 1)
+        .configure(|config| {
+            config.edges = 1;
+            config.max_connections = 16;
+        })
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Http).unwrap();
