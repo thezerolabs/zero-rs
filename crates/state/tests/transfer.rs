@@ -29,15 +29,16 @@ use zero_rs_state::transfer::{
     DEFAULT_INSTALL_RATE_BPS, DEFAULT_MOVE_WAIT_NS, DEFAULT_TRANSFER_HOLD_NS,
     DEFAULT_TRANSFER_PIN_MAX_NS, DEFAULT_TRANSFER_QUEUE_TIME_NS, DiskRoomLedger, FailingCondition,
     INCOMING_SUBDIR, InstallCleanup, MIN_TRANSFER_RATE_BPS, MeterGrant, NowPlan,
-    PROGRESS_FILE_NAME, PacingEndReason, PacingPlan, PinYieldReason, ReceiverConfig, ReceiverError,
-    RoomReservation, RoundDecision, RoundTracker, SenderConfig, SenderError, SenderHoldCheck,
-    StorePositionReport, StreamLayout, SweepHoldController, SweepHoldDecision, SweepHoldInput,
-    TRANSFER_CHUNK_BYTES, TransferFigures, TransferMeter, TransferMode, TransferPacer,
-    TransferPinRegistry, TransferReceiver, TransferSender, WAIT_REPORT_INTERVAL_NS, WhenAbleStatus,
-    WhenAbleTracker, cleanup_incoming_orphans, default_repair_max_ns, default_transfer_pin_bytes,
-    derive_transfer_rate, derive_transfer_rate_from_record, device_chunk_limit,
-    device_queue_budget_bytes, evaluate_conditions, floor_round_bytes, load_incoming_pins,
-    load_progress, theoretical_pin_bound,
+    PROGRESS_FILE_NAME, PROMOTE_TEMP_SUFFIX, PacingEndReason, PacingPlan, PinYieldReason,
+    ReceiverConfig, ReceiverError, RoomReservation, RoundDecision, RoundTracker, SenderConfig,
+    SenderError, SenderHoldCheck, StorePositionReport, StreamLayout, SweepHoldController,
+    SweepHoldDecision, SweepHoldInput, TRANSFER_CHUNK_BYTES, TransferFigures, TransferMeter,
+    TransferMode, TransferPacer, TransferPinRegistry, TransferReceiver, TransferSender,
+    WAIT_REPORT_INTERVAL_NS, WhenAbleStatus, WhenAbleTracker, cleanup_incoming_orphans,
+    default_repair_max_ns, default_transfer_pin_bytes, derive_transfer_rate,
+    derive_transfer_rate_from_record, device_chunk_limit, device_queue_budget_bytes,
+    evaluate_conditions, floor_round_bytes, load_incoming_pins, load_progress,
+    theoretical_pin_bound,
 };
 use zr_core::{KeyRange, Lsn, StateStore, StateVersion, TableId, TableSpec};
 use zr_io::{Clock, Dir, DirLock, File, IoBuf, Pending, SimClock, SimDisk};
@@ -2750,18 +2751,26 @@ fn post_rename_storage_full_and_split_header_probe_are_retryable() {
         recv.write_chunk(16, &stream[16..32]).unwrap();
         assert_eq!(recv.next_offset(), 32);
 
-        // Also confirm `cancel()` cleans up leftover `<run>.tmp` files in `live_dir`.
-        let stray_tmp = format!(
-            "{}.tmp",
-            layout.run_segments()[0].as_run().unwrap().id.file_name()
-        );
+        // Also confirm `cancel()` cleans up transfer-owned `<run>.xfer.tmp` files in
+        // `live_dir` while leaving a concurrent scrub `<run>.tmp` untouched.
+        let run_name = layout.run_segments()[0].as_run().unwrap().id.file_name();
+        let stray_xfer_tmp = format!("{run_name}{PROMOTE_TEMP_SUFFIX}");
+        let scrub_tmp = format!("{run_name}.tmp");
         {
-            let mut f = dst_disk.dir("part").create(&stray_tmp).unwrap();
+            let mut f = dst_disk.dir("part").create(&stray_xfer_tmp).unwrap();
             f.write_at(0, b"partial-promote").unwrap();
             f.sync().unwrap();
         }
+        {
+            let mut f = dst_disk.dir("part").create(&scrub_tmp).unwrap();
+            f.write_at(0, b"concurrent-scrub").unwrap();
+            f.sync().unwrap();
+        }
         recv.cancel().unwrap();
-        assert!(!dst_disk.dir("part").exists(&stray_tmp).unwrap());
+        assert!(!dst_disk.dir("part").exists(&stray_xfer_tmp).unwrap());
+        assert!(dst_disk.dir("part").exists(&scrub_tmp).unwrap());
+        let scrub_file = dst_disk.dir("part").open(&scrub_tmp).unwrap();
+        assert_eq!(scrub_file.len().unwrap(), b"concurrent-scrub".len() as u64);
     }
 }
 
@@ -3035,4 +3044,221 @@ fn transfer_pacer_admits_oversized_when_full_and_cl5_dedups_and_bounds_divergenc
         assert!(matches!(cmp.observe_peer(8, rep), Cl5Outcome::Mismatch(_)));
     }
     assert_eq!(cmp.divergences().len(), CL5_MAX_DIVERGENCES);
+}
+
+// ---------------------------------------------------------------------------
+// 15. SweepHoldController round T_x anchoring across mid-round shifts & dips
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sweep_hold_controller_anchors_round_tx_across_mid_round_changes_and_dips() {
+    let tables = sample_tables();
+    let settings = test_settings(&tables, 64 * 1024, 500);
+    let f0 = FileId::new(1, 0, 0).unwrap();
+    let f1 = FileId::new(1, 0, 1).unwrap();
+    let seal = Seal {
+        settings: settings.clone(),
+        boundary: 1,
+        position: 100,
+        files: [f0, f1]
+            .into_iter()
+            .map(|id| SealedFile {
+                id,
+                level: 2,
+                len: 4096,
+                footer_hash: [id.index() as u8; 32],
+            })
+            .collect(),
+    };
+    let intent = Intent {
+        settings,
+        boundary: 1,
+        position: 100,
+        places: vec![Vec::new(), Vec::new(), Vec::new()],
+        merges: Vec::new(),
+        files: vec![
+            KnownFile {
+                id: f0,
+                level: 2,
+                len: 4096,
+                first_key: b"k00".to_vec(),
+                last_key: b"k20".to_vec(),
+                counts: Counts::default(),
+            },
+            KnownFile {
+                id: f1,
+                level: 2,
+                len: 4096,
+                first_key: b"k30".to_vec(),
+                last_key: b"k50".to_vec(),
+                counts: Counts::default(),
+            },
+        ],
+        pieces: Vec::new(),
+        small: Vec::new(),
+    };
+    let layout = StreamLayout::from_seal_and_intent(64, 64, &seal, &intent).unwrap();
+
+    // Round starts with S = 10 GiB at r = 1 GiB/s -> initial T_x = 10 s.
+    let cond_initial = evaluate_conditions(&TransferFigures {
+        remaining_bytes: 10 * GIB,
+        transfer_rate_bps: GIB,
+        receiver_apply_rate_bps: 100 * MIB,
+        ..TransferFigures::default()
+    });
+    assert_eq!(cond_initial.body_time_ns, 10 * SEC_NS);
+    assert!(cond_initial.sweep_hold_eligible);
+
+    // Mid-round recomputation with shrunk remaining bytes (T_x = 4 s) and inflated rate drop (T_x = 30 s).
+    let cond_shrunk = evaluate_conditions(&TransferFigures {
+        remaining_bytes: 4 * GIB,
+        transfer_rate_bps: GIB,
+        receiver_apply_rate_bps: 100 * MIB,
+        ..TransferFigures::default()
+    });
+    assert_eq!(cond_shrunk.body_time_ns, 4 * SEC_NS);
+    let cond_inflated = evaluate_conditions(&TransferFigures {
+        remaining_bytes: 30 * GIB,
+        transfer_rate_bps: GIB,
+        receiver_apply_rate_bps: 100 * MIB,
+        ..TransferFigures::default()
+    });
+    assert_eq!(cond_inflated.body_time_ns, 30 * SEC_NS);
+
+    let mut ctrl = SweepHoldController::with_round_tx(0, cond_initial.body_time_ns);
+    assert_eq!(ctrl.round_tx_ns(), Some(10 * SEC_NS));
+    // Re-anchoring mid-round is ignored.
+    ctrl.anchor_round_tx(30 * SEC_NS);
+    assert_eq!(ctrl.round_tx_ns(), Some(10 * SEC_NS));
+
+    // Engage hold at t = 2 s.
+    let d1 = ctrl.evaluate(
+        &layout,
+        None,
+        SweepHoldInput {
+            now_ns: 2 * SEC_NS,
+            acked_offset: 0,
+            pin_only_bytes: 100,
+            pin_budget_bytes: 100,
+            disk_free_bytes: None,
+            store_reserves_bytes: 0,
+            conditions: &cond_initial,
+            pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+            admission_bounded: true,
+            runs_owed: 0,
+            l0_hard: DEFAULT_L0_HARD,
+        },
+    );
+    assert!(matches!(d1, SweepHoldDecision::Hold(ref h) if h.is_active()));
+
+    // At t = 7 s (5 s held): even when mid-round `conditions.body_time_ns` shrank to 4 s,
+    // the hold stays anchored to the round's initial 10 s ceiling.
+    let d2 = ctrl.evaluate(
+        &layout,
+        None,
+        SweepHoldInput {
+            now_ns: 7 * SEC_NS,
+            acked_offset: 0,
+            pin_only_bytes: 100,
+            pin_budget_bytes: 100,
+            disk_free_bytes: None,
+            store_reserves_bytes: 0,
+            conditions: &cond_shrunk,
+            pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+            admission_bounded: true,
+            runs_owed: 0,
+            l0_hard: DEFAULT_L0_HARD,
+        },
+    );
+    assert!(matches!(d2, SweepHoldDecision::Hold(_)));
+    assert_eq!(ctrl.total_hold_ns(7 * SEC_NS), 5 * SEC_NS);
+
+    // Transient dip below D at t = 8 s pauses the hold at 6 s cumulative.
+    let d3 = ctrl.evaluate(
+        &layout,
+        None,
+        SweepHoldInput {
+            now_ns: 8 * SEC_NS,
+            acked_offset: 0,
+            pin_only_bytes: 50,
+            pin_budget_bytes: 100,
+            disk_free_bytes: None,
+            store_reserves_bytes: 0,
+            conditions: &cond_inflated,
+            pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+            admission_bounded: true,
+            runs_owed: 0,
+            l0_hard: DEFAULT_L0_HARD,
+        },
+    );
+    assert_eq!(d3, SweepHoldDecision::Inactive);
+    assert_eq!(ctrl.total_hold_ns(12 * SEC_NS), 6 * SEC_NS);
+
+    // Re-engaging at t = 12 s with an inflated 30 s mid-round `conditions.body_time_ns`
+    // only has 4 s left of the anchored 10 s round budget, yielding at t = 16 s.
+    let d4 = ctrl.evaluate(
+        &layout,
+        None,
+        SweepHoldInput {
+            now_ns: 12 * SEC_NS,
+            acked_offset: 0,
+            pin_only_bytes: 100,
+            pin_budget_bytes: 100,
+            disk_free_bytes: None,
+            store_reserves_bytes: 0,
+            conditions: &cond_inflated,
+            pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+            admission_bounded: true,
+            runs_owed: 0,
+            l0_hard: DEFAULT_L0_HARD,
+        },
+    );
+    assert!(matches!(d4, SweepHoldDecision::Hold(_)));
+    let d5 = ctrl.evaluate(
+        &layout,
+        None,
+        SweepHoldInput {
+            now_ns: 16 * SEC_NS,
+            acked_offset: 0,
+            pin_only_bytes: 100,
+            pin_budget_bytes: 100,
+            disk_free_bytes: None,
+            store_reserves_bytes: 0,
+            conditions: &cond_inflated,
+            pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+            admission_bounded: true,
+            runs_owed: 0,
+            l0_hard: DEFAULT_L0_HARD,
+        },
+    );
+    assert_eq!(
+        d5,
+        SweepHoldDecision::YieldPin(PinYieldReason::BodyTimeElapsed)
+    );
+    assert_eq!(ctrl.total_hold_ns(20 * SEC_NS), 10 * SEC_NS);
+
+    // Also verify first-call anchoring when created via `SweepHoldController::new(0)`
+    // even if the very first evaluation had `pin_only_bytes == 0`.
+    let mut auto_ctrl = SweepHoldController::new(0);
+    assert_eq!(
+        auto_ctrl.evaluate(
+            &layout,
+            None,
+            SweepHoldInput {
+                now_ns: SEC_NS,
+                acked_offset: 0,
+                pin_only_bytes: 0,
+                pin_budget_bytes: 0,
+                disk_free_bytes: None,
+                store_reserves_bytes: 0,
+                conditions: &cond_initial,
+                pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+                admission_bounded: true,
+                runs_owed: 0,
+                l0_hard: DEFAULT_L0_HARD,
+            },
+        ),
+        SweepHoldDecision::Inactive
+    );
+    assert_eq!(auto_ctrl.round_tx_ns(), Some(10 * SEC_NS));
 }

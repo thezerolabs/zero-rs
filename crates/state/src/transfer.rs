@@ -79,6 +79,14 @@ pub const PROGRESS_FILE_NAME: &str = "progress.note";
 /// Temporary file name used for atomic replacement of [`PROGRESS_FILE_NAME`].
 const PROGRESS_TEMP_NAME: &str = "progress.note.tmp";
 
+/// Suffix appended to live run file names while [`TransferReceiver::install`]
+/// promotes a verified run from [`INCOMING_SUBDIR`] into the live directory.
+///
+/// Ends with `.tmp` so crash recovery cleans stale leftovers automatically,
+/// while remaining distinct from `scrub` repair `.tmp` files so
+/// [`TransferReceiver::cancel`] never touches an in-progress scrub write.
+pub const PROMOTE_TEMP_SUFFIX: &str = ".xfer.tmp";
+
 /// Staged partial seal file inside [`INCOMING_SUBDIR`].
 const SEAL_PART_NAME: &str = "seal.part";
 
@@ -2141,10 +2149,19 @@ pub enum SweepHoldDecision {
 /// Coordinates a source partition's last-level sweep hold at `D` (`transfer_pin_bytes`),
 /// bounding hold time by `min(T_x, transfer_pin_max)` and yielding cleanly at
 /// `l0_hard - 2` on an uncounted backup.
+///
+/// The hold's `T_x` ceiling is anchored to the round's initial body transfer time
+/// (either explicitly via [`SweepHoldController::with_round_tx`] /
+/// [`SweepHoldController::anchor_round_tx`], or automatically from the first
+/// evaluation's `conditions.body_time_ns`), and cumulative hold time is tracked
+/// across transient `Inactive` dips so mid-round rate or remaining-byte changes
+/// cannot prematurely shorten or silently extend the hold past the round's initial `T_x`.
 #[derive(Clone, Debug)]
 pub struct SweepHoldController {
     transfer_started_ns: Nanos,
+    round_tx_ns: Option<Nanos>,
     hold_started_ns: Option<Nanos>,
+    accumulated_hold_ns: Nanos,
     yielded: Option<PinYieldReason>,
 }
 
@@ -2153,14 +2170,52 @@ impl SweepHoldController {
     pub fn new(transfer_started_ns: Nanos) -> SweepHoldController {
         SweepHoldController {
             transfer_started_ns,
+            round_tx_ns: None,
             hold_started_ns: None,
+            accumulated_hold_ns: 0,
             yielded: None,
         }
     }
 
-    /// Monotonic timestamp when the current sweep hold first engaged, if active.
+    /// Creates a new controller anchored at `transfer_started_ns` with the round's
+    /// initial body transfer time `round_tx_ns` (`T_x`).
+    pub fn with_round_tx(transfer_started_ns: Nanos, round_tx_ns: Nanos) -> SweepHoldController {
+        SweepHoldController {
+            transfer_started_ns,
+            round_tx_ns: Some(round_tx_ns),
+            hold_started_ns: None,
+            accumulated_hold_ns: 0,
+            yielded: None,
+        }
+    }
+
+    /// Anchors the round's initial body transfer time `T_x` if not already anchored.
+    ///
+    /// Ignored once a `T_x` ceiling has been established for this round so mid-round
+    /// recomputations cannot inflate or shrink the hold ceiling.
+    pub fn anchor_round_tx(&mut self, round_tx_ns: Nanos) {
+        let _ = self.round_tx_ns.get_or_insert(round_tx_ns);
+    }
+
+    /// Anchored body transfer time `T_x` for this round, if established.
+    pub fn round_tx_ns(&self) -> Option<Nanos> {
+        self.round_tx_ns
+    }
+
+    /// Monotonic timestamp when the current sweep hold engaged, if active.
     pub fn hold_started_ns(&self) -> Option<Nanos> {
         self.hold_started_ns
+    }
+
+    /// Cumulative nanoseconds spent with an active sweep hold during this round
+    /// as of `now_ns`.
+    pub fn total_hold_ns(&self, now_ns: Nanos) -> Nanos {
+        match self.hold_started_ns {
+            Some(start) => self
+                .accumulated_hold_ns
+                .saturating_add(now_ns.saturating_sub(start)),
+            None => self.accumulated_hold_ns,
+        }
     }
 
     /// Terminal yield reason if the pin has already yielded.
@@ -2179,47 +2234,60 @@ impl SweepHoldController {
         if let Some(reason) = self.yielded {
             return SweepHoldDecision::YieldPin(reason);
         }
+        let round_tx = *self
+            .round_tx_ns
+            .get_or_insert(input.conditions.body_time_ns);
         if let Some(free) = input.disk_free_bytes
             && free <= input.store_reserves_bytes
         {
-            return self.latch_yield(PinYieldReason::DiskReserves);
+            return self.latch_yield(PinYieldReason::DiskReserves, input.now_ns);
         }
         let transfer_elapsed = input.now_ns.saturating_sub(self.transfer_started_ns);
         if transfer_elapsed >= input.pin_max_ns {
-            return self.latch_yield(PinYieldReason::PinMaxReached);
+            return self.latch_yield(PinYieldReason::PinMaxReached, input.now_ns);
         }
         if input.pin_only_bytes == 0 || input.pin_only_bytes < input.pin_budget_bytes {
-            self.hold_started_ns = None;
+            self.pause_hold(input.now_ns);
             return SweepHoldDecision::Inactive;
         }
         if !input.conditions.sweep_hold_eligible {
-            return self.latch_yield(PinYieldReason::OutsideConditions);
+            return self.latch_yield(PinYieldReason::OutsideConditions, input.now_ns);
         }
         let yield_at = input
             .l0_hard
             .saturating_sub(DEFAULT_SWEEP_HOLD_YIELD_MARGIN);
         if !input.admission_bounded && input.runs_owed >= yield_at {
-            return self.latch_yield(PinYieldReason::RunsOwedYield);
+            return self.latch_yield(PinYieldReason::RunsOwedYield, input.now_ns);
         }
         let hold_start = *self.hold_started_ns.get_or_insert(input.now_ns);
-        let hold_elapsed = input.now_ns.saturating_sub(hold_start);
-        if hold_elapsed >= input.conditions.body_time_ns {
-            return self.latch_yield(PinYieldReason::BodyTimeElapsed);
+        let hold_elapsed = self
+            .accumulated_hold_ns
+            .saturating_add(input.now_ns.saturating_sub(hold_start));
+        if hold_elapsed >= round_tx {
+            return self.latch_yield(PinYieldReason::BodyTimeElapsed, input.now_ns);
         }
 
         let hold = layout.unsent_sweep_hold(input.acked_offset, extra_spans);
         if !hold.is_active() {
             if input.pin_only_bytes > input.pin_budget_bytes {
-                return self.latch_yield(PinYieldReason::TieredExceedsBudget);
+                return self.latch_yield(PinYieldReason::TieredExceedsBudget, input.now_ns);
             }
-            self.hold_started_ns = None;
+            self.pause_hold(input.now_ns);
             return SweepHoldDecision::Inactive;
         }
         SweepHoldDecision::Hold(hold)
     }
 
-    fn latch_yield(&mut self, reason: PinYieldReason) -> SweepHoldDecision {
-        self.hold_started_ns = None;
+    fn pause_hold(&mut self, now_ns: Nanos) {
+        if let Some(start) = self.hold_started_ns.take() {
+            self.accumulated_hold_ns = self
+                .accumulated_hold_ns
+                .saturating_add(now_ns.saturating_sub(start));
+        }
+    }
+
+    fn latch_yield(&mut self, reason: PinYieldReason, now_ns: Nanos) -> SweepHoldDecision {
+        self.pause_hold(now_ns);
         self.yielded = Some(reason);
         SweepHoldDecision::YieldPin(reason)
     }
@@ -3268,6 +3336,17 @@ impl TransferSender {
     /// Active pin lease id, or `None` once released.
     pub fn lease_id(&self) -> Option<u64> {
         self.lease_id
+    }
+
+    /// Anchors the round's initial body transfer time `T_x` on this sender's
+    /// [`SweepHoldController`] before pin renewals evaluate the hold.
+    pub fn anchor_round_tx(&mut self, round_tx_ns: Nanos) {
+        self.sweep_hold_ctrl.anchor_round_tx(round_tx_ns);
+    }
+
+    /// Read-only access to the sender's [`SweepHoldController`].
+    pub fn sweep_hold_controller(&self) -> &SweepHoldController {
+        &self.sweep_hold_ctrl
     }
 
     /// Files currently still pinned by this sender.
@@ -5173,11 +5252,12 @@ impl TransferReceiver {
         })
     }
 
-    /// Streams a verified run file from `incoming/<name>` into `live_dir/<name>.tmp`
-    /// in bounded 1 MiB chunks, syncs it, reads it back to confirm byte equality,
-    /// and atomically renames `<name>.tmp` -> `<name>`.
+    /// Streams a verified run file from `incoming/<name>` into
+    /// `live_dir/<name>.xfer.tmp` in bounded 1 MiB chunks, syncs it, reads it
+    /// back to confirm byte equality, and atomically renames
+    /// `<name>.xfer.tmp` -> `<name>`.
     fn promote_staged_run(&mut self, name: &str, expected_len: u64) -> Result<(), ReceiverError> {
-        let temp = format!("{name}.tmp");
+        let temp = format!("{name}{PROMOTE_TEMP_SUFFIX}");
         if self.handle_io(self.live_dir.exists(&temp))? {
             self.handle_io(self.live_dir.remove(&temp))?;
         }
@@ -5243,7 +5323,9 @@ impl TransferReceiver {
     }
 
     /// Cancels the transfer, removes all staged files and the progress note from
-    /// `incoming/`, syncs `incoming/`, and releases room and pin leases.
+    /// `incoming/`, removes any leftover transfer-owned `<run>.xfer.tmp` promotion
+    /// temporaries in `live_dir` (leaving concurrent scrub `.tmp` files untouched),
+    /// syncs the touched directories, and releases room and pin leases.
     pub fn cancel(mut self) -> Result<(), ReceiverError> {
         self.check_not_halted()?;
         let names = self.handle_io(self.incoming.list())?;
@@ -5262,7 +5344,7 @@ impl TransferReceiver {
         let mut live_removed = false;
         for name in live_names {
             if name
-                .strip_suffix(".tmp")
+                .strip_suffix(PROMOTE_TEMP_SUFFIX)
                 .and_then(FileId::parse_file_name)
                 .is_some()
             {
