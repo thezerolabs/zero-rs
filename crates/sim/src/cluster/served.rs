@@ -719,7 +719,10 @@ impl Served {
 
     /// Returns replica `i`'s standby applied incarnation and closed boundaries,
     /// if running.
-    pub(crate) fn standby_incarnations(&self, i: usize) -> Option<(u32, Vec<(u32, Lsn, u64)>)> {
+    pub(crate) fn standby_incarnations(
+        &self,
+        i: usize,
+    ) -> Option<(u32, Vec<super::IncarnationBoundary>)> {
         let host = self.hosts.get(i)?.as_ref()?;
         let core = host.standby.core();
         Some((core.incarnation(), core.incarnations().to_vec()))
@@ -727,7 +730,10 @@ impl Served {
 
     /// Returns replica `i`'s active engine incarnation and closed boundaries,
     /// if promoted.
-    pub(crate) fn engine_incarnations(&self, i: usize) -> Option<(u32, Vec<(u32, Lsn, u64)>)> {
+    pub(crate) fn engine_incarnations(
+        &self,
+        i: usize,
+    ) -> Option<(u32, Vec<super::IncarnationBoundary>)> {
         let engine = self.hosts.get(i)?.as_ref()?.member.engine()?;
         let core = engine.core();
         Some((core.incarnation(), core.incarnations().to_vec()))
@@ -2343,7 +2349,8 @@ impl Served {
         // can verify `M5`: a later incarnation `j > i` must never answer
         // `duplicate == true` from the lost entry without a genuine settled
         // record decided after `H_i`.
-        let mut lost_replicated_idem: BTreeMap<(u128, &[u8], &[u8]), (u32, u64)> = BTreeMap::new();
+        type LostIdemKey<'a> = (u128, &'a [u8], &'a [u8]);
+        let mut lost_replicated_idem: BTreeMap<LostIdemKey<'_>, (u32, u64)> = BTreeMap::new();
         for t in &self.told {
             if t.promise == Promise::Replicated
                 && is_lost_in_settled(t.incarnation, t.position.0)

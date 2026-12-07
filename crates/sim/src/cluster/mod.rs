@@ -1003,6 +1003,12 @@ fn add_stored(sum: &mut SegmentCounters, c: &SegmentCounters) {
     sum.park_oldest_age = sum.park_oldest_age.max(c.park_oldest_age);
 }
 
+/// Closed incarnation boundary `(closed_incarnation, boundary_lsn, decided_at_ms)`.
+pub(crate) type IncarnationBoundary = (u32, Lsn, u64);
+
+/// Cached raw-mode snapshot metadata `(timestamp, closed_incarnations)`.
+type SnapshotMeta = (Timestamp, Vec<IncarnationBoundary>);
+
 /// A replicated group in simulation.
 pub struct ClusterWorld {
     cfg: ClusterConfig,
@@ -1051,7 +1057,7 @@ pub struct ClusterWorld {
     /// Raw-mode keeper snapshot metadata `(lsn, digest) -> (timestamp,
     /// closed_incarnations)` so `Replica::note_time` works without altering
     /// keeper snapshot bytes.
-    snapshot_meta: BTreeMap<(Lsn, u64), (Timestamp, Vec<(u32, Lsn, u64)>)>,
+    snapshot_meta: BTreeMap<(Lsn, u64), SnapshotMeta>,
     /// Committed closed incarnation boundaries observed across active replicas:
     /// `closed_incarnation -> (boundary, decided_at_ms)`.
     known_boundaries: BTreeMap<u32, (Lsn, u64)>,
@@ -3078,7 +3084,6 @@ impl ClusterWorld {
                     invoked,
                     acked: None,
                     promise: Promise::Durable,
-                    incarnation: r.incarnation(),
                     mem_acked: None,
                 });
                 self.history.engine.insert((last.0, hash), op);
@@ -3152,7 +3157,6 @@ impl ClusterWorld {
                         invoked,
                         acked: None,
                         promise: Promise::Durable,
-                        incarnation: r.incarnation(),
                         mem_acked: None,
                     });
                     history.engine.insert((first.0, hash), op);
@@ -3199,7 +3203,6 @@ impl ClusterWorld {
                     invoked,
                     acked: None,
                     promise: Promise::Durable,
-                    incarnation: r.incarnation(),
                     mem_acked: None,
                 });
                 history.engine.insert((first.0, hash), op);
@@ -4132,7 +4135,6 @@ impl ClusterWorld {
         };
         let result = r.submit_with_promise(&records, promise, &mut self.out);
         let hash = r.hash_at(r.head());
-        let inc = r.incarnation();
         match &result {
             Ok(last) => {
                 self.mix((op << 16) ^ last.0);
@@ -4147,7 +4149,6 @@ impl ClusterWorld {
                     invoked,
                     acked: None,
                     promise,
-                    incarnation: inc,
                     mem_acked: None,
                 });
                 let w = self.history.writes.len() - 1;

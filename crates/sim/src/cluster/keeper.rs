@@ -138,6 +138,9 @@ pub(crate) struct Keeper {
     saved_dirty: bool,
 }
 
+/// Saved snapshot metadata returned by [`Keeper::take_saved_meta`].
+pub(crate) type SavedMeta = (Lsn, u64, Timestamp, Vec<super::IncarnationBoundary>);
+
 impl Keeper {
     /// A keeper that reads the log `open` opens and keeps its snapshots in
     /// `files`, from the newest snapshot there, or from the start.
@@ -191,9 +194,7 @@ impl Keeper {
 
     /// Returns `(lsn, digest, ts, incarnations)` when the keeper just saved a
     /// new snapshot locally.
-    pub(crate) fn take_saved_meta(
-        &mut self,
-    ) -> Option<(Lsn, u64, Timestamp, Vec<(u32, Lsn, u64)>)> {
+    pub(crate) fn take_saved_meta(&mut self) -> Option<SavedMeta> {
         if !self.saved_dirty || self.newest == Lsn::ZERO {
             return None;
         }

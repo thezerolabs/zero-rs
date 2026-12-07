@@ -222,8 +222,6 @@ pub(crate) struct Write {
     pub acked: Option<u64>,
     /// Promise requested when the batch was submitted.
     pub promise: Promise,
-    /// Incarnation of the primary when the batch was submitted.
-    pub incarnation: u32,
     /// Sequence number and incarnation at which `commit_mem` acknowledged a
     /// `Promise::Replicated` write.
     pub mem_acked: Option<(u64, u32)>,
@@ -628,7 +626,7 @@ impl History {
             }
             return;
         }
-        self.decided_incarnations.insert(key, change.clone());
+        self.decided_incarnations.insert(key, *change);
     }
 
     /// Checks [`ClusterRule::ExposureOrder`]: every superblock state durable,
@@ -1018,7 +1016,7 @@ impl History {
                         if let Some(dec) = self
                             .decided_incarnations
                             .get(&(body.incarnation, hdr.view))
-                            .cloned()
+                            .copied()
                         {
                             if dec.boundary != body.boundary
                                 || dec.boundary_hash != body.hash
@@ -1684,7 +1682,6 @@ mod tests {
             invoked: 1,
             acked: Some(2),
             promise: Promise::Durable,
-            incarnation: 0,
             mem_acked: None,
         });
         for (n, s) in [(0, 0), (1, 0), (2, 0)] {
