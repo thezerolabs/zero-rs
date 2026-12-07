@@ -962,6 +962,7 @@ impl Served {
             return;
         }
         replica.snapshot_saved(host.standby.newest());
+        replica.set_local_replay_floor(host.standby.replay_floor().max(replica.base()));
         let wanted = host.member.point().release_wanted();
         replica.release(now, Lsn(wanted.0.saturating_sub(1)), out);
     }
@@ -1069,8 +1070,10 @@ impl Served {
         let Some(host) = self.hosts[i].as_mut() else {
             return written;
         };
-        let mut wait_snapshot = false;
-        if host.standby.core().applied() < replica.base() {
+        let applied = host.standby.core().applied();
+        let need = replica.base().max(replica.snapshot_needed_at());
+        let mut wait_snapshot = replica.needs_snapshot() && applied < need;
+        if !wait_snapshot && (applied < replica.base() || replica.snapshot() > applied) {
             // A snapshot from a peer was installed, or local snapshots were
             // damaged behind `replica.base()` (D376). Re-open local snapshots
             // unless a peer repair is already in flight; if still behind, ask a

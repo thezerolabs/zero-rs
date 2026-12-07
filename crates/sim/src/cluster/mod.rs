@@ -5218,6 +5218,37 @@ impl ClusterWorld {
         self.served.as_ref()?.standby_snapshot_bytes(node)
     }
 
+    /// Requests a peer snapshot at or past `min_lsn` for replica `i` (even when
+    /// its log base is still `0`), driving `Replica::need_snapshot_at` and
+    /// handling emitted outputs immediately.
+    pub fn request_snapshot_at(&mut self, i: usize, min_lsn: Lsn) -> bool {
+        if i >= self.nodes.len() {
+            return false;
+        }
+        let now = self.local(i, self.now);
+        let Some(r) = self.nodes[i].replica.as_mut() else {
+            return false;
+        };
+        let started = r.need_snapshot_at(min_lsn, now, &mut self.out);
+        self.handle(i, self.now);
+        started
+    }
+
+    /// Returns the position folded by replica `i`'s keeper, if running.
+    pub fn keeper_lsn(&self, i: usize) -> Option<Lsn> {
+        self.nodes
+            .get(i)
+            .and_then(|n| n.keeper.as_ref().map(|k| k.state().0))
+    }
+
+    /// Returns replica `i`'s locally reported replay low-water floor, if
+    /// running.
+    pub fn node_replay_floor(&self, i: usize) -> Option<Lsn> {
+        self.nodes
+            .get(i)
+            .and_then(|n| n.replica.as_ref().map(Replica::local_replay_floor))
+    }
+
     // ----- Replicated blobs -----
 
     /// Attaches a sink factory in `mode` to every running and future replica

@@ -65,6 +65,7 @@
 mod blob;
 mod config;
 mod disk;
+mod erasure;
 mod log;
 mod members;
 mod message;
@@ -77,11 +78,14 @@ pub use blob::{
     retired_blob_notice,
 };
 pub use config::{
-    Config, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
+    Config, DEFAULT_ERASE_DEADLINE, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
     DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, MAX_REPLICAS,
     MIN_ELECTION_HEARTBEAT_RATIO, MemoryAcks, MemoryQuorum, OnLoss, QueryMode,
 };
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
+pub use erasure::{
+    DestroyReason, ErasureAction, ErasureEntry, ErasureGate, ErasureGateError, ErasurePhase,
+};
 pub use members::{
     AREA_FLAG_HEALING, AREA_FLAG_MARK, AddressUse, AreaMark, BATCH_FLAG_GROUP,
     BATCH_FLAG_INCARNATION, BATCH_FLAG_INCARNATION_RESERVED, BatchMark, ChangeAccepted,

@@ -34,6 +34,11 @@ pub const DEFAULT_MEMORY_CLEAN_AFTER: Nanos = 60_000_000_000;
 /// incarnation changes on the same partition (1 hour).
 pub const DEFAULT_INCARNATION_AUTO_WINDOW_MS: u64 = 3_600_000;
 
+/// Default maximum time in nanoseconds between a cryptographic erasure record
+/// becoming durably committed and the scope key being destroyed even if an
+/// offline member has not yet advanced its replay low-water mark (24 hours).
+pub const DEFAULT_ERASE_DEADLINE: Nanos = 24 * 60 * 60 * 1_000_000_000;
+
 /// Minimum ratio of [`Config::election_timeout`] to [`Config::heartbeat`].
 ///
 /// Setting `election_timeout` below `2 * heartbeat` would allow a single
@@ -292,6 +297,11 @@ pub struct Config {
     /// answers at execution before the log commits). Combining this with
     /// [`MemoryAcks::On`] is refused by [`Config::check`].
     pub relaxed_durability: bool,
+    /// Maximum time in nanoseconds after a cryptographic erasure record becomes
+    /// durably committed before its scope key is destroyed regardless of absent
+    /// members' replay low-water marks. Defaults to [`DEFAULT_ERASE_DEADLINE`]
+    /// (24 hours). Must be non-zero.
+    pub erase_deadline: Nanos,
 }
 
 impl Config {
@@ -333,6 +343,7 @@ impl Config {
             restart_quorum: None,
             pin_bytes: None,
             relaxed_durability: false,
+            erase_deadline: DEFAULT_ERASE_DEADLINE,
         }
     }
 
@@ -381,6 +392,7 @@ impl Config {
             || self.request_timeout == 0
             || self.memory_clean_after == 0
             || self.incarnation_auto_window_ms == 0
+            || self.erase_deadline == 0
         {
             return Err("a timeout is zero");
         }

@@ -270,10 +270,12 @@ impl Keeper {
     ) -> Result<(), Stop> {
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
-        if self.at < replica.base() {
-            if !replica.needs_snapshot() {
-                self.restore()?;
+        let need = replica.base().max(replica.snapshot_needed_at());
+        if self.at < need {
+            if replica.needs_snapshot() {
+                return Ok(());
             }
+            self.restore()?;
             if self.at < replica.base() {
                 if replica.need_snapshot(now, out) {
                     return Ok(());
@@ -290,6 +292,8 @@ impl Keeper {
                     self.at
                 )));
             }
+        } else if replica.snapshot() > self.at && !replica.needs_snapshot() {
+            self.restore()?;
         }
         let (mut at, mut digest, mut gap) = (self.at, self.digest, None);
         let mut at_ts = self.at_ts;
@@ -351,6 +355,12 @@ impl Keeper {
             self.saved_dirty = true;
         }
         replica.snapshot_saved(self.newest);
+        let floor = if self.older > Lsn::ZERO {
+            self.older.max(replica.base())
+        } else {
+            self.newest.max(replica.base())
+        };
+        replica.set_local_replay_floor(floor);
         replica.release(now, self.older, out);
         Ok(())
     }

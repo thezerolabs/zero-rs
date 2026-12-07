@@ -57,7 +57,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
 use zr_core::record::{IncarnationBody, RECORD_FLAG_INCARNATION, RecordView};
-use zr_core::{Lsn, Nanos, Promise, Records, Refusal, RefusalCode, Timestamp};
+use zr_core::{Lsn, Nanos, PartitionId, Promise, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{
     BATCH_HEADER, BatchHeader, BatchMark, batch_header_hash_for, batch_len, batch_records,
@@ -1295,6 +1295,19 @@ pub struct Replica {
     /// Last time a real `PrepareOk` arrived from each member in this view
     /// (`None` until heard; unlike `heard`, never seeded at view start).
     peer_heard: Vec<Option<Nanos>>,
+    /// Oldest log position this replica could still need to replay from its
+    /// own retained checkpoints, reported to the primary in `PrepareOk`.
+    local_replay_floor: Lsn,
+    /// Highest replay low-water mark already sent to the current view's
+    /// primary in `PrepareOk`.
+    sent_low_water: u64,
+    /// Highest replay low-water mark reported by each voting member to this
+    /// primary in the current view (`0` until the member reports to this
+    /// primary).
+    peer_low_water: Vec<u64>,
+    /// Highest replay low-water mark reported by active incoming learners to
+    /// this primary in the current view, keyed by learner node number.
+    learner_low_water: BTreeMap<u16, u64>,
     /// Total ordinary batches appended as primary (for learner catch-up rate).
     batches_appended: u64,
     /// In-memory registered membership change prior to entry append.
@@ -1563,10 +1576,15 @@ pub struct Replica {
     transfer: Option<Transfer>,
     /// Active graceful leadership transfer draining writes toward a target.
     leadership_transfer: Option<LeadershipTransfer>,
-    /// Set by [`Replica::need_snapshot`] when local snapshots no longer cover
-    /// `self.log.base()`; cleared once a peer snapshot at `>= base` installs or
-    /// a local snapshot at `>= base` is saved.
+    /// Set by [`Replica::need_snapshot`] or [`Replica::need_snapshot_at`] when
+    /// a replacement peer snapshot is required; cleared once a peer snapshot
+    /// covering `max(log.base(), snapshot_needed_at)` installs or a local
+    /// snapshot at or past that position is saved.
     snapshot_needed: bool,
+    /// Minimum snapshot LSN required by [`Replica::need_snapshot_at`] (for
+    /// example, to jump past a cryptographically erased position `q` without
+    /// replaying across it); `Lsn::ZERO` when only `self.log.base()` is needed.
+    snapshot_needed_at: Lsn,
     /// Round-robin peer cursor used by local snapshot repair retries.
     snap_repair_peer: usize,
     /// Earliest monotonic time the next local snapshot repair attempt may start
@@ -1845,6 +1863,10 @@ impl Replica {
             crossing: None,
             adopting: None,
             peer_heard: vec![None; n],
+            local_replay_floor: Lsn::ZERO,
+            sent_low_water: 0,
+            peer_low_water: vec![0; n],
+            learner_low_water: BTreeMap::new(),
             batches_appended: 0,
             pending_change: None,
             next_blob_nonce: 1,
@@ -1956,6 +1978,7 @@ impl Replica {
             transfer: None,
             leadership_transfer: None,
             snapshot_needed: false,
+            snapshot_needed_at: Lsn::ZERO,
             snap_repair_peer: 0,
             snap_repair_wait_until: 0,
             past: BTreeMap::new(),
@@ -2642,14 +2665,20 @@ impl Replica {
                         self.on_recovery(from, false, nonce, out);
                     }
                 } else if let Body::PrepareOk {
-                    head, hash, round, ..
+                    head,
+                    hash,
+                    round,
+                    low_water,
+                    ..
                 } = body
                 {
                     if view < self.record.first_view || view > LAST_VIEW {
                         self.counters.anomalies += 1;
                         return;
                     }
-                    self.on_learner_prepare_ok(now, from, stint, view, head, hash, round);
+                    self.on_learner_prepare_ok(
+                        now, from, stint, view, head, hash, round, low_water,
+                    );
                     self.progress(now, out);
                 }
                 return;
@@ -2794,6 +2823,7 @@ impl Replica {
                 lease,
                 memory,
                 memory_hash,
+                low_water,
                 ..
             } => {
                 if self.on_prepare_ok(
@@ -2803,6 +2833,7 @@ impl Replica {
                     hash,
                     memory,
                     memory_hash,
+                    low_water,
                     round,
                     lease,
                 ) {
@@ -4507,6 +4538,9 @@ impl Replica {
         self.leases = vec![0; n];
         self.heard = vec![now; n];
         self.peer_heard = vec![None; n];
+        self.sent_low_water = 0;
+        self.peer_low_water = vec![0; n];
+        self.learner_low_water.clear();
         self.pending_change = None;
         self.open_entry = None;
         self.loading_open_entry = None;
@@ -4615,7 +4649,10 @@ impl Replica {
         self.view_head = self.commit;
         self.advance_held();
         if let Some(lsn) = ad.install_lsn {
-            self.snapshot_needed = false;
+            if lsn >= self.log.base().max(self.snapshot_needed_at.0) {
+                self.snapshot_needed = false;
+                self.snapshot_needed_at = Lsn::ZERO;
+            }
             self.readable = self.readable.max(ad.base_at);
             self.base_after = self.done_seq;
             self.issue(DiskOp::Release { upto: ad.base_at }, Pending::Release, out);
@@ -5070,8 +5107,10 @@ impl Replica {
     /// released is sent it.
     pub fn snapshot_saved(&mut self, lsn: Lsn) {
         self.snapshot = self.snapshot.max(lsn.0);
-        if self.log.base() > 0 && lsn.0 >= self.log.base() {
+        let required = self.log.base().max(self.snapshot_needed_at.0);
+        if required > 0 && lsn.0 >= required {
             self.snapshot_needed = false;
+            self.snapshot_needed_at = Lsn::ZERO;
         }
     }
 
@@ -5087,6 +5126,12 @@ impl Replica {
         if self.log.base() > 0 && lsn.0 < self.log.base() {
             self.snapshot_needed = true;
         }
+    }
+
+    /// The newest durable snapshot position known to this replica (`Lsn::ZERO`
+    /// if none is advertised).
+    pub fn snapshot(&self) -> Lsn {
+        Lsn(self.snapshot)
     }
 
     /// Tells the replica that its standby or keeper found no intact local
@@ -5122,10 +5167,142 @@ impl Replica {
         true
     }
 
+    /// Requests a peer snapshot at or past `min_lsn`, even when
+    /// [`Replica::base`] is still `0` (for example, so a live group member
+    /// behind a cryptographic erasure at `q` installs a peer snapshot past `q`
+    /// instead of replaying across a destroyed key).
+    ///
+    /// Returns `false` if `min_lsn == Lsn::ZERO` or if no peer transfer can be
+    /// started (single-node group, stopped, retired, or idle).
+    pub fn need_snapshot_at(&mut self, min_lsn: Lsn, now: Nanos, out: &mut Vec<Output>) -> bool {
+        self.last_now = self.last_now.max(now);
+        if min_lsn == Lsn::ZERO
+            || !self.has_peers()
+            || self.member_role == MemberRole::Retired
+            || self.status == Status::Stopped
+            || self.idle
+        {
+            return false;
+        }
+        self.snapshot = 0;
+        self.snapshot_needed = true;
+        self.snapshot_needed_at = self.snapshot_needed_at.max(min_lsn);
+        let required = self.log.base().max(self.snapshot_needed_at.0);
+        if let Some(t) = self.transfer.as_mut()
+            && t.local_repair
+            && !t.installing
+            && t.need < required
+        {
+            if t.id.is_some_and(|id| id.lsn < required) {
+                self.transfer = None;
+            } else {
+                t.need = required;
+            }
+        }
+        if self.transfer.is_none()
+            && self.status != Status::Crossing
+            && self.adopting.is_none()
+            && now >= self.snap_repair_wait_until
+        {
+            self.start_local_snapshot_repair(now);
+            self.transfer_progress(now, out);
+        }
+        true
+    }
+
     /// Whether the replica is currently waiting for a peer replacement
-    /// snapshot requested via [`Replica::need_snapshot`].
+    /// snapshot requested via [`Replica::need_snapshot`] or
+    /// [`Replica::need_snapshot_at`].
     pub fn needs_snapshot(&self) -> bool {
         self.snapshot_needed
+    }
+
+    /// Minimum snapshot LSN requested via [`Replica::need_snapshot_at`], or
+    /// `Lsn::ZERO` when none is set.
+    pub fn snapshot_needed_at(&self) -> Lsn {
+        self.snapshot_needed_at
+    }
+
+    /// Sets the oldest log position this replica could still need to replay
+    /// from its own retained checkpoints or snapshots.
+    ///
+    /// Backups report this floor to their primary in `PrepareOk` (peer
+    /// protocol version 2+); the primary aggregates it across all group
+    /// members in [`Replica::replay_low_water`].
+    pub fn set_local_replay_floor(&mut self, floor: Lsn) {
+        self.local_replay_floor = floor;
+    }
+
+    /// The oldest log position this replica last reported via
+    /// [`Replica::set_local_replay_floor`].
+    pub fn local_replay_floor(&self) -> Lsn {
+        self.local_replay_floor
+    }
+
+    /// The replay low-water mark last known to this replica for `node` in the
+    /// current view (`self.local_replay_floor()` for itself, `Lsn::ZERO` for a
+    /// peer that has not yet reported to this primary, or `None` if `node` is
+    /// not a tracked member or learner).
+    pub fn member_replay_low_water(&self, node: u16) -> Option<Lsn> {
+        if node == self.cfg.replica {
+            return Some(self.local_replay_floor);
+        }
+        if let Some(pos) = self.members.position_of_node(node) {
+            return Some(Lsn(self.peer_low_water[pos]));
+        }
+        self.learner_low_water.get(&node).copied().map(Lsn)
+    }
+
+    /// The partition's aggregated replay low-water mark: the minimum replay
+    /// floor across this replica and every voting member (plus any active
+    /// incoming learner) in the current view.
+    ///
+    /// Returns `Lsn::ZERO` on non-primaries, or whenever any peer has not yet
+    /// reported a mark to **this** primary (for example, right after a view
+    /// change or primary failover). On a single-node group while leading,
+    /// returns this replica's own [`Replica::local_replay_floor`].
+    pub fn replay_low_water(&self) -> Lsn {
+        if !self.is_primary() {
+            return Lsn::ZERO;
+        }
+        let mut min_lw = self.local_replay_floor.0;
+        for j in 0..self.members.len() {
+            if Some(j) == self.me_pos {
+                continue;
+            }
+            min_lw = min_lw.min(self.peer_low_water[j]);
+        }
+        if let Some(learner) = self
+            .pending_change
+            .as_ref()
+            .and_then(|p| p.learner.as_ref())
+        {
+            let lw = self
+                .learner_low_water
+                .get(&learner.node)
+                .copied()
+                .unwrap_or(0);
+            min_lw = min_lw.min(lw);
+        }
+        if let Some(extra) = self.open_entry.as_ref().and_then(|o| o.extra.as_ref()) {
+            let lw = self
+                .learner_low_water
+                .get(&extra.node)
+                .copied()
+                .unwrap_or(0);
+            min_lw = min_lw.min(lw);
+        }
+        Lsn(min_lw)
+    }
+
+    /// Partition number this replica belongs to.
+    pub fn partition(&self) -> PartitionId {
+        self.cfg.partition
+    }
+
+    /// Configured cryptographic erasure deadline ([`Config::erase_deadline`]).
+    pub fn erase_deadline(&self) -> Nanos {
+        self.cfg.erase_deadline
     }
 
     /// Sets the wall-clock time in milliseconds since the Unix epoch from the
@@ -7998,6 +8175,9 @@ impl Replica {
             self.clear_proposed(out);
         }
         self.peer_heard.fill(None);
+        self.sent_low_water = 0;
+        self.peer_low_water.fill(0);
+        self.learner_low_water.clear();
         self.continued_from = None;
         self.leadership_transfer = None;
         for r in self.reads.drain(..) {
@@ -8793,6 +8973,7 @@ impl Replica {
         hash: u64,
         memory: u64,
         memory_hash: u64,
+        low_water: u64,
         round: u64,
         lease: u64,
     ) -> bool {
@@ -8800,6 +8981,7 @@ impl Replica {
             return false;
         }
         self.rounds[j] = self.rounds[j].max(round);
+        self.peer_low_water[j] = self.peer_low_water[j].max(low_water);
         if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
         {
             self.acks[j] = head;
@@ -9162,8 +9344,14 @@ impl Replica {
             let Some(s) = &self.sync else {
                 return;
             };
+            let primary = self.primary_of(self.view);
+            let low_water = if self.v1_peers.contains(&primary) {
+                0
+            } else {
+                self.local_replay_floor.0
+            };
             let point = self.held.min(s.matched);
-            if point > self.sent_ack || self.echo {
+            if point > self.sent_ack || low_water > self.sent_low_water || self.echo {
                 let Some(hash) = self.log.hash_at(point) else {
                     return;
                 };
@@ -9176,11 +9364,12 @@ impl Replica {
                     lease: 0,
                     memory: point,
                     memory_hash: hash,
-                    low_water: 0,
+                    low_water,
                     store: StorePosition::NONE,
                 };
-                self.send(self.primary_of(self.view), body, out);
+                self.send(primary, body, out);
                 self.sent_ack = self.sent_ack.max(point);
+                self.sent_low_water = self.sent_low_water.max(low_water);
                 self.echo = false;
             }
             return;
@@ -9219,7 +9408,17 @@ impl Replica {
             (point, false, false)
         };
         self.note_bound(mem_target, bounded, age_capped);
-        if point > self.sent_ack || mem_point > self.sent_mem_ack || self.echo {
+        let primary = self.primary_of(self.view);
+        let low_water = if self.v1_peers.contains(&primary) {
+            0
+        } else {
+            self.local_replay_floor.0
+        };
+        if point > self.sent_ack
+            || mem_point > self.sent_mem_ack
+            || (ready && low_water > self.sent_low_water)
+            || self.echo
+        {
             let hash = self.log.hash_at(point).unwrap_or(0);
             let (memory, memory_hash) = if mem_point > point {
                 match self.log.hash_at(mem_point) {
@@ -9243,12 +9442,13 @@ impl Replica {
                 lease,
                 memory,
                 memory_hash,
-                low_water: 0,
+                low_water,
                 store: StorePosition::NONE,
             };
-            self.send(self.primary_of(self.view), body, out);
+            self.send(primary, body, out);
             self.sent_ack = self.sent_ack.max(point);
             self.sent_mem_ack = self.sent_mem_ack.max(memory);
+            self.sent_low_water = self.sent_low_water.max(low_water);
             if memory > point {
                 self.counters.memory_acks_sent += 1;
                 self.max_sent_mem_ack = self.max_sent_mem_ack.max(memory);
@@ -10036,6 +10236,9 @@ impl Replica {
         self.leases.fill(0);
         self.heard.fill(now);
         self.peer_heard.fill(None);
+        self.sent_low_water = 0;
+        self.peer_low_water.fill(0);
+        self.learner_low_water.clear();
         self.sent.clear();
         self.view_head = self.log.head();
         if let Some(change) = decided {
@@ -12567,10 +12770,11 @@ impl Replica {
     }
 
     /// Starts a peer snapshot transfer to replace damaged or missing local
-    /// snapshots covering `self.log.base()` (D376).
+    /// snapshots covering `max(self.log.base(), self.snapshot_needed_at)`
+    /// (D376, erasure convergence).
     fn start_local_snapshot_repair(&mut self, now: Nanos) {
-        let base = self.log.base();
-        if base == 0
+        let need = self.log.base().max(self.snapshot_needed_at.0);
+        if need == 0
             || !self.has_peers()
             || self.transfer.is_some()
             || self.member_role == MemberRole::Retired
@@ -12606,7 +12810,7 @@ impl Replica {
         };
         self.transfer = Some(Transfer {
             source,
-            need: base,
+            need,
             id: None,
             written: 0,
             ahead: BTreeMap::new(),
@@ -12661,8 +12865,9 @@ impl Replica {
             }
             return;
         }
+        let local_need = base.max(self.snapshot_needed_at.0);
         if (!t.local_repair && t.need <= base)
-            || (t.local_repair && (!self.snapshot_needed || base == 0))
+            || (t.local_repair && (!self.snapshot_needed || local_need == 0))
         {
             // Released or installed since: no longer needed.
             self.transfer = None;
@@ -12794,7 +12999,8 @@ impl Replica {
         match t.id {
             None => {
                 let unacceptable = if t.local_repair {
-                    id.lsn < base
+                    let required_lsn = base.max(t.need);
+                    id.lsn < required_lsn
                         || id.base < base
                         || (id.base == base && base_hash != Some(id.base_hash))
                         || limit.is_some_and(|c| id.lsn > c)
@@ -13086,12 +13292,14 @@ impl Replica {
         }
         if id.base <= self.log.base() {
             if local_repair {
+                let required_lsn = self.log.base().max(self.snapshot_needed_at.0);
                 if id.base == self.log.base()
-                    && id.lsn >= self.log.base()
+                    && id.lsn >= required_lsn
                     && self.log.base_hash() == Some(id.base_hash)
                 {
                     self.snapshot = self.snapshot.max(id.lsn);
                     self.snapshot_needed = false;
+                    self.snapshot_needed_at = Lsn::ZERO;
                     self.counters.installed += 1;
                     out.push(Output::Installed { lsn: Lsn(id.lsn) });
                 } else if self.snapshot_needed {
@@ -13191,7 +13399,10 @@ impl Replica {
             }
         }
         self.snapshot = self.snapshot.max(id.lsn);
-        self.snapshot_needed = false;
+        if id.lsn >= self.log.base().max(self.snapshot_needed_at.0) {
+            self.snapshot_needed = false;
+            self.snapshot_needed_at = Lsn::ZERO;
+        }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
@@ -13327,7 +13538,10 @@ impl Replica {
             self.queued_at.clear();
         }
         self.snapshot = self.snapshot.max(id.lsn);
-        self.snapshot_needed = false;
+        if id.lsn >= self.log.base().max(self.snapshot_needed_at.0) {
+            self.snapshot_needed = false;
+            self.snapshot_needed_at = Lsn::ZERO;
+        }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
@@ -13579,6 +13793,7 @@ impl Replica {
         head: u64,
         hash: u64,
         round: u64,
+        low_water: u64,
     ) {
         if !self.is_primary() || view != self.view {
             return;
@@ -13596,6 +13811,8 @@ impl Replica {
                 return;
             }
             l.heard = Some(now);
+            let slot = self.learner_low_water.entry(from).or_insert(0);
+            *slot = (*slot).max(low_water);
             if round >= l.recovered_round && head > l.held && hash_matches {
                 let new_idx = self.log.index_after(head) as u64;
                 let delta = if l.held < base {
@@ -13615,6 +13832,8 @@ impl Replica {
                 self.counters.stint_mismatches += 1;
                 return;
             }
+            let slot = self.learner_low_water.entry(from).or_insert(0);
+            *slot = (*slot).max(low_water);
             if round >= ex.recovered_round && head > ex.held && hash_matches {
                 ex.held = head;
             }

@@ -315,6 +315,23 @@ impl<A: App> Replica<A> {
         self.newest
     }
 
+    /// The position of the fallback snapshot before [`Replica::newest`], or
+    /// `Lsn::ZERO` when at most one snapshot exists.
+    pub fn older(&self) -> Lsn {
+        self.older
+    }
+
+    /// The oldest log position this replica could still need to replay from
+    /// its retained checkpoints (`older` once two snapshots exist, otherwise
+    /// `newest`, or `Lsn::ZERO` when no snapshot exists).
+    pub fn replay_floor(&self) -> Lsn {
+        if self.older > Lsn::ZERO {
+            self.older
+        } else {
+            self.newest
+        }
+    }
+
     /// Whether the application turned out not to support snapshots. Such a
     /// replica does nothing useful and can be dropped.
     pub fn is_unsupported(&self) -> bool {
