@@ -4060,12 +4060,14 @@ impl Replica {
                 }
             }
             Pending::SnapInstall(id) => {
-                if done == DiskDone::Done {
-                    self.installed(now, id, out);
-                } else {
-                    // The store found it damaged: it is asked for again.
-                    self.counters.transfers_restarted += 1;
-                    self.transfer = None;
+                if self.transfer.as_ref().is_some_and(|t| t.id == Some(id)) {
+                    if done == DiskDone::Done {
+                        self.installed(now, id, out);
+                    } else {
+                        // The store found it damaged: it is asked for again.
+                        self.counters.transfers_restarted += 1;
+                        self.transfer = None;
+                    }
                 }
             }
         }
@@ -9805,6 +9807,9 @@ impl Replica {
     /// anything does and nothing shows it to differ; everything up to there
     /// is committed (D368).
     fn installed(&mut self, now: Nanos, id: SnapId, out: &mut Vec<Output>) {
+        if self.transfer.as_ref().is_some_and(|t| t.id != Some(id)) {
+            return;
+        }
         if self.member_role == MemberRole::Retired || self.adopting.is_some() {
             self.transfer = None;
             return;
