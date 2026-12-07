@@ -1528,14 +1528,7 @@ mod tls_redirects {
         .unwrap();
         client.set_read_timeout(Some(PATIENCE)).unwrap();
 
-        // (a) Trusted fleet-suffix redirect succeeds over TLS in 1 hop.
-        mode.store(0, Ordering::Release);
-        let ok = client.query("get", "k", "").unwrap();
-        assert!(matches!(ok, Reply::Answer { body, .. } if body.as_ref() == b"verified-tls-n1"));
-        assert_eq!(client.hops(), 1);
-        assert_eq!(good_n1.handshakes.load(Ordering::Acquire), 1);
-
-        // (b) Untrusted CA fails closed with InvalidCertificate and bars the
+        // (a) Untrusted CA fails closed with InvalidCertificate and bars the
         // address so a re-query takes 0 extra hops and 0 extra TCP accepts.
         mode.store(1, Ordering::Release);
         client.set_node(0);
@@ -1563,7 +1556,7 @@ mod tls_redirects {
             "barred untrusted TLS address must not be re-dialed"
         );
 
-        // (c) Wrong certificate name fails closed and bars the address.
+        // (b) Wrong certificate name fails closed and bars the address.
         mode.store(2, Ordering::Release);
         client.set_node(0);
         let err = client.query("get", "k", "").unwrap_err();
@@ -1590,7 +1583,7 @@ mod tls_redirects {
             "barred wrong-name TLS address must not be re-dialed"
         );
 
-        // (d) Plain-TCP redirect fails closed without sending plaintext preface
+        // (c) Plain-TCP redirect fails closed without sending plaintext preface
         // and bars the address from future dials.
         mode.store(3, Ordering::Release);
         client.set_node(0);
@@ -1621,6 +1614,16 @@ mod tls_redirects {
             accepts_after_plain,
             "barred plain-TCP redirect address must not be re-dialed"
         );
+
+        // (d) Barring the three bad redirect targets does not affect a valid
+        // fleet-suffix TLS redirect, which succeeds in 1 hop.
+        mode.store(0, Ordering::Release);
+        client.set_node(0);
+        let hops_before_valid = client.hops();
+        let ok = client.query("get", "k", "").unwrap();
+        assert!(matches!(ok, Reply::Answer { body, .. } if body.as_ref() == b"verified-tls-n1"));
+        assert_eq!(client.hops(), hops_before_valid + 1);
+        assert_eq!(good_n1.handshakes.load(Ordering::Acquire), 1);
 
         plain_stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(plain_addr);
