@@ -93,6 +93,36 @@ pub trait Follower: Send {
         self.is_cut()
     }
 
+    /// If this follower is permanently out of service for this run (for
+    /// example a disk view marked damaged or started behind the start of the
+    /// log), returns the text explaining why.
+    ///
+    /// Drivers skip out-of-service followers without counting them as failed,
+    /// exclude their own [`Follower::settled`] position from log release, and
+    /// report the text in health. The default returns `None`.
+    fn out_of_service(&self) -> Option<String> {
+        None
+    }
+
+    /// The checkpoint position of this follower's newest complete backup that
+    /// pins the log up to the runtime's configured pin bound, or `None` when
+    /// none exists.
+    ///
+    /// Still reported while [`Follower::out_of_service`] is `Some` so an
+    /// existing backup keeps pinning the log until superseded or dropped. The
+    /// default returns `None`.
+    fn pin(&self) -> Option<Lsn> {
+        None
+    }
+
+    /// Cumulative durable count of damage marks removed offline from this
+    /// follower's store after a clean whole-view check.
+    ///
+    /// The default returns `0`.
+    fn marks_cleared(&self) -> u64 {
+        0
+    }
+
     /// How long until a paused leader-only follower next polls
     /// [`Sink::position`], if a poll is scheduled and not yet due.
     fn poll_in(&self) -> Option<Duration> {
@@ -799,6 +829,24 @@ impl<A: App> ViewFollower<A> {
         self.store.clone()
     }
 
+    /// The reason this view is out of service (its durable damage mark or
+    /// start-behind text), or `None` while the view can serve.
+    pub fn out_of_service(&self) -> Option<String> {
+        lock(&self.store).damage()
+    }
+
+    /// Serves any pending owner-thread request on the underlying store (such
+    /// as an online backup queued via a handle) when no batch is in flight,
+    /// passing a closure over this follower's log reader for the batch anchor.
+    fn serve_store(&mut self) -> Result<(), EngineError> {
+        if !self.flights.is_empty() || self.refused.is_some() {
+            return Ok(());
+        }
+        let reader = self.reader.as_mut();
+        lock(&self.store).serve(&mut |pos| reader.anchor(pos).ok().flatten())?;
+        Ok(())
+    }
+
     /// Takes in what the store has made durable: the batches in flight it
     /// covers are let go, and the stored checkpoint moves up to it. Returns
     /// whether the stored checkpoint moved. A failure goes back to what is
@@ -915,6 +963,7 @@ impl<A: App> Follower for ViewFollower<A> {
             match self.hand_over(refused.batch, checkpoint, refused.count)? {
                 Handed::Taken => {
                     self.taken(refused.flight)?;
+                    self.serve_store()?;
                     return Ok(true);
                 }
                 Handed::Full(batch) => {
@@ -953,6 +1002,7 @@ impl<A: App> Follower for ViewFollower<A> {
             self.record.clear();
             self.at = at;
             self.stored = at;
+            self.serve_store()?;
             return Ok(true);
         }
         if self.flights.front().is_some_and(|flight| !flight.copied) {
@@ -1085,8 +1135,10 @@ impl<A: App> Follower for ViewFollower<A> {
             }
         };
         if taken == 0 && next == from {
-            // Caught up: what is held back goes out.
+            // Caught up: what is held back goes out, and any pending online
+            // backup request is served even when no new records arrived.
             self.catch_up(false)?;
+            self.serve_store()?;
             return Ok(progress);
         }
         // A step that stopped at the bound read records it did not take.
@@ -1143,6 +1195,7 @@ impl<A: App> Follower for ViewFollower<A> {
                         self.draining = true;
                     }
                     self.catch_up(false)?;
+                    self.serve_store()?;
                     return Ok(true);
                 }
             }
@@ -1158,6 +1211,7 @@ impl<A: App> Follower for ViewFollower<A> {
         if self.refused.is_none() && behind < self.max as u64 {
             self.catch_up(false)?;
         }
+        self.serve_store()?;
         Ok(true)
     }
 
@@ -1179,6 +1233,22 @@ impl<A: App> Follower for ViewFollower<A> {
 
     fn held_bytes(&self, from: Lsn) -> Option<u64> {
         self.reader.held_bytes(from)
+    }
+
+    fn is_dormant(&self) -> bool {
+        ViewFollower::out_of_service(self).is_some()
+    }
+
+    fn out_of_service(&self) -> Option<String> {
+        ViewFollower::out_of_service(self)
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        lock(&self.store).pin()
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        lock(&self.store).marks_cleared()
     }
 
     fn in_flight(&self) -> bool {

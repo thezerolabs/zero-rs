@@ -165,7 +165,8 @@ impl<A: App> Followers<A> {
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
-                closed_at: Lsn::ZERO,
+                closed_at: Some(Lsn::ZERO),
+                last_damage: None,
             });
         let sinks = self
             .sinks
@@ -179,7 +180,8 @@ impl<A: App> Followers<A> {
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
-                closed_at: Lsn::ZERO,
+                closed_at: Some(Lsn::ZERO),
+                last_damage: None,
             });
         views.chain(sinks).collect()
     }
@@ -227,10 +229,14 @@ pub(crate) struct Slot<A: App> {
     /// checkpoint it committed, for a sink the last position it was
     /// delivered up to or said it held.
     settled: Lsn,
-    /// The follower's actual `settled()` captured when it was last closed,
-    /// preserved across repeated failed reopens so log release never advances
-    /// past a checkpoint lowered by a tail cut under media damage.
-    closed_at: Lsn,
+    /// The follower's actual release floor captured when it was last closed
+    /// (`None` if closed while out of service with no backup pin), preserved
+    /// across repeated failed reopens so log release never advances past a
+    /// healthy view's checkpoint lowered by a tail cut under media damage.
+    closed_at: Option<Lsn>,
+    /// Most recent out-of-service damage text observed on this slot, if any.
+    /// Used when media damage occurred and a mark write failed before reopen.
+    last_damage: Option<String>,
 }
 
 impl<A: App> Slot<A> {
@@ -273,7 +279,15 @@ impl<A: App> Slot<A> {
     /// Stops the follower, as a crash or a restart does.
     pub(crate) fn close(&mut self) {
         if let Some(follower) = self.follower.take() {
-            self.closed_at = follower.settled();
+            if let Some(msg) = follower.out_of_service() {
+                self.last_damage = Some(msg);
+                self.closed_at = follower.pin();
+            } else {
+                self.closed_at = Some(match follower.pin() {
+                    Some(pin) => follower.settled().min(pin),
+                    None => follower.settled(),
+                });
+            }
         }
         if let Make::View { store, .. } = &mut self.make {
             *store = None;
@@ -295,24 +309,42 @@ impl<A: App> Slot<A> {
         }
     }
 
-    /// Where the follower has settled now: the log must hold everything after
-    /// it. A view temporarily closed by a failed reopen still holds the log at
-    /// the position captured when it closed so records it needs are never
-    /// released.
+    /// Where the follower holds the log now: `min(settled, pin)` while in
+    /// service, or `pin` alone (`None` when it has no backup) once marked out
+    /// of service. A view temporarily closed by a failed reopen keeps the
+    /// release floor captured when it closed.
     pub(crate) fn position(&self) -> Option<Lsn> {
-        Some(
-            self.follower
-                .as_ref()
-                .map_or(self.closed_at, |f| f.settled()),
-        )
+        let Some(follower) = self.follower.as_ref() else {
+            return self.closed_at;
+        };
+        if follower.out_of_service().is_some() {
+            return follower.pin();
+        }
+        Some(match follower.pin() {
+            Some(pin) => follower.settled().min(pin),
+            None => follower.settled(),
+        })
     }
 
     /// One step of the follower, if it runs. Returns the error it failed
-    /// with, if it did.
+    /// with, if it did. Out-of-service views are skipped without counting as
+    /// failed.
     pub(crate) fn step(&mut self) -> Option<EngineError> {
         let follower = self.follower.as_mut()?;
+        if let Some(msg) = follower.out_of_service() {
+            self.last_damage = Some(msg);
+            self.busy = false;
+            self.failed = false;
+            return None;
+        }
         let result = follower.step();
         self.settled = self.settled.max(follower.settled());
+        if let Some(msg) = follower.out_of_service() {
+            self.last_damage = Some(msg);
+            self.busy = false;
+            self.failed = false;
+            return None;
+        }
         match result {
             Ok(progress) => {
                 self.busy = progress || follower.in_flight();
@@ -376,6 +408,12 @@ impl<A: App> Slot<A> {
                 }
                 if media_damage && let Err(StoreError::Corrupt(msg)) = scanned {
                     return SlotCheck::Damaged(msg);
+                }
+                if media_damage
+                    && checkpoint.next() < first
+                    && let Some(msg) = &self.last_damage
+                {
+                    return SlotCheck::Damaged(msg.clone());
                 }
                 if checkpoint < settled {
                     bad.push((
