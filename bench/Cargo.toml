@@ -26,6 +26,8 @@ zr-http.workspace = true
 zr-h3.workspace = true
 zr-engine.workspace = true
 zr-store.workspace = true
+zr-archive.workspace = true
+zr-seal.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
 

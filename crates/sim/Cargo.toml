@@ -19,3 +19,7 @@ zr-blob.workspace = true
 zr-testkit.workspace = true
 zr-state.workspace = true
 bytes.workspace = true
+
+[dev-dependencies]
+zr-archive.workspace = true
+zr-seal = { workspace = true, features = ["testing"] }

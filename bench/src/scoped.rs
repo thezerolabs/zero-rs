@@ -1,0 +1,1890 @@
+//! Scoped-kernel performance benchmarks (`zr-bench scoped`).
+//!
+//! Measures all seven scoped-kernel workloads:
+//!
+//! 1. **`partition`**: In-memory command latency and throughput under
+//!    `PartitionRule::WholeKey` vs. `PartitionRule::Prefix`.
+//! 2. **`publish`**: Partition-thread publishing cost (`ns/fact`, `facts/s`,
+//!    and `allocs/fact`) for default-topic vs. off-key-topic facts, both with
+//!    zero subscribers and with an active subscriber.
+//! 3. **`catchup`**: Single-thread `CatchUpFollower` throughput (`facts/s`,
+//!    `MiB/s`, `ns/fact`) with `zr_seal::Sealed` enabled alongside an unsealed
+//!    baseline.
+//! 4. **`archive`**: `PartitionArchive` ingest throughput (`MiB/s`,
+//!    `records/s`), lag, second-copy upload/read-back verification throughput,
+//!    and full `verify_archive` throughput.
+//! 5. **`erasure`**: Cryptographic-erasure durable timer sweep latency across
+//!    1,000, 10,000, and 100,000 durable timers (`ms` and `ns/timer`).
+//! 6. **`admit`**: Subscribe admission check latency (`ns/op`, `ops/s`,
+//!    `p50`/`p99`/`max` µs) on both admitted and refused paths.
+//! 7. **`subscribers`**: Topic fan-out across 1, 100, 1,000, and 10,000
+//!    subscribers, reporting both partition-thread time per published item and
+//!    end-to-end commit-to-socket latency percentiles (`p50`/`p95`/`p99`/`max`
+//!    µs) over real loopback native TCP sockets.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zr_archive::{ArchiveConfig, CutPolicy, MemSecondCopy};
+use zr_base::Histogram;
+use zr_base::alloc::Counting;
+use zr_client::{Client, Reply};
+use zr_core::{
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, Lsn, Mark,
+    PartitionId, PartitionRule, Position, Publish, QueryCtx, Refusal, RefusalCode, StateRead,
+    Timer, Timestamp,
+};
+use zr_engine::{Caller, CatchUpFollower, Delivery, Engine, EngineConfig, Outcome};
+use zr_io::{Dir, StdDir, StdOptions, SyncMode};
+use zr_runtime::{ArchiveFollowerConfig, ArchiveRole, PartitionArchive, Runtime};
+use zr_seal::{Algorithm, KeyRing, Sealed};
+use zr_server::{Protocol, Server};
+use zr_testkit::ledger::Command as LedgerCommand;
+use zr_testkit::{Ledger, MemLog};
+
+/// Default measured duration per timed workload, in seconds.
+pub const DEFAULT_SECONDS: f64 = 1.0;
+
+/// Minimum allowed `--seconds` value.
+pub const MIN_SECONDS: f64 = 0.05;
+
+/// Maximum allowed `--seconds` value.
+pub const MAX_SECONDS: f64 = 60.0;
+
+/// Default partition count for the `partition` rule comparison.
+pub const DEFAULT_PARTITIONS: u32 = 4;
+
+/// Maximum allowed `--partitions` value.
+pub const MAX_PARTITIONS: u32 = 64;
+
+/// Default durable timer counts exercised by the `erasure` sweep benchmark.
+pub const DEFAULT_TIMER_TIERS: &[usize] = &[1_000, 10_000, 100_000];
+
+/// Default subscriber counts exercised by the `subscribers` fan-out benchmark.
+pub const DEFAULT_SUBSCRIBER_TIERS: &[usize] = &[1, 100, 1_000, 10_000];
+
+/// Default pre-populated record count for `catchup` and `archive` workloads.
+const DEFAULT_STREAM_RECORDS: usize = 16_384;
+
+/// Default number of measured items per tier in the `subscribers` socket run.
+const DEFAULT_FANOUT_ITEMS: usize = 20;
+
+/// Warm-up items per tier in the `subscribers` socket run.
+const FANOUT_WARMUP_ITEMS: usize = 3;
+
+/// Usage text printed for `zr-bench scoped --help`.
+pub const USAGE: &str = "\
+usage: zr-bench scoped [OPTIONS]
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers
+                     (default all)
+  --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
+  --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
+  -h, --help         print this help and exit";
+
+/// Which scoped-kernel benchmark case(s) to execute.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScopedCase {
+    /// Run all seven scoped-kernel benchmark cases in sequence.
+    All,
+    /// `PartitionRule::WholeKey` vs. `PartitionRule::Prefix` command latency.
+    Partition,
+    /// Default-topic vs. off-key-topic publish cost with 0 and active subscribers.
+    Publish,
+    /// Single-thread `CatchUpFollower` throughput with `Sealed` enabled vs. plain.
+    Catchup,
+    /// `PartitionArchive` ingest, lag, second-copy upload, and `verify_archive`.
+    Archive,
+    /// Erasure pass sweep latency across 1k / 10k / 100k durable timers.
+    Erasure,
+    /// Subscribe admission check latency (`Admit::Yes` and `Admit::Refuse`).
+    Admit,
+    /// Topic fan-out across 1 / 100 / 1,000 / 10,000 subscribers.
+    Subscribers,
+}
+
+impl ScopedCase {
+    fn parse(text: &str) -> Result<ScopedCase, String> {
+        match text {
+            "all" => Ok(ScopedCase::All),
+            "partition" => Ok(ScopedCase::Partition),
+            "publish" => Ok(ScopedCase::Publish),
+            "catchup" => Ok(ScopedCase::Catchup),
+            "archive" => Ok(ScopedCase::Archive),
+            "erasure" => Ok(ScopedCase::Erasure),
+            "admit" => Ok(ScopedCase::Admit),
+            "subscribers" => Ok(ScopedCase::Subscribers),
+            other => Err(format!(
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers"
+            )),
+        }
+    }
+}
+
+/// Parsed CLI options for `zr-bench scoped`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopedOptions {
+    /// Selected benchmark case(s).
+    pub case: ScopedCase,
+    /// Duration per timed throughput/latency case, in seconds.
+    pub seconds: f64,
+    /// Partition count used in the `partition` rule comparison.
+    pub partitions: u32,
+}
+
+impl Default for ScopedOptions {
+    fn default() -> ScopedOptions {
+        ScopedOptions {
+            case: ScopedCase::All,
+            seconds: DEFAULT_SECONDS,
+            partitions: DEFAULT_PARTITIONS,
+        }
+    }
+}
+
+/// Outcome of parsing `zr-bench scoped` arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParseOutcome {
+    /// Run with these options.
+    Run(ScopedOptions),
+    /// Print [`USAGE`] and exit 0.
+    Help,
+}
+
+/// Parses command-line arguments after `zr-bench scoped`.
+pub fn parse_args<I, S>(args: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = ScopedOptions::default();
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        match arg {
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--case" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--case requires a value".to_owned())?;
+                opts.case = ScopedCase::parse(val.as_ref())?;
+            }
+            "--seconds" | "--duration" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                let parsed: f64 = val
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid {arg} value {:?}", val.as_ref()))?;
+                if !parsed.is_finite() || !(MIN_SECONDS..=MAX_SECONDS).contains(&parsed) {
+                    return Err(format!(
+                        "{arg} must be between {MIN_SECONDS} and {MAX_SECONDS}, got {parsed}"
+                    ));
+                }
+                opts.seconds = parsed;
+            }
+            "--partitions" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--partitions requires a value".to_owned())?;
+                let parsed: u32 = val
+                    .as_ref()
+                    .parse()
+                    .map_err(|_| format!("invalid --partitions value {:?}", val.as_ref()))?;
+                if parsed == 0 || parsed > MAX_PARTITIONS {
+                    return Err(format!(
+                        "--partitions must be in 1..={MAX_PARTITIONS}, got {parsed}"
+                    ));
+                }
+                opts.partitions = parsed;
+            }
+            other => {
+                return Err(format!("unknown option {other:?}\n{USAGE}"));
+            }
+        }
+    }
+    Ok(ParseOutcome::Run(opts))
+}
+
+/// Entry point for `zr-bench scoped` without an allocation counter.
+pub fn run_cli<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    run_cli_with_allocator(args, None)
+}
+
+/// Entry point for `zr-bench scoped`, optionally using the binary's global
+/// [`Counting`] allocator to report `allocs/fact` in the `publish` case.
+pub fn run_cli_with_allocator<I, S>(args: I, alloc: Option<&'static Counting>) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let opts = match parse_args(args) {
+        Ok(ParseOutcome::Help) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Ok(ParseOutcome::Run(opts)) => opts,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 2;
+        }
+    };
+
+    let duration = Duration::from_secs_f64(opts.seconds);
+    println!(
+        "zr-bench scoped: case {:?}, seconds {:.2}, partitions {}",
+        opts.case, opts.seconds, opts.partitions
+    );
+
+    match opts.case {
+        ScopedCase::All => {
+            println!("{}", bench_partition(duration, opts.partitions));
+            println!("{}", bench_publish(duration, alloc));
+            println!("{}", bench_catchup(DEFAULT_STREAM_RECORDS));
+            println!("{}", bench_archive(DEFAULT_STREAM_RECORDS));
+            println!("{}", bench_erasure(DEFAULT_TIMER_TIERS));
+            println!("{}", bench_admit(duration));
+            println!(
+                "{}",
+                bench_subscribers(DEFAULT_SUBSCRIBER_TIERS, DEFAULT_FANOUT_ITEMS)
+            );
+        }
+        ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
+        ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
+        ScopedCase::Catchup => println!("{}", bench_catchup(DEFAULT_STREAM_RECORDS)),
+        ScopedCase::Archive => println!("{}", bench_archive(DEFAULT_STREAM_RECORDS)),
+        ScopedCase::Erasure => println!("{}", bench_erasure(DEFAULT_TIMER_TIERS)),
+        ScopedCase::Admit => println!("{}", bench_admit(duration)),
+        ScopedCase::Subscribers => {
+            println!(
+                "{}",
+                bench_subscribers(DEFAULT_SUBSCRIBER_TIERS, DEFAULT_FANOUT_ITEMS)
+            );
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers & benchmark apps
+// ---------------------------------------------------------------------------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> TempDir {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "zr-bench-scoped-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create benchmark temp directory");
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+fn us(ns: u64) -> f64 {
+    ns as f64 / 1_000.0
+}
+
+fn settle_engine<A: App>(engine: &mut Engine<A, u64, ()>) -> usize {
+    let mut outcomes = 0usize;
+    loop {
+        engine.tick();
+        while engine.next_outcome().is_some() {
+            outcomes += 1;
+        }
+        if engine.is_idle() {
+            return outcomes;
+        }
+    }
+}
+
+// --- App for publish / catchup / archive benchmarks ---
+
+#[derive(Clone, Debug)]
+struct BenchPublishApp {
+    off_key: bool,
+    off_key_topic: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl App for BenchPublishApp {
+    type Command = u64;
+    type Query = ();
+    type Fact = u64;
+    type Reply = u64;
+    type Answer = u64;
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        _state: &u64,
+        command: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<u64, ()> {
+        facts.push(*command);
+        Ok(*command)
+    }
+
+    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+        *state = state.wrapping_add(*fact);
+    }
+
+    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn publish(&self, key: &[u8], _fact: &u64, out: &mut Publish<'_>) {
+        if self.off_key {
+            out.push(&self.off_key_topic, &self.payload);
+        } else {
+            out.push(key, &self.payload);
+        }
+    }
+
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        if bytes.len() < 8 {
+            return Err(CodecError::new("short bench fact"));
+        }
+        let arr: [u8; 8] = bytes[..8].try_into().unwrap();
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad bench reply"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+}
+
+// --- App for durable-timer erasure sweep benchmark ---
+
+#[derive(Clone, Debug)]
+enum TimerBenchCmd {
+    AddBatch {
+        first_id: u64,
+        count: u32,
+        due: Timestamp,
+    },
+    Erase {
+        pk: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum TimerBenchFact {
+    AddedBatch {
+        first_id: u64,
+        count: u32,
+        due: Timestamp,
+    },
+    Erased {
+        pk: Vec<u8>,
+    },
+}
+
+struct TimerBenchApp;
+
+impl App for TimerBenchApp {
+    type Command = TimerBenchCmd;
+    type Query = ();
+    type Fact = TimerBenchFact;
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: PartitionId) {}
+
+    fn decide(
+        &self,
+        _state: &(),
+        command: &TimerBenchCmd,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<TimerBenchFact>,
+    ) -> Result<(), ()> {
+        match command {
+            TimerBenchCmd::AddBatch {
+                first_id,
+                count,
+                due,
+            } => facts.push(TimerBenchFact::AddedBatch {
+                first_id: *first_id,
+                count: *count,
+                due: *due,
+            }),
+            TimerBenchCmd::Erase { pk } => facts.push(TimerBenchFact::Erased { pk: pk.clone() }),
+        }
+        Ok(())
+    }
+
+    fn apply(&self, _state: &mut (), fact: &TimerBenchFact, ctx: &mut ApplyCtx<'_>) {
+        if let TimerBenchFact::AddedBatch {
+            first_id,
+            count,
+            due,
+        } = fact
+        {
+            for offset in 0..u64::from(*count) {
+                let id = first_id + offset;
+                ctx.timers
+                    .set(Timer::new(id, *due, ctx.key.to_vec(), Vec::new()));
+            }
+        }
+    }
+
+    fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn erases<'a>(&self, fact: &'a TimerBenchFact) -> Option<&'a [u8]> {
+        match fact {
+            TimerBenchFact::Erased { pk } => Some(pk.as_slice()),
+            TimerBenchFact::AddedBatch { .. } => None,
+        }
+    }
+
+    fn encode_fact(&self, fact: &TimerBenchFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match fact {
+            TimerBenchFact::AddedBatch {
+                first_id,
+                count,
+                due,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&first_id.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&due.0.to_le_bytes());
+            }
+            TimerBenchFact::Erased { pk } => {
+                out.push(2);
+                out.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+                out.extend_from_slice(pk);
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<TimerBenchFact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty timer fact"))?;
+        match tag {
+            1 if rest.len() == 20 => {
+                let first_id = u64::from_le_bytes(rest[0..8].try_into().unwrap());
+                let count = u32::from_le_bytes(rest[8..12].try_into().unwrap());
+                let due = Timestamp(u64::from_le_bytes(rest[12..20].try_into().unwrap()));
+                Ok(DecodeOutcome::Value(TimerBenchFact::AddedBatch {
+                    first_id,
+                    count,
+                    due,
+                }))
+            }
+            2 if rest.len() >= 4 => {
+                let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                Ok(DecodeOutcome::Value(TimerBenchFact::Erased {
+                    pk: rest[4..4 + len].to_vec(),
+                }))
+            }
+            _ => Err(CodecError::new("invalid timer fact")),
+        }
+    }
+
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
+    }
+}
+
+// --- App for subscribe admission check benchmark ---
+
+#[derive(Default)]
+struct AdmitBenchState {
+    members: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+}
+
+struct AdmitBenchApp {
+    rule: PartitionRule,
+}
+
+impl App for AdmitBenchApp {
+    type Command = (Vec<u8>, Vec<u8>);
+    type Query = ();
+    type Fact = (Vec<u8>, Vec<u8>);
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = AdmitBenchState;
+
+    fn init(&self, _partition: PartitionId) -> AdmitBenchState {
+        AdmitBenchState::default()
+    }
+
+    fn decide(
+        &self,
+        _state: &AdmitBenchState,
+        command: &(Vec<u8>, Vec<u8>),
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), ()> {
+        facts.push(command.clone());
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        state: &mut AdmitBenchState,
+        fact: &(Vec<u8>, Vec<u8>),
+        _ctx: &mut ApplyCtx<'_>,
+    ) {
+        state
+            .members
+            .entry(fact.0.clone())
+            .or_default()
+            .insert(fact.1.clone());
+    }
+
+    fn query(&self, _state: &AdmitBenchState, _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn admit(
+        &self,
+        state: &AdmitBenchState,
+        key: &[u8],
+        caller: &[u8],
+        _after: Option<Lsn>,
+        _store: &dyn StateRead,
+    ) -> Admit {
+        let pk = self.rule.placement_key(key).unwrap_or(key);
+        let allowed = state
+            .members
+            .get(pk)
+            .is_some_and(|set| set.contains(caller));
+        if allowed {
+            Admit::Yes
+        } else {
+            Admit::Refuse(Refusal::new(RefusalCode::Forbidden, "denied"))
+        }
+    }
+
+    fn encode_fact(&self, fact: &(Vec<u8>, Vec<u8>), _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(fact.0.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fact.0);
+        out.extend_from_slice(&(fact.1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fact.1);
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<(Vec<u8>, Vec<u8>)>, CodecError> {
+        if bytes.len() < 8 {
+            return Err(CodecError::new("short admit fact"));
+        }
+        let a = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        let pk = bytes[4..4 + a].to_vec();
+        let off = 4 + a;
+        let b = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let caller = bytes[off + 4..off + 4 + b].to_vec();
+        Ok(DecodeOutcome::Value((pk, caller)))
+    }
+
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
+    }
+}
+
+// --- App for subscriber fan-out benchmark (stamps monotonic commit time on partition thread) ---
+
+struct FanoutBenchApp;
+
+impl App for FanoutBenchApp {
+    type Command = u64;
+    type Query = ();
+    type Fact = u64;
+    type Reply = ();
+    type Answer = ();
+    type Rejection = ();
+    type State = ();
+
+    fn init(&self, _partition: PartitionId) {}
+
+    fn decide(
+        &self,
+        _state: &(),
+        command: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<(), ()> {
+        facts.push(*command);
+        Ok(())
+    }
+
+    fn apply(&self, _state: &mut (), _fact: &u64, _ctx: &mut ApplyCtx<'_>) {}
+
+    fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
+
+    fn publish(&self, _key: &[u8], fact: &u64, out: &mut Publish<'_>) {
+        let mut body = [0u8; 16];
+        body[0..8].copy_from_slice(&monotonic_ns().to_le_bytes());
+        body[8..16].copy_from_slice(&fact.to_le_bytes());
+        out.push(b"t0:feed", &body);
+    }
+
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        let arr: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad fanout fact"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. PartitionRule::WholeKey vs PartitionRule::Prefix
+// ---------------------------------------------------------------------------
+
+/// Single row of the partition-rule comparison report.
+#[derive(Clone, Debug)]
+pub struct PartitionRow {
+    /// Human-readable label (`whole-key` or `prefix(:1)`).
+    pub label: &'static str,
+    /// Commands completed in the measured window.
+    pub ops: u64,
+    /// Elapsed wall-clock duration.
+    pub elapsed: Duration,
+    /// Per-command latency histogram in nanoseconds.
+    pub latency: Histogram,
+}
+
+impl PartitionRow {
+    /// Commands per second.
+    pub fn ops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+/// Comparison of `PartitionRule::WholeKey` vs. `PartitionRule::Prefix`.
+#[derive(Clone, Debug)]
+pub struct PartitionReport {
+    /// Partition count used for both runs.
+    pub partitions: u32,
+    /// Results for `WholeKey` and `Prefix(b':', 1)`.
+    pub rows: Vec<PartitionRow>,
+}
+
+impl fmt::Display for PartitionReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[1] partition rule latency & throughput ({} partitions, in-memory):",
+            self.partitions
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:<12} {:>10.0} ops/s  ops {:>8}  p50 {:>6.1} µs  p95 {:>6.1} µs  p99 {:>6.1} µs  max {:>7.1} µs  mean {:>6.1} µs",
+                r.label,
+                r.ops_per_sec(),
+                r.ops,
+                us(r.latency.quantile(0.5)),
+                us(r.latency.quantile(0.95)),
+                us(r.latency.quantile(0.99)),
+                us(r.latency.max()),
+                r.latency.mean() / 1_000.0,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs the in-memory `WholeKey` vs. `Prefix(b':', 1)` command benchmark.
+pub fn bench_partition(duration: Duration, partitions: u32) -> PartitionReport {
+    let keys: Vec<Vec<u8>> = (0..1024usize)
+        .map(|i| format!("t{}:acct-{i}", i % 16).into_bytes())
+        .collect();
+    let prefix = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let configs = [
+        ("whole-key", PartitionRule::WholeKey),
+        ("prefix(:1)", prefix),
+    ];
+    let mut rows = Vec::with_capacity(configs.len());
+    for (label, rule) in configs {
+        let rt = Runtime::builder(Ledger)
+            .partitions(partitions)
+            .partition_rule(rule)
+            .memory()
+            .start()
+            .expect("start partition bench runtime");
+        let handle = rt.handle();
+
+        // Warm-up.
+        for key in keys.iter().take(128) {
+            let out = handle
+                .command(key.as_slice(), LedgerCommand::Deposit(1))
+                .wait();
+            assert!(matches!(out, Outcome::Accepted { .. }));
+        }
+
+        let mut hist = Histogram::new();
+        let start = Instant::now();
+        let mut ops = 0u64;
+        while start.elapsed() < duration || ops < 64 {
+            let key = &keys[(ops as usize) % keys.len()];
+            let t0 = Instant::now();
+            let out = handle
+                .command(key.as_slice(), LedgerCommand::Deposit(1))
+                .wait();
+            let dt = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            assert!(matches!(out, Outcome::Accepted { .. }));
+            hist.record(dt);
+            ops += 1;
+        }
+        let elapsed = start.elapsed();
+        rt.shutdown();
+        rows.push(PartitionRow {
+            label,
+            ops,
+            elapsed,
+            latency: hist,
+        });
+    }
+    PartitionReport { partitions, rows }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Default-topic vs off-key-topic publish (0 subs and active sub)
+// ---------------------------------------------------------------------------
+
+/// Single row of the topic-publishing benchmark.
+#[derive(Clone, Debug)]
+pub struct PublishRow {
+    /// Workload label.
+    pub label: &'static str,
+    /// Facts published in the measured window.
+    pub facts: u64,
+    /// Elapsed wall-clock duration.
+    pub elapsed: Duration,
+    /// Average partition-thread nanoseconds per fact.
+    pub ns_per_fact: f64,
+    /// Allocations per fact on the partition thread (`None` when no allocator is wired).
+    pub allocs_per_fact: Option<f64>,
+}
+
+/// Report comparing default-topic vs. off-key-topic publishing.
+#[derive(Clone, Debug)]
+pub struct PublishReport {
+    /// Four matrix rows covering `{default, off-key} x {0 subs, 1 sub}`.
+    pub rows: Vec<PublishRow>,
+}
+
+impl fmt::Display for PublishReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[2] publish default vs. off-key topic (partition-thread cost):"
+        )?;
+        for r in &self.rows {
+            let rate = r.facts as f64 / r.elapsed.as_secs_f64().max(1e-9);
+            let allocs = match r.allocs_per_fact {
+                Some(a) => format!("{a:>6.2} allocs/fact"),
+                None => "   n/a allocs/fact".to_owned(),
+            };
+            writeln!(
+                f,
+                "  {:<24} {:>10.0} facts/s  {:>8.1} ns/fact  {allocs}",
+                r.label, rate, r.ns_per_fact
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Measures partition-thread publish cost and allocations for default vs. off-key topics.
+pub fn bench_publish(duration: Duration, alloc: Option<&'static Counting>) -> PublishReport {
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let cases = [
+        ("default-topic (0 subs)", false, false),
+        ("off-key-topic (0 subs)", true, false),
+        ("default-topic (1 sub)", false, true),
+        ("off-key-topic (1 sub)", true, true),
+    ];
+    let mut rows = Vec::with_capacity(cases.len());
+    for (label, off_key, subscribe) in cases {
+        let app = Arc::new(BenchPublishApp {
+            off_key,
+            off_key_topic: b"t0:events".to_vec(),
+            payload: vec![0x42u8; 64],
+        });
+        let cfg = EngineConfig {
+            partition: 0,
+            partition_rule: rule,
+            ..EngineConfig::default()
+        };
+        let mut engine: Engine<BenchPublishApp, u64, ()> =
+            Engine::open(app, (), Box::new(MemLog::new()), None, cfg).expect("open publish engine");
+        engine.set_time(Timestamp(1_000));
+
+        if subscribe {
+            let topic = if off_key {
+                &b"t0:events"[..]
+            } else {
+                &b"t0:acct"[..]
+            };
+            engine.subscribe_as(1, b"bench", topic, None);
+            let _ = settle_engine(&mut engine);
+        }
+
+        let caller = Caller::key(b"t0:acct");
+        // Warm-up (pre-grows internal engine buffers before allocation counting).
+        for i in 0..256u64 {
+            engine.command(10 + i, &caller, None, i);
+            let _ = settle_engine(&mut engine);
+        }
+
+        if let Some(counter) = alloc {
+            counter.start_here();
+        }
+        let start = Instant::now();
+        let mut facts = 0u64;
+        while start.elapsed() < duration || facts < 256 {
+            engine.command(1_000 + facts, &caller, None, facts);
+            black_box(settle_engine(&mut engine));
+            facts += 1;
+        }
+        let elapsed = start.elapsed();
+        let allocs_per_fact = alloc.map(|counter| counter.stop() as f64 / facts.max(1) as f64);
+        assert_eq!(engine.stats().publish_topic_mismatches, 0);
+
+        rows.push(PublishRow {
+            label,
+            facts,
+            elapsed,
+            ns_per_fact: elapsed.as_nanos() as f64 / facts.max(1) as f64,
+            allocs_per_fact,
+        });
+    }
+    PublishReport { rows }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-thread CatchUpFollower throughput with Sealed enabled
+// ---------------------------------------------------------------------------
+
+/// Single row of the catch-up benchmark (unsealed or `Sealed`).
+#[derive(Clone, Debug)]
+pub struct CatchupRow {
+    /// Mode label (`unsealed` or `sealed-aes256gcm`).
+    pub label: &'static str,
+    /// Facts delivered by `CatchUpFollower`.
+    pub facts: u64,
+    /// Payload bytes delivered.
+    pub payload_bytes: u64,
+    /// Elapsed wall-clock duration.
+    pub elapsed: Duration,
+}
+
+impl CatchupRow {
+    /// Delivered facts per second.
+    pub fn facts_per_sec(&self) -> f64 {
+        self.facts as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Delivered payload throughput in MiB/s.
+    pub fn mib_per_sec(&self) -> f64 {
+        (self.payload_bytes as f64 / (1024.0 * 1024.0)) / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Nanoseconds per caught-up fact.
+    pub fn ns_per_fact(&self) -> f64 {
+        self.elapsed.as_nanos() as f64 / self.facts.max(1) as f64
+    }
+}
+
+/// Catch-up throughput report comparing unsealed vs. `Sealed`.
+#[derive(Clone, Debug)]
+pub struct CatchupReport {
+    /// Rows for unsealed baseline and `Sealed` AES-256-GCM.
+    pub rows: Vec<CatchupRow>,
+}
+
+impl fmt::Display for CatchupReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[3] catch-up follower throughput (single thread, off-key topic):"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:<18} {:>10.0} facts/s  {:>7.1} MiB/s  {:>7.1} ns/fact  facts {}",
+                r.label,
+                r.facts_per_sec(),
+                r.mib_per_sec(),
+                r.ns_per_fact(),
+                r.facts,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn run_catchup_for<A: App<Command = u64>>(
+    label: &'static str,
+    app: Arc<A>,
+    rule: PartitionRule,
+    record_count: usize,
+) -> CatchupRow {
+    let log = MemLog::new();
+    let reader = log.reader().expect("catch-up reader");
+    let cfg = EngineConfig {
+        partition: 0,
+        partition_rule: rule,
+        max_batch_records: 256,
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine<A, u64, ()> =
+        Engine::open(Arc::clone(&app), (), Box::new(log), None, cfg).expect("open catchup engine");
+    engine.set_time(Timestamp(1_000));
+
+    let caller = Caller::key(b"t0:acct");
+    let mut next_tok = 1u64;
+    let mut remaining = record_count;
+    while remaining > 0 {
+        let batch = remaining.min(128);
+        for i in 0..batch {
+            engine.command(next_tok, &caller, None, i as u64);
+            next_tok += 1;
+        }
+        let _ = settle_engine(&mut engine);
+        remaining -= batch;
+    }
+
+    // Start catch-up after Lsn(1) so (record_count - 1) committed facts replay.
+    let sub_tok = next_tok;
+    engine.subscribe_as(
+        sub_tok,
+        b"reader",
+        b"t0:events",
+        Some(Mark::whole(Position {
+            partition: 0,
+            lsn: Lsn(1),
+        })),
+    );
+    let _ = settle_engine(&mut engine);
+    let mut follower = CatchUpFollower::new(vec![reader]).with_partition_rule(rule);
+    while let Some(job) = engine.take_catch_up() {
+        follower.add(job);
+    }
+
+    let mut delivered = 0u64;
+    let mut payload_bytes = 0u64;
+    let start = Instant::now();
+    loop {
+        let progressed = follower.step(app.as_ref(), &mut |_tok, _key, _place, body| {
+            delivered += 1;
+            payload_bytes += body.len() as u64;
+            Delivery::Taken
+        });
+        if let Some((id, through, how)) = follower.take_done() {
+            engine.caught_up(id, through, how);
+            break;
+        }
+        assert!(progressed, "catch-up follower stalled before completion");
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(delivered, record_count.saturating_sub(1) as u64);
+    assert_eq!(follower.publish_topic_mismatches(), 0);
+
+    CatchupRow {
+        label,
+        facts: delivered,
+        payload_bytes,
+        elapsed,
+    }
+}
+
+/// Measures single-thread `CatchUpFollower` throughput for unsealed vs. `Sealed`.
+pub fn bench_catchup(record_count: usize) -> CatchupReport {
+    let record_count = record_count.max(16);
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let base = BenchPublishApp {
+        off_key: true,
+        off_key_topic: b"t0:events".to_vec(),
+        payload: vec![0x5Au8; 128],
+    };
+    let plain_row = run_catchup_for("unsealed", Arc::new(base.clone()), rule, record_count);
+
+    let key = [0x3Cu8; 32];
+    let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &key).expect("create bench key ring");
+    let sealed = Sealed::seeded_by_os(base, ring).expect("seed Sealed by OS");
+    let sealed_row = run_catchup_for("sealed-aes256gcm", Arc::new(sealed), rule, record_count);
+
+    CatchupReport {
+        rows: vec![plain_row, sealed_row],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Archive ingest, lag, second-copy upload, and verify_archive throughput
+// ---------------------------------------------------------------------------
+
+/// Report for `PartitionArchive` ingest, lag, upload, and verification.
+#[derive(Clone, Debug)]
+pub struct ArchiveReport {
+    /// Total records archived.
+    pub records: u64,
+    /// Total closed archive bytes on disk.
+    pub archive_bytes: u64,
+    /// Closed `.zra` segments created.
+    pub segments: u64,
+    /// Lag in records observed before polling vs. after draining.
+    pub lag_before: u64,
+    /// Lag in records remaining after polling (0 when caught up).
+    pub lag_after: u64,
+    /// Time spent polling the log and closing archive segments.
+    pub ingest_elapsed: Duration,
+    /// Time spent uploading and read-back verifying segments in `MemSecondCopy`.
+    pub upload_elapsed: Duration,
+    /// Time spent running full SHA-256 `verify_archive`.
+    pub verify_elapsed: Duration,
+}
+
+impl ArchiveReport {
+    fn mib(&self) -> f64 {
+        self.archive_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Archive ingest rate in MiB/s.
+    pub fn ingest_mib_s(&self) -> f64 {
+        self.mib() / self.ingest_elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Archive ingest rate in records/s.
+    pub fn ingest_rec_s(&self) -> f64 {
+        self.records as f64 / self.ingest_elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Second-copy upload + read-back verification rate in MiB/s.
+    pub fn upload_mib_s(&self) -> f64 {
+        self.mib() / self.upload_elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Full `verify_archive` SHA-256 scan rate in MiB/s.
+    pub fn verify_mib_s(&self) -> f64 {
+        self.mib() / self.verify_elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+impl fmt::Display for ArchiveReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[4] archive ingest, lag, second-copy sync, and verification:"
+        )?;
+        writeln!(
+            f,
+            "  ingest   {:>7.1} MiB/s  {:>10.0} rec/s  segments {}  bytes {}  lag {} -> {}",
+            self.ingest_mib_s(),
+            self.ingest_rec_s(),
+            self.segments,
+            self.archive_bytes,
+            self.lag_before,
+            self.lag_after,
+        )?;
+        writeln!(
+            f,
+            "  upload   {:>7.1} MiB/s  (copy_and_verify to MemSecondCopy)",
+            self.upload_mib_s(),
+        )?;
+        writeln!(
+            f,
+            "  verify   {:>7.1} MiB/s  (full verify_archive SHA-256 chain scan)",
+            self.verify_mib_s(),
+        )?;
+        Ok(())
+    }
+}
+
+/// Measures `PartitionArchive` ingest, lag, upload, and `verify_archive` throughput.
+pub fn bench_archive(record_count: usize) -> ArchiveReport {
+    let record_count = record_count.max(32);
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let app = Arc::new(BenchPublishApp {
+        off_key: true,
+        off_key_topic: b"t0:events".to_vec(),
+        payload: vec![0x77u8; 256],
+    });
+    let log = MemLog::new();
+    let mut reader = log.reader().expect("archive bench log reader");
+    let cfg = EngineConfig {
+        partition: 0,
+        partition_rule: rule,
+        max_batch_records: 256,
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine<BenchPublishApp, u64, ()> =
+        Engine::open(app, (), Box::new(log), None, cfg).expect("open archive bench engine");
+    engine.set_time(Timestamp(1_000_000));
+
+    let caller = Caller::key(b"t0:acct");
+    let mut next_tok = 1u64;
+    let mut remaining = record_count;
+    while remaining > 0 {
+        let batch = remaining.min(128);
+        for i in 0..batch {
+            engine.command(next_tok, &caller, None, i as u64);
+            next_tok += 1;
+        }
+        let _ = settle_engine(&mut engine);
+        remaining -= batch;
+    }
+
+    let durable_tip = reader.last();
+    assert_eq!(durable_tip.0, record_count as u64);
+
+    let tmp = TempDir::new("archive");
+    let std_dir = StdDir::open(
+        tmp.path(),
+        StdOptions {
+            sync: SyncMode::Os,
+            ..StdOptions::default()
+        },
+    )
+    .expect("open archive StdDir");
+    let dir: Arc<dyn Dir> = std_dir;
+
+    let arch_cfg = ArchiveConfig::new(
+        0,
+        1,
+        CutPolicy {
+            max_segment_bytes: 256 * 1024,
+            max_segment_age_ns: 0,
+        },
+        64 * 1024 * 1024,
+    );
+    let follower_cfg = ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Primary);
+    let mut follower = PartitionArchive::open(dir, follower_cfg).expect("open PartitionArchive");
+
+    let lag_before = durable_tip.0.saturating_sub(follower.durable_commit().0);
+    let ingest_start = Instant::now();
+    while follower
+        .poll_from_log(&mut *reader, durable_tip, 1_024)
+        .expect("poll_from_log")
+        > 0
+    {}
+    let _ = follower.flush_segment().expect("flush tail segment");
+    let ingest_elapsed = ingest_start.elapsed();
+
+    let lag_after = durable_tip
+        .0
+        .saturating_sub(follower.log_floor().map_or(0, |l| l.0));
+    let stats = follower.stats();
+    let archive_bytes = follower.local_bytes();
+
+    let remote = MemSecondCopy::new();
+    let upload_start = Instant::now();
+    let uploaded = follower
+        .sync_second_copy(&remote)
+        .expect("sync_second_copy");
+    let upload_elapsed = upload_start.elapsed();
+    assert_eq!(uploaded as u64, stats.segments_closed);
+
+    let verify_start = Instant::now();
+    let report = follower.archive().verify_archive(Some(&remote));
+    let verify_elapsed = verify_start.elapsed();
+    assert!(
+        report.is_ok(),
+        "archive verification failed: {:?}",
+        report.damage
+    );
+
+    ArchiveReport {
+        records: stats.records_archived,
+        archive_bytes,
+        segments: stats.segments_closed,
+        lag_before,
+        lag_after,
+        ingest_elapsed,
+        upload_elapsed,
+        verify_elapsed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Erasure pass over 1k, 10k, and 100k durable timers
+// ---------------------------------------------------------------------------
+
+/// Single tier of the durable-timer erasure sweep benchmark.
+#[derive(Clone, Debug)]
+pub struct ErasureRow {
+    /// Total durable timers held before erasure.
+    pub total_timers: usize,
+    /// Timers cancelled for the erased placement key.
+    pub cancelled: usize,
+    /// Timers retained for surviving placement keys.
+    pub retained: usize,
+    /// Elapsed wall-clock time for the erasure pass.
+    pub elapsed: Duration,
+}
+
+impl ErasureRow {
+    /// Elapsed milliseconds.
+    pub fn ms(&self) -> f64 {
+        self.elapsed.as_secs_f64() * 1_000.0
+    }
+
+    /// Nanoseconds per durable timer scanned.
+    pub fn ns_per_timer(&self) -> f64 {
+        self.elapsed.as_nanos() as f64 / self.total_timers.max(1) as f64
+    }
+}
+
+/// Report of durable-timer erasure sweep times across timer counts.
+#[derive(Clone, Debug)]
+pub struct ErasureReport {
+    /// One row per tested timer count.
+    pub rows: Vec<ErasureRow>,
+}
+
+impl fmt::Display for ErasureReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[5] erasure pass over durable timers (50% cancelled, 50% retained):"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:>7} timers   {:>8.3} ms   {:>6.1} ns/timer   cancelled {:>6}   retained {:>6}",
+                r.total_timers,
+                r.ms(),
+                r.ns_per_timer(),
+                r.cancelled,
+                r.retained,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Measures erasure sweep time over durable timers for each count in `tiers`.
+pub fn bench_erasure(tiers: &[usize]) -> ErasureReport {
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let mut rows = Vec::with_capacity(tiers.len());
+    for &total in tiers {
+        let total = total.max(2);
+        let victim_count = total / 2;
+        let survivor_count = total - victim_count;
+        let cfg = EngineConfig {
+            partition: 0,
+            partition_rule: rule,
+            max_timers: total + 4_096,
+            ..EngineConfig::default()
+        };
+        let mut engine: Engine<TimerBenchApp, u64, ()> = Engine::open(
+            Arc::new(TimerBenchApp),
+            (),
+            Box::new(MemLog::new()),
+            None,
+            cfg,
+        )
+        .expect("open erasure bench engine");
+        engine.set_time(Timestamp(1_000));
+
+        // Populate timers in batches of 500 per command for fast setup.
+        let mut next_tok = 1u64;
+        let mut next_id = 1u64;
+        for &(key, count) in &[
+            (&b"t0:item"[..], victim_count),
+            (&b"t1:item"[..], survivor_count),
+        ] {
+            let caller = Caller::key(key);
+            let mut left = count;
+            while left > 0 {
+                let chunk = left.min(500) as u32;
+                engine.command(
+                    next_tok,
+                    &caller,
+                    None,
+                    TimerBenchCmd::AddBatch {
+                        first_id: next_id,
+                        count: chunk,
+                        due: Timestamp(10_000_000_000),
+                    },
+                );
+                next_tok += 1;
+                next_id += u64::from(chunk);
+                left -= chunk as usize;
+            }
+            let _ = settle_engine(&mut engine);
+        }
+        assert_eq!(engine.stats().timers, total);
+
+        let erase_caller = Caller::key(b"t0:erase");
+        let start = Instant::now();
+        engine.command(
+            next_tok,
+            &erase_caller,
+            None,
+            TimerBenchCmd::Erase { pk: b"t0".to_vec() },
+        );
+        let _ = settle_engine(&mut engine);
+        let elapsed = start.elapsed();
+
+        let retained = engine.stats().timers;
+        assert_eq!(retained, survivor_count);
+        rows.push(ErasureRow {
+            total_timers: total,
+            cancelled: total - retained,
+            retained,
+            elapsed,
+        });
+    }
+    ErasureReport { rows }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Subscribe admission check latency (admit & refuse paths)
+// ---------------------------------------------------------------------------
+
+/// Single row of the subscribe admission benchmark.
+#[derive(Clone, Debug)]
+pub struct AdmitRow {
+    /// Path label (`admit` or `refuse`).
+    pub label: &'static str,
+    /// Admission checks completed.
+    pub ops: u64,
+    /// Elapsed wall-clock duration.
+    pub elapsed: Duration,
+    /// Latency histogram in nanoseconds.
+    pub latency: Histogram,
+}
+
+impl AdmitRow {
+    /// Checks per second.
+    pub fn ops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Mean nanoseconds per check.
+    pub fn ns_per_op(&self) -> f64 {
+        self.elapsed.as_nanos() as f64 / self.ops.max(1) as f64
+    }
+}
+
+/// Report of subscribe admission check latency on admitted and refused paths.
+#[derive(Clone, Debug)]
+pub struct AdmitReport {
+    /// Rows for `admit` and `refuse`.
+    pub rows: Vec<AdmitRow>,
+}
+
+impl fmt::Display for AdmitReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "\n[6] subscribe admission check latency (App::admit):")?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:<10} {:>10.0} ops/s  {:>7.1} ns/op  p50 {:>5.2} µs  p99 {:>5.2} µs  max {:>6.2} µs",
+                r.label,
+                r.ops_per_sec(),
+                r.ns_per_op(),
+                us(r.latency.quantile(0.5)),
+                us(r.latency.quantile(0.99)),
+                us(r.latency.max()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Measures subscribe admission check latency on admitted and refused paths.
+pub fn bench_admit(duration: Duration) -> AdmitReport {
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let cfg = EngineConfig {
+        partition: 0,
+        partition_rule: rule,
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine<AdmitBenchApp, u64, ()> = Engine::open(
+        Arc::new(AdmitBenchApp { rule }),
+        (),
+        Box::new(MemLog::new()),
+        None,
+        cfg,
+    )
+    .expect("open admit bench engine");
+    engine.set_time(Timestamp(1_000));
+
+    // Seed 64 authorized members on scope `t0`.
+    let acl_caller = Caller::key(b"t0:acl");
+    for i in 0..64u64 {
+        engine.command(
+            1 + i,
+            &acl_caller,
+            None,
+            (b"t0".to_vec(), format!("member-{i}").into_bytes()),
+        );
+    }
+    let _ = settle_engine(&mut engine);
+
+    let mut rows = Vec::with_capacity(2);
+    let mut next_tok = 1_000u64;
+
+    // Path 1: Admitted subscribe (+ unsubscribe cleanup outside the measured span).
+    {
+        let mut hist = Histogram::new();
+        let start = Instant::now();
+        let mut ops = 0u64;
+        let mut measured_ns = 0u128;
+        while start.elapsed() < duration || ops < 256 {
+            let tok = next_tok;
+            next_tok += 1;
+            let t0 = Instant::now();
+            engine.subscribe_as(tok, b"member-7", b"t0:events", None);
+            engine.tick();
+            let out = engine.next_outcome().expect("admit outcome");
+            let dt = t0.elapsed().as_nanos();
+            assert!(matches!(out.1, Outcome::Subscribed { .. }));
+            hist.record(dt.min(u64::MAX as u128) as u64);
+            measured_ns += dt;
+            ops += 1;
+            engine.unsubscribe(tok, b"t0:events");
+            let _ = settle_engine(&mut engine);
+        }
+        rows.push(AdmitRow {
+            label: "admit",
+            ops,
+            elapsed: Duration::from_nanos(measured_ns.min(u64::MAX as u128) as u64),
+            latency: hist,
+        });
+    }
+
+    // Path 2: Refused subscribe (`Admit::Refuse(Forbidden)`).
+    {
+        let mut hist = Histogram::new();
+        let start = Instant::now();
+        let mut ops = 0u64;
+        while start.elapsed() < duration || ops < 256 {
+            let tok = next_tok;
+            next_tok += 1;
+            let t0 = Instant::now();
+            engine.subscribe_as(tok, b"mallory", b"t0:events", None);
+            engine.tick();
+            let out = engine.next_outcome().expect("refuse outcome");
+            let dt = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            assert!(matches!(out.1, Outcome::Refused(r) if r.code == RefusalCode::Forbidden));
+            hist.record(dt);
+            ops += 1;
+        }
+        let elapsed = start.elapsed();
+        rows.push(AdmitRow {
+            label: "refuse",
+            ops,
+            elapsed,
+            latency: hist,
+        });
+    }
+
+    AdmitReport { rows }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Fan-out benchmark: 1, 100, 1,000, and 10,000 subscribers
+// ---------------------------------------------------------------------------
+
+/// Single subscriber-count tier of the topic fan-out benchmark.
+#[derive(Clone, Debug)]
+pub struct SubscriberRow {
+    /// Active subscriber count on the topic.
+    pub subscribers: usize,
+    /// Loopback TCP connections multiplexing those subscriptions.
+    pub connections: usize,
+    /// Partition-thread nanoseconds per published item (standalone Engine).
+    pub partition_ns_per_item: f64,
+    /// Partition-thread nanoseconds per subscriber per published item.
+    pub partition_ns_per_sub: f64,
+    /// End-to-end commit-to-socket delivery latency histogram in nanoseconds.
+    pub socket_latency: Histogram,
+}
+
+/// Fan-out benchmark report across subscriber counts.
+#[derive(Clone, Debug)]
+pub struct SubscriberReport {
+    /// One row per subscriber tier.
+    pub rows: Vec<SubscriberRow>,
+}
+
+impl fmt::Display for SubscriberReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "\n[7] topic fan-out (partition-thread cost + commit-to-socket latency):"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:>6} subs ({:>2} conns)  part {:>8.1} µs/item ({:>5.1} ns/sub)  socket p50 {:>7.1} µs  p95 {:>7.1} µs  p99 {:>7.1} µs  max {:>7.1} µs",
+                r.subscribers,
+                r.connections,
+                r.partition_ns_per_item / 1_000.0,
+                r.partition_ns_per_sub,
+                us(r.socket_latency.quantile(0.5)),
+                us(r.socket_latency.quantile(0.95)),
+                us(r.socket_latency.quantile(0.99)),
+                us(r.socket_latency.max()),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn measure_partition_fanout(subscribers: usize, items: usize) -> (f64, f64) {
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let cfg = EngineConfig {
+        partition: 0,
+        partition_rule: rule,
+        max_subscriptions: (subscribers * 2).max(1_024),
+        max_subscriptions_per_key: (subscribers * 2).max(1_024),
+        max_pushes: (subscribers * 4).max(65_536),
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine<FanoutBenchApp, u64, ()> = Engine::open(
+        Arc::new(FanoutBenchApp),
+        (),
+        Box::new(MemLog::new()),
+        None,
+        cfg,
+    )
+    .expect("open fanout engine");
+    engine.set_time(Timestamp(1_000));
+
+    for i in 0..subscribers {
+        engine.subscribe_as(1 + i as u64, b"sub", b"t0:feed", None);
+    }
+    let _ = settle_engine(&mut engine);
+    assert_eq!(engine.stats().subscriptions, subscribers);
+
+    let caller = Caller::key(b"t0:pub");
+    let base_tok = 1_000_000u64;
+    // Warm-up.
+    for w in 0..3u64 {
+        engine.command(base_tok + w, &caller, None, w);
+        let _ = settle_engine(&mut engine);
+    }
+
+    let measured_items = items.max(4) as u64;
+    let start = Instant::now();
+    for i in 0..measured_items {
+        engine.command(base_tok + 100 + i, &caller, None, i);
+        let count = settle_engine(&mut engine);
+        assert_eq!(count, subscribers + 1);
+    }
+    let elapsed_ns = start.elapsed().as_nanos() as f64;
+    let ns_per_item = elapsed_ns / measured_items as f64;
+    let ns_per_sub = ns_per_item / subscribers.max(1) as f64;
+    (ns_per_item, ns_per_sub)
+}
+
+fn measure_socket_fanout(subscribers: usize, measured_items: usize) -> (usize, Histogram) {
+    let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
+    let conns = subscribers.clamp(1, 32);
+    let max_per_conn = subscribers.div_ceil(conns);
+    let total_items = FANOUT_WARMUP_ITEMS + measured_items.max(1);
+
+    let rt = Runtime::builder(FanoutBenchApp)
+        .partitions(1)
+        .partition_rule(rule)
+        .configure(|cfg| {
+            cfg.engine.max_subscriptions = (subscribers * 2).max(16_384);
+            cfg.engine.max_subscriptions_per_key = (subscribers * 2).max(16_384);
+            cfg.engine.max_pushes = (subscribers * 4).max(65_536);
+            cfg.edge_queue = (subscribers * 4).max(65_536);
+        })
+        .memory()
+        .start()
+        .expect("start fanout runtime");
+    let handle = rt.handle();
+
+    let server = Server::builder(&rt)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("loopback"))
+        .configure(|c| {
+            c.edges = 1;
+            c.max_connections = (conns + 16).max(64);
+            c.limits.max_subscriptions = (max_per_conn + 64).max(1_024);
+        })
+        .start()
+        .expect("start fanout server");
+    let addr = server.addr(Protocol::Native).expect("native listener addr");
+
+    let ready_barrier = Arc::new(Barrier::new(conns + 1));
+    let round_seen = Arc::new(AtomicUsize::new(0));
+    let round_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    let mut handles = Vec::with_capacity(conns);
+    let base_per_conn = subscribers / conns;
+    let remainder = subscribers % conns;
+
+    for c in 0..conns {
+        let my_subs = base_per_conn + usize::from(c < remainder);
+        let ready = Arc::clone(&ready_barrier);
+        let seen = Arc::clone(&round_seen);
+        let done = Arc::clone(&round_done);
+        handles.push(thread::spawn(move || {
+            let mut client = Client::connect(addr).expect("connect fanout client");
+            client.set_max_queued(my_subs * 4 + 1_024);
+            client.set_max_queued_bytes(16 << 20);
+            client
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .expect("set read timeout");
+            for _ in 0..my_subs {
+                let (_req, reply) = client.subscribe("t0:feed").expect("subscribe t0:feed");
+                assert!(
+                    matches!(reply, Reply::Subscribed { .. }),
+                    "expected Subscribed, got {reply:?}"
+                );
+            }
+            ready.wait();
+
+            let mut hist = Histogram::new();
+            let expected = my_subs * total_items;
+            for _ in 0..expected {
+                let out = client.recv().expect("recv fanout push");
+                let Reply::Push { body, .. } = out.reply else {
+                    panic!("unexpected reply during fanout: {:?}", out.reply);
+                };
+                assert_eq!(body.len(), 16);
+                let sent_ns = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                let seq = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
+                if seq >= FANOUT_WARMUP_ITEMS {
+                    hist.record(monotonic_ns().saturating_sub(sent_ns));
+                }
+                if seen.fetch_add(1, Ordering::AcqRel) + 1 == subscribers {
+                    let (lock, cv) = &*done;
+                    let mut completed = lock.lock().expect("round_done lock");
+                    *completed += 1;
+                    cv.notify_one();
+                }
+            }
+            hist
+        }));
+    }
+
+    // Wait until every subscriber connection has registered all subscriptions.
+    ready_barrier.wait();
+
+    for seq in 0..total_items {
+        round_seen.store(0, Ordering::Release);
+        let out = handle.command("t0:pub", seq as u64).wait();
+        assert!(matches!(out, Outcome::Accepted { .. }));
+
+        let (lock, cv) = &*round_done;
+        let mut completed = lock.lock().expect("round_done lock");
+        while *completed <= seq {
+            completed = cv.wait(completed).expect("round_done wait");
+        }
+    }
+
+    let mut merged = Histogram::new();
+    for h in handles {
+        let sub_hist = h.join().expect("fanout reader thread panicked");
+        merged.merge(&sub_hist);
+    }
+
+    server.shutdown();
+    rt.shutdown();
+    (conns, merged)
+}
+
+/// Runs the topic fan-out benchmark across `tiers` subscriber counts.
+pub fn bench_subscribers(tiers: &[usize], measured_items: usize) -> SubscriberReport {
+    let mut rows = Vec::with_capacity(tiers.len());
+    for &subscribers in tiers {
+        let subscribers = subscribers.max(1);
+        let (part_ns_item, part_ns_sub) = measure_partition_fanout(subscribers, measured_items);
+        let (connections, socket_latency) = measure_socket_fanout(subscribers, measured_items);
+        assert_eq!(
+            socket_latency.count(),
+            (subscribers * measured_items.max(1)) as u64
+        );
+        rows.push(SubscriberRow {
+            subscribers,
+            connections,
+            partition_ns_per_item: part_ns_item,
+            partition_ns_per_sub: part_ns_sub,
+            socket_latency,
+        });
+    }
+    SubscriberReport { rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_accepts_valid_options_and_rejects_bad_input() {
+        assert_eq!(parse_args(["--help"]).unwrap(), ParseOutcome::Help);
+        let parsed = parse_args(["--case", "erasure", "--seconds", "0.5", "--partitions", "2"])
+            .expect("valid scoped args");
+        assert_eq!(
+            parsed,
+            ParseOutcome::Run(ScopedOptions {
+                case: ScopedCase::Erasure,
+                seconds: 0.5,
+                partitions: 2,
+            })
+        );
+        assert!(parse_args(["--case", "nope"]).is_err());
+        assert!(parse_args(["--seconds", "0.0"]).is_err());
+        assert!(parse_args(["--partitions", "0"]).is_err());
+        assert!(parse_args(["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn all_seven_scoped_benchmark_cases_smoke_cleanly() {
+        let short = Duration::from_millis(50);
+
+        let part = bench_partition(short, 2);
+        assert_eq!(part.rows.len(), 2);
+        assert!(
+            part.rows
+                .iter()
+                .all(|r| r.ops >= 64 && r.ops_per_sec() > 0.0)
+        );
+
+        let pub_rep = bench_publish(short, None);
+        assert_eq!(pub_rep.rows.len(), 4);
+        assert!(
+            pub_rep
+                .rows
+                .iter()
+                .all(|r| r.facts >= 256 && r.ns_per_fact > 0.0)
+        );
+
+        let cu = bench_catchup(128);
+        assert_eq!(cu.rows.len(), 2);
+        assert!(
+            cu.rows
+                .iter()
+                .all(|r| r.facts == 127 && r.facts_per_sec() > 0.0)
+        );
+
+        let arch = bench_archive(128);
+        assert_eq!(arch.records, 128);
+        assert_eq!(arch.lag_before, 128);
+        assert_eq!(arch.lag_after, 0);
+        assert!(arch.archive_bytes > 0);
+        assert!(arch.ingest_mib_s() > 0.0);
+        assert!(arch.upload_mib_s() > 0.0);
+        assert!(arch.verify_mib_s() > 0.0);
+
+        let erase = bench_erasure(&[100, 400]);
+        assert_eq!(erase.rows.len(), 2);
+        assert_eq!(erase.rows[0].cancelled, 50);
+        assert_eq!(erase.rows[0].retained, 50);
+        assert_eq!(erase.rows[1].cancelled, 200);
+        assert_eq!(erase.rows[1].retained, 200);
+
+        let admit = bench_admit(short);
+        assert_eq!(admit.rows.len(), 2);
+        assert!(
+            admit
+                .rows
+                .iter()
+                .all(|r| r.ops >= 256 && r.ns_per_op() > 0.0)
+        );
+
+        let subs = bench_subscribers(&[1, 16, 64], 4);
+        assert_eq!(subs.rows.len(), 3);
+        for row in &subs.rows {
+            assert!(row.partition_ns_per_item > 0.0);
+            assert_eq!(row.socket_latency.count(), (row.subscribers * 4) as u64);
+        }
+    }
+}

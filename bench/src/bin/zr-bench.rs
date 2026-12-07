@@ -52,6 +52,8 @@
 //!          [--count 200] [--warmup N] [--threads 1]
 //!          [--verify-on-read off|on] [--read-back on|off]
 //!          [--max-open-reads 4] [--matrix] [--path DIR]
+//! zr-bench scoped [--case all|partition|publish|catchup|archive|erasure|admit|subscribers]
+//!          [--seconds 1.0] [--partitions 4]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -357,6 +359,12 @@ fn main() {
         }
         Some("blob") => {
             std::process::exit(zero_rs_bench::blob::run_cli(std::env::args().skip(2)));
+        }
+        Some("scoped") => {
+            std::process::exit(zero_rs_bench::scoped::run_cli_with_allocator(
+                std::env::args().skip(2),
+                Some(&ALLOCATOR),
+            ));
         }
         _ => {}
     }
