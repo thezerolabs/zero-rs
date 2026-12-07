@@ -442,12 +442,6 @@ impl LazyRun {
         Ok(reader.into_range(from, to))
     }
 
-    /// Reads and verifies every block of this run on a fresh uncached file handle.
-    pub(crate) fn check(&self) -> Result<(), BackError> {
-        let mut counts = RunCheckCounts::default();
-        self.check_counted_into(&mut counts)
-    }
-
     /// Reads and verifies every block of this run on a fresh uncached file
     /// handle, accumulating verified block and byte counts into `counts`.
     pub(crate) fn check_counted_into(&self, counts: &mut RunCheckCounts) -> Result<(), BackError> {
