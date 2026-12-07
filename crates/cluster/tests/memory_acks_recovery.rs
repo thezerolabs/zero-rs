@@ -1057,6 +1057,7 @@ fn the_superblock_records_only_the_durable_commit_point_and_follows_the_appends_
 #[test]
 fn a_trusted_start_with_the_exposure_set_keeps_its_votes_and_is_marked_as_having_lost_memory() {
     let mut net = Net::new(&[0, 1, 2], |c| {
+        c.commit_every = 1;
         c.memory_acks = MemoryAcks::On {
             quorum: MemoryQuorum::All,
             max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
@@ -2186,6 +2187,7 @@ fn a_clean_shutdown_stops_memory_acknowledgements_before_its_final_sync() {
 #[test]
 fn a_recovery_response_counts_only_from_the_current_primary_in_normal_status() {
     let mut net = Net::new(&[0, 1, 2], |c| {
+        c.commit_every = 1;
         c.memory_acks = MemoryAcks::On {
             quorum: MemoryQuorum::All,
             max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
@@ -2203,6 +2205,7 @@ fn a_recovery_response_counts_only_from_the_current_primary_in_normal_status() {
     net.isolate(b1, true);
     net.sent.clear();
     net.restart(b1);
+    assert_eq!(net.r(b1).commit(), base);
     let lost_nonce = *recoveries_from(&net, b1)
         .first()
         .expect("b1 emitted Recovery");
