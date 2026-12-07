@@ -1705,7 +1705,7 @@ fn randomized_concurrent_subscribe_and_removal_oracle() {
                 }
                 if rng.chance(1, 2) {
                     msg_seq += 1;
-                    let body1 = format!("s{seed}-rm2-{msg_seq}").into_bytes();
+                    let body1 = format!("s{seed}-rem2-{msg_seq}").into_bytes();
                     facts.push(RoomFact::Emit(vec![(topic.to_vec(), body1.clone())]));
                     history.push((topic.to_vec(), lsn, Fact::index(1), body1.clone()));
                     for sub in subs.values_mut() {

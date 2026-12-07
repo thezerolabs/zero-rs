@@ -312,7 +312,8 @@ impl ExceptionCache {
     }
 
     /// Refreshes `confirmed_at` (and updates `partition` if changed) only when
-    /// `key` is already cached; never inserts uncached keys.
+    /// `key` is already cached and still live; expired entries are evicted
+    /// rather than resurrected, and uncached keys are never inserted.
     fn refresh_if_present(&mut self, key: &[u8], partition: PartitionId, now: Instant) {
         if self.is_disabled() || self.len == 0 {
             return;
@@ -322,6 +323,13 @@ impl ExceptionCache {
             return;
         };
         let idx = self.buckets[pos];
+        let confirmed_at = self.slots[idx as usize].confirmed_at;
+        if self.is_expired(confirmed_at, now) {
+            self.remove_bucket_pos(pos);
+            self.unlink_slot(idx);
+            self.maybe_compact();
+            return;
+        }
         let slot = &mut self.slots[idx as usize];
         slot.partition = partition;
         slot.confirmed_at = now;
@@ -788,6 +796,8 @@ impl GroupClient {
                     .with_rule(self.partition_rule)
                     .ok();
             }
+        } else {
+            self.partitioner = None;
         }
     }
 
@@ -985,7 +995,10 @@ impl GroupClient {
             self.known_partitions = Some(count);
             self.exceptions.retain_below(count);
         }
-        if let (Some(count), Some(routing)) = (self.known_partitions, hello.routing)
+        let routing = hello
+            .routing
+            .or_else(|| self.partitioner.as_ref().map(Partitioner::routing_hash));
+        if let (Some(count), Some(routing)) = (self.known_partitions, routing)
             && let Ok(partitioner) =
                 Partitioner::with_routing_hash(count, routing).with_rule(self.partition_rule)
         {
@@ -1229,6 +1242,12 @@ mod tests {
         cache.refresh_if_present(b"tenant/b", 2, t_mid);
         assert_eq!(cache.get(b"tenant/b", t0 + ttl), Some(2));
         assert_eq!(cache.get(b"tenant/b", t_mid + ttl), None);
+        assert_eq!(cache.len(), 0);
+
+        // Refreshing an expired entry evicts it rather than resurrecting it.
+        cache.confirm(b"tenant/c", 6, t0);
+        cache.refresh_if_present(b"tenant/c", 6, t0 + ttl);
+        assert_eq!(cache.peek(b"tenant/c", t0 + ttl), None);
         assert_eq!(cache.len(), 0);
     }
 
