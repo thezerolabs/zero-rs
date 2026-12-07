@@ -370,6 +370,18 @@ impl Manifest {
             }
         }
     }
+
+    /// Returns `true` when the highest-LSN entry in the manifest is a
+    /// [`GapSpan`] whose `end_digest` is unknown ([`GENESIS_DIGEST`]).
+    pub fn has_trailing_unknown_gap(&self) -> bool {
+        match (self.segments.last(), self.gaps.last()) {
+            (_, None) => false,
+            (None, Some(gap)) => gap.end_digest == GENESIS_DIGEST,
+            (Some(seg), Some(gap)) => {
+                gap.last_lsn > seg.last_lsn && gap.end_digest == GENESIS_DIGEST
+            }
+        }
+    }
 }
 
 /// One record read back from a verified archive segment during restore.
@@ -606,7 +618,7 @@ pub fn verify_segment_file(
     verify_segment_file_with_buf(file, expected_partition, expected_incarnation, &mut buf)
 }
 
-/// Single-pass streaming verification using a caller-supplied scratch buffer.
+/// Single-pass streaming verification using a caller-supplied sequential read buffer.
 pub(crate) fn verify_segment_file_with_buf(
     file: &dyn File,
     expected_partition: Option<PartitionId>,
@@ -624,8 +636,9 @@ pub(crate) fn verify_segment_file_with_buf(
             "segment file length {file_len} is smaller than minimum {MIN_SEGMENT_LEN}"
         )));
     }
+    let mut reader = SeqReader::new(file, buf, 0, file_len);
     let mut hdr_buf = [0u8; SEGMENT_HEADER_LEN];
-    read_exact_at(file, 0, &mut hdr_buf)?;
+    reader.read_exact(&mut hdr_buf)?;
     let header = decode_segment_header(&hdr_buf)?;
     check_header_identity(&header, expected_partition, expected_incarnation)?;
 
@@ -646,7 +659,7 @@ pub(crate) fn verify_segment_file_with_buf(
                 "truncated record frame header in segment file".into(),
             ));
         }
-        read_exact_at(file, pos, &mut rec_hdr)?;
+        reader.read_exact(&mut rec_hdr)?;
         hasher.update(rec_hdr);
 
         let lsn = Lsn(read_u64_le(&rec_hdr, 0)?);
@@ -672,14 +685,8 @@ pub(crate) fn verify_segment_file_with_buf(
             ));
         }
 
-        let mut rem = payload_len_u64;
-        while rem > 0 {
-            let chunk = rem.min(buf.len() as u64) as usize;
-            read_exact_at(file, pos, &mut buf[..chunk])?;
-            hasher.update(&buf[..chunk]);
-            pos += chunk as u64;
-            rem -= chunk as u64;
-        }
+        reader.hash_exact(payload_len_u64, &mut hasher)?;
+        pos += payload_len_u64;
 
         if count == 0 {
             first_ts = ts;
@@ -689,7 +696,7 @@ pub(crate) fn verify_segment_file_with_buf(
     }
 
     let mut trl_buf = [0u8; SEGMENT_TRAILER_LEN];
-    read_exact_at(file, records_end, &mut trl_buf)?;
+    reader.read_exact(&mut trl_buf)?;
     let trailer = decode_segment_trailer(&trl_buf, header.first_lsn)?;
     hasher.update(&trl_buf[..SEGMENT_TRAILER_LEN - 32]);
     let computed: Digest = hasher.finalize().into();
@@ -772,21 +779,31 @@ pub fn read_segment_records_from_file(
     expected_incarnation: Option<u64>,
     mut visit: impl FnMut(ArchivedRecord) -> Result<(), ArchiveError>,
 ) -> Result<u64, ArchiveError> {
-    let verified = verify_segment_file(file, expected_partition, expected_incarnation)?;
-    stream_verified_file_records(file, &verified, from_lsn, &mut visit)
+    let mut buf = vec![0u8; STREAM_READ_BUF_LEN];
+    let verified =
+        verify_segment_file_with_buf(file, expected_partition, expected_incarnation, &mut buf)?;
+    stream_verified_file_records(file, &verified, from_lsn, &mut buf, &mut visit)
 }
 
 /// Streams records with `lsn >= from_lsn` from a file whose digest was just
-/// verified against `verified`. Re-checks framing lengths and record counts on
-/// the read pass so concurrent external file mutation fails closed.
+/// verified against `verified`, using `buf` for buffered sequential reads.
+/// Re-checks framing lengths and record counts on the read pass so concurrent
+/// external file mutation fails closed.
 pub(crate) fn stream_verified_file_records(
     file: &dyn File,
     verified: &VerifiedSegment,
     from_lsn: Lsn,
+    buf: &mut [u8],
     visit: &mut impl FnMut(ArchivedRecord) -> Result<(), ArchiveError>,
 ) -> Result<u64, ArchiveError> {
+    if buf.is_empty() {
+        return Err(ArchiveError::Config(
+            "streaming restore buffer must be non-empty".into(),
+        ));
+    }
     let records_end = verified.byte_len - SEGMENT_TRAILER_LEN as u64;
     let mut pos = SEGMENT_HEADER_LEN as u64;
+    let mut reader = SeqReader::new(file, buf, pos, records_end);
     let mut expected_lsn = Some(verified.header.first_lsn);
     let mut count = 0u64;
     let mut delivered = 0u64;
@@ -798,7 +815,7 @@ pub(crate) fn stream_verified_file_records(
                 "truncated record frame header while restoring segment".into(),
             ));
         }
-        read_exact_at(file, pos, &mut rec_hdr)?;
+        reader.read_exact(&mut rec_hdr)?;
         let lsn = Lsn(read_u64_le(&rec_hdr, 0)?);
         let timestamp = Timestamp(read_u64_le(&rec_hdr, 8)?);
         let payload_len = read_u32_le(&rec_hdr, 16)?;
@@ -825,7 +842,7 @@ pub(crate) fn stream_verified_file_records(
                 .map_err(|_| ArchiveError::Corrupt("record payload length exceeds usize".into()))?;
             let mut payload = vec![0u8; payload_len_usize];
             if !payload.is_empty() {
-                read_exact_at(file, pos, &mut payload)?;
+                reader.read_exact(&mut payload)?;
             }
             visit(ArchivedRecord {
                 position: Position {
@@ -836,6 +853,8 @@ pub(crate) fn stream_verified_file_records(
                 payload,
             })?;
             delivered += 1;
+        } else if payload_len_u64 > 0 {
+            reader.skip_exact(payload_len_u64)?;
         }
         pos += payload_len_u64;
         count += 1;
@@ -922,8 +941,10 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
             "manifest max_segment_bytes is zero".into(),
         ));
     }
-    let seg_count = read_u32_le(bytes, 40)? as usize;
-    let gap_count = read_u32_le(bytes, 44)? as usize;
+    let seg_count = usize::try_from(read_u32_le(bytes, 40)?)
+        .map_err(|_| ArchiveError::Corrupt("manifest segment_count exceeds usize".into()))?;
+    let gap_count = usize::try_from(read_u32_le(bytes, 44)?)
+        .map_err(|_| ArchiveError::Corrupt("manifest gap_count exceeds usize".into()))?;
     let generation = read_u64_le(bytes, 48)?;
 
     if seg_count > MAX_MANIFEST_SEGMENTS {
@@ -1333,9 +1354,142 @@ fn check_trailer_counts(
     Ok(())
 }
 
+/// Small sequential buffered reader over [`File::read_at`] using a
+/// caller-owned fixed scratch slice (typically [`STREAM_READ_BUF_LEN`]).
+struct SeqReader<'a> {
+    file: &'a dyn File,
+    buf: &'a mut [u8],
+    file_pos: u64,
+    file_end: u64,
+    head: usize,
+    tail: usize,
+}
+
+impl<'a> SeqReader<'a> {
+    fn new(file: &'a dyn File, buf: &'a mut [u8], start: u64, file_end: u64) -> Self {
+        SeqReader {
+            file,
+            buf,
+            file_pos: start,
+            file_end,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    fn fill_buf(&mut self) -> Result<&[u8], ArchiveError> {
+        if self.head == self.tail {
+            self.head = 0;
+            self.tail = 0;
+            let remaining = self.file_end.saturating_sub(self.file_pos);
+            if remaining == 0 {
+                return Ok(&[]);
+            }
+            let want = remaining.min(self.buf.len() as u64) as usize;
+            let n = self
+                .file
+                .read_at(self.file_pos, &mut self.buf[..want])
+                .map_err(ArchiveError::from_io)?;
+            if n == 0 {
+                return Err(ArchiveError::Corrupt(format!(
+                    "unexpected end of file at offset {}",
+                    self.file_pos
+                )));
+            }
+            if n > want {
+                return Err(ArchiveError::Corrupt(
+                    "file read_at returned more bytes than requested".into(),
+                ));
+            }
+            self.file_pos = self
+                .file_pos
+                .checked_add(n as u64)
+                .ok_or_else(|| ArchiveError::Corrupt("file read offset overflow".into()))?;
+            self.tail = n;
+        }
+        Ok(&self.buf[self.head..self.tail])
+    }
+
+    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), ArchiveError> {
+        while !dst.is_empty() {
+            let avail = self.tail - self.head;
+            if avail == 0 && dst.len() >= self.buf.len() {
+                let remaining = self.file_end.saturating_sub(self.file_pos);
+                if (dst.len() as u64) > remaining {
+                    return Err(ArchiveError::Corrupt(format!(
+                        "unexpected end of file at offset {}",
+                        self.file_pos
+                    )));
+                }
+                read_exact_at(self.file, self.file_pos, dst)?;
+                self.file_pos = self
+                    .file_pos
+                    .checked_add(dst.len() as u64)
+                    .ok_or_else(|| ArchiveError::Corrupt("file read offset overflow".into()))?;
+                return Ok(());
+            }
+            let chunk = self.fill_buf()?;
+            if chunk.is_empty() {
+                return Err(ArchiveError::Corrupt(format!(
+                    "unexpected end of file at offset {}",
+                    self.file_pos
+                )));
+            }
+            let take = dst.len().min(chunk.len());
+            dst[..take].copy_from_slice(&chunk[..take]);
+            self.head += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
+    }
+
+    fn hash_exact(&mut self, mut len: u64, hasher: &mut Sha256) -> Result<(), ArchiveError> {
+        while len > 0 {
+            let chunk = self.fill_buf()?;
+            if chunk.is_empty() {
+                return Err(ArchiveError::Corrupt(format!(
+                    "unexpected end of file at offset {}",
+                    self.file_pos
+                )));
+            }
+            let take = len.min(chunk.len() as u64) as usize;
+            hasher.update(&chunk[..take]);
+            self.head += take;
+            len -= take as u64;
+        }
+        Ok(())
+    }
+
+    fn skip_exact(&mut self, mut len: u64) -> Result<(), ArchiveError> {
+        let avail = (self.tail - self.head) as u64;
+        if len <= avail {
+            self.head += len as usize;
+            return Ok(());
+        }
+        len -= avail;
+        self.head = 0;
+        self.tail = 0;
+        let next = self
+            .file_pos
+            .checked_add(len)
+            .filter(|&p| p <= self.file_end)
+            .ok_or_else(|| {
+                ArchiveError::Corrupt(format!(
+                    "unexpected end of file skipping past offset {}",
+                    self.file_pos
+                ))
+            })?;
+        self.file_pos = next;
+        Ok(())
+    }
+}
+
 fn read_u32_le(bytes: &[u8], at: usize) -> Result<u32, ArchiveError> {
+    let end = at
+        .checked_add(4)
+        .ok_or_else(|| ArchiveError::Corrupt("u32 offset overflow".into()))?;
     let slice = bytes
-        .get(at..at + 4)
+        .get(at..end)
         .ok_or_else(|| ArchiveError::Corrupt("truncated u32 field".into()))?;
     let arr: [u8; 4] = slice
         .try_into()
@@ -1344,8 +1498,11 @@ fn read_u32_le(bytes: &[u8], at: usize) -> Result<u32, ArchiveError> {
 }
 
 fn read_u64_le(bytes: &[u8], at: usize) -> Result<u64, ArchiveError> {
+    let end = at
+        .checked_add(8)
+        .ok_or_else(|| ArchiveError::Corrupt("u64 offset overflow".into()))?;
     let slice = bytes
-        .get(at..at + 8)
+        .get(at..end)
         .ok_or_else(|| ArchiveError::Corrupt("truncated u64 field".into()))?;
     let arr: [u8; 8] = slice
         .try_into()
@@ -1354,8 +1511,11 @@ fn read_u64_le(bytes: &[u8], at: usize) -> Result<u64, ArchiveError> {
 }
 
 fn read_digest(bytes: &[u8], at: usize) -> Result<Digest, ArchiveError> {
+    let end = at
+        .checked_add(32)
+        .ok_or_else(|| ArchiveError::Corrupt("digest offset overflow".into()))?;
     let slice = bytes
-        .get(at..at + 32)
+        .get(at..end)
         .ok_or_else(|| ArchiveError::Corrupt("truncated digest field".into()))?;
     slice
         .try_into()

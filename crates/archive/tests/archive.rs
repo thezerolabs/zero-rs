@@ -1307,6 +1307,46 @@ fn simdisk_fail_stop_write_sync_dir_sync_and_storage_full_no_retry() {
             .is_stopped()
     );
     assert_eq!(disk_f.stats().no_room, 1);
+
+    // 5. create_fail -> latches stopped, zero retry.
+    let disk_c = SimDisk::new(25, SimClock::new(0));
+    let mut arch_c = Archive::open(disk_c.dir("c"), base_cfg).expect("open c");
+    disk_c.set_faults(Faults {
+        create_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let err = arch_c
+        .append(Lsn(1), Timestamp(1), b"hello")
+        .expect_err("create must fail");
+    assert!(matches!(err, ArchiveError::Io(_)));
+    assert!(arch_c.is_stopped());
+    assert_eq!(disk_c.stats().failed_creates, 1);
+    assert!(
+        arch_c
+            .append(Lsn(1), Timestamp(1), b"retry")
+            .expect_err("stopped")
+            .is_stopped()
+    );
+    assert_eq!(disk_c.stats().failed_creates, 1);
+
+    // 6. rename_fail -> latches stopped, zero retry.
+    let disk_r = SimDisk::new(26, SimClock::new(0));
+    let mut arch_r = Archive::open(disk_r.dir("r"), base_cfg).expect("open r");
+    arch_r
+        .append(Lsn(1), Timestamp(1), b"hello")
+        .expect("stage");
+    disk_r.set_faults(Faults {
+        rename_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let err = arch_r.flush_segment().expect_err("rename must fail");
+    assert!(matches!(err, ArchiveError::Io(_)));
+    assert!(arch_r.is_stopped());
+    assert_eq!(disk_r.stats().failed_renames, 1);
+    assert!(arch_r.flush_segment().expect_err("stopped").is_stopped());
+    assert_eq!(disk_r.stats().failed_renames, 1);
 }
 
 #[test]
@@ -1582,4 +1622,351 @@ fn streaming_verify_large_payload_over_64kib_buffer() {
         .expect_err("must fail on corrupt large segment");
     assert!(matches!(err, ArchiveError::DigestMismatch { .. }));
     assert_eq!(seen, 0);
+}
+
+#[test]
+fn open_failure_preserves_temp_and_part_files() {
+    let disk = SimDisk::new(60, SimClock::new(0));
+    let good_cfg = ArchiveConfig::new(
+        1,
+        2,
+        CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 100,
+        },
+        1024 * 1024,
+    );
+    let part_name = part_file_name(Lsn(99));
+
+    let plant_temps = |dir: &dyn Dir| {
+        let mut tmp = dir.create(MANIFEST_TMP).expect("create manifest.tmp");
+        tmp.write_at(0, b"staged-manifest").expect("write tmp");
+        tmp.sync().expect("sync tmp");
+        drop(tmp);
+        let mut part = dir.create(&part_name).expect("create part");
+        part.write_at(0, b"staged-part").expect("write part");
+        part.sync().expect("sync part");
+        drop(part);
+        dir.sync().expect("sync dir");
+    };
+
+    // (a) Wrong partition / incarnation / cut_policy must not remove temps.
+    let dir_cfg = disk.dir("wrong-cfg");
+    drop(Archive::open(Arc::clone(&dir_cfg), good_cfg).expect("init"));
+    plant_temps(dir_cfg.as_ref());
+
+    for bad in [
+        ArchiveConfig {
+            partition: 9,
+            ..good_cfg
+        },
+        ArchiveConfig {
+            incarnation: 9,
+            ..good_cfg
+        },
+        ArchiveConfig {
+            cut_policy: CutPolicy {
+                max_segment_bytes: 1024,
+                max_segment_age_ns: 100,
+            },
+            ..good_cfg
+        },
+    ] {
+        assert!(matches!(
+            Archive::open(Arc::clone(&dir_cfg), bad),
+            Err(ArchiveError::Config(_))
+        ));
+        assert!(dir_cfg.exists(MANIFEST_TMP).expect("tmp kept"));
+        assert!(dir_cfg.exists(&part_name).expect("part kept"));
+    }
+
+    // Matching config succeeds and cleans both temps.
+    drop(Archive::open(Arc::clone(&dir_cfg), good_cfg).expect("reopen good"));
+    assert!(!dir_cfg.exists(MANIFEST_TMP).expect("tmp removed"));
+    assert!(!dir_cfg.exists(&part_name).expect("part removed"));
+
+    // (b) Corrupt manifest.zrm must not remove temps.
+    plant_temps(dir_cfg.as_ref());
+    flip_file_bit(dir_cfg.as_ref(), MANIFEST_FILE, 12, 0x01);
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir_cfg), good_cfg),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    assert!(dir_cfg.exists(MANIFEST_TMP).expect("tmp kept on corrupt"));
+    assert!(dir_cfg.exists(&part_name).expect("part kept on corrupt"));
+
+    // (c) Missing manifest.zrm alongside an orphan .zra must not remove temps.
+    let dir_orphan = disk.dir("orphan-zra");
+    let seg = build_valid_segment(1, 2, GENESIS_DIGEST, &[(Lsn(1), Timestamp(1), b"a")]);
+    let mut f = dir_orphan
+        .create(&segment_file_name(Lsn(1)))
+        .expect("create seg");
+    f.write_at(0, &seg).expect("write seg");
+    f.sync().expect("sync seg");
+    drop(f);
+    plant_temps(dir_orphan.as_ref());
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir_orphan), good_cfg),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    assert!(dir_orphan.exists(MANIFEST_TMP).expect("tmp kept on orphan"));
+    assert!(dir_orphan.exists(&part_name).expect("part kept on orphan"));
+}
+
+#[test]
+fn unauthenticated_gap_repairs_rejected_without_expected_digest() {
+    let disk = SimDisk::new(61, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        4,
+        12,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut source = Archive::open(disk.dir("src"), cfg).expect("open src");
+    for i in 1..=9u64 {
+        source
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append src");
+    }
+    let seg1 = source.read_segment_bytes(Lsn(1)).expect("seg1");
+    let seg1_digest = source.manifest().segments[0].digest;
+    let seg3_digest = source.manifest().segments[2].digest;
+
+    // (a) Forged (and even genuine) left-edge forward split with expected_digest = None.
+    let dir_a = disk.dir("case-a");
+    let mut arch_a = Archive::open(Arc::clone(&dir_a), cfg).expect("open a");
+    arch_a
+        .record_gap_with_head(Lsn(1), Lsn(9), Some(seg3_digest))
+        .expect("gap 1..=9");
+    let forged_seg1 = build_valid_segment(
+        4,
+        12,
+        GENESIS_DIGEST,
+        &[
+            (Lsn(1), Timestamp(101), &[0xEE; 10]),
+            (Lsn(2), Timestamp(102), &[2u8; 10]),
+            (Lsn(3), Timestamp(103), &[3u8; 10]),
+        ],
+    );
+    assert!(matches!(
+        arch_a.install_repaired_segment(&forged_seg1, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(matches!(
+        arch_a.install_repaired_segment(&seg1, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(!dir_a.exists(&segment_file_name(Lsn(1))).expect("no file"));
+    assert!(!arch_a.is_stopped());
+    // Explicit expected_digest allows authenticated forward repair.
+    arch_a
+        .install_repaired_segment(&seg1, Some(seg1_digest))
+        .expect("authenticated forward repair");
+
+    // (b) Forged unanchored right-edge repair when gap.end_digest == GENESIS_DIGEST.
+    let dir_b = disk.dir("case-b");
+    let mut arch_b = Archive::open(Arc::clone(&dir_b), cfg).expect("open b");
+    arch_b.record_gap(Lsn(1), Lsn(3)).expect("unknown gap");
+    assert!(matches!(
+        arch_b.install_repaired_segment(&forged_seg1, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(!dir_b.exists(&segment_file_name(Lsn(1))).expect("no file"));
+    assert!(!arch_b.is_stopped());
+
+    // (c) Forged post-unknown-gap left-edge repair with expected_digest = None.
+    let dir_c = disk.dir("case-c");
+    let mut arch_c = Archive::open(Arc::clone(&dir_c), cfg).expect("open c");
+    arch_c.record_gap(Lsn(1), Lsn(3)).expect("unknown gap1");
+    arch_c
+        .record_gap_with_head(Lsn(4), Lsn(9), Some(seg3_digest))
+        .expect("anchored gap2");
+    let forged_seg2 = build_valid_segment(
+        4,
+        12,
+        [0xAA; 32],
+        &[
+            (Lsn(4), Timestamp(104), &[0xEE; 10]),
+            (Lsn(5), Timestamp(105), &[5u8; 10]),
+            (Lsn(6), Timestamp(106), &[6u8; 10]),
+        ],
+    );
+    assert!(matches!(
+        arch_c.install_repaired_segment(&forged_seg2, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(!dir_c.exists(&segment_file_name(Lsn(4))).expect("no file"));
+    assert!(!arch_c.is_stopped());
+}
+
+#[test]
+fn flush_segment_pre_io_generation_overflow_keeps_open_segment() {
+    let disk = SimDisk::new(62, SimClock::new(0));
+    let dir = disk.dir("gen-max");
+    let cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let max_manifest = Manifest {
+        partition: 0,
+        incarnation: 0,
+        cut_policy: cfg.cut_policy,
+        generation: u64::MAX,
+        segments: Vec::new(),
+        gaps: Vec::new(),
+    };
+    let encoded = encode_manifest(&max_manifest).expect("encode max manifest");
+    let mut file = dir.create(MANIFEST_FILE).expect("create manifest");
+    file.write_at(0, &encoded).expect("write manifest");
+    file.sync().expect("sync manifest");
+    drop(file);
+    dir.sync().expect("sync dir");
+
+    let mut archive = Archive::open(dir, cfg).expect("open at u64::MAX gen");
+    assert_eq!(
+        archive
+            .append(Lsn(1), Timestamp(10), b"staged")
+            .expect("stage record 1"),
+        0
+    );
+    assert_eq!(archive.open_record_count(), 1);
+    assert!(matches!(
+        archive.flush_segment(),
+        Err(ArchiveError::Config(_))
+    ));
+    // Open segment remains intact and archive is not latched stopped.
+    assert_eq!(archive.open_record_count(), 1);
+    assert_eq!(archive.expected_next_lsn(), Some(Lsn(2)));
+    assert!(!archive.is_stopped());
+}
+
+#[test]
+fn unknown_head_gap_rejects_zero_sentinel_and_blocks_append_until_filled() {
+    let disk = SimDisk::new(63, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        2,
+        7,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut peer = Archive::open(disk.dir("peer"), cfg).expect("open peer");
+    for i in 1..=6u64 {
+        peer.append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append peer");
+    }
+    let seg1 = peer.read_segment_bytes(Lsn(1)).expect("seg1");
+    let seg1_digest = peer.manifest().segments[0].digest;
+
+    let dir = disk.dir("member");
+    let mut member = Archive::open(Arc::clone(&dir), cfg).expect("open member");
+
+    // Passing Some(GENESIS_DIGEST) explicitly is rejected.
+    assert!(matches!(
+        member.record_gap_with_head(Lsn(1), Lsn(3), Some(GENESIS_DIGEST)),
+        Err(ArchiveError::Config(_))
+    ));
+    assert!(member.manifest().gaps.is_empty());
+    assert!(!member.is_stopped());
+
+    // Trailing unknown-head gap refuses append without creating a .part file.
+    member.record_gap(Lsn(1), Lsn(3)).expect("record gap");
+    assert!(matches!(
+        member.append(Lsn(4), Timestamp(104), &[4u8; 10]),
+        Err(ArchiveError::Config(_))
+    ));
+    assert!(!dir.exists(&part_file_name(Lsn(4))).expect("no part"));
+    assert!(!member.is_stopped());
+
+    // Backfilling the trailing gap restores chain head and unblocks append.
+    member
+        .install_repaired_segment(&seg1, Some(seg1_digest))
+        .expect("backfill seg1");
+    for i in 4..=6u64 {
+        member
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append after backfill");
+    }
+    assert_eq!(
+        compare_heads(&member.head(), &peer.head()),
+        HeadComparison::Equal
+    );
+
+    // Trailing unknown-head gap after a closed segment also blocks append.
+    member
+        .record_gap(Lsn(7), Lsn(9))
+        .expect("record second unknown gap");
+    assert!(matches!(
+        member.append(Lsn(10), Timestamp(110), &[10u8; 10]),
+        Err(ArchiveError::Config(_))
+    ));
+    assert!(!member.is_stopped());
+}
+
+#[test]
+fn buffered_seq_reader_handles_many_records_crossing_64kib_boundaries() {
+    let disk = SimDisk::new(64, SimClock::new(0));
+    let dir = disk.dir("many");
+    let cfg = ArchiveConfig::new(
+        0,
+        1,
+        CutPolicy {
+            max_segment_bytes: 4 * 1024 * 1024,
+            max_segment_age_ns: 0,
+        },
+        8 * 1024 * 1024,
+    );
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open");
+    // 2,000 records * (20 + 67) = 174,000 B (> 2.6 * 64 KiB buffer, splitting
+    // record headers and payloads across multiple buffer refills).
+    let count = 2_000u64;
+    for i in 1..=count {
+        let mut payload = vec![(i.wrapping_mul(13) & 0xff) as u8; 67];
+        payload[..8].copy_from_slice(&i.to_le_bytes());
+        assert_eq!(
+            archive
+                .append(Lsn(i), Timestamp(1_000 + i), &payload)
+                .expect("append"),
+            0
+        );
+    }
+    let meta = archive
+        .flush_segment()
+        .expect("flush")
+        .expect("closed segment");
+    assert!(meta.byte_len > (STREAM_READ_BUF_LEN as u64) * 2);
+
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert!(rep.is_ok());
+    assert_eq!(rep.segments_checked, 1);
+    assert_eq!(rep.bytes_checked, meta.byte_len);
+
+    // Full restore and mid-segment restore (exercising skip_exact across refills).
+    let all = archive
+        .restore_records(Lsn(1), None::<&MemSecondCopy>)
+        .expect("restore all");
+    assert_eq!(all.len(), count as usize);
+    assert_eq!(all[0].position.lsn, Lsn(1));
+    assert_eq!(all[1999].position.lsn, Lsn(2_000));
+
+    let tail = archive
+        .restore_records(Lsn(1_500), None::<&MemSecondCopy>)
+        .expect("restore tail");
+    assert_eq!(tail.len(), 501);
+    for (idx, rec) in tail.iter().enumerate() {
+        let expected_lsn = 1_500 + idx as u64;
+        assert_eq!(rec.position.lsn, Lsn(expected_lsn));
+        assert_eq!(rec.timestamp, Timestamp(1_000 + expected_lsn));
+        assert_eq!(&rec.payload[..8], &expected_lsn.to_le_bytes());
+    }
 }

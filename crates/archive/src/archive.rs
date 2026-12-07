@@ -214,6 +214,13 @@ impl OpenSegment {
     }
 }
 
+struct PreparedClose {
+    trailer: [u8; SEGMENT_TRAILER_LEN],
+    meta: SegmentMeta,
+    next_manifest: Manifest,
+    encoded_manifest: Vec<u8>,
+}
+
 /// Fail-stop, hash-chained immutable archive for one partition stored in a
 /// [`zr_io::Dir`].
 ///
@@ -234,23 +241,17 @@ pub struct Archive {
 impl Archive {
     /// Opens an existing archive directory or initializes a new empty manifest.
     ///
-    /// Leftover `*.part` and `manifest.tmp` files are removed on open. When a
-    /// valid `manifest.zrm` is present, any unreferenced `seg-*.zra` file left
-    /// behind by an interrupted close or local eviction is also removed, and
-    /// the directory is synced. If `manifest.zrm` is missing while any
-    /// `seg-*.zra` file exists, opening fails with [`ArchiveError::Corrupt`].
+    /// Validation runs strictly before any file deletion: if `manifest.zrm` is
+    /// corrupt or mismatches `config`, or if `manifest.zrm` is absent while any
+    /// `seg-*.zra` file exists, opening returns an error without removing
+    /// `manifest.tmp` or `*.part`. Once validated, leftover `*.part`,
+    /// `manifest.tmp`, and (when `manifest.zrm` exists) any unreferenced
+    /// `seg-*.zra` left by an interrupted close or local eviction are removed
+    /// and the directory is synced.
     pub fn open(dir: Arc<dyn Dir>, config: ArchiveConfig) -> Result<Self, ArchiveError> {
         config.validate()?;
         let mut entries = dir.list().map_err(ArchiveError::from_io)?;
         entries.sort();
-
-        let mut removed_any = false;
-        for name in &entries {
-            if name == MANIFEST_TMP || name.ends_with(PART_EXT) {
-                dir.remove(name).map_err(ArchiveError::from_io)?;
-                removed_any = true;
-            }
-        }
 
         let manifest = if dir.exists(MANIFEST_FILE).map_err(ArchiveError::from_io)? {
             let file = dir.open(MANIFEST_FILE).map_err(ArchiveError::from_io)?;
@@ -276,6 +277,8 @@ impl Archive {
                 )));
             }
 
+            let mut removed_any =
+                remove_temp_entries(dir.as_ref(), &entries).map_err(ArchiveError::from_io)?;
             for name in &entries {
                 if let Some(first_lsn) = parse_segment_file_name(name) {
                     let keep = manifest
@@ -304,6 +307,7 @@ impl Archive {
             }
             let manifest = Manifest::empty(config.partition, config.incarnation, config.cut_policy);
             let encoded = encode_manifest(&manifest)?;
+            remove_temp_entries(dir.as_ref(), &entries).map_err(ArchiveError::from_io)?;
             persist_manifest_raw(dir.as_ref(), &encoded).map_err(ArchiveError::from_io)?;
             manifest
         };
@@ -352,6 +356,11 @@ impl Archive {
                 found: lsn,
             });
         }
+        if self.open.is_none() && self.manifest.has_trailing_unknown_gap() {
+            return Err(ArchiveError::Config(
+                "cannot append after a trailing gap with unknown end_digest; use record_gap_with_head or backfill the trailing gap first".into(),
+            ));
+        }
 
         let rec_bytes = (RECORD_HEADER_LEN as u64) + u64::from(payload_len_u32);
         let policy = self.manifest.cut_policy;
@@ -396,9 +405,12 @@ impl Archive {
         }
 
         let mut closed = 0usize;
-        if close_before && let Some(prev_open) = self.open.take() {
-            self.finish_open_segment(prev_open)?;
-            closed += 1;
+        if close_before && let Some(prev_ref) = self.open.as_ref() {
+            let prepared = self.prepare_close_segment(prev_ref)?;
+            if let Some(prev_open) = self.open.take() {
+                self.commit_open_segment(prev_open, prepared)?;
+                closed += 1;
+            }
         }
 
         let mut open = match self.open.take() {
@@ -427,7 +439,14 @@ impl Archive {
         open.record_count += 1;
 
         if close_after {
-            self.finish_open_segment(open)?;
+            let prepared = match self.prepare_close_segment(&open) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    self.open = Some(open);
+                    return Err(err);
+                }
+            };
+            self.commit_open_segment(open, prepared)?;
             closed += 1;
         } else {
             self.open = Some(open);
@@ -439,15 +458,23 @@ impl Archive {
     /// Durably closes the currently open staging segment (if non-empty) and
     /// commits it to `manifest.zrm`.
     ///
+    /// Manifest capacity, generation overflow, and encoding are validated
+    /// before consuming the open staging segment, so a pre-I/O error leaves
+    /// the open segment intact.
+    ///
     /// Note: forcing an early flush outside the deterministic [`CutPolicy`]
     /// produces a segment boundary that replicas will match only if flushed at
     /// the exact same [`Lsn`].
     pub fn flush_segment(&mut self) -> Result<Option<SegmentMeta>, ArchiveError> {
         self.check_stopped()?;
+        let Some(open_ref) = self.open.as_ref() else {
+            return Ok(None);
+        };
+        let prepared = self.prepare_close_segment(open_ref)?;
         let Some(open) = self.open.take() else {
             return Ok(None);
         };
-        let meta = self.finish_open_segment(open)?;
+        let meta = self.commit_open_segment(open, prepared)?;
         Ok(Some(meta))
     }
 
@@ -482,26 +509,26 @@ impl Archive {
 
         remote.put(&key, &bytes)?;
         let readback = remote.get(&key)?;
-        if readback.len() as u64 != meta.byte_len {
-            return Err(ArchiveError::Corrupt(format!(
-                "second copy read-back length {} != expected {} for segment at LSN {first_lsn}",
-                readback.len(),
-                meta.byte_len
-            )));
-        }
-        let rb_verified = verify_segment_bytes(
-            &readback,
-            Some(self.manifest.partition),
-            Some(self.manifest.incarnation),
-        )?;
-        if rb_verified.trailer.digest != meta.digest {
-            return Err(ArchiveError::DigestMismatch {
-                first_lsn,
-                expected: meta.digest,
-                actual: rb_verified.trailer.digest,
-            });
-        }
-        if !meta.matches_verified(&rb_verified) || readback != bytes {
+        if readback != bytes {
+            if readback.len() as u64 != meta.byte_len {
+                return Err(ArchiveError::Corrupt(format!(
+                    "second copy read-back length {} != expected {} for segment at LSN {first_lsn}",
+                    readback.len(),
+                    meta.byte_len
+                )));
+            }
+            let rb_verified = verify_segment_bytes(
+                &readback,
+                Some(self.manifest.partition),
+                Some(self.manifest.incarnation),
+            )?;
+            if rb_verified.trailer.digest != meta.digest {
+                return Err(ArchiveError::DigestMismatch {
+                    first_lsn,
+                    expected: meta.digest,
+                    actual: rb_verified.trailer.digest,
+                });
+            }
             return Err(ArchiveError::Corrupt(format!(
                 "second copy read-back content mismatch for segment at LSN {first_lsn}"
             )));
@@ -571,9 +598,11 @@ impl Archive {
     /// Records a skipped inclusive [`Lsn`] range `[first_lsn, last_lsn]` with
     /// unknown ending digest (`[0u8; 32]`).
     ///
-    /// Prefer [`record_gap_with_head`](Self::record_gap_with_head) whenever new
-    /// segments will be appended before the gap is repaired, so subsequent
-    /// segments chain directly to the peer's exact SHA-256 digest.
+    /// Calling [`append`](Self::append) while the trailing manifest entry is a
+    /// gap with an unknown ending digest is rejected with
+    /// [`ArchiveError::Config`] so new segments cannot sever chain continuity;
+    /// use [`record_gap_with_head`](Self::record_gap_with_head) or backfill the
+    /// trailing gap first.
     pub fn record_gap(&mut self, first_lsn: Lsn, last_lsn: Lsn) -> Result<(), ArchiveError> {
         self.record_gap_with_head(first_lsn, last_lsn, None)
     }
@@ -582,9 +611,10 @@ impl Archive {
     /// example, records before an installed peer checkpoint) with an optional
     /// expected SHA-256 digest of the segment ending at `last_lsn`.
     ///
-    /// While any gap span remains unfilled, [`is_whole`](Self::is_whole)
-    /// returns `false`. Note that `GENESIS_DIGEST` (`[0u8; 32]`) represents an
-    /// unknown ending digest on disk.
+    /// Passing `Some(GENESIS_DIGEST)` is rejected with
+    /// [`ArchiveError::Config`] because `[0u8; 32]` is reserved on disk for an
+    /// unknown ending digest; pass `None` instead. While any gap span remains
+    /// unfilled, [`is_whole`](Self::is_whole) returns `false`.
     pub fn record_gap_with_head(
         &mut self,
         first_lsn: Lsn,
@@ -595,6 +625,11 @@ impl Archive {
         if self.open.is_some() {
             return Err(ArchiveError::Config(
                 "flush open staging segment before recording a gap".into(),
+            ));
+        }
+        if end_digest == Some(GENESIS_DIGEST) {
+            return Err(ArchiveError::Config(
+                "end_digest cannot be the zero sentinel digest; pass None when unknown".into(),
             ));
         }
         if first_lsn == Lsn::ZERO || last_lsn < first_lsn {
@@ -641,11 +676,16 @@ impl Archive {
     ///    corrupted/missing local file or re-hydrating an evicted segment while
     ///    preserving `verified_remote`), or
     /// 2. Fall wholly inside a single recorded [`GapSpan`], linking cleanly to
-    ///    any adjacent segment or recorded `end_digest`. Filling strictly in
-    ///    the middle of a gap (touching neither edge) requires `expected_digest`
-    ///    to be `Some`. When a left remainder gap is created, its `end_digest`
-    ///    is pinned to the installed segment's `prev_digest` so reverse-order
-    ///    backfill is cryptographically authenticated back to genesis.
+    ///    any adjacent segment or recorded `end_digest`. Every gap repair must
+    ///    be cryptographically authenticated either by an explicit
+    ///    `expected_digest: Some(...)` or by ending at a cryptographically
+    ///    anchored right edge (`gap.end_digest != GENESIS_DIGEST`, or an
+    ///    immediately following closed or open segment with non-zero
+    ///    `prev_digest`). Forward left-edge splits, middle splits, and repairs
+    ///    into unanchored gaps require `expected_digest: Some(...)`. When a
+    ///    left remainder gap is created, its `end_digest` is pinned to the
+    ///    installed segment's `prev_digest` so reverse-order backfill is
+    ///    cryptographically authenticated back to genesis.
     ///
     /// Invalid or mismatched candidates are rejected with zero on-disk mutation
     /// and without latching the archive stopped.
@@ -732,9 +772,19 @@ impl Archive {
 
                 let touches_left = first_lsn == gap.first_lsn;
                 let touches_right = last_lsn == gap.last_lsn;
-                if !touches_left && !touches_right && expected_digest.is_none() {
+                let has_succ_anchor = insert_idx < self.manifest.segments.len()
+                    && last_lsn.0.checked_add(1)
+                        == Some(self.manifest.segments[insert_idx].first_lsn.0)
+                    && self.manifest.segments[insert_idx].prev_digest != GENESIS_DIGEST;
+                let has_open_anchor = self.open.as_ref().is_some_and(|open| {
+                    last_lsn.0.checked_add(1) == Some(open.first_lsn.0)
+                        && open.prev_digest != GENESIS_DIGEST
+                });
+                let right_anchored =
+                    gap.end_digest != GENESIS_DIGEST || has_succ_anchor || has_open_anchor;
+                if expected_digest.is_none() && !(touches_right && right_anchored) {
                     return Err(ArchiveError::RepairRejected(
-                        "middle gap repair requires an expected digest".into(),
+                        "gap repair requires expected_digest or a cryptographically anchored right edge".into(),
                     ));
                 }
 
@@ -819,7 +869,15 @@ impl Archive {
                     });
                 }
 
-                if self.manifest.segments.len() + 1 > MAX_MANIFEST_SEGMENTS {
+                let reserved_open = usize::from(self.open.is_some());
+                if self
+                    .manifest
+                    .segments
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(reserved_open)
+                    > MAX_MANIFEST_SEGMENTS
+                {
                     return Err(ArchiveError::Config(format!(
                         "manifest segment limit {MAX_MANIFEST_SEGMENTS} reached"
                     )));
@@ -1118,7 +1176,7 @@ impl Archive {
                         meta.first_lsn
                     )));
                 }
-                stream_verified_file_records(file.as_ref(), &verified, start, &mut visit)?
+                stream_verified_file_records(file.as_ref(), &verified, start, &mut buf, &mut visit)?
             } else if meta.verified_remote {
                 let store = remote.ok_or_else(|| {
                     ArchiveError::SecondCopy(format!(
@@ -1342,15 +1400,27 @@ impl Archive {
         })
     }
 
-    fn finish_open_segment(&mut self, mut open: OpenSegment) -> Result<SegmentMeta, ArchiveError> {
+    fn prepare_close_segment(&self, open: &OpenSegment) -> Result<PreparedClose, ArchiveError> {
+        if self.manifest.segments.len().saturating_add(1) > MAX_MANIFEST_SEGMENTS {
+            return Err(ArchiveError::Config(format!(
+                "manifest segment limit {MAX_MANIFEST_SEGMENTS} reached"
+            )));
+        }
+        let next_gen = self
+            .manifest
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
+
         let prefix = encode_trailer_prefix(
             open.record_count,
             open.last_lsn,
             open.first_timestamp,
             open.last_timestamp,
         );
-        open.hasher.update(prefix);
-        let digest: Digest = open.hasher.finalize().into();
+        let mut hasher = open.hasher.clone();
+        hasher.update(prefix);
+        let digest: Digest = hasher.finalize().into();
 
         let mut trailer = [0u8; SEGMENT_TRAILER_LEN];
         trailer[..36].copy_from_slice(&prefix);
@@ -1370,15 +1440,25 @@ impl Archive {
             verified_remote: false,
         };
 
-        let mut next = self.manifest.clone();
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
-        next.segments.push(meta);
-        let encoded_manifest = encode_manifest(&next)?;
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.generation = next_gen;
+        next_manifest.segments.push(meta);
+        let encoded_manifest = encode_manifest(&next_manifest)?;
 
-        if let Err(err) = open.file.write_at(open.write_offset, &trailer) {
+        Ok(PreparedClose {
+            trailer,
+            meta,
+            next_manifest,
+            encoded_manifest,
+        })
+    }
+
+    fn commit_open_segment(
+        &mut self,
+        mut open: OpenSegment,
+        prepared: PreparedClose,
+    ) -> Result<SegmentMeta, ArchiveError> {
+        if let Err(err) = open.file.write_at(open.write_offset, &prepared.trailer) {
             return Err(self.latch_io("write segment trailer", err));
         }
         if let Err(err) = open.file.sync() {
@@ -1386,8 +1466,8 @@ impl Archive {
         }
         drop(open.file);
 
-        let part_name = part_file_name(meta.first_lsn);
-        let seg_name = segment_file_name(meta.first_lsn);
+        let part_name = part_file_name(prepared.meta.first_lsn);
+        let seg_name = segment_file_name(prepared.meta.first_lsn);
         if let Err(err) = self.dir.rename(&part_name, &seg_name) {
             return Err(self.latch_io("rename segment file", err));
         }
@@ -1395,10 +1475,10 @@ impl Archive {
             return Err(self.latch_io("sync directory after segment rename", err));
         }
 
-        self.write_manifest_bytes(&encoded_manifest)?;
-        self.manifest = next;
-        self.local_bytes = self.local_bytes.saturating_add(meta.byte_len);
-        Ok(meta)
+        self.write_manifest_bytes(&prepared.encoded_manifest)?;
+        self.manifest = prepared.next_manifest;
+        self.local_bytes = self.local_bytes.saturating_add(prepared.meta.byte_len);
+        Ok(prepared.meta)
     }
 
     fn write_manifest_bytes(&mut self, bytes: &[u8]) -> Result<(), ArchiveError> {
@@ -1429,6 +1509,17 @@ impl Archive {
         }
         Ok(bytes)
     }
+}
+
+fn remove_temp_entries(dir: &dyn Dir, entries: &[String]) -> io::Result<bool> {
+    let mut removed_any = false;
+    for name in entries {
+        if name == MANIFEST_TMP || name.ends_with(PART_EXT) {
+            dir.remove(name)?;
+            removed_any = true;
+        }
+    }
+    Ok(removed_any)
 }
 
 fn persist_manifest_raw(dir: &dyn Dir, bytes: &[u8]) -> io::Result<()> {
