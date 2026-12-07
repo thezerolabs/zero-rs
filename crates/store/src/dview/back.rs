@@ -161,13 +161,10 @@ impl LogAnchor {
     /// `position`.
     #[inline]
     pub fn contains(&self, position: Lsn) -> bool {
-        self.count > 0
-            && position >= self.first
-            && self
-                .first
-                .0
-                .checked_add(u64::from(self.count))
-                .is_some_and(|end| position.0 < end)
+        position
+            .0
+            .checked_sub(self.first.0)
+            .is_some_and(|delta| delta < u64::from(self.count))
     }
 }
 
@@ -352,8 +349,11 @@ pub(crate) trait Back: Send {
     /// syncs it, and says where the set stands. `anchor` is the log's batch
     /// at that position, where the caller has it. A backup that fails
     /// leaves the back as it was, and nothing of what it wrote in `to`
-    /// reads as a backup: what `to` held before is as it was. A backup into
-    /// a `to` that holds one replaces it once it is whole.
+    /// reads as a backup: what `to` held before is as it was. Retrying into
+    /// a `to` that holds a partial/failed attempt overwrites it once whole;
+    /// manifest-backed stores refuse to overwrite an already-complete backup
+    /// of a different generation so an interrupted copy cannot clobber the
+    /// prior backup's `BACKUP` record.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError>;
 
     /// Links a consistent set of the back's durable files into

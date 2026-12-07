@@ -17,13 +17,16 @@ use super::backup::{
 use super::check::{self, CheckReport, LogPositionConfirmation};
 use super::config::DiskViewConfig;
 use super::journal::{self, AppendError, Journal, JournalSettings};
-use super::manifest::{MAX_LEVELS, parse_manifest_name};
+use super::manifest::{MANIFEST_TMP, MAX_LEVELS, is_zero_manifest_name, parse_manifest_name};
 use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::pace::Pacer;
 use super::reader::{Reader, Shared, State};
 use super::restore::{self, LogOracle, RestoreReport};
-use super::runs::{RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings};
+use super::run::{parse_run_name, parse_run_tmp_name};
+use super::runs::{
+    RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings, is_zero_run_name,
+};
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
 
@@ -806,6 +809,7 @@ impl DiskViewStore {
         replica: u64,
         anchor: Option<LogAnchor>,
     ) -> Result<BackupResult, StoreError> {
+        self.shared.health.refuse()?;
         let cp = self.shared.checkpoint();
         if let Some(a) = anchor
             && !a.contains(cp)
@@ -833,12 +837,17 @@ impl DiskViewStore {
     /// Flushes both tables and waits until the backend's durable position
     /// equals the view's checkpoint `P`, then copies all runs, a `BACKUP`
     /// record carrying `replica` and `anchor`, and the manifest into `to`.
+    ///
+    /// Refuses with `StoreError::Invalid` without mutating `to` if `to` already
+    /// holds a complete backup of a different generation (or different manifest
+    /// checksums).
     pub fn backup_copy(
         &mut self,
         to: &dyn Dir,
         replica: u64,
         anchor: Option<LogAnchor>,
     ) -> Result<BackupResult, StoreError> {
+        self.shared.health.refuse()?;
         let cp = self.shared.checkpoint();
         if let Some(a) = anchor
             && !a.contains(cp)
@@ -932,9 +941,16 @@ impl DiskViewStore {
         if let Some(text) = mark::text_at(&*dir, &view_name(config))? {
             return Err(StoreError::Corrupt(text));
         }
-        let has_files = !dir.list()?.is_empty();
+        let has_view_file = dir.list()?.iter().any(|name| {
+            name == MANIFEST_TMP
+                || is_zero_manifest_name(name)
+                || parse_manifest_name(name).is_some()
+                || is_zero_run_name(name)
+                || parse_run_name(name).is_some()
+                || parse_run_tmp_name(name).is_some()
+        });
         let has_journal = dir.open_subdir("journal")?.is_some();
-        if !has_files && !has_journal {
+        if !has_view_file && !has_journal {
             return Err(StoreError::Invalid(
                 "directory holds no disk-backed view to back up".into(),
             ));

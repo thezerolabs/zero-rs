@@ -223,6 +223,49 @@ pub(crate) fn check_settings_with_unit(
     Ok(())
 }
 
+/// Compact tail fingerprint recorded by a clean offline journal check and
+/// re-verified before clearing a damage mark so commits appended or segments
+/// altered after the check invalidate the proof with O(1) reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JournalTailFingerprint {
+    /// Whether the `journal/` subdirectory existed during the check.
+    pub has_dir: bool,
+    /// Number of `.jseg` files observed.
+    pub segment_count: u64,
+    /// Highest `.jseg` sequence number observed (`0` if none).
+    pub max_segment: u64,
+    /// Chained CRC-32C over sorted `(seq, len)` pairs of all `.jseg` files.
+    pub segments_crc: u32,
+    /// Unit size used to hash the tail unit (`0` if no headed segment).
+    pub unit_bytes: u32,
+    /// Highest headed/non-zero segment number (`0` if none).
+    pub tail_segment: u64,
+    /// Highest non-zero unit index inside `tail_segment` (`0` if only header).
+    pub tail_unit: u32,
+    /// CRC-32C of `tail_unit` inside `tail_segment` (`0` if `tail_segment == 0`).
+    pub tail_crc: u32,
+    /// Chained CRC-32C over unit `0` (and unit `1` if present) of every segment
+    /// strictly after `tail_segment` (pre-headed or pre-prepared spare segments).
+    pub trailing_crc: u32,
+}
+
+fn fold_segment_entry(acc: u32, seq: u64, len: u64) -> u32 {
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&acc.to_le_bytes());
+    buf[4..12].copy_from_slice(&seq.to_le_bytes());
+    buf[12..20].copy_from_slice(&len.to_le_bytes());
+    crc32c(&buf)
+}
+
+fn fold_u32(acc: u32, seq: u64, unit_idx: u32, unit_crc: u32) -> u32 {
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&acc.to_le_bytes());
+    buf[4..12].copy_from_slice(&seq.to_le_bytes());
+    buf[12..16].copy_from_slice(&unit_idx.to_le_bytes());
+    buf[16..20].copy_from_slice(&unit_crc.to_le_bytes());
+    crc32c(&buf)
+}
+
 /// Counts accumulated while verifying the view's journal read-only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct JournalCheckCounts {
@@ -236,6 +279,8 @@ pub(crate) struct JournalCheckCounts {
     pub last_seq: u64,
     /// Highest valid checkpoint observed across manifest and replayed records.
     pub last_checkpoint: Lsn,
+    /// Tail fingerprint populated when `check_journal` finishes clean in `Strict` mode.
+    pub fingerprint: JournalTailFingerprint,
 }
 
 /// Tail handling policy for [`check_journal`].
@@ -304,6 +349,10 @@ pub(crate) fn check_journal(
                 "journal directory is missing while manifest covers journal records",
             ));
         }
+        counts.fingerprint = JournalTailFingerprint {
+            has_dir: false,
+            ..JournalTailFingerprint::default()
+        };
         return Ok(());
     };
     let mut numbers: Vec<u64> = dir
@@ -319,6 +368,10 @@ pub(crate) fn check_journal(
                 "journal has no segments while manifest covers journal records",
             ));
         }
+        counts.fingerprint = JournalTailFingerprint {
+            has_dir: true,
+            ..JournalTailFingerprint::default()
+        };
         return Ok(());
     }
     let layout = layout_for(params.unit_bytes, LogSecret::new(params.secret))?;
@@ -335,10 +388,29 @@ pub(crate) fn check_journal(
     };
     let mut frame = Vec::new();
     let mut head = zeroed(unit)?;
+    let mut tail_unit_buf = Vec::new();
     let mut holding = 0u64;
     let mut last_seg = 0u64;
+    let mut stopped_at_durable = false;
+    let mut fp = JournalTailFingerprint {
+        has_dir: true,
+        segment_count: numbers.len() as u64,
+        max_segment: *numbers.last().unwrap_or(&0),
+        unit_bytes: unit as u32,
+        ..JournalTailFingerprint::default()
+    };
 
     for seq in numbers {
+        if stopped_at_durable {
+            break;
+        }
+        if let JournalCheckMode::Online { durable_seq } = params.mode
+            && walk.top() >= durable_seq
+            && (holding > 0 || (params.after == 0 && counts.segments_read > 0))
+        {
+            stopped_at_durable = true;
+            break;
+        }
         last_seg = seq;
         let file = match dir.open(&segment_name(seq)) {
             Ok(f) => f,
@@ -354,6 +426,7 @@ pub(crate) fn check_journal(
                 "journal segment exceeds maximum allowed size",
             ));
         }
+        fp.segments_crc = fold_segment_entry(fp.segments_crc, seq, len);
         let mut window = Window {
             file: &*file,
             len,
@@ -362,8 +435,10 @@ pub(crate) fn check_journal(
             bytes_read: 0,
         };
         let mut nonzero_bad_head = false;
+        let mut head_crc = 0u32;
         if len >= unit_u64 {
             window.read(0, &mut head)?;
+            head_crc = crc32c(&head);
             if ReplicaSegment::foreign(&head, layout) {
                 counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
                 return Err(JournalCheckError::Damage(
@@ -421,7 +496,16 @@ pub(crate) fn check_journal(
         } else if len > 0 {
             let short = len as usize;
             window.read(0, &mut head[..short])?;
+            head_crc = crc32c(&head[..short]);
             if head[..short].iter().any(|&b| b != 0) {
+                if matches!(
+                    params.mode,
+                    JournalCheckMode::Online { durable_seq } if walk.top() >= durable_seq
+                ) {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    stopped_at_durable = true;
+                    break;
+                }
                 counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
                 return Err(JournalCheckError::Damage(
                     damage_at(seq, 0, 0, 0),
@@ -437,6 +521,18 @@ pub(crate) fn check_journal(
             window.read(offset, out)
         })?;
         if scanned.header.is_none() {
+            if matches!(
+                params.mode,
+                JournalCheckMode::Online { durable_seq } if walk.top() >= durable_seq
+            ) {
+                counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                counts.segments_read = counts.segments_read.saturating_add(1);
+                if holding > 0 || params.after == 0 {
+                    stopped_at_durable = true;
+                    break;
+                }
+                continue;
+            }
             let mut has_other = false;
             let mut top: Option<u64> = None;
             for item in &scanned.items {
@@ -447,18 +543,11 @@ pub(crate) fn check_journal(
                     ItemKind::Frame { header, .. } => top = top.max(Some(header.first.0)),
                 }
             }
-            let allow_online_head = matches!(
-                params.mode,
-                JournalCheckMode::Online { durable_seq } if walk.top() >= durable_seq
-            );
-            let bad = if nonzero_bad_head {
-                !allow_online_head || has_other || top.is_some()
-            } else {
-                match top {
+            let bad = nonzero_bad_head
+                || match top {
                     None => has_other,
                     Some(t) => t > params.after,
-                }
-            };
+                };
             counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
             if bad {
                 return Err(JournalCheckError::Damage(
@@ -466,12 +555,35 @@ pub(crate) fn check_journal(
                     "journal segment header is missing or corrupt",
                 ));
             }
+            if matches!(params.mode, JournalCheckMode::Strict) && len > 0 {
+                fp.trailing_crc = fold_u32(fp.trailing_crc, seq, 0, head_crc);
+                if len >= unit_u64.saturating_mul(2) {
+                    if tail_unit_buf.len() != unit {
+                        tail_unit_buf = zeroed(unit)?;
+                    }
+                    window.read(unit_u64, &mut tail_unit_buf)?;
+                    fp.trailing_crc = fold_u32(fp.trailing_crc, seq, 1, crc32c(&tail_unit_buf));
+                }
+            }
             counts.segments_read = counts.segments_read.saturating_add(1);
             continue;
         }
 
         let mut seg_holds = false;
+        let mut seg_last_nonzero: u32 = 0;
         for item in &scanned.items {
+            if let JournalCheckMode::Online { durable_seq } = params.mode {
+                let past_durable = match &item.kind {
+                    ItemKind::Zero => false,
+                    ItemKind::Other => walk.top() >= durable_seq,
+                    ItemKind::Mark(mark) => mark.through > durable_seq,
+                    ItemKind::Frame { header, .. } => header.first.0 > durable_seq,
+                };
+                if past_durable {
+                    stopped_at_durable = true;
+                    break;
+                }
+            }
             let (mut whole, mut found) = (true, 0);
             if let ItemKind::Frame { header, .. } = &item.kind {
                 let frame_len = (item.units as usize).checked_mul(unit).ok_or_else(|| {
@@ -531,10 +643,44 @@ pub(crate) fn check_journal(
             }
             if !matches!(item.kind, ItemKind::Zero) {
                 seg_holds = true;
+                let end_unit = item.at.saturating_add(item.units.saturating_sub(1));
+                seg_last_nonzero = seg_last_nonzero.max(end_unit);
+            }
+            if let JournalCheckMode::Online { durable_seq } = params.mode
+                && walk.top() >= durable_seq
+                && (seg_holds || holding > 0 || params.after == 0)
+            {
+                stopped_at_durable = true;
+                break;
             }
         }
         if frame.capacity() > KEEP_BUFFER {
             frame = Vec::new();
+        }
+        if matches!(params.mode, JournalCheckMode::Strict) {
+            if seg_holds || fp.tail_segment == 0 {
+                fp.tail_segment = seq;
+                fp.tail_unit = seg_last_nonzero;
+                fp.trailing_crc = 0;
+                if seg_last_nonzero == 0 {
+                    fp.tail_crc = head_crc;
+                } else {
+                    if tail_unit_buf.len() != unit {
+                        tail_unit_buf = zeroed(unit)?;
+                    }
+                    window.read(u64::from(seg_last_nonzero) * unit_u64, &mut tail_unit_buf)?;
+                    fp.tail_crc = crc32c(&tail_unit_buf);
+                }
+            } else {
+                fp.trailing_crc = fold_u32(fp.trailing_crc, seq, 0, head_crc);
+                if len >= unit_u64.saturating_mul(2) {
+                    if tail_unit_buf.len() != unit {
+                        tail_unit_buf = zeroed(unit)?;
+                    }
+                    window.read(unit_u64, &mut tail_unit_buf)?;
+                    fp.trailing_crc = fold_u32(fp.trailing_crc, seq, 1, crc32c(&tail_unit_buf));
+                }
+            }
         }
         if seg_holds {
             holding = holding.saturating_add(1);
@@ -544,7 +690,7 @@ pub(crate) fn check_journal(
         counts.last_seq = walk.top();
     }
 
-    if holding == 0 && params.after > 0 {
+    if holding == 0 && params.after > 0 && !stopped_at_durable {
         return Err(JournalCheckError::Damage(
             damage_at(0, 0, 0, 0),
             "journal holds no records while manifest covers journal records",
@@ -558,6 +704,7 @@ pub(crate) fn check_journal(
                     "journal tail contains a corrupt or torn record",
                 ));
             }
+            counts.fingerprint = fp;
         }
         JournalCheckMode::Online { durable_seq } => {
             if walk.top() < durable_seq {
@@ -572,8 +719,88 @@ pub(crate) fn check_journal(
     Ok(())
 }
 
-/// Scans `view/journal/` headers best-effort and returns the highest journal
-/// epoch recorded in any readable segment header, or `0` if none exist.
+/// Re-verifies in bounded reads that `view/journal/` still matches `fp`
+/// recorded during an offline full check (same segment set and lengths,
+/// unchanged last non-zero unit, next unit still all zero, and unchanged
+/// leading units of any trailing pre-headed or spare segments).
+pub(crate) fn matches_tail_fingerprint(
+    view: &dyn Dir,
+    fp: &JournalTailFingerprint,
+) -> Result<bool, StoreError> {
+    let Some(dir) = view.open_subdir(JOURNAL_DIR)? else {
+        return Ok(!fp.has_dir);
+    };
+    if !fp.has_dir {
+        return Ok(false);
+    }
+    let mut numbers: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|name| parse_segment_name(name.as_str()))
+        .collect();
+    numbers.sort_unstable();
+    if numbers.len() as u64 != fp.segment_count {
+        return Ok(false);
+    }
+    if numbers.last().copied().unwrap_or(0) != fp.max_segment {
+        return Ok(false);
+    }
+    let unit = fp.unit_bytes as usize;
+    let unit_u64 = u64::from(fp.unit_bytes);
+    let mut buf = Vec::new();
+    let mut acc = 0u32;
+    let mut trailing = 0u32;
+    for &seq in &numbers {
+        let file = match dir.open(&segment_name(seq)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        let len = file.len()?;
+        acc = fold_segment_entry(acc, seq, len);
+        if unit > 0 && seq == fp.tail_segment && fp.tail_segment > 0 {
+            let off = u64::from(fp.tail_unit).saturating_mul(unit_u64);
+            if off.saturating_add(unit_u64) > len {
+                return Ok(false);
+            }
+            if buf.len() != unit {
+                buf = zeroed(unit)?;
+            }
+            if !read_full(&*file, off, &mut buf)? || crc32c(&buf) != fp.tail_crc {
+                return Ok(false);
+            }
+            let next_off = off.saturating_add(unit_u64);
+            if next_off.saturating_add(unit_u64) <= len
+                && (!read_full(&*file, next_off, &mut buf)? || buf.iter().any(|&b| b != 0))
+            {
+                return Ok(false);
+            }
+        } else if unit > 0 && seq > fp.tail_segment && len > 0 {
+            let take = len.min(unit_u64) as usize;
+            if buf.len() < take {
+                buf = zeroed(unit.max(take))?;
+            }
+            if !read_full(&*file, 0, &mut buf[..take])? {
+                return Ok(false);
+            }
+            trailing = fold_u32(trailing, seq, 0, crc32c(&buf[..take]));
+            if len >= unit_u64.saturating_mul(2) {
+                if buf.len() != unit {
+                    buf = zeroed(unit)?;
+                }
+                if !read_full(&*file, unit_u64, &mut buf)? {
+                    return Ok(false);
+                }
+                trailing = fold_u32(trailing, seq, 1, crc32c(&buf));
+            }
+        }
+    }
+    Ok(acc == fp.segments_crc && trailing == fp.trailing_crc)
+}
+
+/// Scans `view/journal/` headers and returns the highest journal epoch recorded
+/// in any readable segment header, or `0` if none exist. Propagates real I/O
+/// errors (other than `NotFound`).
 pub(crate) fn max_epoch_in_journal(view: &dyn Dir) -> Result<u64, StoreError> {
     let Some(dir) = view.open_subdir(JOURNAL_DIR)? else {
         return Ok(0);
@@ -584,12 +811,12 @@ pub(crate) fn max_epoch_in_journal(view: &dyn Dir) -> Result<u64, StoreError> {
         if parse_segment_name(&name).is_none() {
             continue;
         }
-        let Ok(file) = dir.open(&name) else {
-            continue;
+        let file = match dir.open(&name) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StoreError::Io(e)),
         };
-        let Ok(len) = file.len() else {
-            continue;
-        };
+        let len = file.len()?;
         if len == 0 {
             continue;
         }
@@ -597,7 +824,7 @@ pub(crate) fn max_epoch_in_journal(view: &dyn Dir) -> Result<u64, StoreError> {
         if buf.len() < take {
             buf = zeroed(take)?;
         }
-        if let Ok(true) = read_full(&*file, 0, &mut buf[..take])
+        if read_full(&*file, 0, &mut buf[..take])?
             && let Some((hdr, named_unit, _)) = ReplicaSegment::inspect(&buf[..take])
             && len >= u64::from(named_unit)
         {

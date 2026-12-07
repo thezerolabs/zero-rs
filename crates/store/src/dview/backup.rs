@@ -577,6 +577,68 @@ pub(crate) fn read_backup_index(dir: &dyn Dir) -> Result<Vec<u64>, StoreError> {
     decode_backup_index(&raw).map_err(|reason| StoreError::Corrupt(reason.into()))
 }
 
+/// Returns the highest generation recorded in `BACKUPS`, or `0` when absent or
+/// corrupt. Propagates real storage I/O errors directly.
+pub(crate) fn max_indexed_backup_gen_best_effort(dir: &dyn Dir) -> Result<u64, StoreError> {
+    match read_backup_index(dir) {
+        Ok(gens) => Ok(gens.into_iter().max().unwrap_or(0)),
+        Err(StoreError::Corrupt(_)) => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// Builds the bounded generation list `[prior..., new_gen]` capped at
+/// [`MAX_INDEXED_BACKUPS`], pruning older *incomplete* (manifest-less or
+/// missing subdirectory) entries before ever dropping a complete backup entry.
+fn prune_index_for_insert(
+    dir: &dyn Dir,
+    prior_gens: &[u64],
+    new_gen: u64,
+) -> Result<Vec<u64>, StoreError> {
+    let mut unique = BTreeSet::new();
+    for &g in prior_gens {
+        if g > 0 {
+            unique.insert(g);
+        }
+    }
+    unique.insert(new_gen);
+    if unique.len() <= MAX_INDEXED_BACKUPS {
+        return Ok(unique.into_iter().collect());
+    }
+    let mut complete = Vec::new();
+    let mut incomplete = Vec::new();
+    for g in unique {
+        if g == new_gen {
+            complete.push(g);
+            continue;
+        }
+        let has_manifest = match dir.open_subdir(&backup_dir_name(g)) {
+            Ok(Some(sub)) => sub.exists(&manifest_file_name(g))?,
+            Ok(None) => false,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => false,
+            Err(e) => return Err(StoreError::Io(e)),
+        };
+        if has_manifest {
+            complete.push(g);
+        } else {
+            incomplete.push(g);
+        }
+    }
+    if complete.len() >= MAX_INDEXED_BACKUPS {
+        let drop_n = complete.len() - MAX_INDEXED_BACKUPS;
+        complete.drain(..drop_n);
+        return Ok(complete);
+    }
+    let room_for_incomplete = MAX_INDEXED_BACKUPS - complete.len();
+    if incomplete.len() > room_for_incomplete {
+        let drop_n = incomplete.len() - room_for_incomplete;
+        incomplete.drain(..drop_n);
+    }
+    complete.extend(incomplete);
+    complete.sort_unstable();
+    Ok(complete)
+}
+
 /// Writes `BACKUPS` atomically via `BACKUPS.tmp`, sync, rename, and `dir.sync()`.
 fn write_backup_index(
     dir: &dyn Dir,
@@ -622,7 +684,7 @@ pub fn is_complete_backup(
     if !bk_dir.exists(&mname)? {
         return Ok(None);
     }
-    let manifest = match read_manifest(bk_dir, generation, FoundBy::Backup) {
+    let manifest = match read_manifest(bk_dir, generation, FoundBy::Check) {
         Ok(m) => m,
         Err(BackError::Store(e)) => return Err(e),
         Err(BackError::Damage(_)) => {
@@ -810,7 +872,7 @@ fn clear_backup_dir(bk_dir: &dyn Dir) -> io::Result<()> {
 
 fn run_backup_damage(entry: &ManifestRun, unit: u64) -> Damage {
     Damage {
-        found_by: FoundBy::Backup,
+        found_by: FoundBy::Check,
         file: entry.meta.header.run,
         unit,
         first: entry.meta.header.first_lsn,
@@ -820,10 +882,64 @@ fn run_backup_damage(entry: &ManifestRun, unit: u64) -> Damage {
     }
 }
 
+/// Checks whether `bk_dir` holds no stray temporary files left by an earlier
+/// interrupted attempt.
+fn has_stray_backup_temps(bk_dir: &dyn Dir) -> io::Result<bool> {
+    Ok(bk_dir.list()?.iter().any(|name| {
+        name == MANIFEST_TMP || name == BACKUP_RECORD_TMP || parse_run_tmp_name(name).is_some()
+    }))
+}
+
+/// Returns `Some(old_gen)` when `to` already holds an intact manifest (with all
+/// named runs present) that differs from `(gen_num, header_crc, body_crc)`.
+/// Corrupt or manifest-less partial targets return `Ok(None)` so retries over
+/// failed/stale targets continue to succeed.
+fn conflicting_complete_backup(
+    to: &dyn Dir,
+    gen_num: u64,
+    header_crc: u32,
+    body_crc: u32,
+) -> Result<Option<u64>, StoreError> {
+    let names = to.list()?;
+    let mut manifests: Vec<u64> = names
+        .iter()
+        .filter_map(|n| parse_manifest_name(n))
+        .collect();
+    if manifests.is_empty() {
+        return Ok(None);
+    }
+    manifests.sort_unstable();
+    let present_runs: BTreeSet<u64> = names.iter().filter_map(|n| parse_run_name(n)).collect();
+    for g in manifests.into_iter().rev() {
+        let existing = match read_manifest(to, g, FoundBy::Check) {
+            Ok(m) => m,
+            Err(BackError::Store(e)) => return Err(e),
+            Err(BackError::Damage(_)) => continue,
+        };
+        let all_runs = existing
+            .runs
+            .iter()
+            .all(|e| present_runs.contains(&e.meta.header.run));
+        if !all_runs {
+            continue;
+        }
+        let same_manifest = g == gen_num
+            && existing.header.header_crc == header_crc
+            && existing.header.body_crc == body_crc;
+        if !same_manifest {
+            return Ok(Some(g));
+        }
+    }
+    Ok(None)
+}
+
 /// Creates a hard-linked backup of `manifest` and its runs in
 /// `dir/backup-<generation>/` in strict crash-safe order:
 /// link runs -> sync -> write & sync `BACKUP` -> link manifest -> sync ->
 /// clear older backups -> shrink `BACKUPS`.
+///
+/// Recovers automatically if `BACKUPS` itself was corrupted by completing and
+/// syncing `backup-<generation>/` first and then atomically rewriting `BACKUPS`.
 pub(crate) fn link_backup(
     dir: &dyn Dir,
     manifest: &Manifest,
@@ -839,7 +955,7 @@ pub(crate) fn link_backup(
     // Pre-verify source manifest and every source run length before mutating anything.
     if !dir.exists(&mname)? {
         return Err(BackError::Damage(Damage {
-            found_by: FoundBy::Backup,
+            found_by: FoundBy::Check,
             file: gen_num,
             unit: 0,
             first: Lsn(0),
@@ -865,23 +981,45 @@ pub(crate) fn link_backup(
         }
     }
 
-    let prior_gens = read_backup_index(dir)?;
+    let (prior_gens, index_corrupt) = match read_backup_index(dir) {
+        Ok(gens) => (gens, false),
+        Err(StoreError::Corrupt(_)) => {
+            // Preserve any fallback candidate discovered from directory manifests
+            // and repair BACKUPS atomically once the new backup is durable.
+            let discovered: Vec<u64> = dir
+                .list()?
+                .iter()
+                .filter_map(|n| parse_manifest_name(n))
+                .filter(|&g| g != gen_num)
+                .collect();
+            (discovered, true)
+        }
+        Err(e) => return Err(BackError::Store(e)),
+    };
     let bk_name = backup_dir_name(gen_num);
     let bk_dir = dir.subdir(&bk_name)?;
     dir.sync()?;
 
-    if !prior_gens.contains(&gen_num) {
-        let mut combined = prior_gens.clone();
-        combined.push(gen_num);
+    if !index_corrupt && !prior_gens.contains(&gen_num) {
+        let combined = prune_index_for_insert(dir, &prior_gens, gen_num)?;
         write_backup_index(dir, &combined, unit_bytes)?;
     }
 
-    // Check whether a complete backup of this exact immutable generation already exists.
+    // Check whether a complete backup of this exact immutable generation already
+    // exists (verifying full decoded manifest CRCs, all run lengths, and zero
+    // stray temporary files).
     let mut already_complete = false;
     if bk_dir.exists(&mname)? {
-        let header_ok = read_manifest_header(&*bk_dir, gen_num)
-            .is_ok_and(|h| h.position == manifest.header.position);
-        let mut runs_ok = header_ok;
+        let manifest_ok = match read_manifest(&*bk_dir, gen_num, FoundBy::Check) {
+            Ok(existing) => {
+                existing.header.position == manifest.header.position
+                    && existing.header.header_crc == manifest.header.header_crc
+                    && existing.header.body_crc == manifest.header.body_crc
+            }
+            Err(BackError::Store(e)) => return Err(BackError::Store(e)),
+            Err(BackError::Damage(_)) => false,
+        };
+        let mut runs_ok = manifest_ok && !has_stray_backup_temps(&*bk_dir)?;
         if runs_ok {
             for entry in &manifest.runs {
                 let rname = run_file_name(entry.meta.header.run);
@@ -901,14 +1039,18 @@ pub(crate) fn link_backup(
             }
         }
         if runs_ok {
-            let current_rec = BackupRecord::read_from(&*bk_dir, Some(unit_bytes)).ok();
+            let current_rec = match BackupRecord::read_from(&*bk_dir, Some(unit_bytes)) {
+                Ok(r) => Some(r),
+                Err(StoreError::Corrupt(_)) => None,
+                Err(e) => return Err(BackError::Store(e)),
+            };
             if current_rec != Some(record) {
                 record.write_to(&*bk_dir, unit_bytes)?;
             }
             already_complete = true;
         } else {
-            // An incomplete manifest-bearing directory from external tampering;
-            // remove manifest first, sync, then rebuild cleanly below.
+            // Incomplete or mismatched manifest-bearing directory; remove
+            // manifest first, sync, then rebuild cleanly below.
             clear_backup_dir(&*bk_dir)?;
         }
     }
@@ -938,7 +1080,7 @@ pub(crate) fn link_backup(
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(BackError::Damage(Damage {
-                    found_by: FoundBy::Backup,
+                    found_by: FoundBy::Check,
                     file: gen_num,
                     unit: 0,
                     first: Lsn(0),
@@ -953,7 +1095,7 @@ pub(crate) fn link_backup(
     }
 
     // 4. Remove files of every older backup generation (manifest removed and
-    //    synced first), then shrink BACKUPS to `[gen_num]`.
+    //    synced first), then write/shrink BACKUPS to `[gen_num]`.
     let mut had_older = false;
     for old_gen in prior_gens {
         if old_gen == gen_num {
@@ -964,7 +1106,7 @@ pub(crate) fn link_backup(
             clear_backup_dir(&*old_dir)?;
         }
     }
-    if had_older {
+    if had_older || index_corrupt {
         write_backup_index(dir, &[gen_num], unit_bytes)?;
     }
 
@@ -1064,6 +1206,20 @@ pub(crate) fn copy_backup_dir(
     let record = BackupRecord::for_manifest(manifest, replica, anchor)?;
     let mut copy_manifest = manifest.clone();
     let encoded = copy_manifest.encode()?;
+    let gen_num = copy_manifest.header.generation;
+    if let Some(existing_gen) = conflicting_complete_backup(
+        to,
+        gen_num,
+        copy_manifest.header.header_crc,
+        copy_manifest.header.body_crc,
+    )? {
+        return Err(StoreError::Invalid(format!(
+            "target backup directory already holds a complete backup at generation {existing_gen}; \
+             copy generation {gen_num} into a fresh directory so the earlier backup's BACKUP \
+             record is not overwritten"
+        ))
+        .into());
+    }
     let unit_bytes = copy_manifest.header.unit_bytes as usize;
     let unit_u64 = u64::from(copy_manifest.header.unit_bytes);
     let mut buf = Vec::new();
@@ -1102,7 +1258,6 @@ pub(crate) fn copy_backup_dir(
         return Err(BackError::Store(StoreError::Io(e)));
     }
     drop(mf);
-    let gen_num = copy_manifest.header.generation;
     to.rename(MANIFEST_TMP, &manifest_file_name(gen_num))?;
     to.sync()?;
 
@@ -1186,22 +1341,46 @@ pub(crate) enum BackupTarget {
 type ReplySlot = Arc<(Mutex<Option<Result<BackupResult, StoreError>>>, Condvar)>;
 
 /// One queued online backup request waiting for the owner thread's `serve`.
+///
+/// Drops automatically wake any waiting [`BackupTicket`] with `BrokenPipe` if
+/// `serve` unwinds (for example inside the caller's `anchor_at` closure) before
+/// calling [`PendingBackup::complete`].
 pub(crate) struct PendingBackup {
     pub target: BackupTarget,
-    reply: ReplySlot,
+    reply: Option<ReplySlot>,
 }
 
 impl PendingBackup {
     /// Delivers `outcome` to the waiting [`BackupTicket`] and wakes it.
-    pub(crate) fn complete(self, outcome: Result<BackupResult, StoreError>) {
-        let mut guard = self
-            .reply
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(outcome);
-        drop(guard);
-        self.reply.1.notify_all();
+    pub(crate) fn complete(mut self, outcome: Result<BackupResult, StoreError>) {
+        if let Some(reply) = self.reply.take() {
+            let mut guard = reply
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(outcome);
+            drop(guard);
+            reply.1.notify_all();
+        }
+    }
+}
+
+impl Drop for PendingBackup {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let mut guard = reply
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the online backup was aborted before completing",
+                ))));
+            }
+            drop(guard);
+            reply.1.notify_all();
+        }
     }
 }
 
@@ -1250,7 +1429,7 @@ impl BackupMailbox {
         let reply: ReplySlot = Arc::new((Mutex::new(None), Condvar::new()));
         inner.request = Some(PendingBackup {
             target,
-            reply: Arc::clone(&reply),
+            reply: Some(Arc::clone(&reply)),
         });
         self.pending.store(true, Ordering::Release);
         Ok(BackupTicket {
@@ -1567,5 +1746,57 @@ mod tests {
         let mut bad_pad = raw;
         bad_pad[100] = 1;
         assert!(decode_backup_index(&bad_pad).is_err());
+    }
+
+    #[test]
+    fn log_anchor_contains_handles_u64_max_boundary_without_overflow() {
+        let single_max = LogAnchor {
+            first: Lsn(u64::MAX),
+            count: 1,
+            chain_hash: 1,
+        };
+        assert!(single_max.contains(Lsn(u64::MAX)));
+        assert!(!single_max.contains(Lsn(u64::MAX - 1)));
+
+        let pair_max = LogAnchor {
+            first: Lsn(u64::MAX - 1),
+            count: 2,
+            chain_hash: 2,
+        };
+        assert!(pair_max.contains(Lsn(u64::MAX - 1)));
+        assert!(pair_max.contains(Lsn(u64::MAX)));
+        assert!(!pair_max.contains(Lsn(u64::MAX - 2)));
+
+        let empty = LogAnchor {
+            first: Lsn(u64::MAX),
+            count: 0,
+            chain_hash: 0,
+        };
+        assert!(!empty.contains(Lsn(u64::MAX)));
+    }
+
+    #[test]
+    fn prune_index_drops_incomplete_generations_before_complete_backup() {
+        let disk = zr_io::SimDisk::new(77, zr_io::SimClock::new(0));
+        let root = disk.dir("view");
+        // Mark generation 1 as complete by placing MANIFEST-00000000000000000001 inside backup-1.
+        let bk1 = root.subdir(&backup_dir_name(1)).expect("subdir");
+        let mut mf = bk1.create(&manifest_file_name(1)).expect("create mf");
+        mf.write_at(0, &[0u8; 4096]).expect("write");
+        mf.sync().expect("sync");
+        drop(mf);
+        bk1.sync().expect("sync bk1");
+
+        // Generations 2..=64 are incomplete (no manifest file in subdir).
+        let prior: Vec<u64> = (1..=MAX_INDEXED_BACKUPS as u64).collect();
+        let next = MAX_INDEXED_BACKUPS as u64 + 1;
+        let kept = prune_index_for_insert(&*root, &prior, next).expect("prune");
+        assert_eq!(kept.len(), MAX_INDEXED_BACKUPS);
+        assert!(kept.contains(&1), "complete backup 1 must not be evicted");
+        assert!(kept.contains(&next), "new generation must be retained");
+        assert!(
+            !kept.contains(&2),
+            "oldest incomplete generation 2 should be pruned first"
+        );
     }
 }

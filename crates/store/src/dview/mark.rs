@@ -113,6 +113,12 @@ fn utc(at: Timestamp) -> String {
     )
 }
 
+/// Reserved `u32` flag value in `DAMAGE` (`12..16`) for a restore guard mark.
+const FLAG_RESTORE_GUARD: u32 = 1;
+
+/// Streaming chunk size for fingerprinting `DAMAGE` / `DAMAGE.tmp` (64 KiB).
+const MARK_FINGERPRINT_CHUNK: usize = 64 << 10;
+
 /// One finding of damage, as the mark holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Finding {
@@ -121,17 +127,25 @@ struct Finding {
     checkpoint: Lsn,
     /// When it was found.
     at: Timestamp,
+    /// `true` when written as a durable guard before mutating an unmarked view
+    /// during restore rather than on a concrete corruption finding.
+    restore_guard: bool,
 }
 
 impl Finding {
     /// The mark that holds this finding.
     fn encode(&self) -> Vec<u8> {
         let damage = &self.damage;
+        let flags = if self.restore_guard {
+            FLAG_RESTORE_GUARD
+        } else {
+            0
+        };
         let mut out = Vec::with_capacity(MARK_BYTES);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&code(damage.found_by).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&damage.file.to_le_bytes());
         out.extend_from_slice(&damage.unit.to_le_bytes());
         out.extend_from_slice(&damage.first.0.to_le_bytes());
@@ -156,6 +170,11 @@ impl Finding {
         {
             return None;
         }
+        let restore_guard = match le_u32(bytes, 12) {
+            0 => false,
+            FLAG_RESTORE_GUARD => true,
+            _ => return None,
+        };
         Some(Finding {
             damage: Damage {
                 found_by: found_by(le_u32(bytes, 8))?,
@@ -168,6 +187,7 @@ impl Finding {
             },
             checkpoint: Lsn(le_u64(bytes, 48)),
             at: Timestamp(le_u64(bytes, 56)),
+            restore_guard,
         })
     }
 
@@ -175,6 +195,14 @@ impl Finding {
     /// The positions the file holds and the two checksums are named where
     /// they are known.
     fn place(&self, view: &str) -> String {
+        if self.restore_guard {
+            return format!(
+                "{view} is damaged: a restore was interrupted before verification completed on \
+                 {}, with the view at position {}",
+                utc(self.at),
+                self.checkpoint,
+            );
+        }
         let damage = &self.damage;
         let place = match damage.found_by {
             FoundBy::Journal => format!(
@@ -301,12 +329,69 @@ pub(crate) fn has_mark(dir: &dyn Dir) -> io::Result<bool> {
     Ok(dir.exists(MARK_NAME)? || dir.exists(MARK_TMP)?)
 }
 
+/// Exact `(len, chained_crc32c)` digest of `DAMAGE` and `DAMAGE.tmp` bound into
+/// an offline whole-check proof so a check taken before or for a different mark
+/// cannot be replayed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MarkFingerprint {
+    pub damage: Option<(u64, u32)>,
+    pub damage_tmp: Option<(u64, u32)>,
+}
+
+impl MarkFingerprint {
+    pub(crate) fn is_marked(&self) -> bool {
+        self.damage.is_some() || self.damage_tmp.is_some()
+    }
+}
+
+fn fingerprint_one_mark(dir: &dyn Dir, name: &str) -> Result<Option<(u64, u32)>, StoreError> {
+    let file = match dir.open(name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    let len = file.len()?;
+    if len == 0 {
+        return Ok(Some((0, 0)));
+    }
+    let buf_len = len.min(MARK_FINGERPRINT_CHUNK as u64) as usize;
+    let mut buf = zeroed(buf_len)?;
+    let mut offset = 0u64;
+    let mut acc = 0u32;
+    while offset < len {
+        let take = (len - offset).min(buf.len() as u64) as usize;
+        if !read_full(&*file, offset, &mut buf[..take])? {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("mark file {name} shrunk while reading"),
+            )));
+        }
+        let chunk_crc = crc32c(&buf[..take]);
+        let mut step = [0u8; 16];
+        step[0..4].copy_from_slice(&acc.to_le_bytes());
+        step[4..8].copy_from_slice(&chunk_crc.to_le_bytes());
+        step[8..16].copy_from_slice(&(take as u64).to_le_bytes());
+        acc = crc32c(&step);
+        offset = offset.saturating_add(take as u64);
+    }
+    Ok(Some((len, acc)))
+}
+
+/// Computes bounded-memory digests of `DAMAGE` and `DAMAGE.tmp` in `dir`.
+pub(crate) fn fingerprint_marks(dir: &dyn Dir) -> Result<MarkFingerprint, StoreError> {
+    Ok(MarkFingerprint {
+        damage: fingerprint_one_mark(dir, MARK_NAME)?,
+        damage_tmp: fingerprint_one_mark(dir, MARK_TMP)?,
+    })
+}
+
 /// Formats `damage` with its timestamp and checkpoint as human-readable text.
 pub(crate) fn format_finding(view: &str, damage: Damage, checkpoint: Lsn, at: Timestamp) -> String {
     let finding = Finding {
         damage,
         checkpoint,
         at,
+        restore_guard: false,
     };
     finding.place(view)
 }
@@ -324,6 +409,7 @@ pub(crate) fn write_offline(
         damage,
         checkpoint,
         at,
+        restore_guard: false,
     };
     match write(dir, &finding) {
         Ok(()) => (true, finding.recorded(view, MARK_NAME)),
@@ -332,20 +418,22 @@ pub(crate) fn write_offline(
 }
 
 /// Writes a durable `DAMAGE` guard before a restore mutates an unmarked view,
-/// so a crash partway through restore always leaves the directory marked.
+/// so a crash partway through restore always leaves the directory marked with
+/// an explicit interrupted-restore description.
 pub(crate) fn write_restore_guard(dir: &dyn Dir, checkpoint: Lsn, at: Timestamp) -> io::Result<()> {
     let finding = Finding {
         damage: Damage {
-            found_by: FoundBy::Backup,
+            found_by: FoundBy::Check,
             file: 0,
             unit: 0,
             first: Lsn(0),
-            last: checkpoint,
+            last: Lsn(0),
             expected: 0,
             found: 0,
         },
         checkpoint,
         at,
+        restore_guard: true,
     };
     write(dir, &finding)
 }
@@ -385,53 +473,126 @@ fn encode_marks_cleared(count: u64, unit_bytes: usize) -> Result<Vec<u8>, StoreE
     Ok(out)
 }
 
+/// Structured corruption details when decoding `MARKS_CLEARED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MarksClearedError {
+    pub reason: &'static str,
+    pub expected_crc: u32,
+    pub found_crc: u32,
+}
+
+impl MarksClearedError {
+    const fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            expected_crc: 0,
+            found_crc: 0,
+        }
+    }
+}
+
+/// Result of reading `MARKS_CLEARED` with exact byte count and CRC details.
+pub(crate) enum ReadMarksCleared {
+    /// File was absent (`bytes_read == 0`, `count == 0`) or valid (`count`, `bytes_read`).
+    Ok { count: u64, bytes_read: u64 },
+    /// File existed but failed structural or checksum validation.
+    Corrupt {
+        err: MarksClearedError,
+        bytes_read: u64,
+    },
+}
+
 /// Decodes and validates a one-unit `MARKS_CLEARED` record.
-fn decode_marks_cleared(raw: &[u8]) -> Result<u64, &'static str> {
+fn decode_marks_cleared(raw: &[u8]) -> Result<u64, MarksClearedError> {
     if !is_valid_unit(raw.len()) {
-        return Err("MARKS_CLEARED length is not a valid storage unit");
+        return Err(MarksClearedError::new(
+            "MARKS_CLEARED length is not a valid storage unit",
+        ));
     }
     if raw[0..4] != CLEARED_MAGIC {
-        return Err("bad MARKS_CLEARED magic");
+        return Err(MarksClearedError::new("bad MARKS_CLEARED magic"));
     }
     if le_u32(raw, 4) != CLEARED_VERSION {
-        return Err("unsupported MARKS_CLEARED version");
+        return Err(MarksClearedError::new("unsupported MARKS_CLEARED version"));
     }
     let stored = le_u32(raw, CLEARED_SEALED);
     let computed = crc32c(&raw[..CLEARED_SEALED]);
     if stored != computed {
-        return Err("MARKS_CLEARED checksum mismatch");
+        return Err(MarksClearedError {
+            reason: "MARKS_CLEARED checksum mismatch",
+            expected_crc: stored,
+            found_crc: computed,
+        });
     }
     if raw[CLEARED_HEADER_BYTES..].iter().any(|&b| b != 0) {
-        return Err("nonzero trailing padding in MARKS_CLEARED");
+        return Err(MarksClearedError::new(
+            "nonzero trailing padding in MARKS_CLEARED",
+        ));
     }
     Ok(le_u64(raw, 8))
+}
+
+/// Reads and validates `MARKS_CLEARED`, returning exact byte counts and CRC
+/// values for integrity checks. Propagates storage I/O errors directly.
+pub(crate) fn read_marks_cleared_detailed(dir: &dyn Dir) -> Result<ReadMarksCleared, StoreError> {
+    let file = match dir.open(MARKS_CLEARED_NAME) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(ReadMarksCleared::Ok {
+                count: 0,
+                bytes_read: 0,
+            });
+        }
+        Err(e) => return Err(StoreError::Io(e)),
+    };
+    let len = file.len()?;
+    if len < MIN_WRITE_UNIT as u64 || len > MAX_WRITE_UNIT as u64 {
+        return Ok(ReadMarksCleared::Corrupt {
+            err: MarksClearedError::new("MARKS_CLEARED length is not a valid storage unit"),
+            bytes_read: 0,
+        });
+    }
+    let Ok(len_usize) = usize::try_from(len) else {
+        return Ok(ReadMarksCleared::Corrupt {
+            err: MarksClearedError::new("MARKS_CLEARED length overflows memory"),
+            bytes_read: 0,
+        });
+    };
+    let mut raw = zeroed(len_usize)?;
+    if !read_full(&*file, 0, &mut raw)? {
+        return Ok(ReadMarksCleared::Corrupt {
+            err: MarksClearedError::new("unexpected end of MARKS_CLEARED"),
+            bytes_read: 0,
+        });
+    }
+    match decode_marks_cleared(&raw) {
+        Ok(count) => Ok(ReadMarksCleared::Ok {
+            count,
+            bytes_read: len,
+        }),
+        Err(err) => Ok(ReadMarksCleared::Corrupt {
+            err,
+            bytes_read: len,
+        }),
+    }
 }
 
 /// Reads the durable count of damage marks cleared via full offline check.
 /// Returns `0` when `MARKS_CLEARED` is absent.
 pub(crate) fn read_marks_cleared(dir: &dyn Dir) -> Result<u64, StoreError> {
-    if !dir.exists(MARKS_CLEARED_NAME)? {
-        return Ok(0);
+    match read_marks_cleared_detailed(dir)? {
+        ReadMarksCleared::Ok { count, .. } => Ok(count),
+        ReadMarksCleared::Corrupt { err, .. } => {
+            if err.expected_crc != err.found_crc {
+                Err(StoreError::Corrupt(format!(
+                    "{} (expected {:08x}, found {:08x})",
+                    err.reason, err.expected_crc, err.found_crc
+                )))
+            } else {
+                Err(StoreError::Corrupt(err.reason.into()))
+            }
+        }
     }
-    let file = dir.open(MARKS_CLEARED_NAME)?;
-    let len = file.len()?;
-    if len < MIN_WRITE_UNIT as u64 || len > MAX_WRITE_UNIT as u64 {
-        return Err(StoreError::Corrupt(format!(
-            "{MARKS_CLEARED_NAME} length {len} is not a valid storage unit"
-        )));
-    }
-    let len_usize = usize::try_from(len).map_err(|_| {
-        StoreError::Corrupt(format!(
-            "{MARKS_CLEARED_NAME} length {len} overflows memory"
-        ))
-    })?;
-    let mut raw = zeroed(len_usize)?;
-    if !read_full(&*file, 0, &mut raw)? {
-        return Err(StoreError::Corrupt(format!(
-            "unexpected end of {MARKS_CLEARED_NAME}"
-        )));
-    }
-    decode_marks_cleared(&raw).map_err(|reason| StoreError::Corrupt(reason.into()))
 }
 
 /// Best-effort read of `MARKS_CLEARED` used during marked open so a corrupt
@@ -448,15 +609,9 @@ pub(crate) fn read_marks_cleared_best_effort(dir: &dyn Dir) -> (u64, Option<Stri
     }
 }
 
-/// Durably increments `MARKS_CLEARED` by 1 using write-sync-rename-dir-sync
-/// and returns the new count.
-pub(crate) fn increment_marks_cleared(dir: &dyn Dir, unit_bytes: usize) -> Result<u64, StoreError> {
-    let current = read_marks_cleared(dir)?;
-    let next = current
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Full("marks cleared counter overflowed".into()))?;
+fn write_marks_cleared(dir: &dyn Dir, count: u64, unit_bytes: usize) -> Result<(), StoreError> {
     let write_unit = unit_bytes.max(dir.write_unit()).max(MIN_WRITE_UNIT);
-    let encoded = encode_marks_cleared(next, write_unit)?;
+    let encoded = encode_marks_cleared(count, write_unit)?;
     if dir.exists(MARKS_CLEARED_TMP)? {
         remove_if_present(dir, MARKS_CLEARED_TMP)?;
     }
@@ -469,7 +624,35 @@ pub(crate) fn increment_marks_cleared(dir: &dyn Dir, unit_bytes: usize) -> Resul
     drop(file);
     dir.rename(MARKS_CLEARED_TMP, MARKS_CLEARED_NAME)?;
     dir.sync()?;
+    Ok(())
+}
+
+/// Durably increments `MARKS_CLEARED` by 1 using write-sync-rename-dir-sync
+/// and returns the new count.
+pub(crate) fn increment_marks_cleared(dir: &dyn Dir, unit_bytes: usize) -> Result<u64, StoreError> {
+    let current = read_marks_cleared(dir)?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Full("marks cleared counter overflowed".into()))?;
+    write_marks_cleared(dir, next, unit_bytes)?;
     Ok(next)
+}
+
+/// Preserves an absent or valid `MARKS_CLEARED` file untouched (`Ok(false)`),
+/// or atomically replaces a corrupt `MARKS_CLEARED` file with a fresh valid
+/// zero-count record (`Ok(true)`) during offline restore so a rotted counter
+/// never leaves a restored view re-marking itself on the next open.
+pub(crate) fn reset_corrupt_marks_cleared(
+    dir: &dyn Dir,
+    unit_bytes: usize,
+) -> Result<bool, StoreError> {
+    match read_marks_cleared_detailed(dir)? {
+        ReadMarksCleared::Ok { .. } => Ok(false),
+        ReadMarksCleared::Corrupt { .. } => {
+            write_marks_cleared(dir, 0, unit_bytes)?;
+            Ok(true)
+        }
+    }
 }
 
 /// What is known under the mark lock.
@@ -591,26 +774,39 @@ impl Health {
     /// before the mark is durable; `damage` and `stats` wait behind it
     /// meanwhile. A call refused on a sound view reads only the flag.
     pub(crate) fn record(&self, damage: Damage, checkpoint: Lsn) -> StoreError {
+        self.record_reporting(damage, checkpoint).0
+    }
+
+    /// Like [`Health::record`], also returning `(mark_written, already_marked)`
+    /// where `mark_written` is `true` only when *this* call wrote and synced
+    /// `DAMAGE` for the first time, and `already_marked` is `true` when another
+    /// thread had already recorded damage before acquiring the lock.
+    pub(crate) fn record_reporting(
+        &self,
+        damage: Damage,
+        checkpoint: Lsn,
+    ) -> (StoreError, bool, bool) {
         let mut known = self.lock();
         known.findings += 1;
         if let Some(text) = &known.text {
-            return StoreError::Corrupt(text.clone());
+            return (StoreError::Corrupt(text.clone()), false, true);
         }
         let finding = Finding {
             damage,
             checkpoint,
             at: self.clock.wall(),
+            restore_guard: false,
         };
-        let text = match write(&*self.dir, &finding) {
-            Ok(()) => finding.recorded(&self.view, MARK_NAME),
+        let (text, written) = match write(&*self.dir, &finding) {
+            Ok(()) => (finding.recorded(&self.view, MARK_NAME), true),
             Err(e) => {
                 self.stopped.store(true, Ordering::Release);
-                finding.unrecorded(&self.view, &e)
+                (finding.unrecorded(&self.view, &e), false)
             }
         };
         known.text = Some(text.clone());
         self.damaged.store(true, Ordering::Release);
-        StoreError::Corrupt(text)
+        (StoreError::Corrupt(text), written, false)
     }
 }
 
@@ -637,6 +833,7 @@ mod tests {
             },
             checkpoint: Lsn(190),
             at: Timestamp(1_000_000_000_123_456_789),
+            restore_guard: false,
         }
     }
 

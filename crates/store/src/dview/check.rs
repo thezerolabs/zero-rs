@@ -29,12 +29,13 @@ use super::backup::{
 };
 use super::journal::{
     self, JournalCheckCounts, JournalCheckError, JournalCheckMode, JournalCheckParams,
+    JournalTailFingerprint,
 };
 use super::manifest::{
     MANIFEST_HEADER_BYTES, MAX_MANIFEST_BYTES, Manifest, is_zero_manifest_name, manifest_file_name,
     parse_manifest_name, read_manifest_header,
 };
-use super::mark;
+use super::mark::{self, MARKS_CLEARED_NAME, MarkFingerprint, ReadMarksCleared};
 use super::reader::Shared;
 use super::run::{
     RunCheckCounts, RunError, RunReader, parse_run_name, parse_run_tmp_name, run_file_name,
@@ -45,8 +46,8 @@ use super::store::validate_record;
 use crate::util::{le_u64, read_full, zeroed};
 
 /// Maximum retries when an online check races with a concurrent manifest swap
-/// or journal segment release.
-const MAX_ONLINE_RACE_RETRIES: usize = 4;
+/// or journal segment release before returning transient `Interrupted`.
+const MAX_ONLINE_RACE_RETRIES: usize = 16;
 
 /// Category of file inspected when a full integrity check reports a finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub enum CheckFileKind {
     Journal,
     /// `BACKUP` metadata record inside a backup directory.
     BackupRecord,
+    /// `MARKS_CLEARED` durable offline mark-clearing counter file.
+    MarksCleared,
 }
 
 impl fmt::Display for CheckFileKind {
@@ -71,6 +74,7 @@ impl fmt::Display for CheckFileKind {
             Self::Run => f.write_str("run"),
             Self::Journal => f.write_str("journal"),
             Self::BackupRecord => f.write_str("backup record"),
+            Self::MarksCleared => f.write_str("marks cleared counter"),
         }
     }
 }
@@ -117,17 +121,22 @@ impl fmt::Display for CheckFinding {
     }
 }
 
-/// Private token attached only to a clean, complete offline check of a stopped
-/// view directory (manifest + every block of every run + full journal).
+/// Private token attached only to a clean, complete offline check of an
+/// already-marked, stopped view directory (manifest + every block of every run
+/// + full journal + `MARKS_CLEARED`).
 ///
-/// Prevents callers outside this crate from constructing a fake clean
-/// [`CheckReport`] or passing a backup/online check to [`clear_damage_mark`].
+/// Binds manifest CRCs, the exact `DAMAGE` / `DAMAGE.tmp` file digests, the
+/// `MARKS_CLEARED` count, and the journal tail fingerprint so a check report
+/// cannot be forged or replayed across time, directories, or subsequent marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WholeCheckProof {
     pub manifest_generation: u64,
     pub manifest_header_crc: u32,
     pub manifest_body_crc: u32,
     pub checkpoint: Lsn,
+    pub marks_cleared_count: u64,
+    pub mark_fp: MarkFingerprint,
+    pub journal_fp: JournalTailFingerprint,
 }
 
 /// Report returned by offline and online integrity checks, carrying exact read
@@ -327,15 +336,28 @@ impl LogPositionConfirmation {
     }
 }
 
-/// Reads a full manifest file and returns `(Manifest, bytes_read)` or a
-/// structured corruption finding.
+/// Reads a full manifest file and returns `(Manifest, bytes_read)`, `Missing`
+/// (on `NotFound`), or a structured corruption finding.
 enum ManifestReadOutcome {
     Ok(Box<Manifest>, u64),
+    Missing,
     Corrupt {
         damage: Damage,
         reason: &'static str,
         bytes_read: u64,
     },
+}
+
+fn missing_manifest_damage(generation: u64) -> Damage {
+    Damage {
+        found_by: FoundBy::Check,
+        file: generation,
+        unit: 0,
+        first: Lsn(0),
+        last: Lsn(0),
+        expected: 0,
+        found: 0,
+    }
 }
 
 fn read_manifest_for_check(
@@ -345,21 +367,7 @@ fn read_manifest_for_check(
     let name = manifest_file_name(generation);
     let file = match dir.open(&name) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(ManifestReadOutcome::Corrupt {
-                damage: Damage {
-                    found_by: FoundBy::Check,
-                    file: generation,
-                    unit: 0,
-                    first: Lsn(0),
-                    last: Lsn(0),
-                    expected: 0,
-                    found: 0,
-                },
-                reason: "manifest file is missing",
-                bytes_read: 0,
-            });
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ManifestReadOutcome::Missing),
         Err(e) => return Err(StoreError::Io(e)),
     };
     let len = file.len()?;
@@ -622,7 +630,8 @@ pub(crate) fn check_view_dir_inner(
     record_mark: bool,
 ) -> Result<CheckReport, StoreError> {
     let dir_unit = unit_for_dir(dir)?;
-    let already_marked = mark::has_mark(dir)?;
+    let mark_fp = mark::fingerprint_marks(dir)?;
+    let already_marked = mark_fp.is_marked();
     let mut report = CheckReport::empty(already_marked);
 
     let names = dir.list()?;
@@ -727,6 +736,24 @@ pub(crate) fn check_view_dir_inner(
             report.recompute_total(0);
             *m
         }
+        ManifestReadOutcome::Missing => {
+            report.manifest_generation = highest;
+            report.recompute_total(0);
+            record_offline_finding(
+                dir,
+                clock,
+                record_mark,
+                &mut report,
+                &format_view_label(None),
+                RawFinding {
+                    kind: CheckFileKind::Manifest,
+                    file: mname,
+                    damage: missing_manifest_damage(highest),
+                    reason: "manifest file is missing",
+                },
+            );
+            return Ok(report);
+        }
         ManifestReadOutcome::Corrupt {
             damage,
             reason,
@@ -789,11 +816,9 @@ pub(crate) fn check_view_dir_inner(
     // Verify the journal read-only in strict offline mode.
     let secret = le_u64(&manifest.header.journal_secret, 0);
     let mut jcounts = JournalCheckCounts {
-        segments_read: 0,
-        records_read: 0,
-        bytes_read: 0,
         last_seq: manifest.header.journal_seq,
         last_checkpoint: manifest.header.position,
+        ..JournalCheckCounts::default()
     };
     let jparams = JournalCheckParams {
         unit_bytes: manifest_unit,
@@ -858,13 +883,54 @@ pub(crate) fn check_view_dir_inner(
         }
     }
 
-    // All three parts (manifest, every block of every run, journal) are whole.
-    report.proof = Some(WholeCheckProof {
-        manifest_generation: manifest.header.generation,
-        manifest_header_crc: manifest.header.header_crc,
-        manifest_body_crc: manifest.header.body_crc,
-        checkpoint: report.checkpoint,
-    });
+    // Verify MARKS_CLEARED (if present) so open, check_dir, clear_damage_mark,
+    // and restore agree on its health.
+    let marks_cleared_count = match mark::read_marks_cleared_detailed(dir)? {
+        ReadMarksCleared::Ok { count, bytes_read } => {
+            report.recompute_total(bytes_read);
+            count
+        }
+        ReadMarksCleared::Corrupt { err, bytes_read } => {
+            report.recompute_total(bytes_read);
+            let damage = Damage {
+                found_by: FoundBy::Check,
+                file: 0,
+                unit: 0,
+                first: Lsn(0),
+                last: report.checkpoint,
+                expected: err.expected_crc,
+                found: err.found_crc,
+            };
+            record_offline_finding(
+                dir,
+                clock,
+                record_mark,
+                &mut report,
+                &view_label,
+                RawFinding {
+                    kind: CheckFileKind::MarksCleared,
+                    file: MARKS_CLEARED_NAME.to_string(),
+                    damage,
+                    reason: err.reason,
+                },
+            );
+            return Ok(report);
+        }
+    };
+
+    // Only attach a mark-clearing proof when the view was already marked at
+    // check time, preventing a pre-damage check from clearing a later mark.
+    if already_marked {
+        report.proof = Some(WholeCheckProof {
+            manifest_generation: manifest.header.generation,
+            manifest_header_crc: manifest.header.header_crc,
+            manifest_body_crc: manifest.header.body_crc,
+            checkpoint: report.checkpoint,
+            marks_cleared_count,
+            mark_fp,
+            journal_fp: jcounts.fingerprint,
+        });
+    }
     Ok(report)
 }
 
@@ -977,6 +1043,22 @@ pub(crate) fn check_backup_full(
             report.recompute_total(0);
             m
         }
+        ManifestReadOutcome::Missing => {
+            report.manifest_generation = target_gen;
+            report.recompute_total(0);
+            report.first_finding = Some(CheckFinding {
+                kind: CheckFileKind::Manifest,
+                file: mname,
+                file_number: target_gen,
+                unit: 0,
+                first_lsn: Lsn(0),
+                last_lsn: Lsn(0),
+                expected_crc: 0,
+                found_crc: 0,
+                detail: "manifest file is missing".to_string(),
+            });
+            return Ok(BackupCheckOutcome::Damaged(Box::new(report)));
+        }
         ManifestReadOutcome::Corrupt {
             damage,
             reason,
@@ -1080,12 +1162,58 @@ pub(crate) fn check_backup_full(
     })
 }
 
+fn online_superseded_error(msg: &'static str) -> StoreError {
+    StoreError::Io(io::Error::new(io::ErrorKind::Interrupted, msg))
+}
+
+fn has_newer_manifest_on_disk(dir: &dyn Dir, gen_num: u64) -> Result<bool, StoreError> {
+    Ok(dir
+        .list()?
+        .iter()
+        .filter_map(|n| parse_manifest_name(n))
+        .any(|h| h > gen_num))
+}
+
+fn record_online_finding(
+    shared: &Shared,
+    report: &mut CheckReport,
+    checkpoint: Lsn,
+    raw: RawFinding<'_>,
+) {
+    let (err, written, already) = shared.health.record_reporting(raw.damage, checkpoint);
+    let mark_text = match err {
+        StoreError::Corrupt(text) => text,
+        other => other.to_string(),
+    };
+    report.mark_written = written;
+    report.already_marked = already;
+    let detail = if raw.reason.is_empty() {
+        mark_text
+    } else {
+        format!("{}; {mark_text}", raw.reason)
+    };
+    report.first_finding = Some(CheckFinding {
+        kind: raw.kind,
+        file: raw.file,
+        file_number: raw.damage.file,
+        unit: raw.damage.unit,
+        first_lsn: raw.damage.first,
+        last_lsn: raw.damage.last,
+        expected_crc: raw.damage.expected,
+        found_crc: raw.damage.found,
+        detail,
+    });
+}
+
 /// Runs an online full uncached integrity check on the caller's thread over
 /// the live store's manifest, every run of a fixed pinned version (one run at a
-/// time), and the journal.
+/// time), the journal, and `MARKS_CLEARED`.
 ///
 /// Refuses immediately with `StoreError::Corrupt` if the store is already
-/// marked. Records `DAMAGE` before returning `Ok(report)` on the first finding.
+/// marked. Records `DAMAGE` before returning `Ok(report)` on the first real
+/// finding. If concurrent manifest sweeps or journal releases outpace bounded
+/// retries, returns transient `StoreError::Io(ErrorKind::Interrupted)` without
+/// writing `DAMAGE`.
 pub(crate) fn check_online(
     shared: &Shared,
     journal_meta: OnlineJournalMeta,
@@ -1094,9 +1222,11 @@ pub(crate) fn check_online(
     let dir = shared.health.dir();
     let mut report = CheckReport::empty(false);
 
-    // 1. Snapshot a fixed version and check its manifest file (retrying only if
-    //    a concurrent flush/merge replaced and swept the older manifest file).
-    let (version, durable_seq, checkpoint_snap, state_back_mark) = {
+    // 1. Snapshot a fixed version and check its manifest file. Because the
+    //    backend sweeps superseded manifests before `Front::settle` updates
+    //    `shared.state.version`, treat `NotFound` as a race whenever either
+    //    memory or disk already holds a strictly newer manifest generation.
+    let (version, mut checkpoint_snap) = {
         let mut attempt = 0usize;
         loop {
             shared.health.refuse()?;
@@ -1114,7 +1244,7 @@ pub(crate) fn check_online(
                 report.checkpoint = cp;
                 report.journal_epoch = bmark.epoch;
                 report.journal_seq = dseq;
-                break (ver, dseq, cp, bmark);
+                break (ver, cp);
             };
             let mname = manifest_file_name(gen_num);
             match read_manifest_for_check(&**dir, gen_num)? {
@@ -1127,43 +1257,61 @@ pub(crate) fn check_online(
                     report.manifests_read = 1;
                     report.manifest_bytes_read = bytes;
                     report.recompute_total(0);
-                    break (ver, dseq, cp, bmark);
+                    break (ver, cp);
+                }
+                ManifestReadOutcome::Missing => {
+                    let moved_mem = shared
+                        .read()
+                        .version
+                        .manifest_generation()
+                        .is_some_and(|now| now > gen_num);
+                    let moved = moved_mem || has_newer_manifest_on_disk(&**dir, gen_num)?;
+                    if moved {
+                        if attempt < MAX_ONLINE_RACE_RETRIES {
+                            attempt += 1;
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        return Err(online_superseded_error(
+                            "online check superseded by concurrent manifest updates; retry",
+                        ));
+                    }
+                    report.manifest_generation = gen_num;
+                    report.checkpoint = cp;
+                    report.recompute_total(0);
+                    record_online_finding(
+                        shared,
+                        &mut report,
+                        cp,
+                        RawFinding {
+                            kind: CheckFileKind::Manifest,
+                            file: mname,
+                            damage: missing_manifest_damage(gen_num),
+                            reason: "manifest file is missing",
+                        },
+                    );
+                    return Ok(report);
                 }
                 ManifestReadOutcome::Corrupt {
                     damage,
                     reason,
                     bytes_read,
                 } => {
-                    let moved = shared
-                        .read()
-                        .version
-                        .manifest_generation()
-                        .is_some_and(|now| now > gen_num);
-                    if bytes_read == 0 && moved && attempt < MAX_ONLINE_RACE_RETRIES {
-                        attempt += 1;
-                        continue;
-                    }
                     report.manifest_generation = gen_num;
                     report.manifest_bytes_read = bytes_read;
                     report.checkpoint = cp;
                     report.recompute_total(0);
-                    let err = shared.health.record(damage, cp);
-                    let mark_text = match err {
-                        StoreError::Corrupt(text) => text,
-                        other => other.to_string(),
-                    };
-                    report.mark_written = !shared.health.stopped();
-                    report.first_finding = Some(CheckFinding {
-                        kind: CheckFileKind::Manifest,
-                        file: mname,
-                        file_number: damage.file,
-                        unit: damage.unit,
-                        first_lsn: damage.first,
-                        last_lsn: damage.last,
-                        expected_crc: damage.expected,
-                        found_crc: damage.found,
-                        detail: format!("{reason}; {mark_text}"),
-                    });
+                    record_online_finding(
+                        shared,
+                        &mut report,
+                        cp,
+                        RawFinding {
+                            kind: CheckFileKind::Manifest,
+                            file: mname,
+                            damage,
+                            reason,
+                        },
+                    );
                     return Ok(report);
                 }
             }
@@ -1184,49 +1332,49 @@ pub(crate) fn check_online(
             Err(BackError::Damage(damage)) => {
                 report.apply_run_counts(run_counts);
                 let (fname, _) = version.part_file(part);
-                let err = shared.health.record(damage, shared.checkpoint());
-                let mark_text = match err {
-                    StoreError::Corrupt(text) => text,
-                    other => other.to_string(),
-                };
-                report.mark_written = !shared.health.stopped();
-                report.first_finding = Some(CheckFinding {
-                    kind: CheckFileKind::Run,
-                    file: fname,
-                    file_number: damage.file,
-                    unit: damage.unit,
-                    first_lsn: damage.first,
-                    last_lsn: damage.last,
-                    expected_crc: damage.expected,
-                    found_crc: damage.found,
-                    detail: mark_text,
-                });
+                record_online_finding(
+                    shared,
+                    &mut report,
+                    shared.checkpoint(),
+                    RawFinding {
+                        kind: CheckFileKind::Run,
+                        file: fname,
+                        damage,
+                        reason: "",
+                    },
+                );
                 return Ok(report);
             }
         }
     }
 
     let has_manifest = version.manifest_generation().is_some();
-    let initial_mark = version.journal_mark().unwrap_or(state_back_mark);
     let unit_bytes = version.unit_bytes().unwrap_or_else(|| dir.write_unit());
     let secret = version.journal_secret().unwrap_or(journal_meta.secret);
     // Drop the pinned version before scanning the journal so retired runs can be reaped.
     drop(version);
 
-    // 3. Check the journal read-only without racing against concurrent segment release.
+    // 3. Re-snapshot journal bounds right before scanning so segments released
+    //    during Step 2 are never read against a stale `back_mark`.
+    let snapshot_journal = || {
+        let st = shared.read();
+        (
+            st.version.journal_mark().unwrap_or(st.back_mark),
+            st.journal_seq,
+            st.version.position(),
+            st.checkpoint,
+        )
+    };
     let mut retry = 0usize;
-    let mut check_mark = initial_mark;
-    let mut check_durable = durable_seq;
-    let mut check_base_pos = report.manifest_position;
+    let (mut check_mark, mut check_durable, mut check_base_pos, fresh_cp) = snapshot_journal();
+    checkpoint_snap = checkpoint_snap.max(fresh_cp);
     loop {
         shared.health.refuse()?;
         let (epoch, after) = (check_mark.epoch.max(1), check_mark.seq);
         let mut jcounts = JournalCheckCounts {
-            segments_read: 0,
-            records_read: 0,
-            bytes_read: 0,
             last_seq: after,
             last_checkpoint: check_base_pos,
+            ..JournalCheckCounts::default()
         };
         let jparams = JournalCheckParams {
             unit_bytes,
@@ -1247,20 +1395,20 @@ pub(crate) fn check_online(
                 break;
             }
             Err(JournalCheckError::SegmentVanished(seq)) => {
-                let (now_mark, now_durable, now_pos) = {
-                    let st = shared.read();
-                    (
-                        st.version.journal_mark().unwrap_or(st.back_mark),
-                        st.journal_seq,
-                        st.version.position(),
-                    )
-                };
-                if now_mark.seq > after && retry < MAX_ONLINE_RACE_RETRIES {
-                    retry += 1;
-                    check_mark = now_mark;
-                    check_durable = now_durable;
-                    check_base_pos = now_pos;
-                    continue;
+                let (now_mark, now_durable, now_pos, now_cp) = snapshot_journal();
+                if now_mark.seq > after || now_mark.epoch > epoch {
+                    if retry < MAX_ONLINE_RACE_RETRIES {
+                        retry += 1;
+                        check_mark = now_mark;
+                        check_durable = now_durable;
+                        check_base_pos = now_pos;
+                        checkpoint_snap = checkpoint_snap.max(now_cp);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Err(online_superseded_error(
+                        "online check superseded by concurrent journal segment release; retry",
+                    ));
                 }
                 let damage = Damage {
                     found_by: FoundBy::Journal,
@@ -1272,23 +1420,17 @@ pub(crate) fn check_online(
                     found: 0,
                 };
                 report.apply_journal_counts(jcounts);
-                let err = shared.health.record(damage, shared.checkpoint());
-                let mark_text = match err {
-                    StoreError::Corrupt(text) => text,
-                    other => other.to_string(),
-                };
-                report.mark_written = !shared.health.stopped();
-                report.first_finding = Some(CheckFinding {
-                    kind: CheckFileKind::Journal,
-                    file: journal::segment_display_name(seq),
-                    file_number: seq,
-                    unit: 0,
-                    first_lsn: Lsn(0),
-                    last_lsn: Lsn(0),
-                    expected_crc: 0,
-                    found_crc: 0,
-                    detail: format!("journal segment vanished during check; {mark_text}"),
-                });
+                record_online_finding(
+                    shared,
+                    &mut report,
+                    shared.checkpoint(),
+                    RawFinding {
+                        kind: CheckFileKind::Journal,
+                        file: journal::segment_display_name(seq),
+                        damage,
+                        reason: "journal segment vanished during check",
+                    },
+                );
                 return Ok(report);
             }
             Err(JournalCheckError::Store(e)) => {
@@ -1301,31 +1443,72 @@ pub(crate) fn check_online(
                 return Err(e);
             }
             Err(JournalCheckError::Damage(damage, reason)) => {
+                let (now_mark, now_durable, now_pos, now_cp) = snapshot_journal();
+                if now_mark.seq > after || now_mark.epoch > epoch {
+                    if retry < MAX_ONLINE_RACE_RETRIES {
+                        retry += 1;
+                        check_mark = now_mark;
+                        check_durable = now_durable;
+                        check_base_pos = now_pos;
+                        checkpoint_snap = checkpoint_snap.max(now_cp);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Err(online_superseded_error(
+                        "online check superseded by concurrent journal release; retry",
+                    ));
+                }
                 report.apply_journal_counts(jcounts);
-                let err = shared.health.record(damage, shared.checkpoint());
-                let mark_text = match err {
-                    StoreError::Corrupt(text) => text,
-                    other => other.to_string(),
-                };
-                report.mark_written = !shared.health.stopped();
                 let fname = if damage.file > 0 {
                     journal::segment_display_name(damage.file)
                 } else {
                     "journal".to_string()
                 };
-                report.first_finding = Some(CheckFinding {
-                    kind: CheckFileKind::Journal,
-                    file: fname,
-                    file_number: damage.file,
-                    unit: damage.unit,
-                    first_lsn: damage.first,
-                    last_lsn: damage.last,
-                    expected_crc: damage.expected,
-                    found_crc: damage.found,
-                    detail: format!("{reason}; {mark_text}"),
-                });
+                record_online_finding(
+                    shared,
+                    &mut report,
+                    shared.checkpoint(),
+                    RawFinding {
+                        kind: CheckFileKind::Journal,
+                        file: fname,
+                        damage,
+                        reason,
+                    },
+                );
                 return Ok(report);
             }
+        }
+    }
+
+    // 4. Verify MARKS_CLEARED (offline-only writes, so never races with live commits).
+    match mark::read_marks_cleared_detailed(&**dir)? {
+        ReadMarksCleared::Ok { bytes_read, .. } => {
+            report.recompute_total(bytes_read);
+        }
+        ReadMarksCleared::Corrupt { err, bytes_read } => {
+            report.recompute_total(bytes_read);
+            let cp = shared.checkpoint();
+            let damage = Damage {
+                found_by: FoundBy::Check,
+                file: 0,
+                unit: 0,
+                first: Lsn(0),
+                last: cp,
+                expected: err.expected_crc,
+                found: err.found_crc,
+            };
+            record_online_finding(
+                shared,
+                &mut report,
+                cp,
+                RawFinding {
+                    kind: CheckFileKind::MarksCleared,
+                    file: MARKS_CLEARED_NAME.to_string(),
+                    damage,
+                    reason: err.reason,
+                },
+            );
+            return Ok(report);
         }
     }
 
@@ -1335,12 +1518,16 @@ pub(crate) fn check_online(
 }
 
 /// Removes `DAMAGE` and `DAMAGE.tmp` from a stopped view directory after a
-/// complete offline integrity check found every file whole and the caller
-/// confirmed the view's checkpoint against the partition log's chain hash.
+/// complete offline integrity check on the marked view found every file whole
+/// and the caller confirmed the view's checkpoint against the partition log's
+/// chain hash.
 ///
-/// Durably increments `MARKS_CLEARED` before removing the mark files so a
-/// removed mark is never uncounted and a crash mid-clear leaves the view safely
-/// marked. Returns the new cumulative count of cleared marks.
+/// Re-verifies the highest manifest checksums, `MARKS_CLEARED` count, exact
+/// `DAMAGE` / `DAMAGE.tmp` digests, and the journal tail fingerprint so checks
+/// cannot be replayed across time, directories, or subsequent marks. Durably
+/// increments `MARKS_CLEARED` before removing the mark files so a removed mark
+/// is never uncounted and a crash mid-clear leaves the view safely marked.
+/// Returns the new cumulative count of cleared marks.
 pub fn clear_damage_mark(
     dir: &dyn Dir,
     report: &CheckReport,
@@ -1352,9 +1539,16 @@ pub fn clear_damage_mark(
         )));
     }
     let Some(proof) = report.proof else {
+        if !report.already_marked && report.manifests_read > 0 {
+            return Err(StoreError::Invalid(
+                "cannot clear damage mark: the check report was not taken against an already-\
+                 marked stopped view; run an offline check on the marked view first"
+                    .into(),
+            ));
+        }
         return Err(StoreError::Invalid(
             "cannot clear damage mark without a clean full offline check covering the manifest, \
-             every run block, and the journal"
+             every run block, the journal, and MARKS_CLEARED on the marked view"
                 .into(),
         ));
     };
@@ -1375,10 +1569,28 @@ pub fn clear_damage_mark(
             proof.checkpoint
         )));
     }
-    if !mark::has_mark(dir)? {
+
+    let current_marks = mark::fingerprint_marks(dir)?;
+    if !current_marks.is_marked() {
         return Err(StoreError::Invalid(
             "cannot clear damage mark: view directory is not marked as damaged".into(),
         ));
+    }
+    if current_marks != proof.mark_fp {
+        return Err(StoreError::Invalid(
+            "cannot clear damage mark: DAMAGE or DAMAGE.tmp changed since the check ran; re-run \
+             the full offline check"
+                .into(),
+        ));
+    }
+
+    let current_cleared = mark::read_marks_cleared(dir)?;
+    if current_cleared != proof.marks_cleared_count {
+        return Err(StoreError::Invalid(format!(
+            "cannot clear damage mark: MARKS_CLEARED changed from {} to {current_cleared} since \
+             the check ran; re-run the full offline check",
+            proof.marks_cleared_count
+        )));
     }
 
     // Re-verify the directory's highest manifest still matches the check report.
@@ -1405,6 +1617,13 @@ pub fn clear_damage_mark(
         return Err(StoreError::Invalid(
             "cannot clear damage mark: manifest checksums changed after the check; re-run the \
              full offline check"
+                .into(),
+        ));
+    }
+    if !journal::matches_tail_fingerprint(dir, &proof.journal_fp)? {
+        return Err(StoreError::Invalid(
+            "cannot clear damage mark: journal state changed after the check; re-run the full \
+             offline check"
                 .into(),
         ));
     }

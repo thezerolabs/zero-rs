@@ -41,7 +41,10 @@ use zr_core::{Lsn, StoreError};
 use zr_io::{Clock, Dir, SystemClock};
 
 use super::back::{Identity, LogAnchor};
-use super::backup::{BackupRecord, CopyRunError, backup_dir_name, copy_run_file};
+use super::backup::{
+    BACKUP_INDEX_TMP, BackupRecord, CopyRunError, backup_dir_name, copy_run_file,
+    max_indexed_backup_gen_best_effort,
+};
 use super::check::{self, BackupCheckOutcome, CheckReport};
 use super::config::DiskViewConfig;
 use super::journal::{self, JournalSettings};
@@ -50,7 +53,7 @@ use super::manifest::{
     is_zero_manifest_name, journal_secret_bytes, manifest_file_name, parse_manifest_name,
     read_manifest_header,
 };
-use super::mark;
+use super::mark::{self, MARKS_CLEARED_TMP};
 use super::run::{
     RunError, RunReader, parse_run_name, parse_run_tmp_name, run_file_name, run_tmp_name,
     unit_for_dir,
@@ -171,16 +174,25 @@ pub struct RestoreReport {
     pub new_epoch: u64,
     /// Number of sorted-run files written into the view directory.
     pub runs_restored: u64,
+    /// `true` when an existing corrupt `MARKS_CLEARED` counter file had to be
+    /// replaced with a fresh valid zero-count record so the repaired view passes
+    /// verification and opens cleanly without re-marking itself.
+    pub marks_cleared_reset: bool,
     /// Passing full uncached verification report from step 4.
     pub check: CheckReport,
 }
 
 impl fmt::Display for RestoreReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reset = if self.marks_cleared_reset {
+            "; corrupt MARKS_CLEARED reset to 0"
+        } else {
+            ""
+        };
         write!(
             f,
             "restored via {}: manifest gen {} (from {}), position {}, journal epoch {}, {} runs \
-             restored ({})",
+             restored{reset} ({})",
             self.path,
             self.restored_generation,
             self.source_generation,
@@ -455,29 +467,38 @@ fn apply_five_step_restore(
     params: ApplyParams<'_>,
 ) -> Result<RestoreReport, StoreError> {
     let existing_names = view_dir.list()?;
-    let mut max_local_gen = 0u64;
+    let mut local_gens = Vec::new();
     let mut max_local_run = 0u64;
     for name in &existing_names {
         if let Some(g) = parse_manifest_name(name) {
-            max_local_gen = max_local_gen.max(g);
+            local_gens.push(g);
         } else if let Some(r) = parse_run_name(name) {
             max_local_run = max_local_run.max(r);
         } else if let Some(r) = parse_run_tmp_name(name) {
             max_local_run = max_local_run.max(r);
         }
     }
-    let (local_hdr_epoch, local_hdr_next_run) = if max_local_gen > 0 {
-        match read_manifest_header(view_dir, max_local_gen) {
-            Ok(h) => (h.journal_epoch, h.next_run),
-            Err(_) => (0, 1),
+    local_gens.sort_unstable();
+    let max_local_gen = local_gens.last().copied().unwrap_or(0);
+    let mut local_hdr_epoch = 0u64;
+    let mut local_hdr_next_run = 1u64;
+    for &g in local_gens.iter().rev() {
+        match read_manifest_header(view_dir, g) {
+            Ok(h) => {
+                local_hdr_epoch = local_hdr_epoch.max(h.journal_epoch);
+                local_hdr_next_run = local_hdr_next_run.max(h.next_run);
+            }
+            Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(StoreError::Io(e)) => return Err(StoreError::Io(e)),
+            Err(_) => {}
         }
-    } else {
-        (0, 1)
-    };
+    }
+    let max_indexed_gen = max_indexed_backup_gen_best_effort(view_dir)?;
     let max_journal_epoch = journal::max_epoch_in_journal(view_dir)?;
 
     let new_gen = max_local_gen
         .max(backup_manifest.header.generation)
+        .max(max_indexed_gen)
         .checked_add(1)
         .ok_or_else(|| StoreError::Full("manifest generations are exhausted".into()))?;
     let new_epoch = local_hdr_epoch
@@ -501,8 +522,11 @@ fn apply_five_step_restore(
 
     // Ensure a durable damage mark sits beside every partial mutation so a
     // crash at any step leaves the view marked rather than half-restored.
+    // Sync the directory even if a mark already exists in case it was unsynced.
     if !mark::has_mark(view_dir)? {
         mark::write_restore_guard(view_dir, pos, params.clock.wall())?;
+    } else {
+        view_dir.sync()?;
     }
 
     // Step 1: Put the backup's run files into the view directory, beside the mark.
@@ -577,8 +601,12 @@ fn apply_five_step_restore(
 
     sweep_restored_dir(view_dir, new_gen, &keep_runs)?;
 
+    // Preserve a valid or absent MARKS_CLEARED counter; replace a corrupt one
+    // atomically so step 4 and the next open never re-mark a freshly restored view.
+    let marks_cleared_reset = mark::reset_corrupt_marks_cleared(view_dir, unit_bytes)?;
+
     // Step 4: Run the full uncached check over the restored view (manifest, every
-    // run block, and the new journal) before touching DAMAGE / DAMAGE.tmp.
+    // run block, the new journal, and MARKS_CLEARED) before touching marks.
     let check_report = check::check_view_dir_inner(view_dir, params.clock, false)?;
     if let Some(finding) = &check_report.first_finding {
         return Err(StoreError::Corrupt(format!(
@@ -608,13 +636,15 @@ fn apply_five_step_restore(
         position: pos,
         new_epoch,
         runs_restored: new_manifest.runs.len() as u64,
+        marks_cleared_reset,
         check: check_report,
     })
 }
 
 /// Removes superseded manifests, unreferenced `.run` files, `.run.tmp` files,
-/// `MANIFEST.tmp`, and zero-numbered names highest-first, preserving `DAMAGE`,
-/// `DAMAGE.tmp`, `BACKUPS`, `MARKS_CLEARED`, and all `backup-*/` subdirectories.
+/// `MANIFEST.tmp`, `BACKUPS.tmp`, `MARKS_CLEARED.tmp`, and zero-numbered names
+/// highest-first, preserving `DAMAGE`, `DAMAGE.tmp`, `BACKUPS`,
+/// `MARKS_CLEARED`, and all `backup-*/` subdirectories.
 fn sweep_restored_dir(
     view_dir: &dyn Dir,
     current_gen: u64,
@@ -624,11 +654,11 @@ fn sweep_restored_dir(
     let mut orphan_runs = Vec::new();
     let mut orphan_tmps = Vec::new();
     let mut zero_names = Vec::new();
-    let mut has_manifest_tmp = false;
+    let mut stray_tmps = Vec::new();
 
     for name in view_dir.list()? {
-        if name == MANIFEST_TMP {
-            has_manifest_tmp = true;
+        if name == MANIFEST_TMP || name == BACKUP_INDEX_TMP || name == MARKS_CLEARED_TMP {
+            stray_tmps.push(name);
         } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
             zero_names.push(name);
         } else if let Some(g) = parse_manifest_name(&name)
@@ -647,10 +677,11 @@ fn sweep_restored_dir(
     orphan_runs.sort_unstable();
     orphan_tmps.sort_unstable();
     zero_names.sort();
+    stray_tmps.sort();
 
     let mut removed = false;
-    if has_manifest_tmp {
-        remove_if_present(view_dir, MANIFEST_TMP)?;
+    for name in stray_tmps {
+        remove_if_present(view_dir, &name)?;
         removed = true;
     }
     for g in old_manifests.into_iter().rev() {
@@ -852,6 +883,8 @@ pub fn put_run_with_clock(
 
     if !mark::has_mark(view_dir)? {
         mark::write_restore_guard(view_dir, local_manifest.header.position, clock.wall())?;
+    } else {
+        view_dir.sync()?;
     }
 
     let mut copy_buf = Vec::new();
@@ -877,7 +910,12 @@ pub fn put_run_with_clock(
     })?;
     view_dir.sync()?;
 
-    // Verify the ENTIRE view (manifest, every run including the replaced one, and journal).
+    // Preserve a valid or absent MARKS_CLEARED counter; reset a corrupt one so
+    // the repaired view passes verification and opens cleanly without re-marking.
+    let marks_cleared_reset = mark::reset_corrupt_marks_cleared(view_dir, unit_bytes)?;
+
+    // Verify the ENTIRE view (manifest, every run including the replaced one,
+    // journal, and MARKS_CLEARED).
     let check_report = check::check_view_dir_inner(view_dir, clock, false)?;
     if let Some(finding) = &check_report.first_finding {
         return Err(StoreError::Corrupt(format!(
@@ -896,6 +934,7 @@ pub fn put_run_with_clock(
         position: check_report.checkpoint,
         new_epoch: local_manifest.header.journal_epoch,
         runs_restored: 1,
+        marks_cleared_reset,
         check: check_report,
     })
 }
@@ -1083,14 +1122,32 @@ pub fn restore_from_peer_with_clock(
     }
     validate_device_and_journal(dir_unit, &backup_manifest, config)?;
 
-    // Verify every block of every run inside the peer backup before mutating `view_dir`.
-    if let BackupCheckOutcome::Damaged(bad) = check::check_backup_full(from_dir, Some(bk_gen))? {
-        let reason = bad
-            .first_finding
-            .map_or_else(|| "unknown backup damage".to_string(), |f| f.to_string());
-        return Err(StoreError::Corrupt(format!(
-            "peer backup check failed before restore: {reason}"
-        )));
+    // Verify every block of every run inside the peer backup before mutating
+    // `view_dir`, and confirm the manifest/BACKUP read here matches the header
+    // checked above (rejecting concurrent mutation of `from_dir`).
+    match check::check_backup_full(from_dir, Some(bk_gen))? {
+        BackupCheckOutcome::Damaged(bad) => {
+            let reason = bad
+                .first_finding
+                .map_or_else(|| "unknown backup damage".to_string(), |f| f.to_string());
+            return Err(StoreError::Corrupt(format!(
+                "peer backup check failed before restore: {reason}"
+            )));
+        }
+        BackupCheckOutcome::Clean {
+            record: verified_rec,
+            manifest: verified_mf,
+            ..
+        } => {
+            if verified_mf.header.header_crc != backup_manifest.header.header_crc
+                || verified_mf.header.body_crc != backup_manifest.header.body_crc
+                || verified_rec != record
+            {
+                return Err(StoreError::Corrupt(
+                    "peer backup manifest or BACKUP record changed during verification".into(),
+                ));
+            }
+        }
     }
 
     // Condition 7: never copy the peer's journal; apply the five steps with the
