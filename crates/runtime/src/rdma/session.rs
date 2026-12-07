@@ -3049,6 +3049,10 @@ pub struct PeerSender<V: Verbs> {
     switches_written: [u64; 3],
     /// Count of sessions whose resend block preparation executed.
     resend_runs: u64,
+    /// Earliest turn each non-protocol lane (`0` = control, `1` = bulk) was
+    /// left unserved on TCP while holding eligible traffic behind
+    /// higher-priority frames.
+    tcp_starved_since: [Option<Instant>; 2],
 }
 
 impl<V: Verbs> PeerSender<V> {
@@ -3080,6 +3084,7 @@ impl<V: Verbs> PeerSender<V> {
             control_scratch: Vec::with_capacity(8),
             switches_written: [0; 3],
             resend_runs: 0,
+            tcp_starved_since: [None; 2],
         }
     }
 
@@ -3120,6 +3125,9 @@ impl<V: Verbs> PeerSender<V> {
     pub fn set_tcp_connection(&mut self, connected: bool, version: u16) {
         self.tcp_connected = connected;
         self.tcp_version = version;
+        if !connected {
+            self.tcp_starved_since = [None; 2];
+        }
     }
 
     /// Sets the maximum bytes gathered per TCP write batch.
@@ -4172,16 +4180,31 @@ impl<V: Verbs> PeerSender<V> {
         }
     }
 
+    fn has_tcp_backlog(&self, lane: Lane) -> bool {
+        let idx = lane.index();
+        match lock_unpoisoned(&self.lanes[idx]).transport {
+            Transport::Tcp => !self.shared.queues.is_empty(lane),
+            Transport::Holding(sid) => self.holding_for(sid).is_some_and(|h| {
+                h.prepared && (!h.resend_block[idx].is_empty() || !h.held[idx].is_empty())
+            }),
+            Transport::Rdma(_) => false,
+        }
+    }
+
     fn drive_tcp_turns(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
         let limits = self.shared.queues.limits();
-        let ctrl_due = self
-            .oldest_tcp_age(Lane::Control, now)
-            .is_some_and(|age| age >= limits.floor_wait);
-        let bulk_due = self
-            .oldest_tcp_age(Lane::Bulk, now)
-            .is_some_and(|age| age >= limits.floor_wait);
+        let ctrl_due = self.tcp_starved_since[0]
+            .is_some_and(|since| now.saturating_duration_since(since) >= limits.floor_wait)
+            && self
+                .oldest_tcp_age(Lane::Control, now)
+                .is_some_and(|age| age >= limits.floor_wait);
+        let bulk_due = self.tcp_starved_since[1]
+            .is_some_and(|since| now.saturating_duration_since(since) >= limits.floor_wait)
+            && self
+                .oldest_tcp_age(Lane::Bulk, now)
+                .is_some_and(|age| age >= limits.floor_wait);
 
-        // Serve aged floors first (control, then bulk), then protocol, then remaining.
+        // Serve starvation-gated floors first (control, then bulk), then protocol, then remaining.
         let mut schedule: [(Lane, usize); 5] = [(Lane::Protocol, 0); 5];
         let mut count = 0usize;
         let cap_for = |lane: Lane| -> usize {
@@ -4207,11 +4230,28 @@ impl<V: Verbs> PeerSender<V> {
             count += 1;
         }
 
+        let (mut served_ctrl, mut served_bulk) = (false, false);
         for &(lane, turn_budget) in &schedule[..count] {
             if batch.bytes.len() >= self.gather_limit {
                 break;
             }
-            self.write_lane_turn(lane, turn_budget, now, batch);
+            if self.write_lane_turn(lane, turn_budget, now, batch) {
+                match lane {
+                    Lane::Control => served_ctrl = true,
+                    Lane::Bulk => served_bulk = true,
+                    Lane::Protocol => {}
+                }
+            }
+        }
+        if served_ctrl || !self.has_tcp_backlog(Lane::Control) {
+            self.tcp_starved_since[0] = None;
+        } else {
+            self.tcp_starved_since[0].get_or_insert(now);
+        }
+        if served_bulk || !self.has_tcp_backlog(Lane::Bulk) {
+            self.tcp_starved_since[1] = None;
+        } else {
+            self.tcp_starved_since[1].get_or_insert(now);
         }
     }
 
@@ -4221,9 +4261,10 @@ impl<V: Verbs> PeerSender<V> {
         turn_budget: usize,
         now: Instant,
         batch: &mut TcpWriteBatch,
-    ) {
+    ) -> bool {
         let idx = lane.index();
         let mut class_bytes = 0usize;
+        let mut served = false;
         loop {
             if class_bytes >= turn_budget && class_bytes > 0 {
                 break;
@@ -4246,6 +4287,7 @@ impl<V: Verbs> PeerSender<V> {
                         _ => break,
                     };
                     if let Some(msg) = next_msg {
+                        served = true;
                         if msg.version != self.tcp_version {
                             self.shared
                                 .counters
@@ -4282,6 +4324,7 @@ impl<V: Verbs> PeerSender<V> {
                     let Some(msg) = self.shared.queues.pop(lane) else {
                         break;
                     };
+                    served = true;
                     if msg.version != self.tcp_version {
                         self.shared
                             .counters
@@ -4295,6 +4338,7 @@ impl<V: Verbs> PeerSender<V> {
                 }
             }
         }
+        served
     }
 }
 
@@ -6986,5 +7030,140 @@ mod tests {
         assert!(t.is_peer_unknown());
         assert_eq!(t.peer_delivered(), None);
         assert_eq!(t.begin_resend([1, 0, 0]), Err(ResendError::TimedOut));
+    }
+
+    #[test]
+    fn drive_tcp_turns_never_starves_protocol_behind_aged_bulk_and_grants_floors_under_protocol_flood()
+     {
+        use zr_io::rdma::stand_in::Fabric;
+
+        const PROTO_TAG: u8 = 3; // Commit (Lane::Protocol)
+        const CTRL_TAG: u8 = 8; // Headers (Lane::Control)
+        const BULK_TAG: u8 = 13; // InstallSnap (Lane::Bulk)
+
+        let make_frame = |tag: u8, len: usize| -> Bytes {
+            let mut raw = vec![0u8; len.max(16)];
+            raw[0] = tag;
+            Bytes::from(raw)
+        };
+        let lanes_in_batch = |batch: &TcpWriteBatch| -> Vec<Lane> {
+            parse_tcp_wire(&batch.bytes, DEFAULT_MAX_MESSAGE, true)
+                .expect("parse TCP wire batch")
+                .into_iter()
+                .filter_map(|item| match item {
+                    WireItem::Message(bytes) => Some(message_lane(&bytes)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let fabric = Fabric::new(77);
+        let cfg = NodeConfig::with_defaults(0, 7, 2, "sim0");
+        let inbound = Arc::new(CountInbound(AtomicU64::new(0)));
+        let mut node = Node::open(fabric.stand_in(), cfg, inbound, 4).expect("open node");
+        let (shared, mut sender) = node
+            .add_peer(1, 1, Arc::new(Wake::new()))
+            .expect("add peer");
+        sender.set_tcp_connection(true, 1);
+
+        let floor_wait = shared.queues().limits().floor_wait;
+        let t0 = Instant::now();
+
+        // 1. Aged 1 MiB bulk backlog on a slow TCP link must never starve protocol
+        //    heartbeats: bulk is actively served every turn, so `tcp_starved_since`
+        //    stays `None` and protocol always runs ahead of bulk.
+        for _ in 0..8 {
+            assert!(
+                shared
+                    .queues()
+                    .try_send(1, make_frame(BULK_TAG, 1 << 20), t0)
+            );
+        }
+        let mut batch = TcpWriteBatch::default();
+        for turn in 0..6u64 {
+            let now = t0 + floor_wait + Duration::from_millis(10 + turn * 20);
+            assert!(shared.queues().try_send(1, make_frame(PROTO_TAG, 32), now));
+            sender.step_tcp_and_transitions(now, &mut batch);
+            let lanes = lanes_in_batch(&batch);
+            assert!(
+                !lanes.is_empty(),
+                "turn {turn} must emit protocol and bulk traffic"
+            );
+            assert_eq!(
+                lanes[0],
+                Lane::Protocol,
+                "aged bulk starved protocol on turn {turn}: {lanes:?}"
+            );
+            assert!(
+                lanes.contains(&Lane::Bulk),
+                "bulk should still make progress alongside small protocol frame on turn {turn}"
+            );
+        }
+        // Drain remaining 2 bulk chunks.
+        for turn in 0..2u64 {
+            let now = t0 + floor_wait + Duration::from_millis(200 + turn * 20);
+            sender.step_tcp_and_transitions(now, &mut batch);
+            assert_eq!(lanes_in_batch(&batch), vec![Lane::Bulk]);
+        }
+
+        // 2. Sustained protocol flood (>= gather_limit per turn) actually starves
+        //    control and bulk; after `floor_wait` without service both receive
+        //    their rescue floor ahead of protocol, then cooldown resets immediately.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(shared.queues().try_send(1, make_frame(CTRL_TAG, 128), t1));
+        assert!(shared.queues().try_send(1, make_frame(BULK_TAG, 128), t1));
+        for _ in 0..64 {
+            assert!(
+                shared
+                    .queues()
+                    .try_send(1, make_frame(PROTO_TAG, 32 * 1024), t1)
+            );
+        }
+
+        // Turn 1 (t1): protocol fills the gather budget; starvation clock starts.
+        sender.step_tcp_and_transitions(t1, &mut batch);
+        let turn1 = lanes_in_batch(&batch);
+        assert!(!turn1.is_empty());
+        assert!(turn1.iter().all(|&l| l == Lane::Protocol), "{turn1:?}");
+
+        // Turn 2 (t1 + floor_wait / 2): still below floor_wait -> protocol only.
+        let t2 = t1 + floor_wait / 2;
+        sender.step_tcp_and_transitions(t2, &mut batch);
+        let turn2 = lanes_in_batch(&batch);
+        assert!(!turn2.is_empty());
+        assert!(turn2.iter().all(|&l| l == Lane::Protocol), "{turn2:?}");
+
+        // Turn 3 (t1 + floor_wait): starved >= floor_wait -> control & bulk rescue floors fire first.
+        let t3 = t1 + floor_wait;
+        sender.step_tcp_and_transitions(t3, &mut batch);
+        let turn3 = lanes_in_batch(&batch);
+        assert!(turn3.len() >= 2, "{turn3:?}");
+        assert_eq!(turn3[0], Lane::Control, "{turn3:?}");
+        assert_eq!(turn3[1], Lane::Bulk, "{turn3:?}");
+
+        // Turn 4 (t3 + 1 ms): fresh aged control/bulk must wait a new floor_wait
+        // after Turn 3 serviced them -> back to protocol priority immediately.
+        assert!(shared.queues().try_send(1, make_frame(CTRL_TAG, 128), t1));
+        assert!(shared.queues().try_send(1, make_frame(BULK_TAG, 128), t1));
+        let t4 = t3 + Duration::from_millis(1);
+        sender.step_tcp_and_transitions(t4, &mut batch);
+        let turn4 = lanes_in_batch(&batch);
+        assert!(!turn4.is_empty());
+        assert!(turn4.iter().all(|&l| l == Lane::Protocol), "{turn4:?}");
+
+        // 3. Disconnecting TCP clears starvation timers so reconnect serves protocol first.
+        assert_eq!(sender.tcp_starved_since, [Some(t4), Some(t4)]);
+        sender.set_tcp_connection(false, 1);
+        assert_eq!(sender.tcp_starved_since, [None, None]);
+        sender.set_tcp_connection(true, 1);
+        let t5 = t4 + floor_wait + Duration::from_millis(10);
+        sender.step_tcp_and_transitions(t5, &mut batch);
+        let turn5 = lanes_in_batch(&batch);
+        assert!(!turn5.is_empty());
+        assert!(turn5.iter().all(|&l| l == Lane::Protocol), "{turn5:?}");
+
+        drop(sender);
+        drop(shared);
+        let _ = node.stop(t5);
     }
 }
