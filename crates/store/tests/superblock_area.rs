@@ -144,7 +144,7 @@ fn superblock_group_area_two_copy_pair_repairs_and_round_trips_both_stores() {
         let cur_first = disk_mid.read_file(META, first_new_file).expect("first");
         let cur_second = disk_mid.read_file(META, second_new_file).expect("second");
         if cur_first.len() >= AREA_OFFSET as usize + a1.len()
-            && &cur_first[AREA_OFFSET as usize..AREA_OFFSET as usize + a1.len()] == &*a1
+            && cur_first[AREA_OFFSET as usize..AREA_OFFSET as usize + a1.len()] == *a1
             && cur_second == before_second
         {
             // Next step syncs the first copy while leaving the second copy untouched.
@@ -201,7 +201,7 @@ fn superblock_group_area_two_copy_pair_repairs_and_round_trips_both_stores() {
             .expect("twin");
         let cur_main = disk_torn1.read_file(META, SUPERBLOCK_NAME).expect("main");
         if cur_twin.len() >= AREA_OFFSET as usize + a1.len()
-            && &cur_twin[AREA_OFFSET as usize..AREA_OFFSET as usize + a1.len()] == &*a1
+            && cur_twin[AREA_OFFSET as usize..AREA_OFFSET as usize + a1.len()] == *a1
             && cur_main == old_gen2
         {
             assert!(sb.write_step().expect("sync first copy").is_none());

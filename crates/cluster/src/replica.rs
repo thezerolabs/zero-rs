@@ -1083,7 +1083,8 @@ impl Replica {
             None => {
                 config.check().map_err(BootError)?;
                 let members = config.formation_members().map_err(BootError)?;
-                let initial_mark = if boot.superblock.is_none() {
+                let untrusted = boot.superblock.is_none();
+                let initial_mark = if untrusted {
                     AreaMark::Healing
                 } else {
                     AreaMark::None
@@ -1093,7 +1094,7 @@ impl Replica {
                     0,
                     MemberRole::Member,
                     initial_mark,
-                    true,
+                    untrusted,
                 )
             }
         };

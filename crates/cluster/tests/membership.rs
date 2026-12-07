@@ -588,10 +588,12 @@ fn four_member_group_decides_on_three_and_stalls_on_two() {
         ..SuperblockState::default()
     });
     g.crash(absent);
-    // Cut helper too so only primary (1 other) answers rec.
+    // Cut helper too so only primary (1 other) answers rec; stay under 2 * election_timeout
+    // (160ms) so the primary remains in normal status while answering recovery retries.
     g.cut(rec, helper, true);
     g.start(rec);
-    g.run(200);
+    g.run(60);
+    assert_eq!(g.replica(p).role(), Role::Primary);
     assert_eq!(
         g.replica(rec).role(),
         Role::Recovering,
