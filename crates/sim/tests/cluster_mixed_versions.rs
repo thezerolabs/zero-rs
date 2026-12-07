@@ -5,6 +5,7 @@
 //! unknown tags are dropped and counted in [`ClusterReport::unknown_tags`]
 //! without recording an anomaly, while malformed frames of known tags still
 //! break [`ClusterRule::Anomaly`].
+#![forbid(unsafe_code)]
 
 use bytes::Bytes;
 use zero_rs_sim::{
@@ -164,8 +165,8 @@ fn mixed_versions_flag_preserves_bit_exact_digest_when_no_unknown_tags() {
     cfg_on.mixed_versions = true;
 
     let plan = ClusterPlan::calm(200);
-    let r_off = run_cluster(cfg_off, plan.clone()).unwrap_or_else(|f| panic!("{f}"));
-    let r_on = run_cluster(cfg_on, plan).unwrap_or_else(|f| panic!("{f}"));
+    let r_off = run_cluster(cfg_off, &plan).unwrap_or_else(|f| panic!("{f}"));
+    let r_on = run_cluster(cfg_on, &plan).unwrap_or_else(|f| panic!("{f}"));
     assert_eq!(r_off.digest, r_on.digest);
     assert_eq!(r_off, r_on);
     assert_eq!(r_off.unknown_tags, 0);

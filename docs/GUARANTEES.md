@@ -795,18 +795,18 @@ writes before the later stores are checked.
 
 ### On-disk formats and reading with the release before
 
-Every on-disk format carries a version in its header and refuses any later
-version it does not know, naming the version it saw (`crates/wal/tests/unknown_format.rs`,
-`crates/core/tests/record_scope.rs`, `crates/zero-rs/tests/upgrade_0_2.rs`,
-and `crates/wal/src/superblock.rs`). Whether zero-rs 0.2.0 can open what
-0.3.0 wrote depends on the format:
+Every versioned binary on-disk format carries a version in its header and
+refuses any later version it does not know, naming the version it saw
+(`crates/wal/tests/unknown_format.rs`, `crates/core/tests/record_scope.rs`,
+`crates/zero-rs/tests/upgrade_0_2.rs`, and `crates/wal/src/superblock.rs`).
+Whether zero-rs 0.2.0 can open what 0.3.0 wrote depends on the format:
 
 | Format | What 0.3.0 reads and writes | Can 0.2.0 open what 0.3.0 wrote? |
 |---|---|---|
 | Write-ahead log (`ZRWAL`) | Reads v1, v2, v3, v5 (single-node) and v4 (replica). Leaves a 0.2.0 v1 segment as it is until the first append, which closes it and opens a padded v5 segment (D402, D501). | **No, from the first append on (D294).** Before any append, 0.2.0 opens the untouched v1 segments. After the first append (or in any new 0.3.0 log or replica log), 0.2.0 refuses the segment, naming its format version. |
-| Partition snapshots (`ZRSS` file, `ZRSNAP` payload) | Reads file v1 and payload v2 through v5; writes file v1 and payload v2 when only 0.2-compatible fields are present, or v3 through v5 for newer fields (scoped idempotency keys, kernel tables). | **Only payload v2.** 0.2.0 reads file v1 carrying payload v2; it refuses payload v3 and above, naming the version. |
+| Partition snapshots (`ZRSS` file, `ZRSNAP` payload) | Reads file v1 and payload v2 through v5; writes file v1 and payload v2 when only 0.2-compatible fields are present, or v3 through v5 for newer fields (scoped idempotency keys, system entries, incarnation boundaries). Kernel tables append a trailing section even on v2. | **Only payload v2 without kernel tables.** 0.2.0 reads file v1 carrying payload v2 (with no tables section); it refuses payload v3 and above, naming the version, and refuses a trailing tables section. |
 | Map views (`FileViewStore`: `ZRVB` base, `ZRVJ` journal) | Reads base v1–v2 and journal v1–v2; writes padded journal v2 (D503), base v1 for small one-step compactions, and base v2 for stepped or submitted compactions. | **No, after the first commit in 0.3.0.** Before any commit, a 0.2.0 view stays on v1. Once 0.3.0 commits (moving the view to journal v2) or writes a v2 base, 0.2.0 refuses it, naming version 2. |
-| Disk-backed views (`DiskViewStore`) | New in 0.3.0 (`ZRVD`, `ZRVB`, `ZRVI`, `ZRVC`). | **No:** 0.2.0 has no `DiskViewStore`. |
+| Disk-backed views (`DiskViewStore`) | New in 0.3.0 (`ZRVD`, `ZRVM`, `ZRVN`, `ZRVK`, `ZRVC`, `ZRVB`, `ZRVI`). | **No:** 0.2.0 has no `DiskViewStore`. |
 | Blob store (`FileBlobStore`: `ZRBL`) | Reads and writes file v1; adds staging files (`staged-*.blob`, `pinned-*.lsn`, `swept.time`) only when staging is used. | **Yes for committed shared-scope blobs.** 0.2.0 ignores staging files and refuses tenant-keyed blobs as damaged (hash mismatch against filename). |
 | Partitions file (`partitions`) | Preserves an unseeded 0.2.0 `WholeKey` file byte for byte; writes seeded or `Prefix`-rule files when configured. | **Only unseeded `WholeKey` files.** 0.2.0 refuses seeded or `Prefix`-rule files as damage. |
 | JSON Lines export (`JsonlSink`) | Opens 0.2.0 exports and begins a new checksummed, unit-padded file on open (D504). | **No, once 0.3.0 has opened the export,** even with nothing appended. |
@@ -821,8 +821,8 @@ call zero-rs 0.2.0 has (handshake, `ping`, `command`, `command_idem`,
 
 - **A 0.2.0 client against a 0.3.0 server** sends no hello and no
   `MESSAGE_BATCH`; the 0.3.0 server speaks protocol version 1 unchanged,
-  sends no `OUTBOUND_BATCH`, and maps `NotLeader` to `Stopped` (D256,
-  D360).
+  sends no `OUTBOUND_BATCH`, maps `NotLeader` to `Stopped` (D256, D360),
+  and maps `Damaged` (16) to `Internal` (12).
 - **A 0.3.0 client against a 0.2.0 server** sends its hello ping, receives a
   plain pong from the 0.2.0 server, falls back to protocol version 1
   (`Client::version() == 1`), and completes every 0.2.0 call without sending

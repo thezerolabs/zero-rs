@@ -75,6 +75,14 @@ cross_pid=""
 cleanup_cross() {
   if [ -n "$cross_pid" ]; then
     kill "$cross_pid" 2>/dev/null || true
+    kill_wait=0
+    while kill -0 "$cross_pid" 2>/dev/null && [ "$kill_wait" -lt 20 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      kill_wait=$((kill_wait + 1))
+    done
+    if kill -0 "$cross_pid" 2>/dev/null; then
+      kill -9 "$cross_pid" 2>/dev/null || true
+    fi
     wait "$cross_pid" 2>/dev/null || true
     cross_pid=""
   fi
@@ -120,7 +128,7 @@ build_cross() {
     mkdir -p "$cur" || return 1
     case "$work" in
       "$this"/*)
-        rel_work="${work#"$this"/}"
+        rel_work=${work#"$this"/}
         (cd "$this" && tar --exclude="$rel_work" -cf - \
           Cargo.toml Cargo.lock README.md crates protocols ext bench) \
           | (cd "$cur" && tar -xf -) || return 1
@@ -145,11 +153,12 @@ build_cross() {
 
 run_cross_pair() {
   label=$1
-  srv_bin=$2
-  cli_bin=$3
-  peer=$4
+  subdir=$2
+  srv_bin=$3
+  cli_bin=$4
+  peer=$5
 
-  run_dir="$work/cross"
+  run_dir="$work/cross/$subdir"
   rm -rf "$run_dir" || return 1
   mkdir -p "$run_dir" || return 1
   addr_file="$run_dir/addr"
@@ -192,6 +201,14 @@ run_cross_pair() {
   if kill -0 "$cross_pid" 2>/dev/null; then
     echo "make.sh: $label server did not stop cleanly; killing it" >&2
     kill "$cross_pid" 2>/dev/null || true
+    kill_wait=0
+    while kill -0 "$cross_pid" 2>/dev/null && [ "$kill_wait" -lt 20 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      kill_wait=$((kill_wait + 1))
+    done
+    if kill -0 "$cross_pid" 2>/dev/null; then
+      kill -9 "$cross_pid" 2>/dev/null || true
+    fi
     rc=1
   fi
   srv_rc=0
@@ -210,8 +227,8 @@ run_cross_pair() {
 run_cross() {
   build_cross || return 1
   cross_failed=0
-  run_cross_pair "0.2.0 client -> current server" "$cur_cross" "$old_cross" current || cross_failed=1
-  run_cross_pair "current client -> 0.2.0 server" "$old_cross" "$cur_cross" 0.2.0 || cross_failed=1
+  run_cross_pair "0.2.0 client -> current server" v0_2-to-cur "$cur_cross" "$old_cross" current || cross_failed=1
+  run_cross_pair "current client -> 0.2.0 server" cur-to-v0_2 "$old_cross" "$cur_cross" 0.2.0 || cross_failed=1
   return "$cross_failed"
 }
 
