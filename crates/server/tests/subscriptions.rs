@@ -160,7 +160,7 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
                 topic: key,
                 position,
             },
-            Outcome::Ended { refusal, .. } => return Delivery::Ended(request, refusal),
+            Outcome::Ended { refusal, .. } => return Delivery::Ended(request, *refusal),
             Outcome::Durable {
                 incarnation,
                 position,

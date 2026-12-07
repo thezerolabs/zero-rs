@@ -196,7 +196,7 @@ pub(crate) fn delivery<A: App>(
                 topic: key,
                 position,
             },
-            Outcome::Ended { refusal, .. } => return (conn, Delivery::Ended(request, refusal)),
+            Outcome::Ended { refusal, .. } => return (conn, Delivery::Ended(request, *refusal)),
             Outcome::Durable {
                 incarnation,
                 position,

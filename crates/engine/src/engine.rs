@@ -431,8 +431,9 @@ pub enum Outcome<A: App> {
     Ended {
         /// The key subscribed to.
         key: Bytes,
-        /// Why.
-        refusal: Refusal,
+        /// Why. Boxed so this rare notice never inflates [`Outcome`] for every
+        /// command reply and push.
+        refusal: Box<Refusal>,
     },
     /// The requested position is durable in `incarnation`.
     Durable {
@@ -3505,7 +3506,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     token,
                     Outcome::Ended {
                         key,
-                        refusal: refusal.clone(),
+                        refusal: Box::new(refusal.clone()),
                     },
                 );
             }
@@ -3536,7 +3537,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 job.token,
                 Outcome::Ended {
                     key: job.key,
-                    refusal: refusal.clone(),
+                    refusal: Box::new(refusal.clone()),
                 },
             );
         }
@@ -4578,10 +4579,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 job.token.clone(),
                 Outcome::Ended {
                     key: job.key.clone(),
-                    refusal: Refusal::damaged(
+                    refusal: Box::new(Refusal::damaged(
                         damaged,
                         "the log cannot read back or decode a record this subscription needs",
-                    ),
+                    )),
                 },
             );
         }
@@ -4888,7 +4889,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => {
                             Outcome::Ended {
                                 key,
-                                refusal: stopped(),
+                                refusal: Box::new(stopped()),
                             }
                         }
                         Outcome::Subscribed { .. } => {
@@ -4941,7 +4942,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     token,
                     Outcome::Ended {
                         key,
-                        refusal: stopped(),
+                        refusal: Box::new(stopped()),
                     },
                 );
             }
@@ -4974,7 +4975,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 job.token,
                 Outcome::Ended {
                     key: job.key,
-                    refusal: stopped(),
+                    refusal: Box::new(stopped()),
                 },
             );
         }

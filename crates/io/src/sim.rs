@@ -829,6 +829,9 @@ struct Disk {
     /// disk (D250). At most [`SPARE_BUFFERS`], none larger than
     /// [`SPARE_BUFFER_BYTES`].
     spare: Vec<Vec<u8>>,
+    /// Reusable scratch buffer for draining pending entries during sync, so a
+    /// steady stream of writes and syncs allocates nothing (D250).
+    sync_scratch: Vec<Pend>,
     /// What files report from [`File::direct_align`].
     direct_align: usize,
     /// What files report from [`File::write_unit`], unless their
@@ -1034,12 +1037,12 @@ impl Disk {
     /// medium, or reach it at another place ([`Faults::lost_write`],
     /// [`Faults::misdirected_write`]). The sync succeeds all the same, and
     /// the cache goes on showing the write where it belongs.
-    fn apply_synced_pends(&mut self, id: u64, items: Vec<Pend>) {
+    fn apply_synced_pends(&mut self, id: u64, items: &mut Vec<Pend>) {
         let lies = self.undisturbed == 0
             && (self.faults.lost_write.0 > 0 || self.faults.misdirected_write.0 > 0);
         let (mut lost, mut astray) = (0, 0);
         if let Some(f) = self.files.get_mut(&id) {
-            for p in items {
+            for p in items.drain(..) {
                 let fate = match &p {
                     Pend::Write { offset, data } if self.undisturbed == 0 && !data.is_empty() => {
                         let (at, len, durable) = (*offset as usize, data.len(), f.durable.len());
@@ -1077,50 +1080,65 @@ impl Disk {
     }
 
     fn sync_ok(&mut self, id: u64) {
-        let items = match self.files.get_mut(&id) {
-            Some(f) => {
-                f.pending_meta.clear();
+        let mut items = std::mem::take(&mut self.sync_scratch);
+        items.clear();
+        let found = if let Some(f) = self.files.get_mut(&id) {
+            f.pending_meta.clear();
+            items.extend(
                 f.handed
                     .drain(..)
                     .map(|(_, p)| p)
-                    .chain(f.pending.drain(..))
-                    .collect()
-            }
-            None => return,
+                    .chain(f.pending.drain(..)),
+            );
+            true
+        } else {
+            false
         };
-        self.apply_synced_pends(id, items);
+        if found {
+            self.apply_synced_pends(id, &mut items);
+        }
+        items.clear();
+        self.sync_scratch = items;
     }
 
-    /// Drains and preserves order of pending changes matching `pred`.
+    /// Drains and preserves order of pending changes matching `pred` without
+    /// discarding buffer capacity.
     fn take_pending_where(
         f: &mut FileState,
+        taken: &mut Vec<Pend>,
         mut pred: impl FnMut(Nanos, u64) -> bool,
-    ) -> Vec<Pend> {
-        let old_p = std::mem::take(&mut f.pending);
-        let old_m = std::mem::take(&mut f.pending_meta);
-        let mut taken = Vec::new();
-        for (p, m) in old_p.into_iter().zip(old_m) {
+    ) {
+        let mut i = 0;
+        while i < f.pending.len() {
+            let m = f.pending_meta[i];
             if pred(m.0, m.1) {
-                taken.push(p);
+                taken.push(f.pending.remove(i));
+                f.pending_meta.remove(i);
             } else {
-                f.pending.push(p);
-                f.pending_meta.push(m);
+                i += 1;
             }
         }
-        taken
     }
 
     /// Syncs only pending writes of `id` that landed in the cache at or before
-    /// `cutoff` (`K > 1` model).
+    /// `cutoff`.
     fn sync_ok_up_to(&mut self, id: u64, cutoff: Nanos) {
-        let items = match self.files.get_mut(&id) {
-            Some(f) => Self::take_pending_where(f, |landed, _| landed <= cutoff),
-            None => return,
+        let mut items = std::mem::take(&mut self.sync_scratch);
+        items.clear();
+        let found = if let Some(f) = self.files.get_mut(&id) {
+            Self::take_pending_where(f, &mut items, |landed, _| landed <= cutoff);
+            true
+        } else {
+            false
         };
-        self.apply_synced_pends(id, items);
+        if found {
+            self.apply_synced_pends(id, &mut items);
+        }
+        items.clear();
+        self.sync_scratch = items;
     }
 
-    fn gamble_pends(&mut self, id: u64, items: Vec<Pend>, record_wb_err: bool) {
+    fn gamble_pends(&mut self, id: u64, items: &mut Vec<Pend>, record_wb_err: bool) {
         let Some(f) = self.files.get_mut(&id) else {
             return;
         };
@@ -1129,14 +1147,14 @@ impl Disk {
         }
         let mut durable = std::mem::take(&mut f.durable);
         let held = f.inherited.take();
-        for p in &items {
+        for p in items.iter() {
             self.gamble(&mut durable, held.as_deref(), p);
         }
         if let Some(f) = self.files.get_mut(&id) {
             f.durable = durable;
             f.inherited = held;
         }
-        for p in items {
+        for p in items.drain(..) {
             if let Pend::Write { data, .. } = p {
                 keep_spare(&mut self.spare, data);
             }
@@ -1147,42 +1165,64 @@ impl Disk {
     /// held for the file, is settled now, at random, and stays hidden until
     /// a crash.
     fn sync_failed(&mut self, id: u64) {
-        let (items, bump_err) = match self.files.get_mut(&id) {
+        let mut items = std::mem::take(&mut self.sync_scratch);
+        items.clear();
+        let bump_err = match self.files.get_mut(&id) {
             Some(f) => {
                 f.pending_meta.clear();
                 let bump = !f.cursors.is_empty();
-                let items = f
-                    .handed
-                    .drain(..)
-                    .map(|(_, p)| p)
-                    .chain(f.pending.drain(..))
-                    .collect();
-                (items, bump)
+                items.extend(
+                    f.handed
+                        .drain(..)
+                        .map(|(_, p)| p)
+                        .chain(f.pending.drain(..)),
+                );
+                Some(bump)
             }
-            None => return,
+            None => None,
         };
-        self.gamble_pends(id, items, bump_err);
+        if let Some(bump_err) = bump_err {
+            self.gamble_pends(id, &mut items, bump_err);
+        }
+        items.clear();
+        self.sync_scratch = items;
     }
 
-    /// Fails a sync covering writes landed at or before `cutoff` (`K > 1`),
+    /// Fails a sync covering writes landed at or before `cutoff`,
     /// gambling only those writes and advancing the file's writeback error counter.
     fn sync_failed_up_to(&mut self, id: u64, cutoff: Nanos) {
-        let items = match self.files.get_mut(&id) {
-            Some(f) => Self::take_pending_where(f, |landed, _| landed <= cutoff),
-            None => return,
+        let mut items = std::mem::take(&mut self.sync_scratch);
+        items.clear();
+        let found = if let Some(f) = self.files.get_mut(&id) {
+            Self::take_pending_where(f, &mut items, |landed, _| landed <= cutoff);
+            true
+        } else {
+            false
         };
-        self.gamble_pends(id, items, true);
+        if found {
+            self.gamble_pends(id, &mut items, true);
+        }
+        items.clear();
+        self.sync_scratch = items;
     }
 
     /// Gambles only the partial write produced by `op_seq` when its write half
     /// failed before `fdatasync`, leaving other slots' pending bytes and the
     /// file's writeback error counter untouched.
     fn gamble_op_pend(&mut self, id: u64, op_seq: u64) {
-        let items = match self.files.get_mut(&id) {
-            Some(f) => Self::take_pending_where(f, |_, seq| seq == op_seq),
-            None => return,
+        let mut items = std::mem::take(&mut self.sync_scratch);
+        items.clear();
+        let found = if let Some(f) = self.files.get_mut(&id) {
+            Self::take_pending_where(f, &mut items, |_, seq| seq == op_seq);
+            true
+        } else {
+            false
         };
-        self.gamble_pends(id, items, false);
+        if found {
+            self.gamble_pends(id, &mut items, false);
+        }
+        items.clear();
+        self.sync_scratch = items;
     }
 
     /// Reads and optionally advances the writeback error cursor for `(owner, slot)`.
@@ -2396,6 +2436,7 @@ impl SimDisk {
                 fail_writes: 0,
                 stats: SimStats::default(),
                 spare: Vec::with_capacity(SPARE_BUFFERS),
+                sync_scratch: Vec::new(),
                 direct_align: 1,
                 write_unit: crate::MIN_WRITE_UNIT,
                 flush: SharedFlush::default(),
