@@ -536,8 +536,16 @@ fn crash_cut_at_every_write_and_torn_sectors() {
         );
     }
     // Cut 3 has table A, table B, and superblock A durable -> recovers clean empty store!
-    verify_recovered_matches_any(dev.snapshot_at(3).unwrap(), &[s0.clone()], "format cut 3");
-    verify_recovered_matches_any(dev.snapshot_at(4).unwrap(), &[s0], "format cut 4");
+    verify_recovered_matches_any(
+        dev.snapshot_at(3).unwrap(),
+        std::slice::from_ref(&s0),
+        "format cut 3",
+    );
+    verify_recovered_matches_any(
+        dev.snapshot_at(4).unwrap(),
+        std::slice::from_ref(&s0),
+        "format cut 4",
+    );
 
     let mut torn_checks = 0usize;
     let mut double_crash_checks = 0usize;
@@ -769,7 +777,8 @@ fn damaged_superblock_copies_and_generation_mismatch() {
     assert_corrupt(BlockStore::open(d, SECRET), "both superblocks corrupt");
 
     // 9. Unknown version, non-zero flags, non-zero reserved/padding bytes -> fail-closed Corrupt.
-    let sb_mutators: [(&str, fn(&mut [u8])); 4] = [
+    type BytesMutator = (&'static str, fn(&mut [u8]));
+    let sb_mutators: [BytesMutator; 4] = [
         ("unknown version", |u| {
             u[8..12].copy_from_slice(&2u32.to_le_bytes());
         }),
@@ -855,7 +864,8 @@ fn segment_table_damage_and_disagreements_with_data_area() {
     assert_corrupt(BlockStore::open(d, SECRET), "same-gen differing tables");
 
     // 4. Unknown table version, non-zero flags, unknown slot state, format_id mismatch -> Corrupt.
-    let tb_mutators: [(&str, fn(&mut [u8])); 5] = [
+    type BytesMutator = (&'static str, fn(&mut [u8]));
+    let tb_mutators: [BytesMutator; 5] = [
         ("table version", |t| {
             t[8..12].copy_from_slice(&9u32.to_le_bytes());
         }),
@@ -1341,7 +1351,8 @@ fn rotation_errors_either_issue_zero_writes_or_latch_stopped() {
 
     // 1. Pre-write overflow cases during rotation must return Invalid with ZERO
     //    writes issued and must NOT stop the store.
-    let overflow_cases: [(&str, fn(&mut SegmentTable)); 2] = [
+    type TableMutator = (&'static str, fn(&mut SegmentTable));
+    let overflow_cases: [TableMutator; 2] = [
         ("slot write_generation == u64::MAX", |t| {
             t.slots[1].write_generation = u64::MAX;
         }),
