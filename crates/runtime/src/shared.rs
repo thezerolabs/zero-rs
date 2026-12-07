@@ -18,7 +18,7 @@ use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs, share_for};
 use crate::follow::FollowerLagTable;
-use crate::group::GroupInbox;
+use crate::group::{GroupControl, GroupInbox};
 use crate::load::TablesShared;
 use crate::request::{Request, Token};
 use crate::scrub::ScrubCounts;
@@ -106,6 +106,13 @@ pub(crate) struct PartShared<A: App> {
     /// Per-partition command latency histogram, written only by the partition
     /// thread on its own cache line and read without locks.
     pub(crate) latency: CachePadded<AtomicHistogram>,
+    /// Whether this slot currently holds no replica while its queue is closed
+    /// (for a slot where no replica has ever started, or briefly during a live
+    /// stop while the queue drains). Read only on the cold closed-queue path.
+    pub(crate) no_replica: AtomicBool,
+    /// Live replica lifecycle controller for a replication group runtime. Set
+    /// once on partition 0 at group start; unset on single-node runtimes.
+    pub(crate) group_control: OnceLock<Arc<GroupControl<A>>>,
 }
 
 impl<A: App> PartShared<A> {
@@ -137,6 +144,8 @@ impl<A: App> PartShared<A> {
             resubmit_pause: AtomicU64::new(0),
             incarnation: AtomicU32::new(0),
             latency: CachePadded::default(),
+            no_replica: AtomicBool::new(false),
+            group_control: OnceLock::new(),
         }
     }
 
@@ -252,21 +261,29 @@ impl<A: App> PartShared<A> {
         }
     }
 
-    /// What a sender is told who finds the queue closed. A runtime that is
-    /// shutting down closes it, and so does a partition whose thread
-    /// failed while the runtime goes on: then the sender is told that the
-    /// partition stopped, and why, as health is (DX11221).
+    /// What a sender is told who finds the queue closed: `ShuttingDown` when
+    /// the runtime is shutting down, `Stopped` with the failure reason when a
+    /// partition failed while the runtime goes on, or `NotLeader` with no
+    /// leader when the slot holds no replica (for instance before a first
+    /// replica has ever started in it, or if it reopened while this refusal
+    /// was being built).
     pub(crate) fn closed(&self, shutting_down_now: bool) -> Refusal {
-        if shutting_down_now || !self.stopped.load(Ordering::SeqCst) {
+        if shutting_down_now {
             return shutting_down();
         }
-        let reason = self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .unwrap_or_else(|| "the partition stopped".to_string());
-        Refusal::new(RefusalCode::Stopped, reason)
+        if self.stopped.load(Ordering::SeqCst) {
+            let reason = self
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_else(|| "the partition stopped".to_string());
+            return Refusal::new(RefusalCode::Stopped, reason);
+        }
+        if self.no_replica.load(Ordering::SeqCst) || !self.tx.is_closed() {
+            return no_replica();
+        }
+        shutting_down()
     }
 
     /// Wakes the thread if it sleeps, for something just given to it.
@@ -1387,6 +1404,11 @@ pub(crate) fn shutting_down() -> Refusal {
     Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down")
 }
 
+/// Refusal answered for a partition slot that currently holds no replica.
+pub(crate) fn no_replica() -> Refusal {
+    Refusal::not_leader(None, "this node does not hold a replica of the partition")
+}
+
 /// Models of the embedding program's count of places and of its drops that
 /// wait, under loom.
 ///
@@ -1830,5 +1852,43 @@ mod tests {
         let slow = drops.slow.load(Ordering::Relaxed);
         assert!((2..=3).contains(&slow), "{slow}");
         check(&drops);
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn closed_distinguishes_shutting_down_stopped_and_no_replica() {
+        let (tx, mut rx) = mpsc::channel::<Request<zr_testkit::ledger::Ledger>>(4);
+        let part = PartShared::new(tx, Stall::new());
+
+        // Never-started slot: queue closed with `no_replica` set -> NotLeader with no leader.
+        rx.close(|_| {});
+        part.no_replica.store(true, Ordering::SeqCst);
+        let refusal = part.closed(false);
+        assert_eq!(refusal.code, RefusalCode::NotLeader);
+        assert_eq!(refusal.leader, None);
+
+        // Runtime shutdown takes precedence over `no_replica`.
+        assert_eq!(part.closed(true).code, RefusalCode::ShuttingDown);
+
+        // If the queue reopened between a failed push and `closed(false)`, still answer NotLeader.
+        rx.reopen();
+        part.no_replica.store(false, Ordering::SeqCst);
+        let reopened = part.closed(false);
+        assert_eq!(reopened.code, RefusalCode::NotLeader);
+        assert_eq!(reopened.leader, None);
+
+        // Failed partition answers Stopped with its recorded reason.
+        rx.close(|_| {});
+        part.report_stop("disk failed".to_string());
+        let stopped = part.closed(false);
+        assert_eq!(stopped.code, RefusalCode::Stopped);
+        assert_eq!(stopped.detail, "disk failed");
+        assert_eq!(part.closed(true).code, RefusalCode::ShuttingDown);
+
+        // Plain closed queue with neither `stopped` nor `no_replica` answers ShuttingDown.
+        let (tx2, mut rx2) = mpsc::channel::<Request<zr_testkit::ledger::Ledger>>(4);
+        rx2.close(|_| {});
+        let part2 = PartShared::new(tx2, Stall::new());
+        assert_eq!(part2.closed(false).code, RefusalCode::ShuttingDown);
     }
 }

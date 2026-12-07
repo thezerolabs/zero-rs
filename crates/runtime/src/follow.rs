@@ -15,10 +15,10 @@
 //! - subscriptions catching up are ended as lagged, and every unsubscribe
 //!   that waited on them is answered.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zr_core::{
@@ -440,6 +440,14 @@ impl FollowerLagTable {
     /// Whether this partition's log reader reports held bytes.
     pub(crate) fn can_measure_bytes(&self) -> bool {
         self.can_measure_bytes
+    }
+
+    /// Marks every slot inactive when a partition's followers are given up so
+    /// snapshots stop reporting stale active follower lag.
+    pub(crate) fn deactivate_all(&self) {
+        for slot in &self.slots {
+            slot.deactivate();
+        }
     }
 
     /// Reads lag for every active follower as of `now`.
@@ -2515,8 +2523,226 @@ fn rest_in_flight<A: App>(
     false
 }
 
+/// Removes per-partition health notes when a partition's followers are given up
+/// so repeated live restarts do not accumulate stale entries.
+fn clear_partition_notes<A: App>(shared: &Shared<A>, partition: PartitionId) {
+    shared
+        .follower_errors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(p, _, _)| *p != partition);
+    shared
+        .view_pin_notes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(p, _, _)| *p != partition);
+}
+
+enum FollowerCmd<A: App> {
+    Take {
+        part: Box<PartFollowers<A>>,
+        reply: std_mpsc::SyncSender<Result<(), Box<PartFollowers<A>>>>,
+    },
+    GiveUp {
+        partition: PartitionId,
+        reply: std_mpsc::SyncSender<bool>,
+    },
+}
+
+struct FollowerPending<A: App> {
+    queue: VecDeque<FollowerCmd<A>>,
+    closed: bool,
+}
+
+/// Control inbox letting a live replication group hand a partition's followers
+/// to its fixed follower thread and take them back without restarting the
+/// thread.
+pub(crate) struct FollowerInbox<A: App> {
+    thread: OnceLock<std::thread::Thread>,
+    has_cmd: AtomicBool,
+    pending: Mutex<FollowerPending<A>>,
+}
+
+impl<A: App> FollowerInbox<A> {
+    /// Creates an empty, open inbox for one follower thread.
+    pub(crate) fn new() -> FollowerInbox<A> {
+        FollowerInbox {
+            thread: OnceLock::new(),
+            has_cmd: AtomicBool::new(false),
+            pending: Mutex::new(FollowerPending {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    /// Records the follower thread handle so requests can unpark it even before
+    /// its loop records itself.
+    pub(crate) fn set_thread(&self, thread: std::thread::Thread) {
+        let _ = self.thread.set(thread);
+    }
+
+    fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.has_cmd.load(Ordering::Acquire)
+    }
+
+    /// Hands `part` to the follower thread and waits until the thread adopts it
+    /// (and sets `catch_up.follower` once). Unparks the follower thread.
+    pub(crate) fn take(&self, part: PartFollowers<A>) -> Result<(), String> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.closed {
+                return Err("the follower thread has stopped".to_string());
+            }
+            pending.queue.push_back(FollowerCmd::Take {
+                part: Box::new(part),
+                reply: tx,
+            });
+            self.has_cmd.store(true, Ordering::Release);
+        }
+        self.wake();
+        match rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(returned)) => Err(format!(
+                "the follower thread could not take partition {}",
+                returned.partition
+            )),
+            Err(_) => Err("the follower thread stopped before taking the partition".to_string()),
+        }
+    }
+
+    /// Removes `partition` from the follower thread, drops its followers and
+    /// readers on that thread, and waits until that drop finishes. Returns
+    /// whether the partition was held. Unparks the follower thread.
+    pub(crate) fn give_up(&self, partition: PartitionId) -> bool {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.closed {
+                return false;
+            }
+            pending.queue.push_back(FollowerCmd::GiveUp {
+                partition,
+                reply: tx,
+            });
+            self.has_cmd.store(true, Ordering::Release);
+        }
+        self.wake();
+        rx.recv().unwrap_or(false)
+    }
+
+    fn drain(&self, shared: &Shared<A>, parts: &mut Vec<PartFollowers<A>>, stopping: bool) -> bool {
+        if !self.has_cmd.load(Ordering::Acquire) {
+            return false;
+        }
+        let cmds = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.has_cmd.store(false, Ordering::Release);
+            std::mem::take(&mut pending.queue)
+        };
+        if cmds.is_empty() {
+            return false;
+        }
+        for cmd in cmds {
+            match cmd {
+                FollowerCmd::Take { part, reply } => {
+                    let pid = part.partition;
+                    if stopping || parts.iter().any(|existing| existing.partition == pid) {
+                        let _ = reply.send(Err(part));
+                    } else {
+                        let _ = shared.parts[pid as usize]
+                            .catch_up
+                            .follower
+                            .set(std::thread::current());
+                        parts.push(*part);
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                FollowerCmd::GiveUp { partition, reply } => {
+                    if let Some(at) = parts.iter().position(|p| p.partition == partition) {
+                        let mut removed = parts.remove(at);
+                        removed.drop_catch_ups(shared);
+                        if let Some(lag) = &removed.lag {
+                            lag.deactivate_all();
+                        }
+                        if let Some(lag) = shared.parts[partition as usize].follower_lag.get() {
+                            lag.deactivate_all();
+                        }
+                        clear_partition_notes(shared, partition);
+                        // Drop every log reader, standby, view and sink on the
+                        // follower thread before acknowledging the give-up.
+                        drop(removed);
+                        let _ = reply.send(true);
+                    } else {
+                        let _ = reply.send(false);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn close(&self) {
+        let dropped = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending.closed = true;
+            self.has_cmd.store(false, Ordering::Release);
+            std::mem::take(&mut pending.queue)
+        };
+        drop(dropped);
+    }
+}
+
+struct CloseInboxOnDrop<'a, A: App>(&'a FollowerInbox<A>);
+
+impl<A: App> Drop for CloseInboxOnDrop<'_, A> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// The body of a follower thread.
-pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A>>) {
+pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, parts: Vec<PartFollowers<A>>) {
+    run_inner(shared, parts, None);
+}
+
+/// The body of a follower thread that accepts live partition take and give-up
+/// requests through `inbox`.
+pub(crate) fn run_with_inbox<A: App>(
+    shared: Arc<Shared<A>>,
+    parts: Vec<PartFollowers<A>>,
+    inbox: Arc<FollowerInbox<A>>,
+) {
+    inbox.set_thread(std::thread::current());
+    run_inner(shared, parts, Some(inbox));
+}
+
+fn run_inner<A: App>(
+    shared: Arc<Shared<A>>,
+    mut parts: Vec<PartFollowers<A>>,
+    inbox: Option<Arc<FollowerInbox<A>>>,
+) {
+    let _close_guard = inbox.as_deref().map(CloseInboxOnDrop);
     for part in &parts {
         let _ = shared.parts[part.partition as usize]
             .catch_up
@@ -2530,6 +2756,11 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
     let mut quick = false;
     loop {
         let stopping = shared.workers_stop.load(Ordering::SeqCst);
+        if let Some(inbox) = inbox.as_deref()
+            && inbox.drain(&shared, &mut parts, stopping)
+        {
+            quick = false;
+        }
         if stopping && !was_stopping {
             was_stopping = true;
             for part in &mut parts {
@@ -2630,9 +2861,18 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
                 (true, due) => Some(due.map_or(idle, |due| due.min(idle))),
                 (false, Some(due)) => Some(due),
                 // Nothing reads the log until a partition hands over a part
-                // of a catch-up, and it wakes this thread when it does.
+                // of a catch-up or a live take/give-up request arrives, and
+                // either unparks this thread when it does.
                 (false, None) => None,
             };
+            // Pairs with `FollowerInbox::wake` so a take or give-up queued
+            // right before parking is never missed.
+            fence(Ordering::SeqCst);
+            if inbox.as_deref().is_some_and(FollowerInbox::has_pending)
+                || shared.workers_stop.load(Ordering::SeqCst)
+            {
+                continue;
+            }
             // A follower whose write is in flight is woken by the write as
             // it lands, so the thread rests there for as long as it would
             // sleep, and is woken by whichever comes first: the write, or
@@ -2647,9 +2887,41 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             }
         }
     }
+    if let Some(inbox) = inbox.as_deref() {
+        inbox.close();
+    }
     for part in &mut parts {
         if let Err(text) = guarded(|| part.finish(&shared)) {
             part.set_note(&shared, THREAD, Some(format!("panicked: {text}")));
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follower_inbox_close_unblocks_waiters_and_rejects_new_requests() {
+        let inbox: FollowerInbox<zr_testkit::ledger::Ledger> = FollowerInbox::new();
+        inbox.close();
+        let part = PartFollowers::new(0, CatchUpFollower::new(Vec::new()));
+        assert!(inbox.take(part).is_err());
+        assert!(!inbox.give_up(0));
+
+        // Closing while a caller waits for `take` unblocks it instead of hanging.
+        let inbox = Arc::new(FollowerInbox::<zr_testkit::ledger::Ledger>::new());
+        let waiter_inbox = inbox.clone();
+        let waiter = std::thread::spawn(move || {
+            let part = PartFollowers::new(1, CatchUpFollower::new(Vec::new()));
+            waiter_inbox.take(part)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !inbox.has_pending() {
+            assert!(Instant::now() < deadline, "take request was not queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        inbox.close();
+        assert!(waiter.join().unwrap().is_err());
     }
 }
