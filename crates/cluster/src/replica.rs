@@ -846,10 +846,23 @@ pub struct Replica {
     mark: AreaMark,
     /// Last mark state reported durable by the store.
     durable_mark: AreaMark,
+    /// Mark `(view, position)` produced by the completed recovery round, held
+    /// across any later view changes until the anchoring superblock write
+    /// persists it (never cleared by `clear_view_state`).
+    pending_mark: Option<HealingMark>,
     /// Whether the next superblock write must include the encoded group area.
     area_dirty: bool,
     /// Whether `record` is a whole record safe to send in `Body::Epoch` notices.
     has_whole_record: bool,
+    /// Whether `record` came only from the formation configuration hint beside
+    /// no whole superblock copy (`stint` fixed at `0`, never taken from a notice).
+    hint_only: bool,
+    /// Whether this replica is stopped idle without writing or sending (e.g.,
+    /// single member with no whole copy, or formation hint rejected by notice).
+    idle: bool,
+    /// Human-readable reason when idle or waiting on a recovery round in a new
+    /// epoch after a mark check fails.
+    wait_reason: Option<&'static str>,
     members: Members,
     /// Position of this replica's node in `members`, if it is a member.
     me_pos: Option<usize>,
@@ -1053,11 +1066,16 @@ impl Replica {
             None => {
                 config.check().map_err(BootError)?;
                 let members = config.formation_members().map_err(BootError)?;
+                let initial_mark = if boot.superblock.is_none() {
+                    AreaMark::Healing
+                } else {
+                    AreaMark::None
+                };
                 (
                     GroupRecord::formation(members),
                     0,
                     MemberRole::Member,
-                    AreaMark::None,
+                    initial_mark,
                     true,
                 )
             }
@@ -1117,6 +1135,7 @@ impl Replica {
             ..SuperblockState::default()
         };
         let durable_record = record.clone();
+        let hint_only = boot.superblock.is_none();
         let mut r = Replica {
             record,
             durable_record,
@@ -1124,9 +1143,13 @@ impl Replica {
             stint,
             member_role,
             mark,
-            durable_mark: mark,
+            durable_mark: if hint_only { AreaMark::None } else { mark },
+            pending_mark: None,
             area_dirty,
-            has_whole_record: true,
+            has_whole_record: !hint_only,
+            hint_only,
+            idle: false,
+            wait_reason: None,
             members,
             me_pos,
             crossing: None,
@@ -1308,10 +1331,31 @@ impl Replica {
                 }
             }
             None => {
+                r.anchored = false;
+                if r.member_role == MemberRole::Member && r.members.len() == 1 {
+                    // A single member anchors ONLY from a trusted whole copy
+                    // listing it alone; without one it stays idle, writing and
+                    // sending nothing.
+                    r.idle = true;
+                    r.wait_reason = Some(if boot.superblock.is_none() {
+                        "single member has no whole superblock copy"
+                    } else {
+                        "single member cannot recover without a peer"
+                    });
+                    r.status = Status::Recovering;
+                    out.push(Output::Members {
+                        epoch: r.record.epoch,
+                        role: r.member_role,
+                        record: r.notice_bytes.clone(),
+                    });
+                    out.push(Output::Role {
+                        epoch: r.record.epoch,
+                        view: r.view,
+                        role: Role::Recovering,
+                    });
+                    return Ok(r);
+                }
                 r.promise_at_start(now);
-                // In a group of one there is no other log to rank its own
-                // against.
-                r.anchored = r.members.len() == 1;
                 if let Some(sb) = boot.superblock.filter(|sb| sb.recovering) {
                     r.sb = sb;
                     r.sb_durable = sb;
@@ -1439,6 +1483,9 @@ impl Replica {
     /// Lets time pass: heartbeats, timeouts, requests sent again, and
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.idle {
+            return;
+        }
         match self.status {
             Status::Stopped => return,
             Status::Crossing => {
@@ -1543,6 +1590,7 @@ impl Replica {
             body,
         } = message;
         if self.status == Status::Stopped
+            || self.idle
             || cluster_id != self.cfg.cluster_id
             || partition != self.cfg.partition
             || from == self.cfg.replica
@@ -1988,11 +2036,108 @@ impl Replica {
         {
             t.notice = Some((rec.clone(), raw.clone()));
         }
-        let new_role = self.role_in_record(&rec);
-        // Retired nodes can step directly to the newer record once they hold its
-        // entry or stay passive carrying the newest notice.
+        // Retired nodes stay passive carrying their newest notice.
         if self.member_role == MemberRole::Retired {
             return;
+        }
+        // Formation hint beside no whole copy: stint is fixed at 0 and is NEVER
+        // taken from a notice.
+        if self.hint_only {
+            if rec.members.position_of(self.cfg.replica, 0).is_some() {
+                self.hint_only = false;
+                self.begin_r10(now, rec, raw, MemberRole::Member, None, out);
+            } else {
+                self.enter_idle(
+                    "node is not listed with formation stint 0 in epoch notice",
+                    out,
+                );
+            }
+            return;
+        }
+        let new_role = self.role_in_record(&rec);
+        // Unregistered learners count for nothing and take newer records at once.
+        if self.member_role == MemberRole::Learner && new_role == MemberRole::Learner {
+            self.begin_r10(now, rec, raw, MemberRole::Learner, None, out);
+            return;
+        }
+        // Unanchored, recovering, or still healing: enter the new epoch via R10
+        // (or retire immediately if no longer listed under our own stint).
+        if !self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing {
+            if new_role == MemberRole::Retired {
+                self.retire_to(rec, raw, out);
+            } else {
+                self.begin_r10(now, rec, raw, new_role, None, out);
+            }
+            return;
+        }
+        // Carrying a recovery mark: only the next epoch whose entry passes the
+        // mark may adopt by R4 (which clears the mark); every other entry uses R10.
+        if let AreaMark::Mark(m) = self.mark {
+            if rec.epoch != self.record.epoch.saturating_add(1) {
+                if new_role == MemberRole::Retired {
+                    self.retire_to(rec, raw, out);
+                } else {
+                    self.begin_r10(
+                        now,
+                        rec,
+                        raw,
+                        new_role,
+                        Some("multi-epoch jump while carrying a recovery mark; waiting for recovery round"),
+                        out,
+                    );
+                }
+                return;
+            }
+            if rec.q <= m.position {
+                if let Some(entry_meta) = self
+                    .log
+                    .starting(rec.q)
+                    .filter(|e| e.marked && e.hash == Some(rec.hash))
+                {
+                    if let Some((_, cached)) = self.cache.get(&rec.q)
+                        && let Ok((_, _, entry)) = parse_marked_batch_body(cached)
+                        && entry.into_record(rec.q, rec.hash) != rec
+                    {
+                        self.counters.bad_notices += 1;
+                        return;
+                    }
+                    let passes = entry_meta.header.is_some_and(|h| m.passes(h.view, rec.q));
+                    if !passes {
+                        if new_role == MemberRole::Retired {
+                            self.retire_to(rec, raw, out);
+                        } else {
+                            self.begin_r10(
+                                now,
+                                rec,
+                                raw,
+                                new_role,
+                                Some("entry did not pass recovery mark; waiting for recovery round in new epoch"),
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                    // Entry passes mark by batch view -> fall through to R4 adoption below.
+                } else if self.log.base() >= rec.q {
+                    if new_role == MemberRole::Retired {
+                        self.retire_to(rec, raw, out);
+                    } else {
+                        self.begin_r10(
+                            now,
+                            rec,
+                            raw,
+                            new_role,
+                            Some("entry did not pass recovery mark; waiting for recovery round in new epoch"),
+                            out,
+                        );
+                    }
+                    return;
+                } else {
+                    // Fetch headers up to q(K) without mutating the log until batch view is checked.
+                    self.begin_crossing(now, from, stint, rec, raw, true, out);
+                    return;
+                }
+            }
         }
         // If we already hold the marked entry with the exact chain hash of the notice:
         let holds_marked = self
@@ -2039,6 +2184,86 @@ impl Replica {
             return;
         }
         self.begin_crossing(now, from, stint, rec, raw, false, out);
+    }
+
+    fn enter_idle(&mut self, reason: &'static str, out: &mut Vec<Output>) {
+        self.stop_acting_in_old_epoch(out);
+        self.crossing = None;
+        self.adopting = None;
+        self.transfer = None;
+        self.pending_mark = None;
+        self.anchored = false;
+        self.idle = true;
+        self.wait_reason = Some(reason);
+        self.answers.fill(None);
+        if self.status != Status::Recovering {
+            self.status = Status::Recovering;
+            out.push(Output::Role {
+                epoch: self.record.epoch,
+                view: self.view,
+                role: Role::Recovering,
+            });
+        }
+    }
+
+    fn begin_r10(
+        &mut self,
+        now: Nanos,
+        rec: GroupRecord,
+        raw: Bytes,
+        new_role: MemberRole,
+        reason: Option<&'static str>,
+        out: &mut Vec<Output>,
+    ) {
+        self.stop_acting_in_old_epoch(out);
+        self.crossing = None;
+        self.adopting = None;
+        self.transfer = None;
+        self.pending_mark = None;
+        self.hint_only = false;
+        self.has_whole_record = false;
+        self.record = rec.clone();
+        self.notice_bytes = raw.clone();
+        self.members = self.record.members.clone();
+        self.member_role = new_role;
+        self.me_pos = (new_role == MemberRole::Member)
+            .then(|| self.members.position_of(self.cfg.replica, self.stint))
+            .flatten();
+        self.anchored = false;
+        self.reset_tables_for_members(now);
+        self.view = 0;
+        self.log_view = 0;
+        let base = self.log.base();
+        if let Some(base_hash) = self.log.base_hash() {
+            let state = SuperblockState {
+                cluster_id: self.cfg.cluster_id,
+                partition: self.cfg.partition,
+                commit_lsn: Lsn(base),
+                commit_chain_hash: base_hash,
+                base: Lsn(base),
+                base_chain_hash: base_hash,
+                recovering: true,
+                ..SuperblockState::default()
+            };
+            let mark = self.mark;
+            self.write_superblock_with_area(state, rec, mark, new_role, out);
+        } else {
+            self.area_dirty = true;
+        }
+        out.push(Output::Members {
+            epoch: self.record.epoch,
+            role: self.member_role,
+            record: raw,
+        });
+        if new_role == MemberRole::Member && self.members.len() == 1 {
+            self.enter_idle(
+                "single member cannot run recovery round to enter epoch",
+                out,
+            );
+            return;
+        }
+        self.begin_recovery(now, out);
+        self.wait_reason = reason;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2257,7 +2482,33 @@ impl Replica {
                 self.exit_crossing(now, out);
                 return;
             }
-            let _ = c.check_view_only;
+            if c.check_view_only
+                && let Some(m) = self.mark.mark()
+            {
+                let passes = c
+                    .headers
+                    .last()
+                    .is_some_and(|mh| m.passes(mh.header.view, q));
+                if !passes {
+                    let rec = c.record.clone();
+                    let raw = c.record_bytes.clone();
+                    self.crossing = None;
+                    let new_role = self.role_in_record(&rec);
+                    if new_role == MemberRole::Retired {
+                        self.retire_to(rec, raw, out);
+                    } else {
+                        self.begin_r10(
+                            now,
+                            rec,
+                            raw,
+                            new_role,
+                            Some("entry did not pass recovery mark; waiting for recovery round in new epoch"),
+                            out,
+                        );
+                    }
+                    return;
+                }
+            }
             let proved = std::mem::take(&mut c.headers);
             c.verified = true;
             c.asked = None;
@@ -2707,6 +2958,9 @@ impl Replica {
             self.durable_mark = AreaMark::None;
         }
         self.area_dirty = false;
+        self.pending_mark = None;
+        self.hint_only = false;
+        self.wait_reason = None;
         self.anchored = ad.new_role == MemberRole::Member;
         self.reset_tables_for_members(now);
         // R8: view belongs to the epoch and may be lower than the old epoch's view.
@@ -2896,6 +3150,7 @@ impl Replica {
                 self.sb_durable = state;
                 self.durable_record = record;
                 self.durable_mark = mark;
+                self.has_whole_record = true;
                 let done_adopt = self.adopting.as_ref().is_some_and(
                     |a| matches!(a.phase, AdoptPhase::Writing { sb_seq } if sb_seq == seq),
                 );
@@ -3520,6 +3775,17 @@ impl Replica {
         self.anchored
     }
 
+    /// Whether this replica is stopped idle without sending or writing.
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+
+    /// Plain-text reason this replica is idle or waiting for a recovery round
+    /// in a new epoch, if any.
+    pub fn wait_reason(&self) -> Option<&'static str> {
+        self.wait_reason
+    }
+
     /// Whether this replica is stopped in its old epoch while crossing to or
     /// adopting a higher epoch.
     pub fn is_crossing(&self) -> bool {
@@ -3828,6 +4094,12 @@ impl Replica {
                 return true;
             }
             self.anchored = true;
+            self.hint_only = false;
+            self.wait_reason = None;
+            if let Some(m) = self.pending_mark.take() {
+                self.mark = AreaMark::Mark(m);
+                self.area_dirty = true;
+            }
         }
         let (Some(hash), Some(base_hash)) = (self.log.hash_at(self.commit), self.log.base_hash())
         else {
@@ -4280,6 +4552,9 @@ impl Replica {
 
     /// Does whatever the state now allows.
     fn progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.idle {
+            return;
+        }
         self.advance_held();
         match self.status {
             Status::Stopped => return,
@@ -4883,7 +5158,7 @@ impl Replica {
     /// timeout starts with no answer counted, so that a yes is never used
     /// long after it was given.
     fn ask(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member {
+        if self.member_role != MemberRole::Member || !self.anchored || self.idle {
             return;
         }
         let Some(next) = self.next_view() else {
@@ -5260,9 +5535,10 @@ impl Replica {
 
     fn begin_recovery(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.counters.recoveries += 1;
-        if self.members.len() == 1 {
-            // A group of one has no one to ask and no one to mislead.
-            self.raise(now, out);
+        self.pending_mark = None;
+        if self.member_role == MemberRole::Member && self.members.len() == 1 {
+            // A single member has no peer to recover from and must stay idle.
+            self.enter_idle("single member cannot recover without a peer", out);
             return;
         }
         self.clear_view_state(out);
@@ -5326,12 +5602,19 @@ impl Replica {
         else {
             return;
         };
-        if self.status != Status::Recovering || nonce != self.nonce || !normal {
+        if self.status != Status::Recovering
+            || nonce != self.nonce
+            || !normal
+            || view < self.record.first_view
+        {
             return;
         }
         let Some(pos) = self.members.position_of_node(from) else {
             return;
         };
+        if self.answers[pos].is_some_and(|(prev, _, _)| view < prev) {
+            return;
+        }
         self.answers[pos] = Some((view, commit, head));
         let got: Vec<u64> = self.answers.iter().flatten().map(|a| a.0).collect();
         if got.len() < self.members.recovery_quorum() {
@@ -5341,6 +5624,8 @@ impl Replica {
         let Some((v, commit, head)) = self.answers[self.members.primary_pos(top)] else {
             return;
         };
+        // The round rests on the primary of `top` ONLY when that primary's own
+        // answer was sent in `top` itself (not a kept lower-view backup answer).
         if v != top {
             return;
         }
@@ -5352,6 +5637,12 @@ impl Replica {
                 self.counters.anomalies += 1;
             }
             return;
+        }
+        // Keep the round's `(W, h)` across any later view change until the
+        // anchoring superblock write persists it (`clear_view_state` preserves
+        // `pending_mark`).
+        if self.mark != AreaMark::None {
+            self.pending_mark = Some(HealingMark::from_round(top, head, true));
         }
         // It writes no superblock yet: it is not anchored until it has
         // brought its log into line with the primary's (D311).
@@ -7545,7 +7836,13 @@ impl Replica {
         let can_r4 = rec.q <= id.base
             && self.anchored
             && !self.sb_durable.recovering
-            && self.mark == AreaMark::None;
+            && match self.mark {
+                AreaMark::None => true,
+                AreaMark::Healing => false,
+                AreaMark::Mark(m) => {
+                    rec.epoch == self.record.epoch.saturating_add(1) && rec.q > m.position
+                }
+            };
         let head = self.log.head();
         let gone = self.log.rebase(id.base, id.base_hash);
         self.held = self.held.min(id.base);
@@ -7605,10 +7902,12 @@ impl Replica {
         }
         self.crossing = None;
         self.adopting = None;
+        self.pending_mark = None;
+        self.hint_only = false;
         self.stop_acting_in_old_epoch(out);
         self.record = rec.clone();
         self.notice_bytes = raw.clone();
-        self.has_whole_record = true;
+        self.has_whole_record = false;
         self.members = self.record.members.clone();
         self.member_role = new_role;
         self.me_pos = (new_role == MemberRole::Member)

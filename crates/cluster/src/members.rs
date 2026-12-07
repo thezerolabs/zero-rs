@@ -1059,7 +1059,7 @@ impl AddressUse {
 
 /// Validates a member `"host:port"` address string.
 ///
-/// Accepts IPv4 (`1.2.3.4:7000`), bracketed IPv6 (`[::1]:7000`), and RFC 1123
+/// Accepts IPv4 (`127.0.0.1:7000`), bracketed IPv6 (`[::1]:7000`), and RFC 1123
 /// DNS hostnames (`n0.example.net:7000`) with a non-zero `u16` port, non-empty
 /// and at most [`MAX_ADDRESS_LEN`] bytes with no whitespace or control bytes.
 pub fn valid_address(address: &str) -> bool {

@@ -82,7 +82,7 @@ fn finish_sb_write(sb: &mut Superblock, st: &SuperblockState, area: Option<&[u8]
 }
 
 fn copy_name_for_gen(generation: u64) -> &'static str {
-    if generation % 2 == 0 {
+    if generation.is_multiple_of(2) {
         SUPERBLOCK_NAME
     } else {
         SUPERBLOCK_TWIN_NAME
@@ -308,4 +308,143 @@ fn superblock_group_area_two_copy_pair_repairs_and_round_trips_both_stores() {
     // Second reopen confirms twin was repaired cleanly.
     let check_sb = Superblock::open_with_area(sdisk.dir(META)).expect("check repaired");
     assert!(!check_sb.damaged_copy());
+}
+
+/// Tests 17, 26, and 28 (real format-4 superblock copy-damage halves):
+/// - learner with one damaged superblock copy continues as a learner;
+/// - healing flag and recovery mark survive damage to either superblock copy;
+/// - single member anchors with one whole copy (other damaged) and repairs it,
+///   but stays idle when both copies are damaged (generation-0 remade file).
+#[test]
+fn format4_copy_damage_learner_healing_mark_and_single_member_idle() {
+    let m3 = addressed(&[(10, 0), (20, 0), (30, 0)]);
+    let rec3 = GroupRecord::formation(m3);
+    let st = state(2, 0, 0, 0, 0);
+
+    // 1. Test 17 store half: learner with one damaged copy is trusted and stays Learner.
+    let ldisk = SimDisk::new(17, SimClock::new(0));
+    BatchStore::format(&*ldisk.dir(LOG), ldisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut lstore, _, _) =
+        BatchStore::boot(ldisk.dir(LOG), ldisk.dir(META)).expect("learner boot 0");
+    let larea = area_bytes(99, 0, MemberRole::Learner, AreaMark::None, rec3.clone());
+    assert!(matches!(
+        lstore.run(DiskOp::SuperblockWithArea(st, larea)),
+        DiskDone::Done
+    ));
+    drop(lstore);
+    assert!(ldisk.corrupt(META, SUPERBLOCK_NAME, AREA_OFFSET + 3, 0x33));
+    let (_, lboot, _) = BatchStore::boot(ldisk.dir(LOG), ldisk.dir(META)).expect("learner boot 1");
+    assert!(lboot.superblock.is_some());
+    let mut out = Vec::new();
+    let learner = Replica::new(
+        Config::new(CLUSTER, PARTITION, 99, 1, 17),
+        lboot,
+        0,
+        &mut out,
+    )
+    .expect("learner boots with one damaged copy");
+    assert_eq!(learner.member_role(), MemberRole::Learner);
+    assert!(!learner.is_idle());
+
+    // 2. Test 26 store half: healing flag and recovery mark survive damage to EITHER copy.
+    for (seed, victim, mark, recovering) in [
+        (261u64, SUPERBLOCK_NAME, AreaMark::Healing, true),
+        (262u64, SUPERBLOCK_TWIN_NAME, AreaMark::Healing, true),
+        (
+            263u64,
+            SUPERBLOCK_NAME,
+            AreaMark::Mark(HealingMark {
+                view: 4,
+                position: 9,
+            }),
+            false,
+        ),
+        (
+            264u64,
+            SUPERBLOCK_TWIN_NAME,
+            AreaMark::Mark(HealingMark {
+                view: 4,
+                position: 9,
+            }),
+            false,
+        ),
+    ] {
+        let d = SimDisk::new(seed, SimClock::new(0));
+        BatchStore::format(&*d.dir(LOG), d.dir(META), CLUSTER, PARTITION).expect("format");
+        let (mut store, _, _) = BatchStore::boot(d.dir(LOG), d.dir(META)).expect("boot 0");
+        let write_st = SuperblockState {
+            recovering,
+            view: if recovering { 0 } else { 4 },
+            voted_view: if recovering { 0 } else { 4 },
+            ..st
+        };
+        let a = area_bytes(10, 0, MemberRole::Member, mark, rec3.clone());
+        assert!(matches!(
+            store.run(DiskOp::SuperblockWithArea(write_st, a)),
+            DiskDone::Done
+        ));
+        drop(store);
+        assert!(d.corrupt(META, victim, AREA_OFFSET + 2, 0x80));
+        let (_, boot, _) = BatchStore::boot(d.dir(LOG), d.dir(META)).expect("boot 1");
+        let decoded = GroupArea::decode(boot.area.as_deref().expect("area")).expect("decode");
+        assert_eq!(decoded.mark, mark);
+        out.clear();
+        let rep = Replica::new(
+            Config::new(CLUSTER, PARTITION, 10, 1, seed),
+            boot,
+            0,
+            &mut out,
+        )
+        .expect("replica boots");
+        assert_eq!(rep.is_healing(), matches!(mark, AreaMark::Healing));
+        assert_eq!(rep.healing_mark(), mark.mark());
+    }
+
+    // 3. Test 28 store half: single member with 1 damaged copy anchors; with BOTH copies damaged
+    // (remade generation-0 superblock), Boot::superblock is None and Replica stays idle.
+    let m1 = addressed(&[(0, 0)]);
+    let rec1 = GroupRecord::formation(m1);
+    let sd = SimDisk::new(28, SimClock::new(0));
+    BatchStore::format(&*sd.dir(LOG), sd.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut sstore, _, _) = BatchStore::boot(sd.dir(LOG), sd.dir(META)).expect("boot 0");
+    let sarea = area_bytes(0, 0, MemberRole::Member, AreaMark::None, rec1);
+    assert!(matches!(
+        sstore.run(DiskOp::SuperblockWithArea(st, sarea)),
+        DiskDone::Done
+    ));
+    drop(sstore);
+    // One copy damaged -> still trusted and anchored, twin repaired.
+    assert!(sd.corrupt(META, SUPERBLOCK_TWIN_NAME, AREA_OFFSET, 0xff));
+    let (_, one_ok_boot, _) = BatchStore::boot(sd.dir(LOG), sd.dir(META)).expect("boot 1 copy");
+    assert!(one_ok_boot.superblock.is_some());
+    out.clear();
+    let one_ok = Replica::new(
+        Config::new(CLUSTER, PARTITION, 0, 1, 28),
+        one_ok_boot,
+        0,
+        &mut out,
+    )
+    .expect("single member anchors from one whole copy");
+    assert!(one_ok.is_anchored());
+    assert!(!one_ok.is_idle());
+
+    // Both copies damaged -> store remakes generation-0 superblock -> untrusted -> replica idle!
+    assert!(sd.corrupt(META, SUPERBLOCK_NAME, 16, 0xff));
+    assert!(sd.corrupt(META, SUPERBLOCK_TWIN_NAME, 16, 0xff));
+    let (_, gen0_boot, stats) = BatchStore::boot(sd.dir(LOG), sd.dir(META)).expect("boot gen0");
+    assert_eq!(stats.remade, 1);
+    assert!(gen0_boot.superblock.is_none());
+    assert!(gen0_boot.area.is_none());
+    out.clear();
+    let idle = Replica::new(
+        Config::new(CLUSTER, PARTITION, 0, 1, 29),
+        gen0_boot,
+        0,
+        &mut out,
+    )
+    .expect("constructs idle");
+    assert!(idle.is_idle());
+    assert!(!idle.is_anchored());
+    assert!(idle.wait_reason().is_some());
+    assert!(!out.iter().any(|o| matches!(o, Output::Disk(_))));
 }
