@@ -42,6 +42,18 @@ impl NetFaults {
             max_hold: 0,
         }
     }
+
+    /// A network profile modelling transport switching: no random loss or
+    /// duplication, with periodic holds up to the 100 ms hand-over bound.
+    pub fn switching() -> NetFaults {
+        NetFaults {
+            latency: (50_000, 500_000),
+            drop: (0, 1),
+            duplicate: (0, 1),
+            hold: (1, 20),
+            max_hold: 100_000_000,
+        }
+    }
 }
 
 impl Default for NetFaults {
@@ -109,6 +121,19 @@ impl Ord for InFlight {
     }
 }
 
+/// Maps the leading message tag byte to its traffic lane: `0` protocol,
+/// `1` control, `2` bulk.
+const fn traffic_lane(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    match bytes[0] {
+        7 | 8 | 9 | 14 | 64 | 65 | 66 | 68 | 69 | 70 => 1,
+        10 | 13 | 67 => 2,
+        _ => 0,
+    }
+}
+
 /// A simulated network between `n` nodes, numbered from 0.
 pub struct SimNet {
     rng: Rng,
@@ -119,6 +144,14 @@ pub struct SimNet {
     queue: BinaryHeap<InFlight>,
     seq: u64,
     stats: NetStats,
+    /// Independent extra latency `(lo, hi)` added to control-lane messages.
+    control_delay: (Nanos, Nanos),
+    /// Independent extra latency `(lo, hi)` added to bulk-lane messages.
+    bulk_delay: (Nanos, Nanos),
+    /// When `true`, messages stay strictly FIFO within each `(from, to, lane)`.
+    in_order_lanes: bool,
+    /// Latest scheduled delivery time per `(from, to, lane)` when `in_order_lanes` is set.
+    lane_due: Vec<[Nanos; 3]>,
 }
 
 impl SimNet {
@@ -132,7 +165,63 @@ impl SimNet {
             queue: BinaryHeap::new(),
             seq: 0,
             stats: NetStats::default(),
+            control_delay: (0, 0),
+            bulk_delay: (0, 0),
+            in_order_lanes: false,
+            lane_due: Vec::new(),
         }
+    }
+
+    /// Sets an independent extra delay range `(lo, hi)` applied to bulk-lane
+    /// messages (`Repair`, `InstallSnap`, and blob chunk transfers).
+    pub fn set_bulk_delay(&mut self, delay: (Nanos, Nanos)) {
+        self.bulk_delay = delay;
+    }
+
+    /// Sets an independent extra delay range `(lo, hi)` applied to control-lane
+    /// messages (`HeadersRequest`, `Headers`, `RepairRequest`, `SnapRequest`,
+    /// and blob metadata transfers).
+    pub fn set_control_delay(&mut self, delay: (Nanos, Nanos)) {
+        self.control_delay = delay;
+    }
+
+    /// Enforces FIFO delivery within each `(from, to, lane)` while still
+    /// allowing protocol, control, and bulk lanes to reorder relative to one
+    /// another. Holds release a lane's messages strictly in send order.
+    pub fn set_in_order_lanes(&mut self, enabled: bool) {
+        self.in_order_lanes = enabled;
+        if enabled && self.lane_due.len() != self.n.saturating_mul(self.n) {
+            self.lane_due = vec![[0; 3]; self.n.saturating_mul(self.n)];
+        }
+    }
+
+    /// Drops every message currently in flight to or from `node`, modelling the
+    /// in-flight loss of a process crash without affecting other pairs. Returns
+    /// how many messages were dropped.
+    pub fn drop_in_flight_for(&mut self, node: u16) -> u64 {
+        let mut kept = BinaryHeap::with_capacity(self.queue.len());
+        let mut lost = 0u64;
+        for msg in self.queue.drain() {
+            if msg.from == node || msg.to == node {
+                lost = lost.saturating_add(1);
+            } else {
+                kept.push(msg);
+            }
+        }
+        self.queue = kept;
+        self.stats.dropped = self.stats.dropped.saturating_add(lost);
+        let target = usize::from(node);
+        if self.in_order_lanes && target < self.n {
+            for other in 0..self.n {
+                if let Some(slot) = self.lane_due.get_mut(target * self.n + other) {
+                    *slot = [0; 3];
+                }
+                if let Some(slot) = self.lane_due.get_mut(other * self.n + target) {
+                    *slot = [0; 3];
+                }
+            }
+        }
+        lost
     }
 
     /// Replaces the fault settings. Messages in flight keep their times.
@@ -196,11 +285,31 @@ impl SimNet {
             let (hn, hd) = self.faults.hold;
             if self.faults.max_hold > 0 && self.rng.chance(hn, hd) {
                 self.stats.held += 1;
-                delay += self.rng.range(1, self.faults.max_hold);
+                delay = delay.saturating_add(self.rng.range(1, self.faults.max_hold));
+            }
+            let lane = traffic_lane(&bytes);
+            let extra = match lane {
+                1 => self.control_delay,
+                2 => self.bulk_delay,
+                _ => (0, 0),
+            };
+            if extra.0 > 0 || extra.1 > 0 {
+                let elo = extra.0;
+                delay = delay.saturating_add(self.rng.range(elo, extra.1.max(elo)));
+            }
+            let mut due = now.saturating_add(delay);
+            if self.in_order_lanes {
+                let slot = from as usize * self.n + to as usize;
+                if let Some(prev) = self.lane_due.get_mut(slot) {
+                    if due < prev[lane] {
+                        due = prev[lane];
+                    }
+                    prev[lane] = due;
+                }
             }
             self.seq += 1;
             self.queue.push(InFlight {
-                due: now + delay,
+                due,
                 seq: self.seq,
                 from,
                 to,
@@ -317,5 +426,71 @@ mod tests {
             order.windows(2).any(|w| w[0] > w[1]),
             "some arrive out of order"
         );
+    }
+
+    #[test]
+    fn switching_profile_holds_lanes_in_order_and_delays_control_and_bulk() {
+        let faults = NetFaults::switching();
+        assert_eq!(faults.drop, (0, 1));
+        assert_eq!(faults.duplicate, (0, 1));
+        assert_eq!(faults.max_hold, 100_000_000);
+
+        let mut net = SimNet::new(99, 2, faults);
+        net.set_in_order_lanes(true);
+        net.set_control_delay((5_000_000, 10_000_000));
+        net.set_bulk_delay((20_000_000, 40_000_000));
+
+        let make = |tag: u8, seq: u64| {
+            let mut v = vec![0u8; 16];
+            v[0] = tag;
+            v[8..16].copy_from_slice(&seq.to_le_bytes());
+            Bytes::from(v)
+        };
+        for seq in 0..40u64 {
+            net.send(seq * 10_000, 0, 1, 1, make(10, seq)); // bulk
+            net.send(seq * 10_000, 0, 1, 1, make(7, seq)); // control
+            net.send(seq * 10_000, 0, 1, 1, make(1, seq)); // protocol
+        }
+        let delivered = drain(&mut net, Nanos::MAX);
+        assert_eq!(delivered.len(), 120);
+        assert_eq!(net.stats().dropped, 0);
+        assert_eq!(net.stats().duplicated, 0);
+        assert!(net.stats().held > 0);
+
+        let mut by_lane: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut first_proto_pos = None;
+        let mut first_bulk_pos = None;
+        for (pos, (_, _, _, bytes)) in delivered.iter().enumerate() {
+            let lane = traffic_lane(bytes);
+            let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            by_lane[lane].push(seq);
+            if lane == 0 && first_proto_pos.is_none() {
+                first_proto_pos = Some(pos);
+            }
+            if lane == 2 && first_bulk_pos.is_none() {
+                first_bulk_pos = Some(pos);
+            }
+        }
+        let expected: Vec<u64> = (0..40).collect();
+        assert_eq!(by_lane[0], expected);
+        assert_eq!(by_lane[1], expected);
+        assert_eq!(by_lane[2], expected);
+        assert!(
+            first_proto_pos.unwrap() < first_bulk_pos.unwrap(),
+            "protocol passes delayed bulk across lanes"
+        );
+    }
+
+    #[test]
+    fn drop_in_flight_for_drops_only_crashed_node() {
+        let mut net = SimNet::new(11, 3, NetFaults::switching());
+        net.set_in_order_lanes(true);
+        net.send(0, 0, 1, 1, Bytes::from_static(b"\x01a"));
+        net.send(0, 1, 0, 1, Bytes::from_static(b"\x01b"));
+        net.send(0, 1, 2, 1, Bytes::from_static(b"\x01c"));
+        let lost = net.drop_in_flight_for(0);
+        assert_eq!(lost, 2);
+        let kept = drain(&mut net, Nanos::MAX);
+        assert_eq!(kept, vec![(1, 2, 1, Bytes::from_static(b"\x01c"))]);
     }
 }
