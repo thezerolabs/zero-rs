@@ -152,7 +152,7 @@ fn start_node_from_disk(
     (rt, addr)
 }
 
-fn find_primary<'a>(nodes: &'a [Option<Runtime<Ledger>>]) -> (usize, &'a Runtime<Ledger>) {
+fn find_primary(nodes: &[Option<Runtime<Ledger>>]) -> (usize, &Runtime<Ledger>) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         for (i, slot) in nodes.iter().enumerate() {
