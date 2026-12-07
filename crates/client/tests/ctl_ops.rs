@@ -1,0 +1,1397 @@
+//! End-to-end tests for `zr-ctl` operational commands (`format`, `drain`,
+//! `placement`, `move`, `rebalance`, and `rebuild-view`) against an in-process
+//! mock HTTP admin fleet plus real `Runtime` boot verification for formatted
+//! storage. Compiles and passes under both default features and
+//! `--no-default-features`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use zr_core::RoutingSeed;
+use zr_runtime::{
+    DirStorage, GroupConfig, LinkConfig, PartitionSlotState, PeerLinks, Runtime, TcpLinks,
+};
+use zr_testkit::ledger::Ledger;
+
+const ZR_CTL: &str = env!("CARGO_BIN_EXE_zr-ctl");
+const SEED: RoutingSeed = RoutingSeed::from_bytes([41; 16]);
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("zr-ctl-ops-{label}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn sub(&self, name: &str) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_ctl(args: &[&str]) -> Output {
+    Command::new(ZR_CTL).args(args).output().unwrap()
+}
+
+fn ok_ctl(args: &[&str]) -> (String, String) {
+    let out = run_ctl(args);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "zr-ctl {args:?} failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
+    );
+    (stdout, stderr)
+}
+
+fn err_ctl(args: &[&str]) -> (i32, String, String) {
+    let out = run_ctl(args);
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_ne!(
+        code, 0,
+        "expected zr-ctl {args:?} to fail, got exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    (code, stdout, stderr)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal in-process mock HTTP/1.1 admin fleet
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct MockLearner {
+    stint: u64,
+    replace: Option<(u16, u64)>,
+    catch_up_polls_left: usize,
+    views_rebuilt: BTreeSet<String>,
+    needs_views: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct MockRetired {
+    stint: u64,
+    epoch: u32,
+    forgotten: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MockPartition {
+    epoch: u32,
+    view: u64,
+    leader: u16,
+    members: Vec<(u16, u64)>,
+    durable_epoch: BTreeMap<u16, u32>,
+    learners: BTreeMap<u16, MockLearner>,
+    retired: BTreeMap<u16, MockRetired>,
+}
+
+struct FleetState {
+    cluster_id: u64,
+    node_count: u16,
+    admin_addrs: BTreeMap<u16, String>,
+    peer_addrs: BTreeMap<u16, String>,
+    partitions: BTreeMap<u32, MockPartition>,
+    known_views: BTreeSet<String>,
+    next_stint: u64,
+    next_cmd: u64,
+    commands: BTreeMap<u64, String>,
+    post_log: Vec<(u16, String, String)>,
+    max_concurrent_learners: usize,
+    use_sync_transfer: bool,
+    initial_catch_up_polls: usize,
+    initial_needs_views: BTreeMap<u32, BTreeSet<String>>,
+}
+
+impl FleetState {
+    fn new(cluster_id: u64, node_count: u16, admin_addrs: BTreeMap<u16, String>) -> Self {
+        let peer_addrs = (0..node_count)
+            .map(|n| (n, format!("127.0.0.1:{}", 17000 + n)))
+            .collect();
+        let mut known_views = BTreeSet::new();
+        known_views.insert("balances".to_string());
+        known_views.insert("totals".to_string());
+        Self {
+            cluster_id,
+            node_count,
+            admin_addrs,
+            peer_addrs,
+            partitions: BTreeMap::new(),
+            known_views,
+            next_stint: 100,
+            next_cmd: 1,
+            commands: BTreeMap::new(),
+            post_log: Vec::new(),
+            max_concurrent_learners: 0,
+            use_sync_transfer: false,
+            initial_catch_up_polls: 0,
+            initial_needs_views: BTreeMap::new(),
+        }
+    }
+
+    fn add_partition(&mut self, partition: u32, members: &[u16], leader: u16) {
+        let ms: Vec<(u16, u64)> = members.iter().map(|&n| (n, 0)).collect();
+        let durable = members.iter().map(|&n| (n, 0)).collect();
+        self.partitions.insert(
+            partition,
+            MockPartition {
+                epoch: 0,
+                view: 0,
+                leader,
+                members: ms,
+                durable_epoch: durable,
+                learners: BTreeMap::new(),
+                retired: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn total_learners(&self) -> usize {
+        self.partitions.values().map(|p| p.learners.len()).sum()
+    }
+
+    fn member_record_json(&self, p: &MockPartition) -> String {
+        let mut ms = String::from("[");
+        for (idx, &(node, stint)) in p.members.iter().enumerate() {
+            if idx > 0 {
+                ms.push(',');
+            }
+            let peer = self
+                .peer_addrs
+                .get(&node)
+                .map_or("127.0.0.1:17000", String::as_str);
+            let admin = self
+                .admin_addrs
+                .get(&node)
+                .map_or("127.0.0.1:18000", String::as_str);
+            ms.push_str(&format!(
+                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[\
+                 {{\"use\":\"peer\",\"address\":\"{peer}\"}},\
+                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}]}}"
+            ));
+        }
+        ms.push(']');
+        format!(
+            "{{\"epoch\":{},\"q\":0,\"hash\":0,\"first_view\":0,\"members\":{ms}}}",
+            p.epoch
+        )
+    }
+
+    fn render_node(&self, node: u16) -> String {
+        let mut parts = Vec::new();
+        for (&pid, p) in &self.partitions {
+            if p.members.iter().any(|&(n, _)| n == node) {
+                parts.push(format!("{{\"partition\":{pid},\"role\":\"member\"}}"));
+            } else if p.learners.contains_key(&node) {
+                parts.push(format!("{{\"partition\":{pid},\"role\":\"learner\"}}"));
+            } else if p.retired.contains_key(&node) {
+                parts.push(format!("{{\"partition\":{pid},\"role\":\"retired\"}}"));
+            }
+        }
+        format!(
+            "{{\"node\":{node},\"cluster\":{},\"partitions\":[{}]}}",
+            self.cluster_id,
+            parts.join(",")
+        )
+    }
+
+    fn render_members(&mut self, node: u16, pid: u32) -> (u16, String) {
+        let Some(p) = self.partitions.get_mut(&pid) else {
+            return (
+                404,
+                format!("{{\"error\":\"notfound\",\"detail\":\"partition {pid} not found\"}}"),
+            );
+        };
+        if let Some(l) = p.learners.get_mut(&node)
+            && l.catch_up_polls_left > 0
+        {
+            l.catch_up_polls_left -= 1;
+        }
+        let p_clone = p.clone();
+        let rec_json = self.member_record_json(&p_clone);
+        let leader_admin = self
+            .admin_addrs
+            .get(&p_clone.leader)
+            .map_or_else(|| "null".to_string(), |a| format!("\"{a}\""));
+        let survives = p_clone
+            .members
+            .len()
+            .saturating_sub(p_clone.members.len() / 2 + 1);
+
+        if let Some(&(_, stint)) = p_clone.members.iter().find(|&&(n, _)| n == node) {
+            let crole = if p_clone.leader == node {
+                "primary"
+            } else {
+                "backup"
+            };
+            let durable = p_clone.durable_epoch.get(&node).copied().unwrap_or(0);
+            let body = format!(
+                "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"active\",\
+                 \"role\":\"member\",\"consensus_role\":\"{crole}\",\"stint\":{stint},\
+                 \"epoch\":{},\"durable_epoch\":{durable},\"view\":{},\"leader\":{},\
+                 \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
+                 \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":100,\
+                 \"record\":{rec_json},\"learner_move\":null,\"pending\":null,\"open_entry\":null}}",
+                self.cluster_id, p_clone.epoch, p_clone.view, p_clone.leader
+            );
+            return (200, body);
+        }
+        if let Some(l) = p_clone.learners.get(&node) {
+            let caught_up = l.catch_up_polls_left == 0;
+            let views_live = l.needs_views.iter().all(|v| l.views_rebuilt.contains(v));
+            let replace_json = match l.replace {
+                Some((rn, rs)) => format!("{{\"node\":{rn},\"stint\":{rs}}}"),
+                None => "null".to_string(),
+            };
+            let peer = self
+                .peer_addrs
+                .get(&node)
+                .map_or("127.0.0.1:17000", String::as_str);
+            let admin = self
+                .admin_addrs
+                .get(&node)
+                .map_or("127.0.0.1:18000", String::as_str);
+            let body = format!(
+                "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"active\",\
+                 \"role\":\"learner\",\"consensus_role\":\"backup\",\"stint\":{},\
+                 \"epoch\":{},\"durable_epoch\":{},\"view\":{},\"leader\":{},\
+                 \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
+                 \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":{},\
+                 \"caught_up\":{caught_up},\"views_live\":{views_live},\
+                 \"addresses\":[{{\"use\":\"peer\",\"address\":\"{peer}\"}},\
+                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}],\
+                 \"record\":{rec_json},\
+                 \"learner_move\":{{\"replace\":{replace_json},\"joined_at_ms\":1}},\
+                 \"pending\":null,\"open_entry\":null}}",
+                self.cluster_id,
+                l.stint,
+                p_clone.epoch,
+                p_clone.epoch,
+                p_clone.view,
+                p_clone.leader,
+                if caught_up { 100 } else { 0 }
+            );
+            return (200, body);
+        }
+        if let Some(ret) = p_clone.retired.get(&node) {
+            let body = format!(
+                "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"retired\",\
+                 \"role\":\"retired\",\"stint\":{},\"epoch\":{},\"durable_epoch\":{},\
+                 \"forgotten\":{},\"survives\":{survives},\"record\":{rec_json}}}",
+                self.cluster_id, ret.stint, ret.epoch, ret.epoch, ret.forgotten
+            );
+            return (200, body);
+        }
+        (
+            200,
+            format!(
+                "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"empty\",\"role\":\"none\"}}",
+                self.cluster_id
+            ),
+        )
+    }
+
+    fn render_placement(&self) -> String {
+        let mut nodes_json = Vec::new();
+        for n in 0..self.node_count {
+            let admin = self.admin_addrs.get(&n).map_or("", String::as_str);
+            nodes_json.push(format!(
+                "{{\"node\":{n},\"version\":1,\"counter\":1,\"draining\":false,\
+                 \"caught_up\":true,\"unheard\":[],\"admin_addr\":\"{admin}\"}}"
+            ));
+        }
+        let mut entries_json = Vec::new();
+        for (&pid, p) in &self.partitions {
+            let mut ms = Vec::new();
+            for &(n, stint) in &p.members {
+                let peer = self.peer_addrs.get(&n).map_or("", String::as_str);
+                let admin = self.admin_addrs.get(&n).map_or("", String::as_str);
+                ms.push(format!(
+                    "{{\"node\":{n},\"stint\":{stint},\"peer_addr\":\"{peer}\",\"admin_addr\":\"{admin}\"}}"
+                ));
+            }
+            entries_json.push(format!(
+                "{{\"partition\":{pid},\"epoch\":{},\"view\":{},\"primary\":{},\
+                 \"source\":\"own\",\"members\":[{}]}}",
+                p.epoch,
+                p.view,
+                p.leader,
+                ms.join(",")
+            ));
+        }
+        format!(
+            "{{\"cluster_id\":{},\"partitions\":{},\"table_version\":1,\"nodes\":[{}],\"entries\":[{}]}}",
+            self.cluster_id,
+            self.partitions.len(),
+            nodes_json.join(","),
+            entries_json.join(",")
+        )
+    }
+
+    fn record_async_cmd(&mut self, status_json: String) -> (u16, String) {
+        let id = self.next_cmd;
+        self.next_cmd += 1;
+        let full = if let Some(rest) = status_json.strip_prefix('{') {
+            format!("{{\"command\":{id},{rest}")
+        } else {
+            status_json
+        };
+        self.commands.insert(id, full);
+        (202, format!("{{\"command\":{id}}}"))
+    }
+
+    fn handle_post(&mut self, node: u16, path: &str, body: &str) -> (u16, String) {
+        self.post_log
+            .push((node, path.to_string(), body.to_string()));
+        match path {
+            "/admin/members/transfer-leadership" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                let Some(target) = find_u64(body, "target").map(|v| v as u16) else {
+                    return (400, "{\"detail\":\"missing target\"}".to_string());
+                };
+                let Some(p) = self.partitions.get_mut(&pid) else {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"not_found\",\"detail\":\"unknown partition\"}"
+                            .to_string(),
+                    );
+                };
+                if p.leader != node {
+                    let la = self
+                        .admin_addrs
+                        .get(&p.leader)
+                        .map_or_else(|| "null".to_string(), |a| format!("\"{a}\""));
+                    let resp = format!(
+                        "{{\"status\":\"refused\",\"reason\":\"not_primary\",\"leader\":{},\"leader_admin\":{la},\"detail\":\"not primary\"}}",
+                        p.leader
+                    );
+                    return if self.use_sync_transfer {
+                        (200, resp)
+                    } else {
+                        self.record_async_cmd(resp)
+                    };
+                }
+                if !p.members.iter().any(|&(n, _)| n == target) {
+                    let resp = "{\"status\":\"refused\",\"reason\":\"unknown_target\",\"detail\":\"target not member\"}".to_string();
+                    return if self.use_sync_transfer {
+                        (200, resp)
+                    } else {
+                        self.record_async_cmd(resp)
+                    };
+                }
+                p.leader = target;
+                p.view += 1;
+                let resp = format!(
+                    "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"transferred\",\"partition\":{pid},\"target\":{target},\"view\":{}}}}}",
+                    p.view
+                );
+                if self.use_sync_transfer {
+                    (200, resp)
+                } else {
+                    self.record_async_cmd(resp)
+                }
+            }
+            "/admin/members/join" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                let replace = extract_replace_pair(body);
+                let peer = self
+                    .peer_addrs
+                    .get(&node)
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1:17000".to_string());
+                let admin = self
+                    .admin_addrs
+                    .get(&node)
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1:18000".to_string());
+                let next_stint = self.next_stint;
+                let Some(p) = self.partitions.get_mut(&pid) else {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"not_found\",\"detail\":\"unknown partition\"}"
+                            .to_string(),
+                    );
+                };
+                let (stint, already) = if let Some(existing) = p.learners.get(&node) {
+                    if existing.replace != replace {
+                        return self.record_async_cmd(
+                            "{\"status\":\"refused\",\"reason\":\"other_learner\",\"detail\":\"learner of another move\"}"
+                                .to_string(),
+                        );
+                    }
+                    (existing.stint, true)
+                } else {
+                    self.next_stint += 1;
+                    let init_polls = self.initial_catch_up_polls;
+                    let needs_views = self
+                        .initial_needs_views
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_default();
+                    p.learners.insert(
+                        node,
+                        MockLearner {
+                            stint: next_stint,
+                            replace,
+                            catch_up_polls_left: init_polls,
+                            views_rebuilt: BTreeSet::new(),
+                            needs_views,
+                        },
+                    );
+                    (next_stint, false)
+                };
+                let cur_learners = self.total_learners();
+                if cur_learners > self.max_concurrent_learners {
+                    self.max_concurrent_learners = cur_learners;
+                }
+                let resp = format!(
+                    "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"joined\",\"partition\":{pid},\
+                     \"node\":{node},\"stint\":{stint},\"already_learner\":{already},\
+                     \"addresses\":[{{\"use\":\"peer\",\"address\":\"{peer}\"}},\
+                     {{\"use\":\"admin\",\"address\":\"{admin}\"}}]}}}}"
+                );
+                self.record_async_cmd(resp)
+            }
+            "/admin/members/change" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                let Some(old_node) = find_u64(body, "old_node").map(|v| v as u16) else {
+                    return (400, "{\"detail\":\"missing old_node\"}".to_string());
+                };
+                let old_stint = find_u64(body, "old_stint").unwrap_or(0);
+                let Some((new_node, new_stint)) = extract_new_member_pair(body) else {
+                    return (400, "{\"detail\":\"missing new member\"}".to_string());
+                };
+                let Some(p) = self.partitions.get_mut(&pid) else {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"not_found\",\"detail\":\"unknown partition\"}"
+                            .to_string(),
+                    );
+                };
+                if p.leader != node {
+                    let la = self
+                        .admin_addrs
+                        .get(&p.leader)
+                        .map_or_else(|| "null".to_string(), |a| format!("\"{a}\""));
+                    return self.record_async_cmd(format!(
+                        "{{\"status\":\"refused\",\"reason\":\"not_primary\",\"leader\":{},\"leader_admin\":{la},\"detail\":\"not primary\"}}",
+                        p.leader
+                    ));
+                }
+                let Some(pos) = p
+                    .members
+                    .iter()
+                    .position(|&(n, s)| n == old_node && s == old_stint)
+                else {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"not_member\",\"detail\":\"old member absent\"}"
+                            .to_string(),
+                    );
+                };
+                p.members[pos] = (new_node, new_stint);
+                p.epoch += 1;
+                p.learners.remove(&new_node);
+                p.retired.insert(
+                    old_node,
+                    MockRetired {
+                        stint: old_stint,
+                        epoch: p.epoch,
+                        forgotten: false,
+                    },
+                );
+                let new_ep = p.epoch;
+                for &(m, _) in &p.members {
+                    p.durable_epoch.insert(m, new_ep);
+                }
+                self.record_async_cmd(
+                    "{\"status\":\"done\",\"outcome\":{\"kind\":\"changed\",\"state\":\"under_way\"}}"
+                        .to_string(),
+                )
+            }
+            "/admin/members/forget" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                if let Some(p) = self.partitions.get_mut(&pid)
+                    && let Some(ret) = p.retired.get_mut(&node)
+                {
+                    ret.forgotten = true;
+                    return self.record_async_cmd(format!(
+                        "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"forgotten\",\"partition\":{pid},\"deleted_data\":true,\"kept_tombstone\":true,\"epoch\":{}}}}}",
+                        ret.epoch
+                    ));
+                }
+                self.record_async_cmd(
+                    "{\"status\":\"refused\",\"reason\":\"not_retired\",\"detail\":\"partition not retired\"}"
+                        .to_string(),
+                )
+            }
+            "/admin/members/drop-change" => self.record_async_cmd(
+                "{\"status\":\"done\",\"outcome\":{\"kind\":\"dropped_change\",\"dropped\":false}}"
+                    .to_string(),
+            ),
+            "/admin/members/drop-partition" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                let dropped = self
+                    .partitions
+                    .get_mut(&pid)
+                    .is_some_and(|p| p.learners.remove(&node).is_some());
+                self.record_async_cmd(format!(
+                    "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"dropped_partition\",\"dropped\":{dropped}}}}}"
+                ))
+            }
+            "/admin/views/rebuild" => {
+                let Some(pid) = find_u64(body, "partition").map(|v| v as u32) else {
+                    return (400, "{\"detail\":\"missing partition\"}".to_string());
+                };
+                let Some(view) = find_str(body, "view") else {
+                    return (400, "{\"detail\":\"missing view\"}".to_string());
+                };
+                if !self.known_views.contains(&view) {
+                    return self.record_async_cmd(format!(
+                        "{{\"status\":\"refused\",\"reason\":\"not_found\",\"detail\":\"unknown view '{view}'\"}}"
+                    ));
+                }
+                if let Some(p) = self.partitions.get_mut(&pid)
+                    && let Some(l) = p.learners.get_mut(&node)
+                {
+                    l.views_rebuilt.insert(view.clone());
+                }
+                self.record_async_cmd(format!(
+                    "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"view_rebuilt\",\"partition\":{pid},\"view\":\"{view}\"}}}}"
+                ))
+            }
+            _ => (404, "{\"detail\":\"unknown route\"}".to_string()),
+        }
+    }
+}
+
+fn find_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let pos = json.find(&needle)? + needle.len();
+    let rest = json[pos..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn find_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let pos = json.find(&needle)? + needle.len();
+    let rest = &json[pos..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_replace_pair(json: &str) -> Option<(u16, u64)> {
+    let pos = json.find("\"replace\":")? + "\"replace\":".len();
+    let rest = json[pos..].trim_start();
+    if rest.starts_with("null") {
+        return None;
+    }
+    let node = find_u64(rest, "node")? as u16;
+    let stint = find_u64(rest, "stint")?;
+    Some((node, stint))
+}
+
+fn extract_new_member_pair(json: &str) -> Option<(u16, u64)> {
+    let pos = json.find("\"new\":")? + "\"new\":".len();
+    let rest = &json[pos..];
+    let node = find_u64(rest, "node")? as u16;
+    let stint = find_u64(rest, "stint")?;
+    Some((node, stint))
+}
+
+struct MockFleet {
+    state: Arc<Mutex<FleetState>>,
+    stop: Arc<AtomicBool>,
+    addrs: BTreeMap<u16, String>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl MockFleet {
+    fn start(cluster_id: u64, node_count: u16) -> Self {
+        let mut listeners = Vec::new();
+        let mut addrs = BTreeMap::new();
+        for n in 0..node_count {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            addrs.insert(n, addr);
+            listeners.push((n, l));
+        }
+        let state = Arc::new(Mutex::new(FleetState::new(
+            cluster_id,
+            node_count,
+            addrs.clone(),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for (node, listener) in listeners {
+            let st = state.clone();
+            let flag = stop.clone();
+            threads.push(thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            serve_conn(node, stream, &st);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+        Self {
+            state,
+            stop,
+            addrs,
+            threads,
+        }
+    }
+
+    fn addr(&self, node: u16) -> &str {
+        self.addrs.get(&node).unwrap().as_str()
+    }
+}
+
+impl Drop for MockFleet {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn serve_conn(node: u16, mut stream: TcpStream, state: &Arc<Mutex<FleetState>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let mut content_len = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body_bytes = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        return;
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    let (status, resp_body) = {
+        let mut st = state.lock().unwrap();
+        match method {
+            "GET" => {
+                if path == "/admin/node" {
+                    (200, st.render_node(node))
+                } else if path == "/admin/placement" {
+                    (200, st.render_placement())
+                } else if let Some(rest) = path.strip_prefix("/admin/members/") {
+                    if let Ok(pid) = rest.parse::<u32>() {
+                        st.render_members(node, pid)
+                    } else {
+                        (404, "{\"detail\":\"bad partition\"}".to_string())
+                    }
+                } else if let Some(rest) = path
+                    .strip_prefix("/admin/commands/")
+                    .or_else(|| path.strip_prefix("/admin/members/status/"))
+                {
+                    if let Ok(cid) = rest.parse::<u64>() {
+                        match st.commands.get(&cid) {
+                            Some(json) => (200, json.clone()),
+                            None => (404, "{\"detail\":\"unknown command\"}".to_string()),
+                        }
+                    } else {
+                        (404, "{\"detail\":\"bad command\"}".to_string())
+                    }
+                } else {
+                    (404, "{\"detail\":\"not found\"}".to_string())
+                }
+            }
+            "POST" => st.handle_post(node, path, &body),
+            _ => (405, "{\"detail\":\"method not allowed\"}".to_string()),
+        }
+    };
+
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: `zr-ctl format`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
+    let fleet = MockFleet::start(701, 3);
+    fleet.state.lock().unwrap().add_partition(0, &[0, 1, 2], 0);
+
+    // Bind and immediately drop a TCP port so we have a guaranteed unreachable address.
+    let dead_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+
+    let tmp = TempDir::new("format");
+    let members_spec = "0,peer=127.0.0.1:17100;1,peer=127.0.0.1:17101;2,peer=127.0.0.1:17102";
+
+    // 1. Active peer answers with matching cluster_id -> REFUSE (even with --confirm-unreachable!).
+    let dir_active = tmp.sub("active-refused");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_active.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        fleet.addr(1),
+        "--peer-admin",
+        &dead_addr,
+        "--confirm-unreachable",
+    ]);
+    assert_eq!(code, 1, "expected EXIT_REFUSED, got {code}: {stderr}");
+    assert!(
+        stderr.contains("active formed group"),
+        "expected active-peer refusal: {stderr}"
+    );
+    assert!(
+        !dir_active.join("p0000/replica/meta/superblock").exists(),
+        "refused format must write nothing to disk"
+    );
+
+    // 2. Unreachable peer WITHOUT --confirm-unreachable -> warns naming peer and refuses.
+    let dir_unreach = tmp.sub("unreachable-refused");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_unreach.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &dead_addr,
+        "--timeout",
+        "5s",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("warning: unreachable peer") && stderr.contains(&dead_addr),
+        "must warn naming unreachable peer: {stderr}"
+    );
+    assert!(
+        stderr.contains("--confirm-unreachable"),
+        "must tell operator about --confirm-unreachable: {stderr}"
+    );
+    assert!(
+        !dir_unreach.join("p0000/replica/meta/superblock").exists(),
+        "unconfirmed unreachable peer must leave disk untouched"
+    );
+
+    // 3. Unreachable peer WITH --confirm-unreachable -> warns and cleanly formats.
+    let dir_clean = tmp.sub("clean-format");
+    let (stdout, stderr) = ok_ctl(&[
+        "format",
+        "--dir",
+        dir_clean.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &dead_addr,
+        "--confirm-unreachable",
+        "--json",
+    ]);
+    assert!(
+        stderr.contains("warning: unreachable peer") && stderr.contains(&dead_addr),
+        "{stderr}"
+    );
+    assert!(stdout.contains("\"formatted\":true"), "{stdout}");
+    assert!(dir_clean.join("p0000/replica/meta/superblock").exists());
+    assert!(dir_clean.join("p0000/replica/meta/superblock.1").exists());
+
+    // 4. Re-formatting an already-formatted directory is refused!
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_clean.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("already has a superblock"),
+        "expected already-formatted refusal: {stderr}"
+    );
+
+    // 5. Non-empty batches or snapshots directory is refused!
+    let dir_batches = tmp.sub("has-batches");
+    std::fs::create_dir_all(dir_batches.join("p0000/replica/batches")).unwrap();
+    std::fs::write(
+        dir_batches.join("p0000/replica/batches/0000000000000001.batch"),
+        b"x",
+    )
+    .unwrap();
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_batches.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("log directory"), "{stderr}");
+
+    let dir_snap = tmp.sub("has-snap");
+    std::fs::create_dir_all(dir_snap.join("p0000/replica/snap")).unwrap();
+    std::fs::write(dir_snap.join("p0000/replica/snap/snap-1.snap"), b"x").unwrap();
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_snap.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("snapshot directory"), "{stderr}");
+
+    // 6. Boot a REAL `zr_runtime::Runtime` on `dir_clean` WITHOUT `new_group`!
+    // Proves byte-for-byte superblock v4 + GroupArea v1 compatibility.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let links = Arc::new(TcpLinks::listen(0, listener, LinkConfig::default()).unwrap());
+    let peer_addr: SocketAddr = links.local_addr();
+    let cfg = GroupConfig::node(701, 0, SEED).with_peer_address(peer_addr.to_string());
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::open(&dir_clean).unwrap())
+        .group(cfg, links as Arc<dyn PeerLinks>)
+        .start()
+        .expect("real Runtime must open zr-ctl formatted directory without new_group");
+    let members = runtime
+        .members(0)
+        .expect("partition 0 must report membership");
+    assert_eq!(members.cluster_id, 701);
+    assert_eq!(members.node, 0);
+    match members.state {
+        PartitionSlotState::Active(active) => {
+            assert_eq!(active.info.record.epoch, 0);
+            assert_eq!(active.info.record.members.len(), 3);
+            assert_eq!(active.durable_epoch, Some(0));
+        }
+        other => panic!("expected Active formatted member, got {other:?}"),
+    }
+    runtime.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: `zr-ctl drain <node>` across 16 partitions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn drain_transfers_all_sixteen_partitions_off_target_node_to_zero() {
+    let fleet = MockFleet::start(702, 3);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        for p in 0..16u32 {
+            st.add_partition(p, &[0, 1, 2], 0);
+        }
+    }
+
+    let (stdout, _) = ok_ctl(&["--addr", fleet.addr(0), "--json", "drain", "0"]);
+    assert!(stdout.contains("\"remaining_led\":0"), "{stdout}");
+    assert!(stdout.contains("\"node\":0"), "{stdout}");
+
+    {
+        let st = fleet.state.lock().unwrap();
+        let mut counts: BTreeMap<u16, u32> = BTreeMap::new();
+        for p in st.partitions.values() {
+            *counts.entry(p.leader).or_insert(0) += 1;
+        }
+        assert_eq!(
+            counts.get(&0).copied().unwrap_or(0),
+            0,
+            "drained node 0 must lead 0 partitions: {counts:?}"
+        );
+        assert_eq!(
+            counts.get(&1).copied().unwrap_or(0),
+            8,
+            "remaining nodes must split 16 partitions evenly: {counts:?}"
+        );
+        assert_eq!(
+            counts.get(&2).copied().unwrap_or(0),
+            8,
+            "remaining nodes must split 16 partitions evenly: {counts:?}"
+        );
+    }
+
+    // Idempotent second run does 0 additional transfers.
+    let before_posts = fleet.state.lock().unwrap().post_log.len();
+    let (stdout2, _) = ok_ctl(&["--addr", fleet.addr(0), "drain", "0"]);
+    assert!(
+        stdout2.contains("0 partition(s) transferred, 0 led"),
+        "{stdout2}"
+    );
+    assert_eq!(fleet.state.lock().unwrap().post_log.len(), before_posts);
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `zr-ctl placement`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn placement_renders_human_table_and_json() {
+    let fleet = MockFleet::start(703, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        for p in 0..8u32 {
+            let a = (p % 5) as u16;
+            let b = ((p + 1) % 5) as u16;
+            let c = ((p + 2) % 5) as u16;
+            st.add_partition(p, &[a, b, c], a);
+        }
+    }
+
+    let (table, _) = ok_ctl(&["--addr", fleet.addr(0), "placement"]);
+    assert!(table.contains("cluster_id: 703"), "{table}");
+    assert!(table.contains("partitions: 8"), "{table}");
+    assert!(
+        table.contains("PARTITION  EPOCH  VIEW  LEADER  MEMBERS"),
+        "{table}"
+    );
+    assert!(
+        table.contains("NODE  REPLICAS  PRIMARIES  DRAINING  CAUGHT_UP  UNHEARD"),
+        "{table}"
+    );
+    assert!(table.contains("n0"), "{table}");
+
+    let (json, _) = ok_ctl(&["--addr", fleet.addr(0), "--json", "placement"]);
+    assert!(json.contains("\"cluster_id\":703"), "{json}");
+    assert!(json.contains("\"partitions\":8"), "{json}");
+    assert!(json.contains("\"entries\":["), "{json}");
+    assert!(json.contains("\"nodes\":["), "{json}");
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `zr-ctl move` (7-step, mid-step resume, `--max-moves`, `--cancel`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn move_runs_seven_steps_resumes_after_interruption_enforces_max_moves_and_cancels() {
+    let fleet = MockFleet::start(704, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        for p in 0..5u32 {
+            st.add_partition(p, &[0, 1, 2], 0);
+        }
+        // Exercise synchronous 200 transfer-leadership responses, catch-up polling,
+        // and server-reported views_live gating on partition 0.
+        st.use_sync_transfer = true;
+        st.initial_catch_up_polls = 2;
+        st.initial_needs_views
+            .entry(0)
+            .or_default()
+            .insert("balances".to_string());
+    }
+
+    // 4a. Full 7-step move on partition 0 (0 -> 3) with catch-up polling,
+    // explicit view rebuild (`balances`), synchronous leadership transfer off
+    // leading node 0, atomic replace, durable commit, and forget.
+    let (stdout, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "move",
+        "0",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--views",
+        "balances",
+    ]);
+    assert!(stdout.contains("\"join\""), "{stdout}");
+    assert!(stdout.contains("\"catch-up\""), "{stdout}");
+    assert!(stdout.contains("\"views\""), "{stdout}");
+    assert!(stdout.contains("\"transfer\""), "{stdout}");
+    assert!(stdout.contains("\"register\""), "{stdout}");
+    assert!(stdout.contains("\"forget\""), "{stdout}");
+    fleet.state.lock().unwrap().initial_catch_up_polls = 0;
+    {
+        let st = fleet.state.lock().unwrap();
+        let p0 = &st.partitions[&0];
+        assert_eq!(p0.epoch, 1);
+        assert!(p0.members.iter().any(|&(n, _)| n == 3));
+        assert!(!p0.members.iter().any(|&(n, _)| n == 0));
+        assert_ne!(p0.leader, 0);
+        assert!(p0.retired[&0].forgotten, "source node 0 must be forgotten");
+    }
+
+    // 4b. Interrupted mid-step resume on partition 1 (0 -> 3):
+    // Stop after step 1 (join), then stop after step 4 (transfer), then finish, then idempotent re-run.
+    let (s1, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "move",
+        "1",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--stop-after",
+        "join",
+    ]);
+    assert!(s1.contains("\"stopped_after\":\"join\""), "{s1}");
+    assert!(
+        fleet.state.lock().unwrap().partitions[&1]
+            .learners
+            .contains_key(&3)
+    );
+
+    let (s2, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "move",
+        "1",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--stop-after",
+        "transfer",
+    ]);
+    assert!(s2.contains("\"stopped_after\":\"transfer\""), "{s2}");
+    assert!(
+        !s2.contains("\"join\""),
+        "resume must skip already-done join: {s2}"
+    );
+    assert!(s2.contains("\"transfer\""), "{s2}");
+    assert_ne!(fleet.state.lock().unwrap().partitions[&1].leader, 0);
+
+    let (s3, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "move",
+        "1",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+    ]);
+    assert!(s3.contains("\"register\""), "{s3}");
+    assert!(s3.contains("\"forget\""), "{s3}");
+    assert!(s3.contains("\"stopped_after\":null"), "{s3}");
+
+    // 4th run is strictly idempotent (zero POST mutations).
+    let posts_before = fleet.state.lock().unwrap().post_log.len();
+    let (s4, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "1",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--from-admin",
+        fleet.addr(0),
+    ]);
+    assert!(s4.contains("already complete"), "{s4}");
+    assert_eq!(fleet.state.lock().unwrap().post_log.len(), posts_before);
+
+    // 4c. `--max-moves` enforcement (default 2 learners per node):
+    // Start 2 paused learner joins on node 4 (partitions 2 & 3).
+    for p in ["2", "3"] {
+        ok_ctl(&[
+            "--addr",
+            fleet.addr(0),
+            "move",
+            p,
+            "0",
+            "4",
+            "--at",
+            fleet.addr(4),
+            "--stop-after",
+            "join",
+        ]);
+    }
+    // 3rd concurrent learner on node 4 must be refused under default --max-moves=2!
+    let posts_before = fleet.state.lock().unwrap().post_log.len();
+    let (code, _, stderr) = err_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "move",
+        "4",
+        "0",
+        "4",
+        "--at",
+        fleet.addr(4),
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("--max-moves=2"),
+        "expected --max-moves=2 refusal: {stderr}"
+    );
+    assert_eq!(
+        fleet.state.lock().unwrap().post_log.len(),
+        posts_before,
+        "refused move must not POST join"
+    );
+
+    // Raising --max-moves=3 allows joining partition 4, and --cancel cleans it up.
+    ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "move",
+        "4",
+        "0",
+        "4",
+        "--at",
+        fleet.addr(4),
+        "--max-moves",
+        "3",
+        "--stop-after",
+        "join",
+    ]);
+    assert!(
+        fleet.state.lock().unwrap().partitions[&4]
+            .learners
+            .contains_key(&4)
+    );
+    let (cancel_out, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "move",
+        "4",
+        "0",
+        "4",
+        "--at",
+        fleet.addr(4),
+        "--cancel",
+    ]);
+    assert!(cancel_out.contains("cancelled"), "{cancel_out}");
+    assert!(
+        !fleet.state.lock().unwrap().partitions[&4]
+            .learners
+            .contains_key(&4)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: `zr-ctl rebalance --plan` & `--apply` on uneven 5-node 8-partition fleet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebalance_plan_and_apply_balance_uneven_five_node_eight_partition_fleet() {
+    let fleet = MockFleet::start(705, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        // Severely uneven: all 8 partitions on [0, 1, 2], all led by node 0; nodes 3 & 4 empty.
+        for p in 0..8u32 {
+            st.add_partition(p, &[0, 1, 2], 0);
+        }
+    }
+
+    // Usage check: neither --plan nor --apply (or both) rejected with exit 2.
+    let (c1, _, _) = err_ctl(&["--addr", fleet.addr(0), "rebalance"]);
+    assert_eq!(c1, 2);
+    let (c2, _, _) = err_ctl(&["--addr", fleet.addr(0), "rebalance", "--plan", "--apply"]);
+    assert_eq!(c2, 2);
+
+    // 5a. `--plan`: read-only (0 POSTs), plans moves & transfers bringing all 5 nodes
+    // within `even_share + 1` for both replicas (<= 5) and primaries (<= 2).
+    let (plan_text, _) = ok_ctl(&["--addr", fleet.addr(0), "rebalance", "--plan"]);
+    assert!(plan_text.contains("rebalance plan"), "{plan_text}");
+    assert!(plan_text.contains("replicas<=5"), "{plan_text}");
+    assert!(plan_text.contains("primaries<=2"), "{plan_text}");
+
+    let (plan_json, _) = ok_ctl(&["--addr", fleet.addr(0), "--json", "rebalance", "--plan"]);
+    assert!(plan_json.contains("\"mode\":\"plan\""), "{plan_json}");
+    assert!(plan_json.contains("\"replica_cap\":5"), "{plan_json}");
+    assert!(plan_json.contains("\"primary_cap\":2"), "{plan_json}");
+    assert!(plan_json.contains("\"stop\":null"), "{plan_json}");
+    assert!(
+        fleet.state.lock().unwrap().post_log.is_empty(),
+        "rebalance --plan must never mutate state"
+    );
+
+    // 5b. `--apply`: executes moves strictly one at a time, then balances primaries.
+    let (apply_out, _) = ok_ctl(&["--addr", fleet.addr(0), "rebalance", "--apply"]);
+    assert!(
+        apply_out.contains("rebalance --apply: complete"),
+        "{apply_out}"
+    );
+
+    let st = fleet.state.lock().unwrap();
+    assert!(
+        st.max_concurrent_learners <= 1,
+        "rebalance --apply must execute moves one at a time (saw {} concurrent learners)",
+        st.max_concurrent_learners
+    );
+
+    let mut rep_counts: BTreeMap<u16, u32> = (0..5).map(|n| (n, 0)).collect();
+    let mut pri_counts: BTreeMap<u16, u32> = (0..5).map(|n| (n, 0)).collect();
+    for p in st.partitions.values() {
+        assert_eq!(p.members.len(), 3);
+        for &(n, _) in &p.members {
+            *rep_counts.entry(n).or_insert(0) += 1;
+        }
+        *pri_counts.entry(p.leader).or_insert(0) += 1;
+    }
+    // 24 replicas / 5 nodes -> even_share = 4, bound <= 5 (4..=5).
+    for (node, &count) in &rep_counts {
+        assert!(
+            (4..=5).contains(&count),
+            "node {node} replica count {count} out of balanced range 4..=5: {rep_counts:?}"
+        );
+    }
+    // 8 primaries / 5 nodes -> even_share = 1, bound <= 2 (1..=2).
+    for (node, &count) in &pri_counts {
+        assert!(
+            (1..=2).contains(&count),
+            "node {node} primary count {count} out of balanced range 1..=2: {pri_counts:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `zr-ctl rebuild-view`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebuild_view_handles_success_refusal_and_named_flags() {
+    let fleet = MockFleet::start(706, 3);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.add_partition(0, &[0, 1, 2], 0);
+        st.add_partition(1, &[0, 1, 2], 1);
+    }
+
+    let (out1, _) = ok_ctl(&["--addr", fleet.addr(0), "rebuild-view", "0", "balances"]);
+    assert!(
+        out1.contains("partition 0 view 'balances' rebuilt"),
+        "{out1}"
+    );
+
+    let (out2, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "--json",
+        "rebuild-view",
+        "--partition",
+        "1",
+        "--view",
+        "totals",
+    ]);
+    assert!(out2.contains("\"status\":\"done\""), "{out2}");
+    assert!(out2.contains("\"view\":\"totals\""), "{out2}");
+
+    let (code, _, stderr) = err_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "rebuild-view",
+        "0",
+        "nonexistent_view",
+    ]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("not_found") && stderr.contains("nonexistent_view"),
+        "{stderr}"
+    );
+}
