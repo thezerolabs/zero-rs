@@ -1,0 +1,1572 @@
+//! Real-server integration tests for [`Client::attach`] and [`AffineClient`].
+//!
+//! Covers key-to-partition connection routing, fallback to one ordinary
+//! connection when the server does not advertise `CAP_AFFINE`, non-error
+//! refused `ATTACH` with cooldown backoff, reconnect attaching before
+//! re-sending (and preserving push resume), lazy recreation after server idle
+//! close, ordinary-connection fallback for oversized requests and blobs, and
+//! TLS attachment (when feature `tls` is enabled).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zero_rs_client::{
+    AffineClient, BatchCmd, BlobRef, Client, ClientError, DEFAULT_ATTACH_BACKOFF, IdemKey, Kind,
+    Lsn, MAX_ATTACH_BACKOFF, Message, Outbound, PartitionId, Place, Position, RefusalCode, Reply,
+};
+use zr_blob::MemBlobStore;
+use zr_core::{Log, RoutingSeed, SnapshotStore, StoreError};
+use zr_runtime::{DirStorage, Handle, Outcome, Runtime, RuntimeError, Storage};
+use zr_server::{Check, CheckCtx, Checks, Protocol, Server, ServerConfig, Slot, Verdict};
+use zr_testkit::ledger::{Command, Query};
+use zr_testkit::{Ledger, MemLog};
+use zr_wire::PREFACE;
+use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, FrameLimits};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+const TICK: Duration = Duration::from_millis(5);
+const KEEPALIVE: Duration = Duration::from_millis(100);
+const PONG_WAIT: Duration = Duration::from_millis(400);
+
+fn local() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    let stop = Instant::now() + PATIENCE;
+    while !cond() {
+        assert!(Instant::now() < stop, "timed out waiting for {what}");
+        thread::sleep(TICK);
+    }
+}
+
+fn within<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(call());
+    });
+    rx.recv_timeout(PATIENCE)
+        .expect("blocking call did not finish in time")
+}
+
+fn number(body: &[u8]) -> u64 {
+    std::str::from_utf8(body).unwrap().parse().unwrap()
+}
+
+/// Finds a short ASCII key owned by `target` partition under `handle`.
+fn key_for(handle: &Handle<Ledger>, target: PartitionId) -> String {
+    for i in 0..100_000u32 {
+        let key = format!("acct-{i}");
+        if handle.partition_of(key.as_bytes()) == target {
+            return key;
+        }
+    }
+    panic!("could not find routing key for partition {target}");
+}
+
+/// Finds a short ASCII key owned by `target` partition, starting search at
+/// `start_idx` so callers can pick distinct keys on the same partition.
+fn distinct_key_for(handle: &Handle<Ledger>, target: PartitionId, start_idx: u32) -> String {
+    for i in start_idx..100_000u32 {
+        let key = format!("acct-{i}");
+        if handle.partition_of(key.as_bytes()) == target {
+            return key;
+        }
+    }
+    panic!("could not find distinct routing key for partition {target}");
+}
+
+/// One client-to-server native frame recorded by [`RecordingProxy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeenFrame {
+    Hello,
+    Ping,
+    Attach(PartitionId),
+    Message {
+        kind: Kind,
+        name: String,
+        key: String,
+        payload_len: usize,
+    },
+    MessageBatch {
+        keys: Vec<String>,
+        max_payload_len: usize,
+    },
+    StoreBlob {
+        len: usize,
+    },
+    LoadBlob,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Pass {
+    Forward,
+    Hold,
+    Drop,
+}
+
+struct ProxyShared {
+    upstream: Mutex<SocketAddr>,
+    to_server: Mutex<Pass>,
+    to_client: Mutex<Pass>,
+    hold_new: AtomicBool,
+    cut: Mutex<Vec<Arc<AtomicBool>>>,
+    accepted: AtomicUsize,
+    server_eofs: AtomicUsize,
+    conns: Mutex<Vec<Vec<SeenFrame>>>,
+    stop: AtomicBool,
+}
+
+/// Per-connection frame-recording TCP proxy that can hold replies, cut active
+/// links, pause new accepts, and re-point at a restarted server.
+struct RecordingProxy {
+    addr: SocketAddr,
+    shared: Arc<ProxyShared>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl RecordingProxy {
+    fn start(upstream: SocketAddr) -> RecordingProxy {
+        let listener = TcpListener::bind(local()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(ProxyShared {
+            upstream: Mutex::new(upstream),
+            to_server: Mutex::new(Pass::Forward),
+            to_client: Mutex::new(Pass::Forward),
+            hold_new: AtomicBool::new(false),
+            cut: Mutex::new(Vec::new()),
+            accepted: AtomicUsize::new(0),
+            server_eofs: AtomicUsize::new(0),
+            conns: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        });
+        let accepting = Arc::clone(&shared);
+        let accept_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !accepting.stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let conn_idx = accepting.accepted.fetch_add(1, Ordering::SeqCst);
+                        {
+                            let mut conns = lock(&accepting.conns);
+                            if conns.len() <= conn_idx {
+                                conns.resize_with(conn_idx + 1, Vec::new);
+                            }
+                        }
+                        let shared = Arc::clone(&accepting);
+                        workers.push(thread::spawn(move || proxy_link(conn_idx, client, shared)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("proxy accept error: {e}"),
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        RecordingProxy {
+            addr,
+            shared,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn accepted(&self) -> usize {
+        self.shared.accepted.load(Ordering::SeqCst)
+    }
+
+    fn server_eofs(&self) -> usize {
+        self.shared.server_eofs.load(Ordering::SeqCst)
+    }
+
+    fn set(&self, to_server: Pass, to_client: Pass) {
+        *lock(&self.shared.to_server) = to_server;
+        *lock(&self.shared.to_client) = to_client;
+    }
+
+    fn hold_new(&self, hold: bool) {
+        self.shared.hold_new.store(hold, Ordering::SeqCst);
+    }
+
+    fn point_at(&self, upstream: SocketAddr) {
+        *lock(&self.shared.upstream) = upstream;
+    }
+
+    fn cut(&self) {
+        for flag in lock(&self.shared.cut).iter() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Vec<SeenFrame>> {
+        lock(&self.shared.conns).clone()
+    }
+
+    fn attach_count(&self) -> usize {
+        self.snapshot()
+            .iter()
+            .flatten()
+            .filter(|f| matches!(f, SeenFrame::Attach(_)))
+            .count()
+    }
+
+    fn attach_frames_for(&self, partition: PartitionId) -> usize {
+        self.snapshot()
+            .iter()
+            .flatten()
+            .filter(|f| matches!(f, SeenFrame::Attach(p) if *p == partition))
+            .count()
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn proxy_link(conn_idx: usize, client: TcpStream, shared: Arc<ProxyShared>) {
+    while shared.hold_new.load(Ordering::SeqCst) {
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(TICK);
+    }
+    let upstream = *lock(&shared.upstream);
+    let Ok(server) = TcpStream::connect(upstream) else {
+        return;
+    };
+    let cut = Arc::new(AtomicBool::new(false));
+    lock(&shared.cut).push(Arc::clone(&cut));
+    let (client_in, server_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+    let up = {
+        let shared = Arc::clone(&shared);
+        let cut = Arc::clone(&cut);
+        thread::spawn(move || proxy_pump(conn_idx, client_in, server_out, &shared, &cut, true))
+    };
+    proxy_pump(conn_idx, server, client, &shared, &cut, false);
+    let _ = up.join();
+}
+
+fn decode_seen(frame: frame::Frame) -> SeenFrame {
+    match frame.kind {
+        frame::PING => {
+            if ClientHello::parse(&frame.body).is_some() {
+                SeenFrame::Hello
+            } else {
+                SeenFrame::Ping
+            }
+        }
+        frame::ATTACH => match ClientFrame::parse(frame).expect("valid ATTACH frame") {
+            ClientFrame::Attach { partition } => SeenFrame::Attach(partition),
+            other => panic!("unexpected parsed attach frame: {other:?}"),
+        },
+        frame::MESSAGE => {
+            let msg = zr_gateway::codec::decode_message_promised(&frame.body)
+                .expect("valid MESSAGE frame");
+            SeenFrame::Message {
+                kind: msg.kind,
+                name: String::from_utf8_lossy(&msg.name).into_owned(),
+                key: String::from_utf8_lossy(&msg.key).into_owned(),
+                payload_len: msg.payload.len(),
+            }
+        }
+        frame::MESSAGE_BATCH => {
+            // Decode batch entries with promised decoder so both promised and
+            // unpromised batches parse identically.
+            let body = &frame.body;
+            let count = u16::from_le_bytes([body[0], body[1]]) as usize;
+            let cred_len = u16::from_le_bytes([body[2], body[3]]) as usize;
+            let mut at = 4 + cred_len;
+            let mut keys = Vec::with_capacity(count);
+            let mut max_payload_len = 0usize;
+            for _ in 0..count {
+                let len = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+                    as usize;
+                at += 4;
+                let slice = body.slice(at..at + len);
+                at += len;
+                let msg =
+                    zr_gateway::codec::decode_message_promised(&slice).expect("valid batch entry");
+                max_payload_len = max_payload_len.max(msg.payload.len());
+                keys.push(String::from_utf8_lossy(&msg.key).into_owned());
+            }
+            SeenFrame::MessageBatch {
+                keys,
+                max_payload_len,
+            }
+        }
+        frame::STORE_BLOB => match ClientFrame::parse(frame).expect("valid STORE_BLOB frame") {
+            ClientFrame::StoreBlob { data, .. } => SeenFrame::StoreBlob { len: data.len() },
+            other => panic!("unexpected store blob: {other:?}"),
+        },
+        frame::LOAD_BLOB => SeenFrame::LoadBlob,
+        other => panic!("unexpected client frame kind {other}"),
+    }
+}
+
+fn proxy_pump(
+    conn_idx: usize,
+    mut from: TcpStream,
+    mut to: TcpStream,
+    shared: &ProxyShared,
+    cut: &AtomicBool,
+    up: bool,
+) {
+    from.set_read_timeout(Some(TICK)).unwrap();
+    let mut decoder = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+    let mut preface = PREFACE.len();
+    let mut held = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let pass = || {
+        if cut.load(Ordering::SeqCst) {
+            Pass::Drop
+        } else if up {
+            *lock(&shared.to_server)
+        } else {
+            *lock(&shared.to_client)
+        }
+    };
+    while !shared.stop.load(Ordering::SeqCst) {
+        let now = pass();
+        if now == Pass::Forward && !held.is_empty() {
+            if to.write_all(&held).is_err() {
+                return;
+            }
+            held.clear();
+        }
+        if now == Pass::Drop {
+            held.clear();
+        }
+        let n = match from.read(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => 0,
+        };
+        if n == 0 {
+            if !cut.load(Ordering::SeqCst) {
+                let _ = to.shutdown(Shutdown::Write);
+            }
+            if !up {
+                shared.server_eofs.fetch_add(1, Ordering::SeqCst);
+            }
+            return;
+        }
+        if up {
+            let mut input = &buf[..n];
+            let skip = preface.min(input.len());
+            input = &input[skip..];
+            preface -= skip;
+            while let Some(frame) = decoder
+                .decode(&mut input)
+                .expect("well-formed client frame")
+            {
+                let seen = decode_seen(frame);
+                lock(&shared.conns)[conn_idx].push(seen);
+            }
+        }
+        match pass() {
+            Pass::Forward if held.is_empty() => {
+                if to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Pass::Forward | Pass::Hold => held.extend_from_slice(&buf[..n]),
+            Pass::Drop => {}
+        }
+    }
+}
+
+/// Multi-partition in-memory storage that outlives a runtime so tests can
+/// restart servers cleanly on the same logs.
+struct KeptLogs {
+    logs: Vec<MemLog>,
+}
+
+impl Storage for KeptLogs {
+    fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        Ok(Box::new(self.logs[partition as usize].reopen()))
+    }
+
+    fn snapshots(
+        &mut self,
+        _partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn lock(&mut self) -> Result<Option<zr_runtime::DirLock>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&zr_runtime::RunBook) -> zr_runtime::RunEntry,
+    ) -> Result<Option<zr_runtime::RunBook>, StoreError> {
+        Ok(None)
+    }
+}
+
+struct LiveMulti {
+    runtime: Runtime<Ledger>,
+    server: Server,
+}
+
+impl LiveMulti {
+    fn start(logs: &[MemLog], configure: impl FnOnce(&mut ServerConfig)) -> LiveMulti {
+        let partitions = logs.len() as u32;
+        let runtime = Runtime::builder(Ledger)
+            .partitions(partitions)
+            .storage(KeptLogs {
+                logs: logs.to_vec(),
+            })
+            .start()
+            .unwrap();
+        let server = Server::builder(&runtime)
+            .listen(Protocol::Native, local())
+            .tell_routing(0)
+            .configure(configure)
+            .start()
+            .unwrap();
+        LiveMulti { runtime, server }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.server.addr(Protocol::Native).unwrap()
+    }
+
+    fn handle(&self) -> Handle<Ledger> {
+        self.runtime.handle()
+    }
+
+    fn deposit(&self, account: &str, amount: u64) {
+        match self
+            .runtime
+            .handle()
+            .command(account.to_owned(), Command::Deposit(amount))
+            .wait()
+        {
+            Outcome::Accepted { .. } => {}
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+    }
+
+    fn balance(&self, account: &str) -> u64 {
+        match self
+            .runtime
+            .handle()
+            .query(account.to_owned(), Query::Balance)
+            .wait()
+        {
+            Outcome::Answer { answer, .. } => answer.0,
+            other => panic!("expected Answer, got {other:?}"),
+        }
+    }
+
+    fn stop(self) {
+        self.server.shutdown();
+        self.runtime.shutdown();
+    }
+}
+
+/// Simple server check that prefixes every message's routing key with a tenant
+/// prefix, exercising [`AffineClient::set_key_rewrite`] and
+/// [`AffineClient::misrouted`].
+struct PrefixKeyCheck {
+    prefix: Vec<u8>,
+}
+
+impl Check for PrefixKeyCheck {
+    fn name(&self) -> &'static str {
+        "prefix-key"
+    }
+
+    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+        let mut rewritten = Vec::with_capacity(self.prefix.len() + message.key.len());
+        rewritten.extend_from_slice(&self.prefix);
+        rewritten.extend_from_slice(&message.key);
+        message.key = Bytes::from(rewritten);
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn a_command_goes_over_the_connection_of_its_keys_partition() {
+    let seed = RoutingSeed::from_bytes(*b"affine-seed-0001");
+    let runtime = Runtime::builder(Ledger)
+        .partitions(4)
+        .storage(DirStorage::memory().routing_seed(seed))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let proxy = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+
+    let keys: Vec<String> = (0..4).map(|p| key_for(&handle, p)).collect();
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    assert!(affine.is_affine());
+    assert_eq!(affine.partitions(), Some(4));
+    assert_eq!(affine.attached_count(), 0, "attachments must be lazy");
+    assert_eq!(proxy.accepted(), 1);
+
+    // First command on partition 0 opens and attaches only partition 0.
+    let r = affine.command("deposit", keys[0].clone(), "10").unwrap();
+    assert!(
+        matches!(r, Reply::Accepted { position, .. } if position.partition == 0),
+        "{r:?}"
+    );
+    assert_eq!(affine.attached_count(), 1);
+    assert!(affine.is_attached(0));
+    assert!(!affine.is_attached(1));
+
+    // Commands for all 4 partitions lazily attach each owning partition and
+    // run with zero cross-thread hand-offs and zero wake-ups.
+    for (p, key) in keys.iter().enumerate() {
+        let pid = p as PartitionId;
+        // Warm up the partition connection once.
+        let warm = affine.command("deposit", key.clone(), "1").unwrap();
+        assert!(
+            matches!(warm, Reply::Accepted { position, .. } if position.partition == pid),
+            "{warm:?}"
+        );
+        let before = handle.path_counts(pid);
+        for _ in 0..8 {
+            let reply = affine.command("deposit", key.clone(), "1").unwrap();
+            assert!(
+                matches!(reply, Reply::Accepted { position, .. } if position.partition == pid),
+                "{reply:?}"
+            );
+        }
+        let after = handle.path_counts(pid);
+        assert_eq!(
+            after.total_handoffs() - before.total_handoffs(),
+            0,
+            "partition {pid} attached commands must cross 0 threads"
+        );
+        assert_eq!(
+            after.total_wakeups() - before.total_wakeups(),
+            0,
+            "partition {pid} attached commands must wake 0 threads"
+        );
+    }
+
+    assert_eq!(affine.attached_count(), 4);
+    assert_eq!(affine.misrouted(), 0);
+    // 1 ordinary + 4 partition-attached connections.
+    assert_eq!(proxy.accepted(), 5);
+
+    // Verify per-connection frames on the proxy: each partition connection
+    // sent ATTACH(p) and carried only keys belonging to partition p.
+    let recorded = proxy.snapshot();
+    for p in 0..4u32 {
+        let conn = recorded
+            .iter()
+            .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(p)))
+            .unwrap_or_else(|| panic!("missing connection attached to partition {p}"));
+        let msg_keys: Vec<&str> = conn
+            .iter()
+            .filter_map(|f| match f {
+                SeenFrame::Message { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !msg_keys.is_empty(),
+            "attached connection for partition {p} carried no messages"
+        );
+        for k in msg_keys {
+            assert_eq!(
+                handle.partition_of(k.as_bytes()),
+                p,
+                "connection attached to {p} carried key {k} owned by another partition"
+            );
+        }
+    }
+
+    // Multi-partition batch splits by owning partition, returns replies in
+    // original caller order, and records zero foreign forwards.
+    let batch_cmds: Vec<BatchCmd<'_>> = keys
+        .iter()
+        .map(|k| BatchCmd::new("deposit", k.as_str(), "2"))
+        .collect();
+    let batch_replies = affine.command_batch(&batch_cmds).unwrap();
+    assert_eq!(batch_replies.len(), 4);
+    for (p, reply) in batch_replies.iter().enumerate() {
+        assert!(
+            matches!(reply, Reply::Accepted { position, .. } if position.partition == p as u32),
+            "batch reply {p} did not land on partition {p}: {reply:?}"
+        );
+    }
+
+    // Pipeline across all 4 partitions delivers globally unique ids and zero foreign forwards.
+    affine.set_autoflush(false);
+    {
+        let mut pipe = affine.pipeline(8);
+        let mut sent_ids = BTreeSet::new();
+        for key in &keys {
+            for _ in 0..3 {
+                let req = pipe
+                    .send(Message::command(0, "deposit", key.clone(), "1"))
+                    .unwrap();
+                assert!(sent_ids.insert(req), "duplicate pipeline request id {req}");
+            }
+        }
+        let mut received = 0usize;
+        while pipe.in_flight() + pipe.waiting() > 0 {
+            let out = pipe.recv().unwrap();
+            assert!(sent_ids.remove(&out.request), "unexpected reply id {out:?}");
+            assert!(matches!(out.reply, Reply::Accepted { .. }), "{out:?}");
+            received += 1;
+        }
+        assert_eq!(received, 12);
+        assert!(sent_ids.is_empty());
+    }
+    affine.set_autoflush(true);
+
+    let rstats = server.resident_stats();
+    assert_eq!(rstats.len(), 4);
+    for (p, st) in rstats.iter().enumerate() {
+        assert_eq!(st.partition, p as u32);
+        assert_eq!(st.attached, 1);
+        assert_eq!(
+            st.foreign, 0,
+            "partition {p} saw unexpected foreign forwards"
+        );
+    }
+    assert_eq!(affine.misrouted(), 0);
+
+    // Eager warming attaches all 4 partitions up front.
+    let mut warmed = AffineClient::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    assert_eq!(warmed.attached_count(), 0);
+    assert_eq!(warmed.warm().unwrap(), 4);
+    assert_eq!(warmed.attached_count(), 4);
+
+    drop(warmed);
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+
+    // Key-rewrite check + misrouted counter verification.
+    let runtime2 = Runtime::builder(Ledger)
+        .memory()
+        .partitions(4)
+        .start()
+        .unwrap();
+    let handle2 = runtime2.handle();
+    let server2 = Server::builder(&runtime2)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .checks(|_| {
+            Checks::new().with(
+                Slot::Custom,
+                Box::new(PrefixKeyCheck {
+                    prefix: b"tenant-a:".to_vec(),
+                }),
+            )
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+
+    // Find a key whose unprefixed partition differs from its prefixed partition.
+    let mut mismatch_key = None;
+    for i in 0..10_000u32 {
+        let raw = format!("user-{i}");
+        let prefixed = format!("tenant-a:{raw}");
+        if handle2.partition_of(raw.as_bytes()) != handle2.partition_of(prefixed.as_bytes()) {
+            mismatch_key = Some(raw);
+            break;
+        }
+    }
+    let mismatch_key = mismatch_key.expect("found key whose prefix changes partition");
+
+    let mut rewriter = AffineClient::connect(server2.addr(Protocol::Native).unwrap()).unwrap();
+    let r1 = rewriter
+        .command("deposit", mismatch_key.clone(), "1")
+        .unwrap();
+    assert!(matches!(r1, Reply::Accepted { .. }), "{r1:?}");
+    assert_eq!(
+        rewriter.misrouted(),
+        1,
+        "without key rewrite, reply from another partition must increment misrouted"
+    );
+
+    rewriter.set_key_rewrite(|k| {
+        let mut out = b"tenant-a:".to_vec();
+        out.extend_from_slice(k);
+        out
+    });
+    let before_misrouted = rewriter.misrouted();
+    let r2 = rewriter
+        .command("deposit", mismatch_key.clone(), "1")
+        .unwrap();
+    assert!(matches!(r2, Reply::Accepted { .. }), "{r2:?}");
+    assert_eq!(
+        rewriter.misrouted(),
+        before_misrouted,
+        "with matching key rewrite, misrouted must not increment"
+    );
+
+    drop(rewriter);
+    server2.shutdown();
+    runtime2.shutdown();
+}
+
+#[test]
+fn a_server_without_the_capability_is_served_over_one_connection() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(4)
+        .blobs(MemBlobStore::new())
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            // Default: partition attachment is off.
+            c.attach_to_partitions = false;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    assert!(server.resident_stats().is_empty());
+
+    let proxy = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    assert!(!affine.is_affine());
+    assert_eq!(affine.attached_count(), 0);
+    assert_eq!(affine.warm().unwrap(), 0);
+    assert_eq!(proxy.accepted(), 1);
+
+    let keys: Vec<String> = (0..4).map(|p| key_for(&handle, p)).collect();
+    for key in &keys {
+        let r = affine.command("deposit", key.clone(), "5").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+        let q = affine.query("balance", key.clone(), "").unwrap();
+        assert!(
+            matches!(q, Reply::Answer { ref body, .. } if number(body) == 5),
+            "{q:?}"
+        );
+    }
+
+    let cmds: Vec<BatchCmd<'_>> = keys
+        .iter()
+        .map(|k| BatchCmd::new("deposit", k.as_str(), "3"))
+        .collect();
+    let replies = affine.command_batch(&cmds).unwrap();
+    assert_eq!(replies.len(), 4);
+    for reply in &replies {
+        assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
+    }
+
+    let (sub_id, sub_reply) = affine.subscribe(keys[0].clone()).unwrap();
+    assert!(
+        matches!(sub_reply, Reply::Subscribed { .. }),
+        "{sub_reply:?}"
+    );
+    let _ = handle.command(keys[0].clone(), Command::Deposit(2)).wait();
+    let pushed = affine.recv().unwrap();
+    assert_eq!(pushed.request, sub_id);
+    assert!(matches!(pushed.reply, Reply::Push { .. }), "{pushed:?}");
+    let unsub = affine.unsubscribe(sub_id, keys[0].clone()).unwrap();
+    assert_eq!(unsub, Reply::Unsubscribed);
+
+    let stored = affine.store_blob(b"ordinary-only-blob").unwrap();
+    let Reply::BlobStored { blob } = stored else {
+        panic!("expected BlobStored, got {stored:?}");
+    };
+    let loaded = affine.load_blob(&blob).unwrap();
+    assert_eq!(
+        loaded,
+        Reply::Blob {
+            blob,
+            body: Bytes::from_static(b"ordinary-only-blob"),
+        }
+    );
+
+    assert_eq!(
+        proxy.accepted(),
+        1,
+        "server without CAP_AFFINE must be served over strictly one connection"
+    );
+    assert_eq!(
+        proxy.attach_count(),
+        0,
+        "client must never send ATTACH when server does not advertise CAP_AFFINE"
+    );
+
+    // Direct Client::attach on a server without CAP_AFFINE fails locally with
+    // InvalidInput without breaking the connection.
+    let mut direct = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    assert!(!direct.supports_affine());
+    let err = direct.attach(0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let ok = direct.command("deposit", keys[0].clone(), "1").unwrap();
+    assert!(matches!(ok, Reply::Accepted { .. }), "{ok:?}");
+
+    drop(direct);
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_refused_attach_is_not_an_error_and_is_not_asked_again_at_once() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let key0 = key_for(&handle, 0);
+    let key1 = key_for(&handle, 1);
+
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+            c.max_attached = 1;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let direct_addr = server.addr(Protocol::Native).unwrap();
+    let proxy = RecordingProxy::start(direct_addr);
+
+    // Fill partition 0's single attached slot.
+    let mut holder = Client::connect(direct_addr).unwrap();
+    assert!(holder.supports_affine());
+    let held = holder.attach(0).unwrap();
+    assert!(held.is_ok(), "holder must take slot 0: {held:?}");
+    assert_eq!(holder.attached_partition(), Some(0));
+
+    // Direct Client::attach on the full partition returns Ok(Attached) with a
+    // refusal code (NOT an Err) and keeps serving as an ordinary connection.
+    let mut direct_refused = Client::connect(direct_addr).unwrap();
+    let refused_ans = direct_refused.attach(0).unwrap();
+    assert_eq!(refused_ans.refusal, Some(RefusalCode::Overloaded));
+    assert_eq!(direct_refused.attached_partition(), None);
+    let direct_ok = direct_refused
+        .command("deposit", key0.clone(), "2")
+        .unwrap();
+    assert!(matches!(direct_ok, Reply::Accepted { .. }), "{direct_ok:?}");
+    drop(direct_refused);
+
+    // AffineClient tries attaching partition 0 once, receives Overloaded,
+    // succeeds over its ordinary connection, and does NOT re-ask ATTACH(0)
+    // during the default 1s cooldown.
+    assert_eq!(DEFAULT_ATTACH_BACKOFF, Duration::from_secs(1));
+    assert_eq!(MAX_ATTACH_BACKOFF, Duration::from_secs(30));
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    assert!(affine.is_affine());
+
+    for _ in 0..8 {
+        let r = affine.command("deposit", key0.clone(), "1").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+    }
+    assert!(
+        !affine.is_attached(0),
+        "partition 0 must remain unattached while refused"
+    );
+    assert_eq!(
+        proxy.attach_frames_for(0),
+        1,
+        "refused partition 0 must not be asked to ATTACH again immediately"
+    );
+
+    // Partition 1 still has a free slot and attaches normally despite partition 0
+    // being backed off.
+    let r1 = affine.command("deposit", key1.clone(), "3").unwrap();
+    assert!(
+        matches!(r1, Reply::Accepted { position, .. } if position.partition == 1),
+        "{r1:?}"
+    );
+    assert!(affine.is_attached(1));
+    assert_eq!(proxy.attach_frames_for(1), 1);
+
+    // Lower the backoff window, release holder's slot on partition 0, wait out
+    // the cooldown, and verify AffineClient retries and attaches cleanly.
+    affine
+        .set_attach_backoff(Duration::from_millis(60), Duration::from_millis(240))
+        .unwrap();
+    drop(holder);
+    until("partition 0 place released", || {
+        server.resident_stats()[0].attached == 0
+    });
+    thread::sleep(Duration::from_millis(260));
+
+    let recovered = affine.command("deposit", key0.clone(), "4").unwrap();
+    assert!(
+        matches!(recovered, Reply::Accepted { position, .. } if position.partition == 0),
+        "{recovered:?}"
+    );
+    assert!(
+        affine.is_attached(0),
+        "partition 0 should attach once cooldown expires and a place is free"
+    );
+    assert_eq!(proxy.attach_frames_for(0), 2);
+
+    // Verify subsequent commands on partition 0 run directly with 0 hand-offs.
+    let before = handle.path_counts(0);
+    for _ in 0..5 {
+        let r = affine.command("deposit", key0.clone(), "1").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+    }
+    let after = handle.path_counts(0);
+    assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_connection_made_again_attaches_before_it_sends_again() {
+    let logs = vec![MemLog::new(), MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let handle1 = live.handle();
+    let key0 = key_for(&handle1, 0);
+    let sub_key0 = distinct_key_for(&handle1, 0, 500);
+    assert_ne!(key0, sub_key0);
+
+    let proxy = RecordingProxy::start(live.addr());
+
+    // Part A: Direct Client with attach(0) + reconnect + subscription resume +
+    // keyed command across a server restart.
+    let mut client = Client::connect(proxy.addr()).unwrap();
+    client.set_keepalive(Some(KEEPALIVE)).unwrap();
+    client.set_pong_wait(Some(PONG_WAIT)).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let att = client.attach(0).unwrap();
+    assert!(att.is_ok(), "initial attach failed: {att:?}");
+    assert_eq!(client.attached_partition(), Some(0));
+
+    let (sub_id, sub_reply) = client.subscribe(sub_key0.clone()).unwrap();
+    assert!(
+        matches!(sub_reply, Reply::Subscribed { .. }),
+        "{sub_reply:?}"
+    );
+    let pushed = |out: &Outbound, amount: u64| {
+        let expected = format!("deposited {amount}");
+        out.request == sub_id
+            && matches!(&out.reply, Reply::Push { body, .. } if body.as_ref() == expected.as_bytes())
+    };
+    for amount in 1..=2 {
+        live.deposit(&sub_key0, amount);
+        let got = client.recv().unwrap();
+        assert!(pushed(&got, amount), "{got:?}");
+    }
+
+    // Hold server replies and new connections while sending an idempotent
+    // command, wait for Server 1 to apply it, then restart on the same logs.
+    proxy.hold_new(true);
+    proxy.set(Pass::Forward, Pass::Hold);
+    let key0_clone = key0.clone();
+    let call = thread::spawn(move || {
+        let reply = client.command_idem("deposit", key0_clone, "5", IdemKey(42));
+        (client, reply)
+    });
+    until("Server 1 applied keyed deposit", || {
+        live.balance(&key0) == 5
+    });
+
+    proxy.cut();
+    live.stop();
+
+    let live2 = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    // Publish a push while the client is disconnected.
+    live2.deposit(&sub_key0, 3);
+    proxy.point_at(live2.addr());
+    proxy.set(Pass::Forward, Pass::Forward);
+    proxy.hold_new(false);
+
+    let (mut client, reply) = within(move || call.join().unwrap());
+    let reply = reply.unwrap();
+    assert!(
+        matches!(&reply, Reply::Accepted { body, .. } if number(body) == 5),
+        "expected idempotent Accepted(5), got {reply:?}"
+    );
+    assert_eq!(live2.balance(&key0), 5);
+    assert_eq!(client.attached_partition(), Some(0));
+
+    // Verify frame order on the reconnected socket (connection #1):
+    // HELLO -> ATTACH(0) strictly BEFORE any re-sent Message!
+    let conns = proxy.snapshot();
+    assert_eq!(conns.len(), 2, "expected initial + reconnected sockets");
+    let reconn = &conns[1];
+    assert!(
+        reconn.len() >= 3,
+        "reconnected socket must have HELLO, ATTACH, and re-sent requests: {reconn:?}"
+    );
+    assert_eq!(reconn[0], SeenFrame::Hello, "{reconn:?}");
+    assert_eq!(reconn[1], SeenFrame::Attach(0), "{reconn:?}");
+    assert!(
+        matches!(reconn[2], SeenFrame::Message { .. }),
+        "first message must follow ATTACH on reconnected socket: {reconn:?}"
+    );
+
+    // Subscription resumes cleanly at the exact push-2 mark with zero missed
+    // and zero duplicated pushes.
+    let resumed = client.recv().unwrap();
+    assert_eq!(resumed.request, sub_id);
+    match &resumed.reply {
+        Reply::Subscribed { mark } => {
+            assert_eq!(
+                mark.place,
+                Place::index(
+                    Position {
+                        partition: 0,
+                        lsn: Lsn(2),
+                    },
+                    0,
+                ),
+                "resumed mark must match push 2: {resumed:?}"
+            );
+            assert!(mark.run.is_some(), "{resumed:?}");
+        }
+        other => panic!("expected resumed Subscribed, got {other:?}"),
+    }
+    let got3 = client.recv().unwrap();
+    assert!(pushed(&got3, 3), "missed push 3: {got3:?}");
+    live2.deposit(&sub_key0, 4);
+    let got4 = client.recv().unwrap();
+    assert!(pushed(&got4, 4), "live push 4: {got4:?}");
+    assert_eq!(client.waiting(), 0);
+
+    // Subsequent commands on the reconnected attached client cross 0 threads.
+    let h2 = live2.handle();
+    let warm = client.command("deposit", key0.clone(), "1").unwrap();
+    assert!(matches!(warm, Reply::Accepted { .. }), "{warm:?}");
+    let before = h2.path_counts(0);
+    for _ in 0..5 {
+        let r = client.command("deposit", key0.clone(), "1").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+    }
+    let after = h2.path_counts(0);
+    assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+    drop(client);
+    drop(proxy);
+
+    // Part B: AffineClient with reconnect attaches before re-sending after cut
+    // and restart, and also falls back cleanly if the restarted server turns
+    // attach_to_partitions off.
+    let proxy2 = RecordingProxy::start(live2.addr());
+    let mut affine = AffineClient::connect(proxy2.addr()).unwrap();
+    affine.set_keepalive(Some(KEEPALIVE)).unwrap();
+    affine.set_pong_wait(Some(PONG_WAIT)).unwrap();
+    affine.set_reconnect(Some(PATIENCE)).unwrap();
+
+    let r0 = affine.command("deposit", key0.clone(), "1").unwrap();
+    assert!(matches!(r0, Reply::Accepted { .. }), "{r0:?}");
+    assert!(affine.is_attached(0));
+    assert_eq!(proxy2.accepted(), 2);
+
+    proxy2.hold_new(true);
+    proxy2.set(Pass::Forward, Pass::Hold);
+    let key0_b = key0.clone();
+    let expected_after = live2.balance(&key0) + 9;
+    let call_b = thread::spawn(move || {
+        let reply = affine.command_idem("deposit", key0_b, "9", IdemKey(99));
+        (affine, reply)
+    });
+    until("Server 2 applied AffineClient keyed deposit", || {
+        live2.balance(&key0) == expected_after
+    });
+
+    proxy2.cut();
+    live2.stop();
+
+    let live3 = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    proxy2.point_at(live3.addr());
+    proxy2.set(Pass::Forward, Pass::Forward);
+    proxy2.hold_new(false);
+
+    let (mut affine, reply_b) = within(move || call_b.join().unwrap());
+    let reply_b = reply_b.unwrap();
+    assert!(
+        matches!(&reply_b, Reply::Accepted { body, .. } if number(body) == expected_after),
+        "{reply_b:?}"
+    );
+    assert!(affine.is_attached(0));
+
+    let conns2 = proxy2.snapshot();
+    // Connection 2 is the reconnected partition-0 socket.
+    let reconn_affine = conns2
+        .iter()
+        .skip(2)
+        .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(0)))
+        .expect("AffineClient reconnected socket must send ATTACH(0)");
+    assert_eq!(reconn_affine[0], SeenFrame::Hello, "{reconn_affine:?}");
+    assert_eq!(reconn_affine[1], SeenFrame::Attach(0), "{reconn_affine:?}");
+    assert!(
+        matches!(reconn_affine[2], SeenFrame::Message { .. }),
+        "{reconn_affine:?}"
+    );
+
+    // Part C: Restart server with attach_to_partitions = false; a reconnected
+    // attached Client falls back to ordinary without error.
+    proxy2.cut();
+    live3.stop();
+    let live4 = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = false;
+    });
+    proxy2.point_at(live4.addr());
+    let q = affine.query("balance", key0.clone(), "").unwrap();
+    assert!(
+        matches!(&q, Reply::Answer { body, .. } if number(body) == expected_after),
+        "reconnected client must fall back cleanly when server disables CAP_AFFINE: {q:?}"
+    );
+    assert!(!affine.is_attached(0));
+
+    drop(affine);
+    drop(proxy2);
+    live4.stop();
+}
+
+#[test]
+fn a_connection_closed_for_idleness_is_made_again_at_its_next_use() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let key0 = key_for(&handle, 0);
+
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+            // Short idle timeout (120 ms) so attached connections time out
+            // deterministically while the client pauses between requests.
+            c.wire.idle_timeout = 120_000_000;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let proxy = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+
+    // Default AffineClient (reconnect is OFF): idle-closed attached connections
+    // must be forgotten and lazily recreated and re-attached on next use.
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    assert!(affine.is_affine());
+
+    let r1 = affine.command("deposit", key0.clone(), "10").unwrap();
+    assert!(
+        matches!(&r1, Reply::Accepted { position, body } if position.partition == 0 && number(body) == 10),
+        "{r1:?}"
+    );
+    assert!(affine.is_attached(0));
+    assert_eq!(server.resident_stats()[0].attached, 1);
+    assert_eq!(proxy.attach_frames_for(0), 1);
+
+    // Wait until the server closes the idle attached connection and the proxy
+    // has forwarded the server's EOF to the client socket.
+    let eofs_before = proxy.server_eofs();
+    until("attached connection closed for idleness", || {
+        server.resident_stats()[0].attached == 0 && proxy.server_eofs() > eofs_before
+    });
+
+    // Next use (even a non-idempotent command!) transparently recreates and
+    // re-attaches partition 0's connection without error or duplicate apply.
+    let r2 = affine.command("deposit", key0.clone(), "7").unwrap();
+    assert!(
+        matches!(&r2, Reply::Accepted { position, body } if position.partition == 0 && number(body) == 17),
+        "{r2:?}"
+    );
+    assert!(affine.is_attached(0));
+    assert_eq!(server.resident_stats()[0].attached, 1);
+    assert_eq!(proxy.attach_frames_for(0), 2);
+
+    // Verify the recreated connection executes on partition 0 with 0 hand-offs.
+    let before = handle.path_counts(0);
+    for _ in 0..5 {
+        let r = affine.command("deposit", key0.clone(), "1").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+    }
+    let after = handle.path_counts(0);
+    assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+
+    // Also verify keep_alive() forgets an idle-closed attached connection
+    // cleanly without failing, and the next call re-attaches it.
+    let eofs_before2 = proxy.server_eofs();
+    until("second idle close", || {
+        server.resident_stats()[0].attached == 0 && proxy.server_eofs() > eofs_before2
+    });
+    let _ = affine.keep_alive().unwrap();
+    assert!(
+        !affine.is_attached(0),
+        "keep_alive must forget an idle-closed attached connection"
+    );
+    let q = affine.query("balance", key0.clone(), "").unwrap();
+    assert!(
+        matches!(&q, Reply::Answer { body, .. } if number(body) == 22),
+        "{q:?}"
+    );
+    assert!(affine.is_attached(0));
+    assert_eq!(proxy.attach_frames_for(0), 3);
+
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .blobs(MemBlobStore::new())
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let key0 = key_for(&handle, 0);
+
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let proxy = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    assert!(affine.is_affine());
+
+    // Open and attach partition 0 with a small command.
+    let small = affine.command("deposit", key0.clone(), "5").unwrap();
+    assert!(matches!(small, Reply::Accepted { .. }), "{small:?}");
+    assert!(affine.is_attached(0));
+    assert_eq!(proxy.accepted(), 2);
+
+    // 1. A request whose frame exceeds ATTACHED_MAX_FRAME (64 KiB) routes
+    // transparently over the ordinary connection without error or disturbing
+    // the attached connection.
+    let large_payload = vec![b'm'; 70 * 1024];
+    let large_reply = affine
+        .command("memo", key0.clone(), large_payload.clone())
+        .unwrap();
+    assert!(
+        matches!(large_reply, Reply::Accepted { .. }),
+        "oversized memo must succeed over ordinary connection: {large_reply:?}"
+    );
+
+    // 2. Blobs (store_blob and load_blob) always go over the ordinary
+    // connection.
+    let blob_data = b"partition-affine client blob content".to_vec();
+    let stored = affine.store_blob(&blob_data).unwrap();
+    let Reply::BlobStored { blob } = stored else {
+        panic!("expected BlobStored, got {stored:?}");
+    };
+    let loaded = affine.load_blob(&blob).unwrap();
+    assert_eq!(
+        loaded,
+        Reply::Blob {
+            blob,
+            body: Bytes::from(blob_data),
+        }
+    );
+
+    // 3. A mixed command_batch sends small commands over the attached
+    // connection and oversized commands over the ordinary connection, returning
+    // replies in exact caller order.
+    let mixed = [
+        BatchCmd::new("deposit", key0.as_str(), "2"),
+        BatchCmd::new("memo", key0.as_str(), large_payload.as_slice()),
+        BatchCmd::new("deposit", key0.as_str(), "3"),
+    ];
+    let mixed_replies = affine.command_batch(&mixed).unwrap();
+    assert_eq!(mixed_replies.len(), 3);
+    for reply in &mixed_replies {
+        assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
+    }
+
+    // 4. Inspect recorded frames on the proxy:
+    //    - Connection 0 is the ordinary connection (never sent ATTACH) and
+    //      carried BOTH 70 KiB memos, STORE_BLOB, and LOAD_BLOB.
+    //    - Connection 1 is the partition-0 attached connection and carried ONLY
+    //      small frames (never a >64 KiB frame, never STORE_BLOB or LOAD_BLOB).
+    let conns = proxy.snapshot();
+    assert_eq!(conns.len(), 2);
+    let ordinary = &conns[0];
+    let attached = &conns[1];
+    assert!(
+        !ordinary.iter().any(|f| matches!(f, SeenFrame::Attach(_))),
+        "ordinary connection must not send ATTACH: {ordinary:?}"
+    );
+    assert!(
+        attached.iter().any(|f| *f == SeenFrame::Attach(0)),
+        "partition connection must have sent ATTACH(0): {attached:?}"
+    );
+
+    let ord_large_msgs = ordinary
+        .iter()
+        .filter(
+            |f| matches!(f, SeenFrame::Message { payload_len, .. } if *payload_len == 70 * 1024),
+        )
+        .count();
+    let ord_large_batches = ordinary
+        .iter()
+        .filter(|f| matches!(f, SeenFrame::MessageBatch { max_payload_len, .. } if *max_payload_len == 70 * 1024))
+        .count();
+    assert_eq!(
+        ord_large_msgs, 1,
+        "standalone 70 KiB command must travel over the ordinary connection: {ordinary:?}"
+    );
+    assert_eq!(
+        ord_large_batches, 1,
+        "oversized batch entry must travel over the ordinary connection: {ordinary:?}"
+    );
+    assert!(
+        ordinary
+            .iter()
+            .any(|f| matches!(f, SeenFrame::StoreBlob { .. })),
+        "STORE_BLOB must travel over the ordinary connection"
+    );
+    assert!(
+        ordinary.iter().any(|f| *f == SeenFrame::LoadBlob),
+        "LOAD_BLOB must travel over the ordinary connection"
+    );
+
+    assert!(
+        attached.iter().any(|f| matches!(
+            f,
+            SeenFrame::MessageBatch {
+                keys,
+                max_payload_len,
+            } if keys.len() == 2
+                && keys.iter().all(|k| k == &key0)
+                && *max_payload_len <= frame::ATTACHED_MAX_FRAME
+        )),
+        "small commands in mixed batch must travel over the attached connection: {attached:?}"
+    );
+    assert!(
+        !attached.iter().any(|f| match f {
+            SeenFrame::StoreBlob { .. } | SeenFrame::LoadBlob => true,
+            SeenFrame::Message { payload_len, .. } => *payload_len > frame::ATTACHED_MAX_FRAME,
+            SeenFrame::MessageBatch {
+                max_payload_len, ..
+            } => *max_payload_len > frame::ATTACHED_MAX_FRAME,
+            _ => false,
+        }),
+        "attached connection must never receive blobs or >64 KiB requests: {attached:?}"
+    );
+
+    // 5. The attached connection remains healthy and still runs with 0 hand-offs.
+    let before = handle.path_counts(0);
+    for _ in 0..5 {
+        let r = affine.command("deposit", key0.clone(), "1").unwrap();
+        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+    }
+    let after = handle.path_counts(0);
+    assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+
+    // 6. On a direct attached Client, oversized frames, blobs, and a second
+    // attach fail locally with InvalidInput without breaking the connection.
+    let mut direct = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    let att = direct.attach(0).unwrap();
+    assert!(att.is_ok());
+    assert_eq!(direct.limits().max_frame, frame::ATTACHED_MAX_FRAME);
+    assert_eq!(direct.limits().max_blob_frame, 0);
+
+    let second_attach = direct.attach(0).unwrap_err();
+    assert_eq!(second_attach.kind(), io::ErrorKind::InvalidInput);
+    let too_big = direct
+        .command("memo", key0.clone(), large_payload)
+        .unwrap_err();
+    assert_eq!(too_big.kind(), io::ErrorKind::InvalidInput);
+    assert!(matches!(
+        too_big
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ClientError>()),
+        Some(ClientError::Request(_))
+    ));
+    let blob_store_err = direct.store_blob(b"nope").unwrap_err();
+    assert_eq!(blob_store_err.kind(), io::ErrorKind::InvalidInput);
+    let blob_load_err = direct
+        .load_blob(&BlobRef {
+            hash: [0u8; 32],
+            len: 0,
+        })
+        .unwrap_err();
+    assert_eq!(blob_load_err.kind(), io::ErrorKind::InvalidInput);
+    let still_ok = direct.command("deposit", key0.clone(), "1").unwrap();
+    assert!(matches!(still_ok, Reply::Accepted { .. }), "{still_ok:?}");
+
+    // Attaching after a request has been sent also fails locally with
+    // InvalidInput without breaking the connection.
+    let mut after_req = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    let first = after_req.command("deposit", key0.clone(), "1").unwrap();
+    assert!(matches!(first, Reply::Accepted { .. }), "{first:?}");
+    let late_attach = after_req.attach(0).unwrap_err();
+    assert_eq!(late_attach.kind(), io::ErrorKind::InvalidInput);
+    let second = after_req.query("balance", key0.clone(), "").unwrap();
+    assert!(matches!(second, Reply::Answer { .. }), "{second:?}");
+    drop(after_req);
+
+    drop(direct);
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls_affine_client_attaches_and_routes_by_partition() {
+    use zero_rs_client::rustls::RootCertStore;
+    use zero_rs_client::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use zr_server::TlsSettings;
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+    let tls = TlsSettings::new(
+        vec![CertificateDer::from(srv_cert.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der())),
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .blobs(MemBlobStore::new())
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Https, local())
+        .tls(tls)
+        .tell_routing(0)
+        .start()
+        .unwrap();
+
+    let mut affine =
+        AffineClient::connect_tls(server.addr(Protocol::Https).unwrap(), "localhost", roots)
+            .unwrap();
+    assert!(affine.is_affine());
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    for p in 0..2u32 {
+        let key = key_for(&handle, p);
+        let warm = affine.command("deposit", key.clone(), "1").unwrap();
+        assert!(matches!(warm, Reply::Accepted { .. }), "{warm:?}");
+        let before = handle.path_counts(p);
+        for _ in 0..5 {
+            let r = affine.command("deposit", key.clone(), "1").unwrap();
+            assert!(
+                matches!(r, Reply::Accepted { position, .. } if position.partition == p),
+                "{r:?}"
+            );
+        }
+        let after = handle.path_counts(p);
+        assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+        assert_eq!(after.total_wakeups() - before.total_wakeups(), 0);
+    }
+
+    let stored = affine.store_blob(b"tls-blob").unwrap();
+    let Reply::BlobStored { blob } = stored else {
+        panic!("expected BlobStored, got {stored:?}");
+    };
+    let loaded = affine.load_blob(&blob).unwrap();
+    assert_eq!(
+        loaded,
+        Reply::Blob {
+            blob,
+            body: Bytes::from_static(b"tls-blob"),
+        }
+    );
+
+    assert_eq!(affine.misrouted(), 0);
+    for st in server.resident_stats() {
+        assert_eq!(st.attached, 1);
+        assert_eq!(st.foreign, 0);
+    }
+
+    drop(affine);
+    server.shutdown();
+    runtime.shutdown();
+}
