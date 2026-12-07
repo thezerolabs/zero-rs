@@ -1595,14 +1595,30 @@ impl<A: App> LoaderPart<A> {
             }
         }
         if self.unsent.is_none() {
-            while let Some((table, key)) = self.hints.pop() {
+            while !self.hints.is_empty() {
+                if !self.jobs.is_empty() {
+                    break;
+                }
                 if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
-                    worked = true;
-                    continue;
+                    while self.hints.pop().is_some() {
+                        worked = true;
+                    }
+                    break;
+                }
+                if self.pool.is_empty() {
+                    while let Some(job) = self.spare.pop() {
+                        if job.is_hint() {
+                            self.pool.push(job);
+                        }
+                        worked = true;
+                    }
                 }
                 let Some(mut job) = self.pool.pop() else {
-                    self.shared.hints_dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                    break;
+                };
+                let Some((table, key)) = self.hints.pop() else {
+                    self.pool.push(job);
+                    break;
                 };
                 job.rehint(table, &key);
                 self.read(&mut job, &mut version, pool_slot);
