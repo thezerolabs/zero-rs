@@ -80,6 +80,9 @@ mod listen;
 mod metrics;
 mod open_files;
 mod peer;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[doc(hidden)]
+pub mod rdma_seal;
 mod revokes;
 mod server;
 mod share;

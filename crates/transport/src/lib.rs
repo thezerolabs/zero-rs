@@ -58,6 +58,8 @@ pub use group::QuicGroup;
 pub use link::{ByteLink, LinkLimits};
 pub use pool::{BLOCK_SIZE, BlockId, BlockPool, MAX_BLOCKS};
 pub use quic::{LONGEST_DATAGRAM, QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
+#[doc(hidden)]
+pub use ring;
 pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;

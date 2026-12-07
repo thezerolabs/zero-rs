@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use zr_runtime::rdma::{Direction, RdmaKeys, RdmaProvider, RdmaStats};
 use zr_runtime::{
     Inbound, LinkConfig, LinkRefused, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks,
 };
@@ -30,6 +32,8 @@ use zr_transport::{
 
 use crate::config::{TlsSettings, read_crls, read_roots};
 use crate::error::ServerError;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma_seal::{KeyLease, KeyTable, export_tls13_secret};
 
 /// The application protocol both ends of a link agree on in the handshake,
 /// so that neither takes a connection meant for another service that uses
@@ -138,6 +142,27 @@ struct Open {
     /// The replica at the other end, and which end dialled.
     peer: u16,
     dialled: bool,
+    /// Marked once this link is closed or revoked so a concurrent handshake
+    /// cannot install a stale RDMA exporter lease afterwards.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    revoked: AtomicBool,
+    /// TLS 1.3 exporter lease tied to this connection's lifetime.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rdma_key: Mutex<Option<KeyLease>>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Open {
+    /// Marks the link closed and drops its RDMA exporter lease outside the
+    /// mutex so `KeyTable` remains a strict leaf lock.
+    fn revoke_rdma_key(&self) {
+        let lease = {
+            let mut guard = self.rdma_key.lock().unwrap_or_else(PoisonError::into_inner);
+            self.revoked.store(true, Ordering::Release);
+            guard.take()
+        };
+        drop(lease);
+    }
 }
 
 impl Slot {
@@ -204,6 +229,8 @@ impl Slot {
     /// Shuts a link whose peer's certificate is no longer trusted, counts
     /// it and notes why.
     fn close_untrusted(&self, link: &Open) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        link.revoke_rdma_key();
         let _ = link.tcp.shutdown(Shutdown::Both);
         self.closed_untrusted.fetch_add(1, Ordering::Relaxed);
         let side = if link.dialled {
@@ -831,6 +858,8 @@ impl fmt::Debug for PeerTls {
 /// ```
 pub struct TlsLinks {
     links: TcpLinks,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rdma_keys: Arc<KeyTable>,
 }
 
 impl TlsLinks {
@@ -848,10 +877,16 @@ impl TlsLinks {
     /// Links for the node `tls` is for, which listens on `listener`, starting
     /// with an empty peer table populated via [`PeerLinks::peer`].
     pub fn listen(listener: TcpListener, tls: PeerTls, cfg: LinkConfig) -> io::Result<TlsLinks> {
+        let max_peers = cfg.max_peers;
         let links = TcpLinks::listen(tls.me, listener, cfg)?;
         tls.now.linked.store(true, Ordering::Release);
+        let secured = Arc::new(Secured::new(tls, max_peers));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let rdma_keys = Arc::clone(&secured.keys);
         Ok(TlsLinks {
-            links: links.secured(Arc::new(Secured(tls))),
+            links: links.secured(secured),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            rdma_keys,
         })
     }
 
@@ -875,10 +910,16 @@ impl TlsLinks {
                 "the group has not as many addresses as names",
             ));
         }
+        let max_peers = cfg.max_peers;
         let links = TcpLinks::new(tls.me, listener, peers, cfg)?;
         tls.now.linked.store(true, Ordering::Release);
+        let secured = Arc::new(Secured::new(tls, max_peers));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let rdma_keys = Arc::clone(&secured.keys);
         Ok(TlsLinks {
-            links: links.secured(Arc::new(Secured(tls))),
+            links: links.secured(secured),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            rdma_keys,
         })
     }
 
@@ -891,6 +932,44 @@ impl TlsLinks {
     /// table or per-source-IP way-back cap was reached.
     pub fn peers_refused(&self) -> u64 {
         self.links.peers_refused()
+    }
+
+    /// Snapshot of RDMA availability, per-peer state, setup latency guard
+    /// measurements, and detailed transport counters.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn rdma(&self) -> RdmaStats {
+        self.links.rdma()
+    }
+
+    /// Injects a custom RDMA verbs provider (such as the in-process stand-in)
+    /// before [`PeerLinks::start`] is called.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn with_rdma_provider(mut self, provider: RdmaProvider) -> TlsLinks {
+        self.links = self.links.with_rdma_provider(provider);
+        self
+    }
+
+    /// Chosen verbs transport timer code (`4.096 µs * 2^code`), if a device was
+    /// opened.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_timeout_code(&self) -> Option<u8> {
+        self.links.rdma_timeout_code()
+    }
+
+    /// Whether the RDMA completion-poller thread was started.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_thread_started(&self) -> bool {
+        self.links.rdma_thread_started()
+    }
+
+    /// Returns the TLS 1.3 RDMA exporter key table owned by these links.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_keys(&self) -> Arc<KeyTable> {
+        Arc::clone(&self.rdma_keys)
     }
 
     /// What the links have done.
@@ -925,6 +1004,10 @@ impl PeerLinks for TlsLinks {
         self.links.set_spin(spin);
     }
 
+    fn bound_failure_detection(&self, within: Duration) {
+        self.links.bound_failure_detection(within);
+    }
+
     fn versions(&self, into: &mut [u16]) {
         self.links.versions(into);
     }
@@ -938,8 +1021,25 @@ impl PeerLinks for TlsLinks {
     }
 }
 
-/// The security of [`TlsLinks`]: TLS as [`PeerTls`] sets it up.
-struct Secured(PeerTls);
+/// The security of [`TlsLinks`]: TLS as [`PeerTls`] sets it up, together with
+/// its TLS 1.3 RDMA exporter key table on Linux with glibc.
+struct Secured {
+    tls: PeerTls,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    keys: Arc<KeyTable>,
+}
+
+impl Secured {
+    fn new(tls: PeerTls, max_peers: usize) -> Self {
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = max_peers;
+        Self {
+            tls,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            keys: KeyTable::new(max_peers),
+        }
+    }
+}
 
 impl LinkSecurity for Secured {
     fn dial(
@@ -948,7 +1048,7 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<Box<dyn LinkStream>> {
-        let PeerTls { me, naming, now } = &self.0;
+        let PeerTls { me, naming, now } = &self.tls;
         let name = naming
             .name_of(to)
             .ok_or_else(|| refused("no such replica"))?;
@@ -968,7 +1068,15 @@ impl LinkSecurity for Secured {
         if stream.hear(give_up)? != to {
             return Err(refused("the peer says it is another replica"));
         }
-        stream.register(now, naming, &state, to, true)?;
+        stream.register(
+            now,
+            naming,
+            &state,
+            to,
+            true,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            &self.keys,
+        )?;
         Ok(Box::new(stream))
     }
 
@@ -977,7 +1085,7 @@ impl LinkSecurity for Secured {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<(Box<dyn LinkStream>, u16)> {
-        let PeerTls { me, naming, now } = &self.0;
+        let PeerTls { me, naming, now } = &self.tls;
         // What is in use now, read once for the connection.
         let state = now.read();
         let conn = rustls::ServerConnection::new(state.server.clone()).map_err(tls_error)?;
@@ -997,8 +1105,22 @@ impl LinkSecurity for Secured {
             ));
         }
         stream.say(*me, give_up)?;
-        stream.register(now, naming, &state, peer, false)?;
+        stream.register(
+            now,
+            naming,
+            &state,
+            peer,
+            false,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            &self.keys,
+        )?;
         Ok((Box::new(stream), peer))
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rdma_keys(&self) -> Option<Arc<dyn RdmaKeys>> {
+        let keys = Arc::clone(&self.keys);
+        Some(keys)
     }
 }
 
@@ -1139,6 +1261,7 @@ impl TlsStream {
         used: &Arc<PeerState>,
         peer: u16,
         dialled: bool,
+        #[cfg(all(target_os = "linux", target_env = "gnu"))] keys: &KeyTable,
     ) -> io::Result<()> {
         let chain = self
             .tls
@@ -1150,6 +1273,10 @@ impl TlsStream {
             chain,
             peer,
             dialled,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            revoked: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            rdma_key: Mutex::new(None),
         });
         slot.register(&open);
         let now = slot.current();
@@ -1159,6 +1286,27 @@ impl TlsStream {
         {
             slot.close_untrusted(&open);
             return Err(refused("the certificate is no longer trusted"));
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let exported = export_tls13_secret(&self.tls);
+            let mut guard = open.rdma_key.lock().unwrap_or_else(PoisonError::into_inner);
+            if open.revoked.load(Ordering::Acquire) {
+                drop(guard);
+                return Err(refused("the certificate is no longer trusted"));
+            }
+            let dir = if dialled {
+                Direction::Out
+            } else {
+                Direction::In
+            };
+            *guard = match exported {
+                Some(secret) => keys.install(peer, dir, secret),
+                None => {
+                    keys.clear_current(peer, dir);
+                    None
+                }
+            };
         }
         self.open = Some(open);
         Ok(())
@@ -1401,6 +1549,15 @@ impl Write for TlsStream {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take() {
+            open.revoke_rdma_key();
+        }
+    }
+}
+
 impl LinkStream for TlsStream {
     fn wants_write(&self) -> bool {
         self.tls.wants_write()
@@ -1481,7 +1638,7 @@ mod tests {
             .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let taker = Secured(tls1.clone());
+        let taker = Secured::new(tls1.clone(), 4);
         let echo = thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1496,7 +1653,9 @@ mod tests {
         });
         let tcp = TcpStream::connect(addr).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut stream = Secured(tls0.clone()).dial(1, tcp, &|| false).unwrap();
+        let mut stream = Secured::new(tls0.clone(), 4)
+            .dial(1, tcp, &|| false)
+            .unwrap();
         // One read for the dial, by a clone: they share what they read.
         assert_eq!(reads(&tls0), 1);
         let mut buf = [0u8; 8];
