@@ -1,0 +1,1288 @@
+//! Peer placement gossip manager and unheld-partition `NotLeader` responder.
+//!
+//! Coordinates a node's placement [`Table`] above [`zr_core::placement`] and
+//! [`crate::fleet`]:
+//!
+//! * Seeds the placement table at startup via [`seed_placement_table`] from
+//!   [`FleetBlock`], optional persisted [`load_fleet_hints`], and local
+//!   committed partition records (`Own > Hint > Formation`), working cleanly
+//!   even on a fleet-formatted node that holds zero partitions.
+//! * Learns local membership and view updates via [`PlacementGossip::note_own_partition`],
+//!   primary corrections via [`PlacementGossip::correct_own_partition`], and
+//!   local node mark updates via [`PlacementGossip::note_own_node`], emitting
+//!   bounded [`Body::GossipPush`] messages to connected peers.
+//! * Repairs missed or dropped pushes via periodic and link-up
+//!   [`Body::GossipDigest`] / [`Body::GossipDiff`] exchanges using
+//!   [`Table::digest`], [`Table::answer`], and [`Table::back`], rate-limiting
+//!   digest answers to at most one per peer per `table_interval`.
+//! * Persists dirty table updates atomically via [`save_fleet_hints`] on a
+//!   throttled schedule (or explicit flush) with zero retries.
+//! * Builds extended [`RefusalCode::NotLeader`] (code 13) refusals carrying
+//!   [`RefusalRoute`] TLV fields 1–7 (`own = false`) and human-readable member
+//!   lists for legacy code-2 clients on the unheld-partition failure path.
+//!   **Held partitions never consult [`PlacementGossip`] (zero lookup and zero
+//!   lock on the held request path).**
+//! * Exports structured [`PlacementSnapshot`] views ready for `/admin/placement`
+//!   and `zr-ctl placement`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use bytes::Bytes;
+use zr_cluster::{Body, Message};
+use zr_core::placement::{
+    Digest, Entries, Entry, MAX_ENTRY, Merged, NodeEntry, NodeId, NodeSlot, PlacementError, Slot,
+    Source, Table, USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, fnv1a64,
+};
+use zr_core::record::put_var;
+use zr_core::{Nanos, PartitionId, Refusal, RefusalCode, RefusalRoute, RoutingSeed};
+use zr_io::Dir;
+
+use crate::fleet::{
+    FleetBlock, FleetError, FleetHintStats, load_fleet_hints, save_fleet_hints,
+    seed_placement_table,
+};
+
+/// Default periodic digest interval (`table_interval`, 1 second).
+pub const DEFAULT_TABLE_INTERVAL_NS: Nanos = 1_000_000_000;
+
+/// Default minimum interval between persisted `fleet.hints` snapshots
+/// (`10 * table_interval`, 10 seconds).
+pub const DEFAULT_HINT_FLUSH_INTERVAL_NS: Nanos = 10 * DEFAULT_TABLE_INTERVAL_NS;
+
+/// Default maximum encoded byte size of a single outbound [`Body::GossipPush`]
+/// batch (64 KiB, well below [`Body::GOSSIP_MAX_PAYLOAD_BYTES`]).
+pub const DEFAULT_PUSH_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Minimum allowed byte cap for a push batch so any legal [`MAX_ENTRY`] entry
+/// always fits in a single frame.
+const MIN_PUSH_BATCH_BYTES: usize = MAX_ENTRY + 64;
+
+/// Fixed framing overhead of an [`Entries`] wire header (`start: u32`,
+/// `cut: u32`, and three varint counts up to 5 bytes each).
+const ENTRIES_WIRE_HEADER_OVERHEAD: usize = 4 + 4 + 3 * 5;
+
+// ---------------------------------------------------------------------------
+// Configuration, counters, outbound messages, and drop diagnostics
+// ---------------------------------------------------------------------------
+
+/// Timing and framing parameters governing [`PlacementGossip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GossipConfig {
+    /// Minimum interval between answering [`Body::GossipDigest`] requests from
+    /// the same peer (default 1 second).
+    pub table_interval_ns: Nanos,
+    /// Minimum interval between throttled `fleet.hints` persistence flushes
+    /// (default 10 seconds).
+    pub hint_flush_interval_ns: Nanos,
+    /// Maximum encoded payload length of one outbound [`Body::GossipPush`]
+    /// frame (clamped to `MAX_ENTRY + 64..=Body::GOSSIP_MAX_PAYLOAD_BYTES`).
+    pub push_max_payload_bytes: usize,
+}
+
+impl GossipConfig {
+    /// Effective clamped push payload cap in bytes.
+    pub fn effective_push_cap(&self) -> usize {
+        self.push_max_payload_bytes
+            .clamp(MIN_PUSH_BATCH_BYTES, Body::GOSSIP_MAX_PAYLOAD_BYTES)
+    }
+}
+
+impl Default for GossipConfig {
+    fn default() -> GossipConfig {
+        GossipConfig {
+            table_interval_ns: DEFAULT_TABLE_INTERVAL_NS,
+            hint_flush_interval_ns: DEFAULT_HINT_FLUSH_INTERVAL_NS,
+            push_max_payload_bytes: DEFAULT_PUSH_MAX_PAYLOAD_BYTES,
+        }
+    }
+}
+
+/// Cumulative counters exported by [`PlacementGossip::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GossipStats {
+    /// Outbound [`Body::GossipPush`] messages emitted.
+    pub pushes_sent: u64,
+    /// Inbound [`Body::GossipPush`] messages accepted for processing.
+    pub pushes_received: u64,
+    /// Outbound [`Body::GossipDigest`] messages emitted.
+    pub digests_sent: u64,
+    /// Inbound [`Body::GossipDigest`] messages processed.
+    pub digests_received: u64,
+    /// Inbound [`Body::GossipDigest`] messages dropped by per-peer rate limiting.
+    pub digests_rate_limited: u64,
+    /// Outbound [`Body::GossipDiff`] messages emitted (digest answers and back-fills).
+    pub diffs_sent: u64,
+    /// Inbound [`Body::GossipDiff`] messages processed.
+    pub diffs_received: u64,
+    /// Entries (partition or node) that outranked their slot and were adopted.
+    pub entries_adopted: u64,
+    /// Entries ignored because the local slot already held an equal or higher rank.
+    pub entries_kept: u64,
+    /// Entries that matched their slot and raised its [`Source`].
+    pub entries_raised: u64,
+    /// Entries blocked because the slot's correction count reached `u64::MAX`.
+    pub entries_at_limit: u64,
+    /// Same-epoch differing-member conflicts observed across incoming entries.
+    pub conflicts: u64,
+    /// Peer gossip frames dropped because `cluster_id` did not match this fleet.
+    pub dropped_wrong_cluster: u64,
+    /// Peer gossip frames dropped because `from` named this node or `u16::MAX`.
+    pub dropped_self: u64,
+    /// Peer gossip frames dropped due to malformed placement bytes or mismatched `P`.
+    pub dropped_malformed: u64,
+    /// Peer gossip frames dropped because payload exceeded wire/answer bounds.
+    pub dropped_oversized: u64,
+    /// Successful atomic `fleet.hints` flushes.
+    pub hint_saves: u64,
+    /// Failed `fleet.hints` flushes (reported to caller, never retried).
+    pub hint_save_errors: u64,
+}
+
+/// One outbound peer gossip [`Message`] addressed to a specific peer node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GossipOutbound {
+    /// Destination peer node identifier.
+    pub to: NodeId,
+    /// Version-2 peer protocol message carrying tag `20`, `21`, or `22`.
+    pub message: Message,
+}
+
+/// Why an inbound peer message was rejected without mutating the placement table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GossipDropReason {
+    /// `message.cluster_id` did not match this fleet's cluster identity.
+    WrongCluster,
+    /// `message.from` named this node itself or invalid node `65,535`.
+    FromSelf,
+    /// Message body was not a placement gossip tag (`20`, `21`, or `22`).
+    NotGossipMessage,
+    /// Digest declared a partition count `P` different from this fleet's.
+    PartitionCountMismatch,
+    /// Payload failed `Digest::decode` or `Entries::decode` validation.
+    Malformed(&'static str),
+    /// Payload exceeded [`Body::GOSSIP_MAX_PAYLOAD_BYTES`] or digest `answer_limit`.
+    Oversized,
+    /// Peer exceeded the one-digest-per-`table_interval` answer rate limit.
+    RateLimited,
+}
+
+/// Result of handling one inbound peer message via
+/// [`PlacementGossip::handle_peer_message`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GossipHandleOutcome {
+    /// Partition numbers whose placement slots adopted a higher-ranked entry.
+    pub adopted_partitions: Vec<PartitionId>,
+    /// Node identifiers whose [`NodeEntry`] slots adopted a higher-ranked entry.
+    pub adopted_nodes: Vec<NodeId>,
+    /// Partition numbers where a same-epoch differing-member conflict was seen.
+    pub conflicts: Vec<PartitionId>,
+    /// Follow-up messages to send (push relays, digest diffs, or back-fill diffs).
+    pub outbound: Vec<GossipOutbound>,
+    /// Rejection reason if the inbound frame was dropped before applying updates.
+    pub rejected: Option<GossipDropReason>,
+}
+
+// ---------------------------------------------------------------------------
+// Admin / CLI placement snapshot structures (`/admin/placement`, `zr-ctl placement`)
+// ---------------------------------------------------------------------------
+
+/// Per-replica membership, address, and optional lag summary inside
+/// [`PartitionPlacementSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaLagInfo {
+    /// Replica node identifier.
+    pub node: NodeId,
+    /// Replica stint number.
+    pub stint: u64,
+    /// Client-facing address (`USE_CLIENT`), if present in the record.
+    pub client_addr: Option<String>,
+    /// Peer-link address (`USE_PEER`), if present in the record.
+    pub peer_addr: Option<String>,
+    /// Administration listener address (`USE_ADMIN`), if present in the record.
+    pub admin_addr: Option<String>,
+    /// Batches behind the primary's head, when supplied by admin telemetry.
+    pub lag_batches: Option<u64>,
+    /// Bytes behind the primary's head, when supplied by admin telemetry.
+    pub lag_bytes: Option<u64>,
+}
+
+/// Snapshot of one partition's placement slot for inspection and tooling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionPlacementSnapshot {
+    /// Partition number.
+    pub partition: PartitionId,
+    /// Entry correction count.
+    pub count: u64,
+    /// Committed membership epoch.
+    pub epoch: u64,
+    /// View in which `primary` was heard, if known.
+    pub view: Option<u64>,
+    /// Last heard primary node identifier, if known.
+    pub primary: Option<NodeId>,
+    /// Origin of this slot (`Own`, `Sent`, `Hint`, or `Formation`).
+    pub source: Source,
+    /// Whether this local node holds a replica of `partition`.
+    pub held_locally: bool,
+    /// Table version at which this slot last changed.
+    pub version: u64,
+    /// Members of `partition` in record order with addresses and optional lag.
+    pub members: Vec<ReplicaLagInfo>,
+}
+
+/// Snapshot of one fleet node's [`NodeEntry`] slot for inspection and tooling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodePlacementSnapshot {
+    /// Node identifier.
+    pub node: NodeId,
+    /// Monotonic mark-change version.
+    pub version: u64,
+    /// Heartbeat counter propagated by digests.
+    pub counter: u64,
+    /// Whether the node is draining leadership.
+    pub draining: bool,
+    /// Whether the node's replicas report caught up.
+    pub caught_up: bool,
+    /// Peer node ids this node reports it cannot hear, in ascending order.
+    pub unheard: Vec<NodeId>,
+    /// Origin of this slot.
+    pub source: Source,
+}
+
+/// Full point-in-time placement snapshot for `/admin/placement` and
+/// `zr-ctl placement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementSnapshot {
+    /// Cluster identity from the fleet block / configuration.
+    pub cluster_id: u64,
+    /// Answering node's identifier.
+    pub node_id: NodeId,
+    /// Total partition count `P`.
+    pub partitions: u32,
+    /// Fleet routing seed.
+    pub routing_seed: RoutingSeed,
+    /// Monotonic placement table version.
+    pub table_version: u64,
+    /// Per-partition placement entries in ascending partition order.
+    pub entries: Vec<PartitionPlacementSnapshot>,
+    /// Per-node health/mark entries in ascending node id order.
+    pub nodes: Vec<NodePlacementSnapshot>,
+}
+
+// ---------------------------------------------------------------------------
+// Unheld-partition `NotLeader` TLV refusal helpers
+// ---------------------------------------------------------------------------
+
+/// Builds an extended [`RefusalCode::NotLeader`] (code 13) refusal for an
+/// unheld `partition` from placement `entry` and optional fallback
+/// `known_client_addrs`.
+///
+/// Populates:
+/// * `Refusal::leader` from `entry.leader()`;
+/// * `Refusal::partition` = `Some(partition)` (field 2);
+/// * `RefusalRoute::address` (field 1) from the leader's `USE_CLIENT` address
+///   (falling back to `known_client_addrs`);
+/// * `RefusalRoute::epoch` (field 3), `view` (field 4), `members` (field 5,
+///   in record order), `own = false` (field 6), and `count` (field 7);
+/// * `Refusal::detail` naming the partition, leader address (when known), and
+///   all known member addresses so legacy clients without `CAP_NOT_LEADER`
+///   receive the member list in code-2 text.
+pub fn build_unheld_refusal(
+    partition: PartitionId,
+    entry: Option<&Entry>,
+    known_client_addrs: &BTreeMap<NodeId, String>,
+) -> Refusal {
+    let Some(entry) = entry else {
+        return Refusal::not_leader(
+            None,
+            format!("partition {partition} is not held on this node"),
+        )
+        .with_partition(partition);
+    };
+
+    let members: Vec<(u16, String)> = entry
+        .members()
+        .iter()
+        .map(|m| {
+            let addr = m
+                .address(USE_CLIENT)
+                .map(str::to_owned)
+                .or_else(|| known_client_addrs.get(&m.node()).cloned())
+                .unwrap_or_default();
+            (m.node(), addr)
+        })
+        .collect();
+
+    let leader = entry.leader();
+    let leader_addr = leader.and_then(|l| {
+        members
+            .iter()
+            .find(|(n, _)| *n == l)
+            .map(|(_, a)| a.clone())
+            .filter(|a| !a.is_empty())
+    });
+
+    let mut detail = format!("partition {partition} is not held on this node");
+    if let Some(l) = leader {
+        match leader_addr.as_deref() {
+            Some(addr) => {
+                let _ = write!(detail, "; leader node {l} ({addr})");
+            }
+            None => {
+                let _ = write!(detail, "; leader node {l}");
+            }
+        }
+    }
+    if !members.is_empty() {
+        detail.push_str("; members: ");
+        for (idx, (node, addr)) in members.iter().enumerate() {
+            if idx > 0 {
+                detail.push_str(", ");
+            }
+            if addr.is_empty() {
+                let _ = write!(detail, "{node}");
+            } else {
+                let _ = write!(detail, "{node}={addr}");
+            }
+        }
+    }
+
+    let mut route = RefusalRoute::default()
+        .with_epoch(entry.epoch())
+        .with_members(members)
+        .with_own(false)
+        .with_count(entry.count());
+    if let Some(addr) = leader_addr {
+        route = route.with_address(addr);
+    }
+    if let Some(view) = entry.view() {
+        route = route.with_view(view);
+    }
+
+    Refusal::not_leader(leader, detail)
+        .with_partition(partition)
+        .with_route(route)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical `Entries` wire encoder for bounded `GossipPush` batches
+// ---------------------------------------------------------------------------
+
+fn var_len_u64(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+fn encode_entries_batch(entries: &[Entry], nodes: &[NodeEntry]) -> Bytes {
+    let mut out = Vec::new();
+    // `start = 0`, `cut = None (u32::MAX)`, `spans = []`.
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    put_var(&mut out, 0);
+    put_var(&mut out, entries.len() as u64);
+    for e in entries {
+        put_var(&mut out, e.bytes().len() as u64);
+        out.extend_from_slice(e.bytes());
+    }
+    put_var(&mut out, nodes.len() as u64);
+    for n in nodes {
+        put_var(&mut out, n.bytes().len() as u64);
+        out.extend_from_slice(n.bytes());
+    }
+    Bytes::from(out)
+}
+
+/// Splits `entries` and `nodes` into one or more canonical [`Entries`] wire
+/// payloads, each bounded by `max_bytes` (`>= MAX_ENTRY + 64`).
+fn encode_push_batches(entries: &[Entry], nodes: &[NodeEntry], max_bytes: usize) -> Vec<Bytes> {
+    if entries.is_empty() && nodes.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_bytes.clamp(MIN_PUSH_BATCH_BYTES, Body::GOSSIP_MAX_PAYLOAD_BYTES);
+    let mut batches = Vec::new();
+    let mut cur_entries: Vec<Entry> = Vec::new();
+    let mut cur_nodes: Vec<NodeEntry> = Vec::new();
+    let mut cur_bytes = ENTRIES_WIRE_HEADER_OVERHEAD;
+
+    for e in entries {
+        let cost = var_len_u64(e.bytes().len() as u64) + e.bytes().len();
+        if (!cur_entries.is_empty() || !cur_nodes.is_empty()) && cur_bytes + cost > cap {
+            batches.push(encode_entries_batch(&cur_entries, &cur_nodes));
+            cur_entries.clear();
+            cur_nodes.clear();
+            cur_bytes = ENTRIES_WIRE_HEADER_OVERHEAD;
+        }
+        cur_bytes += cost;
+        cur_entries.push(e.clone());
+    }
+    for n in nodes {
+        let cost = var_len_u64(n.bytes().len() as u64) + n.bytes().len();
+        if (!cur_entries.is_empty() || !cur_nodes.is_empty()) && cur_bytes + cost > cap {
+            batches.push(encode_entries_batch(&cur_entries, &cur_nodes));
+            cur_entries.clear();
+            cur_nodes.clear();
+            cur_bytes = ENTRIES_WIRE_HEADER_OVERHEAD;
+        }
+        cur_bytes += cost;
+        cur_nodes.push(n.clone());
+    }
+    if !cur_entries.is_empty() || !cur_nodes.is_empty() {
+        batches.push(encode_entries_batch(&cur_entries, &cur_nodes));
+    }
+    batches
+}
+
+fn node_marks_changed(prev: Option<&NodeEntry>, next: &NodeEntry) -> bool {
+    match prev {
+        None => {
+            next.version() > 0 || next.draining() || next.caught_up() || !next.unheard().is_empty()
+        }
+        Some(old) => {
+            old.version() != next.version()
+                || old.draining() != next.draining()
+                || old.caught_up() != next.caught_up()
+                || old.unheard() != next.unheard()
+        }
+    }
+}
+
+fn dedup_target_peers(peers: &[NodeId], self_node: NodeId, exclude: Option<NodeId>) -> Vec<NodeId> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(peers.len());
+    for &p in peers {
+        if p == self_node || p == u16::MAX || exclude == Some(p) {
+            continue;
+        }
+        if seen.insert(p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PlacementGossip state machine
+// ---------------------------------------------------------------------------
+
+/// Runtime placement gossip coordinator and unheld-partition refusal builder.
+///
+/// Manages one node's [`Table`], generates bounded [`Body::GossipPush`] and
+/// [`Body::GossipDigest`] / [`Body::GossipDiff`] frames, throttles atomic
+/// `fleet.hints` persistence, and constructs extended [`RefusalCode::NotLeader`]
+/// responses for unheld partitions.
+///
+/// **Zero-lock held path contract:** held partitions never read or lock
+/// `PlacementGossip` on client request handling; only unheld partitions (the
+/// refusal failure path) and admin queries consult it.
+pub struct PlacementGossip {
+    node_id: NodeId,
+    cluster_id: u64,
+    routing_seed: RoutingSeed,
+    table: Table,
+    held_partitions: BTreeSet<PartitionId>,
+    cfg: GossipConfig,
+    stats: GossipStats,
+    digest_resume: BTreeMap<NodeId, u32>,
+    last_digest_answered_ns: BTreeMap<NodeId, Nanos>,
+    digest_rr_cursor: usize,
+    last_saved_version: u64,
+    last_hint_flush_ns: Option<Nanos>,
+}
+
+impl PlacementGossip {
+    /// Seeds a [`PlacementGossip`] instance at node startup from `fleet`,
+    /// optional on-disk `fleet.hints` in `hints_dir`, and the node's own
+    /// committed partition records (`Own > Hint > Formation`).
+    ///
+    /// Works identically when `own_records` is empty (a fleet-formatted node
+    /// holding zero partitions).
+    pub fn from_fleet(
+        node_id: NodeId,
+        fleet: &FleetBlock,
+        own_records: impl IntoIterator<Item = Entry>,
+        hints_dir: Option<&dyn Dir>,
+        hint_stats: Option<&FleetHintStats>,
+        cfg: GossipConfig,
+    ) -> Result<PlacementGossip, FleetError> {
+        fleet.validate()?;
+        let own_vec: Vec<Entry> = own_records.into_iter().collect();
+        let held_partitions: BTreeSet<PartitionId> = own_vec.iter().map(Entry::partition).collect();
+        let hints = hints_dir
+            .and_then(|dir| load_fleet_hints(dir, fleet.cluster_id, fleet.partitions, hint_stats));
+        let table = seed_placement_table(fleet, own_vec, hints.as_ref())?;
+        let last_saved_version = match hints.as_ref() {
+            Some(h) if h.digest(0) == table.digest(0) => table.version(),
+            _ => 0,
+        };
+        Ok(PlacementGossip {
+            node_id,
+            cluster_id: fleet.cluster_id,
+            routing_seed: fleet.routing_seed,
+            table,
+            held_partitions,
+            cfg,
+            stats: GossipStats::default(),
+            digest_resume: BTreeMap::new(),
+            last_digest_answered_ns: BTreeMap::new(),
+            digest_rr_cursor: 0,
+            last_saved_version,
+            last_hint_flush_ns: None,
+        })
+    }
+
+    /// Creates a [`PlacementGossip`] instance around an already-seeded [`Table`].
+    pub fn new(
+        node_id: NodeId,
+        cluster_id: u64,
+        routing_seed: RoutingSeed,
+        table: Table,
+        cfg: GossipConfig,
+    ) -> PlacementGossip {
+        PlacementGossip {
+            node_id,
+            cluster_id,
+            routing_seed,
+            table,
+            held_partitions: BTreeSet::new(),
+            cfg,
+            stats: GossipStats::default(),
+            digest_resume: BTreeMap::new(),
+            last_digest_answered_ns: BTreeMap::new(),
+            digest_rr_cursor: 0,
+            last_saved_version: 0,
+            last_hint_flush_ns: None,
+        }
+    }
+
+    /// Local node identifier.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// Fleet cluster identifier.
+    pub fn cluster_id(&self) -> u64 {
+        self.cluster_id
+    }
+
+    /// Fleet partition count `P`.
+    pub fn partitions(&self) -> u32 {
+        self.table.partitions()
+    }
+
+    /// Fleet routing seed.
+    pub fn routing_seed(&self) -> RoutingSeed {
+        self.routing_seed
+    }
+
+    /// Read-only access to the underlying placement [`Table`].
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    /// Active gossip configuration.
+    pub fn config(&self) -> GossipConfig {
+        self.cfg
+    }
+
+    /// Cumulative gossip and conflict statistics.
+    pub fn stats(&self) -> GossipStats {
+        self.stats
+    }
+
+    /// Replaces the set of partitions currently held locally on this node.
+    pub fn set_held_partitions(&mut self, held: BTreeSet<PartitionId>) {
+        self.held_partitions = held;
+    }
+
+    /// Returns whether `partition` is currently held locally on this node.
+    pub fn is_held(&self, partition: PartitionId) -> bool {
+        self.held_partitions.contains(&partition)
+    }
+
+    /// Set of partition numbers currently held locally on this node.
+    pub fn held_partitions(&self) -> &BTreeSet<PartitionId> {
+        &self.held_partitions
+    }
+
+    /// Whether the placement table has adopted newer entries since the last
+    /// persisted `fleet.hints` flush.
+    pub fn is_dirty(&self) -> bool {
+        self.table.version() > self.last_saved_version
+    }
+
+    /// Whether `own`'s partition slot disagrees with `own` (arms a primary's
+    /// confirmation check).
+    pub fn disagrees_with_own(&self, own: &Entry) -> bool {
+        self.table.disagrees(own)
+    }
+
+    /// Selects a deterministic feeder peer for an empty node (holding zero
+    /// partitions) by lowest rendezvous hash of `(cluster_id, self.node_id, candidate)`
+    /// among non-self candidates that currently hold at least one partition in
+    /// this node's table.
+    pub fn pick_feeder(&self, candidates: &[NodeId]) -> Option<NodeId> {
+        let mut holders = BTreeSet::new();
+        for p in 0..self.table.partitions() {
+            if let Some(slot) = self.table.get(p) {
+                for m in slot.entry().members() {
+                    holders.insert(m.node());
+                }
+            }
+        }
+        let mut best: Option<(u64, NodeId)> = None;
+        for &cand in candidates {
+            if cand == self.node_id || cand == u16::MAX || !holders.contains(&cand) {
+                continue;
+            }
+            let mut key = [0u8; 12];
+            key[0..8].copy_from_slice(&self.cluster_id.to_le_bytes());
+            key[8..10].copy_from_slice(&self.node_id.to_le_bytes());
+            key[10..12].copy_from_slice(&cand.to_le_bytes());
+            let rank = fnv1a64(&key);
+            if best.is_none_or(|(b_rank, b_node)| (rank, cand) < (b_rank, b_node)) {
+                best = Some((rank, cand));
+            }
+        }
+        best.map(|(_, node)| node)
+    }
+
+    // -----------------------------------------------------------------------
+    // Hint persistence (`fleet.hints`, zero retries)
+    // -----------------------------------------------------------------------
+
+    /// Atomically persists `fleet.hints` into `dir` when the table is dirty and
+    /// at least `cfg.hint_flush_interval_ns` has elapsed since the previous
+    /// flush.
+    ///
+    /// Returns `Ok(true)` when a flush was written, `Ok(false)` when skipped
+    /// (clean or throttled), and propagates I/O errors immediately with zero
+    /// retries.
+    pub fn flush_hints(&mut self, dir: &dyn Dir, now_ns: Nanos) -> Result<bool, FleetError> {
+        if !self.is_dirty() {
+            return Ok(false);
+        }
+        if let Some(last) = self.last_hint_flush_ns
+            && now_ns.saturating_sub(last) < self.cfg.hint_flush_interval_ns
+        {
+            return Ok(false);
+        }
+        self.flush_hints_now(dir, now_ns)
+    }
+
+    /// Atomically persists `fleet.hints` into `dir` immediately whenever the
+    /// table is dirty, bypassing the throttle interval (for clean shutdown or
+    /// tests). Never retries a failed write or sync.
+    pub fn flush_hints_now(&mut self, dir: &dyn Dir, now_ns: Nanos) -> Result<bool, FleetError> {
+        if !self.is_dirty() {
+            return Ok(false);
+        }
+        match save_fleet_hints(dir, self.cluster_id, &self.table) {
+            Ok(()) => {
+                self.last_saved_version = self.table.version();
+                self.last_hint_flush_ns = Some(now_ns);
+                self.stats.hint_saves = self.stats.hint_saves.saturating_add(1);
+                Ok(true)
+            }
+            Err(err) => {
+                self.stats.hint_save_errors = self.stats.hint_save_errors.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Learning from own partitions & primary corrections
+    // -----------------------------------------------------------------------
+
+    /// Merges a locally committed partition `entry` at [`Source::Own`] (via
+    /// [`Table::write_own`], inheriting any raised correction count when
+    /// `(epoch, view)` is at least the slot's) and returns bounded
+    /// [`Body::GossipPush`] messages for `peers` whenever the slot rose.
+    pub fn note_own_partition(
+        &mut self,
+        entry: Entry,
+        peers: &[NodeId],
+    ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
+        let partition = entry.partition();
+        let merged = self.table.write_own(entry)?;
+        self.held_partitions.insert(partition);
+        self.record_merged(merged);
+        let outbound = if merged == Merged::Adopted {
+            if let Some(slot) = self.table.get(partition) {
+                let stored = slot.entry().clone();
+                self.make_push_messages(&[stored], &[], peers, None)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((merged, outbound))
+    }
+
+    /// Applies a confirmed primary correction for `entry` via [`Table::correct`]
+    /// (raising `count = slot.count + 1` when the slot disagrees) and returns
+    /// bounded [`Body::GossipPush`] messages for `peers` when adopted.
+    pub fn correct_own_partition(
+        &mut self,
+        entry: Entry,
+        peers: &[NodeId],
+    ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
+        let partition = entry.partition();
+        let merged = self.table.correct(entry)?;
+        self.held_partitions.insert(partition);
+        self.record_merged(merged);
+        let outbound = if merged == Merged::Adopted {
+            if let Some(slot) = self.table.get(partition) {
+                let stored = slot.entry().clone();
+                self.make_push_messages(&[stored], &[], peers, None)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok((merged, outbound))
+    }
+
+    /// Merges a local [`NodeEntry`] at [`Source::Own`].
+    ///
+    /// Emits [`Body::GossipPush`] to `peers` only when adopted AND
+    /// `push_on_mark_change` is `true` AND the node's marks (`draining`,
+    /// `caught_up`, `unheard`) actually changed; pure heartbeat counter
+    /// increments stay digest-only.
+    pub fn note_own_node(
+        &mut self,
+        entry: NodeEntry,
+        push_on_mark_change: bool,
+        peers: &[NodeId],
+    ) -> (Merged, Vec<GossipOutbound>) {
+        let marks_changed =
+            node_marks_changed(self.table.node(entry.node()).map(NodeSlot::entry), &entry);
+        let merged = self.table.merge_node(entry.clone(), Source::Own);
+        self.record_merged(merged);
+        let outbound = if merged == Merged::Adopted && push_on_mark_change && marks_changed {
+            self.make_push_messages(&[], &[entry], peers, None)
+        } else {
+            Vec::new()
+        };
+        (merged, outbound)
+    }
+
+    // -----------------------------------------------------------------------
+    // Periodic & link-up digest repair and inbound peer gossip dispatch
+    // -----------------------------------------------------------------------
+
+    /// Builds one [`Body::GossipDigest`] addressed to `peer`, resuming at the
+    /// last cut point received from `peer` (or `0` if none).
+    pub fn build_digest(&mut self, peer: NodeId) -> GossipOutbound {
+        let resume = self.digest_resume.get(&peer).copied().unwrap_or(0);
+        let digest = self.table.digest(resume).encode();
+        self.stats.digests_sent = self.stats.digests_sent.saturating_add(1);
+        GossipOutbound {
+            to: peer,
+            message: self.wrap_message(Body::GossipDigest {
+                partitions: self.table.partitions(),
+                digest: Bytes::from(digest),
+            }),
+        }
+    }
+
+    /// Resets `peer`'s digest resume point to `0` and emits an immediate
+    /// link-up [`Body::GossipDigest`].
+    pub fn on_link_up(&mut self, peer: NodeId) -> GossipOutbound {
+        self.digest_resume.insert(peer, 0);
+        self.build_digest(peer)
+    }
+
+    /// Selects the next peer in round-robin order from `peers` (skipping self
+    /// and `u16::MAX`) and emits one periodic [`Body::GossipDigest`].
+    pub fn next_digest_peer(&mut self, peers: &[NodeId]) -> Option<GossipOutbound> {
+        let targets = dedup_target_peers(peers, self.node_id, None);
+        if targets.is_empty() {
+            return None;
+        }
+        let idx = self.digest_rr_cursor % targets.len();
+        self.digest_rr_cursor = idx.wrapping_add(1);
+        Some(self.build_digest(targets[idx]))
+    }
+
+    /// Processes one inbound peer gossip message (`GossipPush`, `GossipDigest`,
+    /// or `GossipDiff`), updating the placement table at [`Source::Sent`] and
+    /// returning any push relays or diff replies.
+    ///
+    /// Rejects cross-cluster, self-originated, rate-limited, oversized, or
+    /// malformed payloads cleanly without panicking.
+    pub fn handle_peer_message(
+        &mut self,
+        msg: &Message,
+        now_ns: Nanos,
+        peers: &[NodeId],
+    ) -> GossipHandleOutcome {
+        let mut outcome = GossipHandleOutcome::default();
+        if msg.cluster_id != self.cluster_id {
+            self.stats.dropped_wrong_cluster = self.stats.dropped_wrong_cluster.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::WrongCluster);
+            return outcome;
+        }
+        if msg.from == self.node_id || msg.from == u16::MAX {
+            self.stats.dropped_self = self.stats.dropped_self.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::FromSelf);
+            return outcome;
+        }
+
+        match &msg.body {
+            Body::GossipPush { payload } => {
+                self.handle_push(msg.from, payload, peers, &mut outcome);
+            }
+            Body::GossipDigest { partitions, digest } => {
+                self.handle_digest(msg.from, *partitions, digest, now_ns, &mut outcome);
+            }
+            Body::GossipDiff { payload } => {
+                self.handle_diff(msg.from, payload, peers, &mut outcome);
+            }
+            _ => {
+                outcome.rejected = Some(GossipDropReason::NotGossipMessage);
+            }
+        }
+        outcome
+    }
+
+    fn handle_push(
+        &mut self,
+        from: NodeId,
+        payload: &Bytes,
+        peers: &[NodeId],
+        outcome: &mut GossipHandleOutcome,
+    ) {
+        if payload.len() > Body::GOSSIP_MAX_PAYLOAD_BYTES {
+            self.stats.dropped_oversized = self.stats.dropped_oversized.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::Oversized);
+            return;
+        }
+        let batch = match Entries::decode(payload) {
+            Ok(b) => b,
+            Err(err) => {
+                self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                outcome.rejected = Some(GossipDropReason::Malformed(placement_err_msg(&err)));
+                return;
+            }
+        };
+        self.stats.pushes_received = self.stats.pushes_received.saturating_add(1);
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(&batch, outcome);
+        if !relay_entries.is_empty() || !relay_nodes.is_empty() {
+            outcome.outbound.extend(self.make_push_messages(
+                &relay_entries,
+                &relay_nodes,
+                peers,
+                Some(from),
+            ));
+        }
+    }
+
+    fn handle_digest(
+        &mut self,
+        from: NodeId,
+        partitions: u32,
+        digest_bytes: &Bytes,
+        now_ns: Nanos,
+        outcome: &mut GossipHandleOutcome,
+    ) {
+        if partitions != self.table.partitions() {
+            self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::PartitionCountMismatch);
+            return;
+        }
+        if digest_bytes.len() > Body::GOSSIP_MAX_PAYLOAD_BYTES {
+            self.stats.dropped_oversized = self.stats.dropped_oversized.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::Oversized);
+            return;
+        }
+        if let Some(&prev_ns) = self.last_digest_answered_ns.get(&from)
+            && self.cfg.table_interval_ns > 0
+            && now_ns.saturating_sub(prev_ns) < self.cfg.table_interval_ns
+        {
+            self.stats.digests_rate_limited = self.stats.digests_rate_limited.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::RateLimited);
+            return;
+        }
+        let digest = match Digest::decode(digest_bytes, partitions) {
+            Ok(d) => d,
+            Err(err) => {
+                self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                outcome.rejected = Some(GossipDropReason::Malformed(placement_err_msg(&err)));
+                return;
+            }
+        };
+        self.stats.digests_received = self.stats.digests_received.saturating_add(1);
+        self.last_digest_answered_ns.insert(from, now_ns);
+
+        let answer = self.table.answer(&digest);
+        if answer.spans().is_empty()
+            && answer.entries().is_empty()
+            && answer.nodes().is_empty()
+            && answer.cut().is_none()
+        {
+            return;
+        }
+        let encoded = answer.encode();
+        if encoded.len() > Body::GOSSIP_MAX_PAYLOAD_BYTES {
+            self.stats.dropped_oversized = self.stats.dropped_oversized.saturating_add(1);
+            return;
+        }
+        self.stats.diffs_sent = self.stats.diffs_sent.saturating_add(1);
+        outcome.outbound.push(GossipOutbound {
+            to: from,
+            message: self.wrap_message(Body::GossipDiff {
+                payload: Bytes::from(encoded),
+            }),
+        });
+    }
+
+    fn handle_diff(
+        &mut self,
+        from: NodeId,
+        payload: &Bytes,
+        peers: &[NodeId],
+        outcome: &mut GossipHandleOutcome,
+    ) {
+        let max_diff = answer_limit(self.table.partitions()).min(Body::GOSSIP_MAX_PAYLOAD_BYTES);
+        if payload.len() > max_diff {
+            self.stats.dropped_oversized = self.stats.dropped_oversized.saturating_add(1);
+            outcome.rejected = Some(GossipDropReason::Oversized);
+            return;
+        }
+        let diff = match Entries::decode(payload) {
+            Ok(d) => d,
+            Err(err) => {
+                self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                outcome.rejected = Some(GossipDropReason::Malformed(placement_err_msg(&err)));
+                return;
+            }
+        };
+        self.stats.diffs_received = self.stats.diffs_received.saturating_add(1);
+
+        // Compute what the peer lacks before adopting its entries.
+        let back = self.table.back(&diff);
+
+        // Only advance the digest resume point for answers carrying spans (not
+        // span-less back-fill replies).
+        if !diff.spans().is_empty() {
+            self.digest_resume.insert(from, diff.cut().unwrap_or(0));
+        }
+
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(&diff, outcome);
+
+        if !back.entries().is_empty() || !back.nodes().is_empty() {
+            let encoded = back.encode();
+            if encoded.len() <= max_diff {
+                self.stats.diffs_sent = self.stats.diffs_sent.saturating_add(1);
+                outcome.outbound.push(GossipOutbound {
+                    to: from,
+                    message: self.wrap_message(Body::GossipDiff {
+                        payload: Bytes::from(encoded),
+                    }),
+                });
+            }
+        }
+        if !relay_entries.is_empty() || !relay_nodes.is_empty() {
+            outcome.outbound.extend(self.make_push_messages(
+                &relay_entries,
+                &relay_nodes,
+                peers,
+                Some(from),
+            ));
+        }
+    }
+
+    fn apply_remote_entries(
+        &mut self,
+        batch: &Entries,
+        outcome: &mut GossipHandleOutcome,
+    ) -> (Vec<Entry>, Vec<NodeEntry>) {
+        let mut relay_entries = Vec::new();
+        let mut relay_nodes = Vec::new();
+
+        for entry in batch.entries() {
+            let p = entry.partition();
+            if let Some(existing) = self.table.get(p)
+                && existing.entry().epoch() == entry.epoch()
+                && existing.entry().members() != entry.members()
+            {
+                self.stats.conflicts = self.stats.conflicts.saturating_add(1);
+                outcome.conflicts.push(p);
+            }
+            match self.table.merge(entry.clone(), Source::Sent) {
+                Ok(merged) => {
+                    self.record_merged(merged);
+                    if merged == Merged::Adopted {
+                        outcome.adopted_partitions.push(p);
+                        relay_entries.push(entry.clone());
+                    }
+                }
+                Err(_) => {
+                    // Out-of-range partition inside a batch is counted and skipped.
+                    self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                }
+            }
+        }
+
+        for node_entry in batch.nodes() {
+            let marks_changed = node_marks_changed(
+                self.table.node(node_entry.node()).map(NodeSlot::entry),
+                node_entry,
+            );
+            let merged = self.table.merge_node(node_entry.clone(), Source::Sent);
+            self.record_merged(merged);
+            if merged == Merged::Adopted {
+                outcome.adopted_nodes.push(node_entry.node());
+                if marks_changed {
+                    relay_nodes.push(node_entry.clone());
+                }
+            }
+        }
+
+        (relay_entries, relay_nodes)
+    }
+
+    fn record_merged(&mut self, merged: Merged) {
+        match merged {
+            Merged::Adopted => {
+                self.stats.entries_adopted = self.stats.entries_adopted.saturating_add(1);
+            }
+            Merged::Kept => {
+                self.stats.entries_kept = self.stats.entries_kept.saturating_add(1);
+            }
+            Merged::Raised => {
+                self.stats.entries_raised = self.stats.entries_raised.saturating_add(1);
+            }
+            Merged::AtLimit => {
+                self.stats.entries_at_limit = self.stats.entries_at_limit.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn make_push_messages(
+        &mut self,
+        entries: &[Entry],
+        nodes: &[NodeEntry],
+        peers: &[NodeId],
+        exclude: Option<NodeId>,
+    ) -> Vec<GossipOutbound> {
+        let targets = dedup_target_peers(peers, self.node_id, exclude);
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let payloads = encode_push_batches(entries, nodes, self.cfg.effective_push_cap());
+        let mut out = Vec::with_capacity(targets.len().saturating_mul(payloads.len()));
+        for payload in payloads {
+            for &peer in &targets {
+                self.stats.pushes_sent = self.stats.pushes_sent.saturating_add(1);
+                out.push(GossipOutbound {
+                    to: peer,
+                    message: self.wrap_message(Body::GossipPush {
+                        payload: payload.clone(),
+                    }),
+                });
+            }
+        }
+        out
+    }
+
+    fn wrap_message(&self, body: Body) -> Message {
+        Message::new(self.cluster_id, 0, self.node_id, 0, body)
+    }
+
+    // -----------------------------------------------------------------------
+    // Unheld-partition `NotLeader` TLV responder
+    // -----------------------------------------------------------------------
+
+    /// Builds an extended [`RefusalCode::NotLeader`] (code 13) refusal for an
+    /// unheld `partition` using the best known entry in this node's table.
+    ///
+    /// Populates `Refusal::partition`, `Refusal::leader`, [`RefusalRoute`]
+    /// fields 1–7 (`own = false`), and a human-readable `detail` listing the
+    /// leader and known members with their client addresses.
+    ///
+    /// Callers must invoke this ONLY on the unheld-partition failure path;
+    /// requests for partitions held locally never consult `PlacementGossip`.
+    pub fn refusal_for_unheld_partition(
+        &self,
+        partition: PartitionId,
+        known_client_addrs: &BTreeMap<NodeId, String>,
+    ) -> Refusal {
+        let entry = self.table.get(partition).map(Slot::entry);
+        build_unheld_refusal(partition, entry, known_client_addrs)
+    }
+
+    /// Builds the legacy code-2 ([`RefusalCode::Stopped`]) fallback refusal for
+    /// a client that did not advertise `CAP_NOT_LEADER`, carrying the leader
+    /// and member addresses in `detail`.
+    pub fn refusal_for_legacy_client(
+        &self,
+        partition: PartitionId,
+        known_client_addrs: &BTreeMap<NodeId, String>,
+    ) -> Refusal {
+        let full = self.refusal_for_unheld_partition(partition, known_client_addrs);
+        Refusal::new(RefusalCode::Stopped, full.detail)
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin / CLI placement snapshot
+    // -----------------------------------------------------------------------
+
+    /// Captures a structured [`PlacementSnapshot`] of every known partition and
+    /// node entry, annotating replicas with optional `(lag_batches, lag_bytes)`
+    /// telemetry for `/admin/placement` and `zr-ctl placement`.
+    pub fn placement_snapshot(
+        &self,
+        lag_by_partition: &BTreeMap<(PartitionId, NodeId), (u64, u64)>,
+    ) -> PlacementSnapshot {
+        let mut entries = Vec::new();
+        for p in 0..self.table.partitions() {
+            let Some(slot) = self.table.get(p) else {
+                continue;
+            };
+            let entry = slot.entry();
+            let members = entry
+                .members()
+                .iter()
+                .map(|m| {
+                    let lag = lag_by_partition.get(&(p, m.node())).copied();
+                    ReplicaLagInfo {
+                        node: m.node(),
+                        stint: m.stint(),
+                        client_addr: m.address(USE_CLIENT).map(str::to_owned),
+                        peer_addr: m.address(USE_PEER).map(str::to_owned),
+                        admin_addr: m.address(USE_ADMIN).map(str::to_owned),
+                        lag_batches: lag.map(|(b, _)| b),
+                        lag_bytes: lag.map(|(_, bytes)| bytes),
+                    }
+                })
+                .collect();
+            entries.push(PartitionPlacementSnapshot {
+                partition: p,
+                count: entry.count(),
+                epoch: entry.epoch(),
+                view: entry.view(),
+                primary: entry.leader(),
+                source: slot.source(),
+                held_locally: self.held_partitions.contains(&p),
+                version: slot.version(),
+                members,
+            });
+        }
+
+        let nodes = self
+            .table
+            .nodes()
+            .map(|slot| {
+                let n = slot.entry();
+                NodePlacementSnapshot {
+                    node: n.node(),
+                    version: n.version(),
+                    counter: n.counter(),
+                    draining: n.draining(),
+                    caught_up: n.caught_up(),
+                    unheard: n.unheard().to_vec(),
+                    source: slot.source(),
+                }
+            })
+            .collect();
+
+        PlacementSnapshot {
+            cluster_id: self.cluster_id,
+            node_id: self.node_id,
+            partitions: self.table.partitions(),
+            routing_seed: self.routing_seed,
+            table_version: self.table.version(),
+            entries,
+            nodes,
+        }
+    }
+
+    /// Convenience wrapper over [`Self::placement_snapshot`] with no replica lag
+    /// annotations attached.
+    pub fn placement_snapshot_basic(&self) -> PlacementSnapshot {
+        self.placement_snapshot(&BTreeMap::new())
+    }
+}
+
+fn placement_err_msg(err: &PlacementError) -> &'static str {
+    match err {
+        PlacementError::Malformed(msg) | PlacementError::Invalid(msg) => msg,
+        _ => "invalid placement payload",
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use zr_core::placement::{Address, Member};
+
+    fn sample_entry(p: u32, epoch: u64, view: Option<u64>, leader: Option<NodeId>) -> Entry {
+        let members = (0..3u16)
+            .map(|n| {
+                Member::new(
+                    n,
+                    1,
+                    vec![
+                        Address::new(USE_PEER, &format!("10.0.0.{}:7001", n + 1)).unwrap(),
+                        Address::new(USE_CLIENT, &format!("10.0.0.{}:7000", n + 1)).unwrap(),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        Entry::new(p, 0, epoch, view, leader, members).unwrap()
+    }
+
+    #[test]
+    fn push_batches_chunk_cleanly_and_round_trip_through_entries_decode() {
+        let entries: Vec<Entry> = (0..40u32)
+            .map(|p| sample_entry(p, 2, Some(5), Some(1)))
+            .collect();
+        let node = NodeEntry::new(2, 3, 10, true, true, vec![4]).unwrap();
+        let batches = encode_push_batches(&entries, &[node.clone()], MIN_PUSH_BATCH_BYTES);
+        assert!(!batches.is_empty());
+
+        let mut decoded_entries = Vec::new();
+        let mut decoded_nodes = Vec::new();
+        for batch in &batches {
+            assert!(batch.len() <= MIN_PUSH_BATCH_BYTES);
+            let parsed = Entries::decode(batch).unwrap();
+            assert!(parsed.spans().is_empty());
+            assert_eq!(parsed.cut(), None);
+            decoded_entries.extend(parsed.entries().iter().cloned());
+            decoded_nodes.extend(parsed.nodes().iter().cloned());
+        }
+        assert_eq!(decoded_entries, entries);
+        assert_eq!(decoded_nodes, vec![node]);
+    }
+
+    #[test]
+    fn unheld_refusal_sets_tlv_fields_own_false_and_legacy_text() {
+        let entry = sample_entry(4, 3, Some(9), Some(2)).with_count(2);
+        let refusal = build_unheld_refusal(4, Some(&entry), &BTreeMap::new());
+        assert_eq!(refusal.code, RefusalCode::NotLeader);
+        assert_eq!(refusal.partition, Some(4));
+        assert_eq!(refusal.leader, Some(2));
+        let route = refusal.route.as_ref().expect("route must be present");
+        assert_eq!(route.address.as_deref(), Some("10.0.0.3:7000"));
+        assert_eq!(route.epoch, Some(3));
+        assert_eq!(route.view, Some(9));
+        assert_eq!(route.count, 2);
+        assert!(!route.own);
+        assert_eq!(
+            route.members,
+            vec![
+                (0, "10.0.0.1:7000".to_owned()),
+                (1, "10.0.0.2:7000".to_owned()),
+                (2, "10.0.0.3:7000".to_owned()),
+            ]
+        );
+        assert!(refusal.detail.contains("10.0.0.1:7000"));
+        assert!(refusal.detail.contains("10.0.0.2:7000"));
+        assert!(refusal.detail.contains("10.0.0.3:7000"));
+    }
+}

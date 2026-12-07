@@ -161,6 +161,7 @@ mod edge;
 mod error;
 pub mod fleet;
 mod follow;
+pub mod gossip;
 mod group;
 mod held;
 mod links;
@@ -197,6 +198,11 @@ pub use config::{
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use fleet::{FleetBlock, FleetError, FleetHintStats, FleetMember, FleetOpen, FleetRepair};
+pub use gossip::{
+    GossipConfig, GossipDropReason, GossipHandleOutcome, GossipOutbound, GossipStats,
+    NodePlacementSnapshot, PartitionPlacementSnapshot, PlacementGossip, PlacementSnapshot,
+    ReplicaLagInfo,
+};
 pub use group::{GroupConfig, GroupTimeNote};
 #[doc(hidden)]
 pub use links::message_class_for_tag;
