@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 use zr_core::{
-    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, TenantUse, Timestamp,
+    BlobPin, BlobRef, BlobStat, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, TenantUse,
+    Timestamp,
 };
 
 use crate::file::{BlobConfig, MAX_BLOB_BYTES, no_room, past_added};
-use crate::scope::Namer;
+use crate::scope::{BlobScope, Namer};
 
 /// A blob being written.
 struct Writing {
@@ -43,6 +44,10 @@ struct Blobs {
     pinned: HashMap<PartitionId, Lsn>,
     /// The latest time blobs were swept before.
     swept: Timestamp,
+    /// Whether this store has joined a replication group as a whole replica.
+    joined: bool,
+    /// Pending wholeness sync target positions per partition.
+    sync_marks: HashMap<PartitionId, Lsn>,
 }
 
 /// A write taken to be finished.
@@ -147,6 +152,8 @@ impl MemBlobStore {
                 next_id: 1,
                 pinned: HashMap::new(),
                 swept: Timestamp(0),
+                joined: false,
+                sync_marks: HashMap::new(),
             })),
         }
     }
@@ -446,6 +453,141 @@ impl BlobStore for MemBlobStore {
 
     fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
         Some(MemBlobStore::tenant_use(self, tenant))
+    }
+
+    fn stat(&self, blob: &BlobRef) -> Result<Option<BlobStat>, StoreError> {
+        let state = self.lock();
+        if let Some(content) = state.stored.get(blob) {
+            return Ok(Some(BlobStat {
+                sha256: Sha256::digest(content).into(),
+                staged: None,
+            }));
+        }
+        if let Some((content, expires)) = state.staged.get(blob) {
+            return Ok(Some(BlobStat {
+                sha256: Sha256::digest(content).into(),
+                staged: Some(*expires),
+            }));
+        }
+        Ok(None)
+    }
+
+    fn read_raw(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        let state = self.lock();
+        let Some(content) = state.find(blob) else {
+            return Err(StoreError::NotFound);
+        };
+        let start = offset.min(content.len() as u64) as usize;
+        let n = buf.len().min(content.len() - start);
+        buf[..n].copy_from_slice(&content[start..start + n]);
+        Ok(n)
+    }
+
+    fn finish_copy(
+        &mut self,
+        id: BlobWriteId,
+        name: BlobRef,
+        sha256: [u8; 32],
+        expires: Option<Timestamp>,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        let mut state = self.lock();
+        let Some(writing) = state.writes.remove(&id.0) else {
+            return Err(unknown(id));
+        };
+        let actual_hash: [u8; 32] = Sha256::digest(&writing.content).into();
+        let is_shared = matches!(state.config.scope, BlobScope::Shared);
+        if writing.content.len() as u64 != name.len
+            || actual_hash != sha256
+            || (is_shared && name.hash != sha256)
+        {
+            return Err(StoreError::Invalid(format!(
+                "copied blob {name} did not match its length or SHA-256"
+            )));
+        }
+        match expires {
+            None => {
+                state.unstage(&name);
+                state.stored.entry(name).or_insert(writing.content);
+                Ok(None)
+            }
+            Some(expires) => {
+                if state.stored.contains_key(&name) {
+                    return Ok(None);
+                }
+                if let Some((_, until)) = state.staged.get_mut(&name) {
+                    *until = (*until).max(expires);
+                    return Ok(Some(*until));
+                }
+                let staged = (state.staged.len(), state.staged_bytes);
+                if let Some(full) = no_room(&state.config, staged, None, name.len) {
+                    return Err(StoreError::Full(full));
+                }
+                state.staged_bytes += name.len;
+                state.staged.insert(name, (writing.content, expires));
+                Ok(Some(expires))
+            }
+        }
+    }
+
+    fn names(
+        &self,
+        after: Option<&BlobRef>,
+        max: usize,
+        out: &mut Vec<(BlobRef, Option<Timestamp>)>,
+    ) -> Result<bool, StoreError> {
+        let state = self.lock();
+        let mut all: BTreeMap<([u8; 32], u64), Option<Timestamp>> = BTreeMap::new();
+        for blob in state.stored.keys() {
+            if after.is_none_or(|a| (blob.hash, blob.len) > (a.hash, a.len)) {
+                all.insert((blob.hash, blob.len), None);
+            }
+        }
+        for (blob, (_, expires)) in &state.staged {
+            if after.is_none_or(|a| (blob.hash, blob.len) > (a.hash, a.len)) {
+                all.entry((blob.hash, blob.len)).or_insert(Some(*expires));
+            }
+        }
+        let mut added = 0;
+        for ((hash, len), staged) in all {
+            if added < max {
+                out.push((BlobRef { hash, len }, staged));
+                added += 1;
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn scope_check(&self) -> u64 {
+        self.lock().config.scope.check_value()
+    }
+
+    fn admits_for(&self, tenant: &[u8], blob: &BlobRef) -> bool {
+        self.lock().config.scope.namer(tenant).admits(blob)
+    }
+
+    fn joined(&self) -> Result<bool, StoreError> {
+        Ok(self.lock().joined)
+    }
+
+    fn mark_joined(&mut self) -> Result<(), StoreError> {
+        self.lock().joined = true;
+        Ok(())
+    }
+
+    fn sync_mark(&self, partition: PartitionId) -> Result<Option<Lsn>, StoreError> {
+        Ok(self.lock().sync_marks.get(&partition).copied())
+    }
+
+    fn save_sync_mark(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
+        self.lock().sync_marks.insert(partition, upto);
+        Ok(())
+    }
+
+    fn clear_sync_mark(&mut self, partition: PartitionId) -> Result<(), StoreError> {
+        self.lock().sync_marks.remove(&partition);
+        Ok(())
     }
 }
 
@@ -758,5 +900,87 @@ mod tests {
             "{refused:?}"
         );
         keep(b"a", b"again").unwrap();
+    }
+
+    #[test]
+    fn replication_methods_and_marks_work_on_mem_store() {
+        let mut src = MemBlobStore::new();
+        assert!(!src.shared_by_group());
+        assert_eq!(src.scope_check(), 0);
+        assert!(!src.joined().unwrap());
+        src.mark_joined().unwrap();
+        assert!(src.joined().unwrap());
+        assert_eq!(src.sync_mark(0).unwrap(), None);
+        src.save_sync_mark(0, Lsn(42)).unwrap();
+        assert_eq!(src.sync_mark(0).unwrap(), Some(Lsn(42)));
+        src.clear_sync_mark(0).unwrap();
+        assert_eq!(src.sync_mark(0).unwrap(), None);
+
+        let w1 = src.begin().unwrap();
+        src.write(w1, b"permanent-body").unwrap();
+        let b1 = src.finish(w1).unwrap();
+        let w2 = src.begin().unwrap();
+        src.write(w2, b"staged-body").unwrap();
+        let b2 = src.finish_staged(w2, Timestamp(500)).unwrap();
+
+        let st1 = src.stat(&b1).unwrap().unwrap();
+        assert_eq!(st1.staged, None);
+        let st2 = src.stat(&b2).unwrap().unwrap();
+        assert_eq!(st2.staged, Some(Timestamp(500)));
+
+        let mut dst = MemBlobStore::new();
+        let mut buf = vec![0u8; b1.len as usize];
+        assert_eq!(src.read_raw(&b1, 0, &mut buf).unwrap(), buf.len());
+        let bad = dst.begin().unwrap();
+        dst.write(bad, b"wrong-bytes!!!").unwrap();
+        assert!(matches!(
+            dst.finish_copy(bad, b1, st1.sha256, None),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(dst.stat(&b1).unwrap().is_none());
+
+        let c1 = dst.begin().unwrap();
+        dst.write(c1, &buf).unwrap();
+        assert_eq!(dst.finish_copy(c1, b1, st1.sha256, None).unwrap(), None);
+
+        let c2 = dst.begin().unwrap();
+        dst.write(c2, b"staged-body").unwrap();
+        assert_eq!(
+            dst.finish_copy(c2, b2, st2.sha256, Some(Timestamp(500)))
+                .unwrap(),
+            Some(Timestamp(500))
+        );
+        let c2_ext = dst.begin().unwrap();
+        dst.write(c2_ext, b"staged-body").unwrap();
+        assert_eq!(
+            dst.finish_copy(c2_ext, b2, st2.sha256, Some(Timestamp(900)))
+                .unwrap(),
+            Some(Timestamp(900))
+        );
+
+        let mut page1 = Vec::new();
+        let end1 = dst.names(None, 1, &mut page1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert!(!end1);
+        let mut page2 = Vec::new();
+        let end2 = dst.names(Some(&page1[0].0), 10, &mut page2).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert!(end2);
+        assert!((page1[0].0.hash, page1[0].0.len) < (page2[0].0.hash, page2[0].0.len));
+
+        let mut keyed_store = MemBlobStore::with_config(BlobConfig {
+            scope: crate::BlobScope::TenantKeyed {
+                secret: crate::BlobSecret::new([3u8; 32]),
+            },
+            ..BlobConfig::default()
+        })
+        .unwrap();
+        assert_ne!(keyed_store.scope_check(), 0);
+        let wa = keyed_store.begin_for(b"a").unwrap();
+        keyed_store.write(wa, b"tenant-body").unwrap();
+        let ba = keyed_store.finish(wa).unwrap();
+        assert!(keyed_store.admits_for(b"a", &ba));
+        assert!(!keyed_store.admits_for(b"b", &ba));
+        assert!(!keyed_store.admits_for(b"", &b1));
     }
 }

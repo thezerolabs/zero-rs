@@ -244,8 +244,8 @@ use sha2::{Digest, Sha256};
 use zr_base::crc::crc32c_append;
 use zr_base::crc32c;
 use zr_core::{
-    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, Scrub, ScrubDamage, ScrubStep,
-    StoreError, Timestamp,
+    BlobPin, BlobRef, BlobStat, BlobStore, BlobWriteId, Lsn, PartitionId, Scrub, ScrubDamage,
+    ScrubStep, StoreError, Timestamp,
 };
 use zr_io::{Dir, File};
 
@@ -299,6 +299,8 @@ const INCOMING: &str = "incoming.tmp";
 const SHARDS: usize = 256;
 const PINNED_MAGIC: [u8; 4] = *b"ZRPN";
 const SWEPT_MAGIC: [u8; 4] = *b"ZRSW";
+const JOINED_MAGIC: [u8; 4] = *b"ZRJN";
+const SYNC_MAGIC: [u8; 4] = *b"ZRSY";
 /// The format version of the files that record how far pinning and
 /// sweeping have got.
 const MARK_VERSION: u32 = 1;
@@ -307,6 +309,9 @@ const MARK_LEN: usize = 20;
 /// The file that records the latest time a sweep removed blobs before.
 const SWEPT: &str = "swept.time";
 const SWEPT_TMP: &str = "swept.tmp";
+/// The file written once this store serves a replication group as whole.
+const JOINED: &str = "joined.mark";
+const JOINED_TMP: &str = "joined.tmp";
 /// The most staged blobs [`BlobStore::keep_staged`] pins at once.
 const KEEP_BATCH: usize = 1024;
 
@@ -567,6 +572,14 @@ fn pinned_tmp(partition: PartitionId) -> String {
     format!("pinned-{partition:010}.tmp")
 }
 
+fn sync_name(partition: PartitionId) -> String {
+    format!("sync-{partition:010}.lsn")
+}
+
+fn sync_tmp(partition: PartitionId) -> String {
+    format!("sync-{partition:010}.tmp")
+}
+
 /// What a file of [`MARK_LEN`] bytes holds.
 enum Mark {
     Missing,
@@ -618,6 +631,18 @@ fn write_mark(dir: &dyn Dir, tmp: &str, name: &str, magic: [u8; 4], value: u64) 
 fn is_pinned_tmp(name: &str) -> bool {
     name.strip_prefix("pinned-")
         .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_sync_tmp(name: &str) -> bool {
+    name.strip_prefix("sync-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_sync_name(name: &str) -> bool {
+    name.strip_prefix("sync-")
+        .and_then(|rest| rest.strip_suffix(".lsn"))
         .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -904,6 +929,8 @@ struct StagedBlob {
     /// A handle is changing the blob's files: staging, renaming, pinning
     /// or removing it. The others wait for it before they touch them.
     busy: bool,
+    /// Whether this staged entry has already been synced to disk at least once.
+    durable: bool,
     /// The key of the tenant it counts for, under tenant keying. A blob
     /// found staged when the store was opened counts for none.
     tenant: Option<[u8; 32]>,
@@ -958,6 +985,7 @@ impl Staged {
             StagedBlob {
                 expires,
                 busy: true,
+                durable: false,
                 tenant: tenant.copied(),
             },
         );
@@ -1351,7 +1379,13 @@ impl FileBlobStore {
         let listed = dir.list()?;
         let left_over: Vec<&String> = listed
             .iter()
-            .filter(|name| is_write_name(name) || is_pinned_tmp(name) || *name == SWEPT_TMP)
+            .filter(|name| {
+                is_write_name(name)
+                    || is_pinned_tmp(name)
+                    || is_sync_tmp(name)
+                    || *name == SWEPT_TMP
+                    || *name == JOINED_TMP
+            })
             .collect();
         // A blob being written still there means a finish may have been cut
         // short after its link, before the sync of its subdirectory.
@@ -1400,6 +1434,7 @@ impl FileBlobStore {
                 entry.insert(StagedBlob {
                     expires,
                     busy: false,
+                    durable: true,
                     tenant: None,
                 });
             } else {
@@ -1781,6 +1816,26 @@ impl FileBlobStore {
         expires: Timestamp,
         tenant: Option<&[u8; 32]>,
     ) -> Result<(), PublishError> {
+        self.stage_with_expiry(name, content, id, written, kept, expires, tenant)
+            .map(|_| ())
+    }
+
+    /// As [`FileBlobStore::stage`], returning `Ok(None)` when the blob is kept
+    /// for good and `Ok(Some(until))` when staged until `until` (`>= expires`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the parts of one finished write, as publish takes them, its expiry and its tenant"
+    )]
+    fn stage_with_expiry(
+        &mut self,
+        name: &BlobRef,
+        content: &BlobRef,
+        id: u64,
+        written: &mut dyn File,
+        kept: &Written,
+        expires: Timestamp,
+        tenant: Option<&[u8; 32]>,
+    ) -> Result<Option<Timestamp>, PublishError> {
         let shared = self.shared.clone();
         let mut staged = shared.staged();
         let before = loop {
@@ -1801,7 +1856,7 @@ impl FileBlobStore {
                 drop(staged);
                 // A blob kept for good already needs no room.
                 if shared.in_place(name)? {
-                    return self.publish(name, content, id, written, kept).map(|_| ());
+                    return self.publish(name, content, id, written, kept).map(|_| None);
                 }
                 return Err(PublishError::Full(full));
             }
@@ -1820,6 +1875,7 @@ impl FileBlobStore {
                 if let Some(blob) = staged.blobs.get_mut(name) {
                     blob.expires = *until;
                     blob.busy = false;
+                    blob.durable = true;
                 }
             }
             (Ok(None), _) | (Err(_), None) => staged.remove(name),
@@ -1827,7 +1883,7 @@ impl FileBlobStore {
         }
         drop(staged);
         shared.settled.notify_all();
-        outcome.map(|_| ())
+        outcome
     }
 
     /// The part of [`FileBlobStore::stage`] for a blob that is not staged,
@@ -1985,13 +2041,48 @@ impl FileBlobStore {
         in_place()?.ok_or(StoreError::NotFound)
     }
 
+    /// Checks the length and header of an already-opened blob file and returns
+    /// its content SHA-256.
+    fn header_sha256(
+        file: &dyn File,
+        name: &BlobRef,
+        shared_scope: bool,
+    ) -> Result<[u8; 32], StoreError> {
+        let file_name = blob_name(name);
+        let len = file.len()?;
+        let expected_len = file_len(name.len);
+        if len != expected_len {
+            let how = if len < expected_len {
+                "shorter"
+            } else {
+                "longer"
+            };
+            return Err(StoreError::Corrupt(format!(
+                "blob file {file_name} is {len} bytes, {how} than the {expected_len} bytes its \
+                 name stands for"
+            )));
+        }
+        let mut found = [0u8; HEADER];
+        if !read_full(file, 0, &mut found)? {
+            return Err(StoreError::Corrupt(format!(
+                "blob file {file_name} ends inside its header"
+            )));
+        }
+        let namer = shared_scope.then_some(Namer::Shared);
+        let (content, _) = check_header(&found, name, namer.as_ref()).map_err(|(what, _)| {
+            StoreError::Corrupt(format!("the header of blob file {file_name} {what}"))
+        })?;
+        Ok(content.hash)
+    }
+
     /// Opens the file of the blob named `name` and checks its length and
-    /// header: the header must be the one of the content `namer` gives that
-    /// name to. `vouch` is as for [`FileBlobStore::find`].
+    /// header: when `namer` is `Some`, the header must be the one of the
+    /// content `namer` gives that name to. `vouch` is as for
+    /// [`FileBlobStore::find`].
     fn open_blob(
         &self,
         name: &BlobRef,
-        namer: &Namer,
+        namer: Option<&Namer>,
         vouch: bool,
         replaced: u64,
     ) -> Result<OpenBlob, StoreError> {
@@ -2019,10 +2110,9 @@ impl FileBlobStore {
                 "blob file {file_name} ends inside its header"
             )));
         }
-        let (content, expected) =
-            check_header(&found, name, Some(namer)).map_err(|(what, _)| {
-                StoreError::Corrupt(format!("the header of blob file {file_name} {what}"))
-            })?;
+        let (content, expected) = check_header(&found, name, namer).map_err(|(what, _)| {
+            StoreError::Corrupt(format!("the header of blob file {file_name} {what}"))
+        })?;
         Ok(OpenBlob {
             blob: *name,
             file,
@@ -2044,7 +2134,7 @@ impl FileBlobStore {
     fn with_blob<R>(
         &self,
         name: &BlobRef,
-        namer: &Namer,
+        namer: Option<&Namer>,
         vouch: bool,
         f: impl FnOnce(&mut OpenBlob) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
@@ -2055,7 +2145,21 @@ impl FileBlobStore {
         open.retain(|blob| blob.replaced == replaced);
         match open.iter().position(|blob| blob.blob == *name) {
             // The one used last goes to the end.
-            Some(at) => open[at..].rotate_left(1),
+            Some(at) => {
+                if let Some(namer) = namer {
+                    let content = BlobRef {
+                        hash: open[at].hash,
+                        len: open[at].blob.len,
+                    };
+                    if namer.name(&content) != *name {
+                        return Err(StoreError::Corrupt(format!(
+                            "the header of blob file {} does not match the file's name",
+                            blob_name(name)
+                        )));
+                    }
+                }
+                open[at..].rotate_left(1);
+            }
             None => {
                 let mut blob = self.open_blob(name, namer, vouch, replaced)?;
                 if open.len() >= self.shared.config.max_open_reads {
@@ -2069,6 +2173,39 @@ impl FileBlobStore {
             Some(blob) => f(blob),
             None => Err(StoreError::NotFound),
         }
+    }
+
+    /// Reads bytes of `blob` starting at `offset` into `buf`, verifying header
+    /// derivation against `namer` when `Some`.
+    fn read_with_namer(
+        &self,
+        blob: &BlobRef,
+        namer: Option<&Namer>,
+        vouch: bool,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StoreError> {
+        let verify = self.shared.config.verify_on_read;
+        self.with_blob(blob, namer, vouch, |open| {
+            if verify && !open.verified {
+                open.verify()?;
+            }
+            if offset >= blob.len {
+                return Ok(0);
+            }
+            let want = (blob.len - offset).min(buf.len() as u64) as usize;
+            let mut done = 0;
+            while done < want {
+                let pos = offset + done as u64;
+                let within = (pos % CHUNK as u64) as usize;
+                open.load(pos / CHUNK as u64)?;
+                let data = &open.frame[..open.frame.len() - 4];
+                let n = (data.len() - within).min(want - done);
+                buf[done..done + n].copy_from_slice(&data[within..within + n]);
+                done += n;
+            }
+            Ok(want)
+        })
     }
 
     /// Pins the staged blobs `claimed` holds, each an index into `blobs`
@@ -2344,7 +2481,7 @@ impl BlobStore for FileBlobStore {
         if !namer.admits(blob) {
             return Ok(false);
         }
-        match self.with_blob(blob, &namer, true, |_| Ok(())) {
+        match self.with_blob(blob, Some(&namer), true, |_| Ok(())) {
             Ok(()) => Ok(true),
             Err(StoreError::NotFound) => Ok(false),
             Err(e) => Err(e),
@@ -2366,27 +2503,7 @@ impl BlobStore for FileBlobStore {
         if !namer.admits(blob) {
             return Err(StoreError::NotFound);
         }
-        let verify = self.shared.config.verify_on_read;
-        self.with_blob(blob, &namer, false, |open| {
-            if verify && !open.verified {
-                open.verify()?;
-            }
-            if offset >= blob.len {
-                return Ok(0);
-            }
-            let want = (blob.len - offset).min(buf.len() as u64) as usize;
-            let mut done = 0;
-            while done < want {
-                let pos = offset + done as u64;
-                let within = (pos % CHUNK as u64) as usize;
-                open.load(pos / CHUNK as u64)?;
-                let data = &open.frame[..open.frame.len() - 4];
-                let n = (data.len() - within).min(want - done);
-                buf[done..done + n].copy_from_slice(&data[within..within + n]);
-                done += n;
-            }
-            Ok(want)
-        })
+        self.read_with_namer(blob, Some(&namer), false, offset, buf)
     }
 
     /// Yes: see the module documentation.
@@ -2639,6 +2756,308 @@ impl BlobStore for FileBlobStore {
     /// [`FileBlobStore::tenant_use`] tells it.
     fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
         Some(FileBlobStore::tenant_use(self, tenant))
+    }
+
+    /// Inspects whether `blob` is held durably, returning its content SHA-256
+    /// and whether it is staged (`Some(expires)`) or kept for good (`None`).
+    fn stat(&self, blob: &BlobRef) -> Result<Option<BlobStat>, StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        if blob.len > MAX_BLOB_BYTES {
+            return Ok(None);
+        }
+        let is_shared = matches!(shared.config.scope, BlobScope::Shared);
+        let index = blob.hash[0] as usize;
+        let file_name = blob_name(blob);
+        let check_shard = || -> Result<Option<BlobStat>, StoreError> {
+            let file = {
+                let _names = shared.names_for(index, blob);
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                match shared.shards[index].open(&file_name) {
+                    Ok(file) => Some(file),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            match file {
+                Some(file) => Ok(Some(BlobStat {
+                    sha256: Self::header_sha256(&*file, blob, is_shared)?,
+                    staged: None,
+                })),
+                None => Ok(None),
+            }
+        };
+        if let Some(stat) = check_shard()? {
+            return Ok(Some(stat));
+        }
+        let staged_file = {
+            let mut staged = shared.staged();
+            loop {
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                match staged.blobs.get(blob) {
+                    Some(entry) if entry.busy => staged = shared.wait(staged),
+                    Some(entry) => {
+                        let expires = entry.expires;
+                        match shared.root.open(&staged_name(expires, blob)) {
+                            Ok(file) => break Some((file, expires)),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => break None,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    None => break None,
+                }
+            }
+        };
+        if let Some((file, expires)) = staged_file {
+            return Ok(Some(BlobStat {
+                sha256: Self::header_sha256(&*file, blob, is_shared)?,
+                staged: Some(expires),
+            }));
+        }
+        // A concurrent pin may have moved it from staged into its shard.
+        check_shard()
+    }
+
+    /// Reads raw bytes of `blob` starting at `offset` with no tenant check.
+    fn read_raw(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        if self.shared.failed() {
+            return Err(stopped());
+        }
+        let namer = matches!(self.shared.config.scope, BlobScope::Shared).then_some(Namer::Shared);
+        self.read_with_namer(blob, namer.as_ref(), true, offset, buf)
+    }
+
+    /// Checks written length and SHA-256 against `name` and `sha256`, then
+    /// publishes or stages the body durably under `name`.
+    fn finish_copy(
+        &mut self,
+        id: BlobWriteId,
+        name: BlobRef,
+        sha256: [u8; 32],
+        expires: Option<Timestamp>,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        if self.shared.failed() {
+            return Err(stopped());
+        }
+        let Some(mut writing) = self.writes.remove(&id.0) else {
+            return Err(unknown(id));
+        };
+        let actual_hash: [u8; 32] = writing.hasher.finalize().into();
+        let is_shared = matches!(self.shared.config.scope, BlobScope::Shared);
+        if writing.len != name.len || actual_hash != sha256 || (is_shared && name.hash != sha256) {
+            drop(writing.file);
+            self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
+            self.shared.discard_write(id.0);
+            return Err(StoreError::Invalid(format!(
+                "copied blob {name} did not match its length or SHA-256"
+            )));
+        }
+        let content = BlobRef {
+            hash: sha256,
+            len: name.len,
+        };
+        let outcome = match expires {
+            None => self
+                .publish(&name, &content, id.0, &mut *writing.file, &writing.given)
+                .map(|_| None),
+            Some(until) => self.stage_with_expiry(
+                &name,
+                &content,
+                id.0,
+                &mut *writing.file,
+                &writing.given,
+                until,
+                None,
+            ),
+        };
+        drop(writing.file);
+        self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
+        let settled = match outcome {
+            Ok(effective) => self.settle_write(id.0, Ok(())).map(|()| effective),
+            Err(e) => self.settle_write(id.0, Err(e)).map(|()| None),
+        };
+        if matches!(settled, Ok(None)) {
+            // If a non-busy staged copy exists beside the newly durable permanent
+            // copy, clean it up so staged capacity is released promptly.
+            let old = {
+                let mut staged = self.shared.staged();
+                match staged.blobs.get_mut(&name) {
+                    Some(entry) if !entry.busy => {
+                        entry.busy = true;
+                        Some(entry.expires)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(old_exp) = old {
+                let _ = remove_if_present(&*self.shared.root, &staged_name(old_exp, &name));
+                self.shared.staged().remove(&name);
+                self.shared.settled.notify_all();
+            }
+        }
+        settled
+    }
+
+    /// Lists up to `max` durable blobs strictly after `after` in canonical
+    /// `(hash, len)` order.
+    fn names(
+        &self,
+        after: Option<&BlobRef>,
+        max: usize,
+        out: &mut Vec<(BlobRef, Option<Timestamp>)>,
+    ) -> Result<bool, StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        // Snapshot durable staged entries before scanning shards so a concurrent
+        // pin (which syncs the shard before removing from `staged`) can never be
+        // missed in both.
+        let mut staged_snap: Vec<(BlobRef, Timestamp)> = {
+            let staged = shared.staged();
+            if shared.failed() {
+                return Err(stopped());
+            }
+            staged
+                .blobs
+                .iter()
+                .filter(|(blob, entry)| {
+                    entry.durable && after.is_none_or(|a| (blob.hash, blob.len) > (a.hash, a.len))
+                })
+                .map(|(blob, entry)| (*blob, entry.expires))
+                .collect()
+        };
+        staged_snap.sort_unstable_by_key(|(blob, _)| (blob.hash, blob.len));
+        let start_shard = after.map_or(0, |a| usize::from(a.hash[0]));
+        let mut si = 0usize;
+        let mut added = 0usize;
+        for shard in start_shard..SHARDS {
+            let mut entries: BTreeMap<([u8; 32], u64), Option<Timestamp>> = BTreeMap::new();
+            {
+                let names = shared.names_read(shard);
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                for fname in shared.shards[shard].list()? {
+                    let Some(blob) = parse_blob_name(&fname, shard) else {
+                        continue;
+                    };
+                    if names.unsynced.contains(&blob) {
+                        continue;
+                    }
+                    if after.is_some_and(|a| (blob.hash, blob.len) <= (a.hash, a.len)) {
+                        continue;
+                    }
+                    entries.insert((blob.hash, blob.len), None);
+                }
+            }
+            while let Some(&(blob, expires)) = staged_snap.get(si) {
+                let bshard = usize::from(blob.hash[0]);
+                if bshard < shard {
+                    si += 1;
+                    continue;
+                }
+                if bshard > shard {
+                    break;
+                }
+                entries
+                    .entry((blob.hash, blob.len))
+                    .or_insert(Some(expires));
+                si += 1;
+            }
+            for ((hash, len), staged) in entries {
+                if added < max {
+                    out.push((BlobRef { hash, len }, staged));
+                    added += 1;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn scope_check(&self) -> u64 {
+        self.shared.config.scope.check_value()
+    }
+
+    fn admits_for(&self, tenant: &[u8], blob: &BlobRef) -> bool {
+        self.shared.config.scope.namer(tenant).admits(blob)
+    }
+
+    /// Reads `joined.mark`. A missing or damaged mark reads as `false` so the
+    /// caller conservatively performs wholeness sync against peers.
+    fn joined(&self) -> Result<bool, StoreError> {
+        match read_mark(&*self.shared.root, JOINED, JOINED_MAGIC)? {
+            Mark::Holds(_) => Ok(true),
+            Mark::Missing | Mark::Damaged => Ok(false),
+        }
+    }
+
+    /// Writes and syncs `joined.mark` durably.
+    fn mark_joined(&mut self) -> Result<(), StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        if let Err(e) = write_mark(&*shared.root, JOINED_TMP, JOINED, JOINED_MAGIC, 1) {
+            shared.stop();
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Reads `sync-<partition>.lsn`. A damaged mark fails with
+    /// [`StoreError::Corrupt`] so an unfinished sync is never skipped.
+    fn sync_mark(&self, partition: PartitionId) -> Result<Option<Lsn>, StoreError> {
+        let name = sync_name(partition);
+        match read_mark(&*self.shared.root, &name, SYNC_MAGIC)? {
+            Mark::Missing => Ok(None),
+            Mark::Holds(lsn) => Ok(Some(Lsn(lsn))),
+            Mark::Damaged => Err(StoreError::Corrupt(format!(
+                "{name} is damaged, so the pending sync position is not known"
+            ))),
+        }
+    }
+
+    /// Replaces `sync-<partition>.lsn` durably.
+    fn save_sync_mark(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let saved = write_mark(
+            &*shared.root,
+            &sync_tmp(partition),
+            &sync_name(partition),
+            SYNC_MAGIC,
+            upto.0,
+        );
+        if let Err(e) = saved {
+            shared.stop();
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Removes `sync-<partition>.lsn` and syncs the store's root directory.
+    fn clear_sync_mark(&mut self, partition: PartitionId) -> Result<(), StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let name = sync_name(partition);
+        if let Err(e) = remove_if_present(&*shared.root, &name).and_then(|()| shared.root.sync()) {
+            shared.stop();
+            return Err(e.into());
+        }
+        Ok(())
     }
 }
 
@@ -3095,16 +3514,54 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                     .findings
                     .push(BlobFinding::new(name, 0, other.to_string())),
             }
+        } else if name == JOINED {
+            match read_mark(dir, &name, JOINED_MAGIC) {
+                Ok(Mark::Holds(_)) => {
+                    report.bytes_checked += MARK_LEN as u64;
+                }
+                Ok(Mark::Damaged) => {
+                    report.findings.push(BlobFinding::new(
+                        name,
+                        0,
+                        "joined.mark is damaged or truncated",
+                    ));
+                }
+                Ok(Mark::Missing) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
         } else if name == SWEPT_TMP
+            || name == JOINED_TMP
             || name == INCOMING
             || is_write_name(&name)
             || is_pinned_tmp(&name)
+            || is_sync_tmp(&name)
         {
             report.findings.push(BlobFinding::new(
                 name,
                 0,
                 "leftover temporary blob store file",
             ));
+        } else if is_sync_name(&name) {
+            match read_mark(dir, &name, SYNC_MAGIC) {
+                Ok(Mark::Holds(_)) => {
+                    report.bytes_checked += MARK_LEN as u64;
+                }
+                Ok(Mark::Damaged) => {
+                    report.findings.push(BlobFinding::new(
+                        name,
+                        0,
+                        "sync mark is damaged or truncated",
+                    ));
+                }
+                Ok(Mark::Missing) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
         } else if is_pinned_name(&name) {
             match read_mark(dir, &name, PINNED_MAGIC) {
                 Ok(Mark::Holds(_)) => {
@@ -6161,5 +6618,82 @@ mod tests {
         // A tenant counted already goes on.
         put_for(&mut store, b"a", b"again");
         assert_eq!(store.shared.added().len(), 2);
+    }
+
+    #[test]
+    fn replication_methods_and_marks_persist_and_verify_cleanly() {
+        let disk = SimDisk::new(71, SimClock::new(0));
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        assert!(!store.shared_by_group());
+        assert_eq!(store.scope_check(), 0);
+        assert!(!store.joined().unwrap());
+        store.mark_joined().unwrap();
+        assert!(store.joined().unwrap());
+        store.save_sync_mark(3, Lsn(99)).unwrap();
+        assert_eq!(store.sync_mark(3).unwrap(), Some(Lsn(99)));
+
+        let w1 = store.begin().unwrap();
+        store.write(w1, b"alpha-permanent").unwrap();
+        let b1 = store.finish(w1).unwrap();
+        let st1 = store.stat(&b1).unwrap().unwrap();
+        assert_eq!(st1.staged, None);
+
+        let w2 = store.begin().unwrap();
+        store.write(w2, b"beta-staged").unwrap();
+        let b2 = store.finish_staged(w2, Timestamp(700)).unwrap();
+        let st2 = store.stat(&b2).unwrap().unwrap();
+        assert_eq!(st2.staged, Some(Timestamp(700)));
+
+        // Reopen and verify marks and names survived durably.
+        drop(store);
+        let report = verify_blobs(disk.dir("b").as_ref(), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+
+        let mut reopened = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        assert!(reopened.joined().unwrap());
+        assert_eq!(reopened.sync_mark(3).unwrap(), Some(Lsn(99)));
+        reopened.clear_sync_mark(3).unwrap();
+        assert_eq!(reopened.sync_mark(3).unwrap(), None);
+
+        // Copy into a second FileBlobStore; mismatch must fail Invalid without
+        // stopping the store.
+        let disk2 = SimDisk::new(72, SimClock::new(0));
+        let mut dst = FileBlobStore::open(disk2.dir("b"), BlobConfig::default()).unwrap();
+        let bad = dst.begin().unwrap();
+        dst.write(bad, b"corrupted-alpha").unwrap();
+        assert!(matches!(
+            dst.finish_copy(bad, b1, st1.sha256, None),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(dst.stat(&b1).unwrap().is_none());
+
+        let mut raw = vec![0u8; b1.len as usize];
+        assert_eq!(reopened.read_raw(&b1, 0, &mut raw).unwrap(), raw.len());
+        let ok = dst.begin().unwrap();
+        dst.write(ok, &raw).unwrap();
+        assert_eq!(dst.finish_copy(ok, b1, st1.sha256, None).unwrap(), None);
+
+        let s_copy = dst.begin().unwrap();
+        dst.write(s_copy, b"beta-staged").unwrap();
+        assert_eq!(
+            dst.finish_copy(s_copy, b2, st2.sha256, Some(Timestamp(700)))
+                .unwrap(),
+            Some(Timestamp(700))
+        );
+        // Promoting via permanent finish_copy overrides staged expiry.
+        let p_copy = dst.begin().unwrap();
+        dst.write(p_copy, b"beta-staged").unwrap();
+        assert_eq!(dst.finish_copy(p_copy, b2, st2.sha256, None).unwrap(), None);
+
+        let mut listed = Vec::new();
+        let end = dst.names(None, 16, &mut listed).unwrap();
+        assert!(end);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|(_, staged)| staged.is_none()));
+        assert!(
+            verify_blobs(disk2.dir("b").as_ref(), false)
+                .unwrap()
+                .is_clean()
+        );
     }
 }

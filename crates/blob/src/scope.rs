@@ -83,6 +83,21 @@ impl BlobScope {
             _ => Ok(()),
         }
     }
+
+    /// Check value sent in peer blob replication offers: `0` in the shared
+    /// scope, and a non-zero 64-bit keyed tag of the secret when tenant-keyed.
+    pub(crate) fn check_value(&self) -> u64 {
+        match self {
+            BlobScope::Shared => 0,
+            BlobScope::TenantKeyed { secret } => {
+                let tag = hmac(&secret.0, &[b"zr-blob-scope-v1"]);
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&tag[..8]);
+                let value = u64::from_le_bytes(raw);
+                if value == 0 { 1 } else { value }
+            }
+        }
+    }
 }
 
 /// The secret a tenant-keyed store derives names from. It should be 32

@@ -498,6 +498,15 @@ pub enum BlobPin {
     Missing,
 }
 
+/// Metadata for a durable blob held in a [`BlobStore`]. See [`BlobStore::stat`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlobStat {
+    /// SHA-256 digest of the blob's content.
+    pub sha256: [u8; 32],
+    /// Expiry timestamp if the blob is staged, or `None` if kept for good.
+    pub staged: Option<Timestamp>,
+}
+
 /// What a blob store counts for one tenant, when it keeps blobs apart by
 /// tenant. See [`BlobStore::tenant_use`]. More may be counted later, so a
 /// store outside this crate makes one from [`TenantUse::default`] and sets
@@ -685,6 +694,123 @@ pub trait BlobStore: Send + 'static {
     fn tenant_use(&self, tenant: &[u8]) -> Option<TenantUse> {
         let _ = tenant;
         None
+    }
+
+    /// Inspects whether `blob` is held durably by name without a tenant check.
+    /// Returns its content SHA-256 and whether it is staged (`Some(expires)`)
+    /// or kept for good (`None`), or `Ok(None)` if not held.
+    ///
+    /// The default refuses with [`StoreError::Invalid`].
+    fn stat(&self, blob: &BlobRef) -> Result<Option<BlobStat>, StoreError> {
+        let _ = blob;
+        Err(StoreError::Invalid(
+            "this blob store cannot inspect blobs by name".to_string(),
+        ))
+    }
+
+    /// Reads raw content bytes of `blob` starting at `offset` into `buf`
+    /// without a tenant check, for peer replication across a group.
+    ///
+    /// The default refuses with [`StoreError::Invalid`].
+    fn read_raw(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        let _ = (blob, offset, buf);
+        Err(StoreError::Invalid(
+            "this blob store cannot read raw blobs by name".to_string(),
+        ))
+    }
+
+    /// Verifies that the bytes written under `id` match `name.len` and
+    /// `sha256` (and `name.hash == sha256` when names are shared), then makes
+    /// the body durable under `name` — kept for good when `expires` is `None`,
+    /// or staged until at least `expires` when `Some`. Returns the effective
+    /// durable expiry (`None` if kept for good, or `Some(until)` with
+    /// `until >= expires`).
+    ///
+    /// A length or SHA-256 mismatch consumes and discards write `id` and
+    /// returns [`StoreError::Invalid`] without stopping the store. The default
+    /// refuses with [`StoreError::Invalid`].
+    fn finish_copy(
+        &mut self,
+        id: BlobWriteId,
+        name: BlobRef,
+        sha256: [u8; 32],
+        expires: Option<Timestamp>,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        let _ = (id, name, sha256, expires);
+        Err(StoreError::Invalid(
+            "this blob store cannot finish copied blobs".to_string(),
+        ))
+    }
+
+    /// Lists up to `max` durable blobs (kept and staged) strictly after
+    /// `after` in canonical `(hash, len)` order, appending `(blob, staged)` to
+    /// `out`. Returns `Ok(true)` if no further blobs follow the last entry
+    /// appended, or `Ok(false)` if more remain.
+    ///
+    /// The default refuses with [`StoreError::Invalid`].
+    fn names(
+        &self,
+        after: Option<&BlobRef>,
+        max: usize,
+        out: &mut Vec<(BlobRef, Option<Timestamp>)>,
+    ) -> Result<bool, StoreError> {
+        let _ = (after, max, out);
+        Err(StoreError::Invalid(
+            "this blob store cannot list blob names".to_string(),
+        ))
+    }
+
+    /// Whether every replica of a replication group already shares this
+    /// backing store, so peer-to-peer body copying is skipped. Default `false`.
+    fn shared_by_group(&self) -> bool {
+        false
+    }
+
+    /// Check value of the store's naming scope for peer compatibility checks:
+    /// `0` when blob names are shared across tenants, or a non-zero check
+    /// value derived from the tenant secret when tenant-keyed. Default `0`.
+    fn scope_check(&self) -> u64 {
+        0
+    }
+
+    /// Whether `blob` could be a name produced for `tenant`, checked from the
+    /// name alone without touching storage. Default `true`.
+    fn admits_for(&self, tenant: &[u8], blob: &BlobRef) -> bool {
+        let _ = (tenant, blob);
+        true
+    }
+
+    /// Whether this store has previously joined and served a replication group
+    /// as a whole replica (`joined.mark`). Default `false`.
+    fn joined(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Durably records that this store has joined a replication group
+    /// (`joined.mark`). Default does nothing.
+    fn mark_joined(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Reads the pending wholeness sync target position for `partition`
+    /// (`sync-<partition>.lsn`), if any. Default `Ok(None)`.
+    fn sync_mark(&self, partition: PartitionId) -> Result<Option<Lsn>, StoreError> {
+        let _ = partition;
+        Ok(None)
+    }
+
+    /// Durably records the wholeness sync target position `upto` for
+    /// `partition` (`sync-<partition>.lsn`). Default does nothing.
+    fn save_sync_mark(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
+        let _ = (partition, upto);
+        Ok(())
+    }
+
+    /// Durably removes the wholeness sync target mark for `partition`
+    /// (`sync-<partition>.lsn`) once the merge completes. Default does nothing.
+    fn clear_sync_mark(&mut self, partition: PartitionId) -> Result<(), StoreError> {
+        let _ = partition;
+        Ok(())
     }
 }
 
