@@ -549,6 +549,7 @@ fn main() {
                             c.edges = options.edges;
                             c.pin_from = placement.edge_pin_from;
                             c.attach_to_partitions = options.affine;
+                            c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                         });
                     if options.affine {
                         sb = sb.tell_routing(0);
@@ -568,6 +569,7 @@ fn main() {
                             c.edges = options.edges;
                             c.pin_from = placement.edge_pin_from;
                             c.attach_to_partitions = options.affine;
+                            c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                         });
                     if options.affine {
                         sb = sb.tell_routing(0);
@@ -645,6 +647,7 @@ fn main() {
                     .configure(|c| {
                         c.edges = options.edges;
                         c.pin_from = placement.edge_pin_from;
+                        c.wire.idle_timeout = idle_timeout_for(&options, c.wire.idle_timeout);
                     })
                     .start()
                     .expect("the server did not start");
@@ -1710,6 +1713,18 @@ fn diff_sleeps(after: Sleeps, before: Sleeps) -> Sleeps {
     }
 }
 
+fn idle_timeout_for(options: &Options, default: u64) -> u64 {
+    if options.idle_seconds > 0.0 {
+        let nanos = Duration::try_from_secs_f64(options.idle_seconds + 30.0)
+            .map_or(u64::MAX, |d| {
+                u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+            });
+        default.max(nanos)
+    } else {
+        default
+    }
+}
+
 fn print_resident_delta(
     tag: &str,
     before: &[ResidentStats],
@@ -1765,7 +1780,7 @@ fn print_resident_delta(
             0.0
         };
         println!(
-            "  {tag}: {attached} attached, {foreign} foreign ({foreign_pct:.3}%), take_in {ti_turns} turns ({:.3} ms sum, {ti_avg_us:.2} µs/turn, {:.2} µs max), hand_out {ho_turns} turns ({:.3} ms sum, {ho_avg_us:.2} µs/turn, {:.2} µs max)",
+            "  {tag}: {attached} attached, {foreign} foreign ({foreign_pct:.3}%), take_in {ti_turns} turns ({:.3} ms sum, {ti_avg_us:.2} µs/turn, {:.2} µs max since start), hand_out {ho_turns} turns ({:.3} ms sum, {ho_avg_us:.2} µs/turn, {:.2} µs max since start)",
             ti_nanos as f64 / 1_000_000.0,
             ti_max_ns as f64 / 1_000.0,
             ho_nanos as f64 / 1_000_000.0,
@@ -1773,11 +1788,9 @@ fn print_resident_delta(
         );
     } else {
         println!(
-            "  {tag}: {attached} attached, {foreign} foreign, take_in {ti_turns} turns ({:.3} ms sum, {:.2} µs max), hand_out {ho_turns} turns ({:.3} ms sum, {:.2} µs max)",
+            "  {tag}: {attached} attached, {foreign} foreign, take_in {ti_turns} turns ({:.3} ms sum), hand_out {ho_turns} turns ({:.3} ms sum)",
             ti_nanos as f64 / 1_000_000.0,
-            ti_max_ns as f64 / 1_000.0,
             ho_nanos as f64 / 1_000_000.0,
-            ho_max_ns as f64 / 1_000.0,
         );
     }
     if dead > 0 {

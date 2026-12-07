@@ -1291,6 +1291,7 @@ pub fn network_measured<B, A>(
     gate.release_start();
 
     if !gate.wait_all_done() {
+        stop.store(true, Ordering::Relaxed);
         main_guard.disarm();
         for worker in workers {
             let _ = worker.join().expect("a client thread panicked");
