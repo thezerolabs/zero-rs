@@ -164,6 +164,8 @@ mod held;
 mod links;
 mod load;
 mod partition;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod rdma;
 mod request;
 mod runtime;
 mod scrub;
