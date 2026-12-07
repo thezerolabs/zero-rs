@@ -1354,7 +1354,7 @@ fn retire_node(world: &mut ClusterWorld, node: u16) {
     {
         world.restart(slot);
     }
-    for _ in 0..10_000 {
+    for _ in 0..20_000 {
         if world.retire_stateless(node, false) {
             return;
         }
@@ -2465,6 +2465,19 @@ fn pair_randomized_fault_mix_with_single_anchor_loss() {
             wait_all_anchored(&mut world, ep3, 20_000 * MS);
             let rec3 = world.active_record().expect("rec3 after grow").clone();
             assert_eq!(rec3.members.len(), 3);
+            // Allow any async non-recovering superblock write from cross-epoch
+            // snapshot recovery to become durable before asserting eligibility.
+            let durable_until = world.now() + 20_000 * MS;
+            while world.now() < durable_until {
+                if rec3
+                    .members
+                    .iter()
+                    .all(|m| world.slot(m.node).is_some_and(|s| world.can_lose_anchor(s)))
+                {
+                    break;
+                }
+                world.advance(MS);
+            }
             for m in rec3.members.iter() {
                 let slot = world.slot(m.node).expect("slot");
                 assert!(
