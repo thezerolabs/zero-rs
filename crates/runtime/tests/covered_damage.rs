@@ -92,7 +92,11 @@ fn headed(disk: &SimDisk) -> Vec<(String, u64)> {
     names.sort();
     let mut out = Vec::new();
     for name in names {
-        let file = dir.open(&name).unwrap();
+        let file = match dir.open(&name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("failed to open log segment {name}: {e}"),
+        };
         let mut head = [0u8; 24];
         let mut got = 0;
         while got < head.len() {
