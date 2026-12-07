@@ -20,6 +20,7 @@ zr-wal = { package = "zero-rs-wal", path = "crates/wal", version = "0.2.0" }
 zr-store = { package = "zero-rs-store", path = "crates/store", version = "0.2.0" }
 zr-state = { package = "zero-rs-state", path = "crates/state", version = "0.2.0" }
 zr-blob = { package = "zero-rs-blob", path = "crates/blob", version = "0.2.0" }
+zr-archive = { package = "zero-rs-archive", path = "crates/archive", version = "0.2.0" }
 zr-cluster = { package = "zero-rs-cluster", path = "crates/cluster", version = "0.2.0" }
 zr-engine = { package = "zero-rs-engine", path = "crates/engine", version = "0.2.0" }
 zr-runtime = { package = "zero-rs-runtime", path = "crates/runtime", version = "0.2.0" }
