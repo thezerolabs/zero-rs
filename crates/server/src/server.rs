@@ -1073,12 +1073,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let mut lent_ports = LentPortsGuard::new();
         let mut docks_vec = Vec::new();
         if config.attach_to_partitions {
-            if self.runtime.edge_ports_remaining() < config.edges {
+            let new_resident_ports = self.runtime.resident_ports_needed();
+            let needed = new_resident_ports.saturating_add(config.edges);
+            if self.runtime.edge_ports_remaining() < needed {
                 return Err(ServerError::Config(format!(
-                    "runtime has only {} free edge port(s) remaining in max_edges, need at least \
-                     {} for edges (raise max_edges)",
+                    "runtime has only {} free edge port(s) remaining in max_edges, need {} \
+                     ({} edge(s) plus {} new resident port(s); raise max_edges)",
                     self.runtime.edge_ports_remaining(),
+                    needed,
                     config.edges,
+                    new_resident_ports,
                 )));
             }
             for partition in 0..partitions {

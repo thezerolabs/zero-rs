@@ -1009,6 +1009,7 @@ fn shutdown_tells_attached_connections_and_ends_within_the_grace() {
             c.edges = 1;
             c.attach_to_partitions = true;
             c.shutdown_grace = grace;
+            c.linger = grace;
         })
         .listen(Protocol::Native, local())
         .start()
@@ -1102,6 +1103,7 @@ fn a_second_server_on_the_same_runtime_attaches_again() {
             c.edges = 1;
             c.attach_to_partitions = true;
             c.shutdown_grace = Duration::from_millis(100);
+            c.linger = Duration::from_millis(100);
         })
         .listen(Protocol::Native, local())
         .start()
@@ -1789,6 +1791,7 @@ fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies
             c.attach_to_partitions = true;
             c.on_edge_failure = EdgeFailure::Stop;
             c.shutdown_grace = Duration::from_millis(250);
+            c.linger = Duration::from_millis(250);
         })
         .checks(|_| {
             Checks::new().with(

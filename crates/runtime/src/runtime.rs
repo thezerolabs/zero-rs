@@ -1730,6 +1730,24 @@ impl<A: App> Runtime<A> {
             .saturating_sub(self.shared.next_edge.load(Ordering::Acquire) as usize)
     }
 
+    /// How many fresh edge port slots lending every partition's resident port
+    /// would currently consume from `max_edges` (counting only partitions
+    /// whose resident port is still unallocated, excluding ports already
+    /// parked in the reusable resident pool).
+    pub fn resident_ports_needed(&self) -> usize {
+        self.shared
+            .parts
+            .iter()
+            .filter(|part| {
+                let slot = part
+                    .resident_port
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                matches!(*slot, ResidentPortSlot::Unallocated)
+            })
+            .count()
+    }
+
     /// Returns a small cloneable handle that wakes `partition`'s thread (for
     /// example after an edge places an attached connection into its dock).
     pub fn partition_wake(&self, partition: PartitionId) -> Result<PartitionWake, RuntimeError> {
