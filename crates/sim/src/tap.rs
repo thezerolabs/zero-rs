@@ -108,6 +108,14 @@ impl Log for Tap {
         self.inner.wait_ends_on_bell()
     }
 
+    fn watch_fd(&mut self, fd: Option<i32>) -> bool {
+        self.inner.watch_fd(fd)
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.set_wake(wake);
+    }
+
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
     }

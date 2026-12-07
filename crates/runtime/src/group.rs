@@ -2553,7 +2553,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// The edge request being decided (edge, conn, request, arrival stamp),
     /// so that it still gets an answer and latency sample if the application
     /// panics while deciding it.
-    current: Option<(u32, u64, u64, u64)>,
+    current: Option<(u32, u16, u64, u64, u64)>,
     /// How many requests the member had taken when `current` was noted. If
     /// it has taken more since, the answer to `current` is the member's to
     /// give (DX11202).
@@ -2667,6 +2667,7 @@ fn deliver_refusal<A: App>(
         }
         Token::Edge {
             edge,
+            generation,
             conn,
             request,
         } => {
@@ -2676,7 +2677,8 @@ fn deliver_refusal<A: App>(
             if port.closed.load(Ordering::Relaxed) {
                 return;
             }
-            port.answer_released(
+            port.answer_released_gen(
+                generation,
                 EdgeEvent::Outcome {
                     conn,
                     request,
@@ -4069,11 +4071,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn mark(&mut self, stamped: &Stamped<A>) {
         if let Token::Edge {
             edge,
+            generation,
             conn,
             request,
         } = stamped.token
         {
-            self.current = Some((edge, conn, request, stamped.arrived));
+            self.current = Some((edge, generation, conn, request, stamped.arrived));
             self.taken = self.member.taken();
         }
     }
@@ -4187,6 +4190,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             },
             Token::Edge {
                 edge,
+                generation,
                 conn,
                 request,
             } => {
@@ -4195,6 +4199,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 };
                 let token = Stamped::plain(Token::Edge {
                     edge,
+                    generation,
                     conn,
                     request,
                 });
@@ -4207,7 +4212,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     return;
                 }
                 if outcome.is_answer() {
-                    port.answer_released(
+                    port.answer_released_gen(
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -4216,7 +4222,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         released,
                     );
                 } else if matches!(outcome, Outcome::Push { .. }) {
-                    if let Err(event) = port.item_released(
+                    if let Err(event) = port.item_released_gen(
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -4239,7 +4246,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                             engine.cut_subscription(&token, &key);
                         }
                         self.publish();
-                        port.spill_released(
+                        port.spill_released_gen(
+                            generation,
                             EdgeEvent::Outcome {
                                 conn,
                                 request,
@@ -4249,7 +4257,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         );
                     }
                 } else {
-                    port.notice_released(
+                    port.notice_released_gen(
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -4353,13 +4362,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 tables.deactivate();
             }
             self.member.halt(reason.clone());
-            if let Some((edge, conn, request, arrived)) = lost {
+            if let Some((edge, generation, conn, request, arrived)) = lost {
                 let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
                 let mut release_now = None;
                 self.deliver(
                     Stamped {
                         token: Token::Edge {
                             edge,
+                            generation,
                             conn,
                             request,
                         },
@@ -4420,13 +4430,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .take()
             .filter(|_| self.member.taken() == self.taken);
         let mut release_now = None;
-        if let Some((edge, conn, request, arrived)) = lost {
+        if let Some((edge, generation, conn, request, arrived)) = lost {
             let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
             guarded(|| {
                 self.deliver(
                     Stamped {
                         token: Token::Edge {
                             edge,
+                            generation,
                             conn,
                             request,
                         },

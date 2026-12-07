@@ -1833,7 +1833,12 @@ impl<A: App> Runtime<A> {
                 "partition {partition}'s resident port is not currently lent"
             )));
         }
-        port.prepare_for_pool();
+        if !port.prepare_for_pool() {
+            *slot = ResidentPortSlot::Lost;
+            drop(slot);
+            drop(port);
+            return Ok(());
+        }
         *slot = ResidentPortSlot::Available(Box::new(port));
         Ok(())
     }

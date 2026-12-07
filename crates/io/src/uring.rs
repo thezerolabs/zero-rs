@@ -1413,6 +1413,7 @@ impl File for UringFile {
     }
 
     fn watch_fd(&mut self, fd: Option<RawFd>) -> bool {
+        let fd = fd.filter(|&raw| raw >= 0);
         if self.watch_fd == fd {
             return fd.is_some();
         }
@@ -1496,8 +1497,12 @@ const RING_WAIT: Duration = Duration::from_micros(10);
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
 /// Waits via `ppoll(2)` on `watch_fd` (and optionally `bell`'s eventfd) for at
-/// most `timeout`. Used instead of parking whenever `wait_in_ring` cannot
-/// enter the ring while a resident's poller descriptor is watched.
+/// most `timeout` (clamped to [`LONGEST_WAIT`]). Used instead of parking
+/// whenever `wait_in_ring` cannot enter the ring while a resident's poller
+/// descriptor is watched. Note that whenever `self.spoiled` is set,
+/// [`UringFile::can_wait_in_ring`] returns `false` and therefore
+/// [`File::wait_ends_on_bell`] returns `false`, so callers bound fallback waits
+/// by `FLIGHT_NAP` rather than sleeping indefinitely on a spoiled ring.
 fn poll_fallback(watch_fd: RawFd, bell: Option<&Doorbell>, timeout: Duration) {
     if let Some(bell) = bell
         && bell.wait(Duration::ZERO)
@@ -1507,6 +1512,7 @@ fn poll_fallback(watch_fd: RawFd, bell: Option<&Doorbell>, timeout: Duration) {
     if timeout.is_zero() {
         return;
     }
+    let timeout = timeout.min(LONGEST_WAIT);
     let mut fds = [
         libc::pollfd {
             fd: watch_fd,
@@ -1538,10 +1544,13 @@ fn poll_fallback(watch_fd: RawFd, bell: Option<&Doorbell>, timeout: Duration) {
 
 impl UringFile {
     /// Whether the calling thread can wait in the ring: it made the ring,
-    /// the ring took no failed submission, and its kernel takes a timeout.
-    /// A wait through the ring hands the kernel whatever is queued, and
-    /// after a failed submission something the kernel never took may be,
-    /// which must never run.
+    /// the ring took no failed submission (`!self.spoiled`), and its kernel
+    /// takes a timeout. A wait through the ring hands the kernel whatever is
+    /// queued, and after a failed or partial submission something the kernel
+    /// never took may be queued, which must never run. Because
+    /// [`File::wait_ends_on_bell`] requires `can_wait_in_ring()`, spoiling the
+    /// ring immediately forces callers off long `IN_RING` waits onto short
+    /// fallback waits.
     fn can_wait_in_ring(&self) -> bool {
         !self.spoiled
             && self.on_owner()
@@ -1549,6 +1558,22 @@ impl UringFile {
                 .ring
                 .as_ref()
                 .is_some_and(|ring| ring.params().is_feature_ext_arg())
+    }
+
+    /// Submits and waits for `want` completions using `args`. Under tests,
+    /// queued fault injections (`refuse` / `take_at_most`) skip the combined
+    /// enter so `wait_in_ring`'s flush recovery path can be exercised directly.
+    #[cfg(not(test))]
+    fn submit_wait(&mut self, want: usize, args: &types::SubmitArgs<'_, '_>) {
+        let _ = self.ring().submitter().submit_with_args(want, args);
+    }
+
+    #[cfg(test)]
+    fn submit_wait(&mut self, want: usize, args: &types::SubmitArgs<'_, '_>) {
+        if self.refuse.pop_front().is_some() || self.take_at_most.is_some() {
+            return;
+        }
+        let _ = self.ring().submitter().submit_with_args(want, args);
     }
 
     /// Cancels an armed one-shot `WATCH_TAG` poll before switching or clearing
@@ -1565,7 +1590,7 @@ impl UringFile {
             // names the `user_data` of an earlier `PollAdd` on this ring.
             let queued = unsafe { self.ring().submission().push(&cancel).is_ok() };
             if queued {
-                if self.submit_queued().is_err() {
+                if self.submit_queued().is_err() || !self.ring().submission().is_empty() {
                     self.spoiled = true;
                 }
                 self.collect();
@@ -1659,8 +1684,11 @@ impl UringFile {
         // Returns once the completions are in, at the timeout (ETIME), or on
         // a signal. Whatever it returns, `poll_write_sync` says how things
         // stand.
-        let _ = self.ring().submitter().submit_with_args(want, &args);
-        if watching && !self.ring().submission().is_empty() && self.submit_queued().is_err() {
+        self.submit_wait(want, &args);
+        if watching
+            && !self.ring().submission().is_empty()
+            && (self.submit_queued().is_err() || !self.ring().submission().is_empty())
+        {
             self.spoiled = true;
             self.watch_armed = false;
         }
@@ -3614,6 +3642,128 @@ mod tests {
         std::io::Read::read_exact(&mut read, &mut room).unwrap();
         assert!(finish(&mut f).expect("write ended").is_err());
         drop(f);
+        drop(ep);
+        drop(ev);
+    }
+
+    #[test]
+    fn a_watched_ring_recovers_from_transient_flush_errors_on_poll_add() {
+        let Some((dir, probe)) = file("watch-flush-recover") else {
+            return;
+        };
+        drop(probe);
+        fs::remove_dir_all(dir).unwrap();
+        let bell = Doorbell::install().expect("a bell");
+        bell.wait(Duration::ZERO);
+        let (ep, ev) = epoll_over_eventfd();
+        let ev_raw = ev.as_raw_fd();
+        let (mut f, mut read, full) = stuck_pipe(RingSetup::default());
+        assert!(!f.watch_fd(Some(-1)), "negative fds must be rejected");
+        assert!(f.watch_fd(Some(ep.as_raw_fd())));
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+
+        // First refusal skips the combined `submit_with_args` enter (leaving
+        // `PollAdd` queued in the SQ); the second simulates a transient
+        // `EAGAIN` on the recovery `submit_queued()` call before succeeding.
+        f.refuse.extend([libc::EINTR, libc::EAGAIN]);
+        f.wait_write_sync(Duration::from_millis(50));
+        assert!(f.refuse.is_empty(), "both transient errors were exercised");
+        assert!(!f.spoiled, "transient flush refusal must not spoil ring");
+        assert!(f.watch_armed, "PollAdd remained armed after flush recovery");
+        assert!(f.ring().submission().is_empty());
+        assert!(f.wait_ends_on_bell());
+
+        // The recovered one-shot poll still wakes a subsequent wait promptly.
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            signal_eventfd(ev_raw);
+        });
+        let start = Instant::now();
+        f.wait_write_sync(Duration::from_secs(30));
+        let waited = start.elapsed();
+        thread.join().unwrap();
+        assert!(
+            waited < Duration::from_secs(10),
+            "recovered PollAdd did not wake wait: {waited:?}"
+        );
+        drain_eventfd(ev.as_raw_fd());
+
+        // Re-arm and verify `cancel_watch` also recovers from transient EAGAIN.
+        f.wait_write_sync(Duration::from_millis(20));
+        assert!(f.watch_armed);
+        f.refuse.push_back(libc::EAGAIN);
+        assert!(!f.watch_fd(None));
+        assert!(f.refuse.is_empty());
+        assert!(!f.spoiled);
+        assert!(!f.watch_armed);
+        assert!(f.ring().submission().is_empty());
+        assert!(f.wait_ends_on_bell());
+
+        let mut room = vec![0u8; full];
+        std::io::Read::read_exact(&mut read, &mut room).unwrap();
+        assert!(wait_done(&mut f).is_err());
+        drop(f);
+        drop(ep);
+        drop(ev);
+    }
+
+    #[test]
+    fn a_watched_ring_whose_flush_takes_zero_entries_spoils_and_clears_watch_armed() {
+        let Some((dir, probe)) = file("watch-flush-zero") else {
+            return;
+        };
+        drop(probe);
+        fs::remove_dir_all(dir).unwrap();
+        let bell = Doorbell::install().expect("a bell");
+        bell.wait(Duration::ZERO);
+        let (ep, ev) = epoll_over_eventfd();
+
+        // Case 1: `wait_in_ring` leaves `PollAdd` in SQ when `submit_queued`
+        // returns `Ok(0)` -> ring spoils, `watch_armed` clears, and
+        // `wait_ends_on_bell` becomes `false`.
+        {
+            let (mut f, mut read, full) = stuck_pipe(RingSetup::default());
+            assert!(f.watch_fd(Some(ep.as_raw_fd())));
+            f.begin_write_sync(0, vec![1; 4096]).unwrap();
+            assert!(f.wait_ends_on_bell());
+            f.take_at_most = Some(0);
+            f.wait_write_sync(Duration::from_millis(20));
+            assert!(f.spoiled, "Ok(0) leaving PollAdd in SQ must spoil ring");
+            assert!(!f.watch_armed, "spoiled ring must clear watch_armed");
+            assert!(
+                !f.wait_ends_on_bell(),
+                "spoiled ring must report wait_ends_on_bell() == false"
+            );
+            assert!(!f.watch_fd(None));
+            let mut room = vec![0u8; full];
+            std::io::Read::read_exact(&mut read, &mut room).unwrap();
+            assert!(finish(&mut f).expect("write ended").is_err());
+            drop(f);
+        }
+
+        // Case 2: `cancel_watch` leaves `PollRemove` in SQ when `submit_queued`
+        // returns `Ok(0)` -> ring spoils and `wait_ends_on_bell` becomes false.
+        {
+            let (mut f, mut read, full) = stuck_pipe(RingSetup::default());
+            assert!(f.watch_fd(Some(ep.as_raw_fd())));
+            f.begin_write_sync(0, vec![1; 4096]).unwrap();
+            f.wait_write_sync(Duration::from_millis(20));
+            assert!(f.watch_armed);
+            assert!(f.wait_ends_on_bell());
+            f.take_at_most = Some(0);
+            assert!(!f.watch_fd(None));
+            assert!(f.spoiled, "Ok(0) leaving PollRemove in SQ must spoil ring");
+            assert!(!f.watch_armed);
+            assert!(
+                !f.wait_ends_on_bell(),
+                "spoiled ring must report wait_ends_on_bell() == false"
+            );
+            let mut room = vec![0u8; full];
+            std::io::Read::read_exact(&mut read, &mut room).unwrap();
+            assert!(finish(&mut f).expect("write ended").is_err());
+            drop(f);
+        }
+
         drop(ep);
         drop(ev);
     }

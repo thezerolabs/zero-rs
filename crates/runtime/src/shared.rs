@@ -40,8 +40,8 @@ pub(crate) const IN_POLL: u8 = 3;
 /// One partition, as other threads see it.
 pub(crate) struct PartShared<A: App> {
     pub(crate) tx: mpsc::Sender<Request<A>>,
-    /// How the thread sleeps, if it does: [`AWAKE`], [`PARKED`] or
-    /// [`IN_RING`].
+    /// How the thread sleeps, if it does: [`AWAKE`], [`PARKED`], [`IN_RING`],
+    /// or [`IN_POLL`].
     pub(crate) sleeping: AtomicU8,
     pub(crate) thread: OnceLock<Thread>,
     /// The thread's bell, where there are bells.
@@ -126,8 +126,10 @@ pub(crate) struct PartShared<A: App> {
     /// Reusable lent edge port owned by the runtime for this partition's
     /// resident.
     pub(crate) resident_port: Mutex<ResidentPortSlot<A>>,
-    /// Cross-thread hand-off and wake-up counts for this partition.
-    pub(crate) path_counts: AtomicPathCounts,
+    /// Cross-thread hand-off and wake-up counts for this partition. Padded off
+    /// the adjacent fields because senders and the partition thread both update
+    /// it.
+    pub(crate) path_counts: CachePadded<AtomicPathCounts>,
 }
 
 impl<A: App> PartShared<A> {
@@ -164,7 +166,7 @@ impl<A: App> PartShared<A> {
             resident: ResidentSlot::new(),
             resident_waker: Mutex::new(None),
             resident_port: Mutex::new(ResidentPortSlot::Unallocated),
-            path_counts: AtomicPathCounts::default(),
+            path_counts: CachePadded::default(),
         }
     }
 
@@ -340,12 +342,18 @@ impl<A: App> PartShared<A> {
     }
 
     /// Drops any pooled resident port during runtime shutdown so no
-    /// `Arc<Shared<A>>` reference remains inside [`PartShared`].
+    /// `Arc<Shared<A>>` reference remains inside [`PartShared`]. The port is
+    /// dropped outside the mutex.
     pub(crate) fn clear_resident_port(&self) {
-        let mut slot = lock(&self.resident_port);
-        if matches!(*slot, ResidentPortSlot::Available(_)) {
-            *slot = ResidentPortSlot::Unallocated;
-        }
+        let old = {
+            let mut slot = lock(&self.resident_port);
+            if matches!(*slot, ResidentPortSlot::Available(_)) {
+                Some(std::mem::replace(&mut *slot, ResidentPortSlot::Unallocated))
+            } else {
+                None
+            }
+        };
+        drop(old);
     }
 
     /// Wakes the thread if it sleeps, for something just given to it.

@@ -27,8 +27,15 @@ pub(crate) enum Token<A: App> {
     },
     /// A subscription held by the embedding program.
     Stream(Arc<StreamTx<A>>),
-    /// A request that came through an edge port.
-    Edge { edge: u32, conn: u64, request: u64 },
+    /// A request that came through an edge port. `generation` distinguishes
+    /// successive lendings of a reusable resident port while fitting in the
+    /// enum's alignment padding so `Token` stays three words wide.
+    Edge {
+        edge: u32,
+        generation: u16,
+        conn: u64,
+        request: u64,
+    },
 }
 
 impl<A: App> Token<A> {
@@ -48,10 +55,12 @@ impl<A: App> Clone for Token<A> {
             Token::Stream(stream) => Token::Stream(stream.clone()),
             Token::Edge {
                 edge,
+                generation,
                 conn,
                 request,
             } => Token::Edge {
                 edge: *edge,
+                generation: *generation,
                 conn: *conn,
                 request: *request,
             },
@@ -67,15 +76,17 @@ impl<A: App> PartialEq for Token<A> {
             (
                 Token::Edge {
                     edge: e1,
+                    generation: g1,
                     conn: c1,
                     request: r1,
                 },
                 Token::Edge {
                     edge: e2,
+                    generation: g2,
                     conn: c2,
                     request: r2,
                 },
-            ) => e1 == e2 && c1 == c2 && r1 == r2,
+            ) => e1 == e2 && g1 == g2 && c1 == c2 && r1 == r2,
             _ => false,
         }
     }
@@ -96,11 +107,13 @@ impl<A: App> Hash for Token<A> {
             }
             Token::Edge {
                 edge,
+                generation,
                 conn,
                 request,
             } => {
                 2u8.hash(state);
                 edge.hash(state);
+                generation.hash(state);
                 conn.hash(state);
                 request.hash(state);
             }

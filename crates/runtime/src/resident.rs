@@ -33,6 +33,11 @@ pub const IDLE_POLL_EVERY: u32 = 16;
 /// readable. Calling it when the resident is not waiting must be harmless,
 /// and a wake issued just before [`Resident::wait`] must remain pending until
 /// the poller consumes it.
+///
+/// Because senders clone the waker handle outside locks and helper I/O threads
+/// may finish in-flight writes as a resident detaches, [`ResidentWaker::wake`]
+/// may be invoked concurrently with or after the [`Resident`] is dropped;
+/// implementations must remain safe and harmless after drop.
 pub trait ResidentWaker: Send + Sync + 'static {
     /// Signals the resident's poller to wake.
     fn wake(&self);
@@ -122,6 +127,11 @@ pub trait Resident: Send + 'static {
 
     /// Waits in the resident's poller for at most `timeout`, returning early
     /// on socket readiness or a call to [`Resident::waker`].
+    ///
+    /// Implementations must retain any OS readiness events observed during
+    /// this wait so the immediately following [`Resident::take_in`] call (which
+    /// receives [`PollMode::SkipPoll`] to avoid a redundant poller system call)
+    /// can process them.
     fn wait(&mut self, timeout: Duration);
 
     /// Marks the resident awake again after a sleep or an aborted sleep.

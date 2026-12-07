@@ -3315,4 +3315,176 @@ mod tests {
         drop(stopped);
         drop(segments);
     }
+
+    #[test]
+    fn watch_fd_and_set_wake_carry_across_segment_rolls_and_clear_on_drop() {
+        use std::os::fd::RawFd;
+        use zr_io::{DirLock, IoBuf, Pending, SimClock, SimDisk};
+
+        type LogEvent = (String, &'static str, Option<RawFd>);
+
+        struct TrackDir {
+            inner: Arc<dyn Dir>,
+            events: Arc<Mutex<Vec<LogEvent>>>,
+        }
+
+        impl TrackDir {
+            fn wrap(inner: Arc<dyn Dir>, events: Arc<Mutex<Vec<LogEvent>>>) -> Arc<dyn Dir> {
+                Arc::new(TrackDir { inner, events })
+            }
+        }
+
+        impl Dir for TrackDir {
+            fn list(&self) -> io::Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn exists(&self, name: &str) -> io::Result<bool> {
+                self.inner.exists(name)
+            }
+            fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+                Ok(Box::new(TrackFile {
+                    name: name.to_string(),
+                    inner: self.inner.open(name)?,
+                    events: self.events.clone(),
+                }))
+            }
+            fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+                Ok(Box::new(TrackFile {
+                    name: name.to_string(),
+                    inner: self.inner.create(name)?,
+                    events: self.events.clone(),
+                }))
+            }
+            fn remove(&self, name: &str) -> io::Result<()> {
+                self.inner.remove(name)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+                Ok(TrackDir::wrap(
+                    self.inner.subdir(name)?,
+                    self.events.clone(),
+                ))
+            }
+            fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+                self.inner.begin_prepare(name, len)
+            }
+            fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+                self.inner.lock(name)
+            }
+            fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+                self.inner.lock_anywhere(name)
+            }
+            fn write_unit(&self) -> usize {
+                self.inner.write_unit()
+            }
+        }
+
+        struct TrackFile {
+            name: String,
+            inner: Box<dyn File>,
+            events: Arc<Mutex<Vec<LogEvent>>>,
+        }
+
+        impl File for TrackFile {
+            fn len(&self) -> io::Result<u64> {
+                self.inner.len()
+            }
+            fn write_unit(&self) -> usize {
+                self.inner.write_unit()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                self.inner.write_at(offset, data)
+            }
+            fn sync(&mut self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn set_len(&mut self, len: u64) -> io::Result<()> {
+                self.inner.set_len(len)
+            }
+            fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+                self.inner.begin_write_sync(offset, buf)
+            }
+            fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+                self.inner.poll_write_sync()
+            }
+            fn wait_write_sync(&mut self, timeout: Duration) {
+                self.inner.wait_write_sync(timeout);
+            }
+            fn watch_fd(&mut self, fd: Option<RawFd>) -> bool {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((self.name.clone(), "watch_fd", fd));
+                fd.is_some()
+            }
+            fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+                self.events.lock().unwrap().push((
+                    self.name.clone(),
+                    "set_wake",
+                    wake.as_ref().map(|_| 1),
+                ));
+            }
+        }
+
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(7, clock.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dir = TrackDir::wrap(disk.dir("wal"), events.clone());
+        let mut wal = Wal::open(
+            dir,
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert!(wal.watch_fd(Some(42)));
+        wal.set_wake(Some(Arc::new(|| {})));
+
+        let payload = vec![5u8; 512];
+        while wal.segments() < 2 {
+            let mut records = Records::new();
+            for _ in 0..3 {
+                records.push(&payload);
+            }
+            wal.begin_append(&records).unwrap();
+            while wal.poll_append().is_none() {
+                clock.advance(25_000);
+            }
+        }
+        drop(wal);
+
+        let log = events.lock().unwrap().clone();
+        // Segment 1 received the initial hooks, then cleared them before
+        // segment 2 received them, and segment 2 cleared them on drop.
+        assert!(log.len() >= 8, "unexpected hook log: {log:?}");
+        let seg1 = log[0].0.clone();
+        assert_eq!(log[0], (seg1.clone(), "watch_fd", Some(42)));
+        assert_eq!(log[1], (seg1.clone(), "set_wake", Some(1)));
+        assert_eq!(log[2], (seg1.clone(), "watch_fd", None));
+        assert_eq!(log[3], (seg1.clone(), "set_wake", None));
+        let seg2 = log[4].0.clone();
+        assert_ne!(seg1, seg2, "roll must switch to a new segment file");
+        assert_eq!(log[4], (seg2.clone(), "watch_fd", Some(42)));
+        assert_eq!(log[5], (seg2.clone(), "set_wake", Some(1)));
+        assert_eq!(
+            log[log.len() - 2],
+            (seg2.clone(), "watch_fd", None),
+            "drop must clear watch_fd on active segment: {log:?}"
+        );
+        assert_eq!(
+            log[log.len() - 1],
+            (seg2, "set_wake", None),
+            "drop must clear set_wake on active segment: {log:?}"
+        );
+    }
 }

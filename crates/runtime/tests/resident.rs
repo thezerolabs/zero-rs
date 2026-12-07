@@ -6,13 +6,13 @@
 //! loss, panic containment, engine-stop detachment, and group rejection.
 
 #![forbid(unsafe_code)]
+#![cfg(unix)]
 
 use std::collections::VecDeque;
 use std::io::{self, Read as _, Write as _};
-#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
-#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +34,13 @@ use zr_testkit::ledger::{Balance, Command, Ledger, Query};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const LONG_SLEEP: Duration = Duration::from_secs(30);
+
+static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("zr-resident-{tag}-{}-{seq}", std::process::id()))
+}
 
 fn fast_disk() -> SimDisk {
     let disk = SimDisk::new(1, SimClock::new(0));
@@ -103,6 +110,10 @@ impl PipePoller {
 
     fn fd(&self) -> RawFd {
         self.rx.as_raw_fd()
+    }
+
+    fn clone_rx(&self) -> UnixStream {
+        self.rx.try_clone().expect("UnixStream::try_clone")
     }
 
     /// Drains any pending bytes without blocking, returning how many were read.
@@ -223,7 +234,8 @@ struct TestResident<A: App> {
     port: Option<EdgePort<A>>,
     poller: PipePoller,
     waker: Arc<PipeWaker>,
-    pending_sends: Arc<Mutex<VecDeque<(u64, String, A::Command)>>>,
+    pending_sends: Arc<Mutex<VecDeque<(u64, u64, String, A::Command)>>>,
+    pending_subscribes: Arc<Mutex<VecDeque<(u64, u64, String)>>>,
     answers: Arc<Mutex<Vec<(u64, Outcome<A>)>>>,
     events: Option<Arc<Mutex<Vec<&'static str>>>>,
     pending_work_turns: Arc<AtomicUsize>,
@@ -236,6 +248,9 @@ struct TestResident<A: App> {
     dropped: Arc<AtomicBool>,
     done: bool,
     return_port_to: Option<Arc<Mutex<Option<EdgePort<A>>>>>,
+    abort_sleep_once: Arc<AtomicBool>,
+    record_next_mode: Option<Arc<Mutex<Vec<PollMode>>>>,
+    record_next_armed: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -252,15 +267,19 @@ impl<A: App> TestResident<A> {
     fn new(port: EdgePort<A>) -> (TestResident<A>, ResidentFixture<A>) {
         let (poller, waker) = PipePoller::new();
         let pending_sends = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_subscribes = Arc::new(Mutex::new(VecDeque::new()));
         let answers = Arc::new(Mutex::new(Vec::new()));
         let pending_work_turns = Arc::new(AtomicUsize::new(0));
         let adopted = Arc::new(Mutex::new(Vec::new()));
         let panic_in_take_in = Arc::new(AtomicBool::new(false));
         let panic_in_hand_out = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
+        let abort_sleep_once = Arc::new(AtomicBool::new(false));
+        let record_next_armed = Arc::new(AtomicBool::new(false));
         let fixture = ResidentFixture {
             waker: waker.clone(),
             pending_sends: pending_sends.clone(),
+            pending_subscribes: pending_subscribes.clone(),
             answers: answers.clone(),
             pending_work_turns: pending_work_turns.clone(),
             adopted: adopted.clone(),
@@ -268,12 +287,15 @@ impl<A: App> TestResident<A> {
             panic_in_hand_out: panic_in_hand_out.clone(),
             dropped: dropped.clone(),
             returned_port: Arc::new(Mutex::new(None)),
+            abort_sleep_once: abort_sleep_once.clone(),
+            record_next_armed: record_next_armed.clone(),
         };
         let resident = TestResident {
             port: Some(port),
             poller,
             waker,
             pending_sends,
+            pending_subscribes,
             answers,
             events: None,
             pending_work_turns,
@@ -286,6 +308,9 @@ impl<A: App> TestResident<A> {
             dropped,
             done: false,
             return_port_to: Some(fixture.returned_port.clone()),
+            abort_sleep_once,
+            record_next_mode: None,
+            record_next_armed,
         };
         (resident, fixture)
     }
@@ -293,7 +318,8 @@ impl<A: App> TestResident<A> {
 
 struct ResidentFixture<A: App> {
     waker: Arc<PipeWaker>,
-    pending_sends: Arc<Mutex<VecDeque<(u64, String, A::Command)>>>,
+    pending_sends: Arc<Mutex<VecDeque<(u64, u64, String, A::Command)>>>,
+    pending_subscribes: Arc<Mutex<VecDeque<(u64, u64, String)>>>,
     answers: Arc<Mutex<Vec<(u64, Outcome<A>)>>>,
     pending_work_turns: Arc<AtomicUsize>,
     adopted: Arc<Mutex<Vec<u64>>>,
@@ -301,14 +327,27 @@ struct ResidentFixture<A: App> {
     panic_in_hand_out: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
     returned_port: Arc<Mutex<Option<EdgePort<A>>>>,
+    abort_sleep_once: Arc<AtomicBool>,
+    record_next_armed: Arc<AtomicBool>,
 }
 
 impl<A: App> ResidentFixture<A> {
     fn queue_command(&self, req: u64, key: impl Into<String>, cmd: A::Command) {
+        self.queue_command_on(1, req, key, cmd);
+    }
+
+    fn queue_command_on(&self, conn: u64, req: u64, key: impl Into<String>, cmd: A::Command) {
         self.pending_sends
             .lock()
             .unwrap()
-            .push_back((req, key.into(), cmd));
+            .push_back((conn, req, key.into(), cmd));
+    }
+
+    fn queue_subscribe(&self, conn: u64, req: u64, key: impl Into<String>) {
+        self.pending_subscribes
+            .lock()
+            .unwrap()
+            .push_back((conn, req, key.into()));
     }
 
     fn answer_count(&self) -> usize {
@@ -326,6 +365,11 @@ impl<A: App> Resident for TestResident<A> {
     fn take_in(&mut self, mode: PollMode) -> bool {
         if self.panic_in_take_in.load(Ordering::SeqCst) {
             panic!("boom in resident take_in");
+        }
+        if self.record_next_armed.swap(false, Ordering::SeqCst)
+            && let Some(rec) = &self.record_next_mode
+        {
+            rec.lock().unwrap().push(mode);
         }
         if let Some(log) = &self.poll_log {
             let mut l = log.lock().unwrap();
@@ -365,14 +409,25 @@ impl<A: App> Resident for TestResident<A> {
                 }
             }
         }
+        let subs: Vec<_> = self.pending_subscribes.lock().unwrap().drain(..).collect();
+        if !subs.is_empty() {
+            if let Some(port) = self.port.as_mut() {
+                for (conn, req, key) in subs {
+                    port.subscribe(conn, req, key)
+                        .expect("resident port accepted subscribe");
+                }
+                port.flush();
+            }
+            worked = true;
+        }
         let cmds: Vec<_> = self.pending_sends.lock().unwrap().drain(..).collect();
         if !cmds.is_empty() {
             if let Some(events) = &self.events {
                 events.lock().unwrap().push("N1");
             }
             if let Some(port) = self.port.as_mut() {
-                for (req, key, cmd) in cmds {
-                    port.command(1, req, Origin::key(key.as_str()), None, cmd)
+                for (conn, req, key, cmd) in cmds {
+                    port.command(conn, req, Origin::key(key.as_str()), None, cmd)
                         .expect("resident port accepted command");
                 }
                 port.flush();
@@ -426,9 +481,14 @@ impl<A: App> Resident for TestResident<A> {
         self.dock_deferred
             || self.pending_work_turns.load(Ordering::SeqCst) > 0
             || !self.pending_sends.lock().unwrap().is_empty()
+            || !self.pending_subscribes.lock().unwrap().is_empty()
     }
 
     fn sleep(&mut self) -> bool {
+        if self.abort_sleep_once.swap(false, Ordering::SeqCst) {
+            self.record_next_armed.store(true, Ordering::SeqCst);
+            return false;
+        }
         let port_clear = self.port.as_mut().is_none_or(EdgePort::sleep);
         port_clear && !self.has_pending_work()
     }
@@ -450,7 +510,6 @@ impl<A: App> Resident for TestResident<A> {
         }
     }
 
-    #[cfg(unix)]
     fn poll_fd(&self) -> Option<RawFd> {
         Some(self.poller.fd())
     }
@@ -677,11 +736,7 @@ fn a_thread_asleep_in_its_poller_is_woken_by_a_request_from_another_thread() {
 
 #[test]
 fn a_thread_asleep_in_its_poller_is_woken_when_the_helper_has_finished_its_write() {
-    let root = std::env::temp_dir().join(format!(
-        "zr-resident-helper-wake-{}-{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
+    let root = unique_temp_dir("helper-wake");
     let _ = std::fs::remove_dir_all(&root);
     let opts = StdOptions {
         uring: false,
@@ -733,14 +788,16 @@ fn a_thread_asleep_in_its_poller_is_woken_when_the_helper_has_finished_its_write
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Directory wrapper whose files hold asynchronous writes while `hold` is set
-/// and verify that `File::watch_fd` received the resident's real poller fd,
-/// waking `wait_write_sync` whenever either the resident's poller signal or
-/// the thread's `Doorbell` fires.
+/// Directory wrapper whose files hold asynchronous writes while `hold` is set,
+/// verify that `File::watch_fd` received the resident's real poller fd, and
+/// genuinely wait in the OS kernel on the watched `UnixStream` socket
+/// description so signalling the resident's poller descriptor ends the log wait
+/// without parking.
 struct HeldWatchDir {
     inner: Arc<dyn Dir>,
     hold: Arc<AtomicBool>,
-    signal: Arc<(Mutex<u64>, Condvar)>,
+    in_flight: Arc<AtomicBool>,
+    watch_rx: Arc<Mutex<Option<UnixStream>>>,
     saw_fd: Arc<Mutex<Option<RawFd>>>,
 }
 
@@ -748,13 +805,15 @@ impl HeldWatchDir {
     fn wrap(
         inner: Arc<dyn Dir>,
         hold: Arc<AtomicBool>,
-        signal: Arc<(Mutex<u64>, Condvar)>,
+        in_flight: Arc<AtomicBool>,
+        watch_rx: Arc<Mutex<Option<UnixStream>>>,
         saw_fd: Arc<Mutex<Option<RawFd>>>,
     ) -> Arc<dyn Dir> {
         Arc::new(HeldWatchDir {
             inner,
             hold,
-            signal,
+            in_flight,
+            watch_rx,
             saw_fd,
         })
     }
@@ -773,10 +832,10 @@ impl Dir for HeldWatchDir {
         Ok(Box::new(HeldWatchFile {
             inner: self.inner.open(name)?,
             hold: self.hold.clone(),
+            in_flight: self.in_flight.clone(),
             held: None,
             watch_fd: None,
-            signal: self.signal.clone(),
-            seen_seq: 0,
+            watch_rx: self.watch_rx.clone(),
             saw_fd: self.saw_fd.clone(),
         }))
     }
@@ -785,10 +844,10 @@ impl Dir for HeldWatchDir {
         Ok(Box::new(HeldWatchFile {
             inner: self.inner.create(name)?,
             hold: self.hold.clone(),
+            in_flight: self.in_flight.clone(),
             held: None,
             watch_fd: None,
-            signal: self.signal.clone(),
-            seen_seq: 0,
+            watch_rx: self.watch_rx.clone(),
             saw_fd: self.saw_fd.clone(),
         }))
     }
@@ -813,7 +872,8 @@ impl Dir for HeldWatchDir {
         Ok(HeldWatchDir::wrap(
             self.inner.subdir(name)?,
             self.hold.clone(),
-            self.signal.clone(),
+            self.in_flight.clone(),
+            self.watch_rx.clone(),
             self.saw_fd.clone(),
         ))
     }
@@ -838,10 +898,10 @@ impl Dir for HeldWatchDir {
 struct HeldWatchFile {
     inner: Box<dyn File>,
     hold: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
     held: Option<(u64, IoBuf)>,
     watch_fd: Option<RawFd>,
-    signal: Arc<(Mutex<u64>, Condvar)>,
-    seen_seq: u64,
+    watch_rx: Arc<Mutex<Option<UnixStream>>>,
     saw_fd: Arc<Mutex<Option<RawFd>>>,
 }
 
@@ -876,6 +936,7 @@ impl File for HeldWatchFile {
         }
         if self.hold.load(Ordering::SeqCst) {
             self.held = Some((offset, buf));
+            self.in_flight.store(true, Ordering::SeqCst);
             return Ok(());
         }
         self.inner.begin_write_sync(offset, buf)
@@ -889,6 +950,7 @@ impl File for HeldWatchFile {
             return None;
         }
         let (offset, buf) = self.held.take()?;
+        self.in_flight.store(false, Ordering::SeqCst);
         let res = self
             .inner
             .write_at(offset, &buf)
@@ -903,13 +965,15 @@ impl File for HeldWatchFile {
         if !self.hold.load(Ordering::SeqCst) {
             return;
         }
-        if self.watch_fd.is_some() {
-            let mut seq = self.signal.0.lock().unwrap();
-            if *seq == self.seen_seq {
-                let (guard, _) = self.signal.1.wait_timeout(seq, timeout).unwrap();
-                seq = guard;
-            }
-            self.seen_seq = *seq;
+        if self.watch_fd.is_some()
+            && let Some(rx) = self.watch_rx.lock().unwrap().as_mut()
+        {
+            rx.set_nonblocking(false).unwrap();
+            let bounded = timeout.max(Duration::from_micros(1));
+            rx.set_read_timeout(Some(bounded)).unwrap();
+            let mut buf = [0u8; 64];
+            let _ = rx.read(&mut buf);
+            rx.set_nonblocking(true).unwrap();
             return;
         }
         if let Some(bell) = Doorbell::current() {
@@ -936,12 +1000,14 @@ impl File for HeldWatchFile {
 fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
     let disk = fast_disk();
     let hold = Arc::new(AtomicBool::new(false));
-    let signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let watch_rx = Arc::new(Mutex::new(None));
     let saw_fd = Arc::new(Mutex::new(None));
     let dir = HeldWatchDir::wrap(
         disk.dir("data"),
         hold.clone(),
-        signal.clone(),
+        in_flight.clone(),
+        watch_rx.clone(),
         saw_fd.clone(),
     );
     let runtime = Runtime::builder(Ledger)
@@ -955,7 +1021,7 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
         .start()
         .unwrap();
 
-    // Commit one idempotent command first so duplicate queries answer at once.
+    // Commit one idempotent command first so the active WAL segment is open.
     let h = runtime.handle();
     assert!(matches!(
         h.command_once("a", IdemKey(1), Command::Deposit(1))
@@ -970,30 +1036,28 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
     let port = runtime.lend_resident_port(0).unwrap();
     let (resident, fix) = TestResident::new(port);
     let expected_fd = resident.poller.fd();
+    *watch_rx.lock().unwrap() = Some(resident.poller.clone_rx());
     let rhandle = runtime.attach_resident(0, Box::new(resident)).unwrap();
 
     wait_for("File::watch_fd received resident poll_fd", || {
         *saw_fd.lock().unwrap() == Some(expected_fd)
     });
+    let parked_after_attach = h.sleeps(0).parked;
 
     // Hold the next write in flight so the partition thread enters `IN_RING`
-    // and calls `engine.wait(LONG_SLEEP)`.
+    // and calls `engine.wait(LONG_SLEEP)` on the watched descriptor.
     hold.store(true, Ordering::SeqCst);
     let stuck = h.command("a", Command::Deposit(1));
     wait_for("partition sleeps in log (IN_RING)", || {
         h.sleeps(0).in_ring >= 1
     });
 
-    // Triggering the resident's watched descriptor wakes the log wait promptly
-    // and runs `take_in(Poll)` (draining the command queued on the resident's
-    // side without waiting out `LONG_SLEEP`).
+    // Signalling the resident's real OS poller descriptor wakes `wait_write_sync`
+    // directly through the socketpair and runs `take_in(Poll)` without waiting
+    // out `LONG_SLEEP` and without parking.
     let start = Instant::now();
     fix.queue_command(9, "a", Command::Deposit(1));
-    {
-        let mut seq = signal.0.lock().unwrap();
-        *seq += 1;
-        signal.1.notify_all();
-    }
+    fix.waker.signal();
     wait_for("woken out of IN_RING by watched descriptor", || {
         h.sleeps(0).in_ring >= 2 && fix.pending_sends.lock().unwrap().is_empty()
     });
@@ -1001,19 +1065,21 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
         start.elapsed() < Duration::from_secs(3),
         "log wait did not wake on watched descriptor"
     );
+    assert_eq!(
+        h.sleeps(0).parked,
+        parked_after_attach,
+        "thread with mounted resident must never park"
+    );
 
     // Release the held write and wake the log wait so everything commits.
     hold.store(false, Ordering::SeqCst);
-    {
-        let mut seq = signal.0.lock().unwrap();
-        *seq += 1;
-        signal.1.notify_all();
-    }
+    fix.waker.signal();
     assert!(matches!(
         stuck.wait_timeout(PATIENCE).unwrap(),
         Outcome::Accepted { .. }
     ));
     wait_for("resident command committed", || fix.answer_count() == 1);
+    assert_eq!(h.sleeps(0).parked, parked_after_attach);
 
     rhandle.close(ResidentClose::Drain);
     assert_eq!(rhandle.wait(PATIENCE), Some(ResidentExit::Closed));
@@ -1023,11 +1089,7 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
     // `poll_fd` cleanly and serves durable commands with zero parks.
     #[cfg(target_os = "linux")]
     {
-        let root = std::env::temp_dir().join(format!(
-            "zr-resident-uring-live-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let root = unique_temp_dir("uring-live");
         let _ = std::fs::remove_dir_all(&root);
         let probe = StdDir::open(&root, StdOptions::default());
         let has_uring = probe.as_ref().is_ok_and(StdDir::uses_uring);
@@ -1046,9 +1108,18 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
             let port = rt.lend_resident_port(0).unwrap();
             let (resident, fix) = TestResident::new(port);
             let rh = rt.attach_resident(0, Box::new(resident)).unwrap();
+            wait_for("uring resident entered IN_POLL", || {
+                rt.handle().sleeps(0).in_poll >= 1
+            });
+            let parked_before = rt.handle().sleeps(0).parked;
             fix.queue_command(1, "u", Command::Deposit(4));
             rh.wake();
             wait_for("uring resident durable commit", || fix.answer_count() == 1);
+            assert_eq!(
+                rt.handle().sleeps(0).parked,
+                parked_before,
+                "io_uring resident must never park"
+            );
             rh.close(ResidentClose::Drain);
             assert_eq!(rh.wait(PATIENCE), Some(ResidentExit::Closed));
             rt.shutdown();
@@ -1293,6 +1364,10 @@ fn a_request_and_its_answer_on_a_residents_own_port_count_no_hand_off_and_no_wak
     );
     assert_eq!(same_part.total_handoffs(), 0);
     assert_eq!(same_part.total_wakeups(), 0);
+    let p0_local = runtime.handle().path_counts(0);
+    assert_eq!(p0_local.request_handoffs, 0, "{p0_local:?}");
+    assert_eq!(p0_local.answer_handoffs, 0, "{p0_local:?}");
+    assert_eq!(p0_local.edge_wakeups, 0, "{p0_local:?}");
 
     // Part 2: Re-attach with the same lent port and forward 1 command to
     // partition 1 -> counts 2 hand-offs (1 request + 1 answer).
@@ -1310,6 +1385,10 @@ fn a_request_and_its_answer_on_a_residents_own_port_count_no_hand_off_and_no_wak
     assert_eq!(forwarded.request_handoffs, 1, "{forwarded:?}");
     assert_eq!(forwarded.answer_handoffs, 1, "{forwarded:?}");
     assert_eq!(forwarded.total_handoffs(), 2, "{forwarded:?}");
+    let p1_fwd = runtime.handle().path_counts(1);
+    assert_eq!(p1_fwd.request_handoffs, 1, "{p1_fwd:?}");
+    assert_eq!(p1_fwd.answer_handoffs, 1, "{p1_fwd:?}");
+    assert_eq!(p1_fwd.total_handoffs(), 2, "{p1_fwd:?}");
     runtime.return_resident_port(lent2).unwrap();
 
     // Part 3: Ordinary edge port sending N sequential commands from another
@@ -1361,6 +1440,11 @@ fn a_request_and_its_answer_on_a_residents_own_port_count_no_hand_off_and_no_wak
         "expected between 1 and {} wake-ups: {ord:?}",
         2 * n
     );
+    let p0_after = runtime.handle().path_counts(0);
+    assert_eq!(p0_after.request_handoffs, n, "{p0_after:?}");
+    assert_eq!(p0_after.answer_handoffs, n, "{p0_after:?}");
+    assert_eq!(p0_after.total_handoffs(), 2 * n, "{p0_after:?}");
+    assert_eq!(p0_after.edge_wakeups, ord.edge_wakeups, "{p0_after:?}");
 
     drop(ordinary);
     runtime.shutdown();
@@ -1753,5 +1837,625 @@ fn in_poll_zero_lost_wakeup_stress() {
 
     rhandle.close(ResidentClose::Drain);
     assert_eq!(rhandle.wait(PATIENCE), Some(ResidentExit::Closed));
+    runtime.shutdown();
+}
+
+/// Directory wrapper whose files report `wait_ends_on_bell() == true` while a
+/// write is held, refuse `watch_fd()` (`false`), and park in `wait_write_sync`
+/// so a resident thread that mistakenly entered `IN_RING` would hang.
+struct BellOnlyDir {
+    inner: Arc<dyn Dir>,
+    hold: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
+    entered_wait: Arc<AtomicBool>,
+}
+
+impl BellOnlyDir {
+    fn wrap(
+        inner: Arc<dyn Dir>,
+        hold: Arc<AtomicBool>,
+        in_flight: Arc<AtomicBool>,
+        entered_wait: Arc<AtomicBool>,
+    ) -> Arc<dyn Dir> {
+        Arc::new(BellOnlyDir {
+            inner,
+            hold,
+            in_flight,
+            entered_wait,
+        })
+    }
+}
+
+impl Dir for BellOnlyDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(Box::new(BellOnlyFile {
+            inner: self.inner.open(name)?,
+            hold: self.hold.clone(),
+            in_flight: self.in_flight.clone(),
+            entered_wait: self.entered_wait.clone(),
+            held: None,
+        }))
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(Box::new(BellOnlyFile {
+            inner: self.inner.create(name)?,
+            hold: self.hold.clone(),
+            in_flight: self.in_flight.clone(),
+            entered_wait: self.entered_wait.clone(),
+            held: None,
+        }))
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(BellOnlyDir::wrap(
+            self.inner.subdir(name)?,
+            self.hold.clone(),
+            self.in_flight.clone(),
+            self.entered_wait.clone(),
+        ))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct BellOnlyFile {
+    inner: Box<dyn File>,
+    hold: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
+    entered_wait: Arc<AtomicBool>,
+    held: Option<(u64, IoBuf)>,
+}
+
+impl File for BellOnlyFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        if self.held.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.hold.load(Ordering::SeqCst) {
+            self.held = Some((offset, buf));
+            self.in_flight.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.inner.begin_write_sync(offset, buf)
+    }
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        if self.held.is_none() {
+            return self.inner.poll_write_sync();
+        }
+        if self.hold.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (offset, buf) = self.held.take()?;
+        self.in_flight.store(false, Ordering::SeqCst);
+        let res = self
+            .inner
+            .write_at(offset, &buf)
+            .and_then(|()| self.inner.sync());
+        Some((buf, res))
+    }
+    fn wait_write_sync(&mut self, timeout: Duration) {
+        self.entered_wait.store(true, Ordering::SeqCst);
+        std::thread::park_timeout(timeout);
+    }
+    fn wait_ends_on_bell(&self) -> bool {
+        self.held.is_some()
+    }
+    fn watch_fd(&mut self, _fd: Option<RawFd>) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_log_that_does_not_watch_the_residents_descriptor_never_enters_in_ring_even_with_a_bell() {
+    let disk = fast_disk();
+    let hold = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let entered_wait = Arc::new(AtomicBool::new(false));
+    let dir = BellOnlyDir::wrap(
+        disk.dir("data"),
+        hold.clone(),
+        in_flight.clone(),
+        entered_wait.clone(),
+    );
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| {
+            c.spin = 0;
+            c.max_sleep = LONG_SLEEP;
+            c.shutdown_grace = Duration::from_millis(200);
+        })
+        .storage(DirStorage::new(dir))
+        .start()
+        .unwrap();
+
+    let h = runtime.handle();
+    let port = runtime.lend_resident_port(0).unwrap();
+    let (resident, fix) = TestResident::new(port);
+    let rhandle = runtime.attach_resident(0, Box::new(resident)).unwrap();
+    wait_for("resident entered IN_POLL", || h.sleeps(0).in_poll >= 1);
+    let parked_after_attach = h.sleeps(0).parked;
+
+    // Hold the next write so `wait_ends_on_bell() == true` while `watch_fd() == false`.
+    // The partition thread must stay in `IN_POLL` (bounded by `FLIGHT_NAP`), never
+    // enter `IN_RING`, and never call `BellOnlyFile::wait_write_sync`.
+    hold.store(true, Ordering::SeqCst);
+    let stuck = h.command("a", Command::Deposit(1));
+    wait_for("write held in flight", || in_flight.load(Ordering::SeqCst));
+    let in_poll_while_held = h.sleeps(0).in_poll;
+    wait_for("partition slept in IN_POLL while write held", || {
+        h.sleeps(0).in_poll > in_poll_while_held
+    });
+    assert_eq!(h.sleeps(0).in_ring, 0, "must never enter IN_RING");
+    assert_eq!(h.sleeps(0).parked, parked_after_attach, "must never park");
+    assert!(
+        !entered_wait.load(Ordering::SeqCst),
+        "must not call engine.wait when watch_fd returned false"
+    );
+
+    // Resident wakes promptly while the write is still held (nowhere near LONG_SLEEP).
+    let start = Instant::now();
+    fix.queue_command(7, "a", Command::Deposit(2));
+    rhandle.wake();
+    wait_for("resident drained queued command while write held", || {
+        fix.pending_sends.lock().unwrap().is_empty()
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "resident wake was delayed by max_sleep"
+    );
+    assert_eq!(h.sleeps(0).in_ring, 0);
+    assert!(!entered_wait.load(Ordering::SeqCst));
+
+    // Release the held write and verify both commands commit.
+    hold.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        stuck.wait_timeout(PATIENCE).unwrap(),
+        Outcome::Accepted { .. }
+    ));
+    wait_for("resident command committed", || fix.answer_count() == 1);
+    assert_eq!(h.sleeps(0).in_ring, 0);
+    assert_eq!(h.sleeps(0).parked, parked_after_attach);
+
+    rhandle.close(ResidentClose::Drain);
+    assert_eq!(rhandle.wait(PATIENCE), Some(ResidentExit::Closed));
+    runtime.shutdown();
+}
+
+#[test]
+fn non_multiple_spin_waking_from_ring_or_aborted_sleep_polls_immediately() {
+    for spin in [1u32, 5u32] {
+        let disk = fast_disk();
+        let hold = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let watch_rx = Arc::new(Mutex::new(None));
+        let saw_fd = Arc::new(Mutex::new(None));
+        let dir = HeldWatchDir::wrap(
+            disk.dir("data"),
+            hold.clone(),
+            in_flight.clone(),
+            watch_rx.clone(),
+            saw_fd.clone(),
+        );
+        let runtime = Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|c| {
+                c.spin = spin;
+                c.max_sleep = LONG_SLEEP;
+                c.shutdown_grace = Duration::from_millis(200);
+            })
+            .storage(DirStorage::new(dir))
+            .start()
+            .unwrap();
+
+        let h = runtime.handle();
+        assert!(matches!(
+            h.command("a", Command::Deposit(1))
+                .wait_timeout(PATIENCE)
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
+
+        let port = runtime.lend_resident_port(0).unwrap();
+        let (mut resident, fix) = TestResident::new(port);
+        let expected_fd = resident.poller.fd();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        resident.record_next_mode = Some(recorded.clone());
+        *watch_rx.lock().unwrap() = Some(resident.poller.clone_rx());
+        let rhandle = runtime.attach_resident(0, Box::new(resident)).unwrap();
+        wait_for("watch_fd installed", || {
+            *saw_fd.lock().unwrap() == Some(expected_fd)
+        });
+
+        // Case A: waking from `engine.wait` (`IN_RING`) when `idle == spin`
+        // (neither 1 nor 5 is a multiple of 16) must pass `PollMode::Poll` on
+        // the immediately following `take_in`.
+        hold.store(true, Ordering::SeqCst);
+        let stuck = h.command("a", Command::Deposit(1));
+        wait_for("entered IN_RING", || h.sleeps(0).in_ring >= 1);
+        recorded.lock().unwrap().clear();
+        fix.record_next_armed.store(true, Ordering::SeqCst);
+        fix.waker.signal();
+        wait_for("post-ring take_in mode recorded", || {
+            !recorded.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            recorded.lock().unwrap()[0],
+            PollMode::Poll,
+            "spin={spin}: first take_in after engine.wait must Poll"
+        );
+        hold.store(false, Ordering::SeqCst);
+        fix.waker.signal();
+        assert!(matches!(
+            stuck.wait_timeout(PATIENCE).unwrap(),
+            Outcome::Accepted { .. }
+        ));
+
+        // Case B: an aborted sleep at `idle == spin` (`Resident::sleep` returns
+        // `false`) must also pass `PollMode::Poll` on the immediately following
+        // `take_in` rather than stalling at `SkipPoll`.
+        recorded.lock().unwrap().clear();
+        fix.abort_sleep_once.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            h.command("a", Command::Deposit(1))
+                .wait_timeout(PATIENCE)
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
+        wait_for("post-aborted-sleep take_in mode recorded", || {
+            !recorded.lock().unwrap().is_empty()
+        });
+        assert_eq!(
+            recorded.lock().unwrap()[0],
+            PollMode::Poll,
+            "spin={spin}: first take_in after aborted sleep must Poll"
+        );
+
+        rhandle.close(ResidentClose::Drain);
+        assert_eq!(rhandle.wait(PATIENCE), Some(ResidentExit::Closed));
+        runtime.shutdown();
+    }
+}
+
+#[test]
+fn re_lent_resident_port_filters_stale_answers_and_drops_orphaned_subscriptions() {
+    let disk = fast_disk();
+    let hold = Arc::new(AtomicBool::new(false));
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let watch_rx = Arc::new(Mutex::new(None));
+    let saw_fd = Arc::new(Mutex::new(None));
+    let dir = HeldWatchDir::wrap(
+        disk.dir("data"),
+        hold.clone(),
+        in_flight.clone(),
+        watch_rx.clone(),
+        saw_fd.clone(),
+    );
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| {
+            c.spin = 0;
+            c.max_sleep = LONG_SLEEP;
+            c.shutdown_grace = Duration::from_millis(200);
+        })
+        .storage(DirStorage::new(dir))
+        .start()
+        .unwrap();
+
+    let h = runtime.handle();
+    // Commit one command first so the active WAL segment is open.
+    assert!(matches!(
+        h.command("warmup", Command::Deposit(1))
+            .wait_timeout(PATIENCE)
+            .unwrap(),
+        Outcome::Accepted { .. }
+    ));
+
+    // Resident 1 (generation 0): opens a subscription on (conn=7, req=1, "acct")
+    // and starts a command on (conn=7, req=2, "acct", Deposit(10)) while the
+    // log write is held, then detaches and returns the port WITHOUT waiting for
+    // the answer or unsubscribing.
+    let port1 = runtime.lend_resident_port(0).unwrap();
+    let port_id = port1.id();
+    let (resident1, fix1) = TestResident::new(port1);
+    *watch_rx.lock().unwrap() = Some(resident1.poller.clone_rx());
+    let rhandle1 = runtime.attach_resident(0, Box::new(resident1)).unwrap();
+
+    fix1.queue_subscribe(7, 1, "acct");
+    rhandle1.wake();
+    wait_for("gen-0 subscription active", || {
+        fix1.answers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(req, out)| *req == 1 && matches!(out, Outcome::Subscribed { .. }))
+    });
+
+    hold.store(true, Ordering::SeqCst);
+    fix1.queue_command_on(7, 2, "acct", Command::Deposit(10));
+    rhandle1.wake();
+    wait_for("gen-0 command held in flight", || {
+        in_flight.load(Ordering::SeqCst)
+    });
+
+    rhandle1.close(ResidentClose::Drain);
+    fix1.waker.signal();
+    assert_eq!(rhandle1.wait(PATIENCE), Some(ResidentExit::Closed));
+    let port1 = fix1.returned_port.lock().unwrap().take().unwrap();
+    runtime.return_resident_port(port1).unwrap();
+
+    // Resident 2 (generation 1): re-lends the exact same port id, releases the
+    // held write so gen-0's answer (Balance(10)) and gen-0's push ("deposited 10")
+    // arrive on the port, then issues a new subscription and command under the
+    // EXACT SAME (conn=7, req=1) and (conn=7, req=2).
+    let port2 = runtime.lend_resident_port(0).unwrap();
+    assert_eq!(port2.id(), port_id, "must reuse same port id");
+    let (resident2, fix2) = TestResident::new(port2);
+    *watch_rx.lock().unwrap() = Some(resident2.poller.clone_rx());
+    let rhandle2 = runtime.attach_resident(0, Box::new(resident2)).unwrap();
+
+    hold.store(false, Ordering::SeqCst);
+    rhandle2.wake();
+    fix2.waker.signal();
+    wait_for("gen-0 held write committed", || {
+        !in_flight.load(Ordering::SeqCst)
+    });
+
+    fix2.queue_subscribe(7, 1, "acct");
+    fix2.queue_command_on(7, 2, "acct", Command::Deposit(5));
+    rhandle2.wake();
+    wait_for("gen-1 subscribe and command answered", || {
+        let answers = fix2.answers.lock().unwrap();
+        let has_sub = answers
+            .iter()
+            .any(|(req, out)| *req == 1 && matches!(out, Outcome::Subscribed { .. }));
+        let has_cmd = answers.iter().any(|(req, out)| {
+            *req == 2
+                && matches!(
+                    out,
+                    Outcome::Accepted {
+                        reply: Balance(15),
+                        ..
+                    }
+                )
+        });
+        has_sub && has_cmd
+    });
+
+    // Trigger one more publish on "acct" and verify gen-0's orphaned
+    // subscription was dropped while gen-1's subscription still delivers once.
+    assert!(matches!(
+        h.command("acct", Command::Deposit(1))
+            .wait_timeout(PATIENCE)
+            .unwrap(),
+        Outcome::Accepted {
+            reply: Balance(16),
+            ..
+        }
+    ));
+    wait_for(
+        "gen-1 received live push and gen-0 subscription was dropped",
+        || {
+            let has_push = fix2.answers.lock().unwrap().iter().any(|(req, out)| {
+                *req == 1
+                    && matches!(out, Outcome::Push { body, .. } if body.as_ref() == b"deposited 1")
+            });
+            let subs = h.stats_snapshot(0).map_or(0, |s| s.engine.subscriptions);
+            has_push && subs == 1
+        },
+    );
+
+    let seen = fix2.answers.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|(_, out)| matches!(
+            out,
+            Outcome::Accepted {
+                reply: Balance(10),
+                ..
+            }
+        )),
+        "stale gen-0 answer leaked to gen-1: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(
+            |(_, out)| matches!(out, Outcome::Push { body, .. } if body.as_ref() == b"deposited 10")
+        ),
+        "stale gen-0 subscription push leaked to gen-1: {seen:?}"
+    );
+    let deposit1_pushes = seen
+        .iter()
+        .filter(|(req, out)| {
+            *req == 1
+                && matches!(out, Outcome::Push { body, .. } if body.as_ref() == b"deposited 1")
+        })
+        .count();
+    assert_eq!(deposit1_pushes, 1, "expected exactly 1 live push: {seen:?}");
+
+    rhandle2.close(ResidentClose::Drain);
+    assert_eq!(rhandle2.wait(PATIENCE), Some(ResidentExit::Closed));
+    let port2 = fix2.returned_port.lock().unwrap().take().unwrap();
+    runtime.return_resident_port(port2).unwrap();
+    runtime.shutdown();
+}
+
+#[test]
+fn resident_port_sleep_with_unflushed_same_partition_send_does_not_self_wake() {
+    struct SelfWakeProbe {
+        port: Option<EdgePort<Ledger>>,
+        poller: PipePoller,
+        waker: Arc<PipeWaker>,
+        trigger: Arc<AtomicBool>,
+        checked: Arc<AtomicBool>,
+        self_woke: Arc<AtomicBool>,
+        answers: Arc<Mutex<Vec<Outcome<Ledger>>>>,
+        returned: Arc<Mutex<Option<EdgePort<Ledger>>>>,
+        done: bool,
+    }
+
+    impl Resident for SelfWakeProbe {
+        fn take_in(&mut self, mode: PollMode) -> bool {
+            if mode == PollMode::Poll {
+                let _ = self.poller.poll_nonblocking();
+            }
+            false
+        }
+        fn hand_out(&mut self) -> bool {
+            let mut worked = false;
+            if let Some(port) = self.port.as_mut() {
+                while let Some(ev) = port.poll() {
+                    if let EdgeEvent::Outcome { outcome, .. } = ev {
+                        self.answers.lock().unwrap().push(outcome);
+                        worked = true;
+                    }
+                }
+            }
+            worked
+        }
+        fn has_pending_work(&self) -> bool {
+            false
+        }
+        fn sleep(&mut self) -> bool {
+            let Some(port) = self.port.as_mut() else {
+                return true;
+            };
+            if self.trigger.swap(false, Ordering::SeqCst) {
+                // Queue a same-partition command WITHOUT flushing first, then
+                // call `port.sleep()` (which calls `port.flush()` while this
+                // partition has already published `IN_POLL`).
+                port.command(1, 55, Origin::key("a"), None, Command::Deposit(7))
+                    .unwrap();
+                let before = self.waker.wakes.load(Ordering::SeqCst);
+                let _ = port.sleep();
+                let after = self.waker.wakes.load(Ordering::SeqCst);
+                self.self_woke.store(after != before, Ordering::SeqCst);
+                self.checked.store(true, Ordering::SeqCst);
+                return true;
+            }
+            port.sleep()
+        }
+        fn wait(&mut self, timeout: Duration) {
+            let _ = self.poller.wait(timeout);
+        }
+        fn awake(&mut self) {
+            if let Some(port) = self.port.as_ref() {
+                port.awake();
+            }
+        }
+        fn poll_fd(&self) -> Option<RawFd> {
+            Some(self.poller.fd())
+        }
+        fn waker(&self) -> Arc<dyn ResidentWaker> {
+            self.waker.clone()
+        }
+        fn close(&mut self, _how: ResidentClose) {
+            *self.returned.lock().unwrap() = self.port.take();
+            self.done = true;
+        }
+        fn is_done(&self) -> bool {
+            self.done
+        }
+    }
+
+    let disk = fast_disk();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| {
+            c.spin = 0;
+            c.max_sleep = LONG_SLEEP;
+        })
+        .storage(DirStorage::new(disk.dir("data")))
+        .start()
+        .unwrap();
+
+    let port = runtime.lend_resident_port(0).unwrap();
+    let (poller, waker) = PipePoller::new();
+    let trigger = Arc::new(AtomicBool::new(false));
+    let checked = Arc::new(AtomicBool::new(false));
+    let self_woke = Arc::new(AtomicBool::new(false));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let returned = Arc::new(Mutex::new(None));
+    let probe = SelfWakeProbe {
+        port: Some(port),
+        poller,
+        waker,
+        trigger: trigger.clone(),
+        checked: checked.clone(),
+        self_woke: self_woke.clone(),
+        answers: answers.clone(),
+        returned: returned.clone(),
+        done: false,
+    };
+    let rhandle = runtime.attach_resident(0, Box::new(probe)).unwrap();
+    wait_for("probe entered initial IN_POLL", || {
+        runtime.handle().sleeps(0).in_poll >= 1
+    });
+
+    trigger.store(true, Ordering::SeqCst);
+    rhandle.wake();
+    wait_for("probe checked sleep() and command committed", || {
+        checked.load(Ordering::SeqCst) && answers.lock().unwrap().len() == 1
+    });
+    assert!(
+        !self_woke.load(Ordering::SeqCst),
+        "EdgePort::flush inside sleep() must not self-wake resident partition"
+    );
+    assert!(matches!(
+        answers.lock().unwrap()[0],
+        Outcome::Accepted {
+            reply: Balance(7),
+            ..
+        }
+    ));
+
+    rhandle.close(ResidentClose::Drain);
+    assert_eq!(rhandle.wait(PATIENCE), Some(ResidentExit::Closed));
+    let port = returned.lock().unwrap().take().unwrap();
+    let counts = port.path_counts();
+    assert_eq!(counts.partition_wakeups, 0, "{counts:?}");
+    assert_eq!(counts.request_handoffs, 0, "{counts:?}");
+    assert_eq!(counts.answer_handoffs, 0, "{counts:?}");
+    assert_eq!(counts.edge_wakeups, 0, "{counts:?}");
+    runtime.return_resident_port(port).unwrap();
     runtime.shutdown();
 }

@@ -132,6 +132,7 @@ pub(crate) fn deliver<A: App>(
         Token::Stream(tx) => tx.stream.offer_early(outcome()),
         Token::Edge {
             edge,
+            generation,
             conn,
             request,
         } => {
@@ -157,7 +158,7 @@ pub(crate) fn deliver<A: App>(
                     durable_through: pos.lsn,
                 },
             };
-            match port.early_item_released(event, Some(released)) {
+            match port.early_item_released_gen(*generation, event, Some(released)) {
                 Ok(()) => {
                     if !touched.contains(edge) {
                         touched.push(*edge);

@@ -53,10 +53,10 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     rx: mpsc::Receiver<Request<A>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
-    /// The edge request being decided (edge, conn, request, arrival stamp),
-    /// so that it still gets an answer and latency sample if the application
-    /// panics while deciding it.
-    current: Option<(u32, u64, u64, u64)>,
+    /// The edge request being decided (edge, generation, conn, request, arrival
+    /// stamp), so that it still gets an answer and latency sample if the
+    /// application panics while deciding it.
+    current: Option<(u32, u16, u64, u64, u64)>,
     /// How many requests the engine had taken when `current` was noted. If
     /// it has taken one more since, the answer to `current` is the engine's
     /// to give (DX11201).
@@ -219,7 +219,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let mut idle: u32 = 0;
         let mut panics = 0;
         let mut just_waited_in_poller = false;
-        let mut woke_from_ring = false;
+        let mut force_poll = false;
         while !shared.shutdown.load(Ordering::Relaxed) {
             if me.resident.has_command() {
                 self.sync_resident_slot(&mut idle);
@@ -230,7 +230,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 let poll_mode = if just_waited_in_poller {
                     PollMode::SkipPoll
                 } else if never_sleeps
-                    || woke_from_ring
+                    || force_poll
                     || idle == 0
                     || idle.is_multiple_of(IDLE_POLL_EVERY)
                 {
@@ -239,11 +239,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     PollMode::SkipPoll
                 };
                 just_waited_in_poller = false;
-                woke_from_ring = false;
+                force_poll = false;
                 self.resident_take_in(poll_mode)
             } else {
                 just_waited_in_poller = false;
-                woke_from_ring = false;
+                force_poll = false;
                 false
             };
 
@@ -325,13 +325,25 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     idle = 0;
                     continue;
                 };
-                let wait = match deadline {
-                    Some(at) => base_wait.min(at.saturating_duration_since(Instant::now())),
-                    None => base_wait,
+                // Only sleep in `IN_RING` (and wait past `FLIGHT_NAP`) when
+                // the log watches the resident's poller descriptor; otherwise
+                // sleep in the resident's poller (`IN_POLL`) so sockets and
+                // the waker always end the wait promptly.
+                let resident_in_ring = in_ring && ring_watches_fd;
+                let resident_base_wait = if at_rest || resident_in_ring || gathering {
+                    self.until_timer().min(shared.cfg.max_sleep)
+                } else {
+                    FLIGHT_NAP
                 };
-                let wait_in_ring =
-                    in_ring || (!at_rest && !gathering && !self.arriving && ring_watches_fd);
-                let how = if in_ring { IN_RING } else { IN_POLL };
+                let wait = match deadline {
+                    Some(at) => {
+                        resident_base_wait.min(at.saturating_duration_since(Instant::now()))
+                    }
+                    None => resident_base_wait,
+                };
+                let wait_in_ring = resident_in_ring
+                    || (!at_rest && !gathering && !self.arriving && ring_watches_fd);
+                let how = if resident_in_ring { IN_RING } else { IN_POLL };
                 me.sleeping.store(how, Ordering::SeqCst);
                 // Pairs with `PartShared::wake` and `EdgePort::flush`.
                 fence(Ordering::SeqCst);
@@ -348,13 +360,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                     if wait_in_ring {
-                        if in_ring {
+                        if resident_in_ring {
                             me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
                         } else {
                             me.sleeps.naps.fetch_add(1, Ordering::Relaxed);
                         }
                         self.engine.wait(wait);
-                        woke_from_ring = true;
+                        force_poll = true;
                     } else {
                         me.sleeps.in_poll.fetch_add(1, Ordering::Relaxed);
                         if !self.resident_wait(wait) {
@@ -364,6 +376,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         }
                         just_waited_in_poller = true;
                     }
+                } else {
+                    // Sleep was aborted (work arrived, shutdown, or zero wait):
+                    // poll on the next turn rather than stalling at a non-zero
+                    // `idle` that is not a multiple of `IDLE_POLL_EVERY`.
+                    force_poll = true;
                 }
                 me.sleeping.store(AWAKE, Ordering::SeqCst);
                 if !self.resident_awake() {
@@ -436,19 +453,39 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }));
             match setup {
                 Ok((waker, fd)) => {
-                    me.set_resident_waker(Some(waker.clone()));
-                    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
-                    self.engine.set_wake(Some(wake_cb));
-                    let ring_watches_fd = match fd {
-                        Some(fd) => self.engine.watch_fd(Some(fd)),
-                        None => false,
-                    };
-                    self.resident = Some(MountedResident {
-                        resident,
-                        done,
-                        ring_watches_fd,
-                    });
-                    *idle = 0;
+                    let wire = catch_unwind(AssertUnwindSafe(|| {
+                        me.set_resident_waker(Some(waker.clone()));
+                        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || waker.wake());
+                        self.engine.set_wake(Some(wake_cb));
+                        match fd {
+                            Some(fd) => self.engine.watch_fd(Some(fd)),
+                            None => false,
+                        }
+                    }));
+                    match wire {
+                        Ok(ring_watches_fd) => {
+                            self.resident = Some(MountedResident {
+                                resident,
+                                done,
+                                ring_watches_fd,
+                            });
+                            *idle = 0;
+                        }
+                        Err(payload) => {
+                            let why = panic_text(&*payload);
+                            guarded(|| {
+                                self.engine.watch_fd(None);
+                            });
+                            guarded(|| {
+                                self.engine.set_wake(None);
+                            });
+                            me.set_resident_waker(None);
+                            guarded(|| drop(resident));
+                            me.resident
+                                .finish_active(&done, ResidentExit::Panicked(why));
+                            return;
+                        }
+                    }
                 }
                 Err(payload) => {
                     let why = panic_text(&*payload);
@@ -462,6 +499,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         if let Some(how) = close
             && self.resident.is_some()
         {
+            *idle = 0;
             let res = catch_unwind(AssertUnwindSafe(|| {
                 if let Some(mounted) = self.resident.as_mut() {
                     mounted.resident.close(how);
@@ -612,6 +650,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         };
         guarded(|| {
             self.engine.watch_fd(None);
+        });
+        guarded(|| {
             self.engine.set_wake(None);
         });
         let shared = self.shared.clone();
@@ -992,11 +1032,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     fn mark(&mut self, stamped: &Stamped<A>) {
         if let Token::Edge {
             edge,
+            generation,
             conn,
             request,
         } = stamped.token
         {
-            self.current = Some((edge, conn, request, stamped.arrived));
+            self.current = Some((edge, generation, conn, request, stamped.arrived));
             self.taken = self.engine.taken();
         }
     }
@@ -1045,6 +1086,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             },
             Token::Edge {
                 edge,
+                generation,
                 conn,
                 request,
             } => {
@@ -1057,6 +1099,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         self.engine.drop_subscription(
                             &Stamped::plain(Token::Edge {
                                 edge,
+                                generation,
                                 conn,
                                 request,
                             }),
@@ -1068,6 +1111,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 if outcome.is_answer() {
                     if port.answer_released_from(
                         Some(self.id),
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -1081,7 +1125,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             .fetch_add(1, Ordering::Relaxed);
                     }
                 } else if matches!(outcome, Outcome::Push { .. }) {
-                    if let Err(event) = port.item_released(
+                    if let Err(event) = port.item_released_gen(
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -1104,13 +1149,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         self.engine.cut_subscription(
                             &Stamped::plain(Token::Edge {
                                 edge,
+                                generation,
                                 conn,
                                 request,
                             }),
                             &key,
                         );
                         self.publish();
-                        port.spill_released(
+                        port.spill_released_gen(
+                            generation,
                             EdgeEvent::Outcome {
                                 conn,
                                 request,
@@ -1120,7 +1167,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         );
                     }
                 } else {
-                    port.notice_released(
+                    port.notice_released_gen(
+                        generation,
                         EdgeEvent::Outcome {
                             conn,
                             request,
@@ -1169,7 +1217,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // What the application left behind cannot be trusted. Nothing more
         // is decided on it; the log has what was durable.
         self.engine.halt(reason.clone());
-        if let Some((edge, conn, request, arrived)) = lost {
+        if let Some((edge, generation, conn, request, arrived)) = lost {
             // No longer in hand from here on: whatever becomes of this
             // answer, nobody gives the request another (DX11220).
             self.current = None;
@@ -1179,6 +1227,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 Stamped {
                     token: Token::Edge {
                         edge,
+                        generation,
                         conn,
                         request,
                     },
@@ -1231,13 +1280,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             .take()
             .filter(|_| self.engine.taken() == self.taken);
         let mut release_now = None;
-        if let Some((edge, conn, request, arrived)) = lost {
+        if let Some((edge, generation, conn, request, arrived)) = lost {
             let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
             guarded(|| {
                 self.deliver(
                     Stamped {
                         token: Token::Edge {
                             edge,
+                            generation,
                             conn,
                             request,
                         },

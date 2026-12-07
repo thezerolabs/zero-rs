@@ -302,7 +302,7 @@ pub struct EdgeRelease {
     pub release: Release,
 }
 
-type Queued<A> = (EdgeEvent<A>, Option<EdgeRelease>);
+type Queued<A> = (EdgeEvent<A>, Option<EdgeRelease>, u16);
 
 /// The part of a port that other threads write to.
 pub(crate) struct EdgeShared<A: App> {
@@ -327,27 +327,47 @@ pub(crate) struct EdgeShared<A: App> {
 }
 
 impl<A: App> EdgeShared<A> {
-    /// Queues an answer with no release metadata, counted as a cross-thread
-    /// hand-off.
+    /// Queues an answer with no release metadata (generation 0), counted as a
+    /// cross-thread hand-off.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn answer(&self, event: EdgeEvent<A>) {
-        self.answer_released(event, None);
+        self.answer_gen(0, event);
     }
 
-    /// Queues an answer with optional release metadata, counted as a
-    /// cross-thread hand-off. There is always room; if there is not, something
-    /// is wrong with the accounting, and the answer goes to the side list
-    /// rather than being lost.
+    /// Queues an answer tagged with `generation` and no release metadata,
+    /// counted as a cross-thread hand-off.
+    pub(crate) fn answer_gen(&self, generation: u16, event: EdgeEvent<A>) {
+        self.answer_released_gen(generation, event, None);
+    }
+
+    /// Queues an answer with optional release metadata (generation 0), counted
+    /// as a cross-thread hand-off.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn answer_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
-        let _ = self.answer_released_from(None, event, released);
+        self.answer_released_gen(0, event, released);
+    }
+
+    /// Queues an answer tagged with `generation` and optional release metadata,
+    /// counted as a cross-thread hand-off. There is always room; if there is
+    /// not, something is wrong with the accounting, and the answer goes to the
+    /// side list rather than being lost.
+    pub(crate) fn answer_released_gen(
+        &self,
+        generation: u16,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) {
+        let _ = self.answer_released_from(None, generation, event, released);
     }
 
     /// Queues an answer from partition `from` (or `None` for another thread
-    /// such as a blob worker), counting an answer hand-off only when `from`
-    /// differs from this port's resident owner. Returns whether a cross-thread
-    /// hand-off was counted.
+    /// such as a blob worker) tagged with `generation`, counting an answer
+    /// hand-off only when `from` differs from this port's resident owner.
+    /// Returns whether a cross-thread hand-off was counted.
     pub(crate) fn answer_released_from(
         &self,
         from: Option<PartitionId>,
+        generation: u16,
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
     ) -> bool {
@@ -360,26 +380,53 @@ impl<A: App> EdgeShared<A> {
                 .answer_handoffs
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if let Err(item) = self.tx.push((event, released)) {
+        if let Err(item) = self.tx.push((event, released, generation)) {
             self.spill_queued(item);
         }
         cross_thread
     }
 
-    /// Queues a notice that a subscription is over, with release metadata.
-    /// An overcount from `Sender::len` spills the notice to the side list
-    /// without losing it.
+    /// Queues a notice that a subscription is over (generation 0), with
+    /// release metadata.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn notice_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
+        self.notice_released_gen(0, event, released);
+    }
+
+    /// Queues a notice that a subscription is over, tagged with `generation`
+    /// and release metadata. An overcount from `Sender::len` spills the notice
+    /// to the side list without losing it.
+    pub(crate) fn notice_released_gen(
+        &self,
+        generation: u16,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) {
         if self.tx.len() >= self.item_limit {
-            return self.spill_queued((event, released));
+            return self.spill_queued((event, released, generation));
         }
-        if let Err(item) = self.tx.push((event, released)) {
+        if let Err(item) = self.tx.push((event, released, generation)) {
             self.spill_queued(item);
         }
     }
 
-    /// Queues an item for a subscriber with release metadata, or hands it back
-    /// if the edge is not keeping up.
+    /// Queues an item for a subscriber (generation 0) with release metadata,
+    /// or hands it back if the edge is not keeping up.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
+    )]
+    pub(crate) fn item_released(
+        &self,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) -> Result<(), EdgeEvent<A>> {
+        self.item_released_gen(0, event, released)
+    }
+
+    /// Queues an item for a subscriber tagged with `generation` and release
+    /// metadata, or hands it back if the edge is not keeping up.
     ///
     /// Handing an item back ends the live subscription with `Lagged`. Because
     /// `Sender::len` can overcount by pops completed while this thread was
@@ -391,8 +438,9 @@ impl<A: App> EdgeShared<A> {
         clippy::result_large_err,
         reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
     )]
-    pub(crate) fn item_released(
+    pub(crate) fn item_released_gen(
         &self,
+        generation: u16,
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
     ) -> Result<(), EdgeEvent<A>> {
@@ -403,15 +451,14 @@ impl<A: App> EdgeShared<A> {
                 return Err(event);
             }
         }
-        self.tx.push((event, released)).map_err(|(event, _)| event)
+        self.tx
+            .push((event, released, generation))
+            .map_err(|(event, _, _)| event)
     }
 
-    /// Queues an item a subscription catches up on, with release metadata, or
-    /// hands it back to be offered again later. It takes no more than half the
-    /// room items have, so that live items still find room, and it waits while
-    /// anything is on the side list: what is there was queued before it and
-    /// has to come out first (D274). An overcount from `Sender::len` only
-    /// defers the item to the next catch-up round.
+    /// Queues an item a subscription catches up on (generation 0), with
+    /// release metadata, or hands it back to be offered again later.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(
         clippy::result_large_err,
         reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
@@ -421,19 +468,46 @@ impl<A: App> EdgeShared<A> {
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
     ) -> Result<(), EdgeEvent<A>> {
+        self.early_item_released_gen(0, event, released)
+    }
+
+    /// Queues an item a subscription catches up on, tagged with `generation`
+    /// and release metadata, or hands it back to be offered again later. It
+    /// takes no more than half the room items have, so that live items still
+    /// find room, and it waits while anything is on the side list: what is
+    /// there was queued before it and has to come out first (D274). An
+    /// overcount from `Sender::len` only defers the item to the next catch-up
+    /// round.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
+    )]
+    pub(crate) fn early_item_released_gen(
+        &self,
+        generation: u16,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) -> Result<(), EdgeEvent<A>> {
         if self.has_spilled.load(Ordering::SeqCst) || self.tx.len() >= (self.item_limit / 2).max(1)
         {
             return Err(event);
         }
-        self.tx.push((event, released)).map_err(|(event, _)| event)
+        self.tx
+            .push((event, released, generation))
+            .map_err(|(event, _, _)| event)
     }
 
-    pub(crate) fn spill(&self, event: EdgeEvent<A>) {
-        self.spill_queued((event, None));
+    pub(crate) fn spill_gen(&self, generation: u16, event: EdgeEvent<A>) {
+        self.spill_queued((event, None, generation));
     }
 
-    pub(crate) fn spill_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
-        self.spill_queued((event, released));
+    pub(crate) fn spill_released_gen(
+        &self,
+        generation: u16,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) {
+        self.spill_queued((event, released, generation));
     }
 
     fn spill_queued(&self, item: Queued<A>) {
@@ -564,7 +638,7 @@ pub struct EdgePort<A: App> {
     /// request with the same ids, such as an unsubscribe, which leaves the
     /// subscription as it was. Request ids are the client's choice, so the
     /// map hashes them with a random key.
-    subscribed: HashMap<(u64, u64), (SmallBytes, bool)>,
+    subscribed: HashMap<(u16, u64, u64), (SmallBytes, bool)>,
     /// The partitions sent to since the port was last flushed, each once.
     touched: Vec<PartitionId>,
     /// Whether each partition is in `touched`.
@@ -574,6 +648,11 @@ pub struct EdgePort<A: App> {
     /// What `prefetch` names for a command, for the hints sent ahead of it
     /// to a partition whose application has tables.
     hints: ReadSet,
+    /// Lending generation of this port (`0` for an ordinary edge port,
+    /// incremented on each clean return via `prepare_for_pool` so stale
+    /// answers and subscription pushes from an earlier resident never reach a
+    /// subsequent resident reusing this port id).
+    generation: u16,
     /// When this port is lent to a partition resident, the partition whose
     /// thread owns this port (`None` for an ordinary edge port).
     resident_partition: Option<PartitionId>,
@@ -658,6 +737,7 @@ impl<A: App> EdgePort<A> {
                 in_touched: vec![false; parts].into_boxed_slice(),
                 places,
                 hints: ReadSet::new(),
+                generation: 0,
                 resident_partition,
                 in_pool: false,
             },
@@ -686,11 +766,25 @@ impl<A: App> EdgePort<A> {
         Arc::ptr_eq(&self.shared, shared)
     }
 
-    pub(crate) fn prepare_for_pool(&mut self) {
-        self.flush();
+    /// Advances the lending generation, drains any already-queued events from
+    /// the retiring resident (queueing `Request::Drop` for any stale
+    /// subscription pushes), flushes all partitions, and parks the port in the
+    /// reusable pool. Returns `false` if the generation space is exhausted and
+    /// the port must be retired rather than wrapped.
+    pub(crate) fn prepare_for_pool(&mut self) -> bool {
+        let Some(next) = self.generation.checked_add(1) else {
+            return false;
+        };
+        self.generation = next;
+        while self.next_event().is_some() {}
+        if self.held_count > 0 {
+            self.send_all_held();
+        }
+        self.flush_inner(true);
         self.awake();
         self.in_pool = true;
         self.shared.port_gone();
+        true
     }
 
     pub(crate) fn resume_from_pool(&mut self) {
@@ -820,6 +914,7 @@ impl<A: App> EdgePort<A> {
     fn token(&self, conn: u64, request: u64) -> Token<A> {
         Token::Edge {
             edge: self.id,
+            generation: self.generation,
             conn,
             request,
         }
@@ -917,7 +1012,23 @@ impl<A: App> EdgePort<A> {
     /// the end of each turn of its loop, so that requests do not wait while
     /// it works on, and before it waits for anything but its port (D265).
     pub fn flush(&mut self) {
+        self.flush_inner(false);
+    }
+
+    fn flush_inner(&mut self, wake_self: bool) {
         if self.touched.is_empty() {
+            return;
+        }
+        // A resident runs on its own partition's thread, so flushing sends to
+        // its own partition never needs a fence or wake-up (and must not
+        // self-wake when `EdgePort::sleep` runs after `IN_POLL` is published).
+        if !wake_self
+            && let [partition] = self.touched.as_slice()
+            && self.resident_partition == Some(*partition)
+        {
+            let partition = *partition;
+            self.touched.clear();
+            self.in_touched[partition as usize] = false;
             return;
         }
         // Pairs with the fence a partition makes between saying that it
@@ -926,6 +1037,9 @@ impl<A: App> EdgePort<A> {
         fence(Ordering::SeqCst);
         for partition in self.touched.drain(..) {
             self.in_touched[partition as usize] = false;
+            if !wake_self && self.resident_partition == Some(partition) {
+                continue;
+            }
             if self.shared.parts[partition as usize].wake_if_sleeping() {
                 self.me
                     .path_counts
@@ -1175,7 +1289,8 @@ impl<A: App> EdgePort<A> {
         };
         self.send((conn, request), partition, slot, waiting, message)?;
         if slot != NO_TENANT {
-            self.subscribed.insert((conn, request), (tenant, false));
+            self.subscribed
+                .insert((self.generation, conn, request), (tenant, false));
         }
         Ok(())
     }
@@ -1288,13 +1403,28 @@ impl<A: App> EdgePort<A> {
         request: u64,
         key: impl Into<SmallBytes>,
     ) -> bool {
+        self.drop_subscription_gen(self.generation, conn, request, key)
+    }
+
+    fn drop_subscription_gen(
+        &mut self,
+        generation: u16,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+    ) -> bool {
         let tenant = if self.subscribed.is_empty() {
             SmallBytes::new()
         } else {
-            let made = self.subscribed.remove(&(conn, request));
+            let made = self.subscribed.remove(&(generation, conn, request));
             made.map(|(tenant, _)| tenant).unwrap_or_default()
         };
-        let to = self.token(conn, request);
+        let to = Token::Edge {
+            edge: self.id,
+            generation,
+            conn,
+            request,
+        };
         let key = key.into();
         let partition = self.shared.partition_of(&key);
         let ports = self.ports();
@@ -1423,15 +1553,24 @@ impl<A: App> EdgePort<A> {
                     }
                     self.unhold(partition, slot);
                     if let Request::Unsubscribe {
-                        to: Token::Edge { conn, request, .. },
+                        to:
+                            Token::Edge {
+                                generation,
+                                conn,
+                                request,
+                                ..
+                            },
                         ..
                     } = request
                     {
-                        self.me.spill(EdgeEvent::Outcome {
-                            conn,
-                            request,
-                            outcome: Outcome::Refused(refusal),
-                        });
+                        self.me.spill_gen(
+                            generation,
+                            EdgeEvent::Outcome {
+                                conn,
+                                request,
+                                outcome: Outcome::Refused(refusal),
+                            },
+                        );
                     }
                 }
             }
@@ -1496,6 +1635,7 @@ impl<A: App> EdgePort<A> {
         let place = self.blob_place(&tenant, data.len())?;
         let to = StoreTo::Edge {
             edge: self.id,
+            generation: self.generation,
             conn,
             request,
         };
@@ -1528,6 +1668,7 @@ impl<A: App> EdgePort<A> {
         let place = self.blob_place(&tenant, 0)?;
         let to = LoadTo::Edge {
             edge: self.id,
+            generation: self.generation,
             conn,
             request,
         };
@@ -1646,47 +1787,65 @@ impl<A: App> EdgePort<A> {
         item
     }
 
-    fn next_event(&mut self) -> Option<Queued<A>> {
-        let (event, released) = match self.rx.pop() {
-            Some(item) => item,
-            None => {
-                if !self.me.has_spilled.load(Ordering::SeqCst) {
-                    return None;
+    fn next_event(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
+        loop {
+            let (event, released, generation) = match self.rx.pop() {
+                Some(item) => item,
+                None => {
+                    if !self.me.has_spilled.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                    let mut spilled = self
+                        .me
+                        .spilled
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let item = spilled.pop_front();
+                    if spilled.is_empty() {
+                        self.me.has_spilled.store(false, Ordering::SeqCst);
+                    }
+                    item?
                 }
-                let mut spilled = self
-                    .me
-                    .spilled
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let item = spilled.pop_front();
-                if spilled.is_empty() {
-                    self.me.has_spilled.store(false, Ordering::SeqCst);
-                }
-                item?
+            };
+            if event.is_answer() {
+                self.outstanding = self.outstanding.saturating_sub(1);
+                let blob = !matches!(event, EdgeEvent::Outcome { .. });
+                self.places.answered(event.target(), blob);
             }
-        };
-        if event.is_answer() {
-            self.outstanding = self.outstanding.saturating_sub(1);
-            let blob = !matches!(event, EdgeEvent::Outcome { .. });
-            self.places.answered(event.target(), blob);
+            // A subscription made under a tenant forgets it once it has ended.
+            if !self.subscribed.is_empty()
+                && let EdgeEvent::Outcome {
+                    conn,
+                    request,
+                    outcome,
+                } = &event
+            {
+                self.subscription_answered((generation, *conn, *request), outcome);
+            }
+            if generation != self.generation {
+                // Stale event from an earlier lending of this reusable resident
+                // port: drop it after updating port accounting, and send a
+                // targeted `Request::Drop` for any stale subscription push so
+                // orphaned subscriptions from the retiring resident are cleaned
+                // up without affecting the current generation.
+                if let EdgeEvent::Outcome {
+                    conn,
+                    request,
+                    outcome: Outcome::Push { key, .. },
+                } = event
+                {
+                    let _ = self.drop_subscription_gen(generation, conn, request, key);
+                }
+                continue;
+            }
+            return Some((event, released));
         }
-        // A subscription made under a tenant forgets it once it has ended.
-        if !self.subscribed.is_empty()
-            && let EdgeEvent::Outcome {
-                conn,
-                request,
-                outcome,
-            } = &event
-        {
-            self.subscription_answered((*conn, *request), outcome);
-        }
-        Some((event, released))
     }
 
     /// Notes what `outcome` says of the subscription made under a tenant
     /// with the ids `ids`, if there is one: that the partition has taken
     /// it, or that it has ended (see the port's `subscribed`).
-    fn subscription_answered(&mut self, ids: (u64, u64), outcome: &Outcome<A>) {
+    fn subscription_answered(&mut self, ids: (u16, u64, u64), outcome: &Outcome<A>) {
         match outcome {
             Outcome::Subscribed { .. } => {
                 if let Some((_, taken)) = self.subscribed.get_mut(&ids) {
@@ -1737,7 +1896,7 @@ impl<A: App> Drop for EdgePort<A> {
             return;
         }
         // What was sent last is carried out, though nobody takes the answer.
-        self.flush();
+        self.flush_inner(true);
         self.me.closed.store(true, Ordering::SeqCst);
         self.shared.port_gone();
         if let Some(partition) = self.resident_partition {
@@ -3760,7 +3919,7 @@ mod tests {
         let a = SmallBytes::from("a");
         port.subscribe_for(1, 7, "a", "k", None).unwrap();
         assert_eq!(drain(&mut port), 1);
-        assert_eq!(port.subscribed.get(&(1, 7)), Some(&(a.clone(), true)));
+        assert_eq!(port.subscribed.get(&(0, 1, 7)), Some(&(a.clone(), true)));
         // A refusal for the same ids once the partition has taken the
         // subscription is of another request, and leaves it.
         let refused = |conn, request| EdgeEvent::Outcome {
@@ -3770,12 +3929,12 @@ mod tests {
         };
         port.me.answer(refused(1, 7));
         assert!(port.poll().is_some_and(|event| event.target() == (1, 7)));
-        assert!(port.subscribed.contains_key(&(1, 7)));
+        assert!(port.subscribed.contains_key(&(0, 1, 7)));
         // One before is the subscribe's own, and ends it.
-        port.subscribed.insert((1, 8), (a.clone(), false));
+        port.subscribed.insert((0, 1, 8), (a.clone(), false));
         port.me.answer(refused(1, 8));
         assert!(port.poll().is_some_and(|event| event.target() == (1, 8)));
-        assert!(!port.subscribed.contains_key(&(1, 8)));
+        assert!(!port.subscribed.contains_key(&(0, 1, 8)));
         // The answer to its unsubscribe ends the one taken.
         port.unsubscribe_for(1, 7, "a", "k").unwrap();
         assert_eq!(drain(&mut port), 1);

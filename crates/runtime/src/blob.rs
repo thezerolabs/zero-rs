@@ -73,12 +73,22 @@ use loom::sync::{Mutex as TenantLock, MutexGuard as TenantGuard};
 
 pub(crate) enum StoreTo {
     Slot(SlotTx<Result<BlobRef, Refusal>>),
-    Edge { edge: u32, conn: u64, request: u64 },
+    Edge {
+        edge: u32,
+        generation: u16,
+        conn: u64,
+        request: u64,
+    },
 }
 
 pub(crate) enum LoadTo {
     Slot(SlotTx<Result<Bytes, Refusal>>),
-    Edge { edge: u32, conn: u64, request: u64 },
+    Edge {
+        edge: u32,
+        generation: u16,
+        conn: u64,
+        request: u64,
+    },
 }
 
 /// A job for the workers. The tenant is the one the gateway's checks gave
@@ -1213,15 +1223,19 @@ fn answer_store<A: App>(shared: &Shared<A>, to: StoreTo, result: Result<BlobRef,
         StoreTo::Slot(slot) => slot.fill(result),
         StoreTo::Edge {
             edge,
+            generation,
             conn,
             request,
         } => {
             if let Some(port) = shared.edge(edge) {
-                port.answer(EdgeEvent::BlobStored {
-                    conn,
-                    request,
-                    result,
-                });
+                port.answer_gen(
+                    generation,
+                    EdgeEvent::BlobStored {
+                        conn,
+                        request,
+                        result,
+                    },
+                );
                 port.wake();
             }
         }
@@ -1239,16 +1253,20 @@ fn answer_load<A: App>(
         LoadTo::Slot(slot) => slot.fill(result),
         LoadTo::Edge {
             edge,
+            generation,
             conn,
             request,
         } => {
             if let Some(port) = shared.edge(edge) {
                 let result = result.map(|data| (blob, data));
-                port.answer(EdgeEvent::Blob {
-                    conn,
-                    request,
-                    result,
-                });
+                port.answer_gen(
+                    generation,
+                    EdgeEvent::Blob {
+                        conn,
+                        request,
+                        result,
+                    },
+                );
                 port.wake();
             }
         }
@@ -2100,6 +2118,7 @@ mod tests {
         BlobJob::Store {
             to: StoreTo::Edge {
                 edge: 0,
+                generation: 0,
                 conn: 1,
                 request: 1,
             },
@@ -2359,6 +2378,7 @@ mod model {
         BlobJob::Store {
             to: StoreTo::Edge {
                 edge: 0,
+                generation: 0,
                 conn: 1,
                 request: 1,
             },

@@ -235,6 +235,8 @@ const CALLS: &[(&str, &str)] = &[
     ("reader", "error"),
     ("set_time", "nothing"),
     ("wait", "nothing"),
+    ("watch_fd", "nothing"),
+    ("set_wake", "nothing"),
     ("stop_gathering", "nothing"),
     ("drop_subscription", "nothing"),
     ("cut_subscription", "nothing"),
@@ -360,6 +362,10 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     );
     assert!(e.current_run().is_none());
     e.wait(Duration::ZERO);
+    assert!(!e.watch_fd(None));
+    assert!(!e.watch_fd(Some(0)));
+    e.set_wake(None);
+    e.set_wake(Some(Arc::new(|| {})));
     e.stop_gathering();
     assert!(!e.drop_subscription(&13, b"a"));
     assert!(!e.cut_subscription(&13, b"a"));

@@ -1806,13 +1806,26 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Installs (or clears, with `None`) a Unix file descriptor that
     /// [`Engine::wait`] watches alongside any append in flight, returning
     /// whether the underlying log will watch it ([`Log::watch_fd`]).
+    ///
+    /// Clearing with `None` always forwards to the log so a stopped engine can
+    /// still disarm a watched descriptor; installing `Some` on a stopped
+    /// engine does nothing and returns `false`.
     pub fn watch_fd(&mut self, fd: Option<i32>) -> bool {
+        if fd.is_some() && self.is_stopped() {
+            return false;
+        }
         self.log.watch_fd(fd)
     }
 
     /// Installs (or clears, with `None`) a wake callback invoked by any helper
     /// thread completing appends for this engine's log ([`Log::set_wake`]).
+    ///
+    /// Clearing with `None` always forwards to the log; installing `Some` on a
+    /// stopped engine does nothing.
     pub fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if wake.is_some() && self.is_stopped() {
+            return;
+        }
         self.log.set_wake(wake);
     }
 
