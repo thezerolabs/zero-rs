@@ -879,7 +879,10 @@ fn unregistered_learner_pulls_commit_and_its_view_follows() {
         .start()
         .unwrap();
 
-    let view = n3_with_view.view("accounts").expect("accounts view");
+    let view = n3_with_view
+        .handle()
+        .view("accounts")
+        .expect("accounts view");
     wait_for(
         "unregistered learner view to catch up initial commits",
         || {
