@@ -1096,18 +1096,20 @@ fn waits(e: &io::Error) -> bool {
     )
 }
 
-/// A TLS connection over a blocking TCP socket whose reads time out often.
+/// A TLS connection over a blocking TCP socket whose reads and writes time
+/// out often.
 ///
-/// What it reads and writes goes through the socket at once: a write
-/// returns once its records are with the socket, so a link counts a message
-/// as sent only then. Records that do not decrypt, or an alert from the
-/// peer, are an error of kind [`io::ErrorKind::InvalidData`].
+/// Each read calls the socket at most once and returns
+/// [`io::ErrorKind::WouldBlock`] if no plaintext byte became whole; each
+/// write or flush calls the socket at most once and returns
+/// [`io::ErrorKind::WouldBlock`] when buffered ciphertext remains, so the
+/// caller's bounded loop sees a stop or a deadline promptly even against a
+/// trickling or non-reading peer. Records that do not decrypt, or an alert
+/// from the peer, are an error of kind [`io::ErrorKind::InvalidData`].
 ///
 /// While it is set up, its socket is read and written through [`Setup`], so
-/// that the setup ends within a read's timeout of the moment `give_up` says
-/// to stop, however the peer spaces its bytes, or within a write's timeout
-/// if a write is under way, which only a peer that does not read can make
-/// it wait for.
+/// that the setup ends within a poll timeout of the moment `give_up` says
+/// to stop, however the peer spaces its bytes or stalls reading.
 struct TlsStream {
     tls: rustls::Connection,
     tcp: TcpStream,
@@ -1215,7 +1217,7 @@ impl TlsStream {
                 Err(e) => return Err(e),
             }
         }
-        write_out(&mut self.tls, &mut io)
+        write_all_setup(&mut self.tls, &mut io)
     }
 
     /// The node the peer's certificate names, once the peer has agreed to
@@ -1238,7 +1240,7 @@ impl TlsStream {
             tcp: &mut self.tcp,
             give_up,
         };
-        write_out(&mut self.tls, &mut io)?;
+        write_all_setup(&mut self.tls, &mut io)?;
         io.flush()
     }
 
@@ -1268,13 +1270,27 @@ impl TlsStream {
     }
 }
 
-/// Writes to `io` all the records `tls` has to send.
-fn write_out(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()> {
+/// Writes to `io` at most one batch of records `tls` has queued, returning
+/// immediately when nothing is waiting.
+fn write_once(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()> {
+    if !tls.wants_write() {
+        return Ok(());
+    }
+    match tls.write_tls(io) {
+        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes to `io` all the records `tls` has queued during setup, waiting out
+/// short write timeouts until `io` says to give up.
+fn write_all_setup(tls: &mut rustls::Connection, io: &mut Setup<'_>) -> io::Result<()> {
     while tls.wants_write() {
-        match tls.write_tls(io) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+        io.in_time()?;
+        match write_once(tls, io) {
+            Ok(()) => {}
+            Err(e) if waits(&e) => {}
             Err(e) => return Err(e),
         }
     }
@@ -1282,18 +1298,24 @@ fn write_out(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()>
 }
 
 /// Reads into `buf` what the peer sent over `tls`, taking records from
-/// `io` when none are waiting. It reads `io` at most once: if that makes no
-/// bytes whole, it says so as a read that timed out does, with
-/// [`io::ErrorKind::WouldBlock`], so that its caller looks at its deadline
-/// and at a stop of the links between reads of the socket. Otherwise a
-/// peer that sent a record of up to 16 KiB a byte at a time, each in time
-/// for the next read, would keep its caller in one read for as long as the
-/// record took to come, past the two seconds a hello may take.
+/// `io` when none are waiting. It reads `io` at most once and writes `io` at
+/// most once: if that makes no bytes whole or buffered ciphertext remains to
+/// send, it says so as a timeout does, with [`io::ErrorKind::WouldBlock`], so
+/// that its caller looks at its deadline and at a stop of the links between
+/// socket calls. Otherwise a peer that sent a record of up to 16 KiB a byte
+/// at a time, or stopped reading during a key update, would keep its caller
+/// stuck past a deadline or a stop.
 fn read_through<S: Read + Write>(
     tls: &mut rustls::Connection,
     io: &mut S,
     buf: &mut [u8],
 ) -> io::Result<usize> {
+    if !tls.is_handshaking() && tls.wants_write() {
+        write_once(tls, io)?;
+        if tls.wants_write() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
     let mut read = false;
     loop {
         match tls.reader().read(buf) {
@@ -1310,12 +1332,50 @@ fn read_through<S: Read + Write>(
         tls.read_tls(io)?;
         if let Err(e) = tls.process_new_packets() {
             // Tell the peer why, if the socket takes it.
-            let _ = write_out(tls, io);
+            let _ = write_once(tls, io);
             return Err(tls_error(e));
         }
         // Answer what the records asked for, such as new keys.
-        write_out(tls, io)?;
+        write_once(tls, io)?;
     }
+}
+
+/// Feeds `buf` into `tls` once any previously buffered ciphertext has been
+/// drained, issuing at most one socket write per call. Once `tls.writer()`
+/// accepts `n` bytes, a waiting error on the subsequent socket write still
+/// returns `Ok(n)` so the caller never re-submits those plaintext bytes; the
+/// caller's next write or [`flush_through`] drains the queued ciphertext.
+fn write_through(
+    tls: &mut rustls::Connection,
+    io: &mut dyn Write,
+    buf: &[u8],
+) -> io::Result<usize> {
+    if tls.wants_write() {
+        write_once(tls, io)?;
+        if tls.wants_write() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
+    let n = tls.writer().write(buf)?;
+    match write_once(tls, io) {
+        Ok(()) => Ok(n),
+        Err(e) if waits(&e) => Ok(n),
+        Err(e) => Err(e),
+    }
+}
+
+/// Drains queued TLS ciphertext with at most one socket write, returning
+/// [`io::ErrorKind::WouldBlock`] if more ciphertext remains so the caller can
+/// check stop and deadline flags before retrying.
+fn flush_through(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()> {
+    tls.writer().flush()?;
+    if tls.wants_write() {
+        write_once(tls, io)?;
+        if tls.wants_write() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
+    io.flush()
 }
 
 impl Read for TlsStream {
@@ -1326,15 +1386,11 @@ impl Read for TlsStream {
 
 impl Write for TlsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.tls.writer().write(buf)?;
-        write_out(&mut self.tls, &mut self.tcp)?;
-        Ok(n)
+        write_through(&mut self.tls, &mut self.tcp, buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.tls.writer().flush()?;
-        write_out(&mut self.tls, &mut self.tcp)?;
-        self.tcp.flush()
+        flush_through(&mut self.tls, &mut self.tcp)
     }
 }
 
@@ -1581,5 +1637,129 @@ mod tests {
             "a".repeat(60) + "." + &"b".repeat(60) + "." + &"c".repeat(60) + "." + &"d".repeat(60)
         );
         assert!(cluster_suffix(0, &too_long).is_err());
+    }
+
+    #[test]
+    fn write_through_and_flush_through_write_socket_at_most_once_per_call() {
+        let (ca, [id0, id1], _crl) = group();
+        let tls0 = PeerTls::new(0, &NAMES, ca.clone(), id0).unwrap();
+        let tls1 = PeerTls::new(1, &NAMES, ca, id1).unwrap();
+        let name1 = ServerName::try_from(NAMES[1]).unwrap().to_owned();
+        let mut client = rustls::Connection::Client(
+            rustls::ClientConnection::new(tls0.now.current().client.clone(), name1).unwrap(),
+        );
+        let mut server = rustls::Connection::Server(
+            rustls::ServerConnection::new(tls1.now.current().server.clone()).unwrap(),
+        );
+
+        let transfer = |from: &mut rustls::Connection, to: &mut rustls::Connection| {
+            let mut wire = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut wire).unwrap();
+            }
+            let mut slice = wire.as_slice();
+            while !slice.is_empty() {
+                let n = to.read_tls(&mut slice).unwrap();
+                if n == 0 {
+                    break;
+                }
+            }
+            to.process_new_packets().unwrap();
+        };
+        while client.is_handshaking() || server.is_handshaking() {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+        }
+        transfer(&mut client, &mut server);
+        transfer(&mut server, &mut client);
+
+        struct SlowSink {
+            bytes: Vec<u8>,
+            calls: usize,
+            block_next: bool,
+        }
+        impl Write for SlowSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.block_next {
+                    self.block_next = false;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.block_next = true;
+                let take = buf.len().min(17);
+                self.bytes.extend_from_slice(&buf[..take]);
+                Ok(take)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload: Vec<u8> = (0..4096usize)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut sink = SlowSink {
+            bytes: Vec::new(),
+            calls: 0,
+            block_next: true,
+        };
+
+        let mut sent = 0;
+        while sent < payload.len() {
+            let before = sink.calls;
+            match write_through(&mut client, &mut sink, &payload[sent..]) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    assert!(sink.calls - before <= 1);
+                    sent += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert_eq!(sink.calls - before, 1);
+                }
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        }
+        assert!(client.wants_write());
+        let before = sink.calls;
+        let blocked = write_through(&mut client, &mut sink, b"extra");
+        assert_eq!(
+            blocked.err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(sink.calls - before, 1);
+
+        loop {
+            let before = sink.calls;
+            match flush_through(&mut client, &mut sink) {
+                Ok(()) => {
+                    assert!(sink.calls - before <= 1);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert_eq!(sink.calls - before, 1);
+                }
+                Err(e) => panic!("unexpected flush error: {e}"),
+            }
+        }
+        assert!(!client.wants_write());
+
+        let mut slice = sink.bytes.as_slice();
+        let mut decrypted = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !slice.is_empty() {
+            let n = server.read_tls(&mut slice).unwrap();
+            assert!(n > 0);
+            server.process_new_packets().unwrap();
+            loop {
+                match server.reader().read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(k) => decrypted.extend_from_slice(&chunk[..k]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected read error: {e}"),
+                }
+            }
+        }
+        assert_eq!(decrypted, payload);
     }
 }

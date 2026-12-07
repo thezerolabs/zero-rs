@@ -2439,3 +2439,278 @@ fn over_tls_the_way_back_table_caps_entries_per_source_address_and_max_peers() {
     q11.stop();
     lc.stop();
 }
+
+/// A hello optionally carrying field 1 (the dialler's said address) and
+/// field 3 (the dialler's keep-alive period in milliseconds).
+fn hello_with_fields(
+    from: u16,
+    to: u16,
+    addr: Option<&str>,
+    keep_alive_ms: Option<u64>,
+) -> Vec<u8> {
+    let versions = zr_cluster::Versions::RELEASED;
+    let mut rest = 0u64.to_le_bytes().to_vec();
+    rest.extend_from_slice(&from.to_le_bytes());
+    rest.extend_from_slice(&to.to_le_bytes());
+    rest.extend_from_slice(&versions.lowest().to_le_bytes());
+    rest.extend_from_slice(&versions.highest().to_le_bytes());
+    if let Some(addr) = addr {
+        rest.push(1);
+        rest.push(addr.len() as u8);
+        rest.extend_from_slice(addr.as_bytes());
+    }
+    rest.extend_from_slice(&[2, 12]);
+    rest.extend_from_slice(&0u32.to_le_bytes());
+    rest.extend_from_slice(&0u64.to_le_bytes());
+    if let Some(ms) = keep_alive_ms {
+        rest.extend_from_slice(&[3, 8]);
+        rest.extend_from_slice(&ms.to_le_bytes());
+    }
+    let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&[1, 1]);
+    out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
+    out.extend_from_slice(&rest);
+    out
+}
+
+/// A payload of `len` bytes (`len >= 16`) naming `from` in the sender field
+/// (bytes 13..15).
+fn large_message(from: u16, len: usize) -> Bytes {
+    let mut out = vec![0u8; len];
+    out[13..15].copy_from_slice(&from.to_le_bytes());
+    Bytes::from(out)
+}
+
+#[test]
+fn over_tls_keep_alive_keeps_quiet_links_open_with_different_periods() {
+    let ours = Authority::new("ours");
+    let la = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 0),
+        LinkConfig {
+            keep_alive: Duration::from_millis(80),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig {
+            keep_alive: Duration::from_millis(400),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    la.peer(1, Some(&lb.local_addr().to_string()));
+    lb.peer(0, Some(&la.local_addr().to_string()));
+    let (ca, cb) = (Arc::new(Collect::default()), Arc::new(Collect::default()));
+    la.start(ca.clone()).unwrap();
+    lb.start(cb.clone()).unwrap();
+
+    assert!(la.send(1, AT, message(0, 1)));
+    assert!(lb.send(0, AT, message(1, 1)));
+    wait_for(|| cb.count() == 1 && ca.count() == 1);
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+
+    // Past 3 * 80 ms and 2 * 400 ms: each reader honours the dialler's period.
+    std::thread::sleep(Duration::from_millis(950));
+    assert_eq!((ca.count(), cb.count()), (1, 1));
+    assert_eq!((la.stats().sent, lb.stats().sent), (1, 1));
+    assert!(lb.stats().skipped >= 3, "{:?}", lb.stats());
+    assert!(la.stats().skipped >= 1, "{:?}", la.stats());
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+
+    assert!(la.send(1, AT, message(0, 2)));
+    assert!(lb.send(0, AT, message(1, 2)));
+    wait_for(|| cb.count() == 2 && ca.count() == 2);
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+    assert_eq!((la.stats().refused, lb.stats().refused), (0, 0));
+
+    la.stop();
+    lb.stop();
+}
+
+#[test]
+fn over_tls_a_vanished_peer_frees_its_slot_and_said_address() {
+    let ours = Authority::new("ours");
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let dead_addr = closed_addr().to_string();
+    let n10 = format!("n10.{SUFFIX}");
+    let n1 = format!("n1.{SUFFIX}");
+    let tcp = TcpStream::connect(lb.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let cfg = client(&ours, Some(ours.issue(&[&n10])));
+    let conn = rustls::ClientConnection::new(cfg, ServerName::try_from(n1).unwrap()).unwrap();
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let mut out = 10u16.to_le_bytes().to_vec();
+    out.extend_from_slice(&hello_with_fields(10, 1, Some(&dead_addr), Some(80)));
+    let quiet_since = Instant::now();
+    stream.write_all(&out).unwrap();
+    stream.flush().unwrap();
+    let mut said = [0u8; 2];
+    stream.read_exact(&mut said).unwrap();
+    assert_eq!(u16::from_le_bytes(said), 1);
+    let mut answer = [0u8; 40];
+    stream.read_exact(&mut answer).unwrap();
+
+    wait_for(|| lb.stats().inbound == 1 && lb.stats().inbound_unproven == 0);
+    assert!(lb.send(10, AT, message(1, 1)));
+
+    // Keep the TLS stream open and silent past 3 * 80 ms.
+    wait_for(|| lb.stats().inbound == 0);
+    let elapsed = quiet_since.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(2),
+        "expected close around 3 * 80 ms, got {elapsed:?}"
+    );
+    assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
+    assert!(!lb.send(10, AT, message(1, 2)));
+
+    drop(stream);
+    lb.stop();
+}
+
+#[test]
+fn over_tls_stop_ends_promptly_against_a_trickling_proven_peer() {
+    let ours = Authority::new("ours");
+    let lb = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 1),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let n0 = format!("n0.{SUFFIX}");
+    let n1 = format!("n1.{SUFFIX}");
+    let cfg = client(&ours, Some(ours.issue(&[&n0])));
+    let (said, mut stream) = intrude(lb.local_addr(), cfg, &n1, 0, &frame(&[message(0, 1)]));
+    assert_eq!(said, Some(1));
+    wait_for(|| cb.count() == 1);
+    assert_eq!((lb.stats().inbound, lb.stats().inbound_unproven), (1, 0));
+
+    // Encrypt one 12 KiB application record into memory, then trickle its
+    // ciphertext onto the TCP socket one byte every 5 ms.
+    let plain = frame(&[large_message(0, 12 * 1024)]);
+    stream.conn.writer().write_all(&plain).unwrap();
+    let mut ciphertext = Vec::new();
+    while stream.conn.wants_write() {
+        stream.conn.write_tls(&mut ciphertext).unwrap();
+    }
+    stream.sock.set_nodelay(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let trickler = std::thread::spawn(move || {
+        for &byte in &ciphertext {
+            if stop2.load(Ordering::Relaxed) || stream.sock.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    lb.stop();
+    let took = began.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    trickler.join().unwrap();
+
+    assert!(took < Duration::from_secs(1), "stop took {took:?}");
+    assert_eq!((lb.stats().inbound, lb.stats().refused), (0, 0));
+}
+
+#[test]
+fn over_tls_stop_ends_promptly_against_a_non_reading_peer() {
+    let ours = Authority::new("ours");
+    let fake = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_addr = fake.local_addr().unwrap().to_string();
+    let n1 = format!("n1.{SUFFIX}");
+    let identity = ours.issue(&[&n1]);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ours.cert.der().clone()).unwrap();
+    let srv_cfg = zr_transport::mutual_server_config(
+        identity.cert_chain,
+        identity.key,
+        roots,
+        zr_transport::Crls::default(),
+        &[b"zr-peer"],
+    )
+    .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = fake.accept().unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+        let mut peer_id = [0u8; 2];
+        stream.read_exact(&mut peer_id).unwrap();
+        assert_eq!(u16::from_le_bytes(peer_id), 0);
+        stream.write_all(&1u16.to_le_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut theirs = [0u8; 50];
+        stream.read_exact(&mut theirs).unwrap();
+        stream
+            .write_all(&hello_with_fields(1, 0, None, None))
+            .unwrap();
+        stream.flush().unwrap();
+        while !done2.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let la = TlsLinks::listen(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        suffix_peer(&ours, 0),
+        LinkConfig {
+            queue: 4,
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    la.peer(1, Some(&fake_addr));
+    la.start(Arc::new(Collect::default())).unwrap();
+
+    let chunk = large_message(0, 256 * 1024);
+    let fill_deadline = Instant::now() + PATIENCE;
+    let mut full_since: Option<Instant> = None;
+    loop {
+        assert!(
+            Instant::now() < fill_deadline,
+            "failed to fill TLS socket buffer"
+        );
+        if la.send(1, AT, chunk.clone()) {
+            full_since = None;
+        } else if la.stats().connects == 1 {
+            let since = *full_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(120) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    let began = Instant::now();
+    la.stop();
+    let took = began.elapsed();
+    done.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert!(took < Duration::from_secs(1), "stop took {took:?}");
+}

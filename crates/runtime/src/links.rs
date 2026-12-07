@@ -51,28 +51,38 @@
 //! the node (two), the replica it is meant for (two), and the lowest and
 //! highest versions (two each), every number little-endian, then fields of
 //! an identifier, a length and a value, which a node that does not know
-//! them skips; field 2 carries the key placement (12 bytes: partition
-//! count, four bytes, and routing seed fingerprint, eight), 40 bytes in
-//! all (26 with no field). Before its hello, a connection that sends
-//! anything but a frame of the node of at most 1024 bytes is refused, so
-//! that a hello has room for the fields later releases add and a
-//! connection that has proved nothing makes a node hold no more than that.
-//! A frame of length 0 and a frame of the node of a kind this node does
-//! not know are skipped after it: a newer node may send either, and an
-//! older one does without them.
+//! them skips: field 1 carries the listening address the dialler says
+//! (`"host:port"`, 1 to 128 ASCII bytes, omitted in answers and when unset),
+//! field 2 carries the key placement (12 bytes: partition count, four bytes,
+//! and routing seed fingerprint, eight), and field 3 carries the dialler's
+//! keep-alive period in milliseconds (eight bytes, little-endian, at least
+//! one, omitted in answers and when disabled). An answer hello is 40 bytes
+//! in all (26 with no field). Before its hello, a connection that sends
+//! anything but a frame of the node of at most 1024 bytes — including a
+//! frame of length 0 — is refused as [`LinkRefusal::NoHello`], so that a
+//! hello has room for the fields later releases add and a connection that
+//! has proved nothing makes a node hold no more than that. After its hello,
+//! a frame of length 0 (a keep-alive) and a frame of the node of a kind this
+//! node does not know are skipped without delivery and counted in
+//! [`LinkStats::skipped`]: while a plain connection is still unproven they
+//! prove nothing, store no said address and do not extend its two-second
+//! setup limit; once the connection is proven each resets the idle timer of
+//! three times the keep-alive period the dialler announced.
 //!
 //! The connections a node takes from its peers are bounded too, and a
 //! connection that has not yet proved which replica it is holds less than
 //! one that has. Over a [`LinkSecurity`] a connection proves it by its
 //! setup, and a hello that names the replica it proved; over plain TCP,
-//! where nothing is proved, by a hello that names a replica of the group,
-//! other than this node. A connection has two seconds to bring its whole
-//! setup and its hello, however it spaces its bytes; otherwise it is closed
+//! where nothing is proved, nothing changes in any table until the first
+//! whole message arrives naming the hello's node as its sender (a node named
+//! by a record proves its slot without storing a said address; an
+//! unconfigured node stays in the unproven pool and may store its said
+//! address while the connection lasts). A connection has two seconds to
+//! bring its whole setup and its hello (and, over plain TCP, its first whole
+//! valid message), however it spaces its bytes; otherwise it is closed
 //! and counted as refused. A connection whose peer closes it, or gives up
-//! on it, before then is counted as abandoned instead: a slow start or
-//! load shows there, an impostor does not. Over plain TCP a connection
-//! whose hello names no replica of the group is then read on, unproven,
-//! for as long as it lasts. One address holds at most
+//! on it, before its whole hello is counted as abandoned instead: a slow
+//! start or load shows there, an impostor does not. One address holds at most
 //! [`LinkConfig::max_unproven_per_address`] unproven connections in the
 //! room there is for them, so connections that say nothing, from one
 //! address, cannot keep out the replicas at other addresses. That room is
@@ -99,12 +109,12 @@
 //! older connection, if one is still read, and closes it: each peer sends
 //! over one connection at a time, so a replica that dials anew, after its
 //! connection broke without a word reaching this node, does not leave the
-//! dead one holding a slot. A replica that vanishes and never dials again
-//! leaves its last connection holding one slot, and nothing bounds for how
-//! long: a node writes nothing on the connections it takes but its answer
-//! to their hello, and they have no keep-alive. Over plain TCP a sender
-//! whose hello names a replica takes that replica's place too, and so can
-//! cut it off, as it can already speak as it (D351).
+//! dead one holding a slot. A proven connection whose dialler announced a
+//! keep-alive period ([`LinkConfig::keep_alive`]) is closed quietly,
+//! releasing its slot and any said address it supplied, when three times
+//! that period passes without a whole frame. Over plain TCP a sender
+//! whose hello and first message name a replica takes that replica's place
+//! too, and so can cut it off, as it can already speak as it (D351).
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -253,13 +263,13 @@ impl<T: Read + Write + Send> LinkStream for T {}
 /// counted; a node that was dialling tries again after a pause that
 /// doubles.
 ///
-/// The stream a setup gives must likewise return from a read that has
-/// read the socket once and made no bytes whole, as a read that timed out
-/// does, with [`io::ErrorKind::WouldBlock`] or
-/// [`io::ErrorKind::TimedOut`]: the links look at the two seconds a hello
-/// may take, and at a stop, between reads, so a stream that read on for as
-/// long as bytes came would let a peer that sent them one at a time keep
-/// a connection that has proved nothing.
+/// The stream a setup gives must likewise perform at most one socket read per
+/// [`Read::read`] and at most one socket write per [`Write::write`] or
+/// [`Write::flush`], returning [`io::ErrorKind::WouldBlock`] or
+/// [`io::ErrorKind::TimedOut`] if no plaintext byte became whole or buffered
+/// bytes remain to be written: the links look at their deadlines and at a
+/// stop between calls, so a stream that looped on the socket would let a
+/// trickling or slow-reading peer hold a thread past a deadline or a stop.
 ///
 /// The kind of an error of [`accept`](Self::accept) says who ended the
 /// setup. [`io::ErrorKind::UnexpectedEof`],
@@ -375,6 +385,16 @@ pub struct LinkConfig {
     /// counted ([`TcpLinks::peers_refused`]); nothing already in the table is
     /// put out.
     pub max_peers: usize,
+    /// How often an open outbound connection with nothing to send writes an
+    /// empty keep-alive frame (`len == 0`). Announced in field 3 of the
+    /// dialler's opening hello (in whole milliseconds, at least 1 ms); the
+    /// reader closes the proven connection quietly if three times that
+    /// period passes without a whole frame. [`Duration::ZERO`] disables
+    /// keep-alives (nothing is announced or sent). Non-zero values under
+    /// 1 ms or above `u64::MAX` ms are refused with
+    /// [`io::ErrorKind::InvalidInput`]. A keep-alive never opens a new
+    /// connection.
+    pub keep_alive: Duration,
 }
 
 impl Default for LinkConfig {
@@ -389,6 +409,7 @@ impl Default for LinkConfig {
             versions: Versions::RELEASED,
             cluster_id: 0,
             max_peers: DEFAULT_MAX_PEERS,
+            keep_alive: DEFAULT_KEEP_ALIVE,
         }
     }
 }
@@ -417,11 +438,24 @@ impl LinkConfig {
         self.max_inbound - self.kept()
     }
 
+    /// The keep-alive period in milliseconds announced in the opening hello
+    /// and enforced by sender threads, or `None` when disabled
+    /// (`Duration::ZERO`).
+    fn keep_alive_ms(&self) -> Option<u64> {
+        if self.keep_alive.is_zero() {
+            return None;
+        }
+        u64::try_from(self.keep_alive.as_millis())
+            .ok()
+            .filter(|&ms| ms >= 1)
+    }
+
     /// Refuses settings under which one address could hold all the room
     /// there is for connections not yet proven: `max_inbound` no more than
     /// `max_unproven_per_address`. The error names both. Refuses too a
-    /// `max_message` that a length with bit 31 set could reach, and
-    /// versions this build cannot encode.
+    /// `max_message` that a length with bit 31 set could reach, versions
+    /// this build cannot encode, and a non-zero `keep_alive` shorter than
+    /// one millisecond or past `u64::MAX` milliseconds.
     fn check(&self) -> io::Result<()> {
         if self.max_message >= NODE_FRAME as usize {
             return Err(io::Error::new(
@@ -450,6 +484,16 @@ impl LinkConfig {
                     "max_inbound ({}) must be more than max_unproven_per_address ({}, where 0 \
                      counts as 1), or one address could hold every slot of the links",
                     self.max_inbound, self.max_unproven_per_address
+                ),
+            ));
+        }
+        if !self.keep_alive.is_zero() && self.keep_alive_ms().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "keep_alive ({:?}) must be zero (disabled) or between 1 ms and {} ms",
+                    self.keep_alive,
+                    u64::MAX
                 ),
             ));
         }
@@ -528,10 +572,9 @@ pub struct LinkStats {
     pub taken_into_reserve: u64,
     /// The connections from peers read now, each in one of the
     /// [`LinkConfig::max_inbound`] slots. Not a count from the start: it
-    /// goes down as connections close. A setup in progress at a stop of the
-    /// links may hold its slot up to two seconds after
-    /// [`PeerLinks::stop`] returns, while it writes to a peer that does not
-    /// read.
+    /// goes down as connections close. Reads and writes time out at the
+    /// links' poll interval so active connections end promptly at
+    /// [`PeerLinks::stop`].
     pub inbound: u64,
     /// Of [`inbound`](Self::inbound), those that have not yet proved which
     /// replica they are.
@@ -704,6 +747,8 @@ const HELLO_FIXED: usize = 16;
 const NO_NODE: u16 = u16::MAX;
 /// The default cap on entries in a node's peer table (named or said).
 const DEFAULT_MAX_PEERS: usize = 256;
+/// The default period between empty keep-alive frames on quiet open links.
+const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// The most way-back (said) entries remembered from one source IP address.
 const MAX_SAID_PER_ADDRESS: usize = 2;
 /// The most resolved socket addresses tried for one text address per dial.
@@ -724,10 +769,17 @@ const PLACEMENT_LEN: usize = 12;
 /// The bytes of a key placement field in a hello, identifier and length
 /// included.
 const HELLO_PLACEMENT: usize = 2 + PLACEMENT_LEN;
+/// The identifier of the hello field that carries the dialler's keep-alive
+/// period in milliseconds (`u64` little-endian, at least 1).
+const FIELD_KEEP_ALIVE: u8 = 3;
+/// The bytes of a keep-alive field's value (`u64` milliseconds LE).
+const KEEP_ALIVE_LEN: usize = 8;
+/// The bytes of a keep-alive field in a hello, identifier and length included.
+const HELLO_KEEP_ALIVE: usize = 2 + KEEP_ALIVE_LEN;
 /// A hello with only its key placement field, its length included.
 const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
 /// The longest hello this node writes, its length included.
-const MAX_HELLO_BYTES: usize = HELLO_BYTES + (2 + MAX_ADDRESS_LEN);
+const MAX_HELLO_BYTES: usize = HELLO_BYTES + (2 + MAX_ADDRESS_LEN) + HELLO_KEEP_ALIVE;
 
 /// Whether `addr` is a well-formed `"host:port"` peer address of at most
 /// [`MAX_ADDRESS_LEN`] ASCII bytes with no whitespace or control characters.
@@ -783,6 +835,9 @@ struct Hello {
     /// How the node places keys on its partitions (field 2; defaults to
     /// [`KeyPlacement::default`] when omitted).
     placement: KeyPlacement,
+    /// The dialler's keep-alive period in milliseconds (field 3; `>= 1`,
+    /// absent in answers and when disabled).
+    keep_alive_ms: Option<u64>,
 }
 
 impl Hello {
@@ -811,6 +866,13 @@ impl Hello {
         out[at + 2..at + 6].copy_from_slice(&self.placement.partitions.to_le_bytes());
         out[at + 6..at + 14].copy_from_slice(&self.placement.fingerprint.to_le_bytes());
         at += HELLO_PLACEMENT;
+        if let Some(ms) = self.keep_alive_ms {
+            debug_assert!(ms >= 1);
+            out[at] = FIELD_KEEP_ALIVE;
+            out[at + 1] = KEEP_ALIVE_LEN as u8;
+            out[at + 2..at + 10].copy_from_slice(&ms.to_le_bytes());
+            at += HELLO_KEEP_ALIVE;
+        }
         let len = (at - 4) as u32 | NODE_FRAME;
         out[..4].copy_from_slice(&len.to_le_bytes());
         let crc = zr_base::crc32c(&out[4 + NODE_HEAD..at]);
@@ -828,8 +890,9 @@ impl Hello {
     /// None if it is not one: another kind, version 0 of the kind, a CRC
     /// that does not match, a fixed part cut short, node number 65,535, a
     /// range of no versions, a repeated or malformed address field, a
-    /// placement field of the wrong length or repeated, or fields that do
-    /// not fill the frame. Unknown fields are skipped.
+    /// placement field of the wrong length or repeated, a keep-alive field
+    /// that is repeated, zero, or not 8 bytes, or fields that do not fill
+    /// the frame. Unknown fields are skipped.
     fn read(frame: &[u8]) -> Option<Hello> {
         let (head, rest) = frame.split_at_checked(NODE_HEAD)?;
         if head[0] != HELLO || head[1] == 0 || zr_base::crc32c(rest).to_le_bytes() != head[2..] {
@@ -838,6 +901,7 @@ impl Hello {
         let (fixed, mut fields) = rest.split_at_checked(HELLO_FIXED)?;
         let mut address = None;
         let mut placement = None;
+        let mut keep_alive_ms = None;
         while let [id, len, more @ ..] = fields {
             let (value, tail) = more.split_at_checked(usize::from(*len))?;
             match *id {
@@ -864,6 +928,18 @@ impl Hello {
                         fingerprint: u64::from_le_bytes(fingerprint),
                     });
                 }
+                FIELD_KEEP_ALIVE => {
+                    if keep_alive_ms.is_some() || value.len() != KEEP_ALIVE_LEN {
+                        return None;
+                    }
+                    let mut raw = [0u8; KEEP_ALIVE_LEN];
+                    raw.copy_from_slice(value);
+                    let ms = u64::from_le_bytes(raw);
+                    if ms == 0 {
+                        return None;
+                    }
+                    keep_alive_ms = Some(ms);
+                }
                 _ => {}
             }
             fields = tail;
@@ -886,6 +962,7 @@ impl Hello {
             versions: Versions::new(u16_at(12), u16_at(14))?,
             address,
             placement: placement.unwrap_or_default(),
+            keep_alive_ms,
         })
     }
 }
@@ -1732,7 +1809,8 @@ impl Node {
     }
 
     /// The hello this node sends when dialling node `to`, including its said
-    /// listening address (field 1) when set via [`PeerLinks::peer`].
+    /// listening address (field 1) when set via [`PeerLinks::peer`] and its
+    /// keep-alive period (field 3) when enabled.
     fn dial_hello(&self, to: u16, state: &State) -> Hello {
         Hello {
             cluster_id: self.cfg.cluster_id,
@@ -1741,6 +1819,7 @@ impl Node {
             versions: self.cfg.versions,
             address: state.said_address(),
             placement: self.placement,
+            keep_alive_ms: self.cfg.keep_alive_ms(),
         }
     }
 
@@ -1753,6 +1832,7 @@ impl Node {
             versions: self.cfg.versions,
             address: None,
             placement: self.placement,
+            keep_alive_ms: None,
         }
     }
 
@@ -2291,13 +2371,13 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
     }
 }
 
-/// Readies a connection from a peer: blocking, with reads that time out
-/// often enough for its thread to see the links stop, and writes, which
-/// only a setup makes, that time out as a link's do.
+/// Readies a connection from a peer: blocking, with reads and writes that
+/// time out at [`POLL`] so the thread sees a stop or a deadline promptly even
+/// when a peer trickles bytes or stops reading.
 fn prepare(stream: &TcpStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(POLL))?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_write_timeout(Some(POLL))?;
     stream.set_nodelay(true)
 }
 
@@ -2307,6 +2387,7 @@ struct ReadConn {
     tls: bool,
     version: u16,
     said_address: Option<String>,
+    keep_alive_ms: Option<u64>,
     setup_deadline: Instant,
 }
 
@@ -2354,7 +2435,8 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             }
         }
     };
-    let hello = match read_hello(state, &mut *stream, deadline) {
+    let stopping = || state.stop.load(Ordering::Relaxed);
+    let hello = match read_hello(&stopping, &mut *stream, deadline) {
         Ok(hello) => hello,
         Err(Opening::Short(short)) => {
             match short {
@@ -2376,9 +2458,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
     };
     let verdict = node.judge(&hello, proved);
     let (answer_buf, answer_len) = node.answer_hello(hello.node).encode();
-    let answered = stream
-        .write_all(&answer_buf[..answer_len])
-        .and_then(|()| stream.flush());
+    let answered = write_all_bounded(&mut *stream, &answer_buf[..answer_len], &stopping, deadline);
     let version = match (verdict, answered) {
         (Err(why), _) => {
             state.refused.fetch_add(1, Ordering::Relaxed);
@@ -2411,6 +2491,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             tls: true,
             version,
             said_address: None,
+            keep_alive_ms: hello.keep_alive_ms,
             setup_deadline: deadline,
         }
     } else {
@@ -2421,6 +2502,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             tls: false,
             version,
             said_address: hello.address,
+            keep_alive_ms: hello.keep_alive_ms,
             setup_deadline: deadline,
         }
     };
@@ -2456,20 +2538,71 @@ enum Opening {
 /// `by`: a frame of the node of at most [`MAX_OPENING`] bytes, checked at
 /// its length before a byte of it is read.
 fn read_hello<S: Read + ?Sized>(
-    state: &State,
+    stop: &dyn Fn() -> bool,
     stream: &mut S,
     by: Instant,
 ) -> Result<Hello, Opening> {
     let mut head = [0u8; 4];
-    fill_up(state, stream, &mut head, Some(by)).map_err(Opening::Short)?;
+    fill_up(stop, stream, &mut head, Some(by)).map_err(Opening::Short)?;
     let word = u32::from_le_bytes(head);
     let len = (word & !NODE_FRAME) as usize;
     if word & NODE_FRAME == 0 || len > MAX_OPENING {
         return Err(Opening::NotHello);
     }
     let mut frame = [0u8; MAX_OPENING];
-    fill_up(state, stream, &mut frame[..len], Some(by)).map_err(Opening::Short)?;
+    fill_up(stop, stream, &mut frame[..len], Some(by)).map_err(Opening::Short)?;
     Hello::read(&frame[..len]).ok_or(Opening::NotHello)
+}
+
+/// Writes `buf` completely and flushes `stream`, checking `stop` and
+/// `deadline` before every call so a slow or non-reading peer never holds a
+/// thread past `POLL` on stop or past `deadline` while running.
+fn write_all_bounded<S: Write + ?Sized>(
+    stream: &mut S,
+    buf: &[u8],
+    stop: &dyn Fn() -> bool,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut sent = 0;
+    while sent < buf.len() {
+        if stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the links are stopping",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the write did not finish in time",
+            ));
+        }
+        match stream.write(&buf[sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => sent += n,
+            Err(e) if waits(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    loop {
+        if stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the links are stopping",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the write did not finish in time",
+            ));
+        }
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if waits(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Whether an error says that the peer closed the connection, or gave up
@@ -2493,17 +2626,17 @@ fn waits(e: &io::Error) -> bool {
     )
 }
 
-/// Fills `buf` from `stream`, waiting out read timeouts until the links
+/// Fills `buf` from `stream`, waiting out read timeouts until `stop` says to
 /// stop, or until `by` if it is given, and says why if it could not.
 fn fill_up<S: Read + ?Sized>(
-    state: &State,
+    stop: &dyn Fn() -> bool,
     stream: &mut S,
     buf: &mut [u8],
     by: Option<Instant>,
 ) -> Result<(), Short> {
     let mut got = 0;
     while got < buf.len() {
-        if state.stop.load(Ordering::Relaxed) {
+        if stop() {
             return Err(Short::Stop);
         }
         if by.is_some_and(|by| Instant::now() >= by) {
@@ -2522,17 +2655,18 @@ fn fill_up<S: Read + ?Sized>(
 }
 
 /// Fills `buf` from a connection after its hello, waiting out read timeouts
-/// until the links stop or `by` passes. Counts bad stream bytes as refused,
-/// and counts a timeout (`Short::Late`) as refused when `refuse_late` is true
-/// (unproven connection waiting for its first whole message).
+/// until `stop` says to stop or `by` passes. Counts bad stream bytes as
+/// refused, and counts a timeout (`Short::Late`) as refused when `refuse_late`
+/// is true (unproven connection waiting for its first whole message).
 fn fill_frame<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     buf: &mut [u8],
+    stop: &dyn Fn() -> bool,
     by: Option<Instant>,
     refuse_late: bool,
 ) -> bool {
-    match fill_up(state, stream, buf, by) {
+    match fill_up(stop, stream, buf, by) {
         Ok(()) => true,
         Err(Short::Bad) => {
             state.refused.fetch_add(1, Ordering::Relaxed);
@@ -2554,18 +2688,25 @@ fn skip<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     mut len: usize,
+    stop: &dyn Fn() -> bool,
     by: Option<Instant>,
     refuse_late: bool,
 ) -> bool {
     let mut piece = [0u8; 1024];
     while len > 0 {
         let n = len.min(piece.len());
-        if !fill_frame(state, stream, &mut piece[..n], by, refuse_late) {
+        if !fill_frame(state, stream, &mut piece[..n], stop, by, refuse_late) {
             return false;
         }
         len -= n;
     }
     true
+}
+
+/// Computes the next idle deadline without panicking on very large wire
+/// keep-alive values (`None` when disabled or past [`Instant`]'s range).
+fn idle_deadline(idle_timeout: Option<Duration>) -> Option<Instant> {
+    idle_timeout.and_then(|t| Instant::now().checked_add(t))
 }
 
 /// The node a message says it is from.
@@ -2579,8 +2720,11 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Every message must name `conn.peer` as its sender at bytes 13..15 (D394).
 /// Over plain TCP (`!conn.tls`), the connection remains unproven until its
 /// first whole valid message arrives before `conn.setup_deadline`: empty
-/// frames and skipped node frames prove nothing, record no said address, and
-/// do not extend `conn.setup_deadline`.
+/// frames (`len == 0`) and skipped node frames prove nothing, record no said
+/// address, and do not extend `conn.setup_deadline`. Once proven, if the
+/// dialler announced a keep-alive period, the reader closes the connection
+/// quietly (without incrementing [`LinkStats::refused`]) after three times
+/// that period passes without a whole frame.
 fn read<S: Read + ?Sized>(
     state: &Arc<State>,
     stream: &mut S,
@@ -2589,13 +2733,25 @@ fn read<S: Read + ?Sized>(
     inbound: &dyn Inbound,
     node: &Node,
 ) {
+    let idle_timeout = conn
+        .keep_alive_ms
+        .map(|ms| Duration::from_millis(ms.saturating_mul(3)));
     let mut verified = conn.tls;
+    let mut idle_by = if verified {
+        idle_deadline(idle_timeout)
+    } else {
+        None
+    };
     let mut said_address = conn.said_address;
     let mut head = [0u8; 4];
+    let stopping = || state.stop.load(Ordering::Relaxed);
     loop {
-        let by = (!verified).then_some(conn.setup_deadline);
-        let refuse_late = !verified;
-        if !fill_frame(state, stream, &mut head, by, refuse_late) {
+        let (by, refuse_late) = if verified {
+            (idle_by, false)
+        } else {
+            (Some(conn.setup_deadline), true)
+        };
+        if !fill_frame(state, stream, &mut head, &stopping, by, refuse_late) {
             return;
         }
         let word = u32::from_le_bytes(head);
@@ -2605,19 +2761,27 @@ fn read<S: Read + ?Sized>(
             return;
         }
         if word & NODE_FRAME != 0 {
-            if !skip(state, stream, len, by, refuse_late) {
+            if !skip(state, stream, len, &stopping, by, refuse_late) {
                 return;
             }
             state.skipped.fetch_add(1, Ordering::Relaxed);
+            if verified {
+                idle_by = idle_deadline(idle_timeout);
+            }
             continue;
         }
         if len == 0 {
-            // Counted, so that a peer that sends nothing else shows.
+            // Counted in `skipped` and never delivered. On an unproven plain
+            // connection it proves nothing, installs no said address, and
+            // does not extend `setup_deadline`.
             state.skipped.fetch_add(1, Ordering::Relaxed);
+            if verified {
+                idle_by = idle_deadline(idle_timeout);
+            }
             continue;
         }
         let mut body = vec![0u8; len];
-        if !fill_frame(state, stream, &mut body, by, refuse_late) {
+        if !fill_frame(state, stream, &mut body, &stopping, by, refuse_late) {
             return;
         }
         if sender(&body) != Some(conn.peer) {
@@ -2635,6 +2799,7 @@ fn read<S: Read + ?Sized>(
                 install_said(state, slot, conn.peer, addr, false);
             }
         }
+        idle_by = idle_deadline(idle_timeout);
         state.received.fetch_add(1, Ordering::Relaxed);
         inbound.deliver(conn.version, Bytes::from(body));
     }
@@ -2648,6 +2813,7 @@ struct OutConn {
     used_said: bool,
     target_gen: u64,
     said_gen: u64,
+    last_write: Instant,
 }
 
 impl OutConn {
@@ -2684,10 +2850,35 @@ impl OutConn {
     }
 }
 
+/// Writes an empty keep-alive frame (`len == 0`) when `period` has elapsed
+/// since `active`'s last write, returning `false` if the write failed. Never
+/// increments [`LinkStats::sent`] or [`LinkStats::dropped`].
+fn maybe_keep_alive(
+    active: &mut OutConn,
+    period: Option<Duration>,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    let Some(period) = period else {
+        return true;
+    };
+    if active.last_write.elapsed() < period {
+        return true;
+    }
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    if write_all_bounded(&mut *active.stream, &[0u8; 4], stop, deadline).is_ok() {
+        active.last_write = Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
 /// The body of the thread that sends to node `spec.to`. It opens a connection
 /// when it has something to send and none, resolving text addresses at dial
 /// time, trying the configured record address first and (over a security) the
-/// peer's said address if the record address fails.
+/// peer's said address if the record address fails. When a connection is
+/// already open and `keep_alive` is enabled, it writes an empty frame once
+/// per period while quiet; it never opens a connection for a keep-alive.
 fn send(state: &State, spec: SpawnSpec) {
     let SpawnSpec {
         to,
@@ -2699,21 +2890,31 @@ fn send(state: &State, spec: SpawnSpec) {
         target_gen,
         node,
     } = spec;
+    let keep_alive = node.cfg.keep_alive_ms().map(Duration::from_millis);
     let mut conn: Option<OutConn> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
     let mut buf = Vec::new();
     let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     while !is_stopping() {
-        let first = match rx.recv_timeout(POLL) {
+        let wait = match (&conn, keep_alive) {
+            (Some(active), Some(period)) => {
+                POLL.min(period.saturating_sub(active.last_write.elapsed()))
+            }
+            _ => POLL,
+        };
+        let first = match rx.recv_timeout(wait) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(active) = conn.as_mut()
-                    && !active.still_valid(state, &target, &target_gen)
-                {
-                    conn = None;
-                    backoff = FIRST_BACKOFF;
-                    retry_at = Instant::now();
+                if let Some(active) = conn.as_mut() {
+                    if !active.still_valid(state, &target, &target_gen) {
+                        conn = None;
+                        backoff = FIRST_BACKOFF;
+                        retry_at = Instant::now();
+                    } else if !maybe_keep_alive(active, keep_alive, &is_stopping) {
+                        conn = None;
+                        retry_at = Instant::now() + backoff;
+                    }
                 }
                 continue;
             }
@@ -2741,6 +2942,7 @@ fn send(state: &State, spec: SpawnSpec) {
                         used_said,
                         target_gen: tgen,
                         said_gen: sgen,
+                        last_write: Instant::now(),
                     }),
                     Err(_) => {
                         if !is_stopping() {
@@ -2783,14 +2985,15 @@ fn send(state: &State, spec: SpawnSpec) {
             state.dropped.fetch_add(stale, Ordering::Relaxed);
         }
         if count == 0 {
+            if !maybe_keep_alive(active, keep_alive, &is_stopping) {
+                conn = None;
+                retry_at = Instant::now() + backoff;
+            }
             continue;
         }
-        if active
-            .stream
-            .write_all(&buf)
-            .and_then(|()| active.stream.flush())
-            .is_ok()
-        {
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        if write_all_bounded(&mut *active.stream, &buf, &is_stopping, deadline).is_ok() {
+            active.last_write = Instant::now();
             state.sent.fetch_add(count, Ordering::Relaxed);
         } else {
             conn = None;
@@ -2918,7 +3121,7 @@ fn open(
 ) -> io::Result<(Box<dyn LinkStream>, u16)> {
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true)?;
-    tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(POLL))?;
     tcp.set_read_timeout(Some(POLL))?;
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
@@ -2931,17 +3134,18 @@ fn open(
         io::Error::new(io::ErrorKind::ConnectionRefused, why.to_string())
     };
     let (hello_buf, hello_len) = node.dial_hello(to, state).encode();
-    let said = stream
-        .write_all(&hello_buf[..hello_len])
-        .and_then(|()| stream.flush());
+    let said = write_all_bounded(&mut *stream, &hello_buf[..hello_len], &stopping, deadline);
     match said {
         Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::TimedOut && !stopping() => {
+            return Err(refused(LinkRefusal::NoAnswer(Unanswered::Late)));
+        }
         Err(e) if peer_left(&e) && !stopping() => {
             return Err(refused(LinkRefusal::NoAnswer(Unanswered::Left)));
         }
         Err(e) => return Err(e),
     }
-    let theirs = match read_hello(state, &mut *stream, deadline) {
+    let theirs = match read_hello(&stopping, &mut *stream, deadline) {
         Ok(hello) => hello,
         Err(Opening::NotHello) => return Err(refused(LinkRefusal::NoHello)),
         Err(Opening::Short(Short::Late)) => {
@@ -3438,7 +3642,7 @@ mod tests {
 
     /// The hello of node `node` of cluster `cluster_id` meant for node `to`,
     /// speaking the versions a node speaks unless told otherwise, with no said
-    /// address and the default placement.
+    /// address, the default placement, and no keep-alive field.
     fn hello(cluster_id: u64, node: u16, to: u16) -> Hello {
         Hello {
             cluster_id,
@@ -3447,6 +3651,7 @@ mod tests {
             versions: Versions::RELEASED,
             address: None,
             placement: KeyPlacement::default(),
+            keep_alive_ms: None,
         }
     }
 
@@ -3466,6 +3671,7 @@ mod tests {
                 partitions: 0x090a_0b0c,
                 fingerprint: 0x1112_1314_1516_1718,
             },
+            keep_alive_ms: None,
         };
         let bytes = said.bytes();
         // Its length, 36, with bit 31 set; kind 1, version 1 of the kind;
@@ -3492,6 +3698,17 @@ mod tests {
             };
             let encoded = with_addr.bytes();
             assert_eq!(Hello::read(&encoded[4..]), Some(with_addr));
+        }
+
+        // Field 3 carries the dialler's keep-alive period in milliseconds (>= 1).
+        for ms in [1u64, 5_000, u64::MAX] {
+            let with_ka = Hello {
+                keep_alive_ms: Some(ms),
+                ..said.clone()
+            };
+            let encoded = with_ka.bytes();
+            assert_eq!(encoded.len(), HELLO_BYTES + HELLO_KEEP_ALIVE);
+            assert_eq!(Hello::read(&encoded[4..]), Some(with_ka));
         }
 
         // A bare hello with no field reads back the default placement.
@@ -3540,6 +3757,25 @@ mod tests {
         dup_addr.extend_from_slice(&[FIELD_ADDRESS, good.len() as u8]);
         dup_addr.extend_from_slice(good);
         assert_eq!(Hello::read(&with(&dup_addr)), None);
+        // Zero, wrong-length, or repeated field 3 (keep-alive) is refused.
+        assert_eq!(Hello::read(&with(&[FIELD_KEEP_ALIVE, 0])), None);
+        assert_eq!(
+            Hello::read(&with(&[FIELD_KEEP_ALIVE, 7, 1, 0, 0, 0, 0, 0, 0])),
+            None
+        );
+        assert_eq!(
+            Hello::read(&with(&[FIELD_KEEP_ALIVE, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0])),
+            None
+        );
+        assert_eq!(
+            Hello::read(&with(&[FIELD_KEEP_ALIVE, 8, 0, 0, 0, 0, 0, 0, 0, 0])),
+            None
+        );
+        let mut dup_ka = vec![FIELD_KEEP_ALIVE, 8];
+        dup_ka.extend_from_slice(&100u64.to_le_bytes());
+        dup_ka.extend_from_slice(&[FIELD_KEEP_ALIVE, 8]);
+        dup_ka.extend_from_slice(&100u64.to_le_bytes());
+        assert_eq!(Hello::read(&with(&dup_ka)), None);
         // Node number 65,535 is reserved for no node.
         for at in [14usize, 16] {
             let mut reserved = bytes[4..].to_vec();
@@ -3833,9 +4069,21 @@ mod tests {
         let answering = std::thread::spawn(move || {
             for answer in answers {
                 let (mut conn, _) = fake.accept().unwrap();
-                let mut theirs = [0u8; HELLO_BYTES];
+                let mut head = [0u8; 4];
+                conn.read_exact(&mut head).unwrap();
+                let word = u32::from_le_bytes(head);
+                assert_ne!(word & NODE_FRAME, 0);
+                let len = (word & !NODE_FRAME) as usize;
+                assert_eq!(len, HELLO_BYTES - 4 + HELLO_KEEP_ALIVE);
+                let mut theirs = vec![0u8; len];
                 conn.read_exact(&mut theirs).unwrap();
-                assert_eq!(Hello::read(&theirs[4..]), Some(hello(7, 0, 1)));
+                assert_eq!(
+                    Hello::read(&theirs),
+                    Some(Hello {
+                        keep_alive_ms: Some(DEFAULT_KEEP_ALIVE.as_millis() as u64),
+                        ..hello(7, 0, 1)
+                    })
+                );
                 conn.write_all(&answer.bytes()).unwrap();
             }
             fake
@@ -4265,7 +4513,33 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("max_peers"), "{err}");
 
-        // LinkConfig remains Copy after adding max_peers.
+        // LinkConfig::keep_alive accepts zero (disabled) and >= 1 ms up to u64::MAX ms,
+        // and refuses sub-millisecond non-zero values and overflows.
+        let disabled = LinkConfig {
+            keep_alive: Duration::ZERO,
+            ..LinkConfig::default()
+        };
+        assert!(disabled.check().is_ok());
+        assert_eq!(disabled.keep_alive_ms(), None);
+
+        for bad in [
+            Duration::from_nanos(1),
+            Duration::from_micros(999),
+            Duration::MAX,
+        ] {
+            let bad_cfg = LinkConfig {
+                keep_alive: bad,
+                ..LinkConfig::default()
+            };
+            let err = bad_cfg.check().expect_err("invalid keep_alive must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("keep_alive"), "{err}");
+        }
+
+        // Very large wire keep-alive values must not panic on Instant addition.
+        let _ = idle_deadline(Some(Duration::from_millis(u64::MAX)));
+
+        // LinkConfig remains Copy after adding max_peers and keep_alive.
         let copy_a = cfg;
         let copy_b = cfg;
         assert_eq!(copy_a, copy_b);

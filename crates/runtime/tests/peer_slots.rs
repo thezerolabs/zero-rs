@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -323,8 +324,14 @@ fn a_newer_plain_connection_from_a_replica_replaces_the_older() {
     );
 }
 
-/// A hello optionally carrying field 1 (the dialler's said address).
-fn hello_with_address(from: u16, to: u16, addr: Option<&str>) -> Vec<u8> {
+/// A hello optionally carrying field 1 (the dialler's said address) and
+/// field 3 (the dialler's keep-alive period in milliseconds).
+fn hello_with_fields(
+    from: u16,
+    to: u16,
+    addr: Option<&str>,
+    keep_alive_ms: Option<u64>,
+) -> Vec<u8> {
     let versions = zr_cluster::Versions::RELEASED;
     let mut rest = 0u64.to_le_bytes().to_vec();
     rest.extend_from_slice(&from.to_le_bytes());
@@ -340,12 +347,21 @@ fn hello_with_address(from: u16, to: u16, addr: Option<&str>) -> Vec<u8> {
     rest.extend_from_slice(&[2, 12]);
     rest.extend_from_slice(&0u32.to_le_bytes());
     rest.extend_from_slice(&0u64.to_le_bytes());
+    if let Some(ms) = keep_alive_ms {
+        rest.extend_from_slice(&[3, 8]);
+        rest.extend_from_slice(&ms.to_le_bytes());
+    }
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, 1]);
     out.extend_from_slice(&zr_base::crc32c(&rest).to_le_bytes());
     out.extend_from_slice(&rest);
     out
+}
+
+/// A hello optionally carrying field 1 (the dialler's said address).
+fn hello_with_address(from: u16, to: u16, addr: Option<&str>) -> Vec<u8> {
+    hello_with_fields(from, to, addr, None)
 }
 
 /// Opens a plain connection to `links` (node `to`) saying node `from` and
@@ -699,4 +715,288 @@ fn peer_adds_updates_and_removes_peers_while_links_run() {
     la.stop();
     lb1.stop();
     lb2.stop();
+}
+
+/// A payload of `len` bytes (`len >= 16`) naming `from` in the sender field
+/// (bytes 13..15) so `TcpLinks` accepts it without encoding a full body.
+fn large_message(from: u16, len: usize) -> Bytes {
+    let mut out = vec![0u8; len];
+    out[13..15].copy_from_slice(&from.to_le_bytes());
+    Bytes::from(out)
+}
+
+#[test]
+fn keep_alive_keeps_quiet_links_open_with_different_periods_and_never_dials() {
+    let quiet = TcpListener::bind("127.0.0.1:0").unwrap();
+    quiet.set_nonblocking(true).unwrap();
+
+    let la = TcpLinks::listen(
+        0,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig {
+            keep_alive: Duration::from_millis(80),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    let lb = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig {
+            keep_alive: Duration::from_millis(400),
+            ..LinkConfig::default()
+        },
+    )
+    .unwrap();
+    la.peer(1, Some(&lb.local_addr().to_string()));
+    la.peer(2, Some(&quiet.local_addr().unwrap().to_string()));
+    lb.peer(0, Some(&la.local_addr().to_string()));
+    let (ca, cb) = (Arc::new(Collect::default()), Arc::new(Collect::default()));
+    la.start(ca.clone()).unwrap();
+    lb.start(cb.clone()).unwrap();
+
+    assert!(la.send(1, AT, message(0, 1)));
+    assert!(lb.send(0, AT, message(1, 1)));
+    wait_for(|| cb.count() == 1 && ca.count() == 1);
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+
+    // Past 3 * 80 ms (la's own period) and 2 * 400 ms (lb's period): each
+    // reader waits three times the dialler's announced period, so neither
+    // quiet link closes.
+    std::thread::sleep(Duration::from_millis(950));
+    assert_eq!((ca.count(), cb.count()), (1, 1));
+    assert_eq!((la.stats().sent, lb.stats().sent), (1, 1));
+    assert!(lb.stats().skipped >= 3, "{:?}", lb.stats());
+    assert!(la.stats().skipped >= 1, "{:?}", la.stats());
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+    assert_eq!(
+        quiet.accept().err().map(|e| e.kind()),
+        Some(io::ErrorKind::WouldBlock),
+        "keep-alive must never dial a peer with no open connection"
+    );
+
+    // Follow-up messages still travel over the original connections.
+    assert!(la.send(1, AT, message(0, 2)));
+    assert!(lb.send(0, AT, message(1, 2)));
+    wait_for(|| cb.count() == 2 && ca.count() == 2);
+    assert_eq!((la.stats().connects, lb.stats().connects), (1, 1));
+    assert_eq!((la.stats().refused, lb.stats().refused), (0, 0));
+
+    la.stop();
+    lb.stop();
+}
+
+#[test]
+fn a_vanished_plain_peer_frees_its_slot_and_said_address_after_three_periods() {
+    let lb = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap().to_string();
+    drop(dead);
+
+    let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+    conn.write_all(&hello_with_fields(10, 1, Some(&dead_addr), Some(80)))
+        .unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 40];
+    conn.read_exact(&mut answer).unwrap();
+    assert_eq!(answer[..], hello(1, 10)[..]);
+
+    let quiet_since = Instant::now();
+    conn.write_all(&frame(&[message(10, 1)])).unwrap();
+    wait_for(|| cb.count() == 1);
+    assert_eq!(lb.stats().inbound, 1);
+    assert!(lb.send(10, AT, message(1, 1)));
+
+    // Hold the socket open without sending anything more, simulating a
+    // peer that vanished without closing.
+    wait_for(|| lb.stats().inbound == 0);
+    let elapsed = quiet_since.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(2),
+        "expected close around 3 * 80 ms, got {elapsed:?}"
+    );
+    assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
+    assert!(!lb.send(10, AT, message(1, 2)));
+
+    drop(conn);
+    lb.stop();
+}
+
+#[test]
+fn keep_alives_on_an_unproven_plain_connection_prove_nothing_and_do_not_extend_setup() {
+    let lb = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let began = Instant::now();
+    let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
+    // Announce a long keep-alive (60 s) and a said address, then send only
+    // empty keep-alive frames without any real message.
+    conn.write_all(&hello_with_fields(12, 1, Some("127.0.0.1:1"), Some(60_000)))
+        .unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 40];
+    conn.read_exact(&mut answer).unwrap();
+
+    let limit = Instant::now() + CLOSE_WITHIN;
+    let mut checked_route = false;
+    while lb.stats().inbound > 0 && Instant::now() < limit {
+        if conn.write_all(&0u32.to_le_bytes()).is_err() {
+            break;
+        }
+        if !checked_route && lb.stats().skipped >= 3 {
+            assert!(!lb.send(12, AT, message(1, 1)));
+            checked_route = true;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    wait_for(|| lb.stats().inbound == 0);
+    let held = began.elapsed();
+    assert!(
+        held >= Duration::from_millis(1900) && held < CLOSE_WITHIN,
+        "expected setup timeout near 2 s, got {held:?}"
+    );
+    assert!(checked_route, "expected keep-alives to be read and skipped");
+    assert_eq!(lb.stats().refused, 1, "{:?}", lb.stats());
+    assert_eq!(cb.count(), 0);
+    assert!(!lb.send(12, AT, message(1, 2)));
+
+    // Before the opening hello, a frame of length 0 is refused immediately as NoHello.
+    let mut pre = TcpStream::connect(lb.local_addr()).unwrap();
+    pre.write_all(&0u32.to_le_bytes()).unwrap();
+    closed(&mut pre);
+    wait_for(|| lb.stats().refused == 2);
+    assert!(
+        lb.refusals()
+            .iter()
+            .any(|r| !r.dialled && r.why == LinkRefusal::NoHello),
+        "{:?}",
+        lb.refusals()
+    );
+
+    lb.stop();
+}
+
+#[test]
+fn stop_ends_promptly_against_a_trickling_proven_plain_peer() {
+    let lb = TcpLinks::listen(
+        1,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    lb.peer(0, Some("127.0.0.1:1"));
+    let cb = Arc::new(Collect::default());
+    lb.start(cb.clone()).unwrap();
+
+    let mut conn = said_hello(&lb, 0);
+    conn.set_nodelay(true).unwrap();
+    conn.write_all(&frame(&[message(0, 1)])).unwrap();
+    wait_for(|| cb.count() == 1);
+    assert_eq!((lb.stats().inbound, lb.stats().inbound_unproven), (1, 0));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let trickle_payload = frame(&[large_message(0, 16 * 1024)]);
+    let trickler = std::thread::spawn(move || {
+        for &byte in &trickle_payload {
+            if stop2.load(Ordering::Relaxed) || conn.write_all(&[byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    let began = Instant::now();
+    lb.stop();
+    let took = began.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    trickler.join().unwrap();
+
+    assert!(took < Duration::from_secs(1), "stop took {took:?}");
+    assert_eq!((lb.stats().inbound, lb.stats().refused), (0, 0));
+}
+
+#[test]
+fn stop_ends_promptly_against_a_non_reading_or_slow_plain_peer() {
+    for slow_read in [false, true] {
+        let sink_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_addr = sink_l.local_addr().unwrap().to_string();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = sink_l.accept().unwrap();
+            conn.set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut theirs = [0u8; 50];
+            conn.read_exact(&mut theirs).unwrap();
+            conn.write_all(&hello(1, 0)).unwrap();
+            let mut one = [0u8; 1];
+            while !done2.load(Ordering::Relaxed) {
+                if slow_read {
+                    let _ = conn.read(&mut one);
+                    std::thread::sleep(Duration::from_millis(100));
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let la = TcpLinks::listen(
+            0,
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            LinkConfig {
+                queue: 4,
+                ..LinkConfig::default()
+            },
+        )
+        .unwrap();
+        la.peer(1, Some(&sink_addr));
+        la.start(Arc::new(Collect::default())).unwrap();
+
+        let chunk = large_message(0, 256 * 1024);
+        let fill_deadline = Instant::now() + PATIENCE;
+        let mut full_since: Option<Instant> = None;
+        loop {
+            assert!(
+                Instant::now() < fill_deadline,
+                "failed to fill socket buffer (slow_read={slow_read})"
+            );
+            if la.send(1, AT, chunk.clone()) {
+                full_since = None;
+            } else if la.stats().connects == 1 {
+                let since = *full_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(120) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let began = Instant::now();
+        la.stop();
+        let took = began.elapsed();
+        done.store(true, Ordering::Relaxed);
+        peer.join().unwrap();
+
+        assert!(
+            took < Duration::from_secs(1),
+            "stop took {took:?} (slow_read={slow_read})"
+        );
+    }
 }

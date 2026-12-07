@@ -129,6 +129,18 @@ fn msg(from: u16, view: u64) -> Bytes {
 /// `version` (40 bytes: 4-byte length with bit 31 set, kind, version,
 /// CRC-32C, fixed part, and field 2 carrying the 12-byte key placement).
 fn hello(from: u16, to: u16, placement: KeyPlacement, version: u8) -> Vec<u8> {
+    hello_with_keep_alive(from, to, placement, version, None)
+}
+
+/// The same hello, optionally carrying field 3 (the dialler's keep-alive
+/// period in milliseconds, 10 bytes: `[3, 8]` + `u64` LE).
+fn hello_with_keep_alive(
+    from: u16,
+    to: u16,
+    placement: KeyPlacement,
+    version: u8,
+    keep_alive_ms: Option<u64>,
+) -> Vec<u8> {
     let versions = Versions::RELEASED;
     let mut rest = 0u64.to_le_bytes().to_vec();
     rest.extend_from_slice(&from.to_le_bytes());
@@ -138,6 +150,10 @@ fn hello(from: u16, to: u16, placement: KeyPlacement, version: u8) -> Vec<u8> {
     rest.extend_from_slice(&[2, 12]);
     rest.extend_from_slice(&placement.partitions.to_le_bytes());
     rest.extend_from_slice(&placement.fingerprint.to_le_bytes());
+    if let Some(ms) = keep_alive_ms {
+        rest.extend_from_slice(&[3, 8]);
+        rest.extend_from_slice(&ms.to_le_bytes());
+    }
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, version]);
@@ -340,7 +356,7 @@ fn a_node_makes_no_connection_to_a_peer_that_does_not_answer_its_hello_with_its_
     let peer = std::thread::spawn(move || {
         let (mut conn, _) = answering.accept().unwrap();
         conn.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut theirs = [0u8; 40];
+        let mut theirs = [0u8; 50];
         conn.read_exact(&mut theirs).unwrap();
         conn.write_all(&hello(1, 0, other, 1)).unwrap();
         // Holds the connection until the node closes it.
@@ -359,6 +375,9 @@ fn a_node_makes_no_connection_to_a_peer_that_does_not_answer_its_hello_with_its_
                 }
     }));
     links.stop();
-    // What the node wrote first was its hello.
-    assert_eq!(peer.join().unwrap().to_vec(), hello(0, 1, placed, 1));
+    // What the node wrote first was its hello, including the default 5 s keep-alive (field 3).
+    assert_eq!(
+        peer.join().unwrap().to_vec(),
+        hello_with_keep_alive(0, 1, placed, 1, Some(5_000))
+    );
 }
