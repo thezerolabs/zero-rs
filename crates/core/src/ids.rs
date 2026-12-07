@@ -192,11 +192,10 @@ impl PartitionRule {
     pub const fn validate(self) -> Result<(), PlacementKeyError> {
         match self {
             PartitionRule::WholeKey => Ok(()),
-            PartitionRule::Prefix { fields, .. }
-                if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) =>
-            {
-                Ok(())
-            }
+            PartitionRule::Prefix {
+                fields: Self::MIN_FIELDS..=Self::MAX_FIELDS,
+                ..
+            } => Ok(()),
             PartitionRule::Prefix { fields, .. } => Err(PlacementKeyError::InvalidFields(fields)),
         }
     }
@@ -300,11 +299,10 @@ impl PartitionRule {
     pub const fn to_wire_bytes(self) -> Result<([u8; 3], usize), PlacementKeyError> {
         match self {
             PartitionRule::WholeKey => Ok(([0, 0, 0], 1)),
-            PartitionRule::Prefix { separator, fields }
-                if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) =>
-            {
-                Ok(([1, separator, fields], 3))
-            }
+            PartitionRule::Prefix {
+                separator,
+                fields: fields @ Self::MIN_FIELDS..=Self::MAX_FIELDS,
+            } => Ok(([1, separator, fields], 3)),
             PartitionRule::Prefix { fields, .. } => Err(PlacementKeyError::InvalidFields(fields)),
         }
     }
@@ -315,7 +313,7 @@ impl PartitionRule {
     pub fn from_wire_parts(tag: u8, rest: &[u8]) -> Option<PartitionRule> {
         match (tag, rest) {
             (0, []) => Some(PartitionRule::WholeKey),
-            (1, &[separator, fields]) if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) => {
+            (1, &[separator, fields @ Self::MIN_FIELDS..=Self::MAX_FIELDS]) => {
                 Some(PartitionRule::Prefix { separator, fields })
             }
             _ => None,
