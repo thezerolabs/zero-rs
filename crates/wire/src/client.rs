@@ -9,13 +9,13 @@
 use std::fmt;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Place, RefusalCode};
+use zr_core::{BlobRef, PartitionId, Place, RefusalCode};
 use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 
 use crate::PREFACE;
 use crate::frame::{
-    self, ClientHello, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
-    ServerHello,
+    self, Attached, ClientHello, Direction, Frame, FrameDecoder, FrameError, FrameLimits,
+    OutboundBatch, ServerHello,
 };
 
 /// How much room the output buffer keeps once it has been emptied.
@@ -86,7 +86,8 @@ impl ClientEvent {
     /// An `OUTBOUND_BATCH` holds many events, and is an error here:
     /// [`OutboundBatch`] reads one, and [`ClientCodec::receive`] returns its
     /// events one at a time. So is a [`HELLO`](frame::HELLO), which
-    /// [`ServerHello`] reads, and a frame of a type that may be skipped.
+    /// [`ServerHello`] reads, an [`ATTACHED`](frame::ATTACHED), which
+    /// [`Attached`] reads, and a frame of a type that may be skipped.
     ///
     /// A reply of a tag this version does not know is read as a refusal with
     /// the code `Unknown` for its request: what became of the request is
@@ -100,6 +101,10 @@ impl ClientEvent {
             frame::HELLO => Err(FrameError::bad_body(
                 "HELLO",
                 "a hello is no event: read it with ServerHello",
+            )),
+            frame::ATTACHED => Err(FrameError::bad_body(
+                "ATTACHED",
+                "an attached answer is no event: read it with Attached::parse",
             )),
             frame::OUTBOUND => {
                 frame::read_outbound(&frame.body, "OUTBOUND").map(ClientEvent::Outbound)
@@ -286,7 +291,11 @@ pub struct ClientCodec {
     sent: usize,
     /// Nothing but the preface has been queued, so a hello may still be.
     fresh: bool,
+    /// At least one request (message, batch, or blob) has been queued.
+    sent_request: bool,
     hello: Hello,
+    /// State of the connection's optional partition attach handshake.
+    attach: AttachState,
     /// The version the connection speaks.
     version: u8,
     /// The capabilities both sides named.
@@ -310,6 +319,17 @@ enum Hello {
     Answered(Option<ServerHello>),
 }
 
+/// Where the codec's optional `ATTACH` / `ATTACHED` exchange stands.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum AttachState {
+    /// No `ATTACH` was sent.
+    None,
+    /// `ATTACH` was queued for this partition and awaits `ATTACHED`.
+    Sent(PartitionId),
+    /// The server answered with this `ATTACHED` body (accepted or refused).
+    Answered(Attached),
+}
+
 impl ClientCodec {
     /// The client side of a new connection. The preface is already in the
     /// output buffer, ahead of anything else.
@@ -319,21 +339,25 @@ impl ClientCodec {
 
     /// The client side of a new connection, as [`new`](Self::new) makes
     /// it, that also names in its hello those of `capabilities` that a
-    /// client names only when asked: [`CAP_PROMISE`](frame::CAP_PROMISE).
-    /// Other bits are ignored.
+    /// client names only when asked: [`CAP_PROMISE`](frame::CAP_PROMISE) and
+    /// [`CAP_AFFINE`](frame::CAP_AFFINE). Other bits are ignored.
     ///
-    /// Where the server names it too, a message is sent with its promise
-    /// and the incarnation of its "after", and a reply that names a
-    /// position arrives with the incarnation of its partition's log and
-    /// its durable point ([`Outbound::promise`] says which promise it
+    /// Where both sides name [`CAP_AFFINE`](frame::CAP_AFFINE), the client may
+    /// call [`attach`](Self::attach) once before its first request to hand the
+    /// connection to one partition's thread.
+    ///
+    /// Where both sides name [`CAP_PROMISE`](frame::CAP_PROMISE), a message is
+    /// sent with its promise and the incarnation of its "after", and a reply
+    /// that names a position arrives with the incarnation of its partition's
+    /// log and its durable point ([`Outbound::promise`] says which promise it
     /// reached). A message queued before the server has answered the hello
     /// goes without them, as one to a server that may not read them. Where
     /// the server names the capability, such a command takes its
     /// partition's own promise, which its reply names, and such a read
     /// reads at the durable point in the current incarnation.
     pub fn asking(config: ClientConfig, capabilities: u32) -> ClientCodec {
-        let asked = capabilities & frame::CAP_PROMISE;
-        let takes = match asked {
+        let asked = capabilities & (frame::CAP_PROMISE | frame::CAP_AFFINE);
+        let takes = match asked & frame::CAP_PROMISE {
             0 => config.limits,
             _ => FrameLimits {
                 max_frame: config
@@ -353,11 +377,13 @@ impl ClientCodec {
             asked,
             limits: config.limits,
             max_output: config.max_output.max(1),
-            decoder: FrameDecoder::new(Direction::ToClient, takes),
+            decoder: FrameDecoder::new(Direction::ToClient, takes).with_attach(false),
             out: PREFACE.to_vec(),
             sent: 0,
             fresh: true,
+            sent_request: false,
             hello: Hello::Unsent,
+            attach: AttachState::None,
             version: 1,
             capabilities: 0,
             next_request: 1,
@@ -441,6 +467,30 @@ impl ClientCodec {
         self.capabilities & frame::CAP_MOVED != 0
     }
 
+    /// Whether [`CAP_AFFINE`](frame::CAP_AFFINE) is in use on this connection:
+    /// true only after a hello requested it and the server named it too.
+    pub fn reads_affine(&self) -> bool {
+        self.capabilities & frame::CAP_AFFINE != 0
+    }
+
+    /// Whether an `ATTACH` frame was sent and `ATTACHED` has not arrived yet.
+    pub fn awaiting_attach(&self) -> bool {
+        matches!(self.attach, AttachState::Sent(_))
+    }
+
+    /// The server's `ATTACHED` answer, once received (accepted or refused).
+    pub fn attached(&self) -> Option<&Attached> {
+        match &self.attach {
+            AttachState::Answered(attached) => Some(attached),
+            _ => None,
+        }
+    }
+
+    /// The partition this connection is attached to, if `ATTACH` succeeded.
+    pub fn attached_partition(&self) -> Option<PartitionId> {
+        self.attached().filter(|a| a.is_ok()).map(|a| a.partition)
+    }
+
     /// Rewrites an explicit subscribe [`Mark`](zr_core::Mark) to its
     /// compatible whole-record position (`P - 1` for an index, `P` for whole,
     /// no run) when [`CAP_MARKS`](frame::CAP_MARKS) is not in use.
@@ -469,6 +519,8 @@ impl ClientCodec {
             Some(server) => {
                 self.version = server.version.min(crate::VERSION);
                 self.capabilities = server.capabilities & self.own_capabilities();
+                self.decoder
+                    .set_allow_attach(self.capabilities & frame::CAP_AFFINE != 0);
                 self.limits = FrameLimits {
                     max_frame: lower(config.max_frame, server.max_frame),
                     max_blob_frame: lower(config.max_blob_frame, server.max_blob_frame),
@@ -479,6 +531,24 @@ impl ClientCodec {
             None => self.limits = version_1_limits(config),
         }
         self.hello = Hello::Answered(hello);
+    }
+
+    /// Applies the server's `ATTACHED` response, tightening outbound request
+    /// limits when accepted (leaving inbound `takes` limits unchanged so large
+    /// replies still arrive).
+    fn on_attached(&mut self, attached: Attached) {
+        if attached.is_ok() {
+            let lower = |ours: usize, theirs: Option<u64>| {
+                theirs.map_or(ours, |n| ours.min(usize::try_from(n).unwrap_or(usize::MAX)))
+            };
+            self.limits = FrameLimits {
+                max_frame: lower(self.limits.max_frame, attached.max_frame),
+                max_blob_frame: lower(self.limits.max_blob_frame, attached.max_blob_frame),
+                max_batch_frame: lower(self.limits.max_batch_frame, attached.max_batch_frame),
+                max_batch: lower(self.limits.max_batch, attached.max_batch),
+            };
+        }
+        self.attach = AttachState::Answered(attached);
     }
 
     /// Sets the credential that every message from now on carries, unless
@@ -507,6 +577,7 @@ impl ClientCodec {
         frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
         self.fresh = false;
+        self.sent_request = true;
         if !named {
             self.next_request = self.next_request.wrapping_add(1);
         }
@@ -531,6 +602,7 @@ impl ClientCodec {
         frame::put_message_as(&mut self.out, &message, self.limits.max_frame, promises)
             .map_err(ClientError::Request)?;
         self.fresh = false;
+        self.sent_request = true;
         Ok(message.request)
     }
 
@@ -626,6 +698,7 @@ impl ClientCodec {
             }
         }
         self.fresh = false;
+        self.sent_request = true;
         self.next_request = next;
         Ok(())
     }
@@ -644,6 +717,7 @@ impl ClientCodec {
         )
         .map_err(ClientError::Request)?;
         self.fresh = false;
+        self.sent_request = true;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
     }
@@ -652,12 +726,55 @@ impl ClientCodec {
     /// outcome arrives as `Reply::Blob` or a refusal.
     pub fn load_blob(&mut self, blob: &BlobRef) -> Result<RequestId, ClientError> {
         self.ready()?;
+        if self.attached_partition().is_some() && self.limits.max_blob_frame == 0 {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "LOAD_BLOB",
+                "blob frames are not allowed on an attached connection",
+            )));
+        }
         let request = self.next_request;
         frame::put_load_blob(&mut self.out, request, &self.credential, blob)
             .map_err(ClientError::Request)?;
         self.fresh = false;
+        self.sent_request = true;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
+    }
+
+    /// Queues an [`ATTACH`](frame::ATTACH) frame requesting that the server
+    /// hand this connection to `partition`'s serving thread.
+    ///
+    /// Valid only once per connection, after the hello negotiated
+    /// [`CAP_AFFINE`](frame::CAP_AFFINE) and before the first request. While
+    /// awaiting the server's [`ATTACHED`](frame::ATTACHED) answer
+    /// ([`awaiting_attach`](Self::awaiting_attach)), no other frame may be
+    /// queued. The answer is consumed by [`receive`](Self::receive) and made
+    /// available through [`attached`](Self::attached) without emitting a
+    /// [`ClientEvent`].
+    pub fn attach(&mut self, partition: PartitionId) -> Result<(), ClientError> {
+        self.ready()?;
+        if !self.reads_affine() {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "ATTACH",
+                "the partition-affine capability was not negotiated",
+            )));
+        }
+        if self.sent_request {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "ATTACH",
+                "attach must precede the first request",
+            )));
+        }
+        if !matches!(self.attach, AttachState::None) {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "ATTACH",
+                "attach may be sent only once per connection",
+            )));
+        }
+        frame::put_attach(&mut self.out, partition).map_err(ClientError::Request)?;
+        self.fresh = false;
+        self.attach = AttachState::Sent(partition);
+        Ok(())
     }
 
     /// Queues a ping. The server answers with a pong that carries the same
@@ -788,6 +905,27 @@ impl ClientCodec {
                         Err(error) => break Err(error),
                     }
                 }
+                Ok(Some(frame)) if frame.kind == frame::ATTACHED => {
+                    let AttachState::Sent(expected) = self.attach else {
+                        break Err(FrameError::bad_body(
+                            "ATTACHED",
+                            "the server sent an attached answer that answers no attach",
+                        ));
+                    };
+                    match Attached::parse(&frame.body) {
+                        Ok(attached) if attached.partition != expected => {
+                            break Err(FrameError::bad_body(
+                                "ATTACHED",
+                                format!(
+                                    "attached answer names partition {}, expected {expected}",
+                                    attached.partition
+                                ),
+                            ));
+                        }
+                        Ok(attached) => self.on_attached(attached),
+                        Err(error) => break Err(error),
+                    }
+                }
                 // A server of version 1 echoes the hello as it echoes any
                 // ping.
                 Ok(Some(frame))
@@ -868,6 +1006,12 @@ impl ClientCodec {
     fn ready(&self) -> Result<(), ClientError> {
         if let Some(error) = &self.over {
             return Err(error.clone());
+        }
+        if self.awaiting_attach() {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "ATTACH",
+                "wait for ATTACHED before sending another frame",
+            )));
         }
         if self.output_is_full() {
             return Err(ClientError::OutputFull {

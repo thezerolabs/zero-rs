@@ -5184,19 +5184,21 @@ fn a_message_up_to_four_times_its_limit_is_refused_alone_and_a_larger_one_ends_t
 }
 
 /// The frame types each side knows.
-const TO_SERVER: [u8; 5] = [
+const TO_SERVER: [u8; 6] = [
     frame::MESSAGE,
     frame::STORE_BLOB,
     frame::LOAD_BLOB,
     frame::PING,
     frame::MESSAGE_BATCH,
+    frame::ATTACH,
 ];
-const TO_CLIENT: [u8; 5] = [
+const TO_CLIENT: [u8; 6] = [
     frame::OUTBOUND,
     frame::PONG,
     frame::GOAWAY,
     frame::OUTBOUND_BATCH,
     frame::HELLO,
+    frame::ATTACHED,
 ];
 
 type Decoded = (Vec<Frame>, Option<FrameError>);

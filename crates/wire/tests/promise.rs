@@ -2,7 +2,7 @@
 //! capability may send and is sent, and what one that does not never is.
 
 use bytes::Bytes;
-use zero_rs_wire::frame::{self, CAP_PROMISE, CAPABILITIES, Direction, FrameDecoder};
+use zero_rs_wire::frame::{self, CAP_AFFINE, CAP_PROMISE, CAPABILITIES, Direction, FrameDecoder};
 use zero_rs_wire::{ClientCodec, ClientConfig, ClientEvent, FrameLimits, WireCarrier, WireConfig};
 use zr_core::{BlobRef, Lsn, Nanos, Position, Promise, Refusal, RefusalCode};
 use zr_gateway::message::Promised;
@@ -303,7 +303,7 @@ fn with_the_capability_every_positioned_reply_is_wrapped_and_without_it_tags_one
     // The server names only the capabilities this crate knows, whatever
     // its configuration says, and the capability only where it is set to.
     for (server, named) in [
-        (u32::MAX, CAPABILITIES | CAP_PROMISE),
+        (u32::MAX, CAPABILITIES | CAP_PROMISE | CAP_AFFINE),
         (CAPABILITIES, CAPABILITIES),
         (0, 0),
     ] {

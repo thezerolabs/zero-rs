@@ -68,6 +68,9 @@
 //!                       credential, then for each message its
 //!                       length as a var and the message as
 //!                       MESSAGE carries it
+//! 9     ATTACH          var partition id (only when             11
+//!                       CAP_AFFINE is negotiated; once, before
+//!                       the first request)
 //! ```
 //!
 //! Frames a server sends:
@@ -86,6 +89,9 @@
 //! 8     HELLO           the server's hello: u8 version, u32     1025
 //!                       capabilities, then fields, each a var
 //!                       id, a var length and that many bytes
+//! 9     ATTACHED        u8 code (0 = attached, else refusal     1025
+//!                       code), var partition id, then fields
+//!                       as in HELLO (ids 1 to 4)
 //! ```
 //!
 //! A `var` is an unsigned LEB128 integer: seven bits to a byte, the lowest
@@ -101,8 +107,8 @@
 //! listener its operator lets tell it, how keys are placed on the
 //! partitions ([`zr_core::RoutingHash`]). Each side then speaks the lower
 //! of the two versions, and a capability is in use when both named it:
-//! [`frame::CAP_BATCHES`], [`frame::CAP_NOT_LEADER`], [`frame::CAP_MARKS`],
-//! [`frame::CAP_WITHHELD`] and [`frame::CAP_MOVED`]. A server of version 1 answers the hello with a
+//! [`frame::CAP_BATCHES`], [`frame::CAP_NOT_LEADER`], [`frame::CAP_AFFINE`],
+//! [`frame::CAP_MARKS`], [`frame::CAP_WITHHELD`] and [`frame::CAP_MOVED`]. A server of version 1 answers the hello with a
 //! `PONG`, as it answers any ping; the connection then speaks version 1. A
 //! client that sends no hello speaks version 1, and a server sends it
 //! nothing that version 1 does not have.
@@ -290,7 +296,7 @@ pub use carrier::{ABANDONED, REFUSED_STREAM, WireCarrier};
 pub use client::{ClientCodec, ClientConfig, ClientError, ClientEvent};
 pub use config::WireConfig;
 pub use frame::{
-    ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
+    Attached, ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
 };
 
 /// The identifier of the protocol in a TLS or QUIC handshake (ALPN).

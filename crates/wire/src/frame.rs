@@ -18,7 +18,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use zr_core::record::{VarRefusal, get_var, put_var, read_var};
-use zr_core::{BlobRef, PartitionRule, Refusal, RefusalCode, RoutingHash};
+use zr_core::{BlobRef, PartitionId, PartitionRule, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply, RequestId, codec};
 
 /// The size of a frame header: the length field and the type byte.
@@ -97,6 +97,19 @@ pub const DEFAULT_MAX_BATCH_FRAME: usize = (4 << 20) + 64;
 /// [`ServerHello`].
 pub const HELLO: u8 = 8;
 
+/// Client to server: request to attach this connection to one partition's
+/// serving thread. The body is the target partition id as an unsigned LEB128
+/// integer fitting in 32 bits (`0..=u32::MAX`). Sent only once, before the
+/// connection's first request, when both sides named [`CAP_AFFINE`].
+pub const ATTACH: u8 = 9;
+
+/// Server to client: answer to [`ATTACH`]. The body is a status byte (`0` for
+/// attached, otherwise a [`RefusalCode`] byte), the requested partition id as
+/// an unsigned LEB128 integer, and zero or more `(var id, var length, value)`
+/// fields using the same field ids as [`HELLO`]. Unknown field ids are skipped.
+/// See [`Attached`].
+pub const ATTACHED: u8 = 9;
+
 /// The first four bytes of the body of a client's hello.
 pub const HELLO_MAGIC: [u8; 4] = *b"ZRHI";
 
@@ -107,6 +120,23 @@ pub const CLIENT_HELLO_LEN: usize = 13;
 
 /// The largest body of a server's [`HELLO`].
 pub const MAX_HELLO: usize = 1024;
+
+/// The largest body of a client's [`ATTACH`] frame (one 64-bit unsigned LEB128
+/// integer; valid partition ids fit in 32 bits).
+pub const MAX_ATTACH: usize = 10;
+
+/// The largest body of a server's [`ATTACHED`] frame.
+pub const MAX_ATTACHED: usize = MAX_HELLO;
+
+/// Default maximum `MESSAGE` frame length (64 KiB) on an attached connection.
+pub const ATTACHED_MAX_FRAME: usize = zr_gateway::carrier::ATTACHED_MAX_FRAME;
+
+/// Default maximum `MESSAGE_BATCH` frame length (64 KiB) on an attached
+/// connection.
+pub const ATTACHED_MAX_BATCH_FRAME: usize = zr_gateway::carrier::ATTACHED_MAX_BATCH_FRAME;
+
+/// Default maximum messages per `MESSAGE_BATCH` on an attached connection.
+pub const ATTACHED_MAX_BATCH: usize = zr_gateway::carrier::ATTACHED_MAX_BATCH;
 
 /// A capability: a client that names it takes `OUTBOUND_BATCH` frames of up
 /// to 64 KiB with up to 4096 entries; a server that names it takes
@@ -123,6 +153,14 @@ pub const CAP_BATCHES: u32 = 1;
 /// receives `Stopped`, `Internal`, and `Overloaded` in their place, since a
 /// zero-rs 0.2 client cannot read them (D360).
 pub const CAP_NOT_LEADER: u32 = 2;
+
+/// A capability: where both sides name it, the client may send one [`ATTACH`]
+/// frame (type 9) before its first request to hand the connection over to a
+/// partition's thread, and the server answers with [`ATTACHED`] (type 9). Not
+/// among [`CAPABILITIES`]: a server names it only when partition-affine
+/// connections are enabled, and a client names it only when asked via
+/// [`ClientCodec::asking`](crate::ClientCodec::asking).
+pub const CAP_AFFINE: u32 = 4;
 
 /// A capability: a client that names it reads which promise an answer
 /// reached. Where both sides name it, the client may send message flag bits
@@ -155,9 +193,9 @@ pub const CAP_MOVED: u32 = 64;
 /// The capabilities this crate has.
 pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_MARKS | CAP_WITHHELD | CAP_MOVED;
 
-/// Every capability this crate knows: [`CAPABILITIES`] and
+/// Every capability this crate knows: [`CAPABILITIES`], [`CAP_AFFINE`], and
 /// [`CAP_PROMISE`].
-pub(crate) const KNOWN_CAPABILITIES: u32 = CAPABILITIES | CAP_PROMISE;
+pub(crate) const KNOWN_CAPABILITIES: u32 = CAPABILITIES | CAP_PROMISE | CAP_AFFINE;
 
 /// The most the wrapper of a reply that names a position adds to it where
 /// [`CAP_PROMISE`] is in use: an incarnation of at most 5 bytes, a durable
@@ -285,6 +323,40 @@ impl FrameLimits {
     fn batch_entries(&self) -> usize {
         self.max_batch.min(MAX_BATCH)
     }
+
+    /// Lowers these limits to the attached-connection limits: `max_frame` and
+    /// `max_batch_frame` at most [`ATTACHED_MAX_FRAME`] (64 KiB), `max_batch`
+    /// at most `intake_burst.max(1)` and [`ATTACHED_MAX_BATCH`] (1,024), and
+    /// `max_blob_frame` set to `0` (blob frames disallowed).
+    pub fn attached(self, intake_burst: usize) -> FrameLimits {
+        FrameLimits {
+            max_frame: self.max_frame.min(ATTACHED_MAX_FRAME),
+            max_blob_frame: 0,
+            max_batch_frame: self.max_batch_frame.min(ATTACHED_MAX_BATCH_FRAME),
+            max_batch: self
+                .max_batch
+                .min(intake_burst.max(1))
+                .min(ATTACHED_MAX_BATCH),
+        }
+    }
+
+    /// Intersects these ordinary limits with `attached` when a partition thread
+    /// adopts the connection. Never raises any limit above `self`.
+    pub(crate) fn intersect_attached(
+        self,
+        attached: zr_gateway::carrier::AttachedLimits,
+    ) -> FrameLimits {
+        FrameLimits {
+            max_frame: self
+                .max_frame
+                .min(attached.max_frame.max(crate::config::MIN_FRAME_LIMIT)),
+            max_blob_frame: self.max_blob_frame.min(attached.max_blob_frame),
+            max_batch_frame: self
+                .max_batch_frame
+                .min(attached.max_batch_frame.max(crate::config::MIN_FRAME_LIMIT)),
+            max_batch: self.max_batch.min(attached.max_batch.max(1)).min(MAX_BATCH),
+        }
+    }
 }
 
 /// Which way a stream of frames travels. The two directions have different
@@ -298,19 +370,27 @@ pub enum Direction {
 }
 
 /// The largest length a frame of `kind` may have, or `None` if the direction
-/// has no such type.
-fn limit_for(direction: Direction, limits: &FrameLimits, kind: u8) -> Option<usize> {
+/// has no such type (or if type 9 is disabled because [`CAP_AFFINE`] was not
+/// negotiated).
+fn limit_for(
+    direction: Direction,
+    limits: &FrameLimits,
+    kind: u8,
+    allow_attach: bool,
+) -> Option<usize> {
     Some(match (direction, kind) {
         (Direction::ToServer, MESSAGE) => limits.max_frame,
         (Direction::ToServer, STORE_BLOB) => limits.max_blob_frame,
         (Direction::ToServer, LOAD_BLOB) => LOAD_BLOB_MIN + MAX_BLOB_CREDENTIAL,
         (Direction::ToServer, PING) => 1 + MAX_PING,
         (Direction::ToServer, MESSAGE_BATCH) => limits.max_batch_frame,
+        (Direction::ToServer, ATTACH) if allow_attach => 1 + MAX_ATTACH,
         (Direction::ToClient, OUTBOUND) => limits.max_outbound(),
         (Direction::ToClient, PONG) => 1 + MAX_PING,
         (Direction::ToClient, GOAWAY) => 2 + MAX_GOAWAY_DETAIL,
         (Direction::ToClient, OUTBOUND_BATCH) => limits.max_batch_frame,
         (Direction::ToClient, HELLO) => 1 + MAX_HELLO,
+        (Direction::ToClient, ATTACHED) if allow_attach => 1 + MAX_ATTACHED,
         // A frame of a type this side does not know, which it may skip, is
         // held to the limit of an ordinary frame.
         (_, kind) if is_skippable(kind) => limits.max_frame,
@@ -445,7 +525,8 @@ const FIELD_PARTITION_RULE: u64 = 12;
 /// Each limit is the server's setting of the same name, or `None` if the
 /// hello does not carry it. Field ids 1 to 6 carry them, in the order of
 /// the fields here, each as an unsigned LEB128 integer; id 7 is kept for the
-/// largest payload of a message, and id 8 is reserved. Id 9 carries the
+/// largest payload of a message, and id 8 is unused (field 9 already carries
+/// the partition count for partition-affine clients). Id 9 carries the
 /// number of partitions and id 11 the idle timeout, each as one integer.
 /// Id 10 carries how keys are placed: the scheme's byte and then its key
 /// ([`RoutingHash`]). Id 12 carries the [`PartitionRule`]: tag `0` with no
@@ -679,6 +760,167 @@ fn put_field(out: &mut Vec<u8>, id: u64, value: Option<u64>) {
     }
 }
 
+/// Formats an unsigned LEB128 decoding failure as a [`FrameError::BadBody`].
+fn var_error(frame: &'static str, field: &'static str, why: VarRefusal) -> FrameError {
+    let what = match why {
+        VarRefusal::EndsFirst => "is cut short",
+        VarRefusal::NotShortest => "is not in its shortest form",
+        VarRefusal::Past64 => "is past 64 bits",
+    };
+    FrameError::bad_body(frame, format!("{field} {what}"))
+}
+
+/// A server's answer to [`ATTACH`]: the body of an [`ATTACHED`] frame.
+///
+/// When `refusal` is `None` (wire status byte `0`), the connection is attached
+/// to `partition` and any announced fields (`1..=4`, matching [`HELLO`]'s ids)
+/// tighten the inbound limits from this frame on. When `refusal` is `Some`,
+/// the connection remains an ordinary connection with its hello limits.
+/// Unknown field ids are skipped by length.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Attached {
+    /// `None` for wire code `0` (attached), or `Some(code)` for a refusal code.
+    pub refusal: Option<RefusalCode>,
+    /// The partition id requested by the client's [`ATTACH`] frame.
+    pub partition: PartitionId,
+    /// Attached `max_frame` limit (field 1), if announced.
+    pub max_frame: Option<u64>,
+    /// Attached `max_blob_frame` limit (field 2; `0` disallows blobs), if
+    /// announced.
+    pub max_blob_frame: Option<u64>,
+    /// Attached `max_batch_frame` limit (field 3), if announced.
+    pub max_batch_frame: Option<u64>,
+    /// Attached `max_batch` limit (field 4), if announced.
+    pub max_batch: Option<u64>,
+}
+
+impl Attached {
+    /// A successful [`ATTACHED`] answer carrying `limits` in fields 1 to 4.
+    pub fn ok(partition: PartitionId, limits: FrameLimits) -> Attached {
+        Attached {
+            refusal: None,
+            partition,
+            max_frame: Some(limits.max_frame as u64),
+            max_blob_frame: Some(limits.max_blob_frame as u64),
+            max_batch_frame: Some(limits.max_batch_frame as u64),
+            max_batch: Some(limits.max_batch as u64),
+        }
+    }
+
+    /// A refused [`ATTACHED`] answer with no limit overrides.
+    pub fn refused(partition: PartitionId, code: RefusalCode) -> Attached {
+        Attached {
+            refusal: Some(code),
+            partition,
+            max_frame: None,
+            max_blob_frame: None,
+            max_batch_frame: None,
+            max_batch: None,
+        }
+    }
+
+    /// Whether the server accepted the attach request (status byte `0`).
+    pub fn is_ok(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    /// Parses the body of an [`ATTACHED`] frame.
+    ///
+    /// Wire byte `0` decodes to `refusal: None`; any unknown non-zero byte
+    /// decodes to `Some(RefusalCode::Unknown)`. Unknown TLV field ids are
+    /// skipped by length. Truncated fields, non-shortest varints, values past
+    /// 64 bits, partition ids past 32 bits, or malformed known fields fail
+    /// with [`FrameError::BadBody`].
+    pub fn parse(body: &[u8]) -> Result<Attached, FrameError> {
+        const NAME: &str = "ATTACHED";
+        let Some((&code, rest)) = body.split_first() else {
+            return Err(FrameError::bad_body(NAME, "missing status code"));
+        };
+        let refusal = RefusalCode::from_wire(code);
+        let (raw_part, used) = read_var(rest).map_err(|why| var_error(NAME, "partition", why))?;
+        let partition = PartitionId::try_from(raw_part)
+            .map_err(|_| FrameError::bad_body(NAME, "partition number is past 32 bits"))?;
+        let mut attached = Attached {
+            refusal,
+            partition,
+            max_frame: None,
+            max_blob_frame: None,
+            max_batch_frame: None,
+            max_batch: None,
+        };
+        let mut at = 1 + used;
+        while at < body.len() {
+            let (id, used) =
+                read_var(&body[at..]).map_err(|why| var_error(NAME, "a field's id", why))?;
+            at += used;
+            let (len, used) =
+                read_var(&body[at..]).map_err(|why| var_error(NAME, "a field's length", why))?;
+            at += used;
+            if len > (body.len() - at) as u64 {
+                return Err(FrameError::bad_body(NAME, "a field is cut short"));
+            }
+            let value = &body[at..at + len as usize];
+            at += len as usize;
+            let slot = match id {
+                FIELD_MAX_FRAME => &mut attached.max_frame,
+                FIELD_MAX_BLOB_FRAME => &mut attached.max_blob_frame,
+                FIELD_MAX_BATCH_FRAME => &mut attached.max_batch_frame,
+                FIELD_MAX_BATCH => &mut attached.max_batch,
+                // A field of a later version.
+                _ => continue,
+            };
+            match read_var(value) {
+                Ok((v, used)) if used == value.len() => *slot = Some(v),
+                _ => {
+                    return Err(FrameError::bad_body(
+                        NAME,
+                        format!("field {id} is not one integer"),
+                    ));
+                }
+            }
+        }
+        Ok(attached)
+    }
+}
+
+/// Appends a client-to-server [`ATTACH`] frame naming `partition` to `out`.
+pub fn put_attach(out: &mut Vec<u8>, partition: PartitionId) -> Result<(), FrameError> {
+    let start = begin(out, ATTACH);
+    put_var(out, u64::from(partition));
+    end(out, start, 1 + MAX_ATTACH)
+}
+
+/// Appends a server-to-client [`ATTACHED`] frame carrying `attached` to `out`.
+pub fn put_attached(out: &mut Vec<u8>, attached: &Attached) -> Result<(), FrameError> {
+    let start = begin(out, ATTACHED);
+    let code = attached.refusal.map_or(0u8, |c| c as u8);
+    out.push(code);
+    put_var(out, u64::from(attached.partition));
+    for (id, value) in [
+        (FIELD_MAX_FRAME, attached.max_frame),
+        (FIELD_MAX_BLOB_FRAME, attached.max_blob_frame),
+        (FIELD_MAX_BATCH_FRAME, attached.max_batch_frame),
+        (FIELD_MAX_BATCH, attached.max_batch),
+    ] {
+        put_field(out, id, value);
+    }
+    end(out, start, 1 + MAX_ATTACHED)
+}
+
+/// Parses the body of a client-to-server [`ATTACH`] frame.
+fn parse_attach(body: &[u8]) -> Result<PartitionId, FrameError> {
+    const NAME: &str = "ATTACH";
+    let (raw, used) = read_var(body).map_err(|why| var_error(NAME, "partition", why))?;
+    if used != body.len() {
+        return Err(FrameError::bad_body(
+            NAME,
+            format!("trailing bytes after partition: {}", body.len() - used),
+        ));
+    }
+    PartitionId::try_from(raw)
+        .map_err(|_| FrameError::bad_body(NAME, "partition number is past 32 bits"))
+}
+
 /// What a decoder that takes frames that are too large returns: see
 /// [`FrameDecoder::taking_oversize`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -732,6 +974,9 @@ struct Skip {
 pub struct FrameDecoder {
     direction: Direction,
     limits: FrameLimits,
+    /// Whether frame type 9 (`ATTACH` / `ATTACHED`) is recognized; connections
+    /// disable it until [`CAP_AFFINE`] is negotiated.
+    allow_attach: bool,
     /// Whether a `MESSAGE` or `STORE_BLOB` that is too large is discarded
     /// rather than an error.
     oversize: bool,
@@ -755,6 +1000,7 @@ impl FrameDecoder {
         FrameDecoder {
             direction,
             limits,
+            allow_attach: true,
             oversize: false,
             blob_passed_over: false,
             header: [0; HEADER_LEN],
@@ -764,6 +1010,25 @@ impl FrameDecoder {
             skip: None,
             failed: None,
         }
+    }
+
+    /// Controls whether frame type 9 (`ATTACH` / `ATTACHED`) is recognized.
+    /// When `false`, type 9 fails at the header with [`FrameError::UnknownType`].
+    pub fn with_attach(mut self, allow: bool) -> FrameDecoder {
+        self.allow_attach = allow;
+        self
+    }
+
+    /// Updates whether frame type 9 (`ATTACH` / `ATTACHED`) is recognized.
+    pub fn set_allow_attach(&mut self, allow: bool) {
+        self.allow_attach = allow;
+    }
+
+    /// Replaces the decoder's frame limits between frames (for example, once a
+    /// connection attaches to a partition).
+    pub fn set_limits(&mut self, limits: FrameLimits) {
+        debug_assert!(!self.is_mid_frame(), "limits changed mid-frame");
+        self.limits = limits;
     }
 
     /// The same decoder, except that a `MESSAGE` longer than its limit, but
@@ -816,12 +1081,18 @@ impl FrameDecoder {
     /// Whether a frame of `kind` with length `len`, over its limit `max`, is
     /// discarded rather than an error.
     fn takes_oversize(&self, kind: u8, len: usize, max: usize) -> bool {
-        let factor = match kind {
-            MESSAGE => OVERSIZE_FACTOR,
-            STORE_BLOB if !self.blob_passed_over => BLOB_OVERSIZE_FACTOR,
-            _ => return false,
-        };
-        self.oversize && self.direction == Direction::ToServer && len <= max.saturating_mul(factor)
+        if !self.oversize || self.direction != Direction::ToServer {
+            return false;
+        }
+        match kind {
+            MESSAGE => len <= max.saturating_mul(OVERSIZE_FACTOR),
+            // On an attached connection (`max_blob_frame == 0`), discard small
+            // `STORE_BLOB` frames up to `4 * max_frame` without allocating the
+            // body so the carrier can read the request id and refuse `Unsupported`.
+            STORE_BLOB if max == 0 => len <= self.limits.max_frame.saturating_mul(OVERSIZE_FACTOR),
+            STORE_BLOB if !self.blob_passed_over => len <= max.saturating_mul(BLOB_OVERSIZE_FACTOR),
+            _ => false,
+        }
     }
 
     /// Discards what has arrived of the frame being skipped, and returns it
@@ -873,12 +1144,12 @@ impl FrameDecoder {
             if self.have < HEADER_LEN {
                 return Ok(None);
             }
-            let max = limit_for(self.direction, &self.limits, kind)
+            let max = limit_for(self.direction, &self.limits, kind, self.allow_attach)
                 .ok_or(FrameError::UnknownType(kind))?;
             if len > max && !self.takes_oversize(kind, len, max) {
                 return Err(FrameError::TooLarge { kind, len, max });
             }
-            if len > max && kind == STORE_BLOB {
+            if len > max && kind == STORE_BLOB && max > 0 {
                 self.blob_passed_over = true;
             }
             if len > max || is_skippable(kind) {
@@ -982,6 +1253,12 @@ pub enum ClientFrame {
         /// The messages, at least one.
         messages: Vec<Message>,
     },
+    /// A request to attach this connection to one partition's serving thread
+    /// (frame type 9, sent only when [`CAP_AFFINE`] is in use).
+    Attach {
+        /// The target partition id.
+        partition: PartitionId,
+    },
 }
 
 impl ClientFrame {
@@ -1071,6 +1348,7 @@ impl ClientFrame {
                     messages,
                 })
             }
+            ATTACH => parse_attach(&body).map(|partition| ClientFrame::Attach { partition }),
             kind => Err(FrameError::UnknownType(kind)),
         }
     }
@@ -1899,7 +2177,7 @@ mod tests {
     fn bad_headers_are_errors_and_the_decoder_stays_failed() {
         let cases: [(&[u8], FrameError); 5] = [
             (&[0, 0, 0, 0], FrameError::ZeroLength),
-            (&[1, 0, 0, 0, 9], FrameError::UnknownType(9)),
+            (&[1, 0, 0, 0, 10], FrameError::UnknownType(10)),
             (&[1, 0, 0, 0, 0], FrameError::UnknownType(0)),
             // A GOAWAY does not travel towards the server.
             (&[2, 0, 0, 0, 5, 6], FrameError::UnknownType(5)),

@@ -3,17 +3,20 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, PartitionRule, Place, PlacementKeyError, Refusal, RefusalCode, RoutingHash};
+use zr_core::{
+    Nanos, PartitionId, PartitionRule, Place, PlacementKeyError, Refusal, RefusalCode, RoutingHash,
+};
+use zr_gateway::carrier::AttachedLimits;
 use zr_gateway::{
     After, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read,
-    Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
+    Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, Transport, codec,
 };
 
 use crate::PREFACE;
 use crate::config::WireConfig;
 use crate::frame::{
-    self, ClientFrame, ClientHello, Direction, Frame, FrameDecoder, FrameError, FrameLimits, Item,
-    Received, ServerHello, Taken,
+    self, Attached, ClientFrame, ClientHello, Direction, Frame, FrameDecoder, FrameError,
+    FrameLimits, Item, Received, ServerHello, Taken,
 };
 
 /// The code the carrier gives to [`Connection::close`] when it gives a
@@ -60,9 +63,12 @@ const SHUTTING_DOWN: &str = "the server is shutting down";
 const MILLISECOND: Nanos = 1_000_000;
 
 /// The decoder of a connection's frames: one that refuses a request that is
-/// too large alone, up to a point.
+/// too large alone, up to a point, and treats frame type 9 (`ATTACH`) as
+/// unknown until [`CAP_AFFINE`](frame::CAP_AFFINE) is negotiated.
 fn decoder(limits: FrameLimits) -> FrameDecoder {
-    FrameDecoder::new(Direction::ToServer, limits).taking_oversize()
+    FrameDecoder::new(Direction::ToServer, limits)
+        .taking_oversize()
+        .with_attach(false)
 }
 
 /// How far along the connection is.
@@ -212,6 +218,17 @@ pub struct WireCarrier {
     /// promise is read from it, and a reply that names a position is sent
     /// wrapped with where its partition stood.
     promises: bool,
+    /// Both sides named [`CAP_AFFINE`](frame::CAP_AFFINE): frame type 9
+    /// (`ATTACH` / `ATTACHED`) is understood on this connection.
+    reads_affine: bool,
+    /// The client has already sent an `ATTACH` frame; any subsequent `ATTACH`
+    /// is refused with `BadMessage` while keeping the connection open.
+    attach_seen: bool,
+    /// An `ATTACH` frame was accepted by [`Dispatch::attach`] and the carrier
+    /// is holding all further input until [`Carrier::finish_attach`] runs.
+    attach_pending: Option<PartitionId>,
+    /// The partition this connection is attached to after adoption succeeded.
+    attached: Option<PartitionId>,
     /// How many replies were not sent as they were because the client
     /// cannot read them: see [`WireCarrier::withheld`].
     withheld: u64,
@@ -305,6 +322,10 @@ impl WireCarrier {
             reads_marks: false,
             reads_withheld: false,
             promises: false,
+            reads_affine: false,
+            attach_seen: false,
+            attach_pending: None,
+            attached: None,
             withheld: 0,
             version: 1,
             hello: false,
@@ -416,6 +437,21 @@ impl WireCarrier {
         self.out.len() - self.sent
     }
 
+    /// Whether both sides negotiated [`CAP_AFFINE`](frame::CAP_AFFINE).
+    pub fn reads_affine(&self) -> bool {
+        self.reads_affine
+    }
+
+    /// The partition this connection is attached to, once adoption succeeded.
+    pub fn attached_partition(&self) -> Option<PartitionId> {
+        self.attached
+    }
+
+    /// The inbound frame limits currently enforced on this connection.
+    pub fn limits(&self) -> &FrameLimits {
+        &self.limits
+    }
+
     /// Starts closing the connection from the server's side, for example
     /// when the server shuts down.
     ///
@@ -467,11 +503,13 @@ impl WireCarrier {
         matches!(self.phase, Phase::Preface | Phase::Open | Phase::Draining)
     }
 
-    /// Whether reading has to wait: for the gateway to answer, or for the
-    /// client to take what is queued for it. While draining, no new request is
-    /// added to `in_flight`, so only queued output holds reading back.
+    /// Whether reading has to wait: for a pending partition attach hand-over,
+    /// for the gateway to answer, or for the client to take what is queued for
+    /// it. While draining, no new request is added to `in_flight`, so only
+    /// queued output holds reading back.
     fn held(&self) -> bool {
-        (self.phase == Phase::Open && self.in_flight >= self.max_in_flight)
+        self.attach_pending.is_some()
+            || (self.phase == Phase::Open && self.in_flight >= self.max_in_flight)
             || self.pending_output() >= self.max_pending
     }
 
@@ -607,7 +645,7 @@ impl WireCarrier {
         now: Nanos,
         buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
-        if self.peer_end {
+        if self.peer_end || gateway.input_paused() {
             return false;
         }
         let pings_only = self.held();
@@ -681,7 +719,8 @@ impl WireCarrier {
     /// answer pings: it does while the connection is open, the client takes
     /// its output, and no frame has begun to arrive.
     fn takes_pings(&self) -> bool {
-        self.phase == Phase::Open
+        self.attach_pending.is_none()
+            && self.phase == Phase::Open
             && self.pending_output() < self.max_pending
             && !self.decoder.is_mid_frame()
     }
@@ -718,7 +757,8 @@ impl WireCarrier {
             self.kept_from = 0;
             self.kept_at = None;
         }
-        self.on_frame(ping, self.kept_early, now, gateway, now);
+        gateway.frame_decoded(len - (frame::HEADER_LEN - 1));
+        self.on_frame(ping, self.kept_early, false, now, gateway, now);
     }
 
     /// Keeps bytes that were read and not taken, behind what is kept
@@ -768,7 +808,7 @@ impl WireCarrier {
                     }
                 }
                 Phase::Open | Phase::Draining => {
-                    if self.held() {
+                    if self.held() || gateway.input_paused() {
                         break;
                     }
                     let offered = input.len();
@@ -777,9 +817,16 @@ impl WireCarrier {
                             let started = self.frame_at.take().unwrap_or(read_at);
                             // The next frame starts with a time of its own.
                             self.arriving = None;
+                            let wire_len = match &item {
+                                Item::Frame(frame) => 1 + frame.body.len(),
+                                Item::Oversize { len, .. } => *len,
+                            };
+                            gateway.frame_decoded(wire_len);
+                            let non_tcp =
+                                conn.is_multi_stream() || conn.info().transport == Transport::Quic;
                             match item {
                                 Item::Frame(frame) => {
-                                    self.on_frame(frame, early, started, gateway, now)
+                                    self.on_frame(frame, early, non_tcp, started, gateway, now)
                                 }
                                 Item::Oversize {
                                     kind,
@@ -831,6 +878,7 @@ impl WireCarrier {
         &mut self,
         frame: Frame,
         early: bool,
+        non_tcp: bool,
         started: Nanos,
         gateway: &mut dyn Dispatch,
         now: Nanos,
@@ -892,6 +940,17 @@ impl WireCarrier {
                 if self.refuse_id_in_use(request, started, gateway) {
                     return;
                 }
+                if self.limits.max_blob_frame == 0 {
+                    self.refuse(
+                        request,
+                        Refusal::new(
+                            RefusalCode::Unsupported,
+                            "blob frames are not allowed on an attached connection",
+                        ),
+                        started,
+                    );
+                    return;
+                }
                 let mut ask = Message::store_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.store_blob(ask, data) {
@@ -919,6 +978,17 @@ impl WireCarrier {
                 if self.refuse_id_in_use(request, started, gateway) {
                     return;
                 }
+                if self.limits.max_blob_frame == 0 {
+                    self.refuse(
+                        request,
+                        Refusal::new(
+                            RefusalCode::Unsupported,
+                            "blob frames are not allowed on an attached connection",
+                        ),
+                        started,
+                    );
+                    return;
+                }
                 let mut ask = Message::load_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.load_blob(ask, blob) {
@@ -931,7 +1001,7 @@ impl WireCarrier {
             }
             ClientFrame::Ping(body) => {
                 if first && let Some(hello) = ClientHello::parse(&body) {
-                    self.on_hello(hello);
+                    self.on_hello(hello, gateway);
                     return;
                 }
                 if body[..] == *frame::NOT_LEADER_PING
@@ -945,13 +1015,56 @@ impl WireCarrier {
                 // A ping's body is never longer than a pong's may be.
                 let _ = frame::put_pong(&mut self.out, &body);
             }
+            ClientFrame::Attach { partition } => {
+                if !self.reads_affine {
+                    self.fail(&FrameError::UnknownType(frame::ATTACH), now);
+                    return;
+                }
+                if self.phase == Phase::Draining {
+                    self.queue_attached(&Attached::refused(partition, RefusalCode::ShuttingDown));
+                    return;
+                }
+                if self.attach_seen
+                    || self.attached.is_some()
+                    || self.attach_pending.is_some()
+                    || self.highest.is_some()
+                    || self.in_flight > 0
+                    || !self.subs.is_empty()
+                {
+                    self.queue_attached(&Attached::refused(partition, RefusalCode::BadMessage));
+                    return;
+                }
+                self.attach_seen = true;
+                if non_tcp {
+                    self.queue_attached(&Attached::refused(partition, RefusalCode::Unsupported));
+                    return;
+                }
+                match gateway.attach(partition) {
+                    Ok(()) => {
+                        self.attach_pending = Some(partition);
+                    }
+                    Err(refusal) => {
+                        self.queue_attached(&Attached::refused(partition, refusal.code));
+                    }
+                }
+            }
         }
     }
 
+    /// Queues an `ATTACHED` frame, closing any open outbound batch span first.
+    fn queue_attached(&mut self, attached: &Attached) {
+        self.joinable = None;
+        let _ = frame::put_attached(&mut self.out, attached);
+    }
+
     /// Takes a client's hello and answers it with the server's.
-    fn on_hello(&mut self, hello: ClientHello) {
-        // The server names what it is set to, of what this crate knows.
-        let named = self.config.capabilities & frame::KNOWN_CAPABILITIES;
+    fn on_hello(&mut self, hello: ClientHello, gateway: &dyn Dispatch) {
+        // The server names what it is set to, of what this crate knows, plus
+        // `CAP_AFFINE` when the dispatch explicitly enables attaching.
+        let mut named = self.config.capabilities & frame::KNOWN_CAPABILITIES;
+        if gateway.supports_attach() {
+            named |= frame::CAP_AFFINE;
+        }
         let both = hello.capabilities & named;
         self.hello = true;
         self.version = hello.version.min(crate::VERSION);
@@ -965,6 +1078,8 @@ impl WireCarrier {
         self.reads_marks = both & frame::CAP_MARKS != 0;
         self.reads_withheld = both & frame::CAP_WITHHELD != 0;
         self.promises = both & frame::CAP_PROMISE != 0;
+        self.reads_affine = both & frame::CAP_AFFINE != 0;
+        self.decoder.set_allow_attach(self.reads_affine);
         // The client takes no longer frame than it said, and every frame
         // limit is at least the floor, which a refusal always fits. Where
         // replies are wrapped, each may be longer by the wrapper.
@@ -983,7 +1098,10 @@ impl WireCarrier {
             max_batch: limit(self.limits.max_batch),
             max_in_flight: limit(self.max_in_flight),
             max_subscriptions: limit(self.config.max_subscriptions),
-            partitions: self.partitions.map(u64::from),
+            partitions: self
+                .partitions
+                .or_else(|| gateway.partitions())
+                .map(u64::from),
             routing: self.routing_hash,
             idle_timeout_ms: Some(self.config.idle_timeout / MILLISECOND),
             partition_rule: self.partition_rule,
@@ -1044,6 +1162,8 @@ impl WireCarrier {
                     .map(|(request, _)| (request, *kind == Kind::Unsubscribe as u8)),
                 _ => None,
             },
+            // A valid `STORE_BLOB` carries at least type (1) + request id (8) + credential length (2).
+            _ if len < 11 => None,
             _ => head
                 .first_chunk::<8>()
                 .map(|id| (u64::from_le_bytes(*id), false)),
@@ -1053,8 +1173,19 @@ impl WireCarrier {
             return;
         };
         self.sent(request);
-        let detail = format!("the request is {len} bytes, over the limit of {max}");
-        let refusal = Refusal::new(RefusalCode::TooLarge, detail);
+        let refusal = if kind == frame::STORE_BLOB && max == 0 {
+            if self.phase == Phase::Draining {
+                Refusal::new(RefusalCode::ShuttingDown, SHUTTING_DOWN)
+            } else {
+                Refusal::new(
+                    RefusalCode::Unsupported,
+                    "blob frames are not allowed on an attached connection",
+                )
+            }
+        } else {
+            let detail = format!("the request is {len} bytes, over the limit of {max}");
+            Refusal::new(RefusalCode::TooLarge, detail)
+        };
         if unsubscribe {
             self.refuse_ending(request, refusal, started, gateway);
         } else if !self.refuse_id_in_use(request, started, gateway) {
@@ -1571,13 +1702,18 @@ impl WireCarrier {
         // rest of the frame is not being taken, so no time is held against
         // it, and it starts with a time of its own when reading goes on
         // (DX11802).
+        let paused = gateway.input_paused();
         let arriving = self.config.min_rate != 0 && self.decoder.is_mid_frame();
-        if !arriving || self.held() {
+        if !arriving || self.held() || paused {
             self.arriving = None;
         } else if self.arriving.is_none() {
             self.arriving = Some(Pace::start(now, self.config.idle_timeout));
         }
-        if self.in_flight > 0 || self.pending_output() > 0 {
+        if self.in_flight > 0
+            || self.pending_output() > 0
+            || self.attach_pending.is_some()
+            || (paused && (self.kept_from < self.kept.len() || self.readable))
+        {
             // The client is waiting for the server, not the other way
             // round, so this time is not held against it. It may also be
             // the carrier that takes no more requests, with the client's
@@ -1659,6 +1795,7 @@ impl WireCarrier {
         frame::put_goaway(&mut self.out, code, detail);
         self.joinable = None;
         self.phase = Phase::Closing;
+        self.attach_pending = None;
         self.closing_at = Some(now.saturating_add(self.config.write_timeout));
         self.preface_at = None;
         self.idle_at = None;
@@ -1689,6 +1826,7 @@ impl WireCarrier {
     /// Enters the final state and lets go of every buffer.
     fn finished(&mut self) {
         self.phase = Phase::Done;
+        self.attach_pending = None;
         self.charge.shrink(0);
         self.out = Vec::new();
         self.sent = 0;
@@ -1888,6 +2026,43 @@ impl Carrier for WireCarrier {
             }
         }
         true
+    }
+
+    fn pending_attach(&self) -> Option<PartitionId> {
+        self.attach_pending
+    }
+
+    fn finish_attach(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        outcome: Result<AttachedLimits, RefusalCode>,
+        now: Nanos,
+    ) {
+        let Some(partition) = self.attach_pending.take() else {
+            return;
+        };
+        if !matches!(self.phase, Phase::Open | Phase::Draining) {
+            return;
+        }
+        self.start(conn, now);
+        match outcome {
+            Ok(requested) => {
+                let next = self.limits.intersect_attached(requested);
+                self.limits = next;
+                self.decoder.set_limits(next);
+                self.attached = Some(partition);
+                self.queue_attached(&Attached::ok(partition, next));
+            }
+            Err(code) => {
+                self.queue_attached(&Attached::refused(partition, code));
+            }
+        }
+        if !self.poll_events(conn) {
+            return;
+        }
+        self.pump(conn, gateway, now);
+        self.expire(conn, gateway, now);
     }
 }
 
