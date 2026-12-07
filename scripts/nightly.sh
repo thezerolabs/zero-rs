@@ -64,11 +64,11 @@ served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --tes
 dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
 hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --test group_hops -- --nocapture
 conformance  scripts/conformance/run.sh selftest && scripts/conformance/run.sh
+connections  scripts/connections.sh
 upgrade  rm -rf target/nightly/upgrade/tag && mkdir -p target/nightly/upgrade/tag && git archive v0.2.0 | tar -x -C target/nightly/upgrade/tag && sh crates/zero-rs/tests/fixtures/0.2.0/make.sh against target/nightly/upgrade/tag target/nightly/upgrade .
 EOF
 }
 # Steps that wait for what they would run. Each becomes a line above once it is in the repository:
-#   a test of 100,000 connections held at once
 #   the tests of nodes of two versions in one group
 #   a dependency audit (cargo deny check)
 #   the public API compared with the last release's
@@ -92,7 +92,7 @@ run() {
     echo "nightly: $1: FAILED with exit $code, ${took}s"
     failed="$failed $1"
   fi
-  grep -E '^fuzz: |^conformance: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
+  grep -E '^fuzz: |^conformance: |^connections: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
     head -n 60
   if [ "$code" -ne 0 ]; then
     # The test harness gives back what a failed test printed between `---- <name> stdout ----`
