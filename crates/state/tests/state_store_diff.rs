@@ -107,6 +107,7 @@ enum DiffOp {
         value: Vec<u8>,
     },
     Delete {
+        table: TableId,
         key: Vec<u8>,
     },
     DeleteRange {
@@ -132,8 +133,12 @@ impl RefState {
             DiffOp::Put { key, value } => {
                 self.records.insert(key.clone(), value.clone());
             }
-            DiffOp::Delete { key } => {
-                self.records.remove(key);
+            DiffOp::Delete { table, key } => {
+                if *table == RECORDS {
+                    self.records.remove(key);
+                } else if *table == COUNTERS {
+                    self.counters.remove(key);
+                }
             }
             DiffOp::DeleteRange { table, from, to } => {
                 if from >= to {
@@ -316,7 +321,7 @@ fn write_ops_to_store(store: &mut DiskStore, lsn: Lsn, ops: &[DiffOp]) {
     for op in ops {
         match op {
             DiffOp::Put { key, value } => w.put(RECORDS, key, value),
-            DiffOp::Delete { key } => w.delete(RECORDS, key),
+            DiffOp::Delete { table, key } => w.delete(*table, key),
             DiffOp::DeleteRange { table, from, to } => w.delete_range(*table, from, to),
             DiffOp::Add { key, delta } => w.add(COUNTERS, key, delta),
         }
@@ -579,7 +584,10 @@ fn run_diff_seed(seed: u64) {
                     key: k,
                     value: pick_value(&mut rng, step),
                 }),
-                4 | 5 => ops.push(DiffOp::Delete { key: k }),
+                4 | 5 => {
+                    let table = if rng.chance(3, 4) { RECORDS } else { COUNTERS };
+                    ops.push(DiffOp::Delete { table, key: k });
+                }
                 6 => {
                     let i1 = rng.below(keys.len() as u64) as usize;
                     let i2 = rng.below(keys.len() as u64) as usize;
@@ -897,6 +905,17 @@ fn differential_edge_keys_oversized_values_and_block_cutting_erases() {
             DiffOp::Add {
                 key: b"cnt-zero".to_vec(),
                 delta: [-42, 99],
+            },
+            // Point-delete an existing flushed counter and re-add in the same
+            // memtable to exercise tombstone-to-Put conversion without folding
+            // the older flushed run value.
+            DiffOp::Delete {
+                table: COUNTERS,
+                key: b"span-009".to_vec(),
+            },
+            DiffOp::Add {
+                key: b"span-009".to_vec(),
+                delta: [5, -3],
             },
             // Re-insert a counter inside the range-deleted window after the erase.
             DiffOp::Add {

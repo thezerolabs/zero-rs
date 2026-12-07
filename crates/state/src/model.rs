@@ -22,9 +22,10 @@
 //! the processor while it could still run. Three is what a model uses when
 //! the variable is not set.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 
@@ -369,10 +370,12 @@ mod hold_model {
     }
 
     /// A version carrying pinned on-disk run file ids: asserts no drop runs
-    /// before an in-flight read completes.
+    /// and every referenced file remains in `Readers::pinned_file_ids` while
+    /// an in-flight read executes.
     struct PinnedVersion {
         position: Lsn,
         files: Vec<(FileId, u64)>,
+        readers: Arc<Readers>,
         reads: Arc<AtomicUsize>,
         drops: Arc<AtomicUsize>,
     }
@@ -402,6 +405,15 @@ mod hold_model {
                 0,
                 "pinned version dropped before in-flight read completed"
             );
+            let mut pinned = BTreeSet::new();
+            self.readers.pinned_file_ids(&mut pinned);
+            for &(id, _) in &self.files {
+                assert!(
+                    pinned.contains(&id),
+                    "pinned file {id} dropped from pinned_file_ids during in-flight read"
+                );
+            }
+            assert_eq!(self.readers.pin_bytes(), self.files[0].1);
             self.reads.fetch_add(1, Ordering::SeqCst);
             out.clear();
             out.extend_from_slice(&self.position.0.to_le_bytes());
@@ -454,12 +466,21 @@ mod hold_model {
             let v1: std::sync::Arc<dyn Snapshot> = std::sync::Arc::new(PinnedVersion {
                 position: Lsn(1),
                 files: vec![(fid, 4096)],
+                readers: readers.clone(),
                 reads: reads.clone(),
                 drops: drops.clone(),
             });
             publish(&readers, v1);
             let view = reader.view().unwrap();
             publish(&readers, Counts::new().version(2));
+
+            let mut pinned_before = BTreeSet::new();
+            readers.pinned_file_ids(&mut pinned_before);
+            assert!(
+                pinned_before.contains(&fid),
+                "active hold must pin referenced run file before revocation"
+            );
+            assert_eq!(readers.pin_bytes(), 4096);
 
             let caller = {
                 let view = view.clone();
@@ -476,6 +497,13 @@ mod hold_model {
                 other => assert!(is_expired(other), "{other:?}"),
             }
             assert_eq!(reads.load(Ordering::SeqCst), usize::from(got.is_ok()));
+            let mut pinned_after = BTreeSet::new();
+            readers.pinned_file_ids(&mut pinned_after);
+            assert!(
+                pinned_after.is_empty(),
+                "revoked hold failed to clear pinned files after read completion: {pinned_after:?}"
+            );
+            assert_eq!(readers.pin_bytes(), 0);
             assert_eq!(drops.load(Ordering::SeqCst), 1);
             assert_eq!(readers.stats().stalls, 0);
             drop((view, reader));
@@ -539,8 +567,8 @@ mod wait_model {
     }
 }
 
-/// Models of page hand-over between the partition writer, the checkpoint
-/// thread, and concurrent readers.
+/// Models frozen-page to run-list publication through real `Readers::publish`,
+/// `Reader::view`, and `Readers::housekeep`.
 mod checkpoint_handover_model {
     use super::*;
 
@@ -555,7 +583,7 @@ mod checkpoint_handover_model {
             assert_eq!(
                 self.active_reads.load(Ordering::SeqCst),
                 0,
-                "frozen page dropped while a reader still accessed it"
+                "frozen page dropped while a reader was still inside get()"
             );
             self.drops.fetch_add(1, Ordering::SeqCst);
         }
@@ -572,107 +600,259 @@ mod checkpoint_handover_model {
         }
     }
 
-    struct PublishedPages {
-        frozen: Option<Arc<FrozenPage>>,
-        run: Option<Arc<RunPage>>,
+    struct FrozenSnapshot {
+        position: Lsn,
+        page: Arc<FrozenPage>,
+        active_reads: Arc<AtomicUsize>,
+    }
+
+    impl Snapshot for FrozenSnapshot {
+        fn position(&self) -> Lsn {
+            self.position
+        }
+
+        fn kept(&self, _older: Lsn) -> u64 {
+            0
+        }
+
+        fn get(&self, _table: TableId, _key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
+            self.active_reads.fetch_add(1, Ordering::SeqCst);
+            let v = self.page.value;
+            self.active_reads.fetch_sub(1, Ordering::SeqCst);
+            out.clear();
+            out.extend_from_slice(&v.to_le_bytes());
+            Ok(true)
+        }
+
+        fn count(
+            &self,
+            _table: TableId,
+            _key: &[u8],
+            lanes: &mut [i128],
+        ) -> Result<bool, ReadError> {
+            lanes.fill(0);
+            Ok(false)
+        }
+
+        fn scan(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _after: Option<&[u8]>,
+            _page: &mut Page,
+        ) -> Result<bool, ReadError> {
+            Ok(true)
+        }
+
+        fn splits(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _parts: usize,
+            out: &mut Vec<Vec<u8>>,
+        ) -> Result<(), ReadError> {
+            out.clear();
+            Ok(())
+        }
+
+        fn estimate(&self, _table: TableId, _range: KeyRange<'_>) -> Result<Estimate, ReadError> {
+            Ok(Estimate::default())
+        }
+    }
+
+    struct RunSnapshot {
+        position: Lsn,
+        page: Arc<RunPage>,
+        files: Vec<(FileId, u64)>,
+    }
+
+    impl Snapshot for RunSnapshot {
+        fn position(&self) -> Lsn {
+            self.position
+        }
+
+        fn kept(&self, _older: Lsn) -> u64 {
+            0
+        }
+
+        fn run_files(&self) -> &[(FileId, u64)] {
+            &self.files
+        }
+
+        fn get(&self, _table: TableId, _key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
+            out.clear();
+            out.extend_from_slice(&self.page.value.to_le_bytes());
+            Ok(true)
+        }
+
+        fn count(
+            &self,
+            _table: TableId,
+            _key: &[u8],
+            lanes: &mut [i128],
+        ) -> Result<bool, ReadError> {
+            lanes.fill(0);
+            Ok(false)
+        }
+
+        fn scan(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _after: Option<&[u8]>,
+            _page: &mut Page,
+        ) -> Result<bool, ReadError> {
+            Ok(true)
+        }
+
+        fn splits(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _parts: usize,
+            out: &mut Vec<Vec<u8>>,
+        ) -> Result<(), ReadError> {
+            out.clear();
+            Ok(())
+        }
+
+        fn estimate(&self, _table: TableId, _range: KeyRange<'_>) -> Result<Estimate, ReadError> {
+            Ok(Estimate::default())
+        }
     }
 
     #[test]
     fn frozen_page_stays_visible_until_run_list_is_published() {
         check(|| {
+            let clock = std::sync::Arc::new(SimClock::new(0));
+            let settings = ReaderSettings {
+                view_hold: Duration::from_nanos(5),
+                slots: 2,
+                ..ReaderSettings::default()
+            };
+            let readers = Arc::new(Readers::new(settings, clock.clone()));
+            let reader = readers.reader();
+
             let active_reads = Arc::new(AtomicUsize::new(0));
             let frozen_drops = Arc::new(AtomicUsize::new(0));
             let run_drops = Arc::new(AtomicUsize::new(0));
+            let fid = FileId::new(1, 0, 1).expect("valid file id");
 
             let frozen = Arc::new(FrozenPage {
                 value: 77,
                 active_reads: active_reads.clone(),
                 drops: frozen_drops.clone(),
             });
-            let published = Arc::new(Mutex::new(Arc::new(PublishedPages {
-                frozen: Some(frozen.clone()),
-                run: None,
-            })));
+            let v_frozen: std::sync::Arc<dyn Snapshot> = std::sync::Arc::new(FrozenSnapshot {
+                position: Lsn(1),
+                page: frozen.clone(),
+                active_reads: active_reads.clone(),
+            });
+            publish(&readers, v_frozen);
 
-            // Checkpoint writer: materializes run from frozen page, atomically
-            // publishes run list before releasing frozen page.
+            // Checkpoint thread: materializes RunPage from FrozenPage, advances
+            // clock past v_frozen's 5 ns hold, publishes v_run into Readers,
+            // drops its own frozen handle, and runs housekeeping.
             let checkpoint = {
-                let published = published.clone();
+                let readers = readers.clone();
+                let clock = clock.clone();
                 let run_drops = run_drops.clone();
                 thread::spawn(move || {
                     let run = Arc::new(RunPage {
                         value: frozen.value,
                         drops: run_drops,
                     });
-                    let old = {
-                        let mut guard = published.lock().unwrap();
-                        std::mem::replace(
-                            &mut *guard,
-                            Arc::new(PublishedPages {
-                                frozen: None,
-                                run: Some(run),
-                            }),
-                        )
-                    };
-                    drop(old);
+                    let mut v_run: std::sync::Arc<dyn Snapshot> =
+                        std::sync::Arc::new(RunSnapshot {
+                            position: Lsn(2),
+                            page: run,
+                            files: vec![(fid, 4096)],
+                        });
+                    clock.advance(10);
+                    while let Err(back) = readers.publish(v_run, 10) {
+                        v_run = back;
+                        thread::yield_now();
+                    }
                     drop(frozen);
+                    readers.housekeep(10);
                 })
             };
 
-            // Concurrent reader: snapshots published page list and reads value.
-            let reader = {
-                let published = published.clone();
-                let active_reads = active_reads.clone();
-                thread::spawn(move || {
-                    let snap = Arc::clone(&published.lock().unwrap());
-                    let val = if let Some(ref f) = snap.frozen {
-                        active_reads.fetch_add(1, Ordering::SeqCst);
-                        let v = f.value;
-                        active_reads.fetch_sub(1, Ordering::SeqCst);
-                        Some(v)
-                    } else {
-                        snap.run.as_ref().map(|r| r.value)
-                    };
-                    drop(snap);
-                    val
-                })
-            };
+            // Concurrent reader: acquires a real Reader::view and reads; if
+            // housekeeping revoked v_frozen before get() entered, retries on
+            // the freshly published v_run (whose deadline is 15 > 10).
+            let reader_task = thread::spawn(move || {
+                let view = reader.view().unwrap();
+                let res = read(&view);
+                drop(view);
+                match res {
+                    Ok(val) => val,
+                    Err(ReadError::Expired(_)) => {
+                        let fresh = reader.view().unwrap();
+                        assert_eq!(fresh.position(), Lsn(2));
+                        let val = read(&fresh).expect("published run view stays readable");
+                        drop(fresh);
+                        val
+                    }
+                    Err(other) => panic!("unexpected reader error: {other:?}"),
+                }
+            });
 
             checkpoint.join().unwrap();
             assert_eq!(
-                reader.join().unwrap(),
-                Some(77),
-                "reader observed an invisible gap during frozen-to-run hand-over"
+                reader_task.join().unwrap(),
+                Lsn(77),
+                "reader observed an invisible gap during frozen-to-run publication"
             );
             assert_eq!(frozen_drops.load(Ordering::SeqCst), 1);
+            assert_eq!(readers.stats().stalls, 0);
 
-            drop(published);
+            readers.close();
             assert_eq!(run_drops.load(Ordering::SeqCst), 1);
         });
     }
 }
 
-/// Models the version publish / receive / hold / hand-back / free cycle:
-/// versions are freed strictly on the follower/checkpoint side, never on the
-/// partition writer thread.
+/// Models the version publish / receive / hold / bounded hand-back / free cycle:
+/// ownership moves into the channel (no follower-side clone kept across the
+/// partition thread), bounded `retired` overflow falls back to a partition-local
+/// `held_retired` queue drained on later turns, and every drop runs strictly on
+/// the follower thread.
 mod version_cycle_model {
     use super::*;
 
+    const RETIRED_CAP: usize = 1;
+
     struct TrackedVersion {
         position: u64,
-        reclaim_allowed: Arc<AtomicBool>,
+        authorized: AtomicBool,
         drops: Arc<AtomicUsize>,
+    }
+
+    impl TrackedVersion {
+        fn new(position: u64, drops: &Arc<AtomicUsize>) -> Arc<TrackedVersion> {
+            Arc::new(TrackedVersion {
+                position,
+                authorized: AtomicBool::new(false),
+                drops: drops.clone(),
+            })
+        }
     }
 
     impl Drop for TrackedVersion {
         fn drop(&mut self) {
             assert!(
-                self.reclaim_allowed.load(Ordering::SeqCst),
-                "version {} freed outside the follower/checkpoint thread",
+                self.authorized.load(Ordering::SeqCst),
+                "version {} freed outside the follower thread",
                 self.position
             );
             self.drops.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn free_on_follower(version: Arc<TrackedVersion>) {
+        version.authorized.store(true, Ordering::SeqCst);
+        drop(version);
     }
 
     struct HandOff {
@@ -680,111 +860,172 @@ mod version_cycle_model {
         retired: Mutex<Vec<Arc<TrackedVersion>>>,
     }
 
+    impl HandOff {
+        fn try_push_retired(
+            &self,
+            version: Arc<TrackedVersion>,
+        ) -> Result<(), Arc<TrackedVersion>> {
+            let mut q = self.retired.lock().unwrap();
+            if q.len() < RETIRED_CAP {
+                q.push(version);
+                Ok(())
+            } else {
+                Err(version)
+            }
+        }
+
+        fn flush_held(&self, held: &mut Vec<Arc<TrackedVersion>>) {
+            let mut q = self.retired.lock().unwrap();
+            while q.len() < RETIRED_CAP
+                && let Some(version) = held.pop()
+            {
+                q.push(version);
+            }
+        }
+
+        fn drain_retired(&self) {
+            let batch = std::mem::take(&mut *self.retired.lock().unwrap());
+            for version in batch {
+                free_on_follower(version);
+            }
+        }
+    }
+
     #[test]
     fn versions_are_published_held_handed_back_and_freed_only_on_follower() {
         check(|| {
-            let reclaim_v1 = Arc::new(AtomicBool::new(false));
-            let reclaim_v2 = Arc::new(AtomicBool::new(false));
             let drops = Arc::new(AtomicUsize::new(0));
-
-            let v1 = Arc::new(TrackedVersion {
-                position: 1,
-                reclaim_allowed: reclaim_v1.clone(),
-                drops: drops.clone(),
-            });
-            let v2 = Arc::new(TrackedVersion {
-                position: 2,
-                reclaim_allowed: reclaim_v2.clone(),
-                drops: drops.clone(),
-            });
+            // Single Arc per version (no extra follower clones kept): if the
+            // partition thread ever drops a version directly instead of handing
+            // it back, `TrackedVersion::drop` panics immediately.
+            let v1 = TrackedVersion::new(1, &drops);
+            let v2 = TrackedVersion::new(2, &drops);
+            let v3 = TrackedVersion::new(3, &drops);
 
             let handoff = Arc::new(HandOff {
-                newest: Mutex::new(Some(v1.clone())),
+                newest: Mutex::new(Some(v1)),
                 retired: Mutex::new(Vec::new()),
             });
 
-            // Partition thread: takes newest versions, reads them, hands old
-            // versions back via `retired` without ever dropping the final ref.
             let partition = {
                 let handoff = handoff.clone();
                 thread::spawn(move || {
-                    let mut current = handoff.newest.lock().unwrap().take().unwrap();
-                    let first_pos = current.position;
-                    if let Some(next) = handoff.newest.lock().unwrap().take() {
-                        let old = std::mem::replace(&mut current, next);
-                        handoff.retired.lock().unwrap().push(old);
+                    let mut current: Option<Arc<TrackedVersion>> = None;
+                    let mut held_retired: Vec<Arc<TrackedVersion>> = Vec::new();
+                    let mut seen = Vec::new();
+
+                    for _ in 0..3 {
+                        handoff.flush_held(&mut held_retired);
+                        if let Some(next) = handoff.newest.lock().unwrap().take() {
+                            assert!(
+                                current.as_ref().is_none_or(|c| c.position < next.position),
+                                "version position moved backwards"
+                            );
+                            seen.push(next.position);
+                            if let Some(old) = current.replace(next)
+                                && let Err(back) = handoff.try_push_retired(old)
+                            {
+                                held_retired.push(back);
+                            }
+                        }
                     }
-                    let second_pos = current.position;
-                    handoff.retired.lock().unwrap().push(current);
-                    (first_pos, second_pos)
+
+                    // Step-down / leave: hand current and any overflowed
+                    // `held_retired` entries back to the follower without
+                    // dropping on the partition thread.
+                    if let Some(cur) = current.take()
+                        && let Err(back) = handoff.try_push_retired(cur)
+                    {
+                        held_retired.push(back);
+                    }
+                    handoff.flush_held(&mut held_retired);
+                    (seen, held_retired)
                 })
             };
 
-            // Follower thread: publishes v2 while keeping a follower-side guard
-            // on v1 and v2 until the partition hands them back.
-            let prev = handoff.newest.lock().unwrap().replace(v2.clone());
-            if let Some(unseen) = prev {
-                handoff.retired.lock().unwrap().push(unseen);
+            // Follower publishes v2 and v3 while concurrently draining bounded
+            // `retired` (capacity 1) and freeing versions strictly on follower.
+            if let Some(unseen) = handoff.newest.lock().unwrap().replace(v2) {
+                free_on_follower(unseen);
+            }
+            handoff.drain_retired();
+            if let Some(unseen) = handoff.newest.lock().unwrap().replace(v3) {
+                free_on_follower(unseen);
+            }
+            handoff.drain_retired();
+
+            let (seen, leftover) = partition.join().unwrap();
+            assert!(seen.windows(2).all(|w| w[0] < w[1]));
+
+            if let Some(rem) = handoff.newest.lock().unwrap().take() {
+                free_on_follower(rem);
+            }
+            handoff.drain_retired();
+            for version in leftover {
+                free_on_follower(version);
             }
 
-            let (p1, p2) = partition.join().unwrap();
-            assert!(p1 <= p2 && (p1 == 1 || p1 == 2) && (p2 == 1 || p2 == 2));
-
-            // Drain any remaining slot references onto the follower thread, then
-            // authorize and drop exclusively on the follower thread.
-            let rem = handoff.newest.lock().unwrap().take();
-            let retired = std::mem::take(&mut *handoff.retired.lock().unwrap());
-            reclaim_v1.store(true, Ordering::SeqCst);
-            reclaim_v2.store(true, Ordering::SeqCst);
-            drop(rem);
-            drop(retired);
-            drop(v1);
-            drop(v2);
-
-            assert_eq!(drops.load(Ordering::SeqCst), 2);
+            assert_eq!(drops.load(Ordering::SeqCst), 3);
         });
     }
 }
 
-/// Models residency-tag synchronization: reading a stale tag costs at most a
-/// backing load and never returns uninitialized or corrupted page data.
+/// Models production `Ordering::Relaxed` advisory residency tags across both
+/// install and eviction: a stale `0` costs at most one backing load, and a
+/// stale `1` after eviction misses cleanly in the authoritative table and falls
+/// back to the backing store without corrupt or uninitialized reads.
 mod residency_tag_model {
     use super::*;
 
     #[test]
     fn late_residency_tag_read_costs_at_most_a_load_and_never_corrupts() {
         check(|| {
-            let resident = Arc::new(AtomicBool::new(false));
-            let in_memory = Arc::new(AtomicUsize::new(0));
-            let backing = Arc::new(Mutex::new(42usize));
+            let tag = Arc::new(AtomicU8::new(0));
+            let hot_table = Arc::new(Mutex::new(None::<usize>));
+            let backing = Arc::new(42usize);
+            let extra_loads = Arc::new(AtomicUsize::new(0));
 
-            // Loader writes page payload before publishing `resident = true`.
-            let loader = {
-                let resident = resident.clone();
-                let in_memory = in_memory.clone();
+            // Partition thread installs key into the authoritative table and
+            // marks its advisory tag with Relaxed, then evicts the key and
+            // clears the advisory tag with Relaxed (mirroring `Residency`).
+            let partition = {
+                let tag = tag.clone();
+                let hot_table = hot_table.clone();
                 thread::spawn(move || {
-                    in_memory.store(42, Ordering::Relaxed);
-                    resident.store(true, Ordering::Release);
+                    *hot_table.lock().unwrap() = Some(42);
+                    tag.store(1, Ordering::Relaxed);
+
+                    *hot_table.lock().unwrap() = None;
+                    tag.store(0, Ordering::Relaxed);
                 })
             };
 
-            // Caller checks tag with Acquire: if resident, reads page directly;
-            // if tag read late (still false), falls back to backing load.
-            let caller = {
-                let resident = resident.clone();
-                let in_memory = in_memory.clone();
+            // Edge/lookup thread checks the Relaxed advisory hint:
+            // - 0 (accurate or stale 0 after install): performs a backing load.
+            // - 1 (accurate or stale 1 after eviction): checks authoritative
+            //   hot_table; on miss (stale 1), falls back to backing load.
+            let lookup = {
+                let tag = tag.clone();
+                let hot_table = hot_table.clone();
                 let backing = backing.clone();
+                let extra_loads = extra_loads.clone();
                 thread::spawn(move || {
-                    if resident.load(Ordering::Acquire) {
-                        in_memory.load(Ordering::Relaxed)
-                    } else {
-                        *backing.lock().unwrap()
+                    if tag.load(Ordering::Relaxed) != 0
+                        && let Some(val) = *hot_table.lock().unwrap()
+                    {
+                        return val;
                     }
+                    extra_loads.fetch_add(1, Ordering::SeqCst);
+                    *backing
                 })
             };
 
-            loader.join().unwrap();
-            assert_eq!(caller.join().unwrap(), 42);
+            partition.join().unwrap();
+            assert_eq!(lookup.join().unwrap(), 42);
+            assert!(
+                extra_loads.load(Ordering::SeqCst) <= 1,
+                "stale residency tag caused more than one backing load"
+            );
         });
     }
 }

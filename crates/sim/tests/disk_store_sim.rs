@@ -472,11 +472,11 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
     rcfg.view_bytes = 16 << 20;
     let mut readers = Readers::new(rcfg.clone(), clock.clone());
     let mut reader = readers.reader();
-    let initial_ver = store.disk_version();
+    let mut latest_ver = store.disk_version();
     let mut latest_published_files = BTreeSet::new();
-    initial_ver.extend_file_ids(&mut latest_published_files);
+    latest_ver.extend_file_ids(&mut latest_published_files);
     store.set_reader_pins(latest_published_files.clone());
-    let _ = readers.publish(Arc::new(DiskSnapshot::new(initial_ver)), clock.now());
+    let _ = readers.publish(Arc::new(DiskSnapshot::new(latest_ver.clone())), clock.now());
 
     let mut next_tok = 1u64;
     let mut next_idem = (seed as u128) << 40;
@@ -712,18 +712,38 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
                 break;
             }
         }
-        if store.publish().is_some() {
-            let next_ver = store.disk_version();
-            latest_published_files.clear();
-            next_ver.extend_file_ids(&mut latest_published_files);
-            let mut pins = latest_published_files.clone();
-            for (_, _, _, fids) in &held_views {
-                pins.extend(fids.iter().copied());
-            }
-            store.set_reader_pins(pins);
-            drop(engine.take_version(next_ver.clone()));
-            let _ = readers.publish(Arc::new(DiskSnapshot::new(next_ver)), clock.now());
-        }
+        let sync_published =
+            |store: &mut DiskStore,
+             engine: &mut Engine<Shelf, u64, ()>,
+             readers: &Readers,
+             now: Nanos,
+             latest_ver: &mut Arc<DiskVersion>,
+             latest_published_files: &mut BTreeSet<FileId>,
+             held_views: &[(View, Lsn, TableDump, BTreeSet<FileId>)]| {
+                let _ = store.publish();
+                let next_ver = store.disk_version();
+                if !Arc::ptr_eq(latest_ver, &next_ver) {
+                    *latest_ver = next_ver.clone();
+                    latest_published_files.clear();
+                    next_ver.extend_file_ids(latest_published_files);
+                    let mut pins = latest_published_files.clone();
+                    for (_, _, _, fids) in held_views {
+                        pins.extend(fids.iter().copied());
+                    }
+                    store.set_reader_pins(pins);
+                    drop(engine.take_version(next_ver.clone()));
+                    let _ = readers.publish(Arc::new(DiskSnapshot::new(next_ver)), now);
+                }
+            };
+        sync_published(
+            &mut store,
+            &mut engine,
+            &readers,
+            clock.now(),
+            &mut latest_ver,
+            &mut latest_published_files,
+            &held_views,
+        );
         // Evict engine's in-memory table regularly to force cold disk loads.
         if rng.chance(1, 3) {
             let _ = engine.forget();
@@ -765,13 +785,24 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
             assert!(standby_core.snapshot_kernel(&mut small_buf));
             store.freeze_boundary(true, small_buf.clone());
             drain_disk_store(&mut store);
-            let _ = store.publish();
+            sync_published(
+                &mut store,
+                &mut engine,
+                &readers,
+                clock.now(),
+                &mut latest_ver,
+                &mut latest_published_files,
+                &held_views,
+            );
 
             // 1. Transient per-range read fault + bit rot + parity repair on a live `.run`.
             let live_ids = store.levels().installed().file_ids();
             if let Some(&target_id) = live_ids.iter().next() {
                 let name = target_id.file_name();
-                // Transient read fault on block 0: isolated, next read succeeds.
+                // Arm a one-shot read error on block 0: verify the store does not
+                // latch stopped and absorbs retry cleanly. If block 0 of `target_id`
+                // was already served from metadata cache rather than the table scan,
+                // explicitly drain the one-shot fault before invoking parity repair.
                 store.cache().remove(target_id, 0..64);
                 store_disk.fail_read_range_of("part", &name, 0, 0);
                 let ver = store.disk_version();
@@ -814,11 +845,68 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
                 }
             }
         } else if step == 22 {
-            // 2. Disk-full (`StoreError::Full`): store stays alive and resumes once room returns.
-            assert!(standby_core.snapshot_kernel(&mut small_buf));
+            // 2. Disk-full (`StoreError::Full`): drain any queued checkpoint boundary
+            // first, seed fresh bytes into the active memtable, freeze a non-checkpoint
+            // run boundary, and cap additional free room to 64 bytes (`SimDisk::set_room`
+            // sets `capacity = used + room`). The flush must fail with retryable
+            // `StoreError::Full` without latching stopped and succeed once room returns.
+            drain_disk_store(&mut store);
+            sync_published(
+                &mut store,
+                &mut engine,
+                &readers,
+                clock.now(),
+                &mut latest_ver,
+                &mut latest_published_files,
+                &held_views,
+            );
+            for attempt in 0..2u64 {
+                let tok = next_tok;
+                next_tok += 1;
+                next_idem += 1;
+                let k = item_key(attempt);
+                engine.command(
+                    tok,
+                    &Caller::key(&k),
+                    Some(IdemKey(next_idem)),
+                    Command::Put {
+                        item: k,
+                        value: vec![0xA5; 512],
+                    },
+                );
+                let ver = store.disk_version();
+                pump_engine(
+                    &mut engine,
+                    &ver,
+                    &mut pending_queries,
+                    &mut replies,
+                    &mut answers,
+                    &mut stats,
+                );
+                let _ = catch_up_standby(
+                    &mut wal_reader,
+                    &mut standby_core,
+                    &mut store,
+                    &mut small_buf,
+                    false,
+                )
+                .expect("pre-full standby catch-up");
+                if store.frozen_count() == 0 {
+                    break;
+                }
+                drain_disk_store(&mut store);
+                sync_published(
+                    &mut store,
+                    &mut engine,
+                    &readers,
+                    clock.now(),
+                    &mut latest_ver,
+                    &mut latest_published_files,
+                    &held_views,
+                );
+            }
             store.freeze_boundary(false, Vec::new());
-            let used = store_disk.used();
-            store_disk.set_room(Some(used.saturating_add(64)));
+            store_disk.set_room(Some(64));
             let mut hit_full = false;
             for _ in 0..8 {
                 match store.step() {
@@ -836,10 +924,21 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
                 }
             }
             store_disk.set_room(None);
-            if hit_full {
-                drain_disk_store(&mut store);
-                stats.full_recovered += 1;
-            }
+            assert!(
+                hit_full,
+                "seed {seed}: expected StoreError::Full under 64-byte free-room cap"
+            );
+            drain_disk_store(&mut store);
+            sync_published(
+                &mut store,
+                &mut engine,
+                &readers,
+                clock.now(),
+                &mut latest_ver,
+                &mut latest_published_files,
+                &held_views,
+            );
+            stats.full_recovered += 1;
         } else if step == 30 {
             // 3. Fatal write or sync fault on store files -> clean fail-stop + reopen recovery.
             assert!(standby_core.snapshot_kernel(&mut small_buf));
@@ -894,15 +993,16 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
             wal_reader = env.wal_reader;
             readers = env.readers;
             reader = env.reader;
+            latest_ver = store.disk_version();
             latest_published_files.clear();
-            store
-                .disk_version()
-                .extend_file_ids(&mut latest_published_files);
+            latest_ver.extend_file_ids(&mut latest_published_files);
             store.set_reader_pins(latest_published_files.clone());
             pending_queries.clear();
         } else if step == 38 {
-            // 4. Lost write / misdirected write on a second checkpoint (seal 1 stays clean
-            // for FallbackClean if seal 2 is damaged!) followed by crash + recovery.
+            // 4. Lost write / misdirected write on a later checkpoint (while an earlier
+            // clean seal exists on disk): direct read-back during sealing or startup
+            // verification rejects any damaged checkpoint, and `DiskStore::open`
+            // cleanly falls back to the prior intact seal before WAL tail replay.
             let mut nasty = base_store_faults.clone();
             if seed.is_multiple_of(2) {
                 nasty.lost_write = (1, 4);
@@ -939,10 +1039,9 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
             wal_reader = env.wal_reader;
             readers = env.readers;
             reader = env.reader;
+            latest_ver = store.disk_version();
             latest_published_files.clear();
-            store
-                .disk_version()
-                .extend_file_ids(&mut latest_published_files);
+            latest_ver.extend_file_ids(&mut latest_published_files);
             store.set_reader_pins(latest_published_files.clone());
             pending_queries.clear();
         }
@@ -1012,18 +1111,22 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
     }
     // Verify every query answer at its exact position.
     for (pos, query, answer) in &answers {
-        if *pos <= wal_last {
-            check_query_answer(seed, *pos, query, answer, &by_pos[pos]);
-        }
+        assert!(
+            *pos <= wal_last,
+            "seed {seed}: answered query position {pos} lost after crash (wal_last={wal_last})"
+        );
+        check_query_answer(seed, *pos, query, answer, &by_pos[pos]);
     }
     // Verify every sampled DiskSnapshot reader view at its exact position.
     for (pos, dump) in &checked_views {
-        if *pos <= wal_last {
-            assert_eq!(
-                *dump, by_pos[pos],
-                "seed {seed}: reader view mismatch at {pos}"
-            );
-        }
+        assert!(
+            *pos <= wal_last,
+            "seed {seed}: sampled reader view position {pos} lost after crash (wal_last={wal_last})"
+        );
+        assert_eq!(
+            *dump, by_pos[pos],
+            "seed {seed}: reader view mismatch at {pos}"
+        );
     }
 
     // Verify final DiskStore state (forward, reverse, grouped point reads) == oracle!
@@ -1259,6 +1362,9 @@ impl DiskCluster {
         };
         let _ = disk_store.publish();
         let slot = disk_store.disk_version();
+        let mut initial_pins = BTreeSet::new();
+        slot.extend_file_ids(&mut initial_pins);
+        disk_store.set_reader_pins(initial_pins);
         let mut cl5 = Cl5Comparator::new();
         let mut recorded_seals = BTreeSet::new();
         for seal in disk_store.levels().kept_seals() {
@@ -1333,6 +1439,20 @@ impl DiskCluster {
         }
     }
 
+    fn sync_replica_slot(node: &mut ClusterNode) {
+        let _ = node.disk_store.publish();
+        let ver = node.disk_store.disk_version();
+        if !Arc::ptr_eq(&node.slot, &ver) {
+            node.slot = ver.clone();
+            if let Some(engine) = node.member.engine_mut() {
+                drop(engine.take_version(ver));
+            }
+        }
+        let mut pins = BTreeSet::new();
+        node.slot.extend_file_ids(&mut pins);
+        node.disk_store.set_reader_pins(pins);
+    }
+
     fn catch_up_replica_store(&mut self, i: usize, max_records: usize) {
         let Some(node) = self.nodes[i].as_mut() else {
             return;
@@ -1377,13 +1497,7 @@ impl DiskCluster {
             // Starved backup only flushes frozen tables and skips inline merges.
             let _ = node.disk_store.flush_next().expect("starved flush");
         }
-        if node.disk_store.publish().is_some() {
-            let ver = node.disk_store.disk_version();
-            node.slot = ver.clone();
-            if let Some(engine) = node.member.engine_mut() {
-                drop(engine.take_version(ver));
-            }
-        }
+        Self::sync_replica_slot(node);
         // Record any newly sealed checkpoints into CL5 comparator.
         let seals: Vec<u64> = node
             .disk_store
@@ -1467,8 +1581,7 @@ impl DiskCluster {
                             }
                         }
                     }
-                    let _ = node.disk_store.publish();
-                    node.slot = node.disk_store.disk_version();
+                    Self::sync_replica_slot(node);
                 }
                 if node.standby_core.applied() == head {
                     let copy = if head > Lsn::ZERO {
@@ -1689,7 +1802,7 @@ impl DiskCluster {
         let boundary = {
             let src = self.nodes[source].as_mut().unwrap();
             drain_disk_store(&mut src.disk_store);
-            let _ = src.disk_store.publish();
+            Self::sync_replica_slot(src);
             let Some(seal) = src.disk_store.levels().kept_seals().last() else {
                 return;
             };
@@ -1858,8 +1971,7 @@ impl DiskCluster {
                 for i in 0..self.n {
                     let node = self.nodes[i].as_mut().unwrap();
                     drain_disk_store(&mut node.disk_store);
-                    let _ = node.disk_store.publish();
-                    node.slot = node.disk_store.disk_version();
+                    Self::sync_replica_slot(node);
                     let seals: Vec<u64> = node
                         .disk_store
                         .levels()

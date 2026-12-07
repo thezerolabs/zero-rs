@@ -466,10 +466,8 @@ struct Hold {
     has_export: std::sync::atomic::AtomicBool,
     #[cfg(not(all(test, loom)))]
     export_lease: std::sync::Mutex<Option<ExportLease>>,
-    #[cfg(not(all(test, loom)))]
-    has_pins: std::sync::atomic::AtomicBool,
-    #[cfg(not(all(test, loom)))]
-    pinned_files: std::sync::Mutex<Option<Version>>,
+    has_pins: AtomicBool,
+    pinned_files: Mutex<Option<Version>>,
 }
 
 impl Hold {
@@ -488,10 +486,8 @@ impl Hold {
             has_export: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(all(test, loom)))]
             export_lease: std::sync::Mutex::new(None),
-            #[cfg(not(all(test, loom)))]
-            has_pins: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(not(all(test, loom)))]
-            pinned_files: std::sync::Mutex::new(None),
+            has_pins: AtomicBool::new(false),
+            pinned_files: Mutex::new(None),
         }
     }
 
@@ -511,14 +507,12 @@ impl Hold {
         self.position.store(published.position.0, Ordering::Relaxed);
         self.opened.store(opened, Ordering::Relaxed);
         self.deadline.store(deadline, Ordering::Relaxed);
-        #[cfg(not(all(test, loom)))]
         if extra & EXPORTED == 0 && !published.version.run_files().is_empty() {
             *self
                 .pinned_files
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(published.version.clone());
-            self.has_pins
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.has_pins.store(true, Ordering::Release);
         }
         self.write_version(Some(published.version.clone()));
         self.word.store(LIVE | VIEW | extra, Ordering::Release);
@@ -680,11 +674,7 @@ impl Hold {
         let version = self.write_version(None);
         self.handed.fetch_add(1, Ordering::Relaxed);
         drop(version);
-        #[cfg(not(all(test, loom)))]
-        if self
-            .has_pins
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        if self.has_pins.swap(false, Ordering::AcqRel) {
             let pinned = self
                 .pinned_files
                 .lock()
@@ -1061,10 +1051,7 @@ impl Shared {
         }
         let kind_idx = hold.kind.load(Ordering::Relaxed) as usize;
         drop(slot_lease);
-        if hold
-            .has_pins
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+        if hold.has_pins.swap(false, Ordering::AcqRel) {
             let pinned = hold
                 .pinned_files
                 .lock()
@@ -1079,31 +1066,6 @@ impl Shared {
         self.views_made_exports.fetch_add(1, Ordering::Relaxed);
         hold.drop_view();
         Ok(())
-    }
-
-    /// Collects every [`FileId`] referenced by a non-exported hold whose
-    /// version has not yet been handed back (`LIVE != 0 && GONE == 0`),
-    /// including revoked holds (`MARK != 0`) that still have reader calls in
-    /// flight. Never touches `hold.version`, preserving `stalls == 0`.
-    pub(crate) fn pinned_pooled_files(&self, out: &mut std::collections::BTreeSet<FileId>) {
-        for hold in self.holds.iter() {
-            let word = hold.word.load(Ordering::Acquire);
-            if word & LIVE == 0 || word & GONE != 0 || word & EXPORTED != 0 {
-                continue;
-            }
-            if !hold.has_pins.load(std::sync::atomic::Ordering::Acquire) {
-                continue;
-            }
-            let guard = hold
-                .pinned_files
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(version) = guard.as_deref() {
-                for &(id, _) in version.run_files() {
-                    out.insert(id);
-                }
-            }
-        }
     }
 
     pub(crate) fn revoke_slot_for_budget(&self, slot: usize, generation: u64) -> bool {
@@ -1121,6 +1083,57 @@ impl Shared {
 
     pub(crate) fn revoked_budget_count(&self) -> u64 {
         self.revoked_budget.load(Ordering::Relaxed)
+    }
+}
+
+impl Shared {
+    /// Collects every [`FileId`] referenced by a non-exported hold whose
+    /// version has not yet been handed back (`LIVE != 0 && GONE == 0`),
+    /// including revoked holds (`MARK != 0`) that still have reader calls in
+    /// flight. Never touches `hold.version`, preserving `stalls == 0`.
+    pub(crate) fn pinned_pooled_files(&self, out: &mut std::collections::BTreeSet<FileId>) {
+        for hold in self.holds.iter() {
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE == 0 || word & GONE != 0 || word & EXPORTED != 0 {
+                continue;
+            }
+            if !hold.has_pins.load(Ordering::Acquire) {
+                continue;
+            }
+            let guard = hold
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(version) = guard.as_deref() {
+                for &(id, _) in version.run_files() {
+                    out.insert(id);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_pooled_bytes(&self) -> u64 {
+        let mut seen = std::collections::BTreeMap::new();
+        for hold in self.holds.iter() {
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE == 0 || word & GONE != 0 || word & EXPORTED != 0 {
+                continue;
+            }
+            if !hold.has_pins.load(Ordering::Acquire) {
+                continue;
+            }
+            let guard = hold
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(version) = guard.as_deref() {
+                for &(id, bytes) in version.run_files() {
+                    seen.entry(id).or_insert(bytes);
+                }
+            }
+        }
+        seen.values().copied().fold(0u64, u64::saturating_add)
     }
 }
 
@@ -1456,6 +1469,18 @@ impl Readers {
     /// The readers' counters, read at once.
     pub fn stats(&self) -> ReaderStats {
         self.reader().stats()
+    }
+
+    /// Collects every [`FileId`] currently pinned by a live non-exported hold.
+    #[cfg(test)]
+    pub(crate) fn pinned_file_ids(&self, out: &mut std::collections::BTreeSet<FileId>) {
+        self.shared.pinned_pooled_files(out);
+    }
+
+    /// Total distinct run-file bytes pinned by live non-exported holds.
+    #[cfg(test)]
+    pub(crate) fn pin_bytes(&self) -> u64 {
+        self.shared.pinned_pooled_bytes()
     }
 
     #[cfg(not(all(test, loom)))]
@@ -2251,6 +2276,10 @@ mod tests {
             ReadError::Behind(Behind { reached: Lsn::ZERO })
         );
         assert_eq!(reader.newest(), Lsn::ZERO);
+        let mut pinned = std::collections::BTreeSet::new();
+        readers.pinned_file_ids(&mut pinned);
+        assert!(pinned.is_empty());
+        assert_eq!(readers.pin_bytes(), 0);
         let text = ReadError::Overloaded.to_string();
         assert!(!text.is_empty());
     }
