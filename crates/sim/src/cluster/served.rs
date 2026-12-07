@@ -30,7 +30,8 @@ use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
 use zr_core::record::{RecordView, put_var};
 use zr_core::{
     App, ApplyCtx, CodecError, DecideCtx, Fact as MarkFact, Follow, IdemKey, LogReader, Lsn, Mark,
-    Nanos, Next, PartitionId, Place, QueryCtx, Refusal, RefusalCode, Timer, Timestamp,
+    Nanos, Next, PartitionId, Place, Promise, QueryCtx, Refusal, RefusalCode, Release, Timer,
+    Timestamp,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
@@ -39,7 +40,7 @@ use zr_engine::{
 use zr_io::SimDisk;
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact as LedgerFact, Query, Rejection, State};
-use zr_wal::batch::batch_records;
+use zr_wal::batch::{BatchMark, batch_records};
 
 use super::history::{Batch, ClusterRule, History};
 use super::store::{CLUSTER_SNAP_DIR, Held};
@@ -100,6 +101,11 @@ pub struct ServedCounts {
     /// Copies of the partition compared with a replay of the settled log:
     /// engines as built, standbys and engines at the end, and snapshots.
     pub states: u64,
+    /// Commands answered with `Promise::Replicated` ahead of durable commit.
+    pub replicated_accepted: u64,
+    /// Standbys or snapshots discarded because they stood past a closed
+    /// incarnation boundary.
+    pub snapshots_discarded: u64,
 }
 
 /// Reference ledger wrapped so even deposits of at least 2 record and publish
@@ -242,6 +248,7 @@ struct Again {
     key: Vec<u8>,
     idem: IdemKey,
     command: Command,
+    promise: Promise,
 }
 
 struct Client {
@@ -261,6 +268,9 @@ struct Client {
     /// The place of the last item a follower got, or where its first
     /// subscription started.
     last: Option<Place>,
+    /// The incarnation of `last`, used when an opt-in replicated follower
+    /// resumes across an incarnation change.
+    last_incarnation: Option<u32>,
     /// The body of the last item a follower got at `last`, if `last` came from a push.
     last_body: Option<Bytes>,
     /// Tracks the follower's resume mark and run token across failovers.
@@ -288,17 +298,58 @@ pub(crate) enum What {
         tenant: Vec<u8>,
         idem: Option<IdemKey>,
         command: Command,
+        promise: Promise,
     },
     Query {
         key: Vec<u8>,
         principal: Vec<u8>,
         tenant: Vec<u8>,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
         query: Query,
+        promise: Promise,
     },
     Subscribe {
         key: Vec<u8>,
         after: Option<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
     },
+    WaitDurable {
+        incarnation: u32,
+        lsn: Lsn,
+    },
+    Boundaries {
+        since: Option<u32>,
+    },
+}
+
+impl What {
+    fn requested_promise(&self) -> Promise {
+        match self {
+            What::Command { promise, .. }
+            | What::Query { promise, .. }
+            | What::Subscribe { promise, .. } => *promise,
+            What::WaitDurable { .. } | What::Boundaries { .. } => Promise::Durable,
+        }
+    }
+
+    fn explicit_position(&self) -> Option<(u32, u64)> {
+        match self {
+            What::Query {
+                after: Some(lsn),
+                after_incarnation: Some(inc),
+                ..
+            } => Some((*inc, lsn.0)),
+            What::Subscribe {
+                after: Some(mark),
+                after_incarnation: Some(inc),
+                ..
+            } => Some((*inc, mark.lsn().0)),
+            What::WaitDurable { incarnation, lsn } => Some((*incarnation, lsn.0)),
+            _ => None,
+        }
+    }
 }
 
 /// A request a replica holds, or a subscription in place.
@@ -331,6 +382,10 @@ struct Told {
     duplicate: bool,
     /// When it was answered, in the order of events.
     answered: u64,
+    /// Incarnation in which the answer was released.
+    incarnation: u32,
+    /// Strongest promise reached at release (`Durable` or `Replicated`).
+    promise: Promise,
 }
 
 /// A query answered.
@@ -341,6 +396,8 @@ struct Answered {
     position: Lsn,
     answer: Answer,
     invoked: u64,
+    incarnation: u32,
+    promise: Promise,
 }
 
 /// An item delivered.
@@ -350,6 +407,21 @@ struct Got {
     key: Bytes,
     place: Place,
     body: Bytes,
+    incarnation: u32,
+    promise: Promise,
+}
+
+/// Observed outcome of a request carrying an explicit `(incarnation, position)`
+/// checked by [`ClusterRule::NoStalePosition`].
+struct StalePositionCheck {
+    token: u64,
+    req_incarnation: u32,
+    req_lsn: u64,
+    engine_incarnation: u32,
+    answered: bool,
+    refusal_code: Option<RefusalCode>,
+    refusal_incarnation: Option<u32>,
+    refusal_boundary: Option<Lsn>,
 }
 
 /// A copy of the partition, to compare with a replay of the settled log.
@@ -390,14 +462,18 @@ pub(crate) struct Served {
     clients: Vec<Client>,
     asked: BTreeMap<u64, Asked>,
     /// Final outcomes captured for requests submitted directly (`client: None`).
-    direct: BTreeMap<u64, Outcome<Ledger>>,
+    direct: BTreeMap<u64, (Outcome<Ledger>, u32, Release)>,
     next_token: u64,
     next_idem: u128,
     told: Vec<Told>,
     answered: Vec<Answered>,
     got: Vec<Got>,
+    stale_checks: Vec<StalePositionCheck>,
     resumes: Vec<ResumedCheck>,
     copies: Vec<Copy>,
+    /// Whether built-in served clients mix opt-in `Promise::Replicated`
+    /// requests alongside default `Promise::Durable` requests.
+    memory_acks: bool,
     /// For each `(node_id, stint)`, the batches its store has made durable and
     /// holds: first position and chain hash.
     held: BTreeMap<(u16, u64), BTreeMap<u64, u64>>,
@@ -423,7 +499,8 @@ fn position(outcome: &Outcome<ServedLedger>) -> Option<Lsn> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
-        | Outcome::Lagged { position, .. } => Some(position.lsn),
+        | Outcome::Lagged { position, .. }
+        | Outcome::Durable { position, .. } => Some(position.lsn),
         Outcome::Subscribed { mark } => Some(mark.lsn()),
         Outcome::Push { place, .. } => Some(place.lsn()),
         _ => None,
@@ -468,6 +545,7 @@ impl Served {
         node_ids: Vec<u16>,
         initial_active: usize,
         every: u64,
+        memory_acks: bool,
     ) -> Served {
         let n = disks.len();
         let active = if n == 0 {
@@ -490,6 +568,7 @@ impl Served {
                 subscribed: None,
                 first: None,
                 last: None,
+                last_incarnation: None,
                 last_body: None,
                 follow: Follow::new(),
                 resume: false,
@@ -524,8 +603,10 @@ impl Served {
             told: Vec::new(),
             answered: Vec::new(),
             got: Vec::new(),
+            stale_checks: Vec::new(),
             resumes: Vec::new(),
             copies: Vec::new(),
+            memory_acks,
             held: BTreeMap::new(),
             lost: BTreeMap::new(),
             durable_base: BTreeMap::new(),
@@ -593,7 +674,88 @@ impl Served {
 
     /// Takes the released outcome for a request submitted directly, if ready.
     pub(crate) fn take_direct(&mut self, token: u64) -> Option<Outcome<Ledger>> {
+        self.direct.remove(&token).map(|(outcome, _, _)| outcome)
+    }
+
+    /// Takes the released outcome, incarnation, and release metadata for a
+    /// request submitted directly, if ready.
+    pub(crate) fn take_direct_with_release(
+        &mut self,
+        token: u64,
+    ) -> Option<(Outcome<Ledger>, u32, Release)> {
         self.direct.remove(&token)
+    }
+
+    /// Snapshots replica `i`'s current standby state as raw snapshot bytes at
+    /// `(applied, bytes)` for directed snapshot-ahead discard tests.
+    pub(crate) fn standby_snapshot_bytes(&self, i: usize) -> Option<(Lsn, Vec<u8>)> {
+        let host = self.hosts.get(i)?.as_ref()?;
+        let core = host.standby.core();
+        let mut bytes = Vec::new();
+        core.snapshot(&mut bytes);
+        Some((core.applied(), bytes))
+    }
+
+    /// Builds a valid snapshot of `ServedLedger` at `at` with the given
+    /// `records` (applied from empty) and saves it into replica `i`'s snapshot
+    /// store, returning the raw snapshot bytes.
+    pub(crate) fn plant_snapshot_from_records(
+        &self,
+        i: usize,
+        records: &[(Lsn, &[u8])],
+    ) -> Result<Lsn, String> {
+        let mut core = self.core();
+        for &(lsn, raw) in records {
+            core.apply_record(lsn, raw).map_err(|e| e.to_string())?;
+        }
+        let at = core.applied();
+        let mut bytes = Vec::new();
+        core.snapshot(&mut bytes);
+        self.files[i]
+            .save_raw(at, &bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(at)
+    }
+
+    /// Returns replica `i`'s standby applied incarnation and closed boundaries,
+    /// if running.
+    pub(crate) fn standby_incarnations(&self, i: usize) -> Option<(u32, Vec<(u32, Lsn, u64)>)> {
+        let host = self.hosts.get(i)?.as_ref()?;
+        let core = host.standby.core();
+        Some((core.incarnation(), core.incarnations().to_vec()))
+    }
+
+    /// Returns replica `i`'s active engine incarnation and closed boundaries,
+    /// if promoted.
+    pub(crate) fn engine_incarnations(&self, i: usize) -> Option<(u32, Vec<(u32, Lsn, u64)>)> {
+        let engine = self.hosts.get(i)?.as_ref()?.member.engine()?;
+        let core = engine.core();
+        Some((core.incarnation(), core.incarnations().to_vec()))
+    }
+
+    /// Checks whether replica `i`'s standby stands past `chosen_boundaries`
+    /// and discards it if so, returning whether a discard occurred.
+    pub(crate) fn check_standby_boundary(
+        &mut self,
+        i: usize,
+        chosen_boundaries: &[(u32, Lsn, u64)],
+    ) -> bool {
+        if chosen_boundaries.is_empty() {
+            return false;
+        }
+        let Some(host) = self.hosts.get_mut(i).and_then(Option::as_mut) else {
+            return false;
+        };
+        if let Some(refusal) = host.standby.discard_if_past_boundary(chosen_boundaries) {
+            self.counts.snapshots_discarded += 1;
+            self.files[i].remove_all();
+            self.notes.push(format!(
+                "replica {i}: discarded standby snapshot past boundary: {}",
+                refusal.detail
+            ));
+            return true;
+        }
+        false
     }
 
     /// How many clients there are.
@@ -656,10 +818,23 @@ impl Served {
     /// Replica `i` started: a member with no engine, and a standby from the
     /// newest snapshot on its disk, each reading the log through `open`,
     /// which its store gave.
-    pub(crate) fn started(&mut self, i: usize, open: OpenReader, protocol: &mut History) {
+    pub(crate) fn started(
+        &mut self,
+        i: usize,
+        open: OpenReader,
+        replica: &mut Replica,
+        protocol: &mut History,
+    ) {
         let point = ReadPoint::new();
         match self.standby(i, &open, &point) {
             Ok(standby) => {
+                if standby.core().applied() > Lsn::ZERO {
+                    replica.note_time(
+                        standby.core().applied(),
+                        standby.core().at(),
+                        standby.core().incarnations(),
+                    );
+                }
                 let member = Member::new(self.cfg.clone(), point, open.clone());
                 self.hosts[i] = Some(Host {
                     member,
@@ -745,8 +920,16 @@ impl Served {
                     key,
                     idem: Some(idem),
                     command,
+                    promise,
                     ..
-                } if current => client.again = Some(Again { key, idem, command }),
+                } if current => {
+                    client.again = Some(Again {
+                        key,
+                        idem,
+                        command,
+                        promise,
+                    })
+                }
                 What::Subscribe { .. } if a.live => {
                     client.subscribed = None;
                     client.resume = client.last.is_some();
@@ -765,6 +948,10 @@ impl Served {
     /// looks at everything that came out. `now` is the replica's clock and
     /// `t` the group's. Returns the batches the engine handed the replica:
     /// the first position, the number of records and their CRC-32C.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "replica state, clocks, outputs, boundaries, and protocol history"
+    )]
     pub(crate) fn after(
         &mut self,
         i: usize,
@@ -772,6 +959,7 @@ impl Served {
         t: Nanos,
         replica: &mut Replica,
         out: &mut Vec<Output>,
+        chosen_boundaries: &[(u32, Lsn, u64)],
         protocol: &mut History,
     ) -> Vec<(Lsn, u32, u32)> {
         self.now = t;
@@ -796,6 +984,10 @@ impl Served {
         if host.member.engine().is_none() {
             host.catch_up = None;
         }
+        let _ = self.check_standby_boundary(i, chosen_boundaries);
+        let Some(host) = self.hosts[i].as_mut() else {
+            return written;
+        };
         if host.standby.core().applied() < replica.base() {
             // A snapshot from a peer was installed, and the log now starts
             // past the standby: it starts again from the newest snapshot.
@@ -803,6 +995,7 @@ impl Served {
             match self.standby(i, &open, &point) {
                 Ok(standby) if standby.core().applied() >= replica.base() => {
                     let at = standby.core().applied();
+                    replica.note_time(at, standby.core().at(), standby.core().incarnations());
                     if let Some(host) = self.hosts[i].as_mut() {
                         host.standby = standby;
                     }
@@ -827,6 +1020,7 @@ impl Served {
         let Some(host) = self.hosts[i].as_mut() else {
             return written;
         };
+        let prev_newest = host.standby.newest();
         let mut failed = None;
         for _ in 0..4 {
             match host.standby.step() {
@@ -837,6 +1031,13 @@ impl Served {
                     break;
                 }
             }
+        }
+        if host.standby.newest() > prev_newest {
+            replica.note_time(
+                host.standby.newest(),
+                host.standby.core().at(),
+                host.standby.core().incarnations(),
+            );
         }
         if failed.is_none()
             && let Err(e) = host.standby.release(Lsn(u64::MAX))
@@ -976,9 +1177,14 @@ impl Served {
         while let Some((id, through, how)) = follower.take_done() {
             engine.caught_up(id, through, how);
         }
+        let inc = engine.incarnation();
+        let release = Release {
+            promise: Promise::Durable,
+            durable_through: engine.durable(),
+        };
         for (token, key, place, body) in got {
             self.counts.caught_up += 1;
-            self.item(i, token, key, place, body, replica, protocol);
+            self.item(i, token, key, place, body, inc, release, replica, protocol);
         }
         self.drain(i, replica, protocol, false);
     }
@@ -987,9 +1193,9 @@ impl Served {
     /// it had no engine before this call and has none now.
     fn drain(&mut self, i: usize, replica: &Replica, protocol: &mut History, quiet: bool) {
         loop {
-            let Some((token, outcome)) = self.hosts[i]
+            let Some((token, outcome, incarnation, release)) = self.hosts[i]
                 .as_mut()
-                .and_then(|host| host.member.next_outcome())
+                .and_then(|host| host.member.next_released())
             else {
                 return;
             };
@@ -1004,10 +1210,20 @@ impl Served {
                 );
             }
             match outcome {
-                Outcome::Push { key, place, body } => {
-                    self.item(i, token, key, place, body, replica, protocol)
+                Outcome::Push { key, place, body } => self.item(
+                    i,
+                    token,
+                    key,
+                    place,
+                    body,
+                    incarnation,
+                    release,
+                    replica,
+                    protocol,
+                ),
+                outcome => {
+                    self.released(i, token, outcome, incarnation, release, replica, protocol)
                 }
-                outcome => self.released(i, token, outcome, replica, protocol),
             }
         }
     }
@@ -1142,7 +1358,7 @@ impl Served {
     /// An item for subscription `token`, from the engine or a catch-up.
     #[allow(
         clippy::too_many_arguments,
-        reason = "an item, where it came from and the history it goes to"
+        reason = "an item, release metadata, where it came from and the history it goes to"
     )]
     fn item(
         &mut self,
@@ -1151,11 +1367,28 @@ impl Served {
         key: Bytes,
         place: Place,
         body: Bytes,
+        incarnation: u32,
+        release: Release,
         replica: &Replica,
         protocol: &mut History,
     ) {
         let position = place.lsn();
-        self.check_early(i, token, "an item", position, replica, protocol);
+        let req_promise = self
+            .asked
+            .get(&token)
+            .map_or(Promise::Durable, |a| a.what.requested_promise());
+        self.check_release_promise(
+            i,
+            token,
+            "an item",
+            Some(position),
+            false,
+            incarnation,
+            req_promise,
+            release,
+            replica,
+            protocol,
+        );
         self.counts.items += 1;
         let Some(c) = self
             .asked
@@ -1171,7 +1404,11 @@ impl Served {
             );
         };
         let client = &mut self.clients[c];
-        if let Some(last) = client.last
+        let same_or_older_inc = client
+            .last_incarnation
+            .is_none_or(|prev_inc| incarnation <= prev_inc);
+        if same_or_older_inc
+            && let Some(last) = client.last
             && place <= last
         {
             protocol.broke(
@@ -1182,6 +1419,7 @@ impl Served {
             );
         }
         client.last = Some(place);
+        client.last_incarnation = Some(incarnation);
         client.last_body = Some(body.clone());
         if let Some(idx) = client.active_resume.take() {
             self.resumes[idx].first_push = Some((place, body.clone()));
@@ -1193,7 +1431,80 @@ impl Served {
             key,
             place,
             body,
+            incarnation,
+            promise: release.promise,
         });
+    }
+
+    /// Checks [`ClusterRule::DefaultUntouched`] (`M2`),
+    /// [`ClusterRule::NothingPastDurable`] (`M13`), and [`Rule::Early`] on a
+    /// released outcome.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "outcome classification, promise, release metadata, replica, and history"
+    )]
+    fn check_release_promise(
+        &mut self,
+        i: usize,
+        token: u64,
+        what: &str,
+        pos: Option<Lsn>,
+        is_lagged: bool,
+        incarnation: u32,
+        req_promise: Promise,
+        release: Release,
+        replica: &Replica,
+        protocol: &mut History,
+    ) {
+        if req_promise == Promise::Durable && release.promise == Promise::Replicated {
+            protocol.broke(
+                ClusterRule::NothingPastDurable,
+                format!(
+                    "replica {i} released {what} for default Durable request {token} with Replicated promise"
+                ),
+            );
+            protocol.broke(
+                ClusterRule::DefaultUntouched,
+                format!(
+                    "replica {i} answered Durable request {token} ({what}) from replicated memory"
+                ),
+            );
+        }
+        let Some(p) = pos else {
+            return;
+        };
+        if p == Lsn::ZERO {
+            return;
+        }
+        let base = replica.base();
+        let lag_floor = is_lagged && p == base.next();
+        if release.promise == Promise::Durable {
+            if !lag_floor && p > base && (p > release.durable_through || p > replica.commit()) {
+                protocol.broke(
+                    ClusterRule::NothingPastDurable,
+                    format!(
+                        "replica {i} released Durable {what} for request {token} at {p} past durable_through {} / commit {}",
+                        release.durable_through,
+                        replica.commit()
+                    ),
+                );
+            }
+            if !lag_floor {
+                self.check_early(i, token, what, p, replica, protocol);
+            }
+        } else if !lag_floor
+            && incarnation == replica.incarnation()
+            && p > base
+            && p > replica.commit_mem()
+        {
+            protocol.broke(
+                ClusterRule::Engine(Rule::Early),
+                format!(
+                    "replica {i} released Replicated {what} for request {token} at {p} past commit_mem {}",
+                    replica.commit_mem()
+                ),
+            );
+        }
     }
 
     /// Where client `c` asks next after refusal `r`: at the primary the
@@ -1213,22 +1524,33 @@ impl Served {
             RefusalCode::Overloaded => {
                 client.wait = self.now + u64::from(r.retry_after_ms.max(1)) * MS;
             }
+            RefusalCode::PositionLost => {
+                client.follow = Follow::new();
+                client.last = None;
+                client.last_incarnation = None;
+                client.last_body = None;
+                client.resume = false;
+                client.active_resume = None;
+            }
             _ => client.target = random,
         }
     }
 
     /// An answer, or the end of a subscription.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "released outcome, incarnation, release metadata, replica, and history"
+    )]
     fn released(
         &mut self,
         i: usize,
         token: u64,
         outcome: Outcome<ServedLedger>,
+        incarnation: u32,
+        release: Release,
         replica: &Replica,
         protocol: &mut History,
     ) {
-        if let Some(p) = position(&outcome) {
-            self.check_early(i, token, name(&outcome), p, replica, protocol);
-        }
         let Some(mut a) = self.asked.remove(&token) else {
             return protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
@@ -1238,6 +1560,42 @@ impl Served {
                 ),
             );
         };
+        let req_promise = if matches!(outcome, Outcome::Rejected(_) | Outcome::Refused(_)) {
+            Promise::Durable
+        } else {
+            a.what.requested_promise()
+        };
+        self.check_release_promise(
+            i,
+            token,
+            name(&outcome),
+            position(&outcome),
+            matches!(outcome, Outcome::Lagged { .. }),
+            incarnation,
+            req_promise,
+            release,
+            replica,
+            protocol,
+        );
+        if let Some((req_inc, req_lsn)) = a.what.explicit_position() {
+            let (answered, refusal_code, refusal_incarnation, refusal_boundary) = match &outcome {
+                Outcome::Refused(r) => (false, Some(r.code), r.incarnation, r.boundary),
+                Outcome::Answer { .. } | Outcome::Subscribed { .. } | Outcome::Durable { .. } => {
+                    (true, None, None, None)
+                }
+                _ => (false, None, None, None),
+            };
+            self.stale_checks.push(StalePositionCheck {
+                token,
+                req_incarnation: req_inc,
+                req_lsn,
+                engine_incarnation: incarnation,
+                answered,
+                refusal_code,
+                refusal_incarnation,
+                refusal_boundary,
+            });
+        }
         if a.node != i {
             protocol.broke(
                 ClusterRule::Engine(Rule::Answers),
@@ -1274,6 +1632,7 @@ impl Served {
                                 self.resumes[idx].read_state = true;
                             }
                             client.follow = Follow::new();
+                            client.last_incarnation = None;
                             client.last_body = None;
                             false
                         }
@@ -1313,6 +1672,7 @@ impl Served {
                     tenant,
                     idem,
                     command,
+                    ..
                 },
                 Outcome::Accepted {
                     position,
@@ -1323,6 +1683,9 @@ impl Served {
                 let mut stored = Vec::new();
                 self.app.encode_reply(reply, &mut stored);
                 self.counts.accepted += 1;
+                if release.promise == Promise::Replicated {
+                    self.counts.replicated_accepted += 1;
+                }
                 self.counts.duplicates += u64::from(*duplicate);
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
@@ -1345,6 +1708,8 @@ impl Served {
                     reply: stored,
                     duplicate: *duplicate,
                     answered: seq,
+                    incarnation,
+                    promise: release.promise,
                 });
             }
             (What::Command { idem, .. }, Outcome::Rejected(_)) => {
@@ -1358,7 +1723,11 @@ impl Served {
             }
             (
                 What::Command {
-                    key, idem, command, ..
+                    key,
+                    idem,
+                    command,
+                    promise,
+                    ..
                 },
                 Outcome::Refused(r),
             ) => {
@@ -1374,6 +1743,7 @@ impl Served {
                             key: key.clone(),
                             idem: *idem,
                             command: command.clone(),
+                            promise: *promise,
                         }),
                         _ => None,
                     };
@@ -1389,9 +1759,11 @@ impl Served {
                     position: position.lsn,
                     answer: *answer,
                     invoked: a.invoked,
+                    incarnation,
+                    promise: release.promise,
                 });
             }
-            (What::Subscribe { key, after }, Outcome::Subscribed { mark }) => {
+            (What::Subscribe { key, after, .. }, Outcome::Subscribed { mark }) => {
                 let resumed = after.is_some();
                 if let Some(c) = c {
                     let client = &mut self.clients[c];
@@ -1399,17 +1771,21 @@ impl Served {
                     if !resumed {
                         client.first = Some(mark.lsn());
                         client.last = Some(mark.place);
+                        client.last_incarnation = Some(incarnation);
                         client.last_body = None;
                         client.active_resume = None;
                     } else {
                         if client.ended_at != Some(i) {
                             self.counts.resumed += 1;
                         }
-                        let last_body = if client.last == Some(mark.place) {
+                        let last_body = if client.last == Some(mark.place)
+                            && client.last_incarnation == Some(incarnation)
+                        {
                             client.last_body.clone()
                         } else {
                             None
                         };
+                        client.last_incarnation = Some(incarnation);
                         let idx = self.resumes.len();
                         self.resumes.push(ResumedCheck {
                             token,
@@ -1428,7 +1804,15 @@ impl Served {
                 self.asked.insert(token, a);
                 return;
             }
-            (What::Query { .. } | What::Subscribe { .. }, Outcome::Refused(r)) => {
+            (What::WaitDurable { .. }, Outcome::Durable { .. })
+            | (What::Boundaries { .. }, Outcome::Boundaries(_)) => {}
+            (
+                What::Query { .. }
+                | What::Subscribe { .. }
+                | What::WaitDurable { .. }
+                | What::Boundaries { .. },
+                Outcome::Refused(r),
+            ) => {
                 self.counts.refused += 1;
                 if let Some(c) = c
                     && current
@@ -1442,7 +1826,8 @@ impl Served {
             ),
         }
         if c.is_none() {
-            self.direct.insert(token, ledger_outcome(outcome));
+            self.direct
+                .insert(token, (ledger_outcome(outcome), incarnation, release));
         }
     }
 
@@ -1495,11 +1880,13 @@ impl Served {
                     key,
                     idem: Some(idem),
                     command,
+                    promise,
                     ..
                 }) => Some(Again {
                     key: key.clone(),
                     idem: *idem,
                     command: command.clone(),
+                    promise: *promise,
                 }),
                 _ => None,
             };
@@ -1530,6 +1917,7 @@ impl Served {
                         tenant: Vec::new(),
                         idem: Some(again.idem),
                         command: again.command,
+                        promise: again.promise,
                     }
                 }
                 None if self.rng.chance(plan.write.0, plan.write.1) => {
@@ -1543,12 +1931,18 @@ impl Served {
                         self.next_idem += 1;
                         IdemKey(self.next_idem)
                     });
+                    let promise = if self.memory_acks && self.rng.chance(1, 2) {
+                        Promise::Replicated
+                    } else {
+                        Promise::Durable
+                    };
                     What::Command {
                         key,
                         principal: Vec::new(),
                         tenant: Vec::new(),
                         idem,
                         command,
+                        promise,
                     }
                 }
                 None => return None,
@@ -1560,15 +1954,28 @@ impl Served {
                 } else {
                     Query::Balance
                 };
+                let promise = if self.memory_acks && self.rng.chance(1, 2) {
+                    Promise::Replicated
+                } else {
+                    Promise::Durable
+                };
                 What::Query {
                     key,
                     principal: Vec::new(),
                     tenant: Vec::new(),
+                    after: None,
+                    after_incarnation: None,
                     query,
+                    promise,
                 }
             }
             Does::Reads => return None,
             Does::Follows(k) if client.subscribed.is_none() && self.rng.chance(1, 4) => {
+                let promise = if self.memory_acks && k == 1 {
+                    Promise::Replicated
+                } else {
+                    Promise::Durable
+                };
                 What::Subscribe {
                     key: FOLLOWED[k].to_vec(),
                     after: if client.resume {
@@ -1576,6 +1983,12 @@ impl Served {
                     } else {
                         None
                     },
+                    after_incarnation: if promise == Promise::Replicated && client.resume {
+                        client.last_incarnation
+                    } else {
+                        None
+                    },
+                    promise,
                 }
             }
             Does::Follows(_) => return None,
@@ -1671,25 +2084,57 @@ impl Served {
                 tenant,
                 idem,
                 command,
+                promise,
             } => {
                 self.counts.commands += 1;
                 let caller = Caller::new(&key, &principal, &tenant);
-                host.member.command(token, &caller, idem, command);
+                host.member
+                    .command_with(token, &caller, idem, command, promise);
             }
             What::Query {
                 key,
                 principal,
                 tenant,
+                after,
+                after_incarnation,
                 query,
+                promise,
             } => {
                 let caller = Caller::new(&key, &principal, &tenant);
-                host.member
-                    .query(replica, now, token, &caller, None, query, out);
+                host.member.query_with(
+                    replica,
+                    now,
+                    token,
+                    &caller,
+                    after,
+                    after_incarnation,
+                    query,
+                    promise,
+                    out,
+                );
             }
-            What::Subscribe { key, after } => match after {
-                Some(after) => host.member.subscribe_after(replica, token, &key, after),
-                None => host.member.subscribe(token, &key),
+            What::Subscribe {
+                key,
+                after,
+                after_incarnation,
+                promise,
+            } => match after {
+                Some(after) => host.member.subscribe_after_with(
+                    replica,
+                    token,
+                    &key,
+                    after,
+                    after_incarnation,
+                    promise,
+                ),
+                None => host.member.subscribe_with(token, &key, promise),
             },
+            What::WaitDurable { incarnation, lsn } => {
+                host.member.wait_durable(token, incarnation, lsn);
+            }
+            What::Boundaries { since } => {
+                host.member.boundaries(token, since);
+            }
         }
         Some(token)
     }
@@ -1769,8 +2214,8 @@ impl Served {
         };
 
         // Every record is an engine's, and each idempotency key is decided
-        // once per routing key and caller scope. A group record carries a body,
-        // must stand alone in a marked batch, and is matched to no command.
+        // once per routing key and caller scope. Group and incarnation records
+        // must each stand alone in a batch carrying their own mark.
         type DecidedKey<'a> = (u128, &'a [u8], Option<&'a [u8]>);
         let mut decided: BTreeMap<DecidedKey<'_>, Lsn> = BTreeMap::new();
         let mut lsn_cursor = 0u64;
@@ -1783,8 +2228,18 @@ impl Served {
                         ClusterRule::Engine(Rule::Invented),
                         format!("the record at {p} is not one an engine writes: {e}"),
                     ),
+                    Ok(view) if view.incarnation.is_some() => {
+                        if b.mark != BatchMark::Incarnation || b.header.count != 1 {
+                            protocol.broke(
+                                ClusterRule::IncarnationAgreement,
+                                format!(
+                                    "the incarnation record at {p} is not alone in an incarnation-marked batch"
+                                ),
+                            );
+                        }
+                    }
                     Ok(view) if view.body.is_some() => {
-                        if !b.marked || b.header.count != 1 {
+                        if b.mark != BatchMark::Group || b.header.count != 1 {
                             protocol.broke(
                                 ClusterRule::Engine(Rule::Invented),
                                 format!("the group record at {p} is not alone in a marked batch"),
@@ -1792,11 +2247,11 @@ impl Served {
                         }
                     }
                     Ok(view) => {
-                        if b.marked {
+                        if b.mark != BatchMark::Plain {
                             protocol.broke(
                                 ClusterRule::Engine(Rule::Invented),
                                 format!(
-                                    "the marked batch at {p} holds a record with no group body"
+                                    "the control-marked batch at {p} holds a plain application record"
                                 ),
                             );
                         }
@@ -1810,15 +2265,40 @@ impl Served {
                                     idem.0
                                 ),
                             );
+                            if !protocol.settled_boundaries.is_empty() {
+                                protocol.broke(
+                                    ClusterRule::MemoryOneOutcome,
+                                    format!(
+                                        "idempotency key {} appeared at both {q} and {p} in the settled log",
+                                        idem.0
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Every command acknowledged is in the log where it was told.
+        let is_lost_in_settled = |inc: u32, pos: u64| -> bool {
+            protocol
+                .settled_boundaries
+                .get(&inc)
+                .is_some_and(|&(boundary, _, _)| pos > boundary)
+        };
+
+        // Every command acknowledged is in the log where it was told, unless it
+        // was a `Promise::Replicated` answer past a closed incarnation boundary
+        // (M2, M3, M5).
         for t in &self.told {
             self.counts.records += 1;
+            let lost_by_incarnation =
+                t.promise == Promise::Replicated && is_lost_in_settled(t.incarnation, t.position.0);
+            if lost_by_incarnation {
+                // Every settled LSN above `H_i` belongs to incarnation `>= i + 1`
+                // (possibly including a fresh retry of the same idempotency key).
+                continue;
+            }
             let rule = if t.duplicate {
                 Rule::Duplicate
             } else {
@@ -1828,23 +2308,137 @@ impl Served {
                 // One that writes no record is acknowledged where it was
                 // decided, which may be before the first record.
                 _ if !t.owns && t.position <= end => {}
-                None => protocol.broke(
-                    ClusterRule::Engine(Rule::Lost),
-                    format!(
-                        "command {} was acknowledged at {}, past the end of the log at {end}",
-                        t.token, t.position
-                    ),
-                ),
+                None => {
+                    if t.promise == Promise::Replicated {
+                        protocol.broke(
+                            ClusterRule::MemoryKept,
+                            format!(
+                                "replicated command {} at {} (incarnation {}) was lost without a closing boundary below it",
+                                t.token, t.position, t.incarnation
+                            ),
+                        );
+                        protocol.broke(
+                            ClusterRule::MemoryReported,
+                            format!(
+                                "replicated command {} at {} (incarnation {}) was lost unreported",
+                                t.token, t.position, t.incarnation
+                            ),
+                        );
+                    } else {
+                        protocol.broke(
+                            ClusterRule::Engine(Rule::Lost),
+                            format!(
+                                "command {} was acknowledged at {}, past the end of the log at {end}",
+                                t.token, t.position
+                            ),
+                        );
+                        if !protocol.settled_boundaries.is_empty() {
+                            protocol.broke(
+                                ClusterRule::DefaultUntouched,
+                                format!(
+                                    "durable command {} at {} was lost across an incarnation change",
+                                    t.token, t.position
+                                ),
+                            );
+                        }
+                    }
+                }
                 Some(record) if !is_record_of(record, &t.key, t.idem, &t.scope, &t.reply) => {
-                    protocol.broke(
-                        ClusterRule::Engine(rule),
-                        format!(
-                            "command {} was acknowledged at {}, which holds another record",
-                            t.token, t.position
-                        ),
-                    )
+                    if t.promise == Promise::Replicated {
+                        protocol.broke(
+                            ClusterRule::MemoryKept,
+                            format!(
+                                "replicated command {} at {} (incarnation {}) was replaced without a closing boundary below it",
+                                t.token, t.position, t.incarnation
+                            ),
+                        );
+                    } else {
+                        protocol.broke(
+                            ClusterRule::Engine(rule),
+                            format!(
+                                "command {} was acknowledged at {}, which holds another record",
+                                t.token, t.position
+                            ),
+                        );
+                    }
                 }
                 Some(_) => {}
+            }
+        }
+
+        // Check M12: no stale position `(i, p > H_i)` was answered once
+        // incarnation `i` had closed.
+        for s in &self.stale_checks {
+            let Some(&(boundary, _, _)) = protocol.settled_boundaries.get(&s.req_incarnation)
+            else {
+                continue;
+            };
+            if s.req_lsn <= boundary || s.engine_incarnation <= s.req_incarnation {
+                continue;
+            }
+            if s.answered {
+                protocol.broke(
+                    ClusterRule::NoStalePosition,
+                    format!(
+                        "request {} naming stale position ({}, {}) past closed boundary {boundary} was answered in incarnation {}",
+                        s.token, s.req_incarnation, s.req_lsn, s.engine_incarnation
+                    ),
+                );
+            } else if s.refusal_code == Some(RefusalCode::PositionLost)
+                && (s.refusal_incarnation != Some(s.req_incarnation)
+                    || s.refusal_boundary != Some(Lsn(boundary)))
+            {
+                protocol.broke(
+                    ClusterRule::NoStalePosition,
+                    format!(
+                        "request {} PositionLost reported ({:?}, {:?}), expected ({}, {boundary})",
+                        s.token, s.refusal_incarnation, s.refusal_boundary, s.req_incarnation
+                    ),
+                );
+            }
+        }
+
+        // Check M6: no active standby or intact snapshot stands past a closed
+        // incarnation boundary.
+        let chosen_boundaries: Vec<(u32, Lsn, u64)> = protocol
+            .settled_boundaries
+            .iter()
+            .map(|(&inc, &(boundary, _, decided_at))| (inc, Lsn(boundary), decided_at))
+            .collect();
+        if !chosen_boundaries.is_empty() {
+            for (i, host) in self.hosts.iter().enumerate() {
+                if let Some(h) = host
+                    && let Err(r) = h.standby.core().check_snapshot_against(&chosen_boundaries)
+                {
+                    protocol.broke(
+                        ClusterRule::ReaderBoundary,
+                        format!(
+                            "standby of replica {i} stands past a closed boundary: {}",
+                            r.detail
+                        ),
+                    );
+                }
+            }
+            for (i, files) in self.files.iter().enumerate() {
+                for (snap_at, bytes) in files.intact().unwrap_or_default() {
+                    if let Ok(core) = Core::restore(
+                        self.app.clone(),
+                        self.cfg.partition,
+                        self.cfg.idem_entries,
+                        self.cfg.idem_bytes,
+                        snap_at,
+                        &bytes,
+                    ) && let Err(r) = core.check_snapshot_against(&chosen_boundaries)
+                    {
+                        protocol.broke(
+                            ClusterRule::ReaderBoundary,
+                            format!(
+                                "snapshot at {snap_at} on replica {i} stands past a closed boundary: {}",
+                                r.detail
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -1881,6 +2475,11 @@ impl Served {
             items
         };
         for g in &self.got {
+            if g.promise == Promise::Replicated
+                && is_lost_in_settled(g.incarnation, g.place.lsn().0)
+            {
+                continue;
+            }
             self.counts.records += 1;
             let expected = publishes(g.place.lsn(), &g.key);
             let matched = expected
@@ -1900,6 +2499,12 @@ impl Served {
             let (Does::Follows(k), Some(first)) = (client.does, client.first) else {
                 continue;
             };
+            if self.memory_acks && k == 1 && !protocol.settled_boundaries.is_empty() {
+                // Opt-in replicated follower may have seen items past a closed
+                // boundary that were later cut; default follower (`k == 0`) is
+                // always checked for complete gapless delivery.
+                continue;
+            }
             let got: BTreeSet<(Lsn, MarkFact)> = self
                 .got
                 .iter()
@@ -1930,26 +2535,35 @@ impl Served {
             }
         }
 
-        // A query sees every command acknowledged before it was asked.
-        let mut acked: Vec<(u64, Lsn)> =
-            self.told.iter().map(|t| (t.answered, t.position)).collect();
-        acked.sort_unstable();
-        let mut highest = Vec::with_capacity(acked.len());
+        // A default (Durable) query sees every Durable command acknowledged
+        // before it was asked; a kept Replicated query sees every kept command
+        // in its incarnation acknowledged before it was asked.
+        let mut durable_acked: Vec<(u64, Lsn)> = self
+            .told
+            .iter()
+            .filter(|t| t.promise == Promise::Durable)
+            .map(|t| (t.answered, t.position))
+            .collect();
+        durable_acked.sort_unstable();
+        let mut durable_highest = Vec::with_capacity(durable_acked.len());
         let mut top = Lsn::ZERO;
-        for &(_, p) in &acked {
+        for &(_, p) in &durable_acked {
             top = top.max(p);
-            highest.push(top);
+            durable_highest.push(top);
         }
         for q in &self.answered {
-            let before = acked.partition_point(|&(seq, _)| seq < q.invoked);
-            if before > 0 && highest[before - 1] > q.position {
+            if q.promise == Promise::Replicated && is_lost_in_settled(q.incarnation, q.position.0) {
+                continue;
+            }
+            let before = durable_acked.partition_point(|&(seq, _)| seq < q.invoked);
+            if before > 0 && durable_highest[before - 1] > q.position {
                 protocol.broke(
                     ClusterRule::Linearizable,
                     format!(
-                        "query {} was answered as of {}, and a command at {} had been acknowledged before it was asked",
+                        "query {} was answered as of {}, and a durable command at {} had been acknowledged before it was asked",
                         q.token,
                         q.position,
-                        highest[before - 1]
+                        durable_highest[before - 1]
                     ),
                 );
             }
@@ -1967,7 +2581,15 @@ impl Served {
         }
         let mut wants: Vec<(Lsn, Want)> = (0..self.copies.len())
             .map(|k| (self.copies[k].at, Want::Copy(k)))
-            .chain((0..self.answered.len()).map(|k| (self.answered[k].position, Want::Query(k))))
+            .chain((0..self.answered.len()).filter_map(|k| {
+                let q = &self.answered[k];
+                let lost = q.promise == Promise::Replicated
+                    && protocol
+                        .settled_boundaries
+                        .get(&q.incarnation)
+                        .is_some_and(|&(b, _, _)| q.position.0 > b);
+                (!lost).then_some((q.position, Want::Query(k)))
+            }))
             .collect();
         wants.sort_by_key(|(at, _)| *at);
         let end = Lsn(records.len() as u64);

@@ -43,15 +43,16 @@ use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_cluster::{
     AddressUse, BlobCounters, BlobMessage, Body, Boot, ChangeAccepted, ChangeError, ChangeKind,
-    Config, Counters, DecodeError, DiskDone, DiskOp, EncodeError, GroupArea, GroupRecord,
-    JoinDecision, JoinError, Member, MemberAddress, MemberChange, MemberRole, Members, MembersInfo,
-    Message, NO_NODE, Output, Replica, Role, Versions, check_join, draw_stint, retired_blob_notice,
-    retired_notice,
+    Config, Counters, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DecodeError, DiskDone, DiskOp,
+    EncodeError, GroupArea, GroupRecord, IncarnationCause, JoinDecision, JoinError, Member,
+    MemberAddress, MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryStats,
+    Message, NO_NODE, OnLoss, Output, Replica, Role, Versions, check_join, draw_stint,
+    parse_incarnation_batch_body, retired_blob_notice, retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
-    BlobRef, BlobStat, IdemKey, Lsn, Nanos, Promise, Records, Refusal, RefusalCode, Sink, SinkMode,
-    Timestamp,
+    BlobRef, BlobStat, IdemKey, Lsn, Mark, Nanos, Promise, Records, Refusal, RefusalCode, Release,
+    Sink, SinkMode, Timestamp,
 };
 use zr_engine::{Caller, EngineConfig, Outcome};
 use zr_io::{Faults, SimClock, SimDisk};
@@ -60,7 +61,7 @@ use zr_testkit::Ledger;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox};
 use zr_testkit::ledger::{Command, Query};
 use zr_wal::SuperblockState;
-use zr_wal::batch::{batch_header_hash, batch_records, check_replica_batch};
+use zr_wal::batch::{BatchMark, batch_header_hash_for, batch_records, check_replica_batch_mark};
 
 use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
@@ -173,6 +174,15 @@ pub struct ClusterConfig {
     /// [`ClusterReport::unknown_tags`] instead of recording an anomaly; all
     /// other decode errors still break [`ClusterRule::Anomaly`].
     pub mixed_versions: bool,
+    /// Opt-in replicated-memory acknowledgement settings for the group.
+    /// Defaults to [`MemoryAcks::Off`], leaving existing seeds unchanged.
+    pub memory_acks: MemoryAcks,
+    /// Policy for starting a new incarnation when fewer than `k` view-change
+    /// senders kept their volatile memory. Defaults to [`OnLoss::Automatic`].
+    pub on_loss: OnLoss,
+    /// Minimum wall-clock interval in milliseconds between two automatic
+    /// incarnation changes on the same partition.
+    pub incarnation_auto_window_ms: u64,
 }
 
 fn as_is(_: &mut Config) {}
@@ -216,6 +226,9 @@ impl ClusterConfig {
             spares: Vec::new(),
             formation_nodes: None,
             mixed_versions: false,
+            memory_acks: MemoryAcks::Off,
+            on_loss: OnLoss::Automatic,
+            incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
         }
     }
 
@@ -336,6 +349,9 @@ impl ClusterConfig {
             c.max_batches = 3 * every + c.pipeline + 32;
         }
         c.trim_after = [0, 5 * MS, 50 * MS][rng.below(3) as usize];
+        c.memory_acks = self.memory_acks;
+        c.on_loss = self.on_loss;
+        c.incarnation_auto_window_ms = self.incarnation_auto_window_ms;
         (self.tune)(&mut c);
         // A batch must fit a segment of the store.
         if let Some(most) = self.store.max_batch_bytes() {
@@ -875,6 +891,35 @@ struct Node {
     /// kept across crashes so `check_superblock` catches crash-before-answer
     /// R4 entries (including after `lose_disk`).
     r4_write_in_flight: Option<u32>,
+    /// Optional per-node override for [`Config::memory_acks`], applied from
+    /// this node's next start on for `Strict <-> Memory` mode switches.
+    memory_acks_override: Option<MemoryAcks>,
+    /// Optional per-node override for [`Config::on_loss`], applied from this
+    /// node's next start on.
+    on_loss_override: Option<OnLoss>,
+    /// Highest `commit_mem` observed on the running replica instance.
+    last_commit_mem: u64,
+    /// Number of collector incarnation change records already audited on
+    /// the running replica instance.
+    incarnation_changes_seen: usize,
+    /// Whether `lost_memory` was observed set on the running replica instance,
+    /// paired with the incarnation at which it was observed.
+    had_lost_memory: Option<u32>,
+    /// Additional per-node wall-clock offset in milliseconds.
+    wall_offset_ms: u64,
+}
+
+/// DoViewChange facts observed for one sender in `(collector, epoch, view)`,
+/// used to audit [`ClusterRule::LostMemoryRule`] (`M9`) and
+/// [`ClusterRule::OneDecider`] (`M11`).
+#[derive(Copy, Clone, Debug, Default)]
+struct DvcFact {
+    lost: bool,
+    accept_loss: bool,
+    auto_allowed: bool,
+    q_rec: u8,
+    incarnation: u32,
+    incarnation_at: u64,
 }
 
 impl Node {
@@ -999,6 +1044,23 @@ pub struct ClusterWorld {
     /// Automated membership operator used when [`ClusterPlan::reconfigure`] is
     /// enabled.
     operator: Operator,
+    /// Base Unix-epoch wall clock in milliseconds added to each replica's
+    /// simulated monotonic clock (`0` by default, leaving existing seeds
+    /// unchanged).
+    wall_base_ms: u64,
+    /// Raw-mode keeper snapshot metadata `(lsn, digest) -> (timestamp,
+    /// closed_incarnations)` so `Replica::note_time` works without altering
+    /// keeper snapshot bytes.
+    snapshot_meta: BTreeMap<(Lsn, u64), (Timestamp, Vec<(u32, Lsn, u64)>)>,
+    /// Committed closed incarnation boundaries observed across active replicas:
+    /// `closed_incarnation -> (boundary, decided_at_ms)`.
+    known_boundaries: BTreeMap<u32, (Lsn, u64)>,
+    /// DoViewChange facts received by `(collector_slot, epoch, view)` keyed by
+    /// voting sender node id.
+    view_dvc_received: BTreeMap<(usize, u32, u64), BTreeMap<u16, DvcFact>>,
+    /// `(collector_slot, epoch, view)` tuples already checked on `StartView`
+    /// emission.
+    checked_start_views: BTreeSet<(usize, u32, u64)>,
 }
 
 impl ClusterWorld {
@@ -1112,6 +1174,12 @@ impl ClusterWorld {
                     pending_hand_out: None,
                     retired_at_commit: None,
                     r4_write_in_flight: None,
+                    memory_acks_override: None,
+                    on_loss_override: None,
+                    last_commit_mem: 0,
+                    incarnation_changes_seen: 0,
+                    had_lost_memory: None,
+                    wall_offset_ms: 0,
                     disk,
                 }
             })
@@ -1125,6 +1193,7 @@ impl ClusterWorld {
                 node_ids.clone(),
                 initial_active,
                 cfg.snapshot_every,
+                cfg.memory_acks.is_on(),
             ))
         });
         let blobs = blob_cfg.map(|bcfg| {
@@ -1169,6 +1238,11 @@ impl ClusterWorld {
             archive: BTreeMap::new(),
             damage_chunks: (0, 1),
             operator: Operator::default(),
+            wall_base_ms: 0,
+            snapshot_meta: BTreeMap::new(),
+            known_boundaries: BTreeMap::new(),
+            view_dvc_received: BTreeMap::new(),
+            checked_start_views: BTreeSet::new(),
             cfg,
         };
         for i in 0..initial_active {
@@ -1426,6 +1500,144 @@ impl ClusterWorld {
         self.local(i, self.now)
     }
 
+    /// Wall-clock reading in milliseconds since the Unix epoch supplied to
+    /// replica `i` at global time `t`. Equals `self.local(i, t) / MS` while
+    /// `wall_base_ms == 0` and per-node `wall_offset_ms == 0`.
+    fn wall_ms(&self, i: usize, t: Nanos) -> u64 {
+        self.wall_base_ms
+            .saturating_add(self.local(i, t) / MS)
+            .saturating_add(self.nodes[i].wall_offset_ms)
+    }
+
+    /// Sets the global Unix-epoch wall-clock base (in milliseconds) added to
+    /// every replica's simulated clock reading.
+    pub fn set_wall_base_ms(&mut self, base_ms: u64) {
+        self.wall_base_ms = base_ms;
+    }
+
+    /// Advances every replica's wall-clock reading by `delta_ms` milliseconds
+    /// without advancing monotonic timers, for testing automatic incarnation
+    /// windows cleanly.
+    pub fn advance_wall_ms(&mut self, delta_ms: u64) {
+        self.wall_base_ms = self.wall_base_ms.saturating_add(delta_ms);
+    }
+
+    /// Sets an additional per-node wall-clock offset in milliseconds for
+    /// replica `i`.
+    pub fn set_node_wall_offset_ms(&mut self, i: usize, offset_ms: u64) {
+        self.nodes[i].wall_offset_ms = offset_ms;
+    }
+
+    /// Changes replica `i`'s [`MemoryAcks`] mode from its next start on (for
+    /// `Strict <-> Memory` transitions).
+    pub fn set_memory_acks(&mut self, i: usize, mode: MemoryAcks) {
+        self.nodes[i].memory_acks_override = Some(mode);
+        self.note(|| format!("replica {i}: memory_acks={mode:?} from its next start"));
+    }
+
+    /// Changes replica `i`'s [`OnLoss`] policy from its next start on.
+    pub fn set_on_loss(&mut self, i: usize, on_loss: OnLoss) {
+        self.nodes[i].on_loss_override = Some(on_loss);
+    }
+
+    /// Returns replica `i`'s live [`MemoryStats`] at its local clock, if up.
+    pub fn memory_stats(&self, i: usize) -> Option<MemoryStats> {
+        let now = self.local(i, self.now);
+        self.nodes[i].replica.as_ref().map(|r| r.memory_stats(now))
+    }
+
+    /// Closed incarnation boundaries `(incarnation, boundary, decided_at_ms)`
+    /// known committed across the group.
+    pub fn settled_boundaries(&self) -> Vec<(u32, Lsn, u64)> {
+        self.known_boundaries
+            .iter()
+            .map(|(&inc, &(lsn, at))| (inc, lsn, at))
+            .collect()
+    }
+
+    /// Records the operator's volatile word to waive the memory view-change
+    /// k-rule on replica `i` (`Replica::accept_loss`).
+    pub fn accept_loss(&mut self, i: usize) -> Result<(), Refusal> {
+        let now = self.local(i, self.now);
+        let wall = self.wall_ms(i, self.now);
+        let res = match self.nodes[i].replica.as_mut() {
+            Some(r) => {
+                r.set_wall(wall);
+                r.accept_loss(now, &mut self.out)
+            }
+            None => Err(Refusal::new(RefusalCode::Stopped, "the replica is down")),
+        };
+        if res.is_ok() {
+            self.record_own_dvc(i);
+            self.note(|| format!("replica {i}: operator accept_loss set"));
+        }
+        self.handle(i, self.now);
+        res
+    }
+
+    /// Runs a clean shutdown of replica `i`: stops new memory acknowledgements,
+    /// drains queued disk writes, clears the superblock exposure bit (unless
+    /// `lost_memory` holds), and takes the replica down cleanly without losing
+    /// disk cache or recording an unclean stop. Returns `true` if shutdown
+    /// finished within `within`.
+    pub fn clean_shutdown(&mut self, i: usize, within: Nanos) -> bool {
+        let now = self.local(i, self.now);
+        let wall = self.wall_ms(i, self.now);
+        let Some(r) = self.nodes[i].replica.as_mut() else {
+            return true;
+        };
+        r.set_wall(wall);
+        r.begin_shutdown(now, &mut self.out);
+        self.handle(i, self.now);
+        let until = self.now.saturating_add(within);
+        while self.now < until {
+            let ready = self.nodes[i]
+                .replica
+                .as_ref()
+                .is_none_or(Replica::shutdown_ready)
+                && self.nodes[i]
+                    .store
+                    .as_ref()
+                    .is_none_or(|s| !s.has_pending_ops());
+            if ready {
+                break;
+            }
+            self.advance(MS);
+        }
+        let ready = self.nodes[i]
+            .replica
+            .as_ref()
+            .is_none_or(Replica::shutdown_ready);
+        if let Some(r) = self.nodes[i].replica.as_ref()
+            && ready
+            && r.lost_memory()
+            && !r.exposed()
+        {
+            let node_id = self.nodes[i].node_id;
+            self.history.broke(
+                ClusterRule::LostMemoryRule,
+                format!(
+                    "node {node_id} cleared exposed during clean shutdown while lost_memory was set"
+                ),
+            );
+        }
+        self.take_down(i);
+        self.nodes[i].restart_at = None;
+        self.nodes[i].crash_first = false;
+        self.note(|| format!("replica {i}: clean shutdown (ready={ready})"));
+        ready
+    }
+
+    /// Crashes every listed replica simultaneously (modeling a correlated power
+    /// cut) without restarting them yet.
+    pub fn power_cut(&mut self, slots: &[usize]) {
+        for &i in slots {
+            if i < self.n && matches!(self.nodes[i].slot_state, PartitionSlot::Running) {
+                self.crash(i);
+            }
+        }
+    }
+
     /// Makes replica `i`'s clock run fast or slow by `ppm` millionths from
     /// now on, down to a tenth of the true rate. It goes on from what it
     /// reads now, and never runs backwards.
@@ -1474,8 +1686,9 @@ impl ClusterWorld {
                 continue;
             }
             let now = self.local(i, end);
+            let wall = self.wall_ms(i, end);
             if let Some(r) = self.nodes[i].replica.as_mut() {
-                r.set_wall(now / MS);
+                r.set_wall(wall);
                 r.tick(now, &mut self.out);
             }
             self.handle(i, end);
@@ -1701,6 +1914,10 @@ impl ClusterWorld {
                 if let Some(version) = ours.shared(theirs) {
                     link.conn = Conn::At(version);
                     link.spoken = version;
+                    let peer_id = self.nodes[to].node_id;
+                    if let Some(r) = self.nodes[i].replica.as_mut() {
+                        r.set_peer_version(peer_id, version);
+                    }
                     return Some(version);
                 }
                 link.conn = Conn::Refused;
@@ -1760,7 +1977,48 @@ impl ClusterWorld {
             }
         };
         let now = self.local(i, t);
+        let wall = self.wall_ms(i, t);
         let node_id = self.nodes[i].node_id;
+        if let Body::DoViewChange {
+            flags,
+            q_rec,
+            incarnation,
+            incarnation_at,
+            ..
+        } = message.body
+            && let Some(r) = self.nodes[i].replica.as_ref()
+            && r.role() != Role::Stopped
+            && !r.is_idle()
+            && message.cluster_id == SIM_CLUSTER
+            && message.partition == PARTITION
+            && message.epoch == r.epoch()
+            && r.member_list()
+                .position_of(message.from, message.stint)
+                .is_some()
+        {
+            let entry = self
+                .view_dvc_received
+                .entry((i, message.epoch, message.view))
+                .or_default()
+                .entry(message.from)
+                .or_default();
+            entry.lost |= flags & Body::DVC_FLAG_LOST != 0;
+            entry.accept_loss |= flags & Body::DVC_FLAG_ACCEPT_LOSS != 0;
+            entry.auto_allowed |= flags & Body::DVC_FLAG_AUTO_ALLOWED != 0;
+            if q_rec > 0 {
+                entry.q_rec = if entry.q_rec == 0 {
+                    q_rec
+                } else {
+                    entry.q_rec.min(q_rec)
+                };
+            }
+            if incarnation > entry.incarnation
+                || (incarnation == entry.incarnation && incarnation_at > entry.incarnation_at)
+            {
+                entry.incarnation = incarnation;
+                entry.incarnation_at = incarnation_at;
+            }
+        }
         let wrong_same_epoch_stint = self.nodes[i].replica.as_ref().is_some_and(|r| {
             r.role() != Role::Stopped
                 && !r.is_idle()
@@ -1784,7 +2042,8 @@ impl ClusterWorld {
             .map_or(0, |r| r.counters().stint_mismatches);
         let out_start = self.out.len();
         if let Some(r) = self.nodes[i].replica.as_mut() {
-            r.set_wall(now / MS);
+            r.set_peer_version(from, version);
+            r.set_wall(wall);
             r.receive(now, message, &mut self.out);
             if wrong_same_epoch_stint {
                 let after_mm = r.counters().stint_mismatches;
@@ -1898,8 +2157,9 @@ impl ClusterWorld {
             self.note(|| format!("replica {i}: a snapshot received was refused at its install"));
         }
         let now = self.local(i, t);
+        let wall = self.wall_ms(i, t);
         if let Some(r) = self.nodes[i].replica.as_mut() {
-            r.set_wall(now / MS);
+            r.set_wall(wall);
             r.disk_done(now, done, &mut self.out);
             self.handle(i, t);
         }
@@ -1919,6 +2179,8 @@ impl ClusterWorld {
     }
 
     fn handle_inner(&mut self, i: usize, t: Nanos) {
+        self.record_own_dvc(i);
+        self.check_memory_invariants(i, t);
         self.serve(i, t);
         self.carry_out(i, t);
         self.keep(i, t);
@@ -1926,6 +2188,7 @@ impl ClusterWorld {
             self.carry_out(i, t);
         }
         self.sync_blobs_replica(i, t);
+        self.check_memory_invariants(i, t);
     }
 
     fn sync_blobs_replica(&mut self, i: usize, t: Nanos) {
@@ -1952,6 +2215,218 @@ impl ClusterWorld {
         self.blobs = Some(b);
     }
 
+    /// Records replica `i`'s own DoViewChange facts whenever it is an anchored
+    /// voting member in view change, so collector `M9`/`M11` checks see the
+    /// collector's own contribution alongside received peer DVCs.
+    fn record_own_dvc(&mut self, i: usize) {
+        let node_id = self.nodes[i].node_id;
+        let Some(r) = self.nodes[i].replica.as_ref() else {
+            return;
+        };
+        if r.role() != Role::ViewChange || r.member_role() != MemberRole::Member || !r.is_anchored()
+        {
+            return;
+        }
+        let (inc, inc_at) = r.log_incarnation();
+        let auto_allowed = r.config().on_loss == OnLoss::Automatic
+            && (r.config().memory_acks.is_on() || r.exposed() || r.lost_memory() || inc > 0);
+        let entry = self
+            .view_dvc_received
+            .entry((i, r.epoch(), r.view()))
+            .or_default()
+            .entry(node_id)
+            .or_default();
+        entry.lost |= r.lost_memory();
+        entry.accept_loss |= r.accept_loss_set();
+        entry.auto_allowed = auto_allowed;
+        entry.q_rec = r.q_rec();
+        entry.incarnation = inc;
+        entry.incarnation_at = inc_at;
+    }
+
+    /// Audits live replicated-memory invariants (`M1`, `M8`, `M9`, `M10`,
+    /// `M11`) on replica `i` at time `t`.
+    fn check_memory_invariants(&mut self, i: usize, _t: Nanos) {
+        let ClusterWorld {
+            nodes,
+            history,
+            view_dvc_received,
+            ..
+        } = self;
+        let node = &mut nodes[i];
+        let node_id = node.node_id;
+        let stint = node.stint;
+        let Some(r) = node.replica.as_ref() else {
+            return;
+        };
+        let cm = r.commit_mem().0;
+        let c = r.commit().0;
+        let inc = r.incarnation();
+        let mem_on = r.config().memory_acks.is_on();
+        if !mem_on && cm > c {
+            history.broke(
+                ClusterRule::DiskModeUnchanged,
+                format!("node {node_id} with memory_acks off had commit_mem {cm} > commit {c}"),
+            );
+        }
+        if cm > node.last_commit_mem {
+            let prev_cm = node.last_commit_mem;
+            node.last_commit_mem = cm;
+            history.mem_committed(i, inc, cm, &|at| r.hash_at(Lsn(at)));
+            let q = r
+                .config()
+                .memory_acks
+                .quorum()
+                .map_or(0, |mq| mq.count(r.member_list().len()) as u8);
+            // Record every batch in `(prev_cm, cm]` as memory-committed and
+            // check `ExposureOrder` whenever the primary had to count its own
+            // unsynced head (`cm > r.held()` and fewer than `q` other voting
+            // members already held/memory-acked the batch).
+            let base = r.base().0;
+            let mut primary_counted_unsynced = false;
+            let mut cur = cm;
+            while cur > prev_cm && cur > base {
+                let Some(b) = r.batch_holding(Lsn(cur)) else {
+                    break;
+                };
+                if b.intact
+                    && let Some(bh) = b.hash
+                {
+                    let other_holders = if r.role() == Role::Primary
+                        && r.member_role() == MemberRole::Member
+                        && mem_on
+                        && q > 0
+                    {
+                        let peer_mem = history
+                            .mem_acked_by
+                            .get(&(inc, b.first.0, bh))
+                            .map_or(0, |set| set.iter().filter(|&&(n, _)| n != node_id).count());
+                        let peer_dur = r
+                            .member_list()
+                            .iter()
+                            .filter(|m| m.node != node_id)
+                            .filter(|m| {
+                                let k = (m.node, m.stint);
+                                let already_mem = history
+                                    .mem_acked_by
+                                    .get(&(inc, b.first.0, bh))
+                                    .is_some_and(|set| set.contains(&k));
+                                !already_mem
+                                    && (history
+                                        .durable_held
+                                        .get(&k)
+                                        .is_some_and(|h| h.get(&b.first.0) == Some(&bh))
+                                        || history
+                                            .durable_base
+                                            .get(&k)
+                                            .is_some_and(|&db| db >= b.last.0))
+                            })
+                            .count();
+                        peer_mem + peer_dur
+                    } else {
+                        usize::MAX
+                    };
+                    let needed_own = b.last.0 > r.held().0 && other_holders < usize::from(q);
+                    if needed_own {
+                        primary_counted_unsynced = true;
+                    }
+                    let primary_exposed = r.role() == Role::Primary
+                        && r.member_role() == MemberRole::Member
+                        && (needed_own || (r.exposed() && r.q_rec() > 0 && r.q_rec() <= q));
+                    if primary_exposed {
+                        history.note_mem_ack(inc, node_id, stint, b.first.0, b.last.0, bh);
+                    } else {
+                        history
+                            .mem_committed
+                            .entry((inc, b.last.0))
+                            .or_insert((b.first.0, bh));
+                    }
+                }
+                cur = b.first.0.saturating_sub(1);
+            }
+            if primary_counted_unsynced && let Some(store) = node.store.as_ref() {
+                let states = store.superblock_states();
+                history.check_exposure_order(
+                    node_id,
+                    q,
+                    &states,
+                    "advanced commit_mem counting its own unsynced head",
+                );
+            }
+        }
+        let changes_len = r.incarnation_changes().len();
+        if changes_len > node.incarnation_changes_seen {
+            let new_changes: Vec<_> =
+                r.incarnation_changes()[node.incarnation_changes_seen..].to_vec();
+            let epoch = r.epoch();
+            let n = r.member_list().len();
+            let q = zr_cluster::quorum(n);
+            let rq = r.config().restart_quorum.unwrap_or(q).clamp(q, n);
+            let auto_window_ms = r.config().incarnation_auto_window_ms;
+            node.incarnation_changes_seen = changes_len;
+            for change in new_changes {
+                history.note_incarnation_decision(&change);
+                if let Some(dvcs) = view_dvc_received.get(&(i, epoch, change.view)) {
+                    match change.cause {
+                        IncarnationCause::Automatic => {
+                            let all_n = dvcs.len() >= n;
+                            let all_auto = dvcs.values().all(|d| d.auto_allowed);
+                            let max_prev = dvcs
+                                .values()
+                                .filter(|d| d.incarnation > 0)
+                                .map(|d| d.incarnation_at)
+                                .max();
+                            let window_ok = max_prev.is_none_or(|prev| {
+                                prev.checked_add(auto_window_ms)
+                                    .is_some_and(|ready| change.decided_at >= ready)
+                            });
+                            if !all_n || !all_auto || !window_ok {
+                                history.broke(
+                                    ClusterRule::OneDecider,
+                                    format!(
+                                        "node {node_id} decided automatic incarnation {} in view {} without preconditions (dvcs={}/{}, all_auto={all_auto}, window_ok={window_ok})",
+                                        change.incarnation,
+                                        change.view,
+                                        dvcs.len(),
+                                        n
+                                    ),
+                                );
+                            }
+                        }
+                        IncarnationCause::Operator => {
+                            let accepted = dvcs.values().filter(|d| d.accept_loss).count();
+                            if accepted < rq {
+                                history.broke(
+                                    ClusterRule::OneDecider,
+                                    format!(
+                                        "node {node_id} decided operator incarnation {} in view {} with only {accepted} of {rq} accept_loss flags",
+                                        change.incarnation, change.view
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if r.lost_memory() {
+            node.had_lost_memory.get_or_insert(inc);
+        } else if let Some(lost_inc) = node.had_lost_memory.take()
+            && r.role() == Role::ViewChange
+            && inc == lost_inc
+            && r.held() < r.commit()
+        {
+            history.broke(
+                ClusterRule::LostMemoryRule,
+                format!(
+                    "node {node_id} cleared lost_memory in view change before durable catch-up (held {} < commit {})",
+                    r.held(),
+                    r.commit()
+                ),
+            );
+        }
+    }
+
     /// Has replica `i`'s log released as far as its keeper, or its
     /// standby, allows, at time `t`.
     fn keep(&mut self, i: usize, t: Nanos) {
@@ -1962,6 +2437,7 @@ impl ClusterWorld {
             served,
             blobs,
             history,
+            snapshot_meta,
             ..
         } = self;
         let node = &mut nodes[i];
@@ -1980,7 +2456,20 @@ impl ClusterWorld {
             return;
         };
         match keeper.turn(now, r, out) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some((lsn, digest)) = keeper.take_needs_seed() {
+                    if let Some((ts, incs)) = snapshot_meta.get(&(lsn, digest)).cloned() {
+                        keeper.seed_meta(ts, incs.clone());
+                        r.note_time(lsn, ts, &incs);
+                    } else {
+                        r.note_time(lsn, Timestamp(0), &[]);
+                    }
+                }
+                if let Some((lsn, digest, ts, incs)) = keeper.take_saved_meta() {
+                    snapshot_meta.insert((lsn, digest), (ts, incs.clone()));
+                    r.note_time(lsn, ts, &incs);
+                }
+            }
             Err(Stop::Broken(e)) => {
                 node.keeper = None;
                 history.broke(
@@ -2025,13 +2514,162 @@ impl ClusterWorld {
                         *chunk = Bytes::from(bytes);
                         self.report.chunks_damaged += 1;
                     }
-                    if let Body::PrepareOk { head, .. } = &message.body {
+                    if let Body::Prepare { want, .. } = &message.body
+                        && *want > 0
+                        && self.nodes[i]
+                            .replica
+                            .as_ref()
+                            .is_some_and(|r| !r.config().memory_acks.is_on())
+                    {
+                        let node_id = self.nodes[i].node_id;
+                        self.history.broke(
+                            ClusterRule::DiskModeUnchanged,
+                            format!(
+                                "node {node_id} with memory_acks off sent Prepare with want={want}"
+                            ),
+                        );
+                    }
+                    if let Body::PrepareOk { head, memory, .. } = &message.body {
                         self.history.acknowledged(i, *head);
                         let faulty = self.nodes[i]
                             .replica
                             .as_ref()
                             .and_then(|r| r.first_faulty());
                         self.history.held_to(i, *head, faulty.map(|l| l.0), false);
+                        if *memory > *head {
+                            let node_id = self.nodes[i].node_id;
+                            let stint = self.nodes[i].stint;
+                            let local_now = self.local(i, t);
+                            let check_info = self.nodes[i].replica.as_ref().map(|r| {
+                                let n = r.member_list().len();
+                                let q = r
+                                    .config()
+                                    .memory_acks
+                                    .quorum()
+                                    .map_or(0, |mq| mq.count(n) as u8);
+                                let bounds = match r.config().memory_acks {
+                                    MemoryAcks::On {
+                                        max_unsynced_bytes,
+                                        max_unsynced_age,
+                                        ..
+                                    } => Some((max_unsynced_bytes, max_unsynced_age)),
+                                    MemoryAcks::Off => None,
+                                };
+                                let stats = r.memory_stats(local_now);
+                                let inc = r.incarnation();
+                                let is_voter = r.member_role() == MemberRole::Member;
+                                let mut batches = Vec::new();
+                                let mut cur = *memory;
+                                let floor = (*head).max(r.base().0);
+                                while cur > floor {
+                                    let Some(b) = r.batch_holding(Lsn(cur)) else {
+                                        break;
+                                    };
+                                    if b.intact
+                                        && let Some(bh) = b.hash
+                                    {
+                                        batches.push((b.first.0, b.last.0, bh));
+                                    }
+                                    cur = b.first.0.saturating_sub(1);
+                                }
+                                (q, bounds, stats.oldest_unsynced_age, inc, is_voter, batches)
+                            });
+                            if let Some((q, bounds, oldest_age, inc, is_voter, batches)) =
+                                check_info
+                            {
+                                match bounds {
+                                    None => {
+                                        self.history.broke(
+                                            ClusterRule::DiskModeUnchanged,
+                                            format!(
+                                                "node {node_id} with memory_acks off sent PrepareOk with memory={memory} > head={head}"
+                                            ),
+                                        );
+                                    }
+                                    Some((max_bytes, max_age)) => {
+                                        if let Some(store) = self.nodes[i].store.as_ref() {
+                                            let states = store.superblock_states();
+                                            self.history.check_exposure_order(
+                                                node_id,
+                                                q,
+                                                &states,
+                                                "sent PrepareOk with memory > head",
+                                            );
+                                        }
+                                        let acked_bytes: u64 = batches
+                                            .iter()
+                                            .map(|&(_, _, bh)| {
+                                                self.archive.get(&bh).map_or(0, |f| f.len() as u64)
+                                            })
+                                            .sum();
+                                        self.history.check_backlog_bounded(
+                                            node_id,
+                                            acked_bytes,
+                                            max_bytes,
+                                            oldest_age,
+                                            max_age,
+                                            "sent PrepareOk with memory > head",
+                                        );
+                                        if is_voter {
+                                            for (first, last, bh) in batches {
+                                                self.history.note_mem_ack(
+                                                    inc, node_id, stint, first, last, bh,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Body::DoViewChange { flags, .. } = &message.body
+                        && self.nodes[i]
+                            .replica
+                            .as_ref()
+                            .is_some_and(Replica::lost_memory)
+                        && (*flags & Body::DVC_FLAG_LOST) == 0
+                    {
+                        let node_id = self.nodes[i].node_id;
+                        self.history.broke(
+                            ClusterRule::LostMemoryRule,
+                            format!(
+                                "node {node_id} with lost_memory set sent DoViewChange without DVC_FLAG_LOST"
+                            ),
+                        );
+                    }
+                    if let Body::StartView { .. } = &message.body
+                        && self
+                            .checked_start_views
+                            .insert((i, message.epoch, message.view))
+                        && let Some(r) = self.nodes[i].replica.as_ref()
+                        && !r
+                            .incarnation_changes()
+                            .iter()
+                            .any(|c| c.view == message.view)
+                        && let Some(dvcs) =
+                            self.view_dvc_received
+                                .get(&(i, message.epoch, message.view))
+                    {
+                        let q_min = dvcs
+                            .values()
+                            .filter(|d| d.q_rec > 0)
+                            .map(|d| usize::from(d.q_rec))
+                            .min();
+                        if let Some(qm) = q_min {
+                            let n = r.member_list().len();
+                            let k = n.saturating_sub(qm).saturating_add(1);
+                            let kept = dvcs.values().filter(|d| !d.lost).count();
+                            if kept < k {
+                                let node_id = self.nodes[i].node_id;
+                                self.history.broke(
+                                    ClusterRule::LostMemoryRule,
+                                    format!(
+                                        "node {node_id} started view {} without an incarnation change with only {kept} kept-memory DVC(s), need k={k} (n={n}, q_min={qm})",
+                                        message.view
+                                    ),
+                                );
+                            }
+                        }
                     }
                     let _ = self.send_wire(i, to, t, &message);
                 }
@@ -2040,10 +2678,10 @@ impl ClusterWorld {
                     if let DiskOp::Append { frame, .. }
                     | DiskOp::Replace { frame, .. }
                     | DiskOp::Overwrite { frame, .. } = &op
-                        && let Ok((header, marked)) = check_replica_batch(frame)
+                        && let Ok((header, mark)) = check_replica_batch_mark(frame)
                     {
                         self.archive
-                            .insert(batch_header_hash(&header, marked), frame.clone());
+                            .insert(batch_header_hash_for(&header, mark), frame.clone());
                     }
                     let is_crossing = self.nodes[i]
                         .replica
@@ -2091,6 +2729,8 @@ impl ClusterWorld {
                         nodes,
                         history,
                         active_record,
+                        archive,
+                        known_boundaries,
                         ..
                     } = self;
                     let node_id = nodes[i].node_id;
@@ -2100,6 +2740,7 @@ impl ClusterWorld {
                     };
                     let hash = r.hash_at(lsn);
                     history.committed(i, lsn.0, hash, &|at| r.hash_at(Lsn(at)));
+                    history.note_durable_in_incarnation(r.incarnation(), lsn.0);
                     let mut scanned_to = lsn.0;
                     if let Some(active) = active_record.as_ref() {
                         let base = r.base().0;
@@ -2114,6 +2755,15 @@ impl ClusterWorld {
                             {
                                 history
                                     .note_committed_batch(active, b.first.0, b.last.0, bh, node_id);
+                                if let Some(raw) = archive.get(&bh)
+                                    && let Ok((_, _, body)) = parse_incarnation_batch_body(raw)
+                                    && body.incarnation > 0
+                                {
+                                    known_boundaries.insert(
+                                        body.incarnation - 1,
+                                        (body.boundary, body.decided_at),
+                                    );
+                                }
                             } else {
                                 scanned_to = b.first.0.saturating_sub(1);
                             }
@@ -2348,6 +2998,9 @@ impl ClusterWorld {
                     digest,
                     invoked,
                     acked: None,
+                    promise: Promise::Durable,
+                    incarnation: r.incarnation(),
+                    mem_acked: None,
                 });
                 self.history.engine.insert((last.0, hash), op);
                 let w = self.history.writes.len() - 1;
@@ -2392,6 +3045,7 @@ impl ClusterWorld {
     fn serve(&mut self, i: usize, t: Nanos) {
         if let Some(mut s) = self.served.take() {
             let now = self.local(i, t);
+            let chosen_boundaries = self.settled_boundaries();
             let ClusterWorld {
                 nodes,
                 out,
@@ -2400,7 +3054,9 @@ impl ClusterWorld {
                 ..
             } = self;
             if let Some(r) = nodes[i].replica.as_mut() {
-                for (first, count, digest) in s.after(i, now, t, r, out, history) {
+                for (first, count, digest) in
+                    s.after(i, now, t, r, out, &chosen_boundaries, history)
+                {
                     let last = first.0 + u64::from(count) - 1;
                     let op = *next_op;
                     *next_op += 1;
@@ -2416,6 +3072,9 @@ impl ClusterWorld {
                         digest,
                         invoked,
                         acked: None,
+                        promise: Promise::Durable,
+                        incarnation: r.incarnation(),
+                        mem_acked: None,
                     });
                     history.engine.insert((first.0, hash), op);
                     let w = history.writes.len() - 1;
@@ -2460,6 +3119,9 @@ impl ClusterWorld {
                     digest,
                     invoked,
                     acked: None,
+                    promise: Promise::Durable,
+                    incarnation: r.incarnation(),
+                    mem_acked: None,
                 });
                 history.engine.insert((first.0, hash), op);
                 let w = history.writes.len() - 1;
@@ -2561,11 +3223,19 @@ impl ClusterWorld {
                 }
                 let mut cfg = self.cfg.replica(node_id);
                 cfg.replicates_blobs = self.blobs.is_some();
+                if let Some(mode) = self.nodes[i].memory_acks_override {
+                    cfg.memory_acks = mode;
+                }
+                if let Some(on_loss) = self.nodes[i].on_loss_override {
+                    cfg.on_loss = on_loss;
+                }
                 let now = self.local(i, self.now);
+                let wall = self.wall_ms(i, self.now);
                 let found = boot.batches.len();
-                match Replica::new(cfg, boot, now, &mut self.out) {
+                let boot_incs = store.boot_incarnations().to_vec();
+                match Replica::new_with_incarnations(cfg, boot, &boot_incs, now, &mut self.out) {
                     Ok(mut r) => {
-                        r.set_wall(now / MS);
+                        r.set_wall(wall);
                         let s = self.nodes[i].disk.stats();
                         let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
                         if r.counters().distrusted_logs > 0 {
@@ -2585,12 +3255,25 @@ impl ClusterWorld {
                         let base_known =
                             base_lsn > 0 && r.hash_at(Lsn(base_lsn)).is_some_and(|h| h != 0);
                         let commit_lsn = r.commit().0;
+                        let commit_mem_lsn = r.commit_mem().0;
+                        let lost_mem = r.lost_memory().then_some(r.incarnation());
+                        for fi in &boot_incs {
+                            if fi.first <= commit_lsn && fi.body.incarnation > 0 {
+                                self.known_boundaries.insert(
+                                    fi.body.incarnation - 1,
+                                    (fi.body.boundary, fi.body.decided_at),
+                                );
+                            }
+                        }
                         self.history.observe_record(node_id, r.group_record());
                         if base_known {
                             self.history.note_base(node_id, stint, base_lsn);
                         }
                         self.nodes[i].stint = stint;
                         self.nodes[i].last_commit_seen = commit_lsn;
+                        self.nodes[i].last_commit_mem = commit_mem_lsn;
+                        self.nodes[i].incarnation_changes_seen = 0;
+                        self.nodes[i].had_lost_memory = lost_mem;
                         self.nodes[i].replica = Some(r);
                         self.nodes[i].store = Some(store);
                         if let Some(s) = self.served.as_mut() {
@@ -2601,7 +3284,9 @@ impl ClusterWorld {
                         }
                         self.held(i);
                         if let Some(s) = self.served.as_mut() {
-                            s.started(i, open, &mut self.history);
+                            if let Some(r) = self.nodes[i].replica.as_mut() {
+                                s.started(i, open, r, &mut self.history);
+                            }
                         } else if let Some(mut b) = self.blobs.take() {
                             if let Some(r) = self.nodes[i].replica.as_ref() {
                                 b.started(i, now, r, open, found > 0, &mut self.history);
@@ -2620,7 +3305,21 @@ impl ClusterWorld {
                                 self.cfg.snapshot_pad,
                             );
                             match keeper {
-                                Ok(keeper) => node.keeper = Some(keeper),
+                                Ok(mut keeper) => {
+                                    if let Some((lsn, digest)) = keeper.take_needs_seed() {
+                                        if let Some((ts, incs)) =
+                                            self.snapshot_meta.get(&(lsn, digest)).cloned()
+                                        {
+                                            keeper.seed_meta(ts, incs.clone());
+                                            if let Some(r) = node.replica.as_mut() {
+                                                r.note_time(lsn, ts, &incs);
+                                            }
+                                        } else if let Some(r) = node.replica.as_mut() {
+                                            r.note_time(lsn, Timestamp(0), &[]);
+                                        }
+                                    }
+                                    node.keeper = Some(keeper);
+                                }
                                 Err(Stop::Broken(e)) => self.history.broke(
                                     ClusterRule::Recovery,
                                     format!("replica {i} could not start its keeper: {e}"),
@@ -2850,6 +3549,9 @@ impl ClusterWorld {
     /// Crashes replica `i`'s machine: writes not synced are kept, lost or
     /// torn. It stays down until [`ClusterWorld::restart`].
     pub fn crash(&mut self, i: usize) {
+        let node_id = self.nodes[i].node_id;
+        let stint = self.nodes[i].stint;
+        self.history.note_unclean_stop(node_id, stint);
         self.take_down(i);
         self.nodes[i].restart_at = None;
         self.nodes[i].crash_first = false;
@@ -2909,6 +3611,9 @@ impl ClusterWorld {
     /// Kills replica `i`'s process. Its machine stays up, with whatever its
     /// cache holds. It stays down until [`ClusterWorld::restart`].
     pub fn kill(&mut self, i: usize) {
+        let node_id = self.nodes[i].node_id;
+        let stint = self.nodes[i].stint;
+        self.history.note_unclean_stop(node_id, stint);
         self.take_down(i);
         self.nodes[i].restart_at = None;
         self.report.kills += 1;
@@ -3338,6 +4043,7 @@ impl ClusterWorld {
         };
         let result = r.submit_with_promise(&records, promise, &mut self.out);
         let hash = r.hash_at(r.head());
+        let inc = r.incarnation();
         match &result {
             Ok(last) => {
                 self.mix((op << 16) ^ last.0);
@@ -3351,6 +4057,9 @@ impl ClusterWorld {
                     digest,
                     invoked,
                     acked: None,
+                    promise,
+                    incarnation: inc,
+                    mem_acked: None,
                 });
                 let w = self.history.writes.len() - 1;
                 self.history.pending[i].push(w);
@@ -3508,7 +4217,7 @@ impl ClusterWorld {
             return false;
         }
         let expected_epoch = self.active_record.as_ref().map(|rec| rec.epoch);
-        let mut first: Option<(u32, u64, Lsn, Option<u64>)> = None;
+        let mut first: Option<(u32, u64, u32, Lsn, Option<u64>)> = None;
         for i in slots {
             let node = &self.nodes[i];
             if !matches!(node.slot_state, PartitionSlot::Running) {
@@ -3532,7 +4241,13 @@ impl ClusterWorld {
             {
                 return false;
             }
-            let me = (r.epoch(), r.view(), r.head(), r.hash_at(r.head()));
+            let me = (
+                r.epoch(),
+                r.view(),
+                r.incarnation(),
+                r.head(),
+                r.hash_at(r.head()),
+            );
             match first {
                 None => first = Some(me),
                 Some(f) if f != me => return false,
@@ -3639,17 +4354,17 @@ impl ClusterWorld {
                     format!("replica {id}: the batch at {first} is damaged: {e}")
                 };
                 let frame = frame.map_err(|e| damaged(&e))?;
-                let (header, marked) = check_replica_batch(&frame).map_err(|e| damaged(&e))?;
+                let (header, mark) = check_replica_batch_mark(&frame).map_err(|e| damaged(&e))?;
                 if header.first.0 != next || header.parent != parent || first != next {
                     return Err(format!(
                         "replica {id}: the batch at {first} does not follow the one before it"
                     ));
                 }
-                parent = batch_header_hash(&header, marked);
+                parent = batch_header_hash_for(&header, mark);
                 next = header.last().0 + 1;
                 log.push(Batch {
                     header,
-                    marked,
+                    mark,
                     bytes: frame,
                 });
             }
@@ -3709,7 +4424,7 @@ impl ClusterWorld {
                 let Ok(frame) = frame else {
                     continue;
                 };
-                let Ok((header, marked)) = check_replica_batch(&frame) else {
+                let Ok((header, mark)) = check_replica_batch_mark(&frame) else {
                     continue;
                 };
                 if header.last().0 > limit {
@@ -3717,7 +4432,7 @@ impl ClusterWorld {
                 }
                 let batch = Batch {
                     header,
-                    marked,
+                    mark,
                     bytes: frame,
                 };
                 match by_first.get(&first) {
@@ -3747,16 +4462,16 @@ impl ClusterWorld {
                     "no store was given the batch with chain hash {hash:#x}, which ends at {end}"
                 )
             })?;
-            let (header, marked) = check_replica_batch(frame)
+            let (header, mark) = check_replica_batch_mark(frame)
                 .map_err(|e| format!("the batch with chain hash {hash:#x} is damaged: {e}"))?;
-            if batch_header_hash(&header, marked) != hash || header.last().0 != end {
+            if batch_header_hash_for(&header, mark) != hash || header.last().0 != end {
                 return Err(format!(
                     "the batch with chain hash {hash:#x} does not end at {end}"
                 ));
             }
             batches.push(Batch {
                 header,
-                marked,
+                mark,
                 bytes: frame.to_vec(),
             });
             hash = header.parent;
@@ -3850,9 +4565,58 @@ impl ClusterWorld {
                     .and_then(|&slot| self.nodes[slot].replica.as_ref())
                     .map_or(0, Replica::view);
                 self.history.check(&log, self.active_record.as_ref());
+                // Check M7 (`IncarnationAgreement`): every active member's
+                // incarnation and decision time must match the settled log.
+                let (exp_inc, exp_inc_at) = self
+                    .history
+                    .settled_boundaries
+                    .iter()
+                    .next_back()
+                    .map_or((0u32, 0u64), |(&closed, &(_, _, at))| {
+                        (closed.saturating_add(1), at)
+                    });
+                let active_slots = self.active_slots();
+                for &slot in &active_slots {
+                    let id = self.nodes[slot].node_id;
+                    if let Some(r) = self.nodes[slot].replica.as_ref()
+                        && (r.incarnation() != exp_inc || r.incarnation_at_ms() != exp_inc_at)
+                    {
+                        self.history.broke(
+                            ClusterRule::IncarnationAgreement,
+                            format!(
+                                "active node {id} settled at incarnation ({}, {}), expected ({exp_inc}, {exp_inc_at})",
+                                r.incarnation(),
+                                r.incarnation_at_ms()
+                            ),
+                        );
+                    }
+                }
                 if let Some(s) = self.served.as_mut() {
                     s.last_copies();
                     s.check(&log, &mut self.history);
+                    for &slot in &active_slots {
+                        let id = self.nodes[slot].node_id;
+                        if let Some((sb_inc, _)) = s.standby_incarnations(slot)
+                            && sb_inc != exp_inc
+                        {
+                            self.history.broke(
+                                ClusterRule::IncarnationAgreement,
+                                format!(
+                                    "standby of active node {id} settled at incarnation {sb_inc}, expected {exp_inc}"
+                                ),
+                            );
+                        }
+                        if let Some((eng_inc, _)) = s.engine_incarnations(slot)
+                            && eng_inc != exp_inc
+                        {
+                            self.history.broke(
+                                ClusterRule::IncarnationAgreement,
+                                format!(
+                                    "engine of active node {id} settled at incarnation {eng_inc}, expected {exp_inc}"
+                                ),
+                            );
+                        }
+                    }
                 } else if self.blobs.is_some() {
                     let active = self.active_slots();
                     if let Some(b) = self.blobs.as_ref() {
@@ -3962,7 +4726,12 @@ impl ClusterWorld {
             if self.rng.chance(plan.write.0, plan.write.1)
                 && let Some(i) = self.client_target()
             {
-                let _ = self.write(i);
+                let promise = if self.cfg.memory_acks.is_on() && self.rng.chance(1, 2) {
+                    Promise::Replicated
+                } else {
+                    Promise::Durable
+                };
+                let _ = self.write_with_promise(i, promise);
             }
             if self.rng.chance(plan.read.0, plan.read.1)
                 && let Some(i) = self.client_target()
@@ -4202,6 +4971,19 @@ impl ClusterWorld {
         idem: Option<IdemKey>,
         command: Command,
     ) -> Option<u64> {
+        self.submit_command_with(node, caller, idem, command, Promise::Durable)
+    }
+
+    /// Submits a ledger command directly to replica `node` in a served group
+    /// under `promise`.
+    pub fn submit_command_with(
+        &mut self,
+        node: usize,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: Command,
+        promise: Promise,
+    ) -> Option<u64> {
         self.submit_direct(
             node,
             What::Command {
@@ -4210,6 +4992,7 @@ impl ClusterWorld {
                 tenant: caller.tenant.to_vec(),
                 idem,
                 command,
+                promise,
             },
         )
     }
@@ -4219,15 +5002,65 @@ impl ClusterWorld {
     /// with [`ClusterWorld::take_outcome`], or `None` if the group is not
     /// served or `node` is down.
     pub fn submit_query(&mut self, node: usize, caller: &Caller<'_>, query: Query) -> Option<u64> {
+        self.submit_query_with(node, caller, None, None, query, Promise::Durable)
+    }
+
+    /// Submits a ledger query directly to replica `node` in a served group
+    /// with explicit optional `(after, after_incarnation)` and `promise`.
+    pub fn submit_query_with(
+        &mut self,
+        node: usize,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        query: Query,
+        promise: Promise,
+    ) -> Option<u64> {
         self.submit_direct(
             node,
             What::Query {
                 key: caller.key.to_vec(),
                 principal: caller.principal.to_vec(),
                 tenant: caller.tenant.to_vec(),
+                after,
+                after_incarnation,
                 query,
+                promise,
             },
         )
+    }
+
+    /// Submits a subscription directly to replica `node` in a served group
+    /// with optional `(after, after_incarnation)` and `promise`.
+    pub fn submit_subscribe_with(
+        &mut self,
+        node: usize,
+        key: &[u8],
+        after: Option<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+    ) -> Option<u64> {
+        self.submit_direct(
+            node,
+            What::Subscribe {
+                key: key.to_vec(),
+                after,
+                after_incarnation,
+                promise,
+            },
+        )
+    }
+
+    /// Submits a `wait_durable(incarnation, lsn)` request directly to replica
+    /// `node` in a served group.
+    pub fn submit_wait_durable(&mut self, node: usize, incarnation: u32, lsn: Lsn) -> Option<u64> {
+        self.submit_direct(node, What::WaitDurable { incarnation, lsn })
+    }
+
+    /// Submits a `boundaries(since)` request directly to replica `node` in a
+    /// served group.
+    pub fn submit_boundaries(&mut self, node: usize, since: Option<u32>) -> Option<u64> {
+        self.submit_direct(node, What::Boundaries { since })
     }
 
     fn submit_direct(&mut self, node: usize, what: What) -> Option<u64> {
@@ -4252,6 +5085,35 @@ impl ClusterWorld {
     /// it has been released.
     pub fn take_outcome(&mut self, token: u64) -> Option<Outcome<Ledger>> {
         self.served.as_mut()?.take_direct(token)
+    }
+
+    /// Removes and returns the released `(outcome, incarnation, release)` for
+    /// a direct served request, if released.
+    pub fn take_outcome_with_release(
+        &mut self,
+        token: u64,
+    ) -> Option<(Outcome<Ledger>, u32, Release)> {
+        self.served.as_mut()?.take_direct_with_release(token)
+    }
+
+    /// Saves a valid served-ledger snapshot built from `records` directly into
+    /// replica `node`'s snapshot store, for directed snapshot-ahead discard
+    /// tests.
+    pub fn plant_served_snapshot(
+        &mut self,
+        node: usize,
+        records: &[(Lsn, &[u8])],
+    ) -> Result<Lsn, String> {
+        let Some(s) = self.served.as_ref() else {
+            return Err("group is not served".into());
+        };
+        s.plant_snapshot_from_records(node, records)
+    }
+
+    /// Returns replica `node`'s standby snapshot bytes at its applied position,
+    /// if the group is served and `node` is running.
+    pub fn standby_snapshot_bytes(&self, node: usize) -> Option<(Lsn, Vec<u8>)> {
+        self.served.as_ref()?.standby_snapshot_bytes(node)
     }
 
     // ----- Replicated blobs -----
@@ -4799,13 +5661,14 @@ impl ClusterWorld {
             });
         }
         let local_now = self.local(slot, self.now);
+        let wall = self.wall_ms(slot, self.now);
         let expected = self.nodes[slot].replica.as_ref().and_then(|r| {
             let (kind, next_members) = expected_change_result(r.member_list(), &change)?;
             Some((r.epoch().saturating_add(1), kind, next_members))
         });
         let res = match self.nodes[slot].replica.as_mut() {
             Some(r) => {
-                r.set_wall(local_now / MS);
+                r.set_wall(wall);
                 r.change(local_now, change, hold, &mut self.out)
             }
             None => Err(ChangeError::NotPrimary {
@@ -5140,9 +6003,51 @@ fn run_group(
             return world.finish();
         }
     };
+    let mem_on = world.cfg.memory_acks.is_on();
+    if mem_on && world.cfg.on_loss == OnLoss::Automatic {
+        let step = world.cfg.incarnation_auto_window_ms.saturating_add(1_000);
+        world.advance_wall_ms(step);
+    }
     world.crash_all();
+    if mem_on && world.cfg.on_loss == OnLoss::Operator {
+        // Under operator-only waiver, wait four election timeouts out of normal
+        // status and authorize restart on all active members if any exposed
+        // member lost memory in the simultaneous crash.
+        let any_lost = world
+            .active_slots()
+            .into_iter()
+            .any(|s| world.replica(s).is_some_and(Replica::lost_memory));
+        if any_lost {
+            for _ in 0..500 {
+                world.advance(MS);
+            }
+            for s in world.active_slots() {
+                let _ = world.accept_loss(s);
+            }
+        }
+    }
     match world.settle(plan.settle_within) {
         Ok(after) if after == settled => {}
+        Ok(after) if mem_on && after.starts_with(&settled) => {
+            // An all-node crash while exposed may append a single incarnation
+            // entry after the already-durable settled prefix; verify every
+            // appended batch is an incarnation entry.
+            if let Ok(full) = world.audit() {
+                let all_inc = full
+                    .get(settled.len()..)
+                    .is_some_and(|tail| tail.iter().all(|b| b.mark == BatchMark::Incarnation));
+                if !all_inc {
+                    world.history.broke(
+                        ClusterRule::Durability,
+                        format!(
+                            "after every machine crashed in memory mode, unexpected non-incarnation batch(es) appeared after settled prefix (before {}, after {})",
+                            settled.len(),
+                            after.len()
+                        ),
+                    );
+                }
+            }
+        }
         Ok(after) => world.history.broke(
             ClusterRule::Durability,
             format!(

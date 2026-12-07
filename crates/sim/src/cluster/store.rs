@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
+use zr_cluster::{Boot, DiskDone, DiskOp, Found, FoundIncarnation, OpenReader};
 use zr_core::{LogError, Nanos};
 use zr_io::{Dir, SimDisk};
 pub(crate) use zr_store::batches::Held;
@@ -21,7 +21,7 @@ use zr_store::segments::{
     self, Part, PartKind, SegmentConfig, SegmentCounters, SegmentStore, Shape, parts, segment_file,
     segment_of,
 };
-use zr_wal::batch::decode_replica_batch_header;
+use zr_wal::batch::decode_replica_batch_header_mark;
 use zr_wal::segments::replica_frame_batch;
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
@@ -84,7 +84,8 @@ fn enqueue_contiguous_appends(
             break;
         };
         if store.enqueue_append(first, frame.clone()).is_ok() {
-            let last = decode_replica_batch_header(&frame).map_or(u64::MAX, |(h, _)| h.last().0);
+            let last =
+                decode_replica_batch_header_mark(&frame).map_or(u64::MAX, |(h, _)| h.last().0);
             steps.push(Step::Writes { first, last });
         } else {
             queue.push_front(DiskOp::Append { first, frame });
@@ -538,6 +539,40 @@ impl ReplicaStore {
         self.sb_writing.as_ref().map(|(_, _, two_copy)| *two_copy)
     }
 
+    /// Incarnation-marked entries decoded intact at boot, in ascending
+    /// position order.
+    pub fn boot_incarnations(&self) -> &[FoundIncarnation] {
+        match &self.inner {
+            Inner::Batches { store, .. } => store.boot_incarnations(),
+            Inner::Segments { store, .. } => store.boot_incarnations(),
+        }
+    }
+
+    /// Every superblock state currently durable, in flight, or queued on this
+    /// store, used to verify the exposure ordering rule before any memory
+    /// acknowledgement.
+    pub fn superblock_states(&self) -> Vec<SuperblockState> {
+        let mut states = Vec::with_capacity(2 + self.queue.len());
+        states.push(*self.superblock_state());
+        if let Some((in_flight, _, _)) = &self.sb_writing {
+            states.push(*in_flight);
+        }
+        for op in &self.queue {
+            match op {
+                DiskOp::Superblock(state) | DiskOp::SuperblockWithArea(state, _) => {
+                    states.push(*state);
+                }
+                _ => {}
+            }
+        }
+        states
+    }
+
+    /// Whether any disk operation is currently running or queued on this store.
+    pub fn has_pending_ops(&self) -> bool {
+        self.due.is_some() || !self.queue.is_empty()
+    }
+
     /// Takes the superblock state and generation of the write last reported
     /// done by [`ReplicaStore::advance`], if any.
     pub(crate) fn take_sb_answered(&mut self) -> Option<(SuperblockState, u64)> {
@@ -783,7 +818,7 @@ impl ReplicaStore {
                     ..
                 } => {
                     if store.enqueue_append(first, frame.clone()).is_ok() {
-                        let last = decode_replica_batch_header(&frame)
+                        let last = decode_replica_batch_header_mark(&frame)
                             .map_or(u64::MAX, |(h, _)| h.last().0);
                         self.steps.push(Step::Writes { first, last });
                         enqueue_contiguous_appends(store, &mut self.queue, &mut self.steps);
@@ -817,7 +852,11 @@ impl ReplicaStore {
                     && next.voted_view == cur.voted_view
                     && next.base == cur.base
                     && next.base_chain_hash == cur.base_chain_hash
-                    && next.recovering == cur.recovering;
+                    && next.recovering == cur.recovering
+                    && next.exposed == cur.exposed
+                    && next.q_rec == cur.q_rec
+                    && next.incarnation == cur.incarnation
+                    && next.incarnation_at == cur.incarnation_at;
                 let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
                 Some((*next, None, two_copy))
             }
@@ -829,8 +868,8 @@ impl ReplicaStore {
                 DiskOp::Append { first, frame }
                 | DiskOp::Replace { first, frame }
                 | DiskOp::Overwrite { first, frame } => {
-                    let last =
-                        decode_replica_batch_header(frame).map_or(u64::MAX, |(h, _)| h.last().0);
+                    let last = decode_replica_batch_header_mark(frame)
+                        .map_or(u64::MAX, |(h, _)| h.last().0);
                     self.steps.push(Step::Writes {
                         first: *first,
                         last,
@@ -918,7 +957,7 @@ pub(crate) fn joined(boot: &Boot, archive: &BTreeMap<u64, Bytes>) -> u64 {
     let mut hash = last.parent;
     while let Some((h, _)) = archive
         .get(&hash)
-        .and_then(|b| decode_replica_batch_header(b).ok())
+        .and_then(|b| decode_replica_batch_header_mark(b).ok())
     {
         if h.first.0 < low || !firsts.insert(h.first.0) {
             break;
@@ -1354,17 +1393,17 @@ mod tests {
             } else {
                 frame(first, parent, &[b"x"])
             };
-            headers.push(decode_replica_batch_header(&f).unwrap());
+            headers.push(decode_replica_batch_header_mark(&f).unwrap());
             archive.insert(h, f);
             parent = h;
         }
         let found = |first: u64, with: bool| {
-            let (hdr, marked) = headers[first as usize - 1];
+            let (hdr, mark) = headers[first as usize - 1];
             Found {
                 first,
                 header: with.then_some(hdr),
                 intact: with,
-                marked: with && marked,
+                marked: with && mark.is_group(),
             }
         };
         let boot = |batches: Vec<Found>| Boot {

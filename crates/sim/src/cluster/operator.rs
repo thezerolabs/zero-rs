@@ -13,7 +13,7 @@ use zr_cluster::{
     MemberRole, quorum,
 };
 use zr_core::Nanos;
-use zr_wal::batch::decode_replica_batch_header;
+use zr_wal::batch::{BatchMark, decode_replica_batch_header_mark};
 
 use super::{ClusterConfig, ClusterPlan, ClusterWorld, MS, PartitionSlot, store};
 
@@ -82,9 +82,9 @@ impl ClusterWorld {
                 }
                 match frame
                     .ok()
-                    .and_then(|bytes| decode_replica_batch_header(&bytes).ok())
+                    .and_then(|bytes| decode_replica_batch_header_mark(&bytes).ok())
                 {
-                    Some((_, false)) => {}
+                    Some((_, mark)) if mark != BatchMark::Group => {}
                     _ => return false,
                 }
             }

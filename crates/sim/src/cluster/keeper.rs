@@ -24,7 +24,8 @@
 
 use zr_base::crc::crc32c;
 use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
-use zr_core::{LogError, LogReader, Lsn, Nanos, SnapshotStore, StoreError};
+use zr_core::record::RecordView;
+use zr_core::{LogError, LogReader, Lsn, Nanos, SnapshotStore, StoreError, Timestamp};
 
 use crate::snapshots::SnapshotFiles;
 
@@ -123,6 +124,18 @@ pub(crate) struct Keeper {
     /// Where its newest snapshot and the one before were taken.
     newest: Lsn,
     older: Lsn,
+    /// Digest captured at `newest`.
+    newest_digest: u64,
+    /// Record timestamp and closed incarnation boundaries folded up to `at`.
+    at_ts: Timestamp,
+    at_incarnations: Vec<(u32, Lsn, u64)>,
+    /// Record timestamp and closed incarnation boundaries captured at `newest`.
+    newest_ts: Timestamp,
+    newest_incarnations: Vec<(u32, Lsn, u64)>,
+    /// Whether `restore()` just loaded `newest` and needs its cached metadata.
+    needs_seed: bool,
+    /// Whether `newest` was just saved locally and should be recorded.
+    saved_dirty: bool,
 }
 
 impl Keeper {
@@ -149,6 +162,13 @@ impl Keeper {
             digest: EMPTY,
             newest: Lsn::ZERO,
             older: Lsn::ZERO,
+            newest_digest: EMPTY,
+            at_ts: Timestamp(0),
+            at_incarnations: Vec::new(),
+            newest_ts: Timestamp(0),
+            newest_incarnations: Vec::new(),
+            needs_seed: false,
+            saved_dirty: false,
         };
         keeper.restore()?;
         Ok(keeper)
@@ -157,6 +177,46 @@ impl Keeper {
     /// Where it has folded the log up to, and the digest there.
     pub(crate) fn state(&self) -> (Lsn, u64) {
         (self.at, self.digest)
+    }
+
+    /// Returns `(lsn, digest)` when the keeper just restored a snapshot and
+    /// needs its timestamp/incarnation metadata seeded from the world archive.
+    pub(crate) fn take_needs_seed(&mut self) -> Option<(Lsn, u64)> {
+        if !self.needs_seed || self.newest == Lsn::ZERO {
+            return None;
+        }
+        self.needs_seed = false;
+        Some((self.newest, self.newest_digest))
+    }
+
+    /// Returns `(lsn, digest, ts, incarnations)` when the keeper just saved a
+    /// new snapshot locally.
+    pub(crate) fn take_saved_meta(
+        &mut self,
+    ) -> Option<(Lsn, u64, Timestamp, Vec<(u32, Lsn, u64)>)> {
+        if !self.saved_dirty || self.newest == Lsn::ZERO {
+            return None;
+        }
+        self.saved_dirty = false;
+        Some((
+            self.newest,
+            self.newest_digest,
+            self.newest_ts,
+            self.newest_incarnations.clone(),
+        ))
+    }
+
+    /// Seeds the keeper's timestamp and incarnation boundaries after a restore
+    /// from a snapshot at `self.newest`.
+    pub(crate) fn seed_meta(&mut self, ts: Timestamp, incarnations: Vec<(u32, Lsn, u64)>) {
+        if ts > self.at_ts {
+            self.at_ts = ts;
+        }
+        if self.at_incarnations.is_empty() {
+            self.at_incarnations = incarnations.clone();
+        }
+        self.newest_ts = ts;
+        self.newest_incarnations = incarnations;
     }
 
     /// Starts again from the newest snapshot on the disk, or from the start
@@ -184,6 +244,13 @@ impl Keeper {
         self.digest = digest;
         self.newest = at;
         self.older = Lsn::ZERO;
+        self.newest_digest = digest;
+        self.at_ts = Timestamp(0);
+        self.at_incarnations.clear();
+        self.newest_ts = Timestamp(0);
+        self.newest_incarnations.clear();
+        self.needs_seed = at > Lsn::ZERO;
+        self.saved_dirty = false;
         Ok(())
     }
 
@@ -213,10 +280,22 @@ impl Keeper {
             }
         }
         let (mut at, mut digest, mut gap) = (self.at, self.digest, None);
+        let mut at_ts = self.at_ts;
+        let mut new_incs: Vec<(u32, Lsn, u64)> = Vec::new();
         let read = self.reader.read(at.next(), TURN, &mut |lsn, record| {
             if lsn != at.next() {
                 gap = Some(lsn);
                 return Err(LogError::OutOfRange(lsn));
+            }
+            if let Ok(view) = RecordView::parse(record) {
+                if view.at > at_ts {
+                    at_ts = view.at;
+                }
+                if let Some(body) = view.incarnation
+                    && body.incarnation > 0
+                {
+                    new_incs.push((body.incarnation - 1, body.boundary, body.decided_at));
+                }
             }
             digest = fold(digest, lsn, record);
             at = lsn;
@@ -233,6 +312,16 @@ impl Keeper {
         }
         self.at = at;
         self.digest = digest;
+        self.at_ts = at_ts;
+        for entry in new_incs {
+            if self
+                .at_incarnations
+                .last()
+                .is_none_or(|&(j, _, _)| j < entry.0)
+            {
+                self.at_incarnations.push(entry);
+            }
+        }
         if let Some(lsn) = self.point.take_suspect() {
             replica.suspect(lsn, out);
         }
@@ -244,6 +333,10 @@ impl Keeper {
                 .map_err(|e| Stop::store(&what, e))?;
             self.older = self.newest;
             self.newest = self.at;
+            self.newest_digest = self.digest;
+            self.newest_ts = self.at_ts;
+            self.newest_incarnations = self.at_incarnations.clone();
+            self.saved_dirty = true;
         }
         replica.snapshot_saved(self.newest);
         replica.release(now, self.older, out);

@@ -81,6 +81,29 @@ impl SnapshotFiles {
         Some(lsn)
     }
 
+    /// Removes every intact snapshot file in this store and syncs the
+    /// directory. Used when a replica discards stale snapshots that lie past a
+    /// committed incarnation boundary.
+    pub(crate) fn remove_all(&self) {
+        let Ok(list) = self.intact() else {
+            return;
+        };
+        let dir = self.disk.dir(&self.dir);
+        self.disk.undisturbed(|| {
+            for (lsn, _) in list {
+                let _ = dir.remove(&FileSnapshotStore::file_name(lsn));
+            }
+            let _ = dir.sync();
+        });
+    }
+
+    /// Saves raw snapshot bytes at `lsn` directly into this store, for
+    /// directed tests that plant a snapshot past an incarnation boundary.
+    pub(crate) fn save_raw(&self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut store = self.open()?;
+        store.save(lsn, bytes)
+    }
+
     /// Flips one bit in the middle of the file of the newest snapshot that
     /// reads back intact, so that it no longer does. Returns the position it
     /// was taken at. The same caution applies as for

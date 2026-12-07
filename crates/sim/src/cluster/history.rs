@@ -5,9 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use zr_base::crc::crc32c_append;
-use zr_cluster::{ChangeKind, EntryBody, GroupRecord, MemberChange, MemberRole, Members, Role};
+use zr_cluster::{
+    ChangeKind, EntryBody, GroupRecord, IncarnationCause, IncarnationChange, MemberChange,
+    MemberRole, Members, Role, parse_incarnation_batch_body,
+};
 use zr_core::record::RecordView;
-use zr_wal::batch::{BatchHeader, batch_header_hash, batch_records};
+use zr_core::{Nanos, Promise};
+use zr_wal::SuperblockState;
+use zr_wal::batch::{BatchHeader, BatchMark, batch_header_hash_for, batch_records};
 
 use super::store::Held;
 use crate::history::Rule;
@@ -113,6 +118,61 @@ pub enum ClusterRule {
     /// A node enters each epoch above 0 by R4 adoption at most once across its
     /// lifetime, restarts and lost disks included.
     OneEntry,
+    /// Every batch covered by the replicated-memory commit point stays in the
+    /// settled log unless a valid incarnation change closes its incarnation
+    /// below it, and an automatic incarnation change drops only batches whose
+    /// memory acknowledgers all suffered an unclean stop before disk durability.
+    MemoryKept,
+    /// Every durable answer, default read, standby, snapshot, and default
+    /// subscriber stays at or below the durable commit point, and no durably
+    /// committed batch is ever lost across an incarnation change.
+    DefaultUntouched,
+    /// Every replicated-memory answer missing from the settled log lies above a
+    /// committed closed incarnation boundary, and every replicated-memory answer
+    /// not above its closed boundary remains intact in the settled log.
+    MemoryReported,
+    /// No replica sends a memory acknowledgement or counts its own unsynced
+    /// head beyond its configured unsynced byte or age bounds.
+    BacklogBounded,
+    /// Within an incarnation each idempotency key has one outcome, and across
+    /// an incarnation boundary a lost replicated-memory command never reappears
+    /// while its retry in the new incarnation decides cleanly once.
+    MemoryOneOutcome,
+    /// No reader, standby, or snapshot holds a position of a closed incarnation
+    /// above its kept boundary as if it belonged to a newer incarnation.
+    ReaderBoundary,
+    /// Once settled after any incarnation change, every active member agrees on
+    /// incarnation number, decision time, closed boundaries, and log bytes.
+    IncarnationAgreement,
+    /// Whenever a replica sends a memory acknowledgement (`memory > head`) or a
+    /// primary advances `commit_mem` counting its own unsynced head past `held`,
+    /// every superblock state durable, in flight, or queued on that replica
+    /// holds `exposed` with `0 < q_rec <= Q`.
+    ExposureOrder,
+    /// A replica with `lost_memory` never claims kept memory in a view change,
+    /// never clears `exposed` on clean shutdown while `lost_memory` holds, and
+    /// clears `lost_memory` only after durable catch-up or an incarnation
+    /// change; a collector never starts a view without an incarnation change
+    /// unless at least `k = n - q_min + 1` senders kept memory.
+    LostMemoryRule,
+    /// While replicated-memory acknowledgements are off on a replica, it never
+    /// requests memory acknowledgements, never sends `memory > head`, and never
+    /// advances `commit_mem` above `commit`.
+    DiskModeUnchanged,
+    /// A replica's log incarnation rises only by taking a verified incarnation
+    /// entry or installing a snapshot past one and falls only on truncation
+    /// cutting one, no sound replica halts on a valid incarnation entry, and
+    /// every collector incarnation decision satisfies its automatic or operator
+    /// waiver preconditions.
+    OneDecider,
+    /// No query, subscription, or durability wait naming an incarnation and
+    /// position strictly past that incarnation's closed boundary is answered;
+    /// each is refused with `PositionLost` naming that incarnation and boundary.
+    NoStalePosition,
+    /// No durable answer, `after_commit` hook, default query, default push,
+    /// rejection, or held refusal is released above the engine's durable point,
+    /// including at step-down, halt, or shutdown.
+    NothingPastDurable,
 }
 
 /// One broken rule, and what broke it.
@@ -160,6 +220,13 @@ pub(crate) struct Write {
     pub digest: u32,
     pub invoked: u64,
     pub acked: Option<u64>,
+    /// Promise requested when the batch was submitted.
+    pub promise: Promise,
+    /// Incarnation of the primary when the batch was submitted.
+    pub incarnation: u32,
+    /// Sequence number and incarnation at which `commit_mem` acknowledged a
+    /// `Promise::Replicated` write.
+    pub mem_acked: Option<(u64, u32)>,
 }
 
 /// A read a replica took.
@@ -176,14 +243,15 @@ pub(crate) struct Read {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Batch {
     pub header: BatchHeader,
-    pub marked: bool,
+    pub mark: BatchMark,
     pub bytes: Vec<u8>,
 }
 
 impl Batch {
-    /// The batch's chain hash, setting bit 31 of `count` when marked.
+    /// The batch's chain hash, folding the control mark bits (`Plain`, `Group`,
+    /// or `Incarnation`) into the header word.
     pub(crate) fn hash(&self) -> u64 {
-        batch_header_hash(&self.header, self.marked)
+        batch_header_hash_for(&self.header, self.mark)
     }
 }
 
@@ -291,6 +359,24 @@ pub(crate) struct History {
     pub committed_batches: BTreeMap<u64, (u64, u64)>,
     /// Deduplication set for `(epoch, last)` quorum-held violations.
     quorum_violated: BTreeSet<(u32, u64)>,
+    /// Highest durable commit position observed per incarnation (`M2`).
+    pub durable_commit_in_inc: BTreeMap<u32, u64>,
+    /// Memory-committed batches observed via `commit_mem`:
+    /// `(incarnation, last) -> (first, chain_hash)`.
+    pub mem_committed: BTreeMap<(u32, u64), (u64, u64)>,
+    /// Members `(node_id, stint)` that acknowledged `(incarnation, first, hash)`
+    /// in memory (`PrepareOk { memory > head }` or primary's unsynced head).
+    pub mem_acked_by: BTreeMap<(u32, u64, u64), BTreeSet<(u16, u64)>>,
+    /// Batches `(first, hash)` acknowledged in memory by `(node_id, stint)`
+    /// that had not yet reached disk durability when `(node_id, stint)` suffered
+    /// an unclean stop (`crash`, `kill`, or `lose_disk`).
+    pub unclean_mem_loss: BTreeMap<(u16, u64), BTreeSet<(u64, u64)>>,
+    /// Collector incarnation changes recorded during the run, keyed by new
+    /// incarnation number (`i + 1`).
+    pub decided_incarnations: BTreeMap<u32, IncarnationChange>,
+    /// Closed incarnation boundaries found in the settled log:
+    /// `closed_incarnation -> (boundary, boundary_hash, decided_at_ms)`.
+    pub settled_boundaries: BTreeMap<u32, (u64, u64, u64)>,
     pub violations: Vec<ClusterViolation>,
 }
 
@@ -418,6 +504,175 @@ impl History {
             self.writes[w].acked = Some(seq);
         }
         self.pending[node] = left;
+    }
+
+    /// A replica's volatile memory commit point moved to `lsn` in `incarnation`:
+    /// pending `Promise::Replicated` writes on `node` up to `lsn` are recorded
+    /// as acknowledged from replicated memory.
+    pub fn mem_committed(
+        &mut self,
+        node: usize,
+        incarnation: u32,
+        lsn: u64,
+        at: &dyn Fn(u64) -> Option<u64>,
+    ) {
+        let pending = std::mem::take(&mut self.pending[node]);
+        let mut left = Vec::with_capacity(pending.len());
+        for w in pending {
+            let write = &self.writes[w];
+            if write.promise == Promise::Replicated
+                && write.mem_acked.is_none()
+                && write.last <= lsn
+            {
+                let (first, last, want) = (write.first, write.last, write.hash);
+                if at(last) != Some(want) {
+                    let op = write.op;
+                    self.broke(
+                        ClusterRule::Agreement,
+                        format!(
+                            "the primary's log changed under replicated write {op} at position {last} within its view"
+                        ),
+                    );
+                } else {
+                    let seq = self.next();
+                    self.writes[w].mem_acked = Some((seq, incarnation));
+                    self.mem_committed
+                        .entry((incarnation, last))
+                        .or_insert((first, want));
+                }
+            }
+            // Keep pending until durable commit covers it as well, so durable
+            // commit records `acked` when reached.
+            left.push(w);
+        }
+        self.pending[node] = left;
+    }
+
+    /// Records a durable commit observed at `lsn` in `incarnation` for
+    /// [`ClusterRule::DefaultUntouched`].
+    pub fn note_durable_in_incarnation(&mut self, incarnation: u32, lsn: u64) {
+        let entry = self.durable_commit_in_inc.entry(incarnation).or_insert(0);
+        *entry = (*entry).max(lsn);
+    }
+
+    /// Records that `(node_id, stint)` acknowledged batch `(first..=last, hash)`
+    /// in replicated memory during `incarnation`.
+    pub fn note_mem_ack(
+        &mut self,
+        incarnation: u32,
+        node_id: u16,
+        stint: u64,
+        first: u64,
+        last: u64,
+        hash: u64,
+    ) {
+        self.mem_committed
+            .entry((incarnation, last))
+            .or_insert((first, hash));
+        self.mem_acked_by
+            .entry((incarnation, first, hash))
+            .or_default()
+            .insert((node_id, stint));
+    }
+
+    /// Records that `(node_id, stint)` suffered an unclean stop (`crash`,
+    /// `kill`, or `lose_disk`), marking every memory-acknowledged batch not yet
+    /// held durably on its disk as lost from volatile memory.
+    pub fn note_unclean_stop(&mut self, node_id: u16, stint: u64) {
+        let key = (node_id, stint);
+        let held = self.durable_held.get(&key);
+        let base = self.durable_base.get(&key).copied().unwrap_or(0);
+        let lost_entry = self.unclean_mem_loss.entry(key).or_default();
+        for (&(_, first, hash), ackers) in &self.mem_acked_by {
+            if !ackers.contains(&key) {
+                continue;
+            }
+            let is_durable = held.is_some_and(|h| h.get(&first) == Some(&hash)) || base >= first;
+            if !is_durable {
+                lost_entry.insert((first, hash));
+            }
+        }
+    }
+
+    /// Records a collector incarnation decision for [`ClusterRule::MemoryKept`]
+    /// and [`ClusterRule::OneDecider`].
+    pub fn note_incarnation_decision(&mut self, change: &IncarnationChange) {
+        if let Some(prev) = self.decided_incarnations.get(&change.incarnation) {
+            if prev.boundary != change.boundary
+                || prev.boundary_hash != change.boundary_hash
+                || prev.decided_at != change.decided_at
+            {
+                self.broke(
+                    ClusterRule::OneDecider,
+                    format!(
+                        "conflicting incarnation {} decisions: boundary {} ({:#x}) at {} vs boundary {} ({:#x}) at {}",
+                        change.incarnation,
+                        prev.boundary,
+                        prev.boundary_hash,
+                        prev.decided_at,
+                        change.boundary,
+                        change.boundary_hash,
+                        change.decided_at
+                    ),
+                );
+            }
+            return;
+        }
+        self.decided_incarnations
+            .insert(change.incarnation, change.clone());
+    }
+
+    /// Checks [`ClusterRule::ExposureOrder`]: every superblock state durable,
+    /// in flight, or queued on `node_id` must have `exposed` set and
+    /// `0 < q_rec <= required_q`.
+    pub fn check_exposure_order(
+        &mut self,
+        node_id: u16,
+        required_q: u8,
+        states: &[SuperblockState],
+        what: &str,
+    ) {
+        for (idx, sb) in states.iter().enumerate() {
+            if !sb.exposed || sb.q_rec == 0 || (required_q > 0 && sb.q_rec > required_q) {
+                self.broke(
+                    ClusterRule::ExposureOrder,
+                    format!(
+                        "node {node_id} {what} while superblock state #{idx} had exposed={} q_rec={} (need exposed=true, 0 < q_rec <= {required_q})",
+                        sb.exposed, sb.q_rec
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    /// Checks [`ClusterRule::BacklogBounded`]: memory-acknowledged unsynced
+    /// bytes and oldest unsynced age must stay within configured bounds.
+    pub fn check_backlog_bounded(
+        &mut self,
+        node_id: u16,
+        acked_bytes: u64,
+        max_bytes: u64,
+        oldest_age: Nanos,
+        max_age: Nanos,
+        what: &str,
+    ) {
+        if acked_bytes > max_bytes {
+            self.broke(
+                ClusterRule::BacklogBounded,
+                format!(
+                    "node {node_id} {what} covering {acked_bytes} unsynced bytes above bound {max_bytes}"
+                ),
+            );
+        }
+        if oldest_age > max_age {
+            self.broke(
+                ClusterRule::BacklogBounded,
+                format!(
+                    "node {node_id} {what} with oldest unsynced age {oldest_age} ns above bound {max_age} ns"
+                ),
+            );
+        }
     }
 
     /// A replica changed its view or its role, or went down: what its
@@ -692,13 +947,24 @@ impl History {
                     ClusterRule::Agreement,
                     format!("chain hash {hash:#x} was committed at position {lsn}, and the settled log does not have it there"),
                 );
+                if !self.decided_incarnations.is_empty() {
+                    self.broke(
+                        ClusterRule::DefaultUntouched,
+                        format!(
+                            "durably committed chain hash {hash:#x} at position {lsn} was lost across an incarnation change"
+                        ),
+                    );
+                }
             }
         }
 
-        // Check `Stretch` and `Members` across every batch in the settled log.
+        // Check `Stretch`, `Members`, and incarnation entries across every
+        // batch in the settled log.
         let mut min_view = 0u64;
         let mut expected_epoch = 1u32;
+        let mut expected_inc = 1u32;
         let mut settled_entries: Vec<(u32, u64)> = Vec::new();
+        self.settled_boundaries.clear();
         for b in log {
             let first = b.header.first.0;
             if b.header.view < min_view {
@@ -710,7 +976,49 @@ impl History {
                     ),
                 );
             }
-            if !b.marked {
+            if b.mark == BatchMark::Incarnation {
+                match parse_incarnation_batch_body(&b.bytes) {
+                    Ok((hdr, _, body)) => {
+                        if hdr.count != 1 || body.incarnation != expected_inc {
+                            self.broke(
+                                ClusterRule::IncarnationAgreement,
+                                format!(
+                                    "incarnation entry at position {first} names incarnation {} (count {}), expected incarnation {expected_inc}",
+                                    body.incarnation, hdr.count
+                                ),
+                            );
+                        }
+                        let boundary_hash = if body.boundary.0 == 0 {
+                            Some(0)
+                        } else {
+                            ends.get(&body.boundary.0).copied()
+                        };
+                        if body.boundary.0 >= first || boundary_hash != Some(body.hash) {
+                            self.broke(
+                                ClusterRule::IncarnationAgreement,
+                                format!(
+                                    "incarnation {} entry at {first} names boundary {} ({:#x}), settled log holds {boundary_hash:?}",
+                                    body.incarnation, body.boundary, body.hash
+                                ),
+                            );
+                        }
+                        let closed = body.incarnation.saturating_sub(1);
+                        self.settled_boundaries
+                            .insert(closed, (body.boundary.0, body.hash, body.decided_at));
+                        expected_inc = body.incarnation.saturating_add(1);
+                    }
+                    Err(e) => {
+                        self.broke(
+                            ClusterRule::IncarnationAgreement,
+                            format!(
+                                "incarnation-marked batch at position {first} failed decode: {e}"
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+            if b.mark != BatchMark::Group {
                 continue;
             }
             let records: Vec<&[u8]> = batch_records(&b.bytes).collect();
@@ -884,7 +1192,7 @@ impl History {
             let mut op = None;
             let mut digest = 0u32;
             let mut whole = records.len() == b.header.count as usize;
-            if !b.marked {
+            if b.mark == BatchMark::Plain {
                 for (j, record) in records.iter().enumerate() {
                     match parse(record) {
                         Some((o, k)) if usize::from(k) == j && op.is_none_or(|x| x == o) => {
@@ -907,9 +1215,9 @@ impl History {
                     whole = true;
                 }
             }
-            if b.marked && op.is_none() {
-                // Already validated against `allowed_changes` above (e.g. a
-                // pre-populated marked entry in a directed scenario).
+            if b.mark != BatchMark::Plain && op.is_none() {
+                // Group entries and incarnation entries are validated in the
+                // pass above.
                 continue;
             }
             let Some(op) = op.filter(|_| whole) else {
@@ -966,6 +1274,153 @@ impl History {
                 w.node, w.first
             );
             self.broke(ClusterRule::Durability, detail);
+        }
+
+        // Check M2: no closed incarnation boundary falls below any durable
+        // commit reached in that incarnation.
+        let durable_in_inc: Vec<(u32, u64)> = self
+            .durable_commit_in_inc
+            .iter()
+            .map(|(&inc, &max_lsn)| (inc, max_lsn))
+            .collect();
+        for (inc, max_durable) in durable_in_inc {
+            if let Some(&(boundary, _, _)) = self.settled_boundaries.get(&inc)
+                && boundary < max_durable
+            {
+                self.broke(
+                    ClusterRule::DefaultUntouched,
+                    format!(
+                        "incarnation {inc} closed at boundary {boundary}, below durable commit {max_durable} reached in that incarnation"
+                    ),
+                );
+            }
+        }
+
+        // Check M1 (`MemoryKept`) and M3 (`MemoryReported`) for every raw
+        // `Promise::Replicated` write acknowledged from replicated memory.
+        let mem_writes: Vec<(u64, u32, u64, u64, u64, bool)> = self
+            .writes
+            .iter()
+            .filter_map(|w| {
+                let (_, inc) = w.mem_acked?;
+                Some((
+                    w.op,
+                    inc,
+                    w.first,
+                    w.last,
+                    w.hash,
+                    placed.contains_key(&w.op),
+                ))
+            })
+            .collect();
+        for (op, inc, first, last, hash, is_kept) in mem_writes {
+            match self.settled_boundaries.get(&inc).copied() {
+                None => {
+                    if !is_kept {
+                        self.broke(
+                            ClusterRule::MemoryKept,
+                            format!(
+                                "replicated-memory write {op} ({first}..={last}) in open incarnation {inc} disappeared without an incarnation change"
+                            ),
+                        );
+                        self.broke(
+                            ClusterRule::MemoryReported,
+                            format!(
+                                "replicated-memory write {op} ({first}..={last}) in open incarnation {inc} was lost with no reported boundary"
+                            ),
+                        );
+                    }
+                }
+                Some((boundary, _, _)) => {
+                    if is_kept && last > boundary {
+                        self.broke(
+                            ClusterRule::MemoryReported,
+                            format!(
+                                "replicated-memory write {op} ({first}..={last}) of incarnation {inc} is still in the settled log past reported boundary {boundary}"
+                            ),
+                        );
+                    } else if !is_kept && last <= boundary {
+                        self.broke(
+                            ClusterRule::MemoryKept,
+                            format!(
+                                "replicated-memory write {op} ({first}..={last}) of incarnation {inc} is missing even though boundary {boundary} kept it"
+                            ),
+                        );
+                        self.broke(
+                            ClusterRule::MemoryReported,
+                            format!(
+                                "replicated-memory write {op} ({first}..={last}) of incarnation {inc} was lost despite reported boundary {boundary}"
+                            ),
+                        );
+                    } else if !is_kept
+                        && let Some(dec) = self.decided_incarnations.get(&(inc + 1)).cloned()
+                        && dec.cause == IncarnationCause::Automatic
+                        && let Some(ackers) = self.mem_acked_by.get(&(inc, first, hash)).cloned()
+                    {
+                        for (node_id, stint) in ackers {
+                            let lost_unclean = self
+                                .unclean_mem_loss
+                                .get(&(node_id, stint))
+                                .is_some_and(|set| set.contains(&(first, hash)));
+                            if !lost_unclean {
+                                self.broke(
+                                    ClusterRule::MemoryKept,
+                                    format!(
+                                        "automatic incarnation {} dropped replicated-memory write {op} ({first}..={last}) even though node {node_id} (stint {stint}) acknowledged it without losing unsynced memory",
+                                        inc + 1
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also verify every memory-committed batch in `mem_committed` that is
+        // absent from the settled log is explained by a closed incarnation
+        // boundary below it (`M1`).
+        let mem_batches: Vec<(u32, u64, u64, u64)> = self
+            .mem_committed
+            .iter()
+            .map(|(&(inc, last), &(first, hash))| (inc, first, last, hash))
+            .collect();
+        for (inc, first, last, hash) in mem_batches {
+            if ends.get(&last) == Some(&hash) {
+                continue;
+            }
+            match self.settled_boundaries.get(&inc).copied() {
+                Some((boundary, _, _)) if last > boundary => {
+                    if let Some(dec) = self.decided_incarnations.get(&(inc + 1)).cloned()
+                        && dec.cause == IncarnationCause::Automatic
+                        && let Some(ackers) = self.mem_acked_by.get(&(inc, first, hash)).cloned()
+                    {
+                        for (node_id, stint) in ackers {
+                            let lost_unclean = self
+                                .unclean_mem_loss
+                                .get(&(node_id, stint))
+                                .is_some_and(|set| set.contains(&(first, hash)));
+                            if !lost_unclean {
+                                self.broke(
+                                    ClusterRule::MemoryKept,
+                                    format!(
+                                        "automatic incarnation {} dropped memory-committed batch {first}..={last} ({hash:#x}) even though node {node_id} (stint {stint}) kept it",
+                                        inc + 1
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.broke(
+                        ClusterRule::MemoryKept,
+                        format!(
+                            "memory-committed batch {first}..={last} ({hash:#x}) of incarnation {inc} left the settled log without a closing boundary below it (boundary: {other:?})"
+                        ),
+                    );
+                }
+            }
         }
         for w in &self.writes {
             if placed.contains_key(&w.op) {
@@ -1084,7 +1539,7 @@ mod tests {
     fn membership_rules_catch_violations() {
         use zr_cluster::{AddressUse, Member, MemberAddress, encode_group_entry_batch};
         use zr_core::{Lsn, Records, Timestamp};
-        use zr_wal::batch::{decode_replica_batch_header, encode_batch};
+        use zr_wal::batch::{decode_replica_batch_header_mark, encode_batch};
 
         let mk = |n: u16, s: u64| Member {
             node: n,
@@ -1137,8 +1592,8 @@ mod tests {
         };
         let mut e_buf = Vec::new();
         let eh = encode_group_entry_batch(&mut e_buf, 1, 2, 0, Timestamp(10), &entry).unwrap();
-        let (ehdr, emarked) = decode_replica_batch_header(&e_buf).unwrap();
-        assert!(emarked);
+        let (ehdr, emark) = decode_replica_batch_header_mark(&e_buf).unwrap();
+        assert_eq!(emark, BatchMark::Group);
         let rec1 = entry.clone().into_record(1, eh);
 
         let mut h = History::new(4);
@@ -1161,16 +1616,16 @@ mod tests {
         b2_recs.push(&p);
         let mut b2_buf = Vec::new();
         let b2h = encode_batch(&mut b2_buf, Lsn(2), 4, eh, &b2_recs); // view 4 < first_view 5!
-        let (b2hdr, b2marked) = decode_replica_batch_header(&b2_buf).unwrap();
+        let (b2hdr, b2mark) = decode_replica_batch_header_mark(&b2_buf).unwrap();
         let log = vec![
             Batch {
                 header: ehdr,
-                marked: true,
+                mark: BatchMark::Group,
                 bytes: e_buf,
             },
             Batch {
                 header: b2hdr,
-                marked: b2marked,
+                mark: b2mark,
                 bytes: b2_buf,
             },
         ];
@@ -1185,6 +1640,9 @@ mod tests {
             digest: crc32c_append(0, &p),
             invoked: 1,
             acked: Some(2),
+            promise: Promise::Durable,
+            incarnation: 0,
+            mem_acked: None,
         });
         for (n, s) in [(0, 0), (1, 0), (2, 0)] {
             h.note_held(n, s, Held::Durable { first: 1, hash: eh });
