@@ -12348,12 +12348,24 @@ impl Replica {
             return;
         }
         if let Some(t) = self.transfer.as_mut() {
-            if t.local_repair && !t.installing && t.id.is_none() && t.source != source {
-                // Upgrade an unstarted local snapshot repair to the peer whose
-                // log moved past ours.
+            if t.local_repair {
+                if !t.installing && t.id.is_none_or(|id| id.base < need) {
+                    // Replace an unstarted or lower-base local snapshot repair
+                    // with a higher-base transfer from the peer whose log moved
+                    // past ours, even when the source peer is the same.
+                } else if t.installing && t.id.is_some_and(|id| id.base <= self.log.base()) {
+                    // Preserve `local_repair` while a same-base install is
+                    // syncing so its completion clears `snapshot_needed` and
+                    // emits `Output::Installed`; the next message starts the
+                    // higher-base transfer once `self.transfer` clears.
+                    return;
+                } else {
+                    t.need = t.need.max(need);
+                    t.local_repair = false;
+                    return;
+                }
             } else {
                 t.need = t.need.max(need);
-                t.local_repair = false;
                 return;
             }
         }
@@ -12395,17 +12407,24 @@ impl Replica {
             return;
         }
         let n = self.members.len();
-        let start = self
-            .me_pos
-            .map_or(0, |p| p + 1)
-            .wrapping_add(self.snap_repair_peer);
+        let peer_count = if self.me_pos.is_some() { n - 1 } else { n };
+        if peer_count == 0 {
+            return;
+        }
+        let target_idx = self.snap_repair_peer % peer_count;
+        let base_pos = self.me_pos.map_or(0, |p| (p + 1) % n);
+        let mut seen = 0usize;
         let mut source = None;
         for step in 0..n {
-            let candidate = self.members.node((start + step) % n);
-            if candidate != self.cfg.replica {
+            let candidate = self.members.node(base_pos.wrapping_add(step) % n);
+            if candidate == self.cfg.replica {
+                continue;
+            }
+            if seen == target_idx {
                 source = Some(candidate);
                 break;
             }
+            seen += 1;
         }
         let Some(source) = source else {
             return;
@@ -12679,6 +12698,10 @@ impl Replica {
         if view_member {
             self.heard_from_new_primary(now, from, view);
         }
+        if self.snapshot_needed {
+            self.send(from, Self::no_snapshot(snap_lsn), out);
+            return;
+        }
         let lsn = if snap_lsn == 0 {
             self.snapshot
         } else {
@@ -12887,16 +12910,19 @@ impl Replica {
             return;
         }
         if id.base <= self.log.base() {
-            if local_repair
-                && id.base == self.log.base()
-                && id.lsn >= self.log.base()
-                && self.log.base_hash() == Some(id.base_hash)
-            {
-                self.snapshot = self.snapshot.max(id.lsn);
-                self.snapshot_needed = false;
-                self.counters.installed += 1;
-                out.push(Output::Installed { lsn: Lsn(id.lsn) });
-            } else if !local_repair {
+            if local_repair {
+                if id.base == self.log.base()
+                    && id.lsn >= self.log.base()
+                    && self.log.base_hash() == Some(id.base_hash)
+                {
+                    self.snapshot = self.snapshot.max(id.lsn);
+                    self.snapshot_needed = false;
+                    self.counters.installed += 1;
+                    out.push(Output::Installed { lsn: Lsn(id.lsn) });
+                } else if self.snapshot_needed {
+                    self.note_snap_repair_retry(now);
+                }
+            } else {
                 self.snapshot = self.snapshot.max(id.lsn);
             }
             // Released this far since: the log needs nothing of it, and

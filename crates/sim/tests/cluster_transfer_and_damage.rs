@@ -96,7 +96,7 @@ fn deposit_served(world: &mut ClusterWorld, key: &[u8], idem: u128, amount: u64)
         while world.now() < wait_end {
             if let Some(out) = world.take_outcome(tok) {
                 match out {
-                    Outcome::Accepted { position, .. } => return position,
+                    Outcome::Accepted { position, .. } => return position.lsn,
                     Outcome::Refused(_) => break,
                     other => panic!("unexpected deposit outcome: {other:?}"),
                 }

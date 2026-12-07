@@ -130,7 +130,12 @@ pub fn plan_leader_transfers(
     let chosen = zr_core::placement::preferred_leaders(cluster_id, &seeded, marks);
     let mut plan = Vec::new();
     for p in 0..seeded.partitions() {
-        let Some(cur) = current_primaries.get(p as usize).copied().flatten() else {
+        let Some(cur) = current_primaries
+            .get(p as usize)
+            .copied()
+            .flatten()
+            .filter(|node| seeded.members(p).contains(node))
+        else {
             continue;
         };
         if let Some(target) = chosen.get(p)

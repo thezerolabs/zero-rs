@@ -26,7 +26,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::crc32c_append;
-use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
+use zr_cluster::{Bounded, MemberRole, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::record::{RecordView, put_var};
 use zr_core::{
     App, ApplyCtx, CodecError, DecideCtx, Fact as MarkFact, Follow, IdemKey, LogReader, Lsn, Mark,
@@ -1089,7 +1089,11 @@ impl Served {
                     .as_ref()
                     .is_some_and(|h| h.standby.core().applied() < replica.base())
             {
-                if replica.need_snapshot(now, out) {
+                if replica.need_snapshot(now, out)
+                    || replica.role() == Role::Stopped
+                    || replica.member_role() == MemberRole::Retired
+                    || replica.is_idle()
+                {
                     wait_snapshot = true;
                 } else {
                     let at = self.hosts[i]

@@ -5829,6 +5829,9 @@ impl ClusterWorld {
         let Some(&slot) = self.slot_of.get(&from_node) else {
             return Err(TransferError::NotPrimary);
         };
+        if !self.reachable(slot) {
+            return Err(TransferError::NotPrimary);
+        }
         let local_now = self.local(slot, self.now);
         let res = match self.nodes[slot].replica.as_mut() {
             Some(r) => {

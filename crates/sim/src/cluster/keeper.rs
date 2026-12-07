@@ -23,7 +23,7 @@
 //! that does not hold together is a rule that broke.
 
 use zr_base::crc::crc32c;
-use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
+use zr_cluster::{Bounded, MemberRole, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::record::RecordView;
 use zr_core::{LogError, LogReader, Lsn, Nanos, SnapshotStore, StoreError, Timestamp};
 
@@ -276,6 +276,12 @@ impl Keeper {
             }
             if self.at < replica.base() {
                 if replica.need_snapshot(now, out) {
+                    return Ok(());
+                }
+                if replica.role() == Role::Stopped
+                    || replica.member_role() == MemberRole::Retired
+                    || replica.is_idle()
+                {
                     return Ok(());
                 }
                 return Err(Stop::Broken(format!(
