@@ -25,6 +25,7 @@ use zr_base::{CachePadded, Latency};
 use zr_core::{Lsn, PartitionId};
 use zr_engine::EngineStats;
 use zr_store::batches::BootStats;
+use zr_store::segments::SegmentCounters;
 
 /// What kind of follower a [`FollowerLag`] describes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -469,6 +470,239 @@ pub struct DiskStep {
     pub times: Times,
 }
 
+/// Counters reported by the segment-backed replica log store.
+///
+/// All fields remain zero when a partition runs on the per-batch file store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentDiskStats {
+    /// Writes that carried frames.
+    pub frame_writes: u64,
+    /// Batches written inside those frame-carrying writes.
+    pub frames: u64,
+    /// Marks written at the head of a frame-carrying write.
+    pub marks_at_head: u64,
+    /// Marks written on their own without a frame.
+    pub marks_alone: u64,
+    /// Appends that found the next segment file not yet ready and waited.
+    pub waited_for_segment: u64,
+    /// Segment files prepared ahead for a following segment.
+    pub prepared: u64,
+    /// Durable writes waited for by appends, including segment-closing marks.
+    pub append_syncs: u64,
+    /// Recovery steps executed while opening the store.
+    pub start_steps: u64,
+    /// Batches currently held in the park outside segments.
+    pub park_entries: u64,
+    /// Total file bytes of batches currently held in the park.
+    pub park_bytes: u64,
+    /// Appends completed since the oldest parked batch entered the park, or `0`.
+    pub park_oldest_age: u64,
+    /// Zero bytes written through to pre-fill, refill, or recycle segments.
+    pub write_through_bytes: u64,
+    /// Whole segment files zero-filled and synced.
+    pub segments_zeroed: u64,
+    /// Next segments prepared by reusing an already-zeroed pooled segment file.
+    pub segments_reused: u64,
+    /// Segment file writes made durable across appends, marks, repairs, cuts, and startup.
+    pub durable_writes: u64,
+    /// Subset of `durable_writes` issued asynchronously with aligned direct writes.
+    pub direct_writes: u64,
+    /// File data-sync barriers completed on segment and pooled files.
+    pub data_syncs: u64,
+    /// Directory syncs completed on the replica log directory.
+    pub dir_syncs: u64,
+    /// Directory syncs waited for on the append path because the next segment was not ready.
+    pub append_dir_syncs: u64,
+    /// Batches written through the grouped append pipeline.
+    pub grouped_batches: u64,
+    /// Frame-carrying writes submitted and settled through the grouped append pipeline.
+    pub groups_submitted: u64,
+    /// Completion marks piggybacked onto a following grouped frame write.
+    pub shared_marks: u64,
+    /// Largest number of batches coalesced into a single frame-carrying write.
+    pub max_group_size: u64,
+    /// Steps that returned waiting for an asynchronous write or segment preparation.
+    pub step_waits: u64,
+}
+
+impl SegmentDiskStats {
+    /// Whether any segment-store counter recorded work or live park state.
+    pub fn is_active(&self) -> bool {
+        self.frame_writes > 0
+            || self.frames > 0
+            || self.marks_at_head > 0
+            || self.marks_alone > 0
+            || self.prepared > 0
+            || self.start_steps > 0
+            || self.park_entries > 0
+            || self.write_through_bytes > 0
+            || self.segments_zeroed > 0
+            || self.segments_reused > 0
+            || self.durable_writes > 0
+            || self.data_syncs > 0
+            || self.dir_syncs > 0
+            || self.grouped_batches > 0
+            || self.groups_submitted > 0
+    }
+
+    fn add(&mut self, other: &SegmentDiskStats) {
+        self.frame_writes += other.frame_writes;
+        self.frames += other.frames;
+        self.marks_at_head += other.marks_at_head;
+        self.marks_alone += other.marks_alone;
+        self.waited_for_segment += other.waited_for_segment;
+        self.prepared += other.prepared;
+        self.append_syncs += other.append_syncs;
+        self.start_steps += other.start_steps;
+        self.park_entries += other.park_entries;
+        self.park_bytes += other.park_bytes;
+        self.park_oldest_age = self.park_oldest_age.max(other.park_oldest_age);
+        self.write_through_bytes += other.write_through_bytes;
+        self.segments_zeroed += other.segments_zeroed;
+        self.segments_reused += other.segments_reused;
+        self.durable_writes += other.durable_writes;
+        self.direct_writes += other.direct_writes;
+        self.data_syncs += other.data_syncs;
+        self.dir_syncs += other.dir_syncs;
+        self.append_dir_syncs += other.append_dir_syncs;
+        self.grouped_batches += other.grouped_batches;
+        self.groups_submitted += other.groups_submitted;
+        self.shared_marks += other.shared_marks;
+        self.max_group_size = self.max_group_size.max(other.max_group_size);
+        self.step_waits += other.step_waits;
+    }
+
+    fn since(&self, earlier: &SegmentDiskStats) -> SegmentDiskStats {
+        SegmentDiskStats {
+            frame_writes: self.frame_writes.saturating_sub(earlier.frame_writes),
+            frames: self.frames.saturating_sub(earlier.frames),
+            marks_at_head: self.marks_at_head.saturating_sub(earlier.marks_at_head),
+            marks_alone: self.marks_alone.saturating_sub(earlier.marks_alone),
+            waited_for_segment: self
+                .waited_for_segment
+                .saturating_sub(earlier.waited_for_segment),
+            prepared: self.prepared.saturating_sub(earlier.prepared),
+            append_syncs: self.append_syncs.saturating_sub(earlier.append_syncs),
+            start_steps: self.start_steps.saturating_sub(earlier.start_steps),
+            park_entries: self.park_entries,
+            park_bytes: self.park_bytes,
+            park_oldest_age: self.park_oldest_age,
+            write_through_bytes: self
+                .write_through_bytes
+                .saturating_sub(earlier.write_through_bytes),
+            segments_zeroed: self.segments_zeroed.saturating_sub(earlier.segments_zeroed),
+            segments_reused: self.segments_reused.saturating_sub(earlier.segments_reused),
+            durable_writes: self.durable_writes.saturating_sub(earlier.durable_writes),
+            direct_writes: self.direct_writes.saturating_sub(earlier.direct_writes),
+            data_syncs: self.data_syncs.saturating_sub(earlier.data_syncs),
+            dir_syncs: self.dir_syncs.saturating_sub(earlier.dir_syncs),
+            append_dir_syncs: self
+                .append_dir_syncs
+                .saturating_sub(earlier.append_dir_syncs),
+            grouped_batches: self.grouped_batches.saturating_sub(earlier.grouped_batches),
+            groups_submitted: self
+                .groups_submitted
+                .saturating_sub(earlier.groups_submitted),
+            shared_marks: self.shared_marks.saturating_sub(earlier.shared_marks),
+            max_group_size: if self.groups_submitted > earlier.groups_submitted {
+                self.max_group_size
+            } else {
+                0
+            },
+            step_waits: self.step_waits.saturating_sub(earlier.step_waits),
+        }
+    }
+}
+
+#[derive(Default)]
+struct AtomicSegmentDiskStats {
+    frame_writes: AtomicU64,
+    frames: AtomicU64,
+    marks_at_head: AtomicU64,
+    marks_alone: AtomicU64,
+    waited_for_segment: AtomicU64,
+    prepared: AtomicU64,
+    append_syncs: AtomicU64,
+    start_steps: AtomicU64,
+    park_entries: AtomicU64,
+    park_bytes: AtomicU64,
+    park_oldest_age: AtomicU64,
+    write_through_bytes: AtomicU64,
+    segments_zeroed: AtomicU64,
+    segments_reused: AtomicU64,
+    durable_writes: AtomicU64,
+    direct_writes: AtomicU64,
+    data_syncs: AtomicU64,
+    dir_syncs: AtomicU64,
+    append_dir_syncs: AtomicU64,
+    grouped_batches: AtomicU64,
+    groups_submitted: AtomicU64,
+    shared_marks: AtomicU64,
+    max_group_size: AtomicU64,
+    step_waits: AtomicU64,
+}
+
+impl AtomicSegmentDiskStats {
+    fn store_from(&self, c: &SegmentCounters) {
+        let relaxed = Ordering::Relaxed;
+        self.frame_writes.store(c.frame_writes, relaxed);
+        self.frames.store(c.frames, relaxed);
+        self.marks_at_head.store(c.marks_at_head, relaxed);
+        self.marks_alone.store(c.marks_alone, relaxed);
+        self.waited_for_segment.store(c.waited_for_segment, relaxed);
+        self.prepared.store(c.prepared, relaxed);
+        self.append_syncs.store(c.append_syncs, relaxed);
+        self.start_steps.store(c.start_steps, relaxed);
+        self.park_entries.store(c.park_entries, relaxed);
+        self.park_bytes.store(c.park_bytes, relaxed);
+        self.park_oldest_age.store(c.park_oldest_age, relaxed);
+        self.write_through_bytes
+            .store(c.write_through_bytes, relaxed);
+        self.segments_zeroed.store(c.segments_zeroed, relaxed);
+        self.segments_reused.store(c.segments_reused, relaxed);
+        self.durable_writes.store(c.durable_writes, relaxed);
+        self.direct_writes.store(c.direct_writes, relaxed);
+        self.data_syncs.store(c.data_syncs, relaxed);
+        self.dir_syncs.store(c.dir_syncs, relaxed);
+        self.append_dir_syncs.store(c.append_dir_syncs, relaxed);
+        self.grouped_batches.store(c.grouped_batches, relaxed);
+        self.groups_submitted.store(c.groups_submitted, relaxed);
+        self.shared_marks.store(c.shared_marks, relaxed);
+        self.max_group_size.store(c.max_group_size, relaxed);
+        self.step_waits.store(c.step_waits, relaxed);
+    }
+
+    fn load(&self) -> SegmentDiskStats {
+        let relaxed = Ordering::Relaxed;
+        SegmentDiskStats {
+            frame_writes: self.frame_writes.load(relaxed),
+            frames: self.frames.load(relaxed),
+            marks_at_head: self.marks_at_head.load(relaxed),
+            marks_alone: self.marks_alone.load(relaxed),
+            waited_for_segment: self.waited_for_segment.load(relaxed),
+            prepared: self.prepared.load(relaxed),
+            append_syncs: self.append_syncs.load(relaxed),
+            start_steps: self.start_steps.load(relaxed),
+            park_entries: self.park_entries.load(relaxed),
+            park_bytes: self.park_bytes.load(relaxed),
+            park_oldest_age: self.park_oldest_age.load(relaxed),
+            write_through_bytes: self.write_through_bytes.load(relaxed),
+            segments_zeroed: self.segments_zeroed.load(relaxed),
+            segments_reused: self.segments_reused.load(relaxed),
+            durable_writes: self.durable_writes.load(relaxed),
+            direct_writes: self.direct_writes.load(relaxed),
+            data_syncs: self.data_syncs.load(relaxed),
+            dir_syncs: self.dir_syncs.load(relaxed),
+            append_dir_syncs: self.append_dir_syncs.load(relaxed),
+            grouped_batches: self.grouped_batches.load(relaxed),
+            groups_submitted: self.groups_submitted.load(relaxed),
+            shared_marks: self.shared_marks.load(relaxed),
+            max_group_size: self.max_group_size.load(relaxed),
+            step_waits: self.step_waits.load(relaxed),
+        }
+    }
+}
+
 /// The work of a replica's disk thread, counted at the calls its store
 /// makes of its directories and files (DX22001).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -502,6 +736,9 @@ pub struct DiskStats {
     /// append that made it left them: what the store's start counts as
     /// `uncopied`.
     pub uncopied: u64,
+    /// Counters reported by the segment-backed replica log store (all zero when
+    /// running on per-batch files).
+    pub segments: SegmentDiskStats,
 }
 
 impl DiskStats {
@@ -534,6 +771,7 @@ impl DiskStats {
         self.other_calls.add(&other.other_calls);
         self.other.add(&other.other);
         self.uncopied += other.uncopied;
+        self.segments.add(&other.segments);
     }
 
     fn since(&self, earlier: &DiskStats) -> DiskStats {
@@ -554,6 +792,7 @@ impl DiskStats {
             other: self.other.since(&earlier.other),
             reader_lists: self.reader_lists.saturating_sub(earlier.reader_lists),
             uncopied: self.uncopied.saturating_sub(earlier.uncopied),
+            segments: self.segments.since(&earlier.segments),
         }
     }
 }
@@ -584,6 +823,7 @@ pub(crate) struct AtomicDiskStats {
     other_calls: AtomicDiskCalls,
     other: AtomicTimes,
     uncopied: AtomicU64,
+    segments: AtomicSegmentDiskStats,
 }
 
 impl AtomicDiskStats {
@@ -651,6 +891,23 @@ impl AtomicDiskStats {
         }
     }
 
+    /// Records one completed append while keeping grouped-append call tracking
+    /// active until [`AtomicDiskStats::finish_appends`] is called.
+    pub(crate) fn record_append(&self, nanos: u64) {
+        bump(&self.appends, 1);
+        self.append.record(nanos);
+    }
+
+    /// Leaves grouped-append call tracking without recording an extra operation.
+    pub(crate) fn finish_appends(&self) {
+        self.appending.store(false, Ordering::Relaxed);
+    }
+
+    /// Publishes the latest segment-store counters from the single writer thread.
+    pub(crate) fn set_segments(&self, counters: &SegmentCounters) {
+        self.segments.store_from(counters);
+    }
+
     pub(crate) fn load(&self) -> DiskStats {
         let relaxed = Ordering::Relaxed;
         DiskStats {
@@ -673,6 +930,7 @@ impl AtomicDiskStats {
             other: self.other.load(),
             reader_lists: self.reader_lists.load(relaxed),
             uncopied: self.uncopied.load(relaxed),
+            segments: self.segments.load(),
         }
     }
 }

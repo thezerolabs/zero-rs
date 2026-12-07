@@ -336,9 +336,17 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   - `disk` (`DiskStats`): `appends`, `append_calls` (`DiskCalls`), `append`
     (`Times`), `steps`, `unplaced`, `others`, `other_calls` (`DiskCalls`),
     `other` (`Times`), `reader_lists`, `uncopied` (starts that lacked disk room
-    to copy the last batch file — non-zero indicates disk-full start recovery).
+    to copy the last batch file — non-zero indicates disk-full start recovery),
+    `segments` (segment-backed replica log counters; all zero on per-batch files).
   - `DiskCalls`: `creates`, `writes`, `file_syncs`, `dir_syncs`, `write_syncs`,
     `prepares`, `lists`, `durable_writes`.
+  - `segments` (`SegmentDiskStats`): `frame_writes`, `frames`, `marks_at_head`,
+    `marks_alone`, `waited_for_segment`, `prepared`, `append_syncs`,
+    `start_steps`, `park_entries`, `park_bytes`, `park_oldest_age`,
+    `write_through_bytes`, `segments_zeroed`, `segments_reused`,
+    `durable_writes`, `direct_writes`, `data_syncs`, `dir_syncs`,
+    `append_dir_syncs`, `grouped_batches`, `groups_submitted`, `shared_marks`,
+    `max_group_size`, `step_waits`.
   - `hand` (`HandOffs`): `rounds`, `sent`, `unsent` (peer queue full),
     `delivered`, `undelivered` (partition inbox full), `woken_by_readers`,
     `disk_given`, `disk_woken`, `disk_done`, `woken_by_disk`, `sleeps` (`0` in
