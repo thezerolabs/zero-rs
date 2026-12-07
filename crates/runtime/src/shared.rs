@@ -21,6 +21,7 @@ use crate::follow::FollowerLagTable;
 use crate::group::{GroupControl, GroupInbox};
 use crate::load::TablesShared;
 use crate::request::{Request, Token};
+use crate::resident::{AtomicPathCounts, ResidentPortSlot, ResidentSlot, ResidentWaker};
 use crate::scrub::ScrubCounts;
 use crate::stats::{AtomicEngineStats, PartitionStats};
 use crate::system::SystemShared;
@@ -32,6 +33,9 @@ pub(crate) const AWAKE: u8 = 0;
 pub(crate) const PARKED: u8 = 1;
 /// It sleeps in its log, where only its bell wakes it (D406).
 pub(crate) const IN_RING: u8 = 2;
+/// It sleeps in its resident's poller (or in a ring watching that poller's
+/// descriptor without a bell), where its resident waker wakes it.
+pub(crate) const IN_POLL: u8 = 3;
 
 /// One partition, as other threads see it.
 pub(crate) struct PartShared<A: App> {
@@ -114,6 +118,16 @@ pub(crate) struct PartShared<A: App> {
     /// Live replica lifecycle controller for a replication group runtime. Set
     /// once on partition 0 at group start; unset on single-node runtimes.
     pub(crate) group_control: OnceLock<Arc<GroupControl<A>>>,
+    /// Hand-off slot for mounting or closing a partition resident.
+    pub(crate) resident: ResidentSlot,
+    /// Active resident's poller waker, invoked when waking a thread in
+    /// [`IN_POLL`].
+    pub(crate) resident_waker: Mutex<Option<Arc<dyn ResidentWaker>>>,
+    /// Reusable lent edge port owned by the runtime for this partition's
+    /// resident.
+    pub(crate) resident_port: Mutex<ResidentPortSlot<A>>,
+    /// Cross-thread hand-off and wake-up counts for this partition.
+    pub(crate) path_counts: AtomicPathCounts,
 }
 
 impl<A: App> PartShared<A> {
@@ -147,6 +161,10 @@ impl<A: App> PartShared<A> {
             latency: CachePadded::default(),
             no_replica: AtomicBool::new(false),
             group_control: OnceLock::new(),
+            resident: ResidentSlot::new(),
+            resident_waker: Mutex::new(None),
+            resident_port: Mutex::new(ResidentPortSlot::Unallocated),
+            path_counts: AtomicPathCounts::default(),
         }
     }
 
@@ -306,20 +324,44 @@ impl<A: App> PartShared<A> {
         shutting_down()
     }
 
+    /// Installs or clears the waker used to interrupt a mounted resident's
+    /// poller when this partition is in [`IN_POLL`].
+    pub(crate) fn set_resident_waker(&self, waker: Option<Arc<dyn ResidentWaker>>) {
+        *lock(&self.resident_waker) = waker;
+    }
+
+    /// Marks this partition's lent resident port as permanently lost when it
+    /// is dropped without being returned (for example on resident panic).
+    pub(crate) fn mark_resident_port_lost(&self) {
+        let mut slot = lock(&self.resident_port);
+        if matches!(*slot, ResidentPortSlot::Lent) {
+            *slot = ResidentPortSlot::Lost;
+        }
+    }
+
+    /// Drops any pooled resident port during runtime shutdown so no
+    /// `Arc<Shared<A>>` reference remains inside [`PartShared`].
+    pub(crate) fn clear_resident_port(&self) {
+        let mut slot = lock(&self.resident_port);
+        if matches!(*slot, ResidentPortSlot::Available(_)) {
+            *slot = ResidentPortSlot::Unallocated;
+        }
+    }
+
     /// Wakes the thread if it sleeps, for something just given to it.
     pub(crate) fn wake(&self) {
         // The partition sets `sleeping` and then looks at its queue; a
         // sender queues and then looks at `sleeping`. The fence makes sure
         // that at least one of the two sees the other.
         fence(Ordering::SeqCst);
-        self.wake_if_sleeping();
+        let _ = self.wake_if_sleeping();
     }
 
     /// [`wake`](Self::wake) for a caller that counts its wake-ups: calls
-    /// `found` first if the thread says that it sleeps where an unpark
-    /// wakes it, and returns whether it did. The thread says so before it
-    /// looks whether anything waits for it, so some that are found asleep
-    /// never slept. The waking itself is `wake`'s.
+    /// `found` first if the thread says that it sleeps where an unpark or
+    /// poller waker wakes it, and returns whether it did. The thread says so
+    /// before it looks whether anything waits for it, so some that are found
+    /// asleep never slept. The waking itself is `wake`'s.
     pub(crate) fn wake_noting(&self, found: impl FnOnce()) -> bool {
         fence(Ordering::SeqCst);
         self.wake_if_sleeping_noting(found)
@@ -329,23 +371,30 @@ impl<A: App> PartShared<A> {
     /// the `SeqCst` fence once after queueing a batch of messages (such as a
     /// peer reader finishing a single socket read).
     pub(crate) fn wake_if_sleeping_noting(&self, found: impl FnOnce()) -> bool {
-        let asleep = self.sleeping.load(Ordering::Relaxed) == PARKED;
+        let state = self.sleeping.load(Ordering::Relaxed);
+        let asleep = state == PARKED || state == IN_POLL;
         if asleep {
             found();
         }
-        self.wake_if_sleeping();
+        let _ = self.wake_if_sleeping();
         asleep
     }
 
-    /// Wakes the partition if it says it sleeps. Only for a sender that has
-    /// queued and then made the fence of [`wake`](Self::wake) itself, once
-    /// for everything it queued: an edge port, at the end of a turn.
-    pub(crate) fn wake_if_sleeping(&self) {
+    /// Wakes the partition if it says it sleeps, returning whether a wake-up
+    /// was actually issued. Only for a sender that has queued and then made
+    /// the fence of [`wake`](Self::wake) itself, once for everything it
+    /// queued: an edge port, at the end of a turn.
+    pub(crate) fn wake_if_sleeping(&self) -> bool {
         match self.sleeping.load(Ordering::Relaxed) {
             PARKED => {
                 if let Some(thread) = self.thread.get() {
+                    self.path_counts
+                        .partition_wakeups
+                        .fetch_add(1, Ordering::Relaxed);
                     thread.unpark();
+                    return true;
                 }
+                false
             }
             // The bell is rung once for each such sleep, by the sender that
             // takes the thread out of it; the others see it awake.
@@ -355,6 +404,9 @@ impl<A: App> PartShared<A> {
                     .compare_exchange(IN_RING, AWAKE, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok() =>
             {
+                self.path_counts
+                    .partition_wakeups
+                    .fetch_add(1, Ordering::Relaxed);
                 if let Some(bell) = self.bell.get() {
                     bell.ring();
                     self.sleeps.rung.fetch_add(1, Ordering::Relaxed);
@@ -362,8 +414,30 @@ impl<A: App> PartShared<A> {
                 if let Some(thread) = self.thread.get() {
                     thread.unpark();
                 }
+                true
             }
-            _ => {}
+            // The resident's waker is called once for each poller sleep, by
+            // the sender that takes the thread out of it; the others see it
+            // awake.
+            IN_POLL
+                if self
+                    .sleeping
+                    .compare_exchange(IN_POLL, AWAKE, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok() =>
+            {
+                self.path_counts
+                    .partition_wakeups
+                    .fetch_add(1, Ordering::Relaxed);
+                let waker = lock(&self.resident_waker).clone();
+                if let Some(waker) = waker {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()));
+                }
+                if let Some(thread) = self.thread.get() {
+                    thread.unpark();
+                }
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -577,6 +651,7 @@ pub(crate) struct SleepCounts {
     pub(crate) naps: AtomicU64,
     pub(crate) in_ring: AtomicU64,
     pub(crate) rung: AtomicU64,
+    pub(crate) in_poll: AtomicU64,
 }
 
 /// How often a partition's thread has slept so far, and how
@@ -595,6 +670,9 @@ pub struct Sleeps {
     pub in_ring: u64,
     /// The times a sender rang the bell.
     pub rung: u64,
+    /// Sleeps in a mounted resident's poller (`IN_POLL`), ended by a socket,
+    /// the resident's waker, a timer, or a helper thread's wake callback.
+    pub in_poll: u64,
 }
 
 impl SleepCounts {
@@ -604,6 +682,7 @@ impl SleepCounts {
             naps: self.naps.load(Ordering::Relaxed),
             in_ring: self.in_ring.load(Ordering::Relaxed),
             rung: self.rung.load(Ordering::Relaxed),
+            in_poll: self.in_poll.load(Ordering::Relaxed),
         }
     }
 }

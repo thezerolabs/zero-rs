@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -43,6 +43,9 @@ use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
+use crate::resident::{
+    PartitionWake, PathCounts, Resident, ResidentClose, ResidentHandle, ResidentPortSlot,
+};
 use crate::shared::{
     DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
 };
@@ -1608,6 +1611,14 @@ impl<A: App> Runtime<A> {
     /// A runtime has a fixed number of ports over its lifetime; a port that
     /// is dropped is not given out again.
     pub fn edge(&self, notify: impl Notify) -> Result<EdgePort<A>, RuntimeError> {
+        self.open_edge_slot(Box::new(notify), None)
+    }
+
+    fn open_edge_slot(
+        &self,
+        notify: Box<dyn Notify>,
+        resident_partition: Option<PartitionId>,
+    ) -> Result<EdgePort<A>, RuntimeError> {
         // The count stops at the number of places, so no number is given
         // out twice however many calls are refused.
         let places = self.shared.edges.len();
@@ -1621,16 +1632,25 @@ impl<A: App> Runtime<A> {
             .ok()
             .and_then(|id| Some((id, self.shared.edges.get(id as usize)?)))
         else {
-            return Err(RuntimeError::Config(format!(
-                "all {places} edge ports have been given out"
-            )));
+            let msg = if resident_partition.is_some() {
+                format!("all {places} edge ports have been given out (raise max_edges)")
+            } else {
+                format!("all {places} edge ports have been given out")
+            };
+            return Err(RuntimeError::Config(msg));
         };
         let cfg = &self.shared.cfg;
         let before = (cfg.prefault || cfg.huge_pages)
             .then(zr_io::mem::private_regions)
             .and_then(Result::ok);
-        let (port, me) = EdgePort::new(id, self.shared.clone(), Box::new(notify));
+        let (mut port, me) = match resident_partition {
+            Some(partition) => {
+                EdgePort::new_for_resident(id, partition, self.shared.clone(), notify)
+            }
+            None => EdgePort::new(id, self.shared.clone(), notify),
+        };
         if place.set(me).is_err() {
+            port.cancel_resident_init();
             return Err(RuntimeError::Config(format!(
                 "edge port {id} has been given out already"
             )));
@@ -1650,6 +1670,218 @@ impl<A: App> Runtime<A> {
             }
         }
         Ok(port)
+    }
+
+    /// How many fresh edge port slots remain in `max_edges` before resident
+    /// port reuse.
+    pub fn edge_ports_remaining(&self) -> usize {
+        self.shared
+            .edges
+            .len()
+            .saturating_sub(self.shared.next_edge.load(Ordering::Acquire) as usize)
+    }
+
+    /// Returns a small cloneable handle that wakes `partition`'s thread (for
+    /// example after an edge places an attached connection into its dock).
+    pub fn partition_wake(&self, partition: PartitionId) -> Result<PartitionWake, RuntimeError> {
+        if self.shared.parts.get(partition as usize).is_none() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} does not exist"
+            )));
+        }
+        let weak: Weak<Shared<A>> = Arc::downgrade(&self.shared);
+        Ok(PartitionWake::new(
+            partition,
+            Arc::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.parts[partition as usize].wake();
+                }
+            }),
+        ))
+    }
+
+    /// Lends `partition`'s reusable resident [`EdgePort`], allocating it once
+    /// from `max_edges` on first use and handing back the same port on later
+    /// lendings after clean return via [`Runtime::return_resident_port`].
+    ///
+    /// A resident port dropped without being returned (for example after a
+    /// resident panic) is permanently lost for the runtime's life. Refused on
+    /// replication group runtimes until group resident support is wired.
+    pub fn lend_resident_port(&self, partition: PartitionId) -> Result<EdgePort<A>, RuntimeError> {
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Config(
+                "cannot lend a resident port while the runtime is shutting down".to_string(),
+            ));
+        }
+        if self.links.is_some() {
+            return Err(RuntimeError::Config(
+                "replication group runtimes do not lend resident ports".to_string(),
+            ));
+        }
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} does not exist"
+            )));
+        };
+        if part.stopped.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} has stopped"
+            )));
+        }
+        let mut slot = part
+            .resident_port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match std::mem::replace(&mut *slot, ResidentPortSlot::Lost) {
+            ResidentPortSlot::Available(mut port) => {
+                *slot = ResidentPortSlot::Lent;
+                drop(slot);
+                port.resume_from_pool();
+                return Ok(*port);
+            }
+            ResidentPortSlot::Lent => {
+                *slot = ResidentPortSlot::Lent;
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}'s resident port is already lent"
+                )));
+            }
+            ResidentPortSlot::Allocating => {
+                *slot = ResidentPortSlot::Allocating;
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}'s resident port is already being allocated"
+                )));
+            }
+            ResidentPortSlot::Lost => {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}'s resident port was lost and cannot be lent again"
+                )));
+            }
+            ResidentPortSlot::Unallocated => {
+                *slot = ResidentPortSlot::Allocating;
+                drop(slot);
+            }
+        }
+        // Allocate and register the edge slot outside `part.resident_port` so
+        // no queue allocation, prefaulting, or failure drop ever runs while
+        // holding the mutex.
+        struct AllocGuard<'a, A: App> {
+            part: &'a PartShared<A>,
+            armed: bool,
+        }
+        impl<A: App> Drop for AllocGuard<'_, A> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut slot = self
+                        .part
+                        .resident_port
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if matches!(*slot, ResidentPortSlot::Allocating) {
+                        *slot = ResidentPortSlot::Unallocated;
+                    }
+                }
+            }
+        }
+        let mut guard = AllocGuard { part, armed: true };
+        let weak: Weak<Shared<A>> = Arc::downgrade(&self.shared);
+        let notify: Box<dyn Notify> = Box::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.parts[partition as usize].wake();
+            }
+        });
+        let port = self.open_edge_slot(notify, Some(partition))?;
+        let mut slot = part
+            .resident_port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = ResidentPortSlot::Lent;
+        guard.armed = false;
+        drop(slot);
+        Ok(port)
+    }
+
+    /// Cleanly returns a lent resident [`EdgePort`] so a subsequent resident on
+    /// the same runtime reuses the same port id without consuming another slot
+    /// from `max_edges`.
+    pub fn return_resident_port(&self, mut port: EdgePort<A>) -> Result<(), RuntimeError> {
+        if !port.same_runtime(&self.shared) {
+            return Err(RuntimeError::Config(
+                "resident port does not belong to this runtime".to_string(),
+            ));
+        }
+        let Some(partition) = port.resident_partition() else {
+            return Err(RuntimeError::Config(
+                "ordinary edge ports cannot be returned as resident ports".to_string(),
+            ));
+        };
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            drop(port);
+            return Ok(());
+        }
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} does not exist"
+            )));
+        };
+        let mut slot = part
+            .resident_port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(*slot, ResidentPortSlot::Lent) {
+            drop(slot);
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}'s resident port is not currently lent"
+            )));
+        }
+        port.prepare_for_pool();
+        *slot = ResidentPortSlot::Available(Box::new(port));
+        Ok(())
+    }
+
+    /// Attaches `resident` to `partition`'s thread on a single-node runtime
+    /// and wakes that thread so it mounts the resident promptly.
+    pub fn attach_resident(
+        &self,
+        partition: PartitionId,
+        resident: Box<dyn Resident>,
+    ) -> Result<ResidentHandle, RuntimeError> {
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Config(
+                "cannot attach a resident while the runtime is shutting down".to_string(),
+            ));
+        }
+        if self.links.is_some() {
+            return Err(RuntimeError::Config(
+                "replication group runtimes do not support residents".to_string(),
+            ));
+        }
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} does not exist"
+            )));
+        };
+        if part.stopped.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} has stopped"
+            )));
+        }
+        let done = part
+            .resident
+            .attach(resident)
+            .map_err(|why| RuntimeError::Config(format!("partition {partition}: {why}")))?;
+        part.wake();
+        let wake = self.partition_wake(partition)?;
+        let weak: Weak<Shared<A>> = Arc::downgrade(&self.shared);
+        let done_for_close = done.clone();
+        let request_close: Arc<dyn Fn(ResidentClose) + Send + Sync> = Arc::new(move |how| {
+            if let Some(shared) = weak.upgrade() {
+                let part = &shared.parts[partition as usize];
+                if part.resident.request_close(&done_for_close, how) {
+                    part.wake();
+                }
+            }
+        });
+        Ok(ResidentHandle::new(partition, done, wake, request_close))
     }
 
     /// The settings the runtime was started with.
@@ -1861,6 +2093,11 @@ impl<A: App> Runtime<A> {
         let mut left = Vec::new();
         for handle in self.partitions.drain(..) {
             left.extend(join_by(handle, partitions_by));
+        }
+        // Drop any pooled resident ports so no `Arc<Shared<A>>` remains inside
+        // `PartShared` after shutdown.
+        for part in &self.shared.parts {
+            part.clear_resident_port();
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);
         for handle in &self.workers {
@@ -3114,6 +3351,15 @@ impl<A: App> Handle<A> {
             .parts
             .get(partition as usize)
             .map_or_else(Sleeps::default, |part| part.sleeps.snapshot())
+    }
+
+    /// Cross-thread hand-off and wake-up counts recorded for `partition`.
+    #[doc(hidden)]
+    pub fn path_counts(&self, partition: PartitionId) -> PathCounts {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map_or_else(PathCounts::default, |part| part.path_counts.snapshot())
     }
 
     /// The counters of one partition's engine, from

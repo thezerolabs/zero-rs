@@ -169,6 +169,7 @@ mod partition;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod rdma;
 mod request;
+mod resident;
 mod runtime;
 mod scrub;
 mod shared;
@@ -201,6 +202,10 @@ pub use links::message_class_for_tag;
 pub use links::{
     Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
     LinkStream, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll, TcpLinks, Unanswered,
+};
+pub use resident::{
+    IDLE_POLL_EVERY, PartitionWake, PathCounts, PollMode, Resident, ResidentClose, ResidentExit,
+    ResidentHandle, ResidentWaker,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
 pub use shared::{DroppedMessage, ReleaseHold, Sleeps};

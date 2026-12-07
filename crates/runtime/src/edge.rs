@@ -223,6 +223,7 @@ use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, EmbeddedBlobs, LoadTo, StoreTo, too_large};
 use crate::request::{CommandMeta, QueryMeta, Request, Token};
+use crate::resident::{AtomicPathCounts, PathCounts};
 use crate::shared::Shared;
 
 /// Wakes an edge that is asleep in its poller. Called from other threads.
@@ -318,21 +319,51 @@ pub(crate) struct EdgeShared<A: App> {
     /// against `item_limit` protects the half of the queue reserved for
     /// answers (together with the per-producer overshoot slack).
     item_limit: usize,
+    /// When this port is lent to a partition resident, the partition whose
+    /// thread owns this port (`None` for an ordinary edge port).
+    resident_partition: Option<PartitionId>,
+    /// Cross-thread hand-off and wake-up counts for this port.
+    path_counts: AtomicPathCounts,
 }
 
 impl<A: App> EdgeShared<A> {
-    /// Queues an answer with no release metadata.
+    /// Queues an answer with no release metadata, counted as a cross-thread
+    /// hand-off.
     pub(crate) fn answer(&self, event: EdgeEvent<A>) {
         self.answer_released(event, None);
     }
 
-    /// Queues an answer with optional release metadata. There is always room;
-    /// if there is not, something is wrong with the accounting, and the answer
-    /// goes to the side list rather than being lost.
+    /// Queues an answer with optional release metadata, counted as a
+    /// cross-thread hand-off. There is always room; if there is not, something
+    /// is wrong with the accounting, and the answer goes to the side list
+    /// rather than being lost.
     pub(crate) fn answer_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
+        let _ = self.answer_released_from(None, event, released);
+    }
+
+    /// Queues an answer from partition `from` (or `None` for another thread
+    /// such as a blob worker), counting an answer hand-off only when `from`
+    /// differs from this port's resident owner. Returns whether a cross-thread
+    /// hand-off was counted.
+    pub(crate) fn answer_released_from(
+        &self,
+        from: Option<PartitionId>,
+        event: EdgeEvent<A>,
+        released: Option<EdgeRelease>,
+    ) -> bool {
+        let cross_thread = match (self.resident_partition, from) {
+            (Some(owner), Some(sender)) => owner != sender,
+            _ => true,
+        };
+        if cross_thread {
+            self.path_counts
+                .answer_handoffs
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if let Err(item) = self.tx.push((event, released)) {
             self.spill_queued(item);
         }
+        cross_thread
     }
 
     /// Queues a notice that a subscription is over, with release metadata.
@@ -416,13 +447,24 @@ impl<A: App> EdgeShared<A> {
 
     /// Wakes the edge if it is asleep. Call after queueing.
     pub(crate) fn wake(&self) {
+        let _ = self.wake_counted();
+    }
+
+    /// Wakes the edge if it is asleep, returning whether [`Notify::notify`]
+    /// was actually called.
+    pub(crate) fn wake_counted(&self) -> bool {
         // The edge sets `sleeping` and then looks at the queue; this side
         // queues and then looks at `sleeping`. The fence makes sure that at
         // least one of the two sees the other.
         fence(Ordering::SeqCst);
         if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::SeqCst) {
+            self.path_counts
+                .edge_wakeups
+                .fetch_add(1, Ordering::Relaxed);
             self.notify.notify();
+            return true;
         }
+        false
     }
 }
 
@@ -532,6 +574,13 @@ pub struct EdgePort<A: App> {
     /// What `prefetch` names for a command, for the hints sent ahead of it
     /// to a partition whose application has tables.
     hints: ReadSet,
+    /// When this port is lent to a partition resident, the partition whose
+    /// thread owns this port (`None` for an ordinary edge port).
+    resident_partition: Option<PartitionId>,
+    /// Whether this resident port is currently parked inside the runtime's
+    /// reusable pool (so dropping it during runtime shutdown does not
+    /// double-decrement live port counts or mark it lost).
+    in_pool: bool,
 }
 
 impl<A: App> EdgePort<A> {
@@ -539,6 +588,24 @@ impl<A: App> EdgePort<A> {
         id: u32,
         shared: Arc<Shared<A>>,
         notify: Box<dyn Notify>,
+    ) -> (EdgePort<A>, Arc<EdgeShared<A>>) {
+        EdgePort::new_inner(id, shared, notify, None)
+    }
+
+    pub(crate) fn new_for_resident(
+        id: u32,
+        partition: PartitionId,
+        shared: Arc<Shared<A>>,
+        notify: Box<dyn Notify>,
+    ) -> (EdgePort<A>, Arc<EdgeShared<A>>) {
+        EdgePort::new_inner(id, shared, notify, Some(partition))
+    }
+
+    fn new_inner(
+        id: u32,
+        shared: Arc<Shared<A>>,
+        notify: Box<dyn Notify>,
+        resident_partition: Option<PartitionId>,
     ) -> (EdgePort<A>, Arc<EdgeShared<A>>) {
         // The embedding program is held to a share while a port is alive.
         shared.port_made();
@@ -558,6 +625,8 @@ impl<A: App> EdgePort<A> {
             closed: AtomicBool::new(false),
             notify,
             item_limit: (capacity - limit).saturating_sub(slack).max(1),
+            resident_partition,
+            path_counts: AtomicPathCounts::default(),
         });
         let places = Places::new(
             parts,
@@ -589,6 +658,8 @@ impl<A: App> EdgePort<A> {
                 in_touched: vec![false; parts].into_boxed_slice(),
                 places,
                 hints: ReadSet::new(),
+                resident_partition,
+                in_pool: false,
             },
             me,
         )
@@ -597,6 +668,40 @@ impl<A: App> EdgePort<A> {
     /// This port's number.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// If this port was lent to a partition resident, the partition whose
+    /// thread owns it; `None` for an ordinary edge port.
+    pub fn resident_partition(&self) -> Option<PartitionId> {
+        self.resident_partition
+    }
+
+    /// Cross-thread hand-off and wake-up counts observed through this port.
+    #[doc(hidden)]
+    pub fn path_counts(&self) -> PathCounts {
+        self.me.path_counts.snapshot()
+    }
+
+    pub(crate) fn same_runtime(&self, shared: &Arc<Shared<A>>) -> bool {
+        Arc::ptr_eq(&self.shared, shared)
+    }
+
+    pub(crate) fn prepare_for_pool(&mut self) {
+        self.flush();
+        self.awake();
+        self.in_pool = true;
+        self.shared.port_gone();
+    }
+
+    pub(crate) fn resume_from_pool(&mut self) {
+        self.in_pool = false;
+        self.shared.port_made();
+    }
+
+    /// Disarms resident-port loss tracking when port registration fails before
+    /// the port is ever handed to a caller.
+    pub(crate) fn cancel_resident_init(&mut self) {
+        self.resident_partition = None;
     }
 
     /// The application, for decoding requests and encoding outcomes on the
@@ -755,6 +860,7 @@ impl<A: App> EdgePort<A> {
     ) -> Result<(), Refusal> {
         match self.shared.enqueue(partition, request) {
             Ok(()) => {
+                self.count_request_handoff(partition);
                 self.outstanding += 1;
                 if let Some(tenant) = waiting {
                     self.places.sent(id, false, tenant);
@@ -766,6 +872,19 @@ impl<A: App> EdgePort<A> {
                 self.places.unused(partition, slot);
                 Err(refusal)
             }
+        }
+    }
+
+    fn count_request_handoff(&self, partition: PartitionId) {
+        if self.resident_partition != Some(partition) {
+            self.me
+                .path_counts
+                .request_handoffs
+                .fetch_add(1, Ordering::Relaxed);
+            self.shared.parts[partition as usize]
+                .path_counts
+                .request_handoffs
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -807,7 +926,12 @@ impl<A: App> EdgePort<A> {
         fence(Ordering::SeqCst);
         for partition in self.touched.drain(..) {
             self.in_touched[partition as usize] = false;
-            self.shared.parts[partition as usize].wake_if_sleeping();
+            if self.shared.parts[partition as usize].wake_if_sleeping() {
+                self.me
+                    .path_counts
+                    .partition_wakeups
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1223,6 +1347,7 @@ impl<A: App> EdgePort<A> {
             {
                 match self.shared.enqueue(partition, request) {
                     Ok(()) => {
+                        self.count_request_handoff(partition);
                         self.queued(partition, slot);
                         return Ok(true);
                     }
@@ -1287,6 +1412,7 @@ impl<A: App> EdgePort<A> {
             }
             match self.shared.enqueue(partition, request) {
                 Ok(()) => {
+                    self.count_request_handoff(partition);
                     self.queued(partition, slot);
                     self.unhold(partition, slot);
                 }
@@ -1606,10 +1732,17 @@ impl<A: App> EdgePort<A> {
 
 impl<A: App> Drop for EdgePort<A> {
     fn drop(&mut self) {
+        if self.in_pool {
+            self.me.closed.store(true, Ordering::SeqCst);
+            return;
+        }
         // What was sent last is carried out, though nobody takes the answer.
         self.flush();
         self.me.closed.store(true, Ordering::SeqCst);
         self.shared.port_gone();
+        if let Some(partition) = self.resident_partition {
+            self.shared.parts[partition as usize].mark_resident_port_lost();
+        }
     }
 }
 
