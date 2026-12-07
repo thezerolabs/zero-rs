@@ -1099,3 +1099,278 @@ fn the_wrapped_application_can_be_taken_back() {
     let inner: Ledger = app.into_inner();
     assert!(!inner.snapshots);
 }
+
+#[test]
+fn sealed_snapshot_refuses_wrong_partition_and_wrong_position_while_v1_still_opens() {
+    for algorithm in ALGORITHMS {
+        let app = sealed(algorithm);
+        let st = state();
+        let bytes = snapshot_bytes(&app, &st);
+
+        // Exact context restores cleanly.
+        assert_eq!(app.restore(&bytes, sctx()).unwrap(), st);
+
+        // Copying to another partition fails AEAD authentication.
+        let other_part = SnapshotCtx::new(
+            4,
+            Position {
+                partition: 4,
+                lsn: Lsn(9),
+            },
+        );
+        assert_eq!(
+            app.open_snapshot_with_context(other_part, &bytes),
+            Err(OpenV2Error::Authentication)
+        );
+        assert!(app.restore(&bytes, other_part).is_err());
+
+        // Copying to another position on the same partition fails AEAD authentication.
+        for wrong_lsn in [Lsn(0), Lsn(8), Lsn(10), Lsn(999)] {
+            let other_pos = SnapshotCtx::new(
+                3,
+                Position {
+                    partition: 3,
+                    lsn: wrong_lsn,
+                },
+            );
+            assert_eq!(
+                app.open_snapshot_with_context(other_pos, &bytes),
+                Err(OpenV2Error::Authentication),
+                "{algorithm:?} lsn={wrong_lsn:?}"
+            );
+            assert!(app.restore(&bytes, other_pos).is_err());
+        }
+
+        // Inconsistent SnapshotCtx (partition != position.partition) is refused before cipher.
+        let mismatched = SnapshotCtx::new(
+            3,
+            Position {
+                partition: 4,
+                lsn: Lsn(9),
+            },
+        );
+        assert!(matches!(
+            app.open_snapshot_with_context(mismatched, &bytes),
+            Err(OpenV2Error::Context(_))
+        ));
+        assert!(app.restore(&bytes, mismatched).is_err());
+
+        // Legacy version-1 snapshot remains readable at any position on its partition.
+        let mut plain = Vec::new();
+        assert!(app.inner().snapshot(&st, sctx(), &mut plain));
+        let mut v1 = Vec::new();
+        app.seal(Kind::Snapshot, &plain, &mut v1).unwrap();
+        assert_eq!(app.restore(&v1, sctx()).unwrap(), st);
+        assert_eq!(
+            app.restore(
+                &v1,
+                SnapshotCtx::new(
+                    3,
+                    Position {
+                        partition: 3,
+                        lsn: Lsn(42),
+                    },
+                ),
+            )
+            .unwrap(),
+            st
+        );
+    }
+}
+
+#[test]
+fn sealed_fact_and_reply_refuse_wrong_partition_key_and_position_while_v1_still_opens() {
+    for algorithm in ALGORITHMS {
+        let app = sealed(algorithm);
+        let fact = deposit(42, b"bound payload");
+        let reply = Reply { balance: 42 };
+        let fact_v2 = fact_bytes(&app, &fact);
+        let reply_v2 = reply_bytes(&app, &reply);
+
+        // Exact context succeeds.
+        assert_eq!(
+            app.decode_fact(&fact_v2, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact.clone())
+        );
+        assert_eq!(
+            app.decode_reply(&reply_v2, &fctx()).unwrap(),
+            DecodeOutcome::Value(reply.clone())
+        );
+
+        let wrong_contexts = [
+            // Another partition.
+            CodecCtx::new(
+                4,
+                b"account-1",
+                Position {
+                    partition: 4,
+                    lsn: Lsn(9),
+                },
+            ),
+            // Another routing key.
+            CodecCtx::new(
+                3,
+                b"account-2",
+                Position {
+                    partition: 3,
+                    lsn: Lsn(9),
+                },
+            ),
+            // Empty routing key.
+            CodecCtx::new(
+                3,
+                b"",
+                Position {
+                    partition: 3,
+                    lsn: Lsn(9),
+                },
+            ),
+            // Earlier LSN.
+            CodecCtx::new(
+                3,
+                b"account-1",
+                Position {
+                    partition: 3,
+                    lsn: Lsn(8),
+                },
+            ),
+            // Later LSN.
+            CodecCtx::new(
+                3,
+                b"account-1",
+                Position {
+                    partition: 3,
+                    lsn: Lsn(10),
+                },
+            ),
+        ];
+        for wrong in wrong_contexts {
+            assert_eq!(
+                app.open_fact_with_context(wrong, &fact_v2),
+                Err(OpenV2Error::Authentication)
+            );
+            assert_eq!(
+                app.open_reply_with_context(wrong, &reply_v2),
+                Err(OpenV2Error::Authentication)
+            );
+            assert!(app.decode_fact(&fact_v2, &wrong).is_err());
+            assert!(app.decode_reply(&reply_v2, &wrong).is_err());
+        }
+
+        // Inconsistent CodecCtx (partition != position.partition) is refused before cipher.
+        let mismatched = CodecCtx::new(
+            3,
+            b"account-1",
+            Position {
+                partition: 4,
+                lsn: Lsn(9),
+            },
+        );
+        assert!(matches!(
+            app.open_fact_with_context(mismatched, &fact_v2),
+            Err(OpenV2Error::Context(_))
+        ));
+        assert!(app.decode_fact(&fact_v2, &mismatched).is_err());
+        assert!(app.decode_reply(&reply_v2, &mismatched).is_err());
+
+        // Legacy version-1 fact and reply remain readable at any valid context.
+        let mut plain_fact = Vec::new();
+        app.inner().encode_fact(&fact, &fctx(), &mut plain_fact);
+        let mut v1_fact = Vec::new();
+        app.seal(Kind::Fact, &plain_fact, &mut v1_fact).unwrap();
+
+        let mut plain_reply = Vec::new();
+        app.inner().encode_reply(&reply, &fctx(), &mut plain_reply);
+        let mut v1_reply = Vec::new();
+        app.seal(Kind::Reply, &plain_reply, &mut v1_reply).unwrap();
+
+        for any_valid in [
+            fctx(),
+            wrong_contexts[0],
+            wrong_contexts[1],
+            wrong_contexts[4],
+        ] {
+            assert_eq!(
+                app.decode_fact(&v1_fact, &any_valid).unwrap(),
+                DecodeOutcome::Value(fact.clone())
+            );
+            assert_eq!(
+                app.decode_reply(&v1_reply, &any_valid).unwrap(),
+                DecodeOutcome::Value(reply.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn erased_key_propagates_through_sealed_app_and_rejects_invalid_positions() {
+    let mut keys = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_A).unwrap();
+    let writer = Sealed::new(Ledger::new(), keys.clone(), SEED);
+    let at_5 = CodecCtx::new(
+        3,
+        b"acct/1",
+        Position {
+            partition: 3,
+            lsn: Lsn(5),
+        },
+    );
+    let snap_5 = SnapshotCtx::new(
+        3,
+        Position {
+            partition: 3,
+            lsn: Lsn(5),
+        },
+    );
+    let mut fact_bytes = Vec::new();
+    writer.encode_fact(&deposit(7, b"secret"), &at_5, &mut fact_bytes);
+    let mut reply_bytes = Vec::new();
+    writer.encode_reply(&Reply { balance: 7 }, &at_5, &mut reply_bytes);
+    let mut snap_bytes = Vec::new();
+    assert!(writer.snapshot(&state(), snap_5, &mut snap_bytes));
+
+    // Rotate to key 2 and tombstone key 1 at q = (3, 10).
+    let q = Position {
+        partition: 3,
+        lsn: Lsn(10),
+    };
+    keys.rotate(2, Algorithm::ChaCha20Poly1305, &KEY_B).unwrap();
+    keys.tombstone(1, q).unwrap();
+    let reader = Sealed::new(Ledger::new(), keys, [9; NONCE_LEN]);
+
+    // p < q on same partition -> DecodeOutcome::Erased { by: q }.
+    assert_eq!(
+        reader.decode_fact(&fact_bytes, &at_5),
+        Ok(DecodeOutcome::Erased { by: q })
+    );
+    assert_eq!(
+        reader.decode_reply(&reply_bytes, &at_5),
+        Ok(DecodeOutcome::Erased { by: q })
+    );
+
+    // p == q, p > q, and another partition -> Err(CodecError) (InvalidErasure).
+    for invalid in [
+        CodecCtx::new(3, b"acct/1", q),
+        CodecCtx::new(
+            3,
+            b"acct/1",
+            Position {
+                partition: 3,
+                lsn: Lsn(11),
+            },
+        ),
+        CodecCtx::new(
+            4,
+            b"acct/1",
+            Position {
+                partition: 4,
+                lsn: Lsn(5),
+            },
+        ),
+    ] {
+        assert!(reader.decode_fact(&fact_bytes, &invalid).is_err());
+        assert!(reader.decode_reply(&reply_bytes, &invalid).is_err());
+    }
+
+    // Snapshots are never erased in place: restore fails even for p < q.
+    assert!(reader.restore(&snap_bytes, snap_5).is_err());
+}

@@ -2126,3 +2126,213 @@ fn rotted_disk_view_goes_out_of_service_alone_in_world() {
     );
     assert_eq!(world.stats().follower_errors, errors_before);
 }
+
+#[test]
+fn sim_view_follower_and_replay_supply_exact_codec_context() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use zr_core::{ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, SnapshotCtx};
+
+    #[derive(Clone, Default)]
+    struct CheckedLedger {
+        fact_decodes: Arc<AtomicU64>,
+        reply_decodes: Arc<AtomicU64>,
+        snapshots: Arc<AtomicU64>,
+        restores: Arc<AtomicU64>,
+    }
+
+    impl App for CheckedLedger {
+        type Command = Command;
+        type Query = Query;
+        type Fact = Fact;
+        type Reply = Balance;
+        type Answer = Answer;
+        type Rejection = Rejection;
+        type State = zr_testkit::ledger::State;
+
+        fn init(&self, partition: PartitionId) -> Self::State {
+            Ledger.init(partition)
+        }
+
+        fn decide(
+            &self,
+            state: &Self::State,
+            command: &Self::Command,
+            ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            Ledger.decide(state, command, ctx, facts)
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+            Ledger.apply(state, fact, ctx);
+        }
+
+        fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Answer {
+            Ledger.query(state, query, ctx)
+        }
+
+        fn encode_fact(&self, fact: &Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            assert_eq!(ctx.partition, ctx.position.partition);
+            out.extend_from_slice(&ctx.partition.to_le_bytes());
+            out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
+            out.extend_from_slice(&(ctx.key.len() as u32).to_le_bytes());
+            out.extend_from_slice(ctx.key);
+            Ledger.encode_fact(fact, ctx, out);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Fact>, CodecError> {
+            if bytes.len() < 16 {
+                return Err(CodecError::new("short context header"));
+            }
+            let part = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let lsn = Lsn(u64::from_le_bytes(bytes[4..12].try_into().unwrap()));
+            let klen = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let key = bytes
+                .get(16..16 + klen)
+                .ok_or_else(|| CodecError::new("short key"))?;
+            if ctx.partition != part
+                || ctx.position
+                    != (Position {
+                        partition: part,
+                        lsn,
+                    })
+                || ctx.key != key
+            {
+                return Err(CodecError::new(format!(
+                    "fact context mismatch: got ({}, {:?}, {:?}) expected ({part}, {lsn:?}, {key:?})",
+                    ctx.partition, ctx.position, ctx.key
+                )));
+            }
+            self.fact_decodes.fetch_add(1, Ordering::Relaxed);
+            Ledger.decode_fact(&bytes[16 + klen..], ctx)
+        }
+
+        fn encode_reply(&self, reply: &Balance, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            assert_eq!(ctx.partition, ctx.position.partition);
+            out.extend_from_slice(&ctx.partition.to_le_bytes());
+            out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
+            out.extend_from_slice(&(ctx.key.len() as u32).to_le_bytes());
+            out.extend_from_slice(ctx.key);
+            Ledger.encode_reply(reply, ctx, out);
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Balance>, CodecError> {
+            if bytes.len() < 16 {
+                return Err(CodecError::new("short reply context header"));
+            }
+            let part = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let lsn = Lsn(u64::from_le_bytes(bytes[4..12].try_into().unwrap()));
+            let klen = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let key = bytes
+                .get(16..16 + klen)
+                .ok_or_else(|| CodecError::new("short reply key"))?;
+            if ctx.partition != part
+                || ctx.position
+                    != (Position {
+                        partition: part,
+                        lsn,
+                    })
+                || ctx.key != key
+            {
+                return Err(CodecError::new("reply context mismatch"));
+            }
+            self.reply_decodes.fetch_add(1, Ordering::Relaxed);
+            Ledger.decode_reply(&bytes[16 + klen..], ctx)
+        }
+
+        fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            assert_eq!(ctx.partition, ctx.position.partition);
+            out.extend_from_slice(&ctx.partition.to_le_bytes());
+            out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+            Ledger.snapshot(state, ctx, out)
+        }
+
+        fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+            if bytes.len() < 12 {
+                return Err(CodecError::new("short snapshot context header"));
+            }
+            let part = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            let lsn = Lsn(u64::from_le_bytes(bytes[4..12].try_into().unwrap()));
+            if ctx.partition != part
+                || ctx.position
+                    != (Position {
+                        partition: part,
+                        lsn,
+                    })
+            {
+                return Err(CodecError::new("snapshot context mismatch"));
+            }
+            self.restores.fetch_add(1, Ordering::Relaxed);
+            Ledger.restore(&bytes[12..], ctx)
+        }
+    }
+
+    struct CheckedAccounts;
+
+    impl Projection<CheckedLedger> for CheckedAccounts {
+        fn name(&self) -> &str {
+            "checked-accounts"
+        }
+
+        fn project(
+            &mut self,
+            lsn: Lsn,
+            at: Timestamp,
+            key: &[u8],
+            fact: &Fact,
+            out: &mut ViewBatch,
+        ) {
+            Accounts.project(lsn, at, key, fact, out);
+        }
+    }
+
+    let app = CheckedLedger::default();
+    let cfg = SimConfig {
+        seed: 77_001,
+        faults: Faults::default(),
+        snapshot_every: 3,
+        ..SimConfig::default()
+    };
+    let followers = Followers::new().view(|| Box::new(CheckedAccounts), honest);
+    let mut world = World::with_followers(app.clone(), cfg, followers).expect("world starts");
+
+    for i in 1..=6u64 {
+        let key = if i % 2 == 0 {
+            &b"bob"[..]
+        } else {
+            &b"alice"[..]
+        };
+        world.command(key, Some(IdemKey(u128::from(i))), Command::Deposit(i * 10));
+        let _ = world.settle();
+    }
+    // Repeat an idempotent command to exercise Engine::decode_reply.
+    world.command(b"alice", Some(IdemKey(1)), Command::Deposit(10));
+    let _ = world.settle();
+
+    // check() runs simulator view replay (crates/sim/src/follow.rs) against the log.
+    let before = world.check().expect("check before restart");
+    assert_eq!(before.views, 1);
+    assert!(world.violations().is_empty(), "{:?}", world.violations());
+
+    // Restart exercises snapshot restore + tail replay.
+    world.restart().expect("restart succeeds");
+    world.command(b"carol", Some(IdemKey(99)), Command::Deposit(5));
+    let _ = world.settle();
+    let after = world.check().expect("check after restart");
+    assert_eq!(after.views, 1);
+    assert!(world.violations().is_empty(), "{:?}", world.violations());
+
+    assert!(app.fact_decodes.load(Ordering::Relaxed) >= 7);
+    assert!(app.reply_decodes.load(Ordering::Relaxed) >= 1);
+    assert!(app.snapshots.load(Ordering::Relaxed) >= 1);
+    assert!(app.restores.load(Ordering::Relaxed) >= 1);
+}

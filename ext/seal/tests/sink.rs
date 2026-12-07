@@ -248,3 +248,93 @@ fn opening_sink_forwards_lifecycle_events() {
     sink.event(&event).unwrap();
     assert_eq!(sink.inner().events, vec![event]);
 }
+
+#[test]
+fn opening_sink_refuses_tampered_context_and_opens_mixed_v1_and_v2_facts() {
+    use zero_rs_seal::Kind;
+
+    let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_A).unwrap();
+    let app = Sealed::new(Ledger::new(), keys.clone(), SEED);
+    let sealed = encoded(&app);
+    let plain = encoded(&Ledger::new());
+
+    // Tampered partition refuses the batch and exports nothing.
+    let wrong_partition = [Committed::new(
+        4,
+        Lsn(10),
+        Timestamp(1_000),
+        b"account-9",
+        sealed[0].iter().map(Vec::as_slice).collect(),
+    )];
+    let mut sink = OpeningSink::new(Recording::default(), keys.clone());
+    assert!(sink.deliver(&wrong_partition).is_err());
+    assert!(sink.inner().records.is_empty());
+
+    // Tampered LSN refuses the batch and exports nothing.
+    let wrong_lsn = [Committed::new(
+        3,
+        Lsn(11),
+        Timestamp(1_000),
+        b"account-9",
+        sealed[0].iter().map(Vec::as_slice).collect(),
+    )];
+    let mut sink = OpeningSink::new(Recording::default(), keys.clone());
+    assert!(sink.deliver(&wrong_lsn).is_err());
+    assert!(sink.inner().records.is_empty());
+
+    // Tampered routing key refuses the batch and exports nothing.
+    let wrong_key = [Committed::new(
+        3,
+        Lsn(10),
+        Timestamp(1_000),
+        b"account-8",
+        sealed[0].iter().map(Vec::as_slice).collect(),
+    )];
+    let mut sink = OpeningSink::new(Recording::default(), keys.clone());
+    assert!(sink.deliver(&wrong_key).is_err());
+    assert!(sink.inner().records.is_empty());
+
+    // Mixed batch: a legacy version-1 sealed fact followed by a version-2 fact both open.
+    let mut v1_fact = Vec::new();
+    app.seal(Kind::Fact, &plain[0][0], &mut v1_fact).unwrap();
+    let mixed = [
+        Committed::new(
+            3,
+            Lsn(10),
+            Timestamp(1_000),
+            b"account-9",
+            vec![v1_fact.as_slice()],
+        ),
+        Committed::new(
+            3,
+            Lsn(11),
+            Timestamp(1_001),
+            b"account-9",
+            sealed[1].iter().map(Vec::as_slice).collect(),
+        ),
+    ];
+    let mut sink = OpeningSink::new(Recording::default(), keys.clone());
+    sink.deliver(&mixed).unwrap();
+    assert_eq!(sink.inner().records.len(), 2);
+    assert_eq!(sink.inner().records[0].4, plain[0]);
+    assert_eq!(sink.inner().records[1].4, plain[1]);
+
+    // Tombstoned key at q > p is refused cleanly with the erasure position.
+    let mut tombstoned = keys;
+    tombstoned
+        .rotate(2, Algorithm::ChaCha20Poly1305, &KEY_B)
+        .unwrap();
+    tombstoned
+        .tombstone(
+            1,
+            Position {
+                partition: 3,
+                lsn: Lsn(20),
+            },
+        )
+        .unwrap();
+    let mut sink = OpeningSink::new(Recording::default(), tombstoned);
+    let err = sink.deliver(&batch(&sealed)).unwrap_err();
+    assert!(err.0.contains("erased at partition 3 lsn 20"), "{err}");
+    assert!(sink.inner().records.is_empty());
+}

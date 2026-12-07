@@ -398,6 +398,7 @@ fn defaults_of_the_wrapped_application_stay_defaults() {
     );
     assert!(!app.snapshot(&9, sctx, &mut out));
     assert_eq!(out, b"kept");
+    assert_eq!(app.erases(&5), None);
 
     // A snapshot that opens is handed to the application, which has no
     // snapshots and says so.
@@ -480,4 +481,82 @@ fn outside() {}
         vec!["first", "second", "third"]
     );
     assert!(methods(source, "pub trait Missing").is_empty());
+}
+
+#[test]
+fn erases_is_forwarded_without_drawing_a_nonce() {
+    #[derive(Clone, Debug)]
+    enum ScopeFact {
+        Write(Vec<u8>),
+        Erase(Vec<u8>),
+    }
+
+    struct ErasingApp;
+
+    impl App for ErasingApp {
+        type Command = ();
+        type Query = ();
+        type Fact = ScopeFact;
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _: zr_core::PartitionId) {}
+        fn decide(
+            &self,
+            _: &(),
+            _: &(),
+            _: &DecideCtx<'_>,
+            _: &mut Vec<ScopeFact>,
+        ) -> Result<(), ()> {
+            Ok(())
+        }
+        fn apply(&self, _: &mut (), _: &ScopeFact, _: &mut ApplyCtx<'_>) {}
+        fn query(&self, _: &(), _: &(), _: &QueryCtx<'_>) {}
+        fn encode_fact(&self, fact: &ScopeFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            match fact {
+                ScopeFact::Write(v) => {
+                    out.push(1);
+                    out.extend_from_slice(v);
+                }
+                ScopeFact::Erase(scope) => {
+                    out.push(2);
+                    out.extend_from_slice(scope);
+                }
+            }
+        }
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<ScopeFact>, CodecError> {
+            match bytes {
+                [1, rest @ ..] => Ok(DecodeOutcome::Value(ScopeFact::Write(rest.to_vec()))),
+                [2, rest @ ..] => Ok(DecodeOutcome::Value(ScopeFact::Erase(rest.to_vec()))),
+                _ => Err(CodecError::new("bad scope fact")),
+            }
+        }
+        fn encode_reply(&self, _: &(), _ctx: &CodecCtx<'_>, _: &mut Vec<u8>) {}
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<()>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
+        }
+        fn erases<'a>(&self, fact: &'a ScopeFact) -> Option<&'a [u8]> {
+            match fact {
+                ScopeFact::Write(_) => None,
+                ScopeFact::Erase(scope) => Some(scope.as_slice()),
+            }
+        }
+    }
+
+    let wrapped = Sealed::new(ErasingApp, keys(), [3; NONCE_LEN]);
+    let write = ScopeFact::Write(b"hello".to_vec());
+    let erase = ScopeFact::Erase(b"acme/user-7".to_vec());
+    assert_eq!(wrapped.erases(&write), None);
+    assert_eq!(wrapped.erases(&erase), Some(b"acme/user-7".as_slice()));
+    assert_eq!(wrapped.nonces().issued(), 0);
 }
