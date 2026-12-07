@@ -87,7 +87,7 @@ struct Node {
     hold_disk: bool,
     pending_disk: VecDeque<DiskOp>,
     disk_log: Vec<DiskOp>,
-    hand_outs: Vec<(u32, Vec<u8>)>,
+    hand_outs: Vec<(u32, Bytes)>,
     snap_reads: usize,
     max_commit_mem: u64,
 }
@@ -751,8 +751,8 @@ fn no_memory_acknowledgement_leaves_before_the_superblock_records_the_exposure()
             "node {id} should queue exposure superblock"
         );
         assert!(
-            net.r(id).counters().memory_fallback_not_exposed >= 1 || id == p,
-            "backup {id} must count not_exposed fallback"
+            net.r(id).counters().memory_fallback_not_exposed >= 1,
+            "node {id} must count not_exposed fallback"
         );
     }
     assert!(
@@ -2067,6 +2067,11 @@ fn a_primary_does_not_count_its_own_head_while_a_write_that_clears_the_exposure_
         "S1 violation: primary counted its own unsynced head while clearing write was queued"
     );
     assert!(net.r(0).counters().memory_fallback_not_exposed > not_exp_before);
+    assert_eq!(
+        net.r(0).memory_stats(net.now).slowest_member,
+        Some(0),
+        "primary waiting on its own exposure write must be reported as slowest member"
+    );
 
     // Flush primary's clearing write, Append(l2), and re-exposing Superblock(true, 3).
     while net.flush_disk_one(0, true) {}
@@ -2712,4 +2717,75 @@ fn version_one_link_suppresses_dvc_lost_and_q_rec_fields() {
             .all(|&(_, _, flags, q_rec)| flags == 0 && q_rec == 0),
         "version-1 link must suppress DoViewChange flags and q_rec"
     );
+}
+
+// Regression: ticking with disk writes held after re-exposing behind a queued
+// clearing write does not flap between clearing and re-exposing superblocks.
+#[test]
+fn ticking_with_held_disk_after_reexposing_behind_clear_does_not_flap_superblocks() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_clean_after = 30 * MS;
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::All,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 2_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let _base = net.prime_exposure();
+    let b1 = net.backups(p)[0];
+    assert!(net.r(p).exposed() && net.r(b1).exposed());
+
+    net.hold_all_disks(true);
+    assert!(net.run_until(120, |g| {
+        has_pending_sb(g, p, false, 0) && has_pending_sb(g, b1, false, 0)
+    }));
+
+    let acks_before = net.r(b1).counters().memory_acks_sent;
+    let l2 = net
+        .submit_with_promise(p, b"reexpose-while-clearing", Promise::Replicated)
+        .expect("l2");
+    net.exchange_net();
+    assert!(has_pending_sb(&net, p, true, 3));
+    assert!(has_pending_sb(&net, b1, true, 3));
+
+    let pending_sbs = |g: &Net, id: u16| -> Vec<(bool, u8)> {
+        g.nodes[&id]
+            .pending_disk
+            .iter()
+            .filter_map(|op| match op {
+                DiskOp::Superblock(s) | DiskOp::SuperblockWithArea(s, _) => {
+                    Some((s.exposed, s.q_rec))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let sbs_p_before = pending_sbs(&net, p);
+    let sbs_b1_before = pending_sbs(&net, b1);
+    assert_eq!(sbs_p_before.last(), Some(&(true, 3)));
+    assert_eq!(sbs_b1_before.last(), Some(&(true, 3)));
+
+    net.run(40);
+    assert_eq!(
+        pending_sbs(&net, p),
+        sbs_p_before,
+        "primary must not emit extra clearing/re-exposing superblocks while disk is held"
+    );
+    assert_eq!(
+        pending_sbs(&net, b1),
+        sbs_b1_before,
+        "backup must not emit extra clearing/re-exposing superblocks while disk is held"
+    );
+    assert_eq!(net.r(b1).counters().memory_acks_sent, acks_before);
+
+    let l3 = net
+        .submit_with_promise(p, b"still-has-room", Promise::Replicated)
+        .expect("ops queue must not be exhausted by superblock flapping");
+    assert!(l3 > l2);
+
+    net.hold_all_disks(false);
+    assert!(net.run_until(200, |g| g.r(p).commit() == l3));
+    assert!(net.r(p).exposed() && net.r(p).q_rec() == 3);
+    assert!(net.r(b1).exposed() && net.r(b1).q_rec() == 3);
 }

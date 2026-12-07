@@ -4162,8 +4162,9 @@ impl Replica {
                 }
             }
             Pending::Superblock(state) => {
+                let prev = self.sb_durable;
                 self.sb_durable = state;
-                self.on_superblock_durable(now, state);
+                self.on_superblock_durable(now, prev, state);
             }
             Pending::SuperblockWithArea {
                 state,
@@ -4171,8 +4172,9 @@ impl Replica {
                 record,
                 record_bytes,
             } => {
+                let prev = self.sb_durable;
                 self.sb_durable = state;
-                self.on_superblock_durable(now, state);
+                self.on_superblock_durable(now, prev, state);
                 self.durable_role = role;
                 self.durable_record = record;
                 self.durable_notice_bytes = record_bytes;
@@ -4552,6 +4554,9 @@ impl Replica {
                 self.wanted_q.min(q)
             };
             self.ensure_exposed(q, out);
+            if self.mem_ready() && !self.exposed_for(q) {
+                self.note_not_exposed(h.last().0);
+            }
             q
         } else {
             if self.cfg.memory_acks.is_on() && !self.v1_peers.is_empty() {
@@ -6632,9 +6637,9 @@ impl Replica {
         }
     }
 
-    fn on_superblock_durable(&mut self, now: Nanos, state: SuperblockState) {
+    fn on_superblock_durable(&mut self, now: Nanos, prev: SuperblockState, state: SuperblockState) {
         if state.exposed {
-            if self.last_mem_ack_at.is_none() {
+            if self.last_mem_ack_at.is_none() || !prev.exposed || prev.q_rec != state.q_rec {
                 self.last_mem_ack_at = Some(now);
             }
         } else {
@@ -6652,6 +6657,7 @@ impl Replica {
             || !self.epoch_durable()
             || self.sb_durable.recovering
             || self.adopting.is_some()
+            || self.has_pending_superblock()
             || matches!(self.status, Status::Stopped | Status::Crossing)
             || self.max_sent_mem_ack > self.held
         {
@@ -6894,7 +6900,12 @@ impl Replica {
         if self.commit_mem >= target {
             return None;
         }
-        let own_mem = if self.mem_ready() && target > self.held {
+        let own_mem = if self.mem_ready()
+            && target > self.held
+            && self
+                .active_memory_quorum()
+                .is_some_and(|q| self.exposed_for(q))
+        {
             self.capped_memory_head(now, target).0
         } else {
             self.held.min(target)
@@ -8916,7 +8927,11 @@ impl Replica {
         } else if first > shown + 1 {
             if let Some(existing) = self.early.get_mut(&first) {
                 if want > 0 && existing.0 == mh {
-                    existing.2 = want;
+                    existing.2 = if existing.2 == 0 {
+                        want
+                    } else {
+                        existing.2.min(want)
+                    };
                 }
             } else if self.early.len() < self.cfg.pipeline {
                 self.early.insert(first, (mh, frame, want));
