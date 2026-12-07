@@ -796,6 +796,24 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     let tmp = TempDir::new("format");
     let members_spec = "0,peer=127.0.0.1:17100;1,peer=127.0.0.1:17101;2,peer=127.0.0.1:17102";
 
+    // 0. Zero cluster_id is rejected at CLI usage time.
+    let dir_zero = tmp.sub("zero-cluster-id");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_zero.to_str().unwrap(),
+        "--cluster-id",
+        "0",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+    ]);
+    assert_eq!(code, 2, "expected EXIT_USAGE for --cluster-id 0: {stderr}");
+    assert!(stderr.contains("non-zero"), "{stderr}");
+
     // 1. Active peer answers with matching cluster_id -> REFUSE (even with --confirm-unreachable!).
     let dir_active = tmp.sub("active-refused");
     let (code, _, stderr) = err_ctl(&[
@@ -823,6 +841,60 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     );
     assert!(
         !dir_active.join("p0000/replica/meta/superblock").exists(),
+        "refused format must write nothing to disk"
+    );
+
+    // 1b. Blackholed peer 1 hangs past its probe timeout while peer 2 is live
+    // and formed -> independent per-peer deadlines prevent starvation, so even
+    // with --confirm-unreachable, format MUST refuse with "active formed group".
+    let bh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    bh_listener.set_nonblocking(true).unwrap();
+    let bh_addr = bh_listener.local_addr().unwrap().to_string();
+    let bh_stop = Arc::new(AtomicBool::new(false));
+    let bh_flag = bh_stop.clone();
+    let bh_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !bh_flag.load(Ordering::Relaxed) {
+            match bh_listener.accept() {
+                Ok((s, _)) => held.push(s),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+    let dir_bh = tmp.sub("blackhole-refused");
+    let (code, _, stderr) = err_ctl(&[
+        "format",
+        "--dir",
+        dir_bh.to_str().unwrap(),
+        "--cluster-id",
+        "701",
+        "--partition",
+        "0",
+        "--node",
+        "0",
+        "--members",
+        members_spec,
+        "--peer-admin",
+        &bh_addr,
+        "--peer-admin",
+        fleet.addr(1),
+        "--timeout",
+        "1s",
+        "--confirm-unreachable",
+    ]);
+    bh_stop.store(true, Ordering::Relaxed);
+    let _ = bh_thread.join();
+    assert_eq!(code, 1, "expected EXIT_REFUSED, got {code}: {stderr}");
+    assert!(
+        stderr.contains("active formed group"),
+        "blackholed peer 1 must not starve live formed peer 2: {stderr}"
+    );
+    assert!(
+        !dir_bh.join("p0000/replica/meta/superblock").exists(),
         "refused format must write nothing to disk"
     );
 
@@ -991,7 +1063,9 @@ fn drain_transfers_all_sixteen_partitions_off_target_node_to_zero() {
         }
     }
 
-    let (stdout, _) = ok_ctl(&["--addr", fleet.addr(0), "--json", "drain", "0"]);
+    // Connect to non-leader backup node 1 while node 0 leads all 16 partitions
+    // to exercise leader discovery and redirect handling.
+    let (stdout, _) = ok_ctl(&["--addr", fleet.addr(1), "--json", "drain", "0"]);
     assert!(stdout.contains("\"remaining_led\":0"), "{stdout}");
     assert!(stdout.contains("\"node\":0"), "{stdout}");
 
@@ -1020,7 +1094,7 @@ fn drain_transfers_all_sixteen_partitions_off_target_node_to_zero() {
 
     // Idempotent second run does 0 additional transfers.
     let before_posts = fleet.state.lock().unwrap().post_log.len();
-    let (stdout2, _) = ok_ctl(&["--addr", fleet.addr(0), "drain", "0"]);
+    let (stdout2, _) = ok_ctl(&["--addr", fleet.addr(1), "drain", "0"]);
     assert!(
         stdout2.contains("0 partition(s) transferred, 0 led"),
         "{stdout2}"
@@ -1074,9 +1148,11 @@ fn move_runs_seven_steps_resumes_after_interruption_enforces_max_moves_and_cance
     let fleet = MockFleet::start(704, 5);
     {
         let mut st = fleet.state.lock().unwrap();
-        for p in 0..5u32 {
+        for p in 0..6u32 {
             st.add_partition(p, &[0, 1, 2], 0);
         }
+        // Partition 6 is led by node 1 so moving node 0 exercises a non-leader source.
+        st.add_partition(6, &[0, 1, 2], 1);
         // Exercise synchronous 200 transfer-leadership responses, catch-up polling,
         // and server-reported views_live gating on partition 0.
         st.use_sync_transfer = true;
@@ -1271,6 +1347,86 @@ fn move_runs_seven_steps_resumes_after_interruption_enforces_max_moves_and_cance
             .learners
             .contains_key(&4)
     );
+
+    // 4d. `--stop-after commit` must stop BEFORE `Step::Forget` even when
+    // replace commits immediately, leaving source node 0's data intact.
+    let (sc, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "--json",
+        "move",
+        "5",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--stop-after",
+        "commit",
+    ]);
+    assert!(sc.contains("\"stopped_after\":\"commit\""), "{sc}");
+    assert!(!sc.contains("\"forget\""), "must not run forget: {sc}");
+    {
+        let st = fleet.state.lock().unwrap();
+        let p5 = &st.partitions[&5];
+        assert_eq!(p5.epoch, 1);
+        assert!(p5.members.iter().any(|&(n, _)| n == 3));
+        assert!(!p5.members.iter().any(|&(n, _)| n == 0));
+        assert!(
+            !p5.retired[&0].forgotten,
+            "--stop-after commit must NOT forget source node 0"
+        );
+    }
+    // Re-running with `--stop-after forget` placed BEFORE `move` must route
+    // cleanly to `ops_cli` (not `members_cli::forget`) and finish Step 7.
+    let (sf, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "--stop-after",
+        "forget",
+        "--json",
+        "move",
+        "5",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--from-admin",
+        fleet.addr(0),
+    ]);
+    assert!(sf.contains("\"forget\""), "{sf}");
+    assert!(fleet.state.lock().unwrap().partitions[&5].retired[&0].forgotten);
+
+    // 4e. `--stop-after transfer` on a non-leader source (partition 6 led by
+    // node 1) must stop BEFORE `Step::Register`, leaving node 3 as a learner.
+    let (st_out, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "--json",
+        "move",
+        "6",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--stop-after",
+        "transfer",
+    ]);
+    assert!(
+        st_out.contains("\"stopped_after\":\"transfer\""),
+        "{st_out}"
+    );
+    assert!(
+        !st_out.contains("\"register\""),
+        "must not advance past transfer into register: {st_out}"
+    );
+    {
+        let st = fleet.state.lock().unwrap();
+        let p6 = &st.partitions[&6];
+        assert_eq!(p6.epoch, 0, "replace must not have registered");
+        assert!(p6.members.iter().any(|&(n, _)| n == 0));
+        assert!(!p6.members.iter().any(|&(n, _)| n == 3));
+        assert!(p6.learners.contains_key(&3));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1394,4 +1550,15 @@ fn rebuild_view_handles_success_refusal_and_named_flags() {
         stderr.contains("not_found") && stderr.contains("nonexistent_view"),
         "{stderr}"
     );
+
+    // Extra positional arguments must be rejected with EXIT_USAGE (2).
+    let (code, _, _) = err_ctl(&[
+        "--addr",
+        fleet.addr(0),
+        "rebuild-view",
+        "0",
+        "balances",
+        "extra_arg",
+    ]);
+    assert_eq!(code, 2);
 }

@@ -18,19 +18,19 @@ use std::time::{Duration, Instant};
 
 use zero_rs_client::ctl::{NO_NODE, verify_node_number};
 use zr_core::placement::{
-    Change, JoinAnswer, Learner, Lists, Marks, MemberState, Move, MoveStep, NodeEntry, NodeId,
-    Plan, PlanStop, Step, Stop, Wait, join as check_learner_join, plan as plan_rebalance,
-    preferred_leaders,
+    Change, JoinAnswer, Learner, Lists, MAX_PARTITIONS, Marks, MemberState, Move, MoveStep,
+    NodeEntry, NodeId, Plan, PlanStop, Step, Stop, Wait, join as check_learner_join,
+    plan as plan_rebalance, preferred_leaders,
 };
 use zr_io::{Dir, StdDir, StdOptions, check_write_unit};
 
 use crate::members_cli::{
     DEFAULT_HOLD_NS, EXIT_CONNECT, EXIT_CREDENTIAL, EXIT_OK, EXIT_REFUSED, EXIT_USAGE, HttpClient,
-    HttpOpts, JsonVal, MAX_HOLD_NS, MemberAddr, MemberEntry, count_durable_epoch,
-    drop_change_on_primary, extract_error_detail, format_members_summary, http_err_code,
-    merge_addresses, parse_addresses_val, parse_duration, parse_json, parse_member_spec,
-    parse_members_from_record, parse_node_pos, parse_u32_pos, quorum, resolve_primary,
-    submit_change_following_leader, survives, write_json_str,
+    HttpOpts, JsonVal, MAX_HOLD_NS, MemberAddr, MemberEntry, drop_change_on_primary,
+    extract_error_detail, format_members_summary, http_err_code, merge_addresses,
+    parse_addresses_val, parse_duration, parse_json, parse_member_spec, parse_members_from_record,
+    parse_node_pos, parse_u32_pos, quorum, resolve_primary, submit_change_following_leader,
+    survives, write_json_str,
 };
 
 const OPS_SUBCOMMANDS: &[&str] = &[
@@ -43,6 +43,7 @@ const OPS_SUBCOMMANDS: &[&str] = &[
 ];
 
 const DEFAULT_MAX_MOVES: usize = 2;
+const MAX_CLI_PARTITIONS: u32 = 1_048_576;
 const MAX_REPLICAS: usize = 15;
 const MAX_ADDRESS_LEN: usize = 128;
 const MAX_AREA_ADDRESSES: usize = 4;
@@ -179,6 +180,31 @@ impl MoveStopAfter {
             Self::Commit => "commit",
             Self::Forget => "forget",
         }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Join => 1,
+            Self::CatchUp => 2,
+            Self::Views => 3,
+            Self::Transfer => 4,
+            Self::Register => 5,
+            Self::Commit => 6,
+            Self::Forget => 7,
+        }
+    }
+}
+
+fn step_rank(step: &Step) -> Option<u8> {
+    match step {
+        Step::Join => Some(1),
+        Step::CatchUp => Some(2),
+        Step::ViewsAndSinks => Some(3),
+        Step::Transfer | Step::Wait(_) => Some(4),
+        Step::Register => Some(5),
+        Step::Commit => Some(6),
+        Step::Forget => Some(7),
+        _ => None,
     }
 }
 
@@ -337,10 +363,13 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
                 }
                 "--cluster-id" => {
                     let v = take_val(name, inline, &mut iter)?;
-                    parsed.cluster_id = Some(
-                        v.parse()
-                            .map_err(|_| format!("invalid --cluster-id {v:?}"))?,
-                    );
+                    let id: u64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --cluster-id {v:?}"))?;
+                    if id == 0 {
+                        return Err("--cluster-id must be non-zero".to_string());
+                    }
+                    parsed.cluster_id = Some(id);
                 }
                 "--partition" => {
                     let v = take_val(name, inline, &mut iter)?;
@@ -558,7 +587,7 @@ pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Writ
     };
     let deadline = Instant::now() + client.timeout;
     let res = match parsed.subcommand.as_str() {
-        "format" => cmd_format(&client, &parsed, deadline, out, err),
+        "format" => cmd_format(&client, &parsed, out, err),
         "drain" => cmd_drain(&client, &parsed, deadline, out),
         "placement" => cmd_placement(&client, &parsed, deadline, out),
         "move" => cmd_move(&client, &parsed, deadline, out),
@@ -614,6 +643,13 @@ fn require_addr(parsed: &OpsArgs) -> Result<&str, (i32, String)> {
 // ---------------------------------------------------------------------------
 // Shared HTTP admin command & placement helpers
 // ---------------------------------------------------------------------------
+
+fn sleep_bounded(dur: Duration, deadline: Instant) {
+    let now = Instant::now();
+    if now < deadline {
+        std::thread::sleep(dur.min(deadline - now));
+    }
+}
 
 /// Submits a POST admin command that either responds synchronously (`200` with
 /// `{"status": "done"|"refused", ...}`) or asynchronously (`202` with
@@ -690,7 +726,7 @@ fn post_admin_cmd(
                         format!("timed out waiting for command {cmd_id} on {addr}"),
                     ));
                 }
-                std::thread::sleep(backoff);
+                sleep_bounded(backoff, deadline);
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
             Some("done" | "refused") => return Ok(val),
@@ -729,13 +765,14 @@ fn post_transfer_following_leader(
         let reason = res.str_field("reason").unwrap_or("refused");
         if reason == "not_primary" {
             if let Some(leader_admin) = res.str_field("leader_admin")
+                && !leader_admin.is_empty()
                 && leader_admin != cur_addr
             {
                 cur_addr = leader_admin.to_string();
                 continue;
             }
             if Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
+                sleep_bounded(Duration::from_millis(25), deadline);
                 if let Ok((next_addr, _)) = resolve_primary(client, &cur_addr, partition, deadline)
                 {
                     cur_addr = next_addr;
@@ -849,6 +886,18 @@ impl PlacementReport {
     }
 
     fn build_lists_and_marks(&self) -> Result<(Lists, Marks, Vec<u16>), (i32, String)> {
+        if self.partitions == 0
+            || self.partitions > MAX_PARTITIONS
+            || self.partitions > MAX_CLI_PARTITIONS
+        {
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "placement partition count {} is out of range",
+                    self.partitions
+                ),
+            ));
+        }
         let mut raw_lists: Vec<Vec<NodeId>> = vec![Vec::new(); self.partitions as usize];
         let mut leaders: Vec<Option<NodeId>> = vec![None; self.partitions as usize];
         let mut fleet_set: BTreeSet<NodeId> = BTreeSet::new();
@@ -992,6 +1041,12 @@ fn parse_placement_report(raw: JsonVal) -> Result<PlacementReport, (i32, String)
             "placement response missing 'partitions'".to_string(),
         )
     })?;
+    if partitions == 0 || partitions > MAX_PARTITIONS || partitions > MAX_CLI_PARTITIONS {
+        return Err((
+            EXIT_REFUSED,
+            format!("placement response partition count {partitions} is out of range"),
+        ));
+    }
     let table_version = raw.u64_field("table_version");
     let entries_arr = raw
         .get("entries")
@@ -1014,7 +1069,8 @@ fn parse_placement_report(raw: JsonVal) -> Result<PlacementReport, (i32, String)
         let view = item.u64_field("view");
         let leader = item
             .u16_field("primary")
-            .or_else(|| item.u16_field("leader"));
+            .or_else(|| item.u16_field("leader"))
+            .filter(|&n| n != NO_NODE);
         let source = item.str_field("source").map(str::to_string);
         let members_arr = item
             .get("members")
@@ -1507,7 +1563,6 @@ fn write_formatted_partition(
 fn cmd_format(
     client: &HttpClient,
     parsed: &OpsArgs,
-    deadline: Instant,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), (i32, String)> {
@@ -1518,6 +1573,9 @@ fn cmd_format(
     let cluster_id = parsed
         .cluster_id
         .ok_or_else(|| (EXIT_USAGE, "format requires --cluster-id <u64>".to_string()))?;
+    if cluster_id == 0 {
+        return Err((EXIT_USAGE, "--cluster-id must be non-zero".to_string()));
+    }
     let partition = parsed
         .partition_opt
         .ok_or_else(|| (EXIT_USAGE, "format requires --partition <u32>".to_string()))?;
@@ -1551,13 +1609,20 @@ fn cmd_format(
         }
     }
 
-    // Query every peer BEFORE touching disk: refuse unconditionally if any
-    // peer answers as part of a formed group with this `cluster_id`.
+    // Query every peer BEFORE touching disk using an independent bounded
+    // deadline per peer so a single blackholed peer can never starve live
+    // formed peers. Refuse unconditionally if any peer answers as part of a
+    // formed group with this `cluster_id`.
     let path = format!("/admin/members/{partition}");
     let mut formed_peers: Vec<String> = Vec::new();
     let mut unreachable_peers: Vec<(String, String)> = Vec::new();
+    let peer_count = u32::try_from(peers.len().max(1)).unwrap_or(u32::MAX);
+    let per_peer_budget = (client.timeout / peer_count)
+        .max(Duration::from_secs(2))
+        .min(client.timeout);
     for peer_addr in &peers {
-        match client.request(peer_addr, "GET", &path, None, deadline) {
+        let peer_deadline = Instant::now() + per_peer_budget;
+        match client.request(peer_addr, "GET", &path, None, peer_deadline) {
             Ok(reply) if matches!(reply.status, 401 | 403) => {
                 return Err((
                     EXIT_CREDENTIAL,
@@ -1573,18 +1638,33 @@ fn cmd_format(
                     let peer_cluster = snap
                         .u64_field("cluster")
                         .or_else(|| snap.u64_field("cluster_id"));
-                    let state = snap.str_field("state").unwrap_or("unknown");
+                    let state = snap.str_field("state");
                     let role = snap.str_field("role").unwrap_or("unknown");
-                    if peer_cluster == Some(cluster_id)
-                        && (state == "active" || state == "retired" || role == "member")
-                    {
-                        let peer_node = snap
-                            .u16_field("node")
-                            .map_or_else(|| "?".to_string(), |n| n.to_string());
-                        let epoch = snap.u32_field("epoch").unwrap_or(0);
-                        formed_peers.push(format!(
-                            "{peer_addr} (node={peer_node}, state={state}, role={role}, epoch={epoch})"
-                        ));
+                    match (peer_cluster, state) {
+                        (Some(pc), Some(st))
+                            if pc == cluster_id
+                                && (st == "active" || st == "retired" || role == "member") =>
+                        {
+                            let peer_node = snap
+                                .u16_field("node")
+                                .map_or_else(|| "?".to_string(), |n| n.to_string());
+                            let epoch = snap.u32_field("epoch").unwrap_or(0);
+                            formed_peers.push(format!(
+                                "{peer_addr} (node={peer_node}, state={st}, role={role}, epoch={epoch})"
+                            ));
+                        }
+                        (Some(_), Some("empty" | "active" | "retired")) => {
+                            // Valid snapshot: either unformatted/empty or another cluster.
+                        }
+                        _ => {
+                            unreachable_peers.push((
+                                peer_addr.clone(),
+                                format!(
+                                    "unexpected membership payload (cluster={peer_cluster:?}, \
+                                     state={state:?})"
+                                ),
+                            ));
+                        }
                     }
                 }
                 Err(why) => {
@@ -1791,7 +1871,7 @@ fn wait_leader_changed(
                 ),
             ));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        sleep_bounded(Duration::from_millis(20), deadline);
     }
 }
 
@@ -1850,7 +1930,13 @@ fn cmd_drain(
     }
 
     let max_part = part_ids.iter().copied().max().unwrap_or(0);
-    let total_parts = max_part.saturating_add(1) as usize;
+    if max_part >= MAX_PARTITIONS || max_part >= MAX_CLI_PARTITIONS {
+        return Err((
+            EXIT_REFUSED,
+            format!("partition id {max_part} exceeds maximum supported partition count"),
+        ));
+    }
+    let total_parts = (max_part + 1) as usize;
     let mut member_lists: Vec<Vec<NodeId>> = vec![Vec::new(); total_parts];
     let mut current_primaries: Vec<Option<u16>> = vec![None; total_parts];
     let mut primary_addrs: BTreeMap<u32, String> = BTreeMap::new();
@@ -1902,6 +1988,11 @@ fn cmd_drain(
             .map(String::as_str)
             .unwrap_or(used_addr.as_str());
         let new_leader = wait_leader_changed(client, poll_addr, *p, drain_node, deadline)?;
+        let new_primary_addr = admin_hints
+            .get(&new_leader)
+            .cloned()
+            .unwrap_or_else(|| poll_addr.to_string());
+        primary_addrs.insert(*p, new_primary_addr);
         transferred.push((*p, *target, new_leader));
         if !parsed.json {
             let _ = writeln!(
@@ -2269,6 +2360,81 @@ fn choose_transfer_target(
     staying.into_iter().min()
 }
 
+fn drop_learner_body(partition: u32, to_stint: u64, from: u16, from_stint: u64) -> String {
+    if to_stint > 0 {
+        format!(
+            "{{\"partition\":{partition},\"stint\":{to_stint},\
+             \"expected_move\":{{\"replace\":{{\"node\":{from},\"stint\":{from_stint}}}}}}}"
+        )
+    } else {
+        format!(
+            "{{\"partition\":{partition},\
+             \"expected_move\":{{\"replace\":{{\"node\":{from},\"stint\":{from_stint}}}}}}}"
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn durable_members_for_epoch(
+    client: &HttpClient,
+    partition: u32,
+    expected_cluster: Option<u64>,
+    required_epoch: u32,
+    members: &[MemberEntry],
+    admin_map: &BTreeMap<u16, String>,
+    to_node: u16,
+    to_admin: Option<&str>,
+    psnap: &JsonVal,
+    deadline: Instant,
+) -> Vec<u16> {
+    let matches_snap = |snap: &JsonVal, expected_node: u16| -> bool {
+        if snap.u32_field("partition") != Some(partition) {
+            return false;
+        }
+        if let Some(ec) = expected_cluster
+            && snap
+                .u64_field("cluster")
+                .or_else(|| snap.u64_field("cluster_id"))
+                != Some(ec)
+        {
+            return false;
+        }
+        if snap.u16_field("node") != Some(expected_node) {
+            return false;
+        }
+        if matches!(snap.str_field("state"), None | Some("empty")) {
+            return false;
+        }
+        if snap.str_field("role") == Some("learner") {
+            return false;
+        }
+        snap.u32_field("durable_epoch")
+            .is_some_and(|de| de >= required_epoch)
+    };
+
+    let mut durable = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in members {
+        if !seen.insert(m.node) {
+            continue;
+        }
+        let m_admin = m
+            .addr("admin")
+            .or_else(|| admin_map.get(&m.node).map(String::as_str))
+            .or_else(|| if m.node == to_node { to_admin } else { None });
+        if let Some(ma) = m_admin {
+            if let Ok(msnap) = client.get_members(ma, partition, deadline)
+                && matches_snap(&msnap, m.node)
+            {
+                durable.push(m.node);
+            }
+        } else if matches_snap(psnap, m.node) {
+            durable.push(m.node);
+        }
+    }
+    durable
+}
+
 fn execute_move(
     client: &HttpClient,
     params: &MoveParams,
@@ -2460,26 +2626,18 @@ fn execute_move(
             && ms.members.iter().any(|&(n, _)| n == params.to);
         if committed {
             let ep = psnap.u32_field("epoch").unwrap_or(0);
-            let mut durable_nodes = Vec::new();
-            for m in &members {
-                let m_admin = m
-                    .addr("admin")
-                    .or_else(|| admin_map.get(&m.node).map(String::as_str));
-                if let Some(ma) = m_admin {
-                    if let Ok(msnap) = client.get_members(ma, params.partition, deadline)
-                        && msnap.str_field("state") != Some("empty")
-                        && msnap.str_field("role") != Some("learner")
-                        && msnap.u32_field("durable_epoch").is_some_and(|de| de >= ep)
-                    {
-                        durable_nodes.push(m.node);
-                    }
-                } else if psnap.u16_field("node") == Some(m.node)
-                    && psnap.u32_field("durable_epoch").is_some_and(|de| de >= ep)
-                {
-                    durable_nodes.push(m.node);
-                }
-            }
-            ms.durable = durable_nodes;
+            ms.durable = durable_members_for_epoch(
+                client,
+                params.partition,
+                Some(cluster_id).filter(|&c| c != 0),
+                ep,
+                &members,
+                &admin_map,
+                params.to,
+                to_admin.as_deref(),
+                &psnap,
+                deadline,
+            );
             if let Some(fa) = cur_from_admin.as_deref()
                 && let Ok(fsnap) = client.get_members(fa, params.partition, deadline)
             {
@@ -2543,11 +2701,7 @@ fn execute_move(
                         .to_stint()
                         .or_else(|| state.learner.map(|l| l.stint()))
                         .unwrap_or(0);
-                    let body = if ts > 0 {
-                        format!("{{\"partition\":{},\"stint\":{ts}}}", params.partition)
-                    } else {
-                        format!("{{\"partition\":{}}}", params.partition)
-                    };
+                    let body = drop_learner_body(params.partition, ts, params.from, from_stint);
                     let res = post_admin_cmd(
                         client,
                         ta,
@@ -2610,6 +2764,22 @@ fn execute_move(
         }
 
         let next_step = move_step.next(&state);
+        if let Some(stop_after) = params.stop_after
+            && let Some(next_rank) = step_rank(&next_step)
+            && next_rank > stop_after.rank()
+        {
+            return Ok(MoveSummary {
+                partition: params.partition,
+                from: params.from,
+                to: params.to,
+                from_stint,
+                to_stint: move_step.to_stint(),
+                steps_run,
+                stopped_after: Some(stop_after.name().to_string()),
+                final_epoch: psnap.u32_field("epoch"),
+                forget_pending: false,
+            });
+        }
         match next_step {
             Step::Done => {
                 return Ok(MoveSummary {
@@ -2752,7 +2922,7 @@ fn execute_move(
                         ),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                sleep_bounded(Duration::from_millis(25), deadline);
                 if let Some(ta) = to_admin.as_deref()
                     && let Ok(lsnap) = client.get_members(ta, params.partition, deadline)
                     && learner_is_caught_up(&lsnap, &psnap)
@@ -2817,7 +2987,7 @@ fn execute_move(
                             ),
                         ));
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    sleep_bounded(Duration::from_millis(25), deadline);
                     if let Ok(lsnap) = client.get_members(ta, params.partition, deadline)
                         && lsnap.bool_field("views_live") != Some(false)
                     {
@@ -3036,7 +3206,7 @@ fn execute_move(
                         if Instant::now() >= deadline {
                             return Err((code, msg));
                         }
-                        std::thread::sleep(Duration::from_millis(30));
+                        sleep_bounded(Duration::from_millis(30), deadline);
                     }
                     Err(e) => return Err(e),
                 }
@@ -3052,7 +3222,7 @@ fn execute_move(
                         ),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                sleep_bounded(Duration::from_millis(25), deadline);
                 if let Ok(ObservedMove {
                     psnap: ps2,
                     members: ms2,
@@ -3111,31 +3281,33 @@ fn execute_move(
                 };
                 // Immediately re-verify durable epoch majority before sending forget.
                 let committed_epoch = psnap.u32_field("epoch").unwrap_or(0);
-                let members_with_admin =
-                    members.iter().filter(|m| m.addr("admin").is_some()).count();
-                if members_with_admin >= quorum(members.len()) {
-                    let (have, need) = count_durable_epoch(
-                        client,
-                        params.partition,
-                        Some(cluster_id).filter(|&c| c != 0),
-                        committed_epoch,
-                        &members,
-                        deadline,
-                    );
-                    if have < need {
-                        if Instant::now() >= deadline {
-                            return Err((
-                                EXIT_REFUSED,
-                                format!(
-                                    "refusing forget on partition {}: only {have}/{need} members \
-                                     report durable_epoch >= {committed_epoch}",
-                                    params.partition
-                                ),
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                        continue;
+                let need = quorum(members.len());
+                let durable = durable_members_for_epoch(
+                    client,
+                    params.partition,
+                    Some(cluster_id).filter(|&c| c != 0),
+                    committed_epoch,
+                    &members,
+                    &admin_map,
+                    params.to,
+                    to_admin.as_deref(),
+                    &psnap,
+                    deadline,
+                );
+                let have = durable.len();
+                if have < need {
+                    if Instant::now() >= deadline {
+                        return Err((
+                            EXIT_REFUSED,
+                            format!(
+                                "refusing forget on partition {}: only {have}/{need} members \
+                                 report durable_epoch >= {committed_epoch}",
+                                params.partition
+                            ),
+                        ));
                     }
+                    sleep_bounded(Duration::from_millis(25), deadline);
+                    continue;
                 }
                 let body = format!("{{\"partition\":{}}}", params.partition);
                 match post_admin_cmd(client, fa, "/admin/members/forget", &body, deadline) {
@@ -3206,11 +3378,7 @@ fn execute_move(
                             .to_stint()
                             .or_else(|| state.learner.map(|l| l.stint()))
                             .unwrap_or(0);
-                        let body = if ts > 0 {
-                            format!("{{\"partition\":{},\"stint\":{ts}}}", params.partition)
-                        } else {
-                            format!("{{\"partition\":{}}}", params.partition)
-                        };
+                        let body = drop_learner_body(params.partition, ts, params.from, from_stint);
                         let _ = post_admin_cmd(
                             client,
                             ta,
@@ -3224,7 +3392,7 @@ fn execute_move(
                         stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                sleep_bounded(Duration::from_millis(30), deadline);
             }
             Step::DropLearner => {
                 if let Some(ta) = to_admin.as_deref() {
@@ -3232,11 +3400,7 @@ fn execute_move(
                         .to_stint()
                         .or_else(|| state.learner.map(|l| l.stint()))
                         .unwrap_or(0);
-                    let body = if ts > 0 {
-                        format!("{{\"partition\":{},\"stint\":{ts}}}", params.partition)
-                    } else {
-                        format!("{{\"partition\":{}}}", params.partition)
-                    };
+                    let body = drop_learner_body(params.partition, ts, params.from, from_stint);
                     let _ = post_admin_cmd(
                         client,
                         ta,
@@ -3589,11 +3753,24 @@ fn cmd_rebalance(
 
     // `--apply`: execute planned moves strictly one at a time, then planned
     // primary transfers.
+    let mut cur_members: Vec<Vec<u16>> = (0..lists.partitions())
+        .map(|p| lists.members(p).to_vec())
+        .collect();
     let mut executed_moves: Vec<Move> = Vec::with_capacity(plan.moves().len());
     for (idx, mv) in plan.moves().iter().enumerate() {
         let to_admin = admin_map.get(&mv.to).cloned();
         let from_admin = admin_map.get(&mv.from).cloned();
-        let seed = from_admin.as_deref().unwrap_or(addr).to_string();
+        // Seed `execute_move` with a staying member (excluding `mv.from`) so
+        // `rebalance --apply --without <down_node>` still reaches a healthy peer.
+        let seed = cur_members
+            .get(mv.partition as usize)
+            .and_then(|ms| {
+                ms.iter()
+                    .copied()
+                    .filter(|&n| n != mv.from)
+                    .find_map(|n| admin_map.get(&n).cloned())
+            })
+            .unwrap_or_else(|| addr.to_string());
         let move_params = MoveParams {
             seed_addr: seed,
             partition: mv.partition,
@@ -3627,6 +3804,13 @@ fn cmd_rebalance(
                     mv.to
                 ),
             ));
+        }
+        if let Some(ms) = cur_members.get_mut(mv.partition as usize) {
+            for n in ms.iter_mut() {
+                if *n == mv.from {
+                    *n = mv.to;
+                }
+            }
         }
         executed_moves.push(*mv);
     }
@@ -3708,8 +3892,26 @@ fn cmd_rebuild_view(
 ) -> Result<(), (i32, String)> {
     let addr = require_addr(parsed)?;
     let (partition, view_name) = match (parsed.partition_opt, parsed.view_opt.as_deref()) {
-        (Some(p), Some(v)) => (p, v.to_string()),
+        (Some(p), Some(v)) => {
+            if !parsed.positionals.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "rebuild-view accepts no extra positional arguments when --partition and \
+                     --view are specified"
+                        .to_string(),
+                ));
+            }
+            (p, v.to_string())
+        }
         (Some(p), None) => {
+            if parsed.positionals.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "rebuild-view accepts at most one positional argument (<view>) when \
+                     --partition is specified"
+                        .to_string(),
+                ));
+            }
             let v = parsed
                 .positionals
                 .first()
@@ -3717,10 +3919,25 @@ fn cmd_rebuild_view(
             (p, v.clone())
         }
         (None, Some(v)) => {
+            if parsed.positionals.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "rebuild-view accepts at most one positional argument (<partition>) when \
+                     --view is specified"
+                        .to_string(),
+                ));
+            }
             let p = parse_u32_pos(&parsed.positionals, 0, "partition")?;
             (p, v.to_string())
         }
         (None, None) => {
+            if parsed.positionals.len() > 2 {
+                return Err((
+                    EXIT_USAGE,
+                    "rebuild-view accepts at most two positional arguments: <partition> <view>"
+                        .to_string(),
+                ));
+            }
             let p = parse_u32_pos(&parsed.positionals, 0, "partition")?;
             let v = parsed
                 .positionals
@@ -3818,5 +4035,55 @@ mod tests {
         ]))
         .unwrap();
         assert!(p2.plan && p2.apply);
+    }
+
+    #[test]
+    fn format_rejects_zero_cluster_id() {
+        let err = parse_ops_cli(&os(&["format", "--cluster-id", "0"])).unwrap_err();
+        assert!(err.contains("non-zero"), "{err}");
+    }
+
+    #[test]
+    fn parse_placement_report_supports_numeric_entries_leader_alias_and_bounds() {
+        let raw = parse_json(
+            br#"{"cluster":42,"partitions":2,"nodes":[0,1,2],"entries":[
+                {"partition":0,"epoch":1,"leader":1,"members":[0,1,2]},
+                {"partition":1,"epoch":0,"leader":65535,"members":[0,1,2]}
+            ]}"#,
+        )
+        .unwrap();
+        let rep = parse_placement_report(raw).unwrap();
+        assert_eq!(rep.cluster_id, 42);
+        assert_eq!(rep.partitions, 2);
+        assert_eq!(rep.nodes.len(), 3);
+        assert_eq!(rep.entries[0].leader, Some(1));
+        assert_eq!(rep.entries[1].leader, None);
+        assert_eq!(rep.entries[0].members.len(), 3);
+        let (lists, _, fleet) = rep.build_lists_and_marks().unwrap();
+        assert_eq!(lists.partitions(), 2);
+        assert_eq!(lists.leader(0), Some(1));
+        assert_eq!(lists.leader(1), None);
+        assert_eq!(fleet, vec![0, 1, 2]);
+
+        let huge =
+            parse_json(br#"{"cluster_id":42,"partitions":4294967295,"nodes":[],"entries":[]}"#)
+                .unwrap();
+        assert!(parse_placement_report(huge).is_err());
+
+        let zero =
+            parse_json(br#"{"cluster_id":42,"partitions":0,"nodes":[],"entries":[]}"#).unwrap();
+        assert!(parse_placement_report(zero).is_err());
+    }
+
+    #[test]
+    fn move_step_ranks_are_strictly_ordered() {
+        assert!(MoveStopAfter::Join.rank() < MoveStopAfter::CatchUp.rank());
+        assert!(MoveStopAfter::CatchUp.rank() < MoveStopAfter::Views.rank());
+        assert!(MoveStopAfter::Views.rank() < MoveStopAfter::Transfer.rank());
+        assert!(MoveStopAfter::Transfer.rank() < MoveStopAfter::Register.rank());
+        assert!(MoveStopAfter::Register.rank() < MoveStopAfter::Commit.rank());
+        assert!(MoveStopAfter::Commit.rank() < MoveStopAfter::Forget.rank());
+        assert_eq!(step_rank(&Step::Forget), Some(MoveStopAfter::Forget.rank()));
+        assert_eq!(step_rank(&Step::Done), None);
     }
 }

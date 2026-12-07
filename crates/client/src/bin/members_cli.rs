@@ -88,17 +88,29 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
                     | "--until-ns"
                     | "--blobs"
                     | "--view"
+                    | "--views"
                     | "--partition"
+                    | "--partitions"
                     | "--timeout"
                     | "--hold"
                     | "--at"
+                    | "--from-admin"
                     | "--peer"
                     | "--client"
                     | "--admin-addr"
                     | "--stint"
                     | "--old-stint"
+                    | "--from-stint"
                     | "--node"
                     | "--member"
+                    | "--members"
+                    | "--dir"
+                    | "--cluster-id"
+                    | "--peer-admin"
+                    | "--store"
+                    | "--max-moves"
+                    | "--without"
+                    | "--stop-after"
             );
             if takes_value && !arg.contains('=') {
                 i += 2;
@@ -2629,7 +2641,7 @@ fn build_expected_from_change(change: &JsonVal) -> Option<String> {
 /// Counts how many distinct non-empty, non-learner members of `members`
 /// matching `(partition, cluster, m.node)` report a durable superblock epoch
 /// `>= required_epoch` (never counting in-memory `epoch` alone).
-pub(crate) fn count_durable_epoch(
+fn count_durable_epoch(
     client: &HttpClient,
     partition: u32,
     cluster: Option<u64>,
