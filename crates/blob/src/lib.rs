@@ -50,6 +50,7 @@
 mod crc;
 pub mod file;
 pub mod mem;
+pub(crate) mod pins;
 pub mod scope;
 
 pub use file::{

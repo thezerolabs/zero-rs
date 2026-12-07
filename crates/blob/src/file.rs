@@ -250,6 +250,7 @@ use zr_core::{
 use zr_io::{Dir, File};
 
 use crate::crc::Zeros;
+use crate::pins::{PinKeyTable, decode_entries};
 use crate::scope::{BlobScope, Namer};
 
 /// The largest blob the store's format is meant for: 1 TiB.
@@ -572,6 +573,14 @@ fn pinned_tmp(partition: PartitionId) -> String {
     format!("pinned-{partition:010}.tmp")
 }
 
+fn pin_keys_name(partition: PartitionId) -> String {
+    format!("pins-{partition:010}.bin")
+}
+
+fn pin_keys_tmp(partition: PartitionId) -> String {
+    format!("pins-{partition:010}.tmp")
+}
+
 fn sync_name(partition: PartitionId) -> String {
     format!("sync-{partition:010}.lsn")
 }
@@ -632,6 +641,45 @@ fn is_pinned_tmp(name: &str) -> bool {
     name.strip_prefix("pinned-")
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_pin_keys_tmp(name: &str) -> bool {
+    name.strip_prefix("pins-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|digits| digits.len() == 10 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_pin_keys_name(name: &str) -> Option<PartitionId> {
+    let digits = name.strip_prefix("pins-")?.strip_suffix(".bin")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<PartitionId>().ok()
+}
+
+fn write_atomic_bytes(dir: &dyn Dir, tmp: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+    remove_if_present(dir, tmp)?;
+    let mut file = dir.create(tmp)?;
+    file.write_at(0, bytes)?;
+    file.sync()?;
+    drop(file);
+    dir.rename(tmp, name)?;
+    dir.sync()
+}
+
+fn read_all_bytes(dir: &dyn Dir, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    let file = match dir.open(name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let len = usize::try_from(file.len()?)
+        .map_err(|_| StoreError::Corrupt(format!("{name} is too large to read into memory")))?;
+    let mut bytes = vec![0u8; len];
+    if !read_full(&*file, 0, &mut bytes)? {
+        return Err(StoreError::Corrupt(format!("{name} was truncated")));
+    }
+    Ok(Some(bytes))
 }
 
 fn is_sync_tmp(name: &str) -> bool {
@@ -1112,6 +1160,9 @@ struct Shared {
     settled: Condvar,
     /// The time recorded in `swept.time`. Held while it is replaced.
     swept: Mutex<u64>,
+    /// Placement-keyed blob pins across partitions, mirrored durably in
+    /// `pins-<partition>.bin`.
+    pin_keys: Mutex<PinKeyTable>,
     /// Under tenant keying and a limit on the bytes a tenant adds, the
     /// bytes each tenant has added by `finish` since the store was opened,
     /// by the tenant's key: for at most [`BlobConfig::max_counted_tenants`]
@@ -1382,6 +1433,7 @@ impl FileBlobStore {
             .filter(|name| {
                 is_write_name(name)
                     || is_pinned_tmp(name)
+                    || is_pin_keys_tmp(name)
                     || is_sync_tmp(name)
                     || *name == SWEPT_TMP
                     || *name == JOINED_TMP
@@ -1444,6 +1496,15 @@ impl FileBlobStore {
         for name in left_over {
             remove_if_present(&*dir, name)?;
         }
+        let mut pin_keys = PinKeyTable::default();
+        for name in &listed {
+            if let Some(partition) = parse_pin_keys_name(name)
+                && let Some(bytes) = read_all_bytes(&*dir, name)?
+            {
+                let entries = decode_entries(&bytes)?;
+                pin_keys.load_partition(partition, entries);
+            }
+        }
         let swept = match read_mark(&*dir, SWEPT, SWEPT_MAGIC)? {
             Mark::Missing => 0,
             Mark::Holds(at) => at,
@@ -1472,6 +1533,7 @@ impl FileBlobStore {
             staged: Mutex::new(staged),
             settled: Condvar::new(),
             swept: Mutex::new(swept),
+            pin_keys: Mutex::new(pin_keys),
             added: Mutex::new(HashMap::new()),
         })))
     }
@@ -2621,6 +2683,100 @@ impl BlobStore for FileBlobStore {
         Ok(())
     }
 
+    fn pin_for_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        blobs: &[BlobRef],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        let start = out.len();
+        self.pin(blobs, out)?;
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for (blob, found) in blobs.iter().zip(&out[start..]) {
+            if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
+                changed |= table.insert(partition, placement_key, *blob)?;
+            }
+        }
+        if changed {
+            let encoded = table.encode_partition(partition);
+            if let Err(e) = write_atomic_bytes(
+                &*shared.root,
+                &pin_keys_tmp(partition),
+                &pin_keys_name(partition),
+                &encoded,
+            ) {
+                shared.stop();
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn release_placement_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+    ) -> Result<usize, StoreError> {
+        let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let (removed, orphans) = {
+            let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
+            let (removed, orphans) = table.release_placement_key(partition, placement_key);
+            if removed > 0 {
+                let encoded = table.encode_partition(partition);
+                if let Err(e) = write_atomic_bytes(
+                    &*shared.root,
+                    &pin_keys_tmp(partition),
+                    &pin_keys_name(partition),
+                    &encoded,
+                ) {
+                    shared.stop();
+                    return Err(e.into());
+                }
+            }
+            (removed, orphans)
+        };
+        if !orphans.is_empty() {
+            let mut touched = BTreeSet::new();
+            for blob in &orphans {
+                let shard = blob.hash[0] as usize;
+                if let Err(e) = remove_if_present(&*shared.shards[shard], &blob_name(blob)) {
+                    shared.stop();
+                    return Err(e.into());
+                }
+                touched.insert(shard);
+            }
+            for shard in touched {
+                let _sync = shared.synced[shard]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = shared.shards[shard].sync() {
+                    shared.stop();
+                    return Err(e.into());
+                }
+            }
+            shared.replaced.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(removed)
+    }
+
+    fn pin_entries_snapshot(&self, partition: PartitionId) -> Result<Vec<u8>, StoreError> {
+        let table = self
+            .shared
+            .pin_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(table.encode_partition(partition))
+    }
+
     /// Pins every blob staged when it is called, a batch at a time. See the
     /// module documentation.
     fn keep_staged(&mut self) -> Result<usize, StoreError> {
@@ -3537,6 +3693,7 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
             || name == INCOMING
             || is_write_name(&name)
             || is_pinned_tmp(&name)
+            || is_pin_keys_tmp(&name)
             || is_sync_tmp(&name)
         {
             report.findings.push(BlobFinding::new(
@@ -3544,6 +3701,25 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                 0,
                 "leftover temporary blob store file",
             ));
+        } else if parse_pin_keys_name(&name).is_some() {
+            match read_all_bytes(dir, &name) {
+                Ok(Some(bytes)) => match decode_entries(&bytes) {
+                    Ok(_) => {
+                        report.pinned_marks_checked += 1;
+                        report.bytes_checked += bytes.len() as u64;
+                    }
+                    Err(other) => {
+                        report
+                            .findings
+                            .push(BlobFinding::new(name, 0, other.to_string()))
+                    }
+                },
+                Ok(None) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
         } else if is_sync_name(&name) {
             match read_mark(dir, &name, SYNC_MAGIC) {
                 Ok(Mark::Holds(_)) => {

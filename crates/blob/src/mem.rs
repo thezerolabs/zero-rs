@@ -10,6 +10,7 @@ use zr_core::{
 };
 
 use crate::file::{BlobConfig, MAX_BLOB_BYTES, no_room, past_added};
+use crate::pins::PinKeyTable;
 use crate::scope::{BlobScope, Namer};
 
 /// A blob being written.
@@ -42,6 +43,8 @@ struct Blobs {
     next_id: u64,
     /// How far each partition's blobs have been pinned.
     pinned: HashMap<PartitionId, Lsn>,
+    /// Placement-keyed blob pins across partitions.
+    pin_keys: PinKeyTable,
     /// The latest time blobs were swept before.
     swept: Timestamp,
     /// Whether this store has joined a replication group as a whole replica.
@@ -151,6 +154,7 @@ impl MemBlobStore {
                 writes: BTreeMap::new(),
                 next_id: 1,
                 pinned: HashMap::new(),
+                pin_keys: PinKeyTable::default(),
                 swept: Timestamp(0),
                 joined: false,
                 sync_marks: HashMap::new(),
@@ -397,6 +401,43 @@ impl BlobStore for MemBlobStore {
             out.push(found);
         }
         Ok(())
+    }
+
+    fn pin_for_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        blobs: &[BlobRef],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        let start = out.len();
+        self.pin(blobs, out)?;
+        let mut state = self.lock();
+        for (blob, found) in blobs.iter().zip(&out[start..]) {
+            if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
+                state.pin_keys.insert(partition, placement_key, *blob)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_placement_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+    ) -> Result<usize, StoreError> {
+        let mut state = self.lock();
+        let (removed, orphans) = state
+            .pin_keys
+            .release_placement_key(partition, placement_key);
+        for blob in orphans {
+            state.stored.remove(&blob);
+        }
+        Ok(removed)
+    }
+
+    fn pin_entries_snapshot(&self, partition: PartitionId) -> Result<Vec<u8>, StoreError> {
+        Ok(self.lock().pin_keys.encode_partition(partition))
     }
 
     fn keep_staged(&mut self) -> Result<usize, StoreError> {

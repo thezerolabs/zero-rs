@@ -690,6 +690,49 @@ pub trait BlobStore: Send + 'static {
         Ok(())
     }
 
+    /// Keeps each blob of `blobs` for good and records a pin linking
+    /// `(partition, placement_key)` to each held blob so cryptographic erasure
+    /// of `placement_key` can later release its pins while preserving blobs
+    /// still pinned under any other placement key.
+    ///
+    /// The default ignores the placement key and delegates to
+    /// [`BlobStore::pin`].
+    fn pin_for_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        blobs: &[BlobRef],
+        out: &mut Vec<BlobPin>,
+    ) -> Result<(), StoreError> {
+        let _ = (partition, placement_key);
+        self.pin(blobs, out)
+    }
+
+    /// Releases every blob pin recorded under `(partition, placement_key)` and
+    /// removes any blob whose last recorded placement-key pin was released,
+    /// returning the number of pin entries released. Blobs still pinned under
+    /// any other placement key remain held.
+    ///
+    /// The default releases nothing and returns `Ok(0)`.
+    fn release_placement_key(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+    ) -> Result<usize, StoreError> {
+        let _ = (partition, placement_key);
+        Ok(0)
+    }
+
+    /// Returns the canonical deterministic binary encoding of all placement-key
+    /// pin entries recorded for `partition`, for byte-for-byte replica
+    /// convergence verification and inspection.
+    ///
+    /// The default returns an empty vector.
+    fn pin_entries_snapshot(&self, partition: PartitionId) -> Result<Vec<u8>, StoreError> {
+        let _ = partition;
+        Ok(Vec::new())
+    }
+
     /// Keeps every staged blob for good, durably, as [`BlobStore::pin`]
     /// does, and returns how many it kept. For a runtime that finds records
     /// released from the log that nothing pinned, any of which may name a
