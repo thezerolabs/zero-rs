@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zr_core::{
@@ -466,6 +467,31 @@ impl DiskVersion {
             }
         }
         by_id.into_iter().collect()
+    }
+
+    /// Inserts every distinct run [`FileId`] referenced by this version's [`RunList`] into `out`.
+    pub fn extend_file_ids(&self, out: &mut BTreeSet<FileId>) {
+        for level in &self.runs.levels {
+            for slot in level {
+                match slot {
+                    LevelSlot::Run(g) => {
+                        for f in &g.files {
+                            out.insert(f.id);
+                        }
+                    }
+                    LevelSlot::Merging(m) => {
+                        for g in &m.inputs {
+                            for f in &g.files {
+                                out.insert(f.id);
+                            }
+                        }
+                        for f in &m.outputs {
+                            out.insert(f.id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn resolved_memtable_range(
@@ -1480,9 +1506,16 @@ pub struct PieceStepOutcome {
 /// multiple [`DiskStore`] partitions sharing one [`BlockCache`] always size
 /// the shared cache from the summed node-wide declared bytes rather than a
 /// single partition overwriting the limit with only its own footers.
+///
+/// Entries are tagged with a monotonic generation token so dropping an older
+/// [`DiskStore`] handle after a partition reopen or tracker replacement cannot
+/// remove or overwrite the newer registration, and `*_and_follow` helpers call
+/// [`BlockCache::follow`] while holding the partition map mutex so concurrent
+/// updates never apply out of order.
 #[derive(Debug, Default)]
 pub struct SharedCacheTracker {
-    by_partition: Mutex<BTreeMap<u32, u64>>,
+    next_gen: AtomicU64,
+    by_partition: Mutex<BTreeMap<u32, (u64, u64)>>,
 }
 
 impl SharedCacheTracker {
@@ -1491,26 +1524,142 @@ impl SharedCacheTracker {
         SharedCacheTracker::default()
     }
 
-    /// Records `declared` filter and index bytes for `partition` and returns
-    /// the saturated sum across all currently registered partitions.
-    pub fn update(&self, partition: u32, declared: u64) -> u64 {
+    fn alloc_gen(&self) -> u64 {
+        self.next_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    fn sum_declared(map: &BTreeMap<u32, (u64, u64)>) -> u64 {
+        map.values()
+            .fold(0u64, |acc, &(_, v)| acc.saturating_add(v))
+    }
+
+    /// Registers `partition` with a fresh generation token and `declared` bytes,
+    /// returning `(generation, total_declared)`.
+    pub fn register(&self, partition: u32, declared: u64) -> (u64, u64) {
+        let generation = self.alloc_gen();
         let mut guard = self
             .by_partition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(partition, declared);
-        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+        guard.insert(partition, (generation, declared));
+        (generation, Self::sum_declared(&guard))
     }
 
-    /// Removes `partition` (for example on shutdown) and returns the remaining
-    /// saturated sum across still-registered partitions.
+    /// Atomically registers `partition` with a fresh generation token and updates
+    /// `cache` via [`BlockCache::follow`] while holding the tracker lock,
+    /// returning `(generation, cache_limit)`.
+    pub fn register_and_follow(
+        &self,
+        partition: u32,
+        declared: u64,
+        cache: &BlockCache,
+        set: Option<u64>,
+        account: u64,
+    ) -> (u64, u64) {
+        let generation = self.alloc_gen();
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(partition, (generation, declared));
+        let total = Self::sum_declared(&guard);
+        let limit = cache.follow(total, set, account);
+        (generation, limit)
+    }
+
+    /// Updates `declared` for `partition` only if its stored generation matches
+    /// `generation`, then invokes [`BlockCache::follow`] under the tracker lock
+    /// and returns the resulting cache limit.
+    pub fn update_gen_and_follow(
+        &self,
+        partition: u32,
+        generation: u64,
+        declared: u64,
+        cache: &BlockCache,
+        set: Option<u64>,
+        account: u64,
+    ) -> u64 {
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.get_mut(&partition)
+            && slot.0 == generation
+        {
+            slot.1 = declared;
+        }
+        let total = Self::sum_declared(&guard);
+        cache.follow(total, set, account)
+    }
+
+    /// Removes `partition` only if its stored generation equals `generation`,
+    /// returning `(removed, remaining_declared)`.
+    pub fn remove_gen(&self, partition: u32, generation: u64) -> (bool, u64) {
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = if guard
+            .get(&partition)
+            .is_some_and(|&(stored, _)| stored == generation)
+        {
+            guard.remove(&partition);
+            true
+        } else {
+            false
+        };
+        (removed, Self::sum_declared(&guard))
+    }
+
+    /// Removes `partition` only if its stored generation equals `generation`,
+    /// updating `cache` via [`BlockCache::follow`] under the tracker lock when
+    /// removed, and returns the remaining declared byte sum.
+    pub fn remove_gen_and_follow(
+        &self,
+        partition: u32,
+        generation: u64,
+        cache: &BlockCache,
+        set: Option<u64>,
+        account: u64,
+    ) -> u64 {
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let removed = if guard
+            .get(&partition)
+            .is_some_and(|&(stored, _)| stored == generation)
+        {
+            guard.remove(&partition);
+            true
+        } else {
+            false
+        };
+        let remaining = Self::sum_declared(&guard);
+        if removed {
+            let _ = cache.follow(remaining, set, account);
+        }
+        remaining
+    }
+
+    /// Records `declared` filter and index bytes for `partition` (assigning a
+    /// fresh generation token) and returns the saturated sum across all
+    /// currently registered partitions.
+    pub fn update(&self, partition: u32, declared: u64) -> u64 {
+        self.register(partition, declared).1
+    }
+
+    /// Unconditionally removes `partition` and returns the remaining saturated
+    /// sum across still-registered partitions.
     pub fn remove(&self, partition: u32) -> u64 {
         let mut guard = self
             .by_partition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(&partition);
-        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+        Self::sum_declared(&guard)
     }
 
     /// Returns the current saturated sum of declared filter and index bytes
@@ -1520,7 +1669,7 @@ impl SharedCacheTracker {
             .by_partition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+        Self::sum_declared(&guard)
     }
 }
 
@@ -1606,7 +1755,7 @@ pub struct DiskStore {
     views_made_exports: u64,
     views_revoked_for_budget: u64,
     cache: Arc<BlockCache>,
-    shared_cache_tracker: Option<(u32, Arc<SharedCacheTracker>)>,
+    shared_cache_tracker: Option<(u32, u64, Arc<SharedCacheTracker>)>,
     meta_cache: Arc<RunMetaCache>,
     prefetcher: PinnedPrefetcher,
     prefetch_pool: LoaderPool,
@@ -1803,16 +1952,27 @@ impl DiskStore {
             };
 
         // Size cache from live files' declared filter & index bytes (summed across partitions
-        // when sharing one node-wide BlockCache) within the memory account.
-        let effective_declared = match &shared_cache_tracker {
-            Some((pid, tracker)) => tracker.update(*pid, declared),
-            None => declared,
+        // atomically under the tracker lock when sharing one node-wide BlockCache).
+        let tracked_reg = match shared_cache_tracker {
+            Some((pid, tracker)) => {
+                let (gen_id, _) = tracker.register_and_follow(
+                    pid,
+                    declared,
+                    &block_cache,
+                    config.block_cache_bytes,
+                    config.cache_account_bytes,
+                );
+                Some((pid, gen_id, tracker))
+            }
+            None => {
+                let _ = block_cache.follow(
+                    declared,
+                    config.block_cache_bytes,
+                    config.cache_account_bytes,
+                );
+                None
+            }
         };
-        let _ = block_cache.follow(
-            effective_declared,
-            config.block_cache_bytes,
-            config.cache_account_bytes,
-        );
 
         let bs = settings.block_size as usize;
         let prefetcher = PinnedPrefetcher::from_footers(&footers_vec, bs, config.prefetch_rate_bps);
@@ -1877,7 +2037,7 @@ impl DiskStore {
             views_made_exports: 0,
             views_revoked_for_budget: 0,
             cache: block_cache,
-            shared_cache_tracker,
+            shared_cache_tracker: tracked_reg,
             meta_cache,
             prefetcher,
             prefetch_pool,
@@ -2064,15 +2224,21 @@ impl DiskStore {
     pub fn update_cache_from_footers(&self) -> u64 {
         let live_ids = self.levels.installed().file_ids();
         let declared = self.meta_cache.declared_bytes_for(&live_ids);
-        let total_declared = match &self.shared_cache_tracker {
-            Some((pid, tracker)) => tracker.update(*pid, declared),
-            None => declared,
-        };
-        self.cache.follow(
-            total_declared,
-            self.config.block_cache_bytes,
-            self.config.cache_account_bytes,
-        )
+        match &self.shared_cache_tracker {
+            Some((pid, gen_id, tracker)) => tracker.update_gen_and_follow(
+                *pid,
+                *gen_id,
+                declared,
+                &self.cache,
+                self.config.block_cache_bytes,
+                self.config.cache_account_bytes,
+            ),
+            None => self.cache.follow(
+                declared,
+                self.config.block_cache_bytes,
+                self.config.cache_account_bytes,
+            ),
+        }
     }
 
     /// Flushes the oldest frozen memtable to a level-0 run file (or adopts an identical file
@@ -2768,15 +2934,41 @@ impl DiskStore {
         combined
     }
 
-    /// Attaches or replaces the node-wide [`SharedCacheTracker`] for `partition` and immediately
-    /// refreshes the shared [`BlockCache`] limit from the combined declared bytes.
+    /// Whether [`StateStore::step`] currently has runnable flush or inline merge work.
+    pub fn has_step_work(&self) -> bool {
+        !self.frozen.is_empty()
+            || (self.config.run_merges_in_step
+                && !self.merges_stalled
+                && !self.pending_pieces.is_empty())
+    }
+
+    /// Attaches or replaces the node-wide [`SharedCacheTracker`] for `partition`,
+    /// detaching any prior registration first, and atomically refreshes the shared
+    /// [`BlockCache`] limit from the combined declared bytes.
     pub fn set_shared_cache_tracker(
         &mut self,
         partition: u32,
         tracker: Arc<SharedCacheTracker>,
     ) -> u64 {
-        self.shared_cache_tracker = Some((partition, tracker));
-        self.update_cache_from_footers()
+        if let Some((old_pid, old_gen, old_tracker)) = self.shared_cache_tracker.take() {
+            let _ = old_tracker.remove_gen_and_follow(
+                old_pid,
+                old_gen,
+                &self.cache,
+                self.config.block_cache_bytes,
+                self.config.cache_account_bytes,
+            );
+        }
+        let declared = self.declared_part_bytes();
+        let (gen_id, limit) = tracker.register_and_follow(
+            partition,
+            declared,
+            &self.cache,
+            self.config.block_cache_bytes,
+            self.config.cache_account_bytes,
+        );
+        self.shared_cache_tracker = Some((partition, gen_id, tracker));
+        limit
     }
 
     /// Checkpoint log position recovered when this store was opened (`Lsn::ZERO` when empty).
@@ -2835,8 +3027,14 @@ impl DiskStore {
 
 impl Drop for DiskStore {
     fn drop(&mut self) {
-        if let Some((pid, tracker)) = self.shared_cache_tracker.take() {
-            let _ = tracker.remove(pid);
+        if let Some((pid, gen_id, tracker)) = self.shared_cache_tracker.take() {
+            let _ = tracker.remove_gen_and_follow(
+                pid,
+                gen_id,
+                &self.cache,
+                self.config.block_cache_bytes,
+                self.config.cache_account_bytes,
+            );
         }
     }
 }

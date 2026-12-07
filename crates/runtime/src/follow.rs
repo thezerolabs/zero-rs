@@ -31,6 +31,7 @@ use zr_state::DiskStore;
 use zr_state::damage::RepairDisposition;
 use zr_state::merge::{
     BackgroundStep, DeviceActivity, RATE_WINDOW_NS, RateWindowSample, ThreadTimeSplit,
+    effective_device_rate,
 };
 use zr_state::reader::default_export_bytes;
 
@@ -38,7 +39,7 @@ use crate::catchup::deliver;
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
 use crate::group::{self, StandbyStart};
-use crate::load::{CHECKPOINTS, DiskTablesLink, FollowerTables};
+use crate::load::{CHECKPOINTS, DiskTablesLink, FollowerTables, SharedDeviceState};
 use crate::partition::panic_text;
 use crate::request::Stamped;
 use crate::scrub::Paced;
@@ -619,9 +620,9 @@ pub(crate) struct DiskStandby<A: App> {
     window_log_since_ns: u64,
     window_bg_occurred: bool,
     window_scrub_active: bool,
-    bg_active: bool,
     small_buf: Vec<u8>,
-    had_full_note: bool,
+    had_transient_note: bool,
+    had_sticky_note: bool,
 }
 
 impl<A: App> DiskStandby<A> {
@@ -662,9 +663,9 @@ impl<A: App> DiskStandby<A> {
             window_log_since_ns: start_ns,
             window_bg_occurred: false,
             window_scrub_active: false,
-            bg_active: false,
             small_buf: Vec::new(),
-            had_full_note: false,
+            had_transient_note: false,
+            had_sticky_note: false,
         }
     }
 
@@ -701,7 +702,7 @@ impl<A: App> DiskStandby<A> {
         Ok(copy)
     }
 
-    fn sync_view_pool(&mut self, link: &DiskTablesLink, now_ns: u64) {
+    fn sync_view_pool(&mut self, link: &DiskTablesLink, tables: &FollowerTables<A>, now_ns: u64) {
         let pid = u64::from(self.partition);
         let live_ids: BTreeSet<_> = self
             .store
@@ -715,11 +716,9 @@ impl<A: App> DiskStandby<A> {
             link.view_pool
                 .set_partition_export_bytes(pid, default_export_bytes(self.store.live_run_bytes()));
         }
-        let _ = link
-            .view_pool
-            .update_device_rate(self.store.rate_monitor().effective_rate_bps());
+        let _ = link.device.sync_view_pool(&link.view_pool);
         let _ = link.view_pool.enforce(now_ns);
-        self.store.set_reader_pins(link.view_pool.pinned_files(pid));
+        self.store.set_reader_pins(tables.collect_disk_pins());
         if let Some(pstats) = link.view_pool.partition_stats(pid) {
             self.store.set_reader_health_counts(
                 pstats.views_made_exports,
@@ -741,6 +740,7 @@ impl<A: App> DiskStandby<A> {
             ..
         } = self;
         let mut applied_any = false;
+        let mut paused_backpressure = false;
         let mut read_bytes = 0u64;
         let mut fatal: Option<String> = None;
         let read_res = reader.read(from, max, &mut |lsn, payload| {
@@ -775,6 +775,16 @@ impl<A: App> DiskStandby<A> {
             };
             let _ = store.end_record(small);
             applied_any = true;
+            if store.must_wait() {
+                // Stop reading further records immediately once frozen tables or
+                // runs owed reach the admission cap so flushes run before more
+                // memtables pile up.
+                paused_backpressure = true;
+                return Err(LogError::Corrupt {
+                    lsn,
+                    detail: String::new(),
+                });
+            }
             Ok(())
         });
         if applied_any {
@@ -782,7 +792,7 @@ impl<A: App> DiskStandby<A> {
             self.window_log_bytes = self.window_log_bytes.saturating_add(read_bytes);
             self.window_bytes_moved = self.window_bytes_moved.saturating_add(read_bytes);
         }
-        let log_err = if fatal.is_some() {
+        let log_err = if fatal.is_some() || paused_backpressure {
             None
         } else {
             read_res.err()
@@ -791,56 +801,72 @@ impl<A: App> DiskStandby<A> {
     }
 
     fn step_rate_and_background(&mut self, link: &DiskTablesLink, now_ns: u64) -> bool {
-        let dt_log = now_ns.saturating_sub(self.window_log_since_ns);
-        let log_write_rate_bps = if dt_log > 0 {
-            let scaled = u128::from(self.window_log_bytes).saturating_mul(1_000_000_000)
-                / u128::from(dt_log);
-            u64::try_from(scaled).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        let activity = DeviceActivity {
-            flush_active: self.store.frozen_count() > 0,
-            piece_active: self.store.pending_piece_count() > 0,
-            read_back_active: false,
-            stream_active: false,
-            log_write_rate_bps,
-        };
         let mut bg_progress = false;
-        match self
-            .store
-            .step_background_measure(wall_now_ms(), activity, None, None)
-        {
-            Ok(BackgroundStep::Running { .. }) => {
-                self.bg_active = true;
-                self.window_bg_occurred = true;
-                bg_progress = true;
+        // Elect partition 0 alone to step background device measurement and
+        // serialize access to `state-device/{measure,device}.tmp` across the node.
+        if self.partition == 0 {
+            let dt_log = now_ns.saturating_sub(self.window_log_since_ns);
+            let log_write_rate_bps = if dt_log > 0 {
+                let scaled = u128::from(self.window_log_bytes).saturating_mul(1_000_000_000)
+                    / u128::from(dt_log);
+                u64::try_from(scaled).unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            let activity = DeviceActivity {
+                flush_active: self.store.frozen_count() > 0,
+                piece_active: self.store.pending_piece_count() > 0,
+                read_back_active: false,
+                stream_active: false,
+                log_write_rate_bps,
+            };
+            let mut canonical = link.device.lock_io();
+            SharedDeviceState::reconcile(
+                &mut canonical,
+                self.store.rate_monitor_mut().record_mut(),
+            );
+            let step = self
+                .store
+                .step_background_measure(wall_now_ms(), activity, None, None);
+            SharedDeviceState::reconcile(
+                &mut canonical,
+                self.store.rate_monitor_mut().record_mut(),
+            );
+            match step {
+                Ok(BackgroundStep::Running { .. }) => {
+                    link.device.set_bg_active(true);
+                    self.window_bg_occurred = true;
+                    bg_progress = true;
+                }
+                Ok(BackgroundStep::Completed { .. }) => {
+                    link.device.set_bg_active(false);
+                    self.window_bg_occurred = true;
+                    // Update the shared pool with `min(B, L)`, not raw lifted `B`.
+                    let eff = effective_device_rate(&canonical);
+                    let _ = link.view_pool.update_device_rate(eff);
+                }
+                Ok(BackgroundStep::Abandoned { .. }) => {
+                    link.device.set_bg_active(false);
+                    self.window_bg_occurred = true;
+                }
+                Ok(
+                    BackgroundStep::Idle
+                    | BackgroundStep::WaitingForQuiet
+                    | BackgroundStep::CapReached { .. },
+                )
+                | Err(_) => {
+                    link.device.set_bg_active(false);
+                }
             }
-            Ok(BackgroundStep::Completed {
-                measured_rate_bps, ..
-            }) => {
-                self.bg_active = false;
-                self.window_bg_occurred = true;
-                let _ = link.view_pool.update_device_rate(measured_rate_bps);
-            }
-            Ok(BackgroundStep::Abandoned { .. }) => {
-                self.bg_active = false;
-                self.window_bg_occurred = true;
-            }
-            Ok(
-                BackgroundStep::Idle
-                | BackgroundStep::WaitingForQuiet
-                | BackgroundStep::CapReached { .. },
-            )
-            | Err(_) => {
-                self.bg_active = false;
-            }
+        } else if link.device.is_bg_active() {
+            self.window_bg_occurred = true;
         }
         self.window_peak_runs_owed = self.window_peak_runs_owed.max(self.store.runs_owed());
         let elapsed = now_ns.saturating_sub(self.last_window_ns);
         if elapsed >= RATE_WINDOW_NS {
             let loader_read_bytes = link.take_loader_read_bytes();
             let refused_now = self.store.admission().refused_total();
+            let bg_now = link.device.is_bg_active();
             let sample = RateWindowSample {
                 end_ns: now_ns,
                 wall_ms: wall_now_ms(),
@@ -849,7 +875,7 @@ impl<A: App> DiskStandby<A> {
                 loader_read_bytes,
                 scrub_active: self.window_scrub_active,
                 hold_occurred: false,
-                background_run_occurred: self.window_bg_occurred,
+                background_run_occurred: self.window_bg_occurred || bg_now,
                 backlogged: self.window_peak_runs_owed > 2,
                 runs_owed: self.window_peak_runs_owed,
                 commands_refused: refused_now.saturating_sub(self.window_refused_base),
@@ -859,10 +885,19 @@ impl<A: App> DiskStandby<A> {
                 },
                 piece_waiting_ns: 0,
             };
+            let mut canonical = link.device.lock_io();
+            SharedDeviceState::reconcile(
+                &mut canonical,
+                self.store.rate_monitor_mut().record_mut(),
+            );
             let _ = self.store.record_rate_window(sample);
-            let _ = link
-                .view_pool
-                .update_device_rate(self.store.rate_monitor().effective_rate_bps());
+            SharedDeviceState::reconcile(
+                &mut canonical,
+                self.store.rate_monitor_mut().record_mut(),
+            );
+            let eff = effective_device_rate(&canonical);
+            let _ = link.view_pool.update_device_rate(eff);
+            drop(canonical);
             self.last_window_ns = now_ns;
             self.window_bytes_moved = 0;
             self.window_io_ns = 0;
@@ -870,7 +905,7 @@ impl<A: App> DiskStandby<A> {
             self.window_refused_base = refused_now;
             self.window_log_bytes = 0;
             self.window_log_since_ns = now_ns;
-            self.window_bg_occurred = self.bg_active;
+            self.window_bg_occurred = bg_now;
             self.window_scrub_active = false;
         }
         bg_progress
@@ -1465,6 +1500,9 @@ impl<A: App> PartFollowers<A> {
             ds.store.mark_stopped(reason.clone());
         }
         if let Some(link) = self.tables.as_ref().and_then(FollowerTables::disk_link) {
+            if self.partition == 0 {
+                link.device.set_bg_active(false);
+            }
             link.set_stopped(reason.clone());
         }
         if let Some(halt) = part.halt.get() {
@@ -1491,7 +1529,6 @@ impl<A: App> PartFollowers<A> {
         };
         let waits = self.replica_wait.waits(now);
         let now_ns = shared.clock.now();
-        let pid = u64::from(self.partition);
         let view_dir_dyn: Arc<dyn Dir> = disk_link.view_dir.clone();
 
         let mut progress = false;
@@ -1499,6 +1536,8 @@ impl<A: App> PartFollowers<A> {
         let mut stop_reason: Option<String> = None;
         let mut note_update: Option<Option<String>> = None;
         let mut transient_fail = false;
+        let mut made_clean_progress = false;
+        let mut sealed_new = false;
         let (before, after, log_last);
 
         {
@@ -1507,37 +1546,81 @@ impl<A: App> PartFollowers<A> {
             };
             before = ds.applied();
 
-            for dmg in disk_link.take_damage() {
-                match ds.store.handle_damage(&dmg) {
-                    Ok(RepairDisposition::Repaired { .. }) => {
-                        progress = true;
-                    }
-                    Ok(RepairDisposition::NeedsPeer { file, reason, .. }) => {
-                        note_update = Some(Some(format!(
-                            "run file {file} requires peer repair: {reason}"
-                        )));
-                    }
-                    Ok(RepairDisposition::Unrecoverable { file, reason, .. }) => {
-                        stop_reason = Some(format!("unrecoverable run file {file}: {reason}"));
-                        break;
-                    }
-                    Err(err) => {
-                        note_update = Some(Some(format!("damage repair failed: {err}")));
-                    }
-                }
-            }
-
-            if stop_reason.is_none() && ds.store.is_stopped() {
+            if ds.store.is_stopped() {
+                // Discard queued loader damage once the store is already stopped
+                // so `handle_damage` never mutates files after fail-stop.
+                let _ = disk_link.take_damage();
+                let _ = disk_link.take_damage_dropped();
                 already_stopped = true;
-                ds.sync_view_pool(&disk_link, now_ns);
+                ds.sync_view_pool(&disk_link, tables, now_ns);
                 progress |= tables.housekeep();
             } else {
+                let dropped = disk_link.take_damage_dropped();
+                if dropped > 0 && !ds.had_sticky_note {
+                    ds.had_transient_note = true;
+                    note_update = Some(Some(format!(
+                        "dropped {dropped} damaged-range notification(s) while repair queue was full"
+                    )));
+                }
+                let damages = disk_link.take_damage();
+                if !damages.is_empty() {
+                    let pinned = tables.collect_disk_pins();
+                    let retained = ds.store.levels().retained_files(&pinned);
+                    for dmg in damages {
+                        // Ignore stale damage notifications for files already
+                        // unlinked outside the retained/pinned set.
+                        if !retained.contains(&dmg.file) {
+                            continue;
+                        }
+                        match ds.store.handle_damage(&dmg) {
+                            Ok(RepairDisposition::Repaired { .. }) => {
+                                progress = true;
+                                made_clean_progress = true;
+                                if ds.had_sticky_note
+                                    && ds.store.damage_tracker().marks().is_empty()
+                                {
+                                    ds.had_sticky_note = false;
+                                    note_update = Some(None);
+                                }
+                            }
+                            Ok(RepairDisposition::NeedsPeer { file, reason, .. }) => {
+                                ds.had_sticky_note = true;
+                                ds.had_transient_note = false;
+                                note_update = Some(Some(format!(
+                                    "run file {file} requires peer repair: {reason}"
+                                )));
+                            }
+                            Ok(RepairDisposition::Unrecoverable { file, reason, .. }) => {
+                                stop_reason =
+                                    Some(format!("unrecoverable run file {file}: {reason}"));
+                                break;
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::StorageFull => {
+                                transient_fail = true;
+                                if !ds.had_sticky_note {
+                                    ds.had_transient_note = true;
+                                    note_update = Some(Some(format!(
+                                        "damage repair deferred (disk full): {err}"
+                                    )));
+                                }
+                            }
+                            Err(err) => {
+                                stop_reason = Some(format!("damage repair failed: {err}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 if stop_reason.is_none() {
-                    if let Err(err) = ds.store.step_prefetch(now_ns) {
+                    if let Err(err) = ds.store.step_prefetch(now_ns)
+                        && !ds.had_sticky_note
+                        && note_update.is_none()
+                    {
+                        ds.had_transient_note = true;
                         note_update = Some(Some(format!("pinned cache read-ahead warning: {err}")));
                     }
-                    ds.store
-                        .set_reader_pins(disk_link.view_pool.pinned_files(pid));
+                    ds.store.set_reader_pins(tables.collect_disk_pins());
 
                     if !waits {
                         let t0 = shared.clock.now();
@@ -1552,17 +1635,16 @@ impl<A: App> PartFollowers<A> {
                             Ok(did_work) => {
                                 if did_work {
                                     progress = true;
+                                    made_clean_progress = true;
                                     ds.dirty_version = true;
-                                    if ds.had_full_note {
-                                        ds.had_full_note = false;
-                                        note_update = Some(None);
-                                    }
                                 }
                             }
                             Err(StoreError::Full(msg)) => {
-                                ds.had_full_note = true;
                                 transient_fail = true;
-                                note_update = Some(Some(msg));
+                                if !ds.had_sticky_note {
+                                    ds.had_transient_note = true;
+                                    note_update = Some(Some(msg));
+                                }
                             }
                             Err(err) => {
                                 stop_reason = Some(format!("disk state store failed: {err}"));
@@ -1575,6 +1657,7 @@ impl<A: App> PartFollowers<A> {
                     let (applied_any, fatal, log_err) = ds.apply_batch(DISK_APPLY_BATCH);
                     if applied_any {
                         progress = true;
+                        made_clean_progress = true;
                     }
                     if let Some(detail) = fatal {
                         stop_reason = Some(format!("disk standby apply failed: {detail}"));
@@ -1582,7 +1665,10 @@ impl<A: App> PartFollowers<A> {
                         && !applied_any
                     {
                         transient_fail = true;
-                        note_update = Some(Some(err.to_string()));
+                        if !ds.had_sticky_note {
+                            ds.had_transient_note = true;
+                            note_update = Some(Some(err.to_string()));
+                        }
                     }
                 }
 
@@ -1591,16 +1677,24 @@ impl<A: App> PartFollowers<A> {
                 {
                     ds.last_sealed_boundary = seal.boundary;
                     ds.newest_sealed_lsn = Lsn(seal.position);
+                    sealed_new = true;
                     let cp_ver =
                         Arc::new(ds.store.checkpoint_version().with_dir(view_dir_dyn.clone()));
                     tables.note_disk_checkpoint(cp_ver);
-                    if ds.had_full_note {
-                        ds.had_full_note = false;
-                        note_update = Some(None);
-                    }
                 }
 
-                ds.sync_view_pool(&disk_link, now_ns);
+                if stop_reason.is_none()
+                    && (made_clean_progress || sealed_new)
+                    && !transient_fail
+                    && note_update.is_none()
+                    && ds.had_transient_note
+                    && !ds.had_sticky_note
+                {
+                    ds.had_transient_note = false;
+                    note_update = Some(None);
+                }
+
+                ds.sync_view_pool(&disk_link, tables, now_ns);
 
                 if stop_reason.is_none() {
                     progress |= ds.step_rate_and_background(&disk_link, now_ns);
@@ -1623,7 +1717,7 @@ impl<A: App> PartFollowers<A> {
                             None
                         }
                     });
-                    if ds.store.frozen_count() > 0 || ds.store.pending_piece_count() > 0 {
+                    if ds.store.has_step_work() {
                         progress |= !transient_fail && !waits;
                     }
                 } else {
@@ -1631,7 +1725,11 @@ impl<A: App> PartFollowers<A> {
                 }
             }
 
-            disk_link.set_health(ds.store.health());
+            // When stopping fatally, `latch_disk_stop` publishes `stopped` health
+            // strictly after `mark_stopped`, `link.set_stopped`, and `halt.halt()`.
+            if stop_reason.is_none() {
+                disk_link.set_health(ds.store.health());
+            }
             after = ds.applied();
             log_last = ds.last();
         }
@@ -2202,7 +2300,12 @@ impl<A: App> PartFollowers<A> {
         if stopping {
             return;
         }
-        if self.disk_standby.as_ref().is_some_and(|ds| ds.bg_active) {
+        if self
+            .tables
+            .as_ref()
+            .and_then(FollowerTables::disk_link)
+            .is_some_and(|link| link.device.is_bg_active())
+        {
             return;
         }
         let now = Instant::now();
@@ -2244,8 +2347,8 @@ impl<A: App> PartFollowers<A> {
         let mut disk_stop_reason: Option<String> = None;
         let mut disk_full_note: Option<String> = None;
         let part_idx = self.partition as usize;
-        if let Some(disk_link) = self.tables.as_ref().and_then(|t| t.disk_link().cloned())
-            && let Some(ds) = &mut self.disk_standby
+        if let (Some(tables), Some(ds)) = (&self.tables, &mut self.disk_standby)
+            && let Some(disk_link) = tables.disk_link().cloned()
             && !ds.store.is_stopped()
             && !ds.core.is_poisoned()
         {
@@ -2270,8 +2373,11 @@ impl<A: App> PartFollowers<A> {
                         continue;
                     }
                 }
-                if ds.store.frozen_count() > 0 || ds.store.pending_piece_count() > 0 {
+                if ds.store.has_step_work() {
                     steps += 1;
+                    // Refresh live reader, loader, and published snapshot pins
+                    // before checkpoint seal reclamation can unlink obsolete runs.
+                    ds.store.set_reader_pins(tables.collect_disk_pins());
                     match ds.store.step() {
                         Ok(true) => {
                             if let Some(seal) = ds.store.levels().kept_seals().last()
@@ -2311,7 +2417,9 @@ impl<A: App> PartFollowers<A> {
                 ds.last_sealed_boundary = seal.boundary;
                 ds.newest_sealed_lsn = Lsn(seal.position);
             }
-            disk_link.set_health(ds.store.health());
+            if disk_stop_reason.is_none() {
+                disk_link.set_health(ds.store.health());
+            }
         }
         if let Some(reason) = disk_stop_reason {
             self.latch_disk_stop(shared, reason);

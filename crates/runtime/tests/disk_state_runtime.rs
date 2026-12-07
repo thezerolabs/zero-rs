@@ -145,8 +145,7 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
         .start()
         .expect("disk runtime starts");
 
-    let mut last_mem = Lsn::ZERO;
-    let mut last_disk = Lsn::ZERO;
+    let mut seed_disk_lsn = Lsn::ZERO;
 
     // Seed 20 numeric keys interleaved with 60 padding items so early numeric keys
     // flush into distinct run files and evict out of both the engine's table cache
@@ -154,7 +153,7 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
     for i in 0u64..20 {
         let key = format!("num-{i:04}").into_bytes();
         let val = (100 + i).to_le_bytes().to_vec();
-        let (ml, mr) = send_cmd(
+        let (_, mr) = send_cmd(
             &mem_rt,
             &key,
             Command::Put {
@@ -162,22 +161,20 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
                 value: val.clone(),
             },
         );
-        let (dl, dr) = send_cmd(
+        let (_, dr) = send_cmd(
             &disk_rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
         assert_eq!(mr, dr);
-        last_mem = ml;
-        last_disk = dl;
 
         for p in 0u64..3 {
             let pkey = format!("pad-{i:04}-{p}").into_bytes();
             let pval = patterned_bytes(i * 10 + p, 512);
-            let (ml, _) = send_cmd(
+            let _ = send_cmd(
                 &mem_rt,
                 &pkey,
                 Command::Put {
@@ -189,12 +186,11 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
                 &disk_rt,
                 &pkey,
                 Command::Put {
-                    item: pkey,
+                    item: pkey.clone(),
                     value: pval,
                 },
             );
-            last_mem = ml;
-            last_disk = dl;
+            seed_disk_lsn = dl;
         }
     }
 
@@ -207,24 +203,22 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
         .handle()
         .reader(0)
         .expect("disk reader")
-        .wait(last_disk, WAIT_TIMEOUT)
+        .wait(seed_disk_lsn, WAIT_TIMEOUT)
         .expect("disk reader caught up");
 
     // Issue two rounds of cold `Bump` commands, counter ops, and a range `Sum`.
     for _round in 0..2 {
         for i in 0u64..20 {
             let key = format!("num-{i:04}").into_bytes();
-            let (ml, mr) = send_cmd(&mem_rt, &key, Command::Bump { item: key.clone() });
-            let (dl, dr) = send_cmd(&disk_rt, &key, Command::Bump { item: key });
+            let (_, mr) = send_cmd(&mem_rt, &key, Command::Bump { item: key.clone() });
+            let (_, dr) = send_cmd(&disk_rt, &key, Command::Bump { item: key.clone() });
             assert_eq!(mr, dr, "bump reply diverged for num-{i:04}");
-            last_mem = ml;
-            last_disk = dl;
         }
     }
 
     for delta in [7i64, -2, 15, 4] {
         let ctr = b"ctr-main".to_vec();
-        let (ml, mr) = send_cmd(
+        let (_, mr) = send_cmd(
             &mem_rt,
             &ctr,
             Command::Add {
@@ -232,20 +226,18 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
                 n: delta,
             },
         );
-        let (dl, dr) = send_cmd(
+        let (_, dr) = send_cmd(
             &disk_rt,
             &ctr,
             Command::Add {
-                counter: ctr,
+                counter: ctr.clone(),
                 n: delta,
             },
         );
         assert_eq!(mr, dr);
-        last_mem = ml;
-        last_disk = dl;
     }
 
-    let (ml, mr) = send_cmd(
+    let (_, mr) = send_cmd(
         &mem_rt,
         b"ctr-main",
         Command::Count {
@@ -253,7 +245,7 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
             tag: b"tag-ctr".to_vec(),
         },
     );
-    let (dl, dr) = send_cmd(
+    let (_, dr) = send_cmd(
         &disk_rt,
         b"ctr-main",
         Command::Count {
@@ -262,10 +254,8 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
         },
     );
     assert_eq!(mr, dr);
-    last_mem = ml;
-    last_disk = dl;
 
-    let (ml, mr) = send_cmd(
+    let (last_mem, mr) = send_cmd(
         &mem_rt,
         b"num-0000",
         Command::Sum {
@@ -274,7 +264,7 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
             tag: b"tag-sum".to_vec(),
         },
     );
-    let (dl, dr) = send_cmd(
+    let (last_disk, dr) = send_cmd(
         &disk_rt,
         b"num-0000",
         Command::Sum {
@@ -284,8 +274,6 @@ fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
         },
     );
     assert_eq!(mr, dr);
-    last_mem = ml;
-    last_disk = dl;
 
     let mem_view = mem_rt
         .handle()
@@ -364,7 +352,7 @@ fn state_larger_than_cache_restarts_from_checkpoint_and_wal_tail() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -391,7 +379,7 @@ fn state_larger_than_cache_restarts_from_checkpoint_and_wal_tail() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -445,7 +433,13 @@ fn state_larger_than_cache_restarts_from_checkpoint_and_wal_tail() {
     assert_eq!(prev_cold, 1_005);
 
     let tail_key = format!("big-{:04}", total_items - 1).into_bytes();
-    let (_, prev_tail) = send_cmd(&rt2, &tail_key, Command::Bump { item: tail_key });
+    let (_, prev_tail) = send_cmd(
+        &rt2,
+        &tail_key,
+        Command::Bump {
+            item: tail_key.clone(),
+        },
+    );
     assert_eq!(prev_tail, 1_000 + total_items - 1);
 
     assert!(rt2.health().is_ok(), "{:?}", rt2.health());
@@ -477,7 +471,7 @@ fn damaged_newest_checkpoint_falls_back_to_older_checkpoint_and_wal_tail() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -500,7 +494,7 @@ fn damaged_newest_checkpoint_falls_back_to_older_checkpoint_and_wal_tail() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -659,7 +653,7 @@ fn log_release_respects_disk_store_floor_and_log_room_check() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -709,7 +703,7 @@ fn log_release_respects_disk_store_floor_and_log_room_check() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -718,16 +712,23 @@ fn log_release_respects_disk_store_floor_and_log_room_check() {
         rt.disk_store_health(0).is_some_and(|h| h.floor >= 80)
             && !log_dir.exists(&first_seg_name).unwrap_or(true)
     });
-    let floor_before_stop = rt.disk_store_health(0).expect("disk health").floor;
+    let handle = rt.handle();
     rt.shutdown();
+    // Read `floor` after shutdown joins the follower so any final seal completed
+    // while draining shutdown is reflected without racing the assertion.
+    let final_floor = handle.disk_store_health(0).expect("disk health").floor;
+    assert!(
+        (80..=100).contains(&final_floor),
+        "expected older kept checkpoint floor in 80..=100, got {final_floor}"
+    );
 
     let mut storage = DirStorage::new(root).segment_size(seg_size);
     let log = storage.log(0).expect("reopen log");
     let first = log.first().0;
     assert!(first > 1, "expected old log segments to be released");
     assert!(
-        first <= floor_before_stop + 1,
-        "log first ({first}) advanced past disk store floor ({floor_before_stop}) + 1"
+        first <= final_floor + 1,
+        "log first ({first}) advanced past disk store floor ({final_floor}) + 1"
     );
 }
 
@@ -832,7 +833,7 @@ fn multi_partition_shared_cache_write_accounting_and_view_pool_cleanup() {
             &rt,
             &key,
             Command::Put {
-                item: key,
+                item: key.clone(),
                 value: val,
             },
         );
@@ -860,7 +861,7 @@ fn multi_partition_shared_cache_write_accounting_and_view_pool_cleanup() {
         &rt,
         &marker0,
         Command::Put {
-            item: marker0,
+            item: marker0.clone(),
             value: b"m0".to_vec(),
         },
     );
@@ -904,7 +905,7 @@ fn multi_partition_shared_cache_write_accounting_and_view_pool_cleanup() {
         &rt,
         &marker1,
         Command::Put {
-            item: marker1,
+            item: marker1.clone(),
             value: b"m1".to_vec(),
         },
     );
@@ -1064,4 +1065,219 @@ fn failed_write_stops_store_and_refuses_further_changes_until_reopened() {
     );
     assert_eq!(query_item(&rt2, b"recovered"), Some(b"yes".to_vec()));
     rt2.shutdown();
+}
+
+#[test]
+fn multi_partition_lowered_device_rate_stays_lowered_on_shared_view_pool() {
+    use zr_state::listing::{DeviceRecord, RateSource};
+    use zr_state::merge::{default_view_pool_bytes, write_device_record};
+    use zr_state::run::Reads;
+
+    let (sim_disk, clock) = fast_sim_disk(77);
+    let root = sim_disk.dir("root");
+    let dev_dir = root.subdir("state-device").expect("state-device");
+    let rec = DeviceRecord {
+        rate: 6_000_000_000,
+        source: RateSource::Measured {
+            window_ms: 60_000,
+            run_ms: 600_000,
+        },
+        found_ms: 1_000,
+        provisional: false,
+        background_bytes: 0,
+        lowered: 500_000_000,
+        lowered_ms: 2_000,
+    };
+    write_device_record(&*dev_dir, &rec, Reads::Direct).expect("write device record");
+    root.sync().expect("sync root");
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(2)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 15, 4 * 1024);
+            cfg.disk_state = Some(DiskStoreConfig {
+                settings: Settings {
+                    block_size: 4096,
+                    table_bytes: 4 * 1024,
+                    snapshot_every: 15,
+                    tier_ratio: 2,
+                    piece_bytes: 64 * 1024,
+                    ..Settings::default()
+                },
+                stated_device_rate: None,
+                device_measure: DeviceMeasureMode::Never,
+                block_cache_bytes: Some(16 * 1024),
+                cache_account_bytes: 16 * 1024,
+                cache_shards: 1,
+                log_reserve_bytes: 0,
+                ..DiskStoreConfig::default()
+            });
+            cfg.view_pool_bytes = None;
+        })
+        .storage(DirStorage::new(root))
+        .start()
+        .expect("2-partition runtime starts");
+
+    let expected_pool = default_view_pool_bytes(500_000_000);
+    assert_eq!(
+        rt.view_pool_stats().expect("pool stats").limit_bytes,
+        expected_pool
+    );
+
+    // Exercise partition 0 while partition 1 stays idle across multiple follower rounds.
+    for i in 0..20usize {
+        let key = key_for_partition(&rt, 0, "lr", i);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: patterned_bytes(9_000 + i as u64, 256),
+            },
+        );
+    }
+    wait_until("partition 0 flushes under lowered rate", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0)
+    });
+    assert_eq!(
+        rt.view_pool_stats().expect("pool stats").limit_bytes,
+        expected_pool,
+        "idle partition must not raise shared view pool above lowered L"
+    );
+    assert!(rt.health().device_record_missing.is_empty());
+    rt.shutdown();
+}
+
+#[test]
+fn shared_cache_tracker_guards_stale_drop_and_replacement() {
+    use zr_core::{StateStore, TableSpec};
+    use zr_state::DiskStore;
+    use zr_state::cache::BlockCache;
+    use zr_state::disk::SharedCacheTracker;
+    use zr_state::merge::DeviceCounters;
+
+    let (sim_disk, clock) = fast_sim_disk(88);
+    let clock_arc = Arc::new(clock);
+    let p0_dir = sim_disk.dir("p0");
+    let p1_dir = sim_disk.dir("p1");
+    let dev_dir = sim_disk.dir("dev");
+    let tables = vec![TableSpec::records(ITEMS, "items")];
+    let cache = Arc::new(BlockCache::new(64 << 20, 1));
+    let counters = Arc::new(DeviceCounters::default());
+    let tracker_a = Arc::new(SharedCacheTracker::new());
+    let tracker_b = Arc::new(SharedCacheTracker::new());
+
+    let make_cfg = || DiskStoreConfig {
+        settings: Settings {
+            block_size: 4096,
+            table_bytes: 2048,
+            snapshot_every: 4,
+            tier_ratio: 2,
+            piece_bytes: 64 * 1024,
+            ..Settings::default()
+        },
+        stated_device_rate: Some(6_000_000_000),
+        device_measure: DeviceMeasureMode::Never,
+        block_cache_bytes: None,
+        cache_account_bytes: 64 << 20,
+        cache_shards: 1,
+        log_reserve_bytes: 0,
+        run_merges_in_step: false,
+        ..DiskStoreConfig::default()
+    };
+
+    let mut store_old = DiskStore::open_with_shared_tracked(
+        p0_dir.clone(),
+        dev_dir.clone(),
+        &tables,
+        make_cfg(),
+        clock_arc.clone(),
+        1_000,
+        cache.clone(),
+        counters.clone(),
+        0,
+        tracker_a.clone(),
+    )
+    .expect("open old p0");
+
+    for seq in 1u64..=12 {
+        let w = store_old.record(Lsn(seq)).expect("record");
+        w.put(ITEMS, format!("k-{seq:04}").as_bytes(), &[seq as u8; 400]);
+        let _ = store_old.end_record(vec![1]);
+        while store_old.frozen_count() > 0 {
+            let _ = store_old.flush_next().expect("flush");
+        }
+    }
+    // With `run_merges_in_step == false` and all frozen memtables flushed,
+    // `has_step_work` stays false even while merge pieces are queued.
+    assert!(!store_old.has_step_work());
+    let d0 = store_old.declared_part_bytes();
+    assert!(d0 > 0);
+    assert_eq!(tracker_a.total_declared(), d0);
+    assert_eq!(cache.declared(), d0);
+
+    // Open a newer instance of partition 0 on the same tracker before dropping `store_old`.
+    let mut store_new = DiskStore::open_with_shared_tracked(
+        p0_dir,
+        dev_dir.clone(),
+        &tables,
+        make_cfg(),
+        clock_arc.clone(),
+        2_000,
+        cache.clone(),
+        counters.clone(),
+        0,
+        tracker_a.clone(),
+    )
+    .expect("reopen p0");
+    let d0_new = store_new.declared_part_bytes();
+    assert!(d0_new > 0);
+    assert_eq!(tracker_a.total_declared(), d0_new);
+
+    // Dropping the stale instance must NOT remove `store_new`'s registration.
+    drop(store_old);
+    assert_eq!(tracker_a.total_declared(), d0_new);
+    assert_eq!(cache.declared(), d0_new);
+
+    // Replacing `store_new`'s tracker detaches `tracker_a` and updates `tracker_b`.
+    let _ = store_new.set_shared_cache_tracker(0, tracker_b.clone());
+    assert_eq!(tracker_a.total_declared(), 0);
+    assert_eq!(tracker_b.total_declared(), d0_new);
+    assert_eq!(cache.declared(), d0_new);
+
+    // Opening and then dropping partition 1 updates both `tracker_b` and `cache.declared()`.
+    let mut store_p1 = DiskStore::open_with_shared_tracked(
+        p1_dir,
+        dev_dir,
+        &tables,
+        make_cfg(),
+        clock_arc,
+        3_000,
+        cache.clone(),
+        counters,
+        1,
+        tracker_b.clone(),
+    )
+    .expect("open p1");
+    for seq in 1u64..=4 {
+        let w = store_p1.record(Lsn(seq)).expect("record p1");
+        w.put(ITEMS, format!("p1-{seq:04}").as_bytes(), &[seq as u8; 400]);
+        let _ = store_p1.end_record(vec![1]);
+        while store_p1.frozen_count() > 0 {
+            let _ = store_p1.flush_next().expect("flush p1");
+        }
+    }
+    let d1 = store_p1.declared_part_bytes();
+    assert!(d1 > 0);
+    assert_eq!(tracker_b.total_declared(), d0_new + d1);
+    assert_eq!(cache.declared(), d0_new + d1);
+
+    drop(store_p1);
+    assert_eq!(tracker_b.total_declared(), d0_new);
+    assert_eq!(cache.declared(), d0_new);
+    drop(store_new);
+    assert_eq!(tracker_b.total_declared(), 0);
+    assert_eq!(cache.declared(), 0);
 }

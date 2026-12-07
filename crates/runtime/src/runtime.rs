@@ -40,7 +40,7 @@ use crate::follow::{self, DiskStandby, OpenedViewsStart, PartFollowers, open_vie
 use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
-use crate::load::{self, PartitionTables, TablesConfig};
+use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
 use crate::shared::{
@@ -502,7 +502,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 base_disk_cfg.cache_shards.max(1),
             ));
             let cache_tracker = Arc::new(SharedCacheTracker::new());
-            let counters = Arc::new(DeviceCounters::new());
+            let counters = Arc::new(DeviceCounters::default());
             let wall_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -527,6 +527,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         } else {
             (None, None)
         };
+        let mut device_state: Option<Arc<SharedDeviceState>> = None;
         let mut tables_shared = Vec::new();
         let mut part_tables = Vec::new();
         let mut loader_parts = Vec::new();
@@ -729,8 +730,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let Some(residency) = residency else {
                     return bad("an application with tables is missing residency metadata");
                 };
+                let dev_state = device_state
+                    .get_or_insert_with(|| {
+                        SharedDeviceState::new(*opened_disk.store.rate_monitor().record())
+                    })
+                    .clone();
                 let _ =
-                    pool.update_device_rate(opened_disk.store.rate_monitor().effective_rate_bps());
+                    dev_state.seed_from(opened_disk.store.rate_monitor_mut().record_mut(), &pool);
                 let head_disk = opened_disk.store.disk_version();
                 let cp_disk = (!opened_disk.store.levels().kept_seals().is_empty())
                     .then(|| opened_disk.store.checkpoint_version());
@@ -747,6 +753,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     pool.clone(),
                     export_limit,
                     opened_disk.cache_tracker,
+                    dev_state,
                     initial_health,
                     &link_cfg,
                 );
@@ -759,7 +766,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     .into_iter()
                     .collect();
                 pool.update_live_files(pid, live_ids);
-                opened_disk.store.set_reader_pins(pool.pinned_files(pid));
+                opened_disk
+                    .store
+                    .set_reader_pins(link.follower.collect_disk_pins());
                 let newest_cp = opened_disk
                     .store
                     .levels()

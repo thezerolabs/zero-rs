@@ -24,6 +24,7 @@
 //! after the slot, and runs their housekeeping at each of its steps; while
 //! a view is held it wakes for that at least every `view_check`.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -39,7 +40,11 @@ use zr_engine::{Core, Engine, EngineConfig, EngineStats, LoadJob, Member, Replic
 use zr_io::{Clock, Dir};
 use zr_state::damage::{LoaderPool, RangeDamage};
 use zr_state::disk::{DiskStoreHealth, DiskVersion, SharedCacheTracker};
-use zr_state::{DiskSnapshot, ExportAwareDir, ReaderSettings, Readers, TablesVersion, ViewPool};
+use zr_state::listing::DeviceRecord;
+use zr_state::merge::effective_device_rate;
+use zr_state::{
+    DiskSnapshot, ExportAwareDir, FileId, ReaderSettings, Readers, TablesVersion, ViewPool,
+};
 
 use crate::config::RuntimeConfig;
 use crate::held::{Lease, Thread as HeldThread};
@@ -86,18 +91,124 @@ pub(crate) const LOADER: &str = "loader";
 /// standby drains them into [`DiskStore::handle_damage`](zr_state::DiskStore::handle_damage).
 const MAX_QUEUED_DAMAGE: usize = 256;
 
+/// Node-wide coordination for partitions sharing one store device directory
+/// (`state-device`).
+///
+/// Serializes `BackgroundMeasure` and `write_device_record` across follower
+/// threads so temporary files (`measure.tmp`, `device.tmp`) never race, tracks
+/// a single monotonic `min(B, L)` so an idle partition never raises the shared
+/// [`ViewPool`] above another partition's lowered `L`, and exposes a lock-free
+/// flag so every partition pauses its log scrub while background measurement
+/// runs.
+pub(crate) struct SharedDeviceState {
+    bg_active: AtomicBool,
+    canonical: Mutex<DeviceRecord>,
+}
+
+impl SharedDeviceState {
+    pub(crate) fn new(initial: DeviceRecord) -> Arc<SharedDeviceState> {
+        Arc::new(SharedDeviceState {
+            bg_active: AtomicBool::new(false),
+            canonical: Mutex::new(initial),
+        })
+    }
+
+    pub(crate) fn is_bg_active(&self) -> bool {
+        self.bg_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_bg_active(&self, active: bool) {
+        self.bg_active.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn lock_io(&self) -> MutexGuard<'_, DeviceRecord> {
+        lock(&self.canonical)
+    }
+
+    /// Merges `canonical` and `local` in place: adopts any provisional-to-final
+    /// `B` lift, keeps the larger `background_bytes`, and keeps the strictly
+    /// smaller non-zero lowered rate `L`.
+    pub(crate) fn reconcile(canonical: &mut DeviceRecord, local: &mut DeviceRecord) {
+        if canonical.provisional && !local.provisional {
+            canonical.rate = local.rate;
+            canonical.source = local.source;
+            canonical.found_ms = local.found_ms;
+            canonical.provisional = false;
+        } else if !canonical.provisional && local.provisional {
+            local.rate = canonical.rate;
+            local.source = canonical.source;
+            local.found_ms = canonical.found_ms;
+            local.provisional = false;
+        }
+        let bg = canonical.background_bytes.max(local.background_bytes);
+        canonical.background_bytes = bg;
+        local.background_bytes = bg;
+        let (best_l, best_ms) = match (canonical.lowered, local.lowered) {
+            (0, 0) => (0, 0),
+            (0, b) => (b, local.lowered_ms),
+            (a, 0) => (a, canonical.lowered_ms),
+            (a, b) if b < a => (b, local.lowered_ms),
+            (a, _) => (a, canonical.lowered_ms),
+        };
+        canonical.lowered = best_l;
+        canonical.lowered_ms = best_ms;
+        local.lowered = best_l;
+        local.lowered_ms = best_ms;
+    }
+
+    pub(crate) fn seed_from(&self, local: &mut DeviceRecord, pool: &ViewPool) -> u64 {
+        let mut canonical = self.lock_io();
+        Self::reconcile(&mut canonical, local);
+        let eff = effective_device_rate(&canonical);
+        let _ = pool.update_device_rate(eff);
+        eff
+    }
+
+    pub(crate) fn sync_view_pool(&self, pool: &ViewPool) -> u64 {
+        let canonical = self.lock_io();
+        let eff = effective_device_rate(&canonical);
+        pool.update_device_rate(eff)
+    }
+}
+
+/// RAII guard pinning a checked-out [`DiskVersion`] in `DiskTablesLink::active_loads`
+/// for the exact lifetime of a loader worker read (including panic unwind).
+pub(crate) struct LoaderCheckoutGuard {
+    link: Arc<DiskTablesLink>,
+    version: Arc<DiskVersion>,
+}
+
+impl LoaderCheckoutGuard {
+    pub(crate) fn version(&self) -> &Arc<DiskVersion> {
+        &self.version
+    }
+}
+
+impl Drop for LoaderCheckoutGuard {
+    fn drop(&mut self) {
+        let mut active = lock(&self.link.active_loads);
+        if let Some(pos) = active.iter().position(|v| Arc::ptr_eq(v, &self.version)) {
+            active.swap_remove(pos);
+        }
+    }
+}
+
 /// Shared disk-state metadata linking a partition's standby follower, loader
-/// worker threads, reader views, shared cache tracker, and health queries.
+/// worker threads, reader views, shared cache tracker, shared device state,
+/// and health queries.
 pub(crate) struct DiskTablesLink {
     pub(crate) view_dir: Arc<ExportAwareDir>,
     pub(crate) view_pool: Arc<ViewPool>,
     pub(crate) cache_tracker: Arc<SharedCacheTracker>,
+    pub(crate) device: Arc<SharedDeviceState>,
+    /// Lock order: always acquire `disk_slot` before `active_loads`.
     disk_slot: Mutex<Arc<DiskVersion>>,
+    active_loads: Mutex<Vec<Arc<DiskVersion>>>,
     damage: Mutex<Vec<RangeDamage>>,
+    damage_dropped: AtomicU64,
     health: Mutex<Option<DiskStoreHealth>>,
     stopped: OnceLock<String>,
     loader_read_bytes: AtomicU64,
-    grouped_lookups: AtomicU64,
 }
 
 impl DiskTablesLink {
@@ -106,23 +217,56 @@ impl DiskTablesLink {
         view_dir: Arc<ExportAwareDir>,
         view_pool: Arc<ViewPool>,
         cache_tracker: Arc<SharedCacheTracker>,
+        device: Arc<SharedDeviceState>,
         initial_health: DiskStoreHealth,
     ) -> Arc<DiskTablesLink> {
         Arc::new(DiskTablesLink {
             view_dir,
             view_pool,
             cache_tracker,
+            device,
             disk_slot: Mutex::new(head),
+            active_loads: Mutex::new(Vec::new()),
             damage: Mutex::new(Vec::new()),
+            damage_dropped: AtomicU64::new(0),
             health: Mutex::new(Some(initial_health)),
             stopped: OnceLock::new(),
             loader_read_bytes: AtomicU64::new(0),
-            grouped_lookups: AtomicU64::new(0),
         })
     }
 
-    pub(crate) fn newest(&self) -> Arc<DiskVersion> {
-        lock(&self.disk_slot).clone()
+    /// Atomically checks out the newest [`DiskVersion`] and registers it in
+    /// `active_loads` while holding `disk_slot`, leaving zero window for
+    /// checkpoint reclamation to unlink its `.run` files mid-read.
+    pub(crate) fn checkout_newest(self: &Arc<Self>) -> LoaderCheckoutGuard {
+        let slot = lock(&self.disk_slot);
+        let version = Arc::clone(&*slot);
+        lock(&self.active_loads).push(Arc::clone(&version));
+        drop(slot);
+        LoaderCheckoutGuard {
+            link: Arc::clone(self),
+            version,
+        }
+    }
+
+    fn newest_position(&self) -> Lsn {
+        lock(&self.disk_slot).position()
+    }
+
+    fn try_newest(&self) -> Option<Arc<DiskVersion>> {
+        try_lock(&self.disk_slot).map(|slot| Arc::clone(&*slot))
+    }
+
+    /// Appends every run [`FileId`] referenced by `disk_slot` or any active
+    /// loader checkout into `out` using the canonical `disk_slot -> active_loads`
+    /// lock order.
+    pub(crate) fn collect_loader_pins(&self, out: &mut BTreeSet<FileId>) {
+        let slot = lock(&self.disk_slot);
+        slot.extend_file_ids(out);
+        let active = lock(&self.active_loads);
+        for ver in active.iter() {
+            ver.extend_file_ids(out);
+        }
     }
 
     fn try_set(&self, version: Arc<DiskVersion>) -> bool {
@@ -139,20 +283,26 @@ impl DiskTablesLink {
         }
         let mut queue = lock(&self.damage);
         for item in items {
-            if queue.len() >= MAX_QUEUED_DAMAGE {
-                break;
-            }
-            if !queue
+            if queue
                 .iter()
                 .any(|existing| existing.file == item.file && existing.slot == item.slot)
             {
-                queue.push(item);
+                continue;
             }
+            if queue.len() >= MAX_QUEUED_DAMAGE {
+                self.damage_dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            queue.push(item);
         }
     }
 
     pub(crate) fn take_damage(&self) -> Vec<RangeDamage> {
         std::mem::take(&mut *lock(&self.damage))
+    }
+
+    pub(crate) fn take_damage_dropped(&self) -> u64 {
+        self.damage_dropped.swap(0, Ordering::Relaxed)
     }
 
     pub(crate) fn set_health(&self, health: DiskStoreHealth) {
@@ -173,11 +323,6 @@ impl DiskTablesLink {
 
     pub(crate) fn take_loader_read_bytes(&self) -> u64 {
         self.loader_read_bytes.swap(0, Ordering::Relaxed)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn grouped_lookups(&self) -> u64 {
-        self.grouped_lookups.load(Ordering::Relaxed)
     }
 }
 
@@ -217,7 +362,6 @@ impl StateVersion for GroupedDiskVersion {
         let mut pool = lock(&self.pool);
         let res = self.inner.lookup_grouped(table, key, &mut pool)?;
         drop(pool);
-        self.disk.grouped_lookups.fetch_add(1, Ordering::Relaxed);
         if res.parts_read > 0 {
             let block_bytes =
                 (res.parts_read as u64).saturating_mul(self.inner.block_size() as u64);
@@ -282,6 +426,9 @@ struct Copying<A: App> {
     asked: Option<Lsn>,
     /// The copy, or why there is none.
     given: Option<Result<Core<A>, String>>,
+    /// Matching disk-backed version bundled with `given` so the partition
+    /// thread never takes a blocking `disk_slot` lock after `engine.rebuild`.
+    disk_version: Option<Arc<DiskVersion>>,
 }
 
 /// What one partition's engine, standby, loader, edges and readers share.
@@ -463,16 +610,27 @@ pub(crate) struct PartitionTables<A: App> {
     asked: bool,
     /// Whether what health reads is behind the engine's.
     health_behind: bool,
+    /// Whether this partition's engine has already observed and applied a
+    /// latched disk-store stop reason (prevents `has_news` from staying true
+    /// after halting).
+    disk_halted: bool,
 }
 
 impl<A: App> PartitionTables<A> {
     /// Whether anything waits for the partition thread: a version, a load,
-    /// a copy of the standby, or an ask for one it could not make yet.
+    /// a copy of the standby, an ask for one it could not make yet, or an
+    /// unhandled fatal disk-store stop.
     pub(crate) fn has_news(&self) -> bool {
         !self.versions.is_empty()
             || !self.done.is_empty()
             || (self.copies
                 && (self.shared.copy_given.load(Ordering::Acquire) || self.copy_unasked))
+            || (!self.disk_halted
+                && self
+                    .shared
+                    .disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.stopped().is_some()))
     }
 
     /// Writes what health reads of the tables when the engine's counters
@@ -641,21 +799,28 @@ impl<A: App> PartitionTables<A> {
             }
             worked = true;
         }
-        if let Some(disk) = &self.shared.disk
+        if !self.disk_halted
+            && let Some(disk) = &self.shared.disk
             && let Some(reason) = disk.stopped()
             && let Some(eng) = engine.as_deref_mut()
-            && !eng.is_stopped()
         {
-            eng.halt(reason);
-            worked = true;
+            if !eng.is_stopped() {
+                eng.halt(reason);
+                worked = true;
+            }
+            self.disk_halted = true;
         }
         if self.copies
             && self.copy_asked.is_some()
             && self.shared.copy_given.load(Ordering::Acquire)
             && let Some(engine) = engine
         {
-            let given = try_lock(&self.shared.copying).and_then(|mut copying| copying.given.take());
-            if let Some(given) = given {
+            let taken = try_lock(&self.shared.copying).and_then(|mut copying| {
+                let given = copying.given.take()?;
+                let disk_ver = copying.disk_version.take();
+                Some((given, disk_ver))
+            });
+            if let Some((given, disk_ver)) = taken {
                 self.shared.copy_given.store(false, Ordering::Release);
                 self.copy_asked = None;
                 let built = given.and_then(|core| engine.rebuild(core).map_err(|e| e.to_string()));
@@ -664,8 +829,9 @@ impl<A: App> PartitionTables<A> {
                     // partition stops, and health says why.
                     panic!("the engine could not be built again from its standby: {why}");
                 }
-                if let Some(disk) = &self.shared.disk
-                    && let Some(old) = engine.take_version(disk.newest())
+                if let Some(ver) =
+                    disk_ver.or_else(|| self.shared.disk.as_ref().and_then(|d| d.try_newest()))
+                    && let Some(old) = engine.take_version(ver)
                 {
                     self.retire(old);
                 }
@@ -771,6 +937,7 @@ impl<A: App> PartitionTables<A> {
                     Some(mut copying) => {
                         copying.asked = Some(at);
                         copying.given = None;
+                        copying.disk_version = None;
                         self.shared.copy_given.store(false, Ordering::Release);
                         self.copy_asked = Some(at);
                         wake_follower = true;
@@ -807,6 +974,12 @@ pub(crate) struct FollowerTables<A: App> {
     unread_disk: Option<Arc<DiskVersion>>,
     /// Disk-backed checkpoint version waiting to be published to `readers`.
     unread_checkpoint: Option<Arc<DiskVersion>>,
+    /// Most recent disk-backed `Fresh` version currently installed inside
+    /// `readers` (kept pinned even before any caller opens a `View` on it).
+    last_fresh_disk: Option<Arc<DiskVersion>>,
+    /// Most recent disk-backed `Checkpoint` version currently installed inside
+    /// `readers` (kept pinned even before any caller opens a checkpoint view).
+    last_checkpoint_disk: Option<Arc<DiskVersion>>,
     /// The position of the version in the slot.
     slotted: Lsn,
     last: Option<Instant>,
@@ -1022,6 +1195,33 @@ impl<A: App> FollowerTables<A> {
         true
     }
 
+    /// Collects the complete set of run [`FileId`]s currently protected from
+    /// primary-directory checkpoint reclamation:
+    /// - active non-exported pooled reader holds (`view_pool.pinned_files`),
+    /// - the shared loader `disk_slot` and every in-flight loader checkout,
+    /// - the newest published-but-unheld `Fresh` and `Checkpoint` snapshots,
+    /// - staged `unslotted_disk`, `unread_disk`, and `unread_checkpoint` versions.
+    pub(crate) fn collect_disk_pins(&self) -> BTreeSet<FileId> {
+        let Some(disk) = &self.shared.disk else {
+            return BTreeSet::new();
+        };
+        let mut pins = disk.view_pool.pinned_files(u64::from(self.partition));
+        disk.collect_loader_pins(&mut pins);
+        for ver in [
+            self.unslotted_disk.as_ref(),
+            self.unread_disk.as_ref(),
+            self.unread_checkpoint.as_ref(),
+            self.last_fresh_disk.as_ref(),
+            self.last_checkpoint_disk.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ver.extend_file_ids(&mut pins);
+        }
+        pins
+    }
+
     /// Answers any pending single-node engine rebuild copy request once the
     /// disk-backed standby reaches the requested position.
     pub(crate) fn answer_disk_copy(
@@ -1055,12 +1255,14 @@ impl<A: App> FollowerTables<A> {
             }
         };
         copying.asked = None;
+        copying.disk_version = staged.clone();
         copying.given = Some(given);
         drop(copying);
         if let Some(ver) = staged
             && ver.position() >= self.slotted
         {
             self.unslotted_disk = Some(ver);
+            let _ = self.try_slot_disk();
         }
         self.shared.copy_given.store(true, Ordering::Release);
         shared.parts[self.partition as usize].wake();
@@ -1125,13 +1327,17 @@ impl<A: App> FollowerTables<A> {
         let tick = self.shared.clock.now();
         if let Some(version) = self.unread_disk.take() {
             let snap = Arc::new(DiskSnapshot::new(version.clone()));
-            if self.shared.readers.publish(snap, tick).is_err() {
+            if self.shared.readers.publish(snap, tick).is_ok() {
+                self.last_fresh_disk = Some(version);
+            } else {
                 self.unread_disk = Some(version);
             }
         }
         if let Some(cp_version) = self.unread_checkpoint.take() {
             let snap = Arc::new(DiskSnapshot::new(cp_version.clone()));
-            if self.shared.readers.publish_checkpoint(snap, tick).is_err() {
+            if self.shared.readers.publish_checkpoint(snap, tick).is_ok() {
+                self.last_checkpoint_disk = Some(cp_version);
+            } else {
                 self.unread_checkpoint = Some(cp_version);
             }
         }
@@ -1205,6 +1411,7 @@ impl<A: App> FollowerTables<A> {
             }
         };
         copying.asked = None;
+        copying.disk_version = None;
         copying.given = Some(given);
         drop(copying);
         if let Some(version) = staged {
@@ -1273,7 +1480,8 @@ impl<A: App> LoaderPart<A> {
     ) {
         if let Some(disk) = &self.shared.disk {
             for _ in 0..READS {
-                let dv = disk.newest();
+                let checkout = disk.checkout_newest();
+                let dv = Arc::clone(checkout.version());
                 let bs = dv.block_size();
                 let align = dv.read_align();
                 let pool = match pool_slot.take() {
@@ -1288,8 +1496,8 @@ impl<A: App> LoaderPart<A> {
                 };
                 job.run(&grouped);
                 *pool_slot = Some((bs, align, grouped.into_pool()));
-                let newest = disk.newest();
-                if newest.position() <= job.read_at() {
+                drop(checkout);
+                if disk.newest_position() <= job.read_at() {
                     return;
                 }
             }
@@ -1585,6 +1793,7 @@ pub(crate) fn link_disk<A: App>(
     view_pool: Arc<ViewPool>,
     export_bytes: u64,
     cache_tracker: Arc<SharedCacheTracker>,
+    device: Arc<SharedDeviceState>,
     initial_health: DiskStoreHealth,
     cfg: &TablesConfig,
 ) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
@@ -1594,20 +1803,25 @@ pub(crate) fn link_disk<A: App>(
     let view_dyn: Arc<dyn Dir> = view_dir.clone();
     let head_ver = Arc::new(head.with_dir(view_dyn.clone()));
     let now = cfg.clock.now();
-    let _ = readers.publish(Arc::new(DiskSnapshot::new(head_ver.clone())), now);
-    if let Some(cp) = checkpoint {
-        let cp_ver = Arc::new(cp.with_dir(view_dyn));
-        let _ = readers.publish_checkpoint(Arc::new(DiskSnapshot::new(cp_ver)), now);
-    }
+    let published_fresh = readers
+        .publish(Arc::new(DiskSnapshot::new(head_ver.clone())), now)
+        .is_ok();
+    let initial_cp = checkpoint.map(|cp| Arc::new(cp.with_dir(view_dyn)));
+    let published_cp = initial_cp.as_ref().is_some_and(|cp_ver| {
+        readers
+            .publish_checkpoint(Arc::new(DiskSnapshot::new(cp_ver.clone())), now)
+            .is_ok()
+    });
     let disk_link = DiskTablesLink::new(
         head_ver.clone(),
         view_dir.clone(),
         view_pool,
         cache_tracker,
+        device,
         initial_health,
     );
     let head_dyn: Arc<dyn StateVersion> = head_ver.clone();
-    let link = link_parts_with_readers(
+    let mut link = link_parts_with_readers(
         residency,
         head_dyn,
         readers,
@@ -1617,6 +1831,18 @@ pub(crate) fn link_disk<A: App>(
         1,
         true,
     );
+    if published_fresh {
+        link.follower.last_fresh_disk = Some(head_ver.clone());
+    } else {
+        link.follower.unread_disk = Some(head_ver.clone());
+    }
+    if let Some(cp_ver) = initial_cp {
+        if published_cp {
+            link.follower.last_checkpoint_disk = Some(cp_ver);
+        } else {
+            link.follower.unread_checkpoint = Some(cp_ver);
+        }
+    }
     (link, view_dir, head_ver)
 }
 
@@ -1672,6 +1898,7 @@ fn link_parts_with_readers<A: App>(
         copying: Mutex::new(Copying {
             asked: None,
             given: None,
+            disk_version: None,
         }),
         copy_given: AtomicBool::new(false),
         hints_sent: AtomicU64::new(0),
@@ -1703,6 +1930,7 @@ fn link_parts_with_readers<A: App>(
             copy_unasked: false,
             asked: false,
             health_behind: false,
+            disk_halted: false,
         },
         follower: FollowerTables {
             shared: shared.clone(),
@@ -1715,6 +1943,8 @@ fn link_parts_with_readers<A: App>(
             unslotted_disk: None,
             unread_disk: None,
             unread_checkpoint: None,
+            last_fresh_disk: None,
+            last_checkpoint_disk: None,
             slotted,
             last: None,
             gap: cfg.publish_gap,
@@ -2190,5 +2420,288 @@ mod tests {
         assert_eq!(tables.hints_dropped.load(Ordering::Relaxed), 0);
         drop(port);
         runtime.shutdown();
+    }
+
+    #[test]
+    fn active_loader_checkout_pins_run_files_across_compaction_and_ignores_stale_damage() {
+        use std::collections::BTreeSet;
+        use zr_io::{Faults, SimClock, SimDisk};
+        use zr_state::damage::{LoaderPool, RangeDamage};
+        use zr_state::listing::DamageCheck;
+        use zr_state::merge::DeviceMeasureMode;
+        use zr_state::{DiskStoreConfig, FileId, Settings};
+        use zr_testkit::shelf::ITEMS;
+
+        use super::MAX_QUEUED_DAMAGE;
+        use crate::DirStorage;
+
+        let clock = SimClock::new(91);
+        let sim_disk = SimDisk::new(91, clock.clone());
+        sim_disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let root = sim_disk.dir("root");
+        let rt = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .clock(Arc::new(clock))
+            .configure(|cfg| {
+                cfg.snapshot_every = 10;
+                cfg.publish_gap = Duration::from_millis(1);
+                cfg.publish_floor = Duration::from_millis(1);
+                cfg.follower_idle = Duration::from_millis(1);
+                cfg.engine.state_table_bytes = 2 * 1024;
+                cfg.engine.pin_bytes = 0;
+                cfg.disk_state = Some(DiskStoreConfig {
+                    settings: Settings {
+                        block_size: 4096,
+                        table_bytes: 2 * 1024,
+                        snapshot_every: 10,
+                        tier_ratio: 2,
+                        piece_bytes: 64 * 1024,
+                        ..Settings::default()
+                    },
+                    stated_device_rate: Some(6_000_000_000),
+                    device_measure: DeviceMeasureMode::Never,
+                    block_cache_bytes: Some(8 * 1024),
+                    cache_account_bytes: 8 * 1024,
+                    cache_shards: 1,
+                    log_reserve_bytes: 0,
+                    ..DiskStoreConfig::default()
+                });
+            })
+            .storage(DirStorage::new(root))
+            .start()
+            .expect("disk runtime starts");
+
+        let handle = rt.handle();
+        let watch_key = b"pin-0000".to_vec();
+        let watch_val = vec![0x42u8; 512];
+        for i in 0u64..24 {
+            let k = format!("pin-{i:04}").into_bytes();
+            let v = if i == 0 {
+                watch_val.clone()
+            } else {
+                vec![(i & 0xff) as u8; 512]
+            };
+            assert!(matches!(
+                handle
+                    .command(k.clone(), Command::Put { item: k, value: v })
+                    .wait(),
+                Outcome::Accepted { .. }
+            ));
+        }
+
+        let deadline = Instant::now() + LONG;
+        while Instant::now() < deadline {
+            if rt
+                .disk_store_health(0)
+                .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Emit one marker write and wait so `disk_slot` contains flushed `.run` files.
+        let marker_lsn = match handle
+            .command(
+                b"marker".to_vec(),
+                Command::Put {
+                    item: b"marker".to_vec(),
+                    value: b"ok".to_vec(),
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { position, .. } => position.lsn,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let _ = handle
+            .reader(0)
+            .expect("reader")
+            .wait(marker_lsn, LONG)
+            .expect("reader caught up");
+
+        let disk_link = Arc::clone(
+            rt.shared.parts[0]
+                .tables
+                .get()
+                .expect("tables")
+                .disk
+                .as_ref()
+                .expect("disk link"),
+        );
+        let checkout = disk_link.checkout_newest();
+        let mut pinned_ids: BTreeSet<FileId> = BTreeSet::new();
+        checkout.version().extend_file_ids(&mut pinned_ids);
+        assert!(
+            !pinned_ids.is_empty(),
+            "checked-out DiskVersion should reference flushed run files"
+        );
+
+        // Overwrite across 9 more checkpoint boundaries so compactions and seal
+        // evictions would unlink `checkout`'s obsolete runs if not pinned.
+        for round in 1u64..=4 {
+            for i in 0u64..24 {
+                let k = format!("pin-{i:04}").into_bytes();
+                let v = vec![((round * 17 + i) & 0xff) as u8; 512];
+                assert!(matches!(
+                    handle
+                        .command(k.clone(), Command::Put { item: k, value: v })
+                        .wait(),
+                    Outcome::Accepted { .. }
+                ));
+            }
+        }
+        let deadline = Instant::now() + LONG;
+        while Instant::now() < deadline {
+            if rt
+                .disk_store_health(0)
+                .is_some_and(|h| h.floor >= 80 && h.frozen_tables == 0 && h.runs_owed == 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let state_dir = sim_disk.dir("root/p0000/state");
+        for fid in &pinned_ids {
+            assert!(
+                state_dir
+                    .exists(&fid.file_name())
+                    .expect("check pinned run exists"),
+                "active loader checkout run file {} was unlinked mid-read",
+                fid.file_name()
+            );
+        }
+        let mut pool = LoaderPool::new(
+            checkout.version().block_size(),
+            checkout.version().read_align(),
+        );
+        let lookup = checkout
+            .version()
+            .lookup_grouped(ITEMS, &watch_key, &mut pool)
+            .expect("lookup on pinned checkout succeeds");
+        assert!(lookup.resolved);
+        assert!(lookup.damaged.is_empty());
+        assert_eq!(lookup.value, Some(watch_val));
+        drop(checkout);
+
+        // Queue overflow drops are counted, and stale damage notifications for
+        // already-reclaimed files are ignored without halting the partition.
+        let overflow = (0..=(MAX_QUEUED_DAMAGE + 4))
+            .map(|i| RangeDamage {
+                file: FileId::new(900_000 + i as u64, 0, 0).expect("file id"),
+                slot: 0,
+                check: DamageCheck::Checksum,
+                reason: "stale reclaimed file".to_string(),
+            })
+            .collect();
+        disk_link.push_damage(overflow);
+        assert_eq!(disk_link.take_damage_dropped(), 5);
+        // Re-push a single stale entry so the follower drains and discards it.
+        let _ = disk_link.take_damage();
+        disk_link.push_damage(vec![RangeDamage {
+            file: FileId::new(999_999, 0, 0).expect("file id"),
+            slot: 0,
+            check: DamageCheck::Checksum,
+            reason: "stale reclaimed file".to_string(),
+        }]);
+        let after_stale = match handle
+            .command(
+                b"after-stale".to_vec(),
+                Command::Put {
+                    item: b"after-stale".to_vec(),
+                    value: b"ok".to_vec(),
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { position, .. } => position.lsn,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let _ = handle
+            .reader(0)
+            .expect("reader")
+            .wait(after_stale, LONG)
+            .expect("reader caught up after stale damage");
+        assert!(rt.health().is_ok(), "{:?}", rt.health());
+        let dh = rt.disk_store_health(0).expect("disk health");
+        assert!(dh.stopped.is_none());
+        assert!(dh.damage_marks.is_empty());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn shared_device_state_keeps_lowered_rate_across_idle_partitions_and_bg_lift() {
+        use zr_state::ViewPool;
+        use zr_state::listing::{DeviceRecord, RateSource};
+        use zr_state::merge::{default_view_pool_bytes, effective_device_rate};
+
+        use super::SharedDeviceState;
+
+        let provisional = DeviceRecord {
+            rate: 1_000_000_000,
+            source: RateSource::Measured {
+                window_ms: 2_000,
+                run_ms: 10_000,
+            },
+            found_ms: 1_000,
+            provisional: true,
+            background_bytes: 0,
+            lowered: 0,
+            lowered_ms: 0,
+        };
+        let pool = ViewPool::for_device_rate(provisional.rate, None);
+        let shared = SharedDeviceState::new(provisional);
+
+        // Partition 0 lowers `L` to 400 MB/s.
+        let mut p0_rec = provisional;
+        p0_rec.lowered = 400_000_000;
+        p0_rec.lowered_ms = 2_000;
+        assert_eq!(shared.seed_from(&mut p0_rec, &pool), 400_000_000);
+        assert_eq!(pool.limit_bytes(), default_view_pool_bytes(400_000_000));
+
+        // Idle partition 1 still holds `lowered = 0`: reconciling adopts `L`
+        // and never raises the shared pool above 400 MB/s.
+        let mut p1_rec = provisional;
+        assert_eq!(shared.seed_from(&mut p1_rec, &pool), 400_000_000);
+        assert_eq!(p1_rec.lowered, 400_000_000);
+        assert_eq!(
+            shared.sync_view_pool(&pool),
+            default_view_pool_bytes(400_000_000)
+        );
+
+        // Background full run on partition 0 lifts provisional `B` to 4 GB/s
+        // while `L = 400 MB/s` remains below `B`: pool stays sized to `min(B, L)`.
+        p0_rec.rate = 4_000_000_000;
+        p0_rec.provisional = false;
+        p0_rec.source = RateSource::Measured {
+            window_ms: 60_000,
+            run_ms: 600_000,
+        };
+        {
+            let mut canonical = shared.lock_io();
+            SharedDeviceState::reconcile(&mut canonical, &mut p0_rec);
+            let eff = effective_device_rate(&canonical);
+            assert_eq!(eff, 400_000_000);
+            assert!(!canonical.provisional);
+            assert_eq!(canonical.rate, 4_000_000_000);
+            let _ = pool.update_device_rate(eff);
+        }
+        assert_eq!(pool.limit_bytes(), default_view_pool_bytes(400_000_000));
+
+        // Partition 1 picks up the lifted `B` while preserving lowered `L`.
+        assert_eq!(shared.seed_from(&mut p1_rec, &pool), 400_000_000);
+        assert!(!p1_rec.provisional);
+        assert_eq!(p1_rec.rate, 4_000_000_000);
+        assert_eq!(p1_rec.lowered, 400_000_000);
+
+        // Background active flag propagates across all partition handles.
+        assert!(!shared.is_bg_active());
+        shared.set_bg_active(true);
+        assert!(shared.is_bg_active());
+        shared.set_bg_active(false);
+        assert!(!shared.is_bg_active());
     }
 }
