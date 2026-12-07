@@ -178,6 +178,7 @@ mod stats;
 mod storage;
 mod stream;
 mod system;
+pub mod transfer;
 #[cfg(test)]
 mod trip;
 pub mod view_tools;
@@ -220,6 +221,12 @@ pub use storage::{
 };
 pub use stream::{Next, Subscription, TimedOut};
 pub use system::{System, SystemEvent, SystemFeed};
+pub use transfer::{
+    Cl5Status, DeviceBudgetBusy, DeviceReadPermit, DeviceTransferConfig, DeviceTransferStats,
+    DiskTransferHub, ModeDecision, NowAdmission, PartitionTransferDriver, RemotePacingGrant,
+    ServeOutcome, SweepHoldEvalParams, SweepHoldSink, TRANSFER_PACED_DETAIL, TransferChunkFrame,
+    TransferDriverError, TransferStreamOffer,
+};
 pub use zr_base::{Histogram, Latency, SmallBytes};
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_core::{SinkEvent, SinkMode};
