@@ -78,12 +78,44 @@ command_of() {
   steps | awk -v name="$1" '$1 == name { sub(/^[^ ]+ +/, ""); print; exit }'
 }
 
+# raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
+# limit allows it, so server checks using the default 100,000 connections per edge pass without
+# lowering a higher soft limit.
+raise_open_files() {
+  [ "$(uname -s 2> /dev/null || true)" = Linux ] || return 0
+  _fd_want=524288
+  _fd_soft="$(ulimit -S -n 2> /dev/null || true)"
+  _fd_hard="$(ulimit -H -n 2> /dev/null || true)"
+  case "$_fd_soft" in
+    unlimited | '' | *[!0-9]*) return 0 ;;
+  esac
+  if [ "${#_fd_soft}" -gt 9 ] || [ "$_fd_soft" -ge "$_fd_want" ]; then
+    return 0
+  fi
+  _fd_target="$_fd_want"
+  case "$_fd_hard" in
+    unlimited) ;;
+    '' | *[!0-9]*) return 0 ;;
+    *)
+      if [ "${#_fd_hard}" -le 9 ]; then
+        if [ "$_fd_hard" -le "$_fd_soft" ]; then
+          return 0
+        fi
+        if [ "$_fd_hard" -lt "$_fd_target" ]; then
+          _fd_target="$_fd_hard"
+        fi
+      fi
+      ;;
+  esac
+  ulimit -S -n "$_fd_target" 2> /dev/null || true
+}
+
 # run <step>: one step, its line, and what its log counted.
 run() {
   log="$logs/$1.log"
   command="$(command_of "$1")"
   start="$(date +%s)"
-  (cd "$root" && eval "$command") > "$log" 2>&1
+  (cd "$root" && raise_open_files && eval "$command") > "$log" 2>&1
   code=$?
   took=$(($(date +%s) - start))
   if [ "$code" -eq 0 ]; then
