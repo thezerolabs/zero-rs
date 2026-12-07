@@ -859,11 +859,12 @@ impl AddressBook {
 
     fn seed_from_record(&self, partition: PartitionId, record: &GroupRecord) {
         let mut st = lock(&self.state);
-        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+        if partition as usize >= st.partitions.len() {
             return;
-        };
+        }
         st.seq += 1;
         let seq = st.seq;
+        let slot = &mut st.partitions[partition as usize];
         slot.active_epoch = record.epoch;
         slot.active_seq = seq;
         slot.active.clear();
@@ -877,11 +878,12 @@ impl AddressBook {
 
     fn update_members(&self, partition: PartitionId, record: &GroupRecord, links: &dyn PeerLinks) {
         let mut st = lock(&self.state);
-        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+        if partition as usize >= st.partitions.len() {
             return;
-        };
+        }
         st.seq += 1;
         let seq = st.seq;
+        let slot = &mut st.partitions[partition as usize];
         slot.active_epoch = record.epoch;
         slot.active_seq = seq;
         slot.active.clear();
@@ -903,11 +905,12 @@ impl AddressBook {
         links: &dyn PeerLinks,
     ) {
         let mut st = lock(&self.state);
-        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+        if partition as usize >= st.partitions.len() {
             return;
-        };
+        }
         st.seq += 1;
         let seq = st.seq;
+        let slot = &mut st.partitions[partition as usize];
         slot.proposed_epoch = epoch.saturating_add(1);
         slot.proposed_seq = seq;
         slot.proposed.clear();
@@ -3653,7 +3656,11 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                         let _ = reply.send(snap);
                         continue;
                     }
-                    PartCmd::Change { reply, .. } | PartCmd::DropChange { reply, .. } => {
+                    PartCmd::Change { reply, .. } => {
+                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
+                        continue;
+                    }
+                    PartCmd::DropChange { reply, .. } => {
                         let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
                         continue;
                     }
