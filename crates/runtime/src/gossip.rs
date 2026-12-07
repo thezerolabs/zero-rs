@@ -1282,7 +1282,8 @@ mod tests {
             .map(|p| sample_entry(p, 2, Some(5), Some(1)))
             .collect();
         let node = NodeEntry::new(2, 3, 10, true, true, vec![4]).unwrap();
-        let batches = encode_push_batches(&entries, &[node.clone()], MIN_PUSH_BATCH_BYTES);
+        let batches =
+            encode_push_batches(&entries, std::slice::from_ref(&node), MIN_PUSH_BATCH_BYTES);
         assert!(!batches.is_empty());
 
         let mut decoded_entries = Vec::new();
