@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use mio::Waker;
 use zr_base::{AtomicHistogram, Histogram, Latency};
+#[cfg(feature = "latency-breakdown")]
+use zr_core::Nanos;
 use zr_core::{PartitionId, RefusalCode};
 use zr_runtime::PartitionWake;
 
@@ -170,6 +172,8 @@ pub(crate) struct DockedConn {
     pub(crate) conn: Conn,
     pub(crate) guard: PlaceGuard,
     pub(crate) trusted_at: u64,
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) last_read_at: Option<Nanos>,
 }
 
 impl std::fmt::Debug for DockedConn {
@@ -583,6 +587,8 @@ mod tests {
             conn: c1,
             guard: g1,
             trusted_at: 0,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: None,
         })
         .unwrap();
         assert!(dock.has_waiting());
@@ -639,6 +645,8 @@ mod tests {
             conn: c,
             guard: g,
             trusted_at: 0,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: None,
         })
         .unwrap();
 
@@ -674,6 +682,8 @@ mod tests {
             conn: c,
             guard: g,
             trusted_at: 0,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: None,
         })
         .unwrap();
         assert_eq!(dock.taken(), 1);

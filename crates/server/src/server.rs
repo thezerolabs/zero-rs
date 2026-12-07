@@ -25,6 +25,8 @@ use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::{Clock, SystemClock};
+#[cfg(feature = "latency-breakdown")]
+use zr_runtime::{AtomicLatencyBreakdown, LatencyBreakdown};
 use zr_runtime::{EdgePort, ResidentClose, ResidentHandle, Runtime};
 use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
@@ -69,6 +71,9 @@ pub(crate) struct Shared {
     pub(crate) routers: Box<[Arc<Router>]>,
     /// What each edge last published of its counters, by edge.
     pub(crate) edge_stats: Arc<[CachePadded<EdgeBlock>]>,
+    /// Per-edge nine-stamp request latency breakdown collector.
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) edge_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]>,
     /// Set when the server is to stop.
     pub(crate) stop: AtomicBool,
     /// One clock for every edge, so their times compare.
@@ -114,6 +119,10 @@ pub(crate) struct Shared {
     /// Per-partition resident telemetry blocks (empty when
     /// `attach_to_partitions` is off).
     pub(crate) resident_stats: Arc<[CachePadded<ResidentBlock>]>,
+    /// Per-partition resident nine-stamp request latency breakdown collector
+    /// (empty when `attach_to_partitions` is off).
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) resident_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]>,
     /// Per-partition resident death reason, written when a resident dies.
     pub(crate) resident_health: Arc<[Mutex<Option<String>>]>,
     /// Count of attached connections currently lent by each edge thread.
@@ -1484,6 +1493,19 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         } else {
             Vec::new().into()
         };
+        #[cfg(feature = "latency-breakdown")]
+        let edge_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]> = (0..edges)
+            .map(|_| CachePadded::new(AtomicLatencyBreakdown::new()))
+            .collect();
+        #[cfg(feature = "latency-breakdown")]
+        let resident_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]> =
+            if config.attach_to_partitions {
+                (0..partitions)
+                    .map(|_| CachePadded::new(AtomicLatencyBreakdown::new()))
+                    .collect()
+            } else {
+                Vec::new().into()
+            };
         let edge_lent: Arc<[AtomicUsize]> = (0..edges).map(|_| AtomicUsize::new(0)).collect();
 
         let shared = Arc::new(Shared {
@@ -1505,6 +1527,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             partition_rule: self.runtime.handle().partition_rule(),
             docks,
             resident_stats,
+            #[cfg(feature = "latency-breakdown")]
+            resident_breakdown,
             resident_health,
             edge_lent,
             #[cfg(test)]
@@ -1513,6 +1537,8 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             tls,
             routers,
             edge_stats,
+            #[cfg(feature = "latency-breakdown")]
+            edge_breakdown,
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
         });
@@ -1994,6 +2020,20 @@ impl Server {
         }
         for block in self.shared.resident_stats.iter() {
             block.merge_latency(&mut merged);
+        }
+        merged
+    }
+
+    /// Merged nine-stamp per-step request latency breakdown across every edge
+    /// thread and partition resident.
+    #[cfg(feature = "latency-breakdown")]
+    pub fn latency_breakdown(&self) -> LatencyBreakdown {
+        let mut merged = LatencyBreakdown::new();
+        for block in self.shared.edge_breakdown.iter() {
+            block.merge_into(&mut merged);
+        }
+        for block in self.shared.resident_breakdown.iter() {
+            block.merge_into(&mut merged);
         }
         merged
     }

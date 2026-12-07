@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+latency-breakdown = ["zr-runtime/latency-breakdown"]
+
 [dependencies]
 zr-base.workspace = true
 zr-core.workspace = true

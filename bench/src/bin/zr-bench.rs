@@ -503,12 +503,31 @@ fn main() {
                     .expect("the server did not start");
                 let addr = server.addr(Protocol::Native).expect("a native listener");
                 let _ = network(addr, 1, &load, Duration::from_millis(300), depth, batch);
+                #[cfg(feature = "latency-breakdown")]
+                let bd_before_1 = {
+                    std::thread::yield_now();
+                    server.latency_breakdown()
+                };
                 let began = so_far(Counted::of(&handle), listeners);
                 println!("{}", network(addr, 1, &load, duration, depth, batch));
                 load_in_loop(&load, listeners, began, Counted::of(&handle));
+                #[cfg(feature = "latency-breakdown")]
+                let bd_after_1 = {
+                    std::thread::yield_now();
+                    let after = server.latency_breakdown();
+                    print_latency_breakdown("tcp, 1 client", &bd_before_1, &after);
+                    after
+                };
                 let began = so_far(Counted::of(&handle), listeners);
                 println!("{}", network(addr, clients, &load, duration, depth, batch));
                 load_in_loop(&load, listeners, began, Counted::of(&handle));
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    std::thread::yield_now();
+                    let after = server.latency_breakdown();
+                    let label = format!("tcp, {clients} clients");
+                    print_latency_breakdown(&label, &bd_after_1, &after);
+                }
                 server.shutdown();
             }
             NetworkLink::Shm => {
@@ -530,15 +549,34 @@ fn main() {
                     .expect("a shared-memory listener")
                     .to_path_buf();
                 let _ = network_shm(&path, 1, &load, Duration::from_millis(300), depth, batch);
+                #[cfg(feature = "latency-breakdown")]
+                let bd_before_1 = {
+                    std::thread::yield_now();
+                    server.latency_breakdown()
+                };
                 let began = so_far(Counted::of(&handle), listeners);
                 println!("{}", network_shm(&path, 1, &load, duration, depth, batch));
                 load_in_loop(&load, listeners, began, Counted::of(&handle));
+                #[cfg(feature = "latency-breakdown")]
+                let bd_after_1 = {
+                    std::thread::yield_now();
+                    let after = server.latency_breakdown();
+                    print_latency_breakdown("shm, 1 client", &bd_before_1, &after);
+                    after
+                };
                 let began = so_far(Counted::of(&handle), listeners);
                 println!(
                     "{}",
                     network_shm(&path, clients, &load, duration, depth, batch)
                 );
                 load_in_loop(&load, listeners, began, Counted::of(&handle));
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    std::thread::yield_now();
+                    let after = server.latency_breakdown();
+                    let label = format!("shm, {clients} clients");
+                    print_latency_breakdown(&label, &bd_after_1, &after);
+                }
                 server.shutdown();
             }
         }
@@ -1453,5 +1491,21 @@ fn print_placement(placement: &Placement, edges: usize) {
     }
     if let Some(prefault) = placement.prefault {
         println!("prefault {}", on(prefault));
+    }
+}
+
+#[cfg(feature = "latency-breakdown")]
+fn print_latency_breakdown(
+    label: &str,
+    before: &zr_server::LatencyBreakdown,
+    after: &zr_server::LatencyBreakdown,
+) {
+    let phase = after.delta(before);
+    println!("latency breakdown ({label}):\n{phase}");
+    if phase.monotone_violations() > 0 {
+        println!(
+            "  warning: {} non-monotonic request samples",
+            phase.monotone_violations()
+        );
     }
 }

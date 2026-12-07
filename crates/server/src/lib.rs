@@ -108,4 +108,8 @@ pub use zr_base::{Histogram, Latency};
 pub use zr_gateway::{
     ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Limits, Lineup, Refused, Slot, Verdict,
 };
+#[cfg(feature = "latency-breakdown")]
+pub use zr_runtime::{
+    BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT, STEP_NAMES, StepLatency,
+};
 pub use zr_transport::{ClientAuth, Crls, PeerUidRule, ShmWakeMode};

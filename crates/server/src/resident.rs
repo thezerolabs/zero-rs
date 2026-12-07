@@ -510,6 +510,10 @@ mod tests {
             partition_rule: handle.partition_rule(),
             docks: Some(Arc::from([dock.clone()])),
             resident_stats: Arc::from([CachePadded::new(ResidentBlock::default())]),
+            #[cfg(feature = "latency-breakdown")]
+            resident_breakdown: Arc::from([CachePadded::new(
+                zr_runtime::AtomicLatencyBreakdown::new(),
+            )]),
             resident_health: Arc::from([Mutex::new(None)]),
             edge_lent: Arc::from([std::sync::atomic::AtomicUsize::new(0)]),
             faults: Faults::default(),
@@ -517,6 +521,10 @@ mod tests {
             tls: Vec::new().into(),
             routers: Vec::new().into(),
             edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
+            #[cfg(feature = "latency-breakdown")]
+            edge_breakdown: Arc::from([
+                CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),
+            ]),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
         });
@@ -561,6 +569,8 @@ mod tests {
             conn,
             guard,
             trusted_at: 0,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: None,
         })
         .unwrap();
         dock.poison_for_test();
@@ -632,6 +642,10 @@ mod tests {
             partition_rule: handle.partition_rule(),
             docks: Some(Arc::from([dock.clone()])),
             resident_stats: Arc::from([CachePadded::new(ResidentBlock::default())]),
+            #[cfg(feature = "latency-breakdown")]
+            resident_breakdown: Arc::from([CachePadded::new(
+                zr_runtime::AtomicLatencyBreakdown::new(),
+            )]),
             resident_health: Arc::from([Mutex::new(None)]),
             edge_lent: Arc::from([std::sync::atomic::AtomicUsize::new(0)]),
             faults: Faults::default(),
@@ -639,6 +653,10 @@ mod tests {
             tls: Vec::new().into(),
             routers: Vec::new().into(),
             edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
+            #[cfg(feature = "latency-breakdown")]
+            edge_breakdown: Arc::from([
+                CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),
+            ]),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
         });

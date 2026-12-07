@@ -3,12 +3,16 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(feature = "latency-breakdown")]
+use zr_core::Nanos;
 use zr_core::{
     App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, PartitionRule, Promise, Refusal,
     RefusalCode,
 };
 use zr_gateway::message::Promised;
 use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
+#[cfg(feature = "latency-breakdown")]
+use zr_runtime::RequestStamps;
 use zr_runtime::{EdgeEvent, EdgePort, EdgeRelease, Origin, Outcome};
 
 use crate::dock::{Dock, PlaceGuard, ReserveError};
@@ -34,6 +38,9 @@ pub(crate) struct EdgeBackend<A: App> {
     /// Cumulative requests routed by a partition resident to a partition other
     /// than its own.
     pub(crate) foreign_routed: u64,
+    /// Monotonic read timestamp of the connection currently being driven.
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) current_read_at: Option<Nanos>,
 }
 
 impl<A: App> EdgeBackend<A> {
@@ -47,6 +54,8 @@ impl<A: App> EdgeBackend<A> {
             draining: false,
             pending_attach: None,
             foreign_routed: 0,
+            #[cfg(feature = "latency-breakdown")]
+            current_read_at: None,
         }
     }
 
@@ -64,8 +73,18 @@ impl<A: App> EdgeBackend<A> {
     }
 
     /// Pops the next outcome and optional release metadata from the port.
+    #[cfg(not(feature = "latency-breakdown"))]
     pub(crate) fn poll_released(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
         self.port.as_mut().and_then(EdgePort::poll_released)
+    }
+
+    /// Pops the next outcome, optional release metadata, and per-request
+    /// monotonic timestamps from the port.
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) fn poll_released_stamped(
+        &mut self,
+    ) -> Option<(EdgeEvent<A>, Option<EdgeRelease>, Option<RequestStamps>)> {
+        self.port.as_mut().and_then(EdgePort::poll_released_stamped)
     }
 
     /// Number of held subscription drops/unsubscribes waiting at the port.
@@ -121,6 +140,19 @@ fn port_closed_refusal() -> Refusal {
     Refusal::new(RefusalCode::Stopped, "the serving port is closed")
 }
 
+#[cfg(feature = "latency-breakdown")]
+#[inline]
+fn arm_stamps<A: App>(
+    port: &mut EdgePort<A>,
+    conn: u64,
+    request: u64,
+    current_read_at: Option<Nanos>,
+) {
+    let decode_at = zr_runtime::stamp_now();
+    let read_at = current_read_at.unwrap_or(decode_at);
+    port.set_next_stamps(conn, request, read_at, decode_at);
+}
+
 impl<A: App> Backend for EdgeBackend<A> {
     fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.port.as_ref().map_or(0, |port| port.partition_of(key))
@@ -154,12 +186,14 @@ impl<A: App> Backend for EdgeBackend<A> {
             tenant,
             ..
         } = message;
+        #[cfg(feature = "latency-breakdown")]
+        let current_read_at = self.current_read_at;
         let Some(port) = &mut self.port else {
             return Err(port_closed_refusal());
         };
         let is_resident = port.resident_partition().is_some();
         let name = std::str::from_utf8(&name).unwrap_or("");
-        let target = match kind {
+        let res = match kind {
             Kind::Command => {
                 let command = port
                     .app()
@@ -167,8 +201,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .map_err(codec_refusal)?;
                 let target = is_resident.then(|| port.partition_of(&key));
                 let origin = Origin::new(key, principal, tenant);
-                port.command_with(conn, request, origin, idem, command, promise)?;
-                target
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
+                port.command_with(conn, request, origin, idem, command, promise)
+                    .map(|()| target)
             }
             Kind::Query => {
                 let query = port
@@ -177,6 +213,8 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .map_err(codec_refusal)?;
                 let target = is_resident.then(|| port.partition_of(&key));
                 let origin = Origin::new(key, principal, tenant);
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
                 port.query_with(
                     conn,
                     request,
@@ -185,17 +223,21 @@ impl<A: App> Backend for EdgeBackend<A> {
                     after_incarnation,
                     query,
                     promise,
-                )?;
-                target
+                )
+                .map(|()| target)
             }
             Kind::Signal => {
                 let target = is_resident.then(|| port.partition_of(&key));
-                port.signal_for(conn, request, tenant, key, payload)?;
-                target
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
+                port.signal_for(conn, request, tenant, key, payload)
+                    .map(|()| target)
             }
             Kind::Subscribe => {
                 let target = is_resident.then(|| port.partition_of(&key));
                 let after = after.map(|at| at.mark());
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
                 port.subscribe_with(
                     conn,
                     request,
@@ -204,13 +246,15 @@ impl<A: App> Backend for EdgeBackend<A> {
                     after,
                     after_incarnation,
                     promise,
-                )?;
-                target
+                )
+                .map(|()| target)
             }
             Kind::Unsubscribe => {
                 let target = is_resident.then(|| port.partition_of(&key));
-                port.unsubscribe_for(conn, request, tenant, key)?;
-                target
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
+                port.unsubscribe_for(conn, request, tenant, key)
+                    .map(|()| target)
             }
             Kind::WaitDurable => {
                 let pos = after
@@ -221,8 +265,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                 let incarnation = after_incarnation.ok_or_else(|| {
                     codec_refusal(CodecError::new("a wait durable names no incarnation"))
                 })?;
-                port.wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)?;
-                is_resident.then_some(pos.partition)
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
+                port.wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)
+                    .map(|()| is_resident.then_some(pos.partition))
             }
             Kind::Boundaries => {
                 let pos = after
@@ -230,10 +276,17 @@ impl<A: App> Backend for EdgeBackend<A> {
                         codec_refusal(CodecError::new("a boundaries request names no partition"))
                     })?
                     .position();
-                port.boundaries(conn, request, tenant, pos.partition, after_incarnation)?;
-                is_resident.then_some(pos.partition)
+                #[cfg(feature = "latency-breakdown")]
+                arm_stamps(port, conn, request, current_read_at);
+                port.boundaries(conn, request, tenant, pos.partition, after_incarnation)
+                    .map(|()| is_resident.then_some(pos.partition))
             }
         };
+        #[cfg(feature = "latency-breakdown")]
+        if res.is_err() {
+            port.clear_next_stamps();
+        }
+        let target = res?;
         if let Some(target) = target {
             self.note_route_partition(target);
         }
@@ -255,6 +308,8 @@ impl<A: App> Backend for EdgeBackend<A> {
             tenant,
             ..
         } = message;
+        #[cfg(feature = "latency-breakdown")]
+        let current_read_at = self.current_read_at;
         let Some(port) = &mut self.port else {
             return Err(port_closed_refusal());
         };
@@ -263,7 +318,9 @@ impl<A: App> Backend for EdgeBackend<A> {
             .is_some()
             .then(|| port.partition_of(&key));
         let after = after.map(|at| at.mark());
-        port.subscribe_as_with(
+        #[cfg(feature = "latency-breakdown")]
+        arm_stamps(port, conn, request, current_read_at);
+        let res = port.subscribe_as_with(
             conn,
             request,
             tenant,
@@ -272,7 +329,12 @@ impl<A: App> Backend for EdgeBackend<A> {
             after_incarnation,
             promise,
             principal,
-        )?;
+        );
+        #[cfg(feature = "latency-breakdown")]
+        if res.is_err() {
+            port.clear_next_stamps();
+        }
+        res?;
         if let Some(target) = target {
             self.note_route_partition(target);
         }

@@ -45,6 +45,8 @@ use zr_h3::H3Carrier;
 use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR};
 use zr_io::{Clock, SystemClock};
 use zr_mqtt::MqttCarrier;
+#[cfg(feature = "latency-breakdown")]
+use zr_runtime::{AtomicLatencyBreakdown, RequestStamps, stamp_now};
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::pki_types::CertificateDer;
@@ -722,11 +724,193 @@ impl PendingWrites {
 }
 
 /// Snapshot of post-flush link emptiness passed to [`PendingWrites::record_flush`].
+#[derive(Copy, Clone)]
 struct FlushState {
     flushed: bool,
     link_empty: bool,
     out_remaining: usize,
     write_failed: bool,
+}
+
+#[cfg(feature = "latency-breakdown")]
+fn breakdown_target<'a>(
+    resident_partition: Option<PartitionId>,
+    index: usize,
+    shared: &'a Shared,
+) -> &'a AtomicLatencyBreakdown {
+    match resident_partition {
+        Some(partition) => &shared.resident_breakdown[partition as usize],
+        None => &shared.edge_breakdown[index],
+    }
+}
+
+#[cfg(feature = "latency-breakdown")]
+#[derive(Copy, Clone)]
+enum WaitStamp {
+    InLink(RequestStamps),
+    InOut { target: u64, stamps: RequestStamps },
+}
+
+#[cfg(feature = "latency-breakdown")]
+impl WaitStamp {
+    fn into_stamps(self) -> RequestStamps {
+        match self {
+            WaitStamp::InLink(stamps) | WaitStamp::InOut { stamps, .. } => stamps,
+        }
+    }
+}
+
+#[cfg(feature = "latency-breakdown")]
+struct ConnStamps {
+    written: u64,
+    queue: VecDeque<WaitStamp>,
+}
+
+#[cfg(feature = "latency-breakdown")]
+#[derive(Default)]
+struct PendingStamps {
+    one: Option<(u64, WaitStamp)>,
+    more: HashMap<u64, ConnStamps>,
+    spare: Vec<VecDeque<WaitStamp>>,
+}
+
+#[cfg(feature = "latency-breakdown")]
+impl PendingStamps {
+    fn has(&self, id: u64) -> bool {
+        self.one.is_some_and(|(k, _)| k == id) || self.more.contains_key(&id)
+    }
+
+    fn recycle(&mut self, mut queue: VecDeque<WaitStamp>) {
+        queue.clear();
+        if self.spare.len() < KEEP_SPARE_QUEUES && queue.capacity() <= KEEP_QUEUE_CAPACITY {
+            self.spare.push(queue);
+        }
+    }
+
+    fn promote_one(&mut self) {
+        if let Some((id, wait)) = self.one.take() {
+            let mut queue = self.spare.pop().unwrap_or_default();
+            queue.push_back(wait);
+            self.more.insert(id, ConnStamps { written: 0, queue });
+        }
+    }
+
+    fn push_in_link(&mut self, id: u64, stamps: RequestStamps) {
+        if self.more.is_empty() && self.one.is_none() {
+            self.one = Some((id, WaitStamp::InLink(stamps)));
+            return;
+        }
+        self.promote_one();
+        let entry = self.more.entry(id).or_insert_with(|| ConnStamps {
+            written: 0,
+            queue: self.spare.pop().unwrap_or_default(),
+        });
+        entry.queue.push_back(WaitStamp::InLink(stamps));
+    }
+
+    fn record_all(&mut self, id: u64, done: Nanos, target: &AtomicLatencyBreakdown) {
+        if let Some((k, wait)) = self.one
+            && k == id
+        {
+            self.one = None;
+            let mut stamps = wait.into_stamps();
+            stamps.write = done;
+            target.record(stamps);
+            return;
+        }
+        if let Some(mut cs) = self.more.remove(&id) {
+            while let Some(wait) = cs.queue.pop_front() {
+                let mut stamps = wait.into_stamps();
+                stamps.write = done;
+                target.record(stamps);
+            }
+            self.recycle(cs.queue);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        id: u64,
+        written: usize,
+        link_empty: bool,
+        out_remaining: usize,
+        target: &AtomicLatencyBreakdown,
+    ) {
+        if !self.has(id) {
+            return;
+        }
+        self.promote_one();
+        let mut done: Option<Nanos> = None;
+        let remove = if let Some(cs) = self.more.get_mut(&id) {
+            cs.written = cs.written.saturating_add(written as u64);
+            while let Some(&WaitStamp::InOut {
+                target: needed,
+                mut stamps,
+            }) = cs.queue.front()
+            {
+                if needed > cs.written {
+                    break;
+                }
+                cs.queue.pop_front();
+                stamps.write = *done.get_or_insert_with(stamp_now);
+                target.record(stamps);
+            }
+            if link_empty {
+                let needed = cs.written.saturating_add(out_remaining as u64);
+                for wait in &mut cs.queue {
+                    if let WaitStamp::InLink(stamps) = *wait {
+                        *wait = WaitStamp::InOut {
+                            target: needed,
+                            stamps,
+                        };
+                    }
+                }
+            }
+            cs.queue.is_empty()
+        } else {
+            false
+        };
+        if remove && let Some(cs) = self.more.remove(&id) {
+            self.recycle(cs.queue);
+        }
+    }
+
+    fn drop_conn(&mut self, id: u64) {
+        if let Some((k, _)) = self.one
+            && k == id
+        {
+            self.one = None;
+            return;
+        }
+        if let Some(cs) = self.more.remove(&id) {
+            self.recycle(cs.queue);
+        }
+    }
+
+    fn record_flush(
+        &mut self,
+        id: u64,
+        flush: Flush,
+        state: FlushState,
+        target: &AtomicLatencyBreakdown,
+    ) {
+        if flush.failed || state.write_failed {
+            self.drop_conn(id);
+        } else if state.flushed {
+            if self.has(id) {
+                let done = stamp_now();
+                self.record_all(id, done, target);
+            }
+        } else {
+            self.advance(
+                id,
+                flush.written,
+                state.link_empty,
+                state.out_remaining,
+                target,
+            );
+        }
+    }
 }
 
 fn take_sniff_started(list: &mut Vec<(u64, Nanos)>, id: u64) -> Option<Nanos> {
@@ -775,6 +959,9 @@ pub(crate) struct Edge<A: App> {
     /// turn so `max_encoded_bytes`, `max_connections`, and the single oversize
     /// reply rule never drop or re-encode an outcome.
     deferred_outcome: Option<(u64, Delivery, usize)>,
+    /// Per-request monotonic timestamps held alongside `deferred_outcome`.
+    #[cfg(feature = "latency-breakdown")]
+    deferred_outcome_stamps: Option<RequestStamps>,
     /// Reusable scratch list of distinct connections delivered outcomes in one
     /// budgeted hand-out turn (avoids per-turn allocation).
     delivered_conns: Vec<u64>,
@@ -843,6 +1030,12 @@ pub(crate) struct Edge<A: App> {
     finished: Vec<Nanos>,
     /// TCP request start times waiting for their link/socket buffers to flush.
     pending_writes: PendingWrites,
+    /// Most recent monotonic socket/ring read timestamp per connection.
+    #[cfg(feature = "latency-breakdown")]
+    last_read_at: HashMap<u64, Nanos>,
+    /// Encoded reply timestamps waiting for link/socket flush completion.
+    #[cfg(feature = "latency-breakdown")]
+    pending_stamps: PendingStamps,
     /// HTTP/3 request start times waiting for UDP transmit, one list per `QuicSide`.
     quic_finished: Vec<Vec<(u64, Nanos)>>,
     /// First-byte times for plain-HTTP connections paused mid-sniff (1-3 bytes).
@@ -971,6 +1164,8 @@ struct HandCtl<'a> {
     write_remaining: &'a mut Option<usize>,
     to_write_ready: bool,
     report: &'a mut edge_turn::TurnReport,
+    #[cfg(feature = "latency-breakdown")]
+    stamps: Option<RequestStamps>,
 }
 
 /// Remaining per-turn allowances threaded through [`Edge::serve`].
@@ -1125,6 +1320,8 @@ impl<A: App> Edge<A> {
             ready: VecDeque::new(),
             write_ready: VecDeque::new(),
             deferred_outcome: None,
+            #[cfg(feature = "latency-breakdown")]
+            deferred_outcome_stamps: None,
             delivered_conns: Vec::new(),
             deferred_queue: Vec::new(),
             gateway_closed_total: 0,
@@ -1154,6 +1351,10 @@ impl<A: App> Edge<A> {
             lapsed: Vec::new(),
             finished: Vec::new(),
             pending_writes: PendingWrites::default(),
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: HashMap::new(),
+            #[cfg(feature = "latency-breakdown")]
+            pending_stamps: PendingStamps::default(),
             quic_finished,
             sniff_started: Vec::new(),
             resident_partition: None,
@@ -1204,6 +1405,8 @@ impl<A: App> Edge<A> {
             ready: VecDeque::new(),
             write_ready: VecDeque::new(),
             deferred_outcome: None,
+            #[cfg(feature = "latency-breakdown")]
+            deferred_outcome_stamps: None,
             delivered_conns: Vec::new(),
             deferred_queue: Vec::new(),
             gateway_closed_total: 0,
@@ -1233,6 +1436,10 @@ impl<A: App> Edge<A> {
             lapsed: Vec::new(),
             finished: Vec::new(),
             pending_writes: PendingWrites::default(),
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at: HashMap::new(),
+            #[cfg(feature = "latency-breakdown")]
+            pending_stamps: PendingStamps::default(),
             quic_finished: Vec::new(),
             sniff_started: Vec::new(),
             resident_partition: Some(partition),
@@ -1714,6 +1921,11 @@ impl<A: App> Edge<A> {
     pub(crate) fn shutdown_now(&mut self) {
         let now = self.now();
         self.deferred_outcome = None;
+        #[cfg(feature = "latency-breakdown")]
+        {
+            self.deferred_outcome_stamps = None;
+            self.last_read_at.clear();
+        }
         self.write_ready.clear();
         // Each HTTP/3 peer is told once that its connection is closed.
         for id in self.conns.keys() {
@@ -1860,6 +2072,8 @@ impl<A: App> Edge<A> {
             write_remaining: &mut no_budget,
             to_write_ready: false,
             report: &mut ignored,
+            #[cfg(feature = "latency-breakdown")]
+            stamps: None,
         };
         for (id, request) in lapsed.drain(..) {
             self.hand(id, now, &mut ctl, |gateway, state| {
@@ -2222,9 +2436,15 @@ impl<A: App> Edge<A> {
                 write_remaining,
                 to_write_ready: false,
                 report,
+                #[cfg(feature = "latency-breakdown")]
+                stamps: None,
             };
             let mut taken = 0;
             if let Some((id, del, _)) = self.deferred_outcome.take() {
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    ctl.stamps = self.deferred_outcome_stamps.take();
+                }
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     to_send(gateway, state, del)
                 });
@@ -2232,9 +2452,20 @@ impl<A: App> Edge<A> {
                 taken = 1;
             }
             for _ in taken..OUTCOME_BURST {
+                #[cfg(feature = "latency-breakdown")]
+                let Some((event, released, stamps)) =
+                    self.gateway.backend_mut().poll_released_stamped()
+                else {
+                    return;
+                };
+                #[cfg(not(feature = "latency-breakdown"))]
                 let Some((event, released)) = self.gateway.backend_mut().poll_released() else {
                     return;
                 };
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    ctl.stamps = stamps;
+                }
                 let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     to_send(gateway, state, del)
@@ -2262,6 +2493,30 @@ impl<A: App> Edge<A> {
                 self.more_outcomes = true;
                 break;
             }
+            #[cfg(feature = "latency-breakdown")]
+            let (id, del, size, stamps) = if let Some(saved) = self.deferred_outcome.take() {
+                let saved_stamps = self.deferred_outcome_stamps.take();
+                if self.conns.get(saved.0).is_none() {
+                    continue;
+                }
+                (saved.0, saved.1, saved.2, saved_stamps)
+            } else {
+                let Some((event, released, polled_stamps)) =
+                    self.gateway.backend_mut().poll_released_stamped()
+                else {
+                    self.more_outcomes = false;
+                    break;
+                };
+                let (conn_id, _) = event.target();
+                if self.conns.get(conn_id).is_none() {
+                    polled_dead += 1;
+                    continue;
+                }
+                let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
+                let size = delivery_bytes(&del);
+                (id, del, size, polled_stamps)
+            };
+            #[cfg(not(feature = "latency-breakdown"))]
             let (id, del, size) = if let Some(saved) = self.deferred_outcome.take() {
                 if self.conns.get(saved.0).is_none() {
                     continue;
@@ -2284,6 +2539,10 @@ impl<A: App> Edge<A> {
             let known_conn = delivered_conns.contains(&id);
             if outcomes > 0 && !known_conn && delivered_conns.len() >= budget.max_connections {
                 self.deferred_outcome = Some((id, del, size));
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    self.deferred_outcome_stamps = stamps;
+                }
                 self.more_outcomes = true;
                 break;
             }
@@ -2293,6 +2552,10 @@ impl<A: App> Edge<A> {
                 if outcomes > 0 {
                     // Defer so this oversize outcome is handled alone on the next turn.
                     self.deferred_outcome = Some((id, del, size));
+                    #[cfg(feature = "latency-breakdown")]
+                    {
+                        self.deferred_outcome_stamps = stamps;
+                    }
                     self.more_outcomes = true;
                     break;
                 }
@@ -2308,6 +2571,8 @@ impl<A: App> Edge<A> {
                     write_remaining: &mut *write_remaining,
                     to_write_ready: true,
                     report: &mut *report,
+                    #[cfg(feature = "latency-breakdown")]
+                    stamps,
                 };
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     let out = to_send(gateway, state, del);
@@ -2333,6 +2598,10 @@ impl<A: App> Edge<A> {
             }
             if outcomes > 0 && encoded_bytes.saturating_add(size) > budget.max_encoded_bytes {
                 self.deferred_outcome = Some((id, del, size));
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    self.deferred_outcome_stamps = stamps;
+                }
                 self.more_outcomes = true;
                 break;
             }
@@ -2340,6 +2609,8 @@ impl<A: App> Edge<A> {
                 write_remaining: &mut *write_remaining,
                 to_write_ready: true,
                 report: &mut *report,
+                #[cfg(feature = "latency-breakdown")]
+                stamps,
             };
             self.hand(id, now, &mut ctl, |gateway, state| {
                 to_send(gateway, state, del)
@@ -2366,6 +2637,8 @@ impl<A: App> Edge<A> {
         ctl: &mut HandCtl<'_>,
         give: impl FnOnce(&mut Gateway<EdgeBackend<A>>, &mut ConnState) -> Option<Outbound>,
     ) {
+        #[cfg(feature = "latency-breakdown")]
+        let stamps = ctl.stamps.take();
         let conn = match self.conns.get_mut(id) {
             Some(Entry::Tcp(conn)) => conn,
             Some(Entry::Quic(q)) => {
@@ -2444,8 +2717,15 @@ impl<A: App> Edge<A> {
                     if link.is_faulted() {
                         self.finished.clear();
                         self.pending_writes.drop_conn(id);
+                        #[cfg(feature = "latency-breakdown")]
+                        self.pending_stamps.drop_conn(id);
                     } else {
                         self.pending_writes.push_in_link(id, &mut self.finished);
+                        #[cfg(feature = "latency-breakdown")]
+                        if let Some(mut stamps) = stamps {
+                            stamps.encode = stamp_now();
+                            self.pending_stamps.push_in_link(id, stamps);
+                        }
                     }
                     link.charge_buffers();
                     if ctl.to_write_ready {
@@ -2525,8 +2805,15 @@ impl<A: App> Edge<A> {
             if write_failed {
                 self.finished.clear();
                 self.pending_writes.drop_conn(id);
+                #[cfg(feature = "latency-breakdown")]
+                self.pending_stamps.drop_conn(id);
             } else {
                 self.pending_writes.push_in_link(id, &mut self.finished);
+                #[cfg(feature = "latency-breakdown")]
+                if let Some(mut stamps) = stamps {
+                    stamps.encode = stamp_now();
+                    self.pending_stamps.push_in_link(id, stamps);
+                }
             }
             if ctl.to_write_ready {
                 if !conn.write_queued() {
@@ -2989,6 +3276,11 @@ impl<A: App> Edge<A> {
             &self.shared.clock,
             target,
         );
+        #[cfg(feature = "latency-breakdown")]
+        {
+            let bd = breakdown_target(self.resident_partition, self.index, &self.shared);
+            self.pending_stamps.record_flush(id, flush, flush_state, bd);
+        }
         if over {
             self.drop_conn(id, now);
             return;
@@ -3107,7 +3399,13 @@ impl<A: App> Edge<A> {
             } else {
                 allowance.as_ref().map(|a| *a.read)
             };
+            #[cfg(feature = "latency-breakdown")]
+            let read_at = stamp_now();
             let bytes_read = conn.read_socket(&mut self.buf, &mut self.pool, now, read_limit);
+            #[cfg(feature = "latency-breakdown")]
+            if bytes_read > 0 {
+                self.last_read_at.insert(id, read_at);
+            }
             if let Some(a) = allowance.as_mut() {
                 *a.read = a.read.saturating_sub(bytes_read);
             }
@@ -3309,6 +3607,10 @@ impl<A: App> Edge<A> {
                     backend.allow_attach = allow_attach;
                     backend.can_attach_conn = allow_attach;
                     backend.draining = draining;
+                    #[cfg(feature = "latency-breakdown")]
+                    {
+                        backend.current_read_at = self.last_read_at.get(&id).copied();
+                    }
                 }
                 let (write_budget, frame_budget) = match allowance.as_mut() {
                     Some(a) => (a.write.as_mut(), a.frames.as_deref_mut()),
@@ -3345,6 +3647,10 @@ impl<A: App> Edge<A> {
                     let backend = self.gateway.backend_mut();
                     backend.allow_attach = false;
                     backend.can_attach_conn = false;
+                    #[cfg(feature = "latency-breakdown")]
+                    {
+                        backend.current_read_at = None;
+                    }
                     pending_attach = backend.take_pending_attach();
                 }
                 write_failed = held.failed;
@@ -3386,6 +3692,11 @@ impl<A: App> Edge<A> {
                 &self.shared.clock,
                 target,
             );
+            #[cfg(feature = "latency-breakdown")]
+            {
+                let bd = breakdown_target(self.resident_partition, self.index, &self.shared);
+                self.pending_stamps.record_flush(id, flush, flush_state, bd);
+            }
             if let Some((attach_id, partition, guard)) = pending_attach {
                 if attach_id != id || conn.is_over(now) {
                     drop(guard);
@@ -3606,8 +3917,16 @@ impl<A: App> Edge<A> {
             .is_some_and(|&(saved, _, _)| saved == id)
         {
             self.deferred_outcome = None;
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.deferred_outcome_stamps = None;
+            }
         }
         self.pending_writes.drop_conn(id);
+        #[cfg(feature = "latency-breakdown")]
+        self.pending_stamps.drop_conn(id);
+        #[cfg(feature = "latency-breakdown")]
+        let last_read_at = self.last_read_at.remove(&id);
         take_sniff_started(&mut self.sniff_started, id);
         conn.release_pool(&mut self.pool);
         let _ = self.poll.registry().deregister(&mut conn.socket);
@@ -3618,6 +3937,8 @@ impl<A: App> Edge<A> {
             conn,
             guard,
             trusted_at: self.trusted_at,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at,
         }) {
             Ok(()) => {
                 self.lent += 1;
@@ -3669,6 +3990,10 @@ impl<A: App> Edge<A> {
                     self.close_gateway_state(&mut conn.state);
                     return;
                 }
+                #[cfg(feature = "latency-breakdown")]
+                if let Some(at) = docked.last_read_at {
+                    self.last_read_at.insert(new_id, at);
+                }
                 self.rollback_attach_in_place(new_id, code, now);
             }
         }
@@ -3700,6 +4025,10 @@ impl<A: App> Edge<A> {
                 budget_read_blocked: false,
                 failed: false,
             };
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at = self.last_read_at.get(&id).copied();
+            }
             let before = mark(&self.gateway, &self.web);
             carrier.finish_attach(
                 &mut held,
@@ -3712,6 +4041,10 @@ impl<A: App> Edge<A> {
                 Err(code),
                 now,
             );
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at = None;
+            }
             write_failed = held.failed;
             let after = mark(&self.gateway, &self.web);
             self.counts.routed(conn.label, before, after);
@@ -3756,6 +4089,11 @@ impl<A: App> Edge<A> {
             &self.shared.clock,
             target,
         );
+        #[cfg(feature = "latency-breakdown")]
+        {
+            let bd = breakdown_target(self.resident_partition, self.index, &self.shared);
+            self.pending_stamps.record_flush(id, flush, flush_state, bd);
+        }
         if over {
             self.drop_conn(id, now);
         }
@@ -3783,6 +4121,8 @@ impl<A: App> Edge<A> {
             mut conn,
             guard,
             trusted_at,
+            #[cfg(feature = "latency-breakdown")]
+            last_read_at,
         } = docked;
         if let Some(certs) = self
             .shared
@@ -3837,6 +4177,10 @@ impl<A: App> Edge<A> {
         };
         debug_assert_eq!(taken, new_id);
         self.attached_guards.insert(new_id, guard);
+        #[cfg(feature = "latency-breakdown")]
+        if let Some(at) = last_read_at {
+            self.last_read_at.insert(new_id, at);
+        }
 
         let close_at = self.close_deadline(now);
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(new_id) else {
@@ -3861,6 +4205,11 @@ impl<A: App> Edge<A> {
                 budget_read_blocked: false,
                 failed: false,
             };
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at =
+                    self.last_read_at.get(&new_id).copied();
+            }
             let before = mark(&self.gateway, &self.web);
             carrier.finish_attach(
                 &mut held,
@@ -3874,6 +4223,10 @@ impl<A: App> Edge<A> {
                 Ok(attached_limits),
                 now,
             );
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.gateway.backend_mut().current_read_at = None;
+            }
             write_failed = held.failed;
             write_blocked = held.budget_write_blocked;
             report.plaintext_written = report
@@ -3929,6 +4282,12 @@ impl<A: App> Edge<A> {
             &self.shared.clock,
             target,
         );
+        #[cfg(feature = "latency-breakdown")]
+        {
+            let bd = breakdown_target(self.resident_partition, self.index, &self.shared);
+            self.pending_stamps
+                .record_flush(new_id, flush, flush_state, bd);
+        }
         if over {
             self.drop_conn(new_id, now);
         }
@@ -3957,8 +4316,17 @@ impl<A: App> Edge<A> {
             .is_some_and(|&(saved, _, _)| saved == id)
         {
             self.deferred_outcome = None;
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.deferred_outcome_stamps = None;
+            }
         }
         self.pending_writes.drop_conn(id);
+        #[cfg(feature = "latency-breakdown")]
+        {
+            self.pending_stamps.drop_conn(id);
+            self.last_read_at.remove(&id);
+        }
         take_sniff_started(&mut self.sniff_started, id);
         self.sources.leave(conn.source.take());
         self.close_gateway_state(&mut conn.state);
@@ -4151,12 +4519,18 @@ impl<A: App> Edge<A> {
                 let allow_rx = allowance.as_ref().is_none_or(|a| *a.read > 0);
                 let paused = link.read_paused();
                 let before_rx = link.buffered();
+                #[cfg(feature = "latency-breakdown")]
+                let read_at = stamp_now();
                 let polled_rx = if allow_rx { link.poll_rx() } else { false };
                 let read_bytes = if link.is_faulted() {
                     0
                 } else {
                     link.buffered().saturating_sub(before_rx)
                 };
+                #[cfg(feature = "latency-breakdown")]
+                if read_bytes > 0 {
+                    self.last_read_at.insert(id, read_at);
+                }
                 if let Some(a) = allowance.as_mut() {
                     *a.read = a.read.saturating_sub(read_bytes);
                 }
@@ -4208,6 +4582,11 @@ impl<A: App> Edge<A> {
                     budget_write_blocked: false,
                     budget_read_blocked: false,
                 };
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    self.gateway.backend_mut().current_read_at =
+                        self.last_read_at.get(&id).copied();
+                }
                 let before = mark(&self.gateway, &self.web);
                 carrier.drive(
                     &mut held,
@@ -4219,6 +4598,10 @@ impl<A: App> Edge<A> {
                     ),
                     now,
                 );
+                #[cfg(feature = "latency-breakdown")]
+                {
+                    self.gateway.backend_mut().current_read_at = None;
+                }
                 let write_blocked = held.budget_write_blocked;
                 report.plaintext_written = report
                     .plaintext_written
@@ -4257,6 +4640,8 @@ impl<A: App> Edge<A> {
                     write_failed = true;
                     self.finished.clear();
                     self.pending_writes.drop_conn(id);
+                    #[cfg(feature = "latency-breakdown")]
+                    self.pending_stamps.drop_conn(id);
                 } else if !link.has_output() {
                     if !self.finished.is_empty() || self.pending_writes.has(id) {
                         let done = self.shared.clock.now();
@@ -4266,6 +4651,13 @@ impl<A: App> Edge<A> {
                         for started in self.finished.drain(..) {
                             block.record_latency(done.saturating_sub(started));
                         }
+                    }
+                    #[cfg(feature = "latency-breakdown")]
+                    if self.pending_stamps.has(id) {
+                        let done = stamp_now();
+                        let bd =
+                            breakdown_target(self.resident_partition, self.index, &self.shared);
+                        self.pending_stamps.record_all(id, done, bd);
                     }
                 } else {
                     self.pending_writes.push_in_link(id, &mut self.finished);
@@ -4431,6 +4823,8 @@ impl<A: App> Edge<A> {
                 if link.is_faulted() {
                     self.finished.clear();
                     self.pending_writes.drop_conn(id);
+                    #[cfg(feature = "latency-breakdown")]
+                    self.pending_stamps.drop_conn(id);
                 } else if !link.has_output() {
                     if !self.finished.is_empty() || self.pending_writes.has(id) {
                         let done = self.shared.clock.now();
@@ -4440,6 +4834,13 @@ impl<A: App> Edge<A> {
                         for started in self.finished.drain(..) {
                             block.record_latency(done.saturating_sub(started));
                         }
+                    }
+                    #[cfg(feature = "latency-breakdown")]
+                    if self.pending_stamps.has(id) {
+                        let done = stamp_now();
+                        let bd =
+                            breakdown_target(self.resident_partition, self.index, &self.shared);
+                        self.pending_stamps.record_all(id, done, bd);
                     }
                 } else {
                     self.pending_writes.push_in_link(id, &mut self.finished);
@@ -4544,8 +4945,17 @@ impl<A: App> Edge<A> {
             .is_some_and(|&(saved, _, _)| saved == id)
         {
             self.deferred_outcome = None;
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.deferred_outcome_stamps = None;
+            }
         }
         self.pending_writes.drop_conn(id);
+        #[cfg(feature = "latency-breakdown")]
+        {
+            self.pending_stamps.drop_conn(id);
+            self.last_read_at.remove(&id);
+        }
         self.close_gateway_state(&mut shm.state);
     }
 
@@ -4742,6 +5152,8 @@ impl<A: App> Edge<A> {
                         if write_failed {
                             self.finished.clear();
                             self.pending_writes.drop_conn(id);
+                            #[cfg(feature = "latency-breakdown")]
+                            self.pending_stamps.drop_conn(id);
                         } else {
                             self.pending_writes.push_in_link(id, &mut self.finished);
                         }
@@ -4848,6 +5260,8 @@ impl<A: App> Edge<A> {
                         if link.is_faulted() {
                             self.finished.clear();
                             self.pending_writes.drop_conn(id);
+                            #[cfg(feature = "latency-breakdown")]
+                            self.pending_stamps.drop_conn(id);
                         } else {
                             self.pending_writes.push_in_link(id, &mut self.finished);
                         }
@@ -5460,6 +5874,8 @@ pub mod edge_turn {
     use zr_gateway::{Budget, Charge, Checks};
     use zr_http::HttpBinding;
     use zr_io::SystemClock;
+    #[cfg(feature = "latency-breakdown")]
+    use zr_runtime::AtomicLatencyBreakdown;
     use zr_runtime::Runtime;
     use zr_transport::rustls;
     use zr_web::{PlainBinding, Router};
@@ -5712,6 +6128,8 @@ pub mod edge_turn {
                 partition_rule: handle.partition_rule(),
                 docks: None,
                 resident_stats: Vec::new().into(),
+                #[cfg(feature = "latency-breakdown")]
+                resident_breakdown: Vec::new().into(),
                 resident_health: Vec::new().into(),
                 edge_lent: Arc::from([AtomicUsize::new(0)]),
                 #[cfg(test)]
@@ -5720,6 +6138,8 @@ pub mod edge_turn {
                 tls: vec![tls].into(),
                 routers: vec![router].into(),
                 edge_stats: vec![CachePadded::new(EdgeBlock::default())].into(),
+                #[cfg(feature = "latency-breakdown")]
+                edge_breakdown: vec![CachePadded::new(AtomicLatencyBreakdown::new())].into(),
                 stop: AtomicBool::new(false),
                 clock: SystemClock::new(),
             });
