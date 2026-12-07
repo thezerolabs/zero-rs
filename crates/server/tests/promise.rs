@@ -718,22 +718,40 @@ fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_a
 
     // 3. Non-capable v2 (no CAP_PROMISE) and v1 (no hello) clients sending
     //    default commands MUST NOT receive the group's Replicated default:
-    //    their commands reach memory commit, yet both clients wait for durable.
+    //    even after a subsequent Replicated probe pulls commit_mem past both
+    //    records, both non-capable clients must wait for durable commit.
+    let cmds_before = nodes[leader]
+        .handle()
+        .stats_snapshot(0)
+        .expect("leader stats")
+        .engine
+        .commands;
     let v2_id = no_promise_v2.send(Message::command(0, "deposit", "alice", "3"));
     let v1_id = v1.send(Message::command(0, "deposit", "alice", "4"));
-    wait_until(
-        "v2 and v1 commands committed in memory while durable stays behind",
-        || {
-            nodes[leader]
-                .memory_stats(0)
-                .is_some_and(|s| s.commit_mem.0 >= pos_def.lsn.0 + 2 && s.commit < pos_def.lsn)
-        },
-    );
+    wait_until("v2 and v1 commands accepted by leader engine", || {
+        nodes[leader]
+            .handle()
+            .stats_snapshot(0)
+            .is_some_and(|s| s.engine.commands >= cmds_before + 2)
+    });
+    let mut cmd_probe = Message::command(0, "deposit", "alice", "1");
+    cmd_probe.promise = Some(Promise::Replicated);
+    let out_probe = capable.call(cmd_probe);
+    let pos_probe = match &out_probe.reply {
+        Reply::Accepted { position, .. } => *position,
+        other => panic!("expected Accepted for replicated probe, got {other:?}"),
+    };
+    let prom_probe = out_probe
+        .promised
+        .expect("capable probe reply must be wrapped");
+    assert!(pos_probe.lsn.0 >= pos_def.lsn.0 + 3);
+    assert!(prom_probe.durable_through < pos_def.lsn);
+    assert_eq!(out_probe.promise(), Some(Promise::Replicated));
     no_promise_v2.expect_no_reply(Duration::from_millis(25));
     v1.expect_no_reply(Duration::from_millis(25));
 
-    // 4. wait_durable for pos_def also stays blocked while disks are paused.
-    let mut wait_req = Message::new(Kind::WaitDurable, 0).with_after(pos_def);
+    // 4. wait_durable for pos_probe also stays blocked while disks are paused.
+    let mut wait_req = Message::new(Kind::WaitDurable, 0).with_after(pos_probe);
     wait_req.after_incarnation = Some(0);
     let wait_id = capable.send(wait_req);
     capable.expect_no_reply(Duration::from_millis(25));
@@ -757,17 +775,17 @@ fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_a
         out_wait.reply,
         Reply::Durable {
             incarnation: 0,
-            position: pos_def,
+            position: pos_probe,
         }
     );
 
-    // Follow-up reply on capable client now reports durable_through >= pos_def.lsn.
-    let mut q_after = Message::query(0, "balance", "alice", "").with_after(pos_def);
+    // Follow-up reply on capable client now reports durable_through >= pos_probe.lsn.
+    let mut q_after = Message::query(0, "balance", "alice", "").with_after(pos_probe);
     q_after.after_incarnation = Some(0);
     let out_q = capable.call(q_after);
     let prom_q = out_q.promised.expect("capable query reply must be wrapped");
     assert_eq!(prom_q.incarnation, 0);
-    assert!(prom_q.durable_through >= pos_def.lsn);
+    assert!(prom_q.durable_through >= pos_probe.lsn);
     assert_eq!(out_q.promise(), Some(Promise::Durable));
 
     drop(v1);

@@ -815,15 +815,37 @@ fn shutdown_that_gives_up_releases_no_durable_answer_held_only_in_memory() {
     };
     assert!(rep_pos.lsn > base_commit);
 
+    let cmds_before = live[leader]
+        .handle()
+        .stats_snapshot(0)
+        .expect("leader stats")
+        .engine
+        .commands;
     let dur_call = live[leader].handle().command("alice", Command::Deposit(7));
-    wait_until(
-        "durable command reaches memory commit while durable stays behind",
-        || {
-            live[leader]
-                .memory_stats(0)
-                .is_some_and(|s| s.commit_mem.0 > rep_pos.lsn.0 && s.commit == base_commit)
-        },
-    );
+    wait_until("durable command accepted by leader engine", || {
+        live[leader]
+            .handle()
+            .stats_snapshot(0)
+            .is_some_and(|s| s.engine.commands > cmds_before)
+    });
+    // Send one more Replicated probe so commit_mem advances strictly past the
+    // pending Durable batch while durable commit remains at base_commit.
+    let probe_pos = match wait_call(
+        live[leader].handle().command_with(
+            Origin::key("alice"),
+            None,
+            Command::Deposit(1),
+            Some(Promise::Replicated),
+        ),
+        "replicated probe after durable command",
+    ) {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("expected Accepted for replicated probe, got {other:?}"),
+    };
+    assert!(probe_pos.lsn.0 >= rep_pos.lsn.0 + 2);
+    let stats = live[leader].memory_stats(0).unwrap();
+    assert!(stats.commit_mem >= probe_pos.lsn);
+    assert_eq!(stats.commit, base_commit);
 
     // Shut down the leader while disks remain paused: shutdown must give up and
     // refuse the pending Durable command, never releasing it as Accepted.
