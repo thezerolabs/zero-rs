@@ -436,6 +436,29 @@ pub struct H3Carrier<H: HttpHandler> {
     date: Option<(u64, [u8; DATE_LEN])>,
 }
 
+/// Initializes the stack read buffer on first stream read so event-less or
+/// write-only pumps do not zero `READ_CHUNK` bytes.
+fn lazy_read_buf(slot: &mut Option<[u8; READ_CHUNK]>) -> &mut [u8; READ_CHUNK] {
+    #[allow(
+        clippy::unnecessary_lazy_evaluations,
+        reason = "made eagerly, the buffer would be zeroed even when no stream is read"
+    )]
+    slot.get_or_insert_with(|| [0u8; READ_CHUNK])
+}
+
+/// Formats and caches the HTTP `date` field value for the current wall second.
+fn cached_date(slot: &mut Option<(u64, [u8; DATE_LEN])>, gateway: &dyn Dispatch) -> [u8; DATE_LEN] {
+    let secs = gateway.wall().0 / 1_000_000_000;
+    match *slot {
+        Some((at, date)) if at == secs => date,
+        _ => {
+            let date = http_date(secs);
+            *slot = Some((secs, date));
+            date
+        }
+    }
+}
+
 /// Moves a request stream on to `recv`, and keeps `partial`, the count of
 /// requests still arriving, in step.
 fn set_recv(x: &mut Exchange, partial: &mut usize, recv: Recv) {
@@ -669,7 +692,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         gateway: &mut dyn Dispatch,
         events: bool,
     ) -> Result<(), ConnectionError> {
-        let mut buf = [0u8; READ_CHUNK];
+        let mut buf: Option<[u8; READ_CHUNK]> = None;
         while !self.done {
             self.apply_outs(conn, gateway);
             if let Some(id) = self.resume.pop_front() {
@@ -711,7 +734,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         event: ConnEvent,
-        buf: &mut [u8],
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> Result<(), ConnectionError> {
         match event {
             ConnEvent::Connected => {}
@@ -826,7 +849,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         id: u64,
-        buf: &mut [u8],
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> Result<(), ConnectionError> {
         // First what was read before the handler accepted the tunnel.
         let held = match self.requests.get_mut(&id) {
@@ -843,14 +866,15 @@ impl<H: HttpHandler> H3Carrier<H> {
             if !x.is_read() {
                 break;
             }
-            match conn.read(StreamId(id), buf) {
+            let scratch = lazy_read_buf(buf);
+            match conn.read(StreamId(id), scratch) {
                 // A read never reports zero bytes. If one did, going round
                 // again would never end.
                 Ok(Read::Blocked) | Ok(Read::Data(0)) => break,
                 Ok(Read::Data(n)) => {
                     x.started.get_or_insert(self.now);
-                    let n = n.min(buf.len());
-                    self.request_bytes(conn, gateway, id, &buf[..n])?;
+                    let n = n.min(scratch.len());
+                    self.request_bytes(conn, gateway, id, &scratch[..n])?;
                     self.input_moved(id, n);
                 }
                 Ok(Read::End) => {
@@ -1251,15 +1275,16 @@ impl<H: HttpHandler> H3Carrier<H> {
         &mut self,
         conn: &mut dyn Connection,
         id: u64,
-        buf: &mut [u8],
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> Result<(), ConnectionError> {
         while self.uni.contains_key(&id) {
-            match conn.read(StreamId(id), buf) {
+            let scratch = lazy_read_buf(buf);
+            match conn.read(StreamId(id), scratch) {
                 Ok(Read::End) | Err(StreamError::Reset(_)) => return self.uni_closed(id),
                 Ok(Read::Blocked) | Ok(Read::Data(0)) | Err(_) => break,
                 Ok(Read::Data(n)) => {
-                    let n = n.min(buf.len());
-                    self.uni_bytes(conn, id, &buf[..n])?;
+                    let n = n.min(scratch.len());
+                    self.uni_bytes(conn, id, &scratch[..n])?;
                 }
             }
         }
@@ -1373,7 +1398,6 @@ impl<H: HttpHandler> H3Carrier<H> {
         | HttpOut::Data { stream: id, .. }
         | HttpOut::End { stream: id }
         | HttpOut::Reset { stream: id }) = out;
-        let date = self.date(gateway);
         // What is said about an exchange the handler does not hold is
         // ignored: the exchange is over, or was never handed out.
         let Some(x) = self.requests.get_mut(&id).filter(|x| x.live) else {
@@ -1387,6 +1411,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                     self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
                     return;
                 }
+                let date = cached_date(&mut self.date, gateway);
                 let status = response.status;
                 let bodiless = x.head_method || never_has_content(status);
                 let length = if has_no_length(status, x.connect) {
@@ -1422,6 +1447,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                     self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
                     return;
                 }
+                let date = cached_date(&mut self.date, gateway);
                 let status = response.status;
                 let length = if has_no_length(status, x.connect) {
                     Length::Omit
@@ -1447,6 +1473,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                     self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
                     return;
                 }
+                let date = cached_date(&mut self.date, gateway);
                 let status = response.status;
                 let length = if has_no_length(status, true) {
                     Length::Omit
@@ -1814,15 +1841,7 @@ impl<H: HttpHandler> H3Carrier<H> {
 
     /// The value of the `date` field for a response sent now.
     fn date(&mut self, gateway: &dyn Dispatch) -> [u8; DATE_LEN] {
-        let secs = gateway.wall().0 / 1_000_000_000;
-        match self.date {
-            Some((at, date)) if at == secs => date,
-            _ => {
-                let date = http_date(secs);
-                self.date = Some((secs, date));
-                date
-            }
-        }
+        cached_date(&mut self.date, gateway)
     }
 
     /// Closes the connection because the client broke the protocol.
@@ -2261,5 +2280,16 @@ mod tests {
             assert_eq!(step(recv, 0x21, 0), "more");
             assert_eq!(step(recv, 0x0f_0700, 1 << 40), "more");
         }
+    }
+
+    #[test]
+    fn lazy_read_buf_initializes_once_and_reuses_without_rezeroing() {
+        let mut slot = None;
+        let first = lazy_read_buf(&mut slot);
+        assert_eq!(first.len(), READ_CHUNK);
+        assert_eq!(first[0], 0);
+        first[0] = 0x5a;
+        let second = lazy_read_buf(&mut slot);
+        assert_eq!(second[0], 0x5a);
     }
 }
