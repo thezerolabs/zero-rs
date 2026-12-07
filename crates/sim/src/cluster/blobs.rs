@@ -360,12 +360,8 @@ impl ServedBlobs {
         open: &OpenReader,
         point: &ReadPoint,
     ) -> Result<Standby<Inbox>, String> {
-        let latest = self.files[i]
-            .intact()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .last();
-        let core = match latest {
+        let mut store = self.files[i].open().map_err(|e| e.to_string())?;
+        let core = match store.latest().map_err(|e| e.to_string())? {
             Some((lsn, bytes)) => Core::restore(
                 self.app.clone(),
                 PARTITION,
@@ -381,12 +377,7 @@ impl ServedBlobs {
             open().map_err(|e| e.to_string())?,
             point.clone(),
         ));
-        Ok(Standby::new(
-            core,
-            reader,
-            Box::new(self.files[i].clone()),
-            self.snapshot_every,
-        ))
+        Ok(Standby::new(core, reader, store, self.snapshot_every))
     }
 
     /// Initializes replica `i`'s engine member, standby, blob store, copier,

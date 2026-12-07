@@ -1077,12 +1077,14 @@ fn load_local_group(
     Ok(LocalLoad::Hit(Bytes::from(data)))
 }
 
+type LocalStored = (BlobRef, [u8; 32], Option<Timestamp>);
+
 fn store_local_group(
     blobs: &mut dyn BlobStore,
     tenant: &[u8],
     data: &[u8],
     expiry: impl FnOnce() -> Option<Timestamp>,
-) -> Result<Option<(BlobRef, [u8; 32], Option<Timestamp>)>, StoreError> {
+) -> Result<Option<LocalStored>, StoreError> {
     let (blob, expires) = store(blobs, tenant, data, expiry)?;
     let Some(stat) = blobs.stat(&blob)? else {
         return Ok(None);

@@ -1121,7 +1121,7 @@ impl ClusterWorld {
     }
 
     fn flush_blob_outgoing(&mut self, t: Nanos) {
-        let Some(frames) = self.blobs.as_mut().map(ServedBlobs::take_outgoing) else {
+        let Some(frames) = self.blobs.as_deref_mut().map(ServedBlobs::take_outgoing) else {
             return;
         };
         for OutBlobFrame { from, to, bytes } in frames {
@@ -3323,7 +3323,7 @@ impl ClusterWorld {
 
     /// Total outgoing blob chunks corrupted by [`ClusterWorld::damage_blob_chunks`].
     pub fn blob_chunks_damaged(&self) -> u64 {
-        self.blobs.as_ref().map_or(0, ServedBlobs::chunks_damaged)
+        self.blobs.as_deref().map_or(0, ServedBlobs::chunks_damaged)
     }
 
     /// Enables or disables automatic idle-partition stamping on the primary
