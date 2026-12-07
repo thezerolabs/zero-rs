@@ -267,10 +267,9 @@ pub trait Storage: Send + 'static {
 /// Where a partition keeps what it holds as a replica of a group
 /// ([`Storage::replica`]).
 pub struct ReplicaDirs {
-    /// The directory of its log: a file per batch.
+    /// The directory of its log: per-batch files or format-4 segment files.
     pub log: Arc<dyn Dir>,
-    /// The directory of its superblock. Not the log's: the log's files are
-    /// listed as batches.
+    /// The directory of its superblock. Kept separate from the log directory.
     pub meta: Arc<dyn Dir>,
     /// The directory of its snapshots, which a [`FileSnapshotStore`] keeps:
     /// its standby saves them there, the replica reads them there for a

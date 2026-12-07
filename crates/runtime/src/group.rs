@@ -7,8 +7,10 @@
 //! into the replica the member is brought in line, and then what the
 //! replica asked for is carried out. Messages for peers go to the
 //! [`PeerLinks`]; operations for the disk go to a thread of the partition's
-//! own, which runs them one after another on the partition's
-//! [`BatchStore`] and hands each report back in order. Whatever arrives
+//! own, which runs them on the partition's log store ([`BatchStore`] or
+//! [`SegmentStore`]) and hands each report back in strict log order, grouping
+//! contiguous segment appends in flight while acknowledging only the unbroken
+//! durable prefix. Whatever arrives
 //! from either is put in the partition's inbox before the partition is
 //! woken through `PartShared::wake`, so that a peer's acknowledgement
 //! reaches a primary that sleeps at once (D352).
@@ -77,7 +79,13 @@ use zr_engine::{
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
-use zr_store::batches::{BatchReader, BatchStore};
+use zr_store::batches::{BatchReader, BatchStore, batch_of};
+use zr_store::segments::{
+    DEFAULT_MAX_GROUP_BATCHES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_BYTES,
+    MAX_SEGMENT_UNITS, SegmentConfig, SegmentStore, Shape, pool_of, segment_of,
+};
+use zr_wal::segments::{MIN_SEGMENT_UNITS, ReplicaSegment};
+use zr_wal::{LogSecret, StoreKind, Superblock};
 
 use crate::blob::{self, BlobShared, GroupBlobs, GroupBlobsInit};
 
@@ -178,6 +186,46 @@ pub struct GroupConfig {
     /// Optional subset of partitions to start immediately during startup.
     /// `None` (the default) starts every non-retired partition `0..partitions`.
     initial_partitions: Option<Vec<PartitionId>>,
+    /// Replica log store selection and segment-store tuning for newly formatted
+    /// replicas (existing directories always auto-detect their store kind from
+    /// the superblock).
+    segment: SegmentStoreOptions,
+}
+
+/// Default size of each pre-written replica segment file (`4 MiB`).
+const DEFAULT_REPLICA_SEGMENT_BYTES: u64 = 4 << 20;
+/// Default number of released replica segments zeroed in place and pooled for reuse.
+const DEFAULT_REPLICA_REUSE_SEGMENTS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SegmentStoreOptions {
+    enabled: bool,
+    segment_bytes: u64,
+    reuse_segments: usize,
+    data_sync_writes: bool,
+    group_appends: bool,
+    direct_io: bool,
+    max_in_flight: usize,
+    max_group_batches: usize,
+    max_in_flight_bytes: usize,
+    secret: Option<u64>,
+}
+
+impl Default for SegmentStoreOptions {
+    fn default() -> SegmentStoreOptions {
+        SegmentStoreOptions {
+            enabled: false,
+            segment_bytes: DEFAULT_REPLICA_SEGMENT_BYTES,
+            reuse_segments: DEFAULT_REPLICA_REUSE_SEGMENTS,
+            data_sync_writes: true,
+            group_appends: true,
+            direct_io: false,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_group_batches: DEFAULT_MAX_GROUP_BATCHES,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+            secret: None,
+        }
+    }
 }
 
 fn as_is(_: &mut ReplicaConfig) {}
@@ -205,7 +253,123 @@ impl GroupConfig {
             blob_inbox: 4096,
             blob_inbox_bytes: 16 << 20,
             initial_partitions: None,
+            segment: SegmentStoreOptions::default(),
         }
+    }
+
+    /// Formats newly created replica logs using pre-written, reusable format-4
+    /// segment files instead of one file per batch. Existing directories are
+    /// always opened with the store kind recorded in their superblock.
+    pub fn with_segments(mut self) -> Self {
+        self.segment.enabled = true;
+        self
+    }
+
+    /// Formats newly created replica logs using one file per batch (the
+    /// default). Existing segment-backed directories are still detected and
+    /// opened automatically from their superblock.
+    pub fn with_batch_files(mut self) -> Self {
+        self.segment.enabled = false;
+        self
+    }
+
+    /// Whether newly formatted replica logs use segment files.
+    pub fn uses_segments(&self) -> bool {
+        self.segment.enabled
+    }
+
+    /// Sets the target byte length of each newly created replica segment file
+    /// (rounded up to the directory's write unit, default `4 MiB`).
+    pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
+        self.segment.segment_bytes = bytes;
+        self
+    }
+
+    /// Sets how many released replica segment files are kept zero-filled in
+    /// place for reuse instead of unlinked (`0` disables pooling; default `4`).
+    pub fn with_reuse_segments(mut self, count: usize) -> Self {
+        self.segment.reuse_segments = count;
+        self
+    }
+
+    /// Controls whether segment-store appends use asynchronous data-only
+    /// durable writes (`RWF_DSYNC` when aligned on direct files, or linked
+    /// `fdatasync`; default `true`).
+    pub fn with_data_sync_writes(mut self, enabled: bool) -> Self {
+        self.segment.data_sync_writes = enabled;
+        self
+    }
+
+    /// Controls whether contiguous queued replica appends are coalesced and
+    /// piggybacked with shared completion marks on segment-backed stores
+    /// (default `true`).
+    pub fn with_group_appends(mut self, enabled: bool) -> Self {
+        self.segment.group_appends = enabled;
+        self
+    }
+
+    /// Requests direct I/O (`O_DIRECT`) on segment log directories when the
+    /// underlying storage backend supports it, falling back to cached writes
+    /// when unsupported (default `false`).
+    pub fn with_segment_direct_io(mut self, enabled: bool) -> Self {
+        self.segment.direct_io = enabled;
+        self
+    }
+
+    /// Overrides the per-partition seal secret used when initializing a new
+    /// segment-backed replica log (existing segments keep the secret stored in
+    /// their header).
+    pub fn with_segment_secret(mut self, secret: u64) -> Self {
+        self.segment.secret = Some(secret);
+        self
+    }
+
+    /// Overrides the grouped append pipeline bounds (`max_in_flight`,
+    /// `max_group_batches`, `max_in_flight_bytes`) on segment-backed replicas.
+    pub fn with_segment_group_limits(
+        mut self,
+        max_in_flight: usize,
+        max_group_batches: usize,
+        max_in_flight_bytes: usize,
+    ) -> Self {
+        self.segment.max_in_flight = max_in_flight;
+        self.segment.max_group_batches = max_group_batches;
+        self.segment.max_in_flight_bytes = max_in_flight_bytes;
+        self
+    }
+
+    fn segment_config(&self) -> SegmentConfig {
+        SegmentConfig {
+            reuse_segments: self.segment.reuse_segments,
+            data_sync_writes: self.segment.data_sync_writes,
+            max_in_flight: self.segment.max_in_flight,
+            max_group_batches: self.segment.max_group_batches,
+            max_in_flight_bytes: self.segment.max_in_flight_bytes,
+        }
+    }
+
+    fn segment_shape(&self, partition: PartitionId, log: &dyn Dir) -> Result<Shape, RuntimeError> {
+        let unit = Shape::unit_for(log.write_unit());
+        if self.segment.segment_bytes == 0 {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: segment_bytes must be greater than zero"
+            )));
+        }
+        let units_u64 = self.segment.segment_bytes.div_ceil(u64::from(unit));
+        let secret = self.segment.secret.map_or_else(
+            || default_segment_secret(self.cluster_id, partition, self.routing_seed),
+            LogSecret::new,
+        );
+        u32::try_from(units_u64)
+            .ok()
+            .and_then(|units| Shape::new(unit, units, secret, self.cluster_id))
+            .ok_or_else(|| {
+                RuntimeError::Config(format!(
+                    "partition {partition}: segment size {} with unit {unit} is outside supported \
+                     bounds ({MIN_SEGMENT_UNITS}..={MAX_SEGMENT_UNITS} units)",
+                    self.segment.segment_bytes
+                ))
+            })
     }
 
     /// Limits which partitions open replicas immediately at startup. Omitted
@@ -907,12 +1071,184 @@ impl<A: App> StandbyStart<A> {
     }
 }
 
-/// Control request handing a [`BatchStore`] to a partition's disk thread or
+/// Derives a deterministic non-trivial per-partition seal secret for newly
+/// initialized format-4 segment logs when no explicit override is configured.
+fn default_segment_secret(
+    cluster_id: u64,
+    partition: PartitionId,
+    routing_seed: RoutingSeed,
+) -> LogSecret {
+    let key = routing_seed.routing_key();
+    let lo = u64::from_le_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ]);
+    let mut x = cluster_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ u64::from(partition).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ lo
+        ^ hi.rotate_left(29);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    LogSecret::new(x)
+}
+
+/// Reads the fixed 64-byte format-4 segment header prefix from the start of `file`.
+fn read_segment_head(file: &dyn File) -> io::Result<Option<[u8; 64]>> {
+    let mut head = [0u8; 64];
+    let mut filled = 0;
+    while filled < head.len() {
+        let n = file.read_at(filled as u64, &mut head[filled..])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        filled += n;
+    }
+    Ok(Some(head))
+}
+
+/// Recovers the segment [`Shape`] from the earliest intact `.rseg` header in
+/// `log` matching `cluster_id`, returning `None` when no intact segment exists.
+fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<Shape>> {
+    let mut segs: Vec<(u64, String)> = log
+        .list()?
+        .into_iter()
+        .filter_map(|name| segment_of(&name).map(|seq| (seq, name)))
+        .collect();
+    segs.sort_by_key(|(seq, _)| *seq);
+    for (_, name) in segs {
+        let file = match log.open(&name) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let Some(head) = read_segment_head(&*file)? else {
+            continue;
+        };
+        if let Some((header, unit, secret)) = ReplicaSegment::inspect(&head)
+            && header.cluster_id == cluster_id
+            && let Ok(units) = u32::try_from(header.size / u64::from(unit))
+            && let Some(shape) = Shape::new(unit, units, secret, cluster_id)
+        {
+            return Ok(Some(shape));
+        }
+    }
+    Ok(None)
+}
+
+/// Decides whether `dirs` should be opened with [`SegmentStore`] (`true`) or
+/// [`BatchStore`] (`false`), preferring the superblock's recorded store kind
+/// and falling back to on-disk file names if the superblock cannot be decoded.
+fn detect_store_kind(
+    dirs: &crate::storage::ReplicaDirs,
+    default_segments: bool,
+) -> io::Result<bool> {
+    if !BatchStore::formatted(&*dirs.meta)? {
+        return Ok(default_segments);
+    }
+    match Superblock::open_with_area(dirs.meta.clone()) {
+        Ok(sb) => Ok(sb.store() == StoreKind::Segments),
+        Err(_) => {
+            let names = dirs.log.list()?;
+            if names
+                .iter()
+                .any(|name| segment_of(name).is_some() || pool_of(name).is_some())
+            {
+                Ok(true)
+            } else if names.iter().any(|name| batch_of(name).is_some()) {
+                Ok(false)
+            } else {
+                Ok(default_segments)
+            }
+        }
+    }
+}
+
+/// Replica log storage owned by a partition's disk thread.
+enum ReplicaLogStore {
+    Batches(Box<BatchStore>),
+    Segments {
+        store: Box<SegmentStore>,
+        group_appends: bool,
+    },
+}
+
+impl ReplicaLogStore {
+    fn batches(store: BatchStore) -> Self {
+        ReplicaLogStore::Batches(Box::new(store))
+    }
+
+    fn run(&mut self, op: DiskOp) -> DiskDone {
+        match self {
+            ReplicaLogStore::Batches(store) => store.run(op),
+            ReplicaLogStore::Segments { store, .. } => store.run(op),
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        match self {
+            ReplicaLogStore::Batches(store) => store.failure().map(str::to_string),
+            ReplicaLogStore::Segments { store, .. } => store.failure_message(),
+        }
+    }
+
+    fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
+        match self {
+            ReplicaLogStore::Batches(store) => store.keep_snapshots(dir),
+            ReplicaLogStore::Segments { store, .. } => store.keep_snapshots(dir),
+        }
+    }
+
+    fn opener(&self, log: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> OpenReader {
+        match self {
+            ReplicaLogStore::Batches(_) => counted_readers(log, tally),
+            ReplicaLogStore::Segments { store, .. } => store.opener(),
+        }
+    }
+
+    fn raw_reader(&self, log: Arc<dyn Dir>) -> Box<dyn LogReader> {
+        match self {
+            ReplicaLogStore::Batches(_) => Box::new(BatchReader::new(log)),
+            ReplicaLogStore::Segments { store, .. } => Box::new(store.reader()),
+        }
+    }
+
+    fn sync_counters(&self, tally: &AtomicDiskStats) {
+        if let ReplicaLogStore::Segments { store, .. } = self {
+            tally.set_segments(store.counters());
+        }
+    }
+
+    fn prepare_spare(&mut self, tally: &AtomicDiskStats) {
+        if let ReplicaLogStore::Segments { store, .. } = self {
+            store.warm_spare();
+            for _ in 0..4 {
+                if store.poll_spare() {
+                    break;
+                }
+            }
+            tally.set_segments(store.counters());
+        }
+    }
+
+    fn poll_spare(&mut self, tally: &AtomicDiskStats) {
+        if let ReplicaLogStore::Segments { store, .. } = self
+            && !store.spare_ready()
+        {
+            let _ = store.poll_spare();
+            tally.set_segments(store.counters());
+        }
+    }
+}
+
+/// Control request handing a replica log store to a partition's disk thread or
 /// asking it to drain queued operations and drop its store.
 enum DiskControl {
     Take {
-        store: Box<BatchStore>,
-        reply: std_mpsc::SyncSender<Result<(), Box<BatchStore>>>,
+        store: Box<ReplicaLogStore>,
+        reply: std_mpsc::SyncSender<Result<(), Box<ReplicaLogStore>>>,
     },
     GiveUp {
         reply: std_mpsc::SyncSender<()>,
@@ -1024,7 +1360,7 @@ impl DiskQueue {
     }
 
     /// Hands `store` to an idle disk thread and waits until it installs it.
-    fn take(&self, store: BatchStore) -> Result<(), String> {
+    fn take(&self, store: ReplicaLogStore) -> Result<(), String> {
         let (tx, rx) = std_mpsc::sync_channel(1);
         let notify = {
             let mut ops = lock(&self.ops);
@@ -1097,6 +1433,29 @@ impl DiskQueue {
 
     fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    fn has_work_hint(&self) -> bool {
+        self.has_work.load(Ordering::Acquire)
+    }
+
+    /// Pops the oldest queued operation only when it is a [`DiskOp::Append`],
+    /// preserving strict queue order across all other operation kinds.
+    fn pop_front_append(&self) -> Option<Given> {
+        if !self.has_work.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut ops = lock(&self.ops);
+        if !matches!(
+            ops.queue.front().map(|g| &g.op),
+            Some(DiskOp::Append { .. })
+        ) {
+            return None;
+        }
+        let given = ops.queue.pop_front();
+        self.has_work
+            .store(Self::has_work_locked(&ops), Ordering::Release);
+        given
     }
 
     fn finish_give_up(&self) {
@@ -1518,6 +1877,25 @@ impl File for CountedFile {
         self.inner.read_at(offset, buf)
     }
 
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_direct(offset, buf)
+    }
+
+    fn read_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_direct_ranges(ranges)
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        self.inner.direct_read_align()
+    }
+
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let began = Instant::now();
         let written = self.inner.write_at(offset, data);
@@ -1550,6 +1928,21 @@ impl File for CountedFile {
         begun
     }
 
+    fn begin_write_sync_from(
+        &mut self,
+        offset: u64,
+        buf: IoBuf,
+        from: usize,
+        pad: usize,
+    ) -> io::Result<()> {
+        let began = Instant::now();
+        let begun = self.inner.begin_write_sync_from(offset, buf, from, pad);
+        if begun.is_ok() {
+            self.began = Some(began);
+        }
+        begun
+    }
+
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
         let (buf, done) = self.inner.poll_write_sync()?;
         if let Some(began) = self.began.take() {
@@ -1565,12 +1958,20 @@ impl File for CountedFile {
         self.inner.wait_write_sync(timeout);
     }
 
+    fn writes_in_flight(&self) -> usize {
+        self.inner.writes_in_flight()
+    }
+
     fn wait_ends_on_bell(&self) -> bool {
         self.inner.wait_ends_on_bell()
     }
 
     fn direct_align(&self) -> usize {
         self.inner.direct_align()
+    }
+
+    fn direct_mem_align(&self) -> usize {
+        self.inner.direct_mem_align()
     }
 }
 
@@ -1608,7 +2009,7 @@ impl Pending for CountedPending {
 /// and no reading of the clock. Reads, and the work of snapshots, take as
 /// long as they take, and are not stamped.
 fn run_from(
-    store: &mut BatchStore,
+    store: &mut ReplicaLogStore,
     tally: &AtomicDiskStats,
     op: DiskOp,
     began: Instant,
@@ -1634,7 +2035,126 @@ fn run_from(
     }
     let ended = Instant::now();
     tally.end(nanos_between(began, ended));
+    store.sync_counters(tally);
     (done, ended)
+}
+
+/// Streams `initial` and any contiguous queued [`DiskOp::Append`]s through
+/// `store`'s grouped append pipeline, reporting outcomes strictly in log order
+/// over the unbroken durable prefix. Returns `Err(initial)` when `initial`
+/// cannot join the fast tail (stopped store, open tail, non-empty park,
+/// gap/malformed batch, or oversized batch) so the caller runs it standalone.
+/// Returns `Ok(false)` when shutdown abandoned the disk thread mid-drain.
+#[allow(clippy::too_many_arguments)]
+fn run_segment_append_group<A: App>(
+    store: &mut SegmentStore,
+    part: &PartShared<A>,
+    inbox: &GroupInbox<A>,
+    queue: &DiskQueue,
+    initial: Given,
+    began: Instant,
+    carry: &mut Option<Given>,
+    resubmits: &mut zr_io::Resubmits,
+) -> Result<bool, Given> {
+    if store.stopped() {
+        return Err(initial);
+    }
+    let Given { op, at, woke } = initial;
+    let DiskOp::Append { first, frame } = op else {
+        return Err(Given { op, at, woke });
+    };
+    if store.enqueue_append(first, frame.clone()).is_err() {
+        return Err(Given {
+            op: DiskOp::Append { first, frame },
+            at,
+            woke,
+        });
+    }
+    let counts = &inbox.counts;
+    let mut inflight_starts = VecDeque::new();
+    inflight_starts.push_back(began);
+    counts.disk.begin(true);
+    part.stall.begin(began);
+    let mut left = false;
+    loop {
+        while !part.is_left() && !store.stopped() && carry.is_none() {
+            let Some(extra) = queue.pop_front_append() else {
+                break;
+            };
+            let Given {
+                op: extra_op,
+                at: extra_at,
+                woke: extra_woke,
+            } = extra;
+            match extra_op {
+                DiskOp::Append { first, frame } => {
+                    if store.enqueue_append(first, frame.clone()).is_ok() {
+                        let taken = Instant::now();
+                        let waited = nanos_between(extra_at, taken);
+                        counts.disk_side.queue.record(waited);
+                        if extra_woke {
+                            counts.disk_side.wake.record(waited);
+                        }
+                        inflight_starts.push_back(taken);
+                    } else {
+                        *carry = Some(Given {
+                            op: DiskOp::Append { first, frame },
+                            at: extra_at,
+                            woke: extra_woke,
+                        });
+                        break;
+                    }
+                }
+                other => {
+                    *carry = Some(Given {
+                        op: other,
+                        at: extra_at,
+                        woke: extra_woke,
+                    });
+                    break;
+                }
+            }
+        }
+        let step = store.step_appends();
+        counts.disk.set_segments(store.counters());
+        if !step.done.is_empty() {
+            let ended = Instant::now();
+            let mut woke_any = false;
+            for (_, done) in step.done {
+                let started = inflight_starts.pop_front().unwrap_or(began);
+                counts.disk.record_append(nanos_between(started, ended));
+                if done == DiskDone::Failed {
+                    let msg = store.failure_message();
+                    inbox.disk_failed(msg.as_deref().unwrap_or("an operation of the store failed"));
+                }
+                if !queue.is_draining() {
+                    inbox.push_disk((done, ended));
+                    woke_any = true;
+                }
+            }
+            if woke_any && part.wake_noting(|| counts.found_asleep()) {
+                bump(&counts.disk_side.woke, 1);
+            }
+            if let Some(&oldest) = inflight_starts.front() {
+                part.stall.begin(oldest);
+            }
+        }
+        if part.is_left() {
+            left = true;
+            break;
+        }
+        if !step.active {
+            break;
+        }
+        if step.waiting {
+            store.wait_append();
+        }
+    }
+    part.stall.end();
+    counts.disk.finish_appends();
+    counts.disk.set_segments(store.counters());
+    part.note_resubmits(resubmits);
+    Ok(!left)
 }
 
 /// The body of a partition's disk thread: runs the operations in the
@@ -1645,7 +2165,7 @@ fn disk_run<A: App>(
     shared: Arc<Shared<A>>,
     inbox: Arc<GroupInbox<A>>,
     partition: PartitionId,
-    store: BatchStore,
+    store: ReplicaLogStore,
     queue: Arc<DiskQueue>,
 ) {
     if shared.cfg.profile == Profile::Latency {
@@ -1667,16 +2187,26 @@ fn disk_loop<A: App>(
     workers_stop: &AtomicBool,
     part: &PartShared<A>,
     inbox: &GroupInbox<A>,
-    store: BatchStore,
+    mut store: ReplicaLogStore,
     queue: &DiskQueue,
 ) {
     let _close_guard = CloseDiskOnDrop(queue);
     let counts = &inbox.counts;
     let mut resubmits = zr_io::Resubmits::default();
+    store.prepare_spare(&counts.disk);
     let mut store = Some(store);
+    let mut carry: Option<Given> = None;
     loop {
         if let Some(active) = store.as_mut() {
-            match queue.next_event(workers_stop, true) {
+            let event = if let Some(pending) = carry.take() {
+                DiskEvent::Op(pending)
+            } else {
+                if !queue.has_work_hint() {
+                    active.poll_spare(&counts.disk);
+                }
+                queue.next_event(workers_stop, true)
+            };
+            match event {
                 DiskEvent::Op(given) => {
                     // A shutdown that left this thread running has given up on
                     // the disk: the operation it was held in has ended, and
@@ -1693,6 +2223,29 @@ fn disk_loop<A: App>(
                     if given.woke {
                         counts.disk_side.wake.record(waited);
                     }
+                    let given = if matches!(given.op, DiskOp::Append { .. })
+                        && let ReplicaLogStore::Segments {
+                            store: seg_store,
+                            group_appends: true,
+                        } = active
+                    {
+                        match run_segment_append_group(
+                            seg_store,
+                            part,
+                            inbox,
+                            queue,
+                            given,
+                            began,
+                            &mut carry,
+                            &mut resubmits,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => break,
+                            Err(fallback) => fallback,
+                        }
+                    } else {
+                        given
+                    };
                     // Gate every `DiskOp::Release` (queued before hold, boot
                     // recovery, snapshot install, or retention) behind
                     // `release_hold` without stamping the stall watch while
@@ -1716,10 +2269,9 @@ fn disk_loop<A: App>(
                     };
                     let report = run_from(active, &counts.disk, given.op, run_began, &part.stall);
                     if report.0 == DiskDone::Failed {
+                        let msg = active.failure();
                         inbox.disk_failed(
-                            active
-                                .failure()
-                                .unwrap_or("an operation of the store failed"),
+                            msg.as_deref().unwrap_or("an operation of the store failed"),
                         );
                     }
                     part.note_resubmits(&mut resubmits);
@@ -1767,13 +2319,14 @@ fn disk_loop<A: App>(
         } else {
             match queue.next_event(workers_stop, false) {
                 DiskEvent::Control(DiskControl::Take {
-                    store: incoming,
+                    store: mut incoming,
                     reply,
                 }) => {
                     if part.is_left() {
                         let _ = reply.send(Err(incoming));
                         break;
                     }
+                    incoming.prepare_spare(&counts.disk);
                     store = Some(*incoming);
                     queue.finish_take();
                     let _ = reply.send(Ok(()));
@@ -4096,7 +4649,7 @@ enum PartOrigin<A: App, H: Hooks<A>> {
 struct Opened<A: App, H: Hooks<A>> {
     tx: mpsc::Sender<Request<A>>,
     inbox: Arc<GroupInbox<A>>,
-    store: BatchStore,
+    store: ReplicaLogStore,
     followers: PartFollowers<A>,
     lag: Arc<FollowerLagTable>,
     /// The position of the snapshot the standby started from.
@@ -4299,7 +4852,7 @@ pub(crate) struct GroupControl<A: App> {
 }
 
 struct ActiveBoot {
-    store: BatchStore,
+    store: ReplicaLogStore,
     boot: Boot,
     snapshots: Option<Arc<dyn Dir>>,
     has_batches: bool,
@@ -4311,12 +4864,13 @@ enum BootedStore {
     Retired(GroupArea),
 }
 
-/// Formats (when permitted and unformatted) and boots a partition's
-/// [`BatchStore`], identifying superblocks whose group area marks the replica
-/// as `Retired` without starting its threads.
+/// Formats (when permitted and unformatted) and boots a partition's replica
+/// log store ([`BatchStore`] or [`SegmentStore`]), auto-detecting existing
+/// directories from their superblock and identifying superblocks whose group
+/// area marks the replica as `Retired` without starting its threads.
 fn boot_partition_store(
     partition: PartitionId,
-    cluster_id: u64,
+    group: &GroupConfig,
     dirs: &crate::storage::ReplicaDirs,
     snapshot_every: u64,
     may_format: bool,
@@ -4332,19 +4886,69 @@ fn boot_partition_store(
             .is_empty(),
         None => false,
     };
-    if may_format && !BatchStore::formatted(&*dirs.meta).map_err(io)? {
+    let formatted = BatchStore::formatted(&*dirs.meta).map_err(io)?;
+    if may_format && !formatted {
         if held || !dirs.log.list().map_err(io)?.is_empty() {
             return Err(RuntimeError::Config(format!(
                 "partition {partition} holds data, so it cannot start a new group"
             )));
         }
-        BatchStore::format(&*dirs.log, dirs.meta.clone(), cluster_id, partition).map_err(io)?;
+        if group.uses_segments() {
+            let log_dir = if group.segment.direct_io {
+                dirs.log.direct().unwrap_or_else(|_| dirs.log.clone())
+            } else {
+                dirs.log.clone()
+            };
+            let shape = group.segment_shape(partition, &*log_dir)?;
+            group
+                .segment_config()
+                .validate(shape)
+                .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+            SegmentStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
+                .map_err(io)?;
+        } else {
+            BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
+                .map_err(io)?;
+        }
     }
-    let (mut store, boot, found) = BatchStore::boot(
-        CountedDir::over(dirs.log.clone(), tally),
-        CountedDir::over(dirs.meta.clone(), tally),
-    )
-    .map_err(io)?;
+    let use_segments = detect_store_kind(dirs, group.uses_segments()).map_err(io)?;
+    let (mut store, boot, found) = if use_segments {
+        let log_dir = if group.segment.direct_io {
+            dirs.log.direct().unwrap_or_else(|_| dirs.log.clone())
+        } else {
+            dirs.log.clone()
+        };
+        let shape = match probe_existing_shape(&*dirs.log, group.cluster_id).map_err(io)? {
+            Some(shape) => shape,
+            None => group.segment_shape(partition, &*log_dir)?,
+        };
+        let seg_cfg = group.segment_config();
+        seg_cfg
+            .validate(shape)
+            .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+        let (store, boot, found) = SegmentStore::boot_with_config(
+            CountedDir::over(log_dir, tally),
+            CountedDir::over(dirs.meta.clone(), tally),
+            shape,
+            seg_cfg,
+        )
+        .map_err(io)?;
+        (
+            ReplicaLogStore::Segments {
+                store: Box::new(store),
+                group_appends: group.segment.group_appends,
+            },
+            boot,
+            found,
+        )
+    } else {
+        let (store, boot, found) = BatchStore::boot(
+            CountedDir::over(dirs.log.clone(), tally),
+            CountedDir::over(dirs.meta.clone(), tally),
+        )
+        .map_err(io)?;
+        (ReplicaLogStore::batches(store), boot, found)
+    };
     if let Some(bytes) = boot.area.as_deref()
         && let Ok(area) = GroupArea::decode(bytes)
         && area.role == MemberRole::Retired
@@ -4366,6 +4970,7 @@ fn boot_partition_store(
             .keep_snapshots(CountedDir::over(dir.clone(), tally))
             .map_err(io)?;
     }
+    store.sync_counters(tally);
     Ok(BootedStore::Active(Box::new(ActiveBoot {
         store,
         boot,
@@ -4495,6 +5100,9 @@ fn attach_blob_pins<A: App>(
 }
 
 fn clear_dir(dir: &dyn Dir) -> io::Result<()> {
+    if let Some(park) = dir.open_subdir("park")? {
+        clear_dir(&*park)?;
+    }
     let names = dir.list()?;
     if names.is_empty() {
         return Ok(());
@@ -4556,6 +5164,7 @@ impl<A: App> GroupControl<A> {
         dirs: &crate::storage::ReplicaDirs,
         snapshots: Option<Arc<dyn Dir>>,
         open: &OpenReader,
+        lag_raw: Box<dyn LogReader>,
         point: &ReadPoint,
         base: Lsn,
         group_pin_limit: Option<u64>,
@@ -4599,10 +5208,7 @@ impl<A: App> GroupControl<A> {
             &self.sync_io,
             &mut followers,
         )?;
-        let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
-            Box::new(BatchReader::new(dirs.log.clone())),
-            point.clone(),
-        ));
+        let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(lag_raw, point.clone()));
         let lag = followers.init_lag(lag_reader, shared.cfg.follower_slow_after, Instant::now());
         Ok((followers, lag))
     }
@@ -4696,7 +5302,7 @@ impl<A: App> GroupControl<A> {
         };
         let (store, boot, snapshots, initial_batches) = match boot_partition_store(
             partition,
-            self.group.cluster_id,
+            &self.group,
             &dirs,
             shared.cfg.snapshot_every,
             format,
@@ -4727,7 +5333,8 @@ impl<A: App> GroupControl<A> {
         });
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = shared.clock.now();
-        let open = counted_readers(dirs.log.clone(), &tally);
+        let open = store.opener(dirs.log.clone(), &tally);
+        let lag_raw = store.raw_reader(dirs.log.clone());
         let engine_cfg = EngineConfig {
             partition,
             partition_rule: shared.placement.rule(),
@@ -4855,6 +5462,7 @@ impl<A: App> GroupControl<A> {
             &dirs,
             snapshots,
             &open,
+            lag_raw,
             &point,
             base,
             group_pin_limit,
@@ -5358,7 +5966,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let tally = Arc::new(AtomicDiskStats::default());
         let (store, boot, snapshots, has_batches, initial_batches) = match boot_partition_store(
             partition,
-            group.cluster_id,
+            &group,
             &dirs,
             cfg.snapshot_every,
             group.new_group,
@@ -5395,7 +6003,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         });
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
-        let open = counted_readers(dirs.log.clone(), &tally);
+        let open = store.opener(dirs.log.clone(), &tally);
         let engine_cfg = EngineConfig {
             partition,
             partition_rule: placement.rule(),
@@ -5696,7 +6304,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         // Use the uncounted log directory for observability snapshots so
         // polling health or metrics does not inflate replica reader listings.
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
-            Box::new(BatchReader::new(dirs.log.clone())),
+            store.raw_reader(dirs.log.clone()),
             point.clone(),
         ));
         let lag = part.init_lag(lag_reader, cfg.follower_slow_after, Instant::now());
@@ -6182,7 +6790,7 @@ mod tests {
     }
 
     /// Runs one operation as the disk thread does one it has just taken.
-    fn run_op(store: &mut BatchStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
+    fn run_op(store: &mut ReplicaLogStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
         run_from(store, tally, op, Instant::now(), &Stall::new()).0
     }
 
@@ -6200,11 +6808,12 @@ mod tests {
         let disk = SimDisk::new(22, SimClock::new(0));
         BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
         let tally = Arc::new(AtomicDiskStats::default());
-        let (mut store, _, _) = BatchStore::boot(
+        let (store, _, _) = BatchStore::boot(
             CountedDir::over(disk.dir("log"), &tally),
             CountedDir::over(disk.dir("meta"), &tally),
         )
         .unwrap();
+        let mut store = ReplicaLogStore::batches(store);
         // Whatever the store did as it opened is no append, and no
         // operation of the disk thread.
         let opened = tally.load();
@@ -6282,11 +6891,12 @@ mod tests {
         let disk = SimDisk::new(23, SimClock::new(0));
         BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
         let tally = Arc::new(AtomicDiskStats::default());
-        let (mut store, _, _) = BatchStore::boot(
+        let (store, _, _) = BatchStore::boot(
             CountedDir::over(disk.dir("log"), &tally),
             CountedDir::over(disk.dir("meta"), &tally),
         )
         .unwrap();
+        let mut store = ReplicaLogStore::batches(store);
         // The store lists its log once as it opens, to find what it holds.
         let opened = tally.load();
         assert_eq!(opened.other_calls.lists, 1);
@@ -6518,6 +7128,7 @@ mod tests {
         let mut sent = vec![0; file.len().unwrap() as usize];
         assert_eq!(file.read_at(0, &mut sent).unwrap(), sent.len());
 
+        let mut store = ReplicaLogStore::batches(store);
         let mut run =
             |op: DiskOp| run_from(&mut store, &tally, op, Instant::now(), &watching.stall).0;
         let len = sent.len() as u64;
@@ -6574,11 +7185,12 @@ mod tests {
             marked: Mutex::new(0),
         });
         let tally = AtomicDiskStats::default();
-        let (mut store, _, _) = BatchStore::boot(
+        let (store, _, _) = BatchStore::boot(
             SlowDir::over(disk.dir("log"), &watching),
             SlowDir::over(disk.dir("meta"), &watching),
         )
         .unwrap();
+        let mut store = ReplicaLogStore::batches(store);
         let mut run =
             |op: DiskOp| run_from(&mut store, &tally, op, Instant::now(), &watching.stall).0;
         let (first, hash) = frame(1, 0);
@@ -6695,7 +7307,7 @@ mod tests {
         let i2 = inbox.clone();
         let q2 = queue.clone();
         let handle = std::thread::spawn(move || {
-            disk_loop(&g2, &ws2, &p2, &i2, store, &q2);
+            disk_loop(&g2, &ws2, &p2, &i2, ReplicaLogStore::batches(store), &q2);
         });
 
         let wait_done = |inbox: &GroupInbox<zr_testkit::ledger::Ledger>| {
@@ -6943,7 +7555,7 @@ mod tests {
         let i2 = inbox.clone();
         let q2 = queue.clone();
         let handle = std::thread::spawn(move || {
-            disk_loop(&g2, &ws2, &p2, &i2, store1, &q2);
+            disk_loop(&g2, &ws2, &p2, &i2, ReplicaLogStore::batches(store1), &q2);
         });
 
         let (f1, h1) = frame(1, 0);
@@ -6995,8 +7607,8 @@ mod tests {
         inbox.clear_disk();
 
         // Install `store2` onto the same disk thread; a second `take` while active is refused.
-        queue.take(store2).unwrap();
-        assert!(queue.take(store3).is_err());
+        queue.take(ReplicaLogStore::batches(store2)).unwrap();
+        assert!(queue.take(ReplicaLogStore::batches(store3)).is_err());
 
         let (s2_f1, _) = frame(1, 0);
         assert!(
