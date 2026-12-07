@@ -1638,7 +1638,7 @@ impl UringFile {
         // the poll entry itself never trips the fallback path.
         if !self.can_wait_in_ring() || !self.ring().submission().is_empty() {
             if let Some(fd) = self.watch_fd {
-                let bell = self.bell_armed.then(|| self.bell.as_deref()).flatten();
+                let bell = self.bell_armed.then_some(self.bell.as_deref()).flatten();
                 poll_fallback(fd, bell, timeout);
             } else {
                 std::thread::park_timeout(timeout);
@@ -1657,7 +1657,7 @@ impl UringFile {
                     self.watch_armed = true;
                     true
                 } else {
-                    let bell = self.bell_armed.then(|| self.bell.as_deref()).flatten();
+                    let bell = self.bell_armed.then_some(self.bell.as_deref()).flatten();
                     poll_fallback(fd, bell, timeout);
                     return;
                 }

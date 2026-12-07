@@ -1721,7 +1721,7 @@ impl Syncer {
                 {
                     owner.unpark();
                     if let Some(wake) = wake {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
                     }
                 }
             }

@@ -441,7 +441,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     .finish_active(&pending.done, ResidentExit::RuntimeShutdown);
                 return;
             }
-            let mut resident = pending.resident;
+            let resident = pending.resident;
             let done = pending.done;
             let setup = catch_unwind(AssertUnwindSafe(|| {
                 let waker = resident.waker();
@@ -920,14 +920,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             });
             self.deliver(token, outcome, released, &mut release_now);
         }
+        let counts = &self.shared.parts[self.id as usize].path_counts;
         for edge in self.touched.drain(..) {
-            if let Some(port) = self.shared.edge(edge)
-                && port.wake_counted()
-            {
-                self.shared.parts[self.id as usize]
-                    .path_counts
-                    .edge_wakeups
-                    .fetch_add(1, Ordering::Relaxed);
+            if let Some(port) = self.shared.edge(edge) {
+                port.wake_with(Some(counts));
             }
         }
         any
@@ -1109,8 +1105,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     return;
                 }
                 if outcome.is_answer() {
-                    if port.answer_released_from(
+                    port.answer_released_from(
                         Some(self.id),
+                        Some(&self.shared.parts[self.id as usize].path_counts),
                         generation,
                         EdgeEvent::Outcome {
                             conn,
@@ -1118,12 +1115,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             outcome,
                         },
                         released,
-                    ) {
-                        self.shared.parts[self.id as usize]
-                            .path_counts
-                            .answer_handoffs
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                    );
                 } else if matches!(outcome, Outcome::Push { .. }) {
                     if let Err(event) = port.item_released_gen(
                         generation,
@@ -1419,14 +1411,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }));
         self.publish();
         self.report_stop();
+        let counts = &self.shared.parts[self.id as usize].path_counts;
         for edge in self.touched.drain(..) {
-            if let Some(port) = self.shared.edge(edge)
-                && port.wake_counted()
-            {
-                self.shared.parts[self.id as usize]
-                    .path_counts
-                    .edge_wakeups
-                    .fetch_add(1, Ordering::Relaxed);
+            if let Some(port) = self.shared.edge(edge) {
+                port.wake_with(Some(counts));
             }
         }
     }

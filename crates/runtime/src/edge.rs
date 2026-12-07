@@ -357,20 +357,22 @@ impl<A: App> EdgeShared<A> {
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
     ) {
-        let _ = self.answer_released_from(None, generation, event, released);
+        self.answer_released_from(None, None, generation, event, released);
     }
 
     /// Queues an answer from partition `from` (or `None` for another thread
     /// such as a blob worker) tagged with `generation`, counting an answer
-    /// hand-off only when `from` differs from this port's resident owner.
-    /// Returns whether a cross-thread hand-off was counted.
+    /// hand-off on both this port and `part_counts` (when present) before the
+    /// answer becomes visible on the queue, only when `from` differs from this
+    /// port's resident owner.
     pub(crate) fn answer_released_from(
         &self,
         from: Option<PartitionId>,
+        part_counts: Option<&AtomicPathCounts>,
         generation: u16,
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
-    ) -> bool {
+    ) {
         let cross_thread = match (self.resident_partition, from) {
             (Some(owner), Some(sender)) => owner != sender,
             _ => true,
@@ -379,11 +381,13 @@ impl<A: App> EdgeShared<A> {
             self.path_counts
                 .answer_handoffs
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(counts) = part_counts {
+                counts.answer_handoffs.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if let Err(item) = self.tx.push((event, released, generation)) {
             self.spill_queued(item);
         }
-        cross_thread
     }
 
     /// Queues a notice that a subscription is over (generation 0), with
@@ -521,12 +525,13 @@ impl<A: App> EdgeShared<A> {
 
     /// Wakes the edge if it is asleep. Call after queueing.
     pub(crate) fn wake(&self) {
-        let _ = self.wake_counted();
+        self.wake_with(None);
     }
 
-    /// Wakes the edge if it is asleep, returning whether [`Notify::notify`]
-    /// was actually called.
-    pub(crate) fn wake_counted(&self) -> bool {
+    /// Wakes the edge if it is asleep, crediting both this port and
+    /// `part_counts` (when present) before notifying the edge so the awakened
+    /// edge observes both counters updated.
+    pub(crate) fn wake_with(&self, part_counts: Option<&AtomicPathCounts>) {
         // The edge sets `sleeping` and then looks at the queue; this side
         // queues and then looks at `sleeping`. The fence makes sure that at
         // least one of the two sees the other.
@@ -535,10 +540,11 @@ impl<A: App> EdgeShared<A> {
             self.path_counts
                 .edge_wakeups
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(counts) = part_counts {
+                counts.edge_wakeups.fetch_add(1, Ordering::Relaxed);
+            }
             self.notify.notify();
-            return true;
         }
-        false
     }
 }
 
@@ -4855,6 +4861,8 @@ mod tests {
             closed: AtomicBool::new(false),
             notify: Box::new(|| {}),
             item_limit: 4,
+            resident_partition: None,
+            path_counts: super::AtomicPathCounts::default(),
         };
         let event = |req| EdgeEvent::Outcome {
             conn: 1,

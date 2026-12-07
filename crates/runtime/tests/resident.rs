@@ -143,10 +143,7 @@ impl PipePoller {
         let bounded = timeout.max(Duration::from_micros(1));
         self.rx.set_read_timeout(Some(bounded)).unwrap();
         let mut buf = [0u8; 64];
-        let mut total = match self.rx.read(&mut buf) {
-            Ok(n) => n,
-            Err(_) => 0,
-        };
+        let mut total: usize = self.rx.read(&mut buf).unwrap_or_default();
         total += self.poll_nonblocking();
         total
     }
@@ -229,14 +226,18 @@ impl App for TraceApp {
     }
 }
 
+type PendingSends<A> = Arc<Mutex<VecDeque<(u64, u64, String, <A as App>::Command)>>>;
+type PendingSubscribes = Arc<Mutex<VecDeque<(u64, u64, String)>>>;
+type RecordedAnswers<A> = Arc<Mutex<Vec<(u64, Outcome<A>)>>>;
+
 /// Configurable test resident backed by a lent `EdgePort` and `PipePoller`.
 struct TestResident<A: App> {
     port: Option<EdgePort<A>>,
     poller: PipePoller,
     waker: Arc<PipeWaker>,
-    pending_sends: Arc<Mutex<VecDeque<(u64, u64, String, A::Command)>>>,
-    pending_subscribes: Arc<Mutex<VecDeque<(u64, u64, String)>>>,
-    answers: Arc<Mutex<Vec<(u64, Outcome<A>)>>>,
+    pending_sends: PendingSends<A>,
+    pending_subscribes: PendingSubscribes,
+    answers: RecordedAnswers<A>,
     events: Option<Arc<Mutex<Vec<&'static str>>>>,
     pending_work_turns: Arc<AtomicUsize>,
     poll_log: Option<Arc<Mutex<PollLog>>>,
@@ -318,9 +319,9 @@ impl<A: App> TestResident<A> {
 
 struct ResidentFixture<A: App> {
     waker: Arc<PipeWaker>,
-    pending_sends: Arc<Mutex<VecDeque<(u64, u64, String, A::Command)>>>,
-    pending_subscribes: Arc<Mutex<VecDeque<(u64, u64, String)>>>,
-    answers: Arc<Mutex<Vec<(u64, Outcome<A>)>>>,
+    pending_sends: PendingSends<A>,
+    pending_subscribes: PendingSubscribes,
+    answers: RecordedAnswers<A>,
     pending_work_turns: Arc<AtomicUsize>,
     adopted: Arc<Mutex<Vec<u64>>>,
     panic_in_take_in: Arc<AtomicBool>,
@@ -436,14 +437,11 @@ impl<A: App> Resident for TestResident<A> {
         }
         if self
             .pending_work_turns
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n > 0).then_some(n - 1)
-            })
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
+            && let Some(events) = &self.events
         {
-            if let Some(events) = &self.events {
-                events.lock().unwrap().push("N1");
-            }
+            events.lock().unwrap().push("N1");
         }
         worked
     }
@@ -584,7 +582,11 @@ fn the_engine_ticks_between_every_two_take_ins_however_much_the_resident_has() {
     // promptly because `E` runs between every two `take_in` calls.
     let h = runtime.handle();
     for i in 1..=10u64 {
-        let out = h.command("k", i).wait_timeout(PATIENCE).unwrap();
+        let out = h
+            .command("k", i)
+            .wait_timeout(PATIENCE)
+            .ok()
+            .expect("call timed out");
         assert!(matches!(out, Outcome::Accepted { .. }), "{out:?}");
     }
     wait_for("pending work turns drained", || {
@@ -674,7 +676,8 @@ fn a_thread_asleep_in_its_poller_is_woken_by_a_request_from_another_thread() {
         let out = handle
             .command(k0.as_str(), Command::Deposit(1))
             .wait_timeout(PATIENCE)
-            .unwrap();
+            .ok()
+            .expect("call timed out");
         assert!(
             matches!(
                 out,
@@ -720,8 +723,11 @@ fn a_thread_asleep_in_its_poller_is_woken_by_a_request_from_another_thread() {
     );
 
     // 3. Shutdown wakes a partition asleep in `IN_POLL` promptly without waiting
-    //    out `LONG_SLEEP`.
+    //    out `LONG_SLEEP`. Wake once after sampling `in_poll` so we observe a
+    //    fresh entry into `IN_POLL` whether partition 0 already slept after
+    //    step 2 or was still finishing that turn.
     let before_in_poll = runtime.handle().sleeps(0).in_poll;
+    rhandle0.wake();
     wait_for("partition 0 sleeps again before shutdown", || {
         runtime.handle().sleeps(0).in_poll > before_in_poll
     });
@@ -1026,7 +1032,8 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
     assert!(matches!(
         h.command_once("a", IdemKey(1), Command::Deposit(1))
             .wait_timeout(PATIENCE)
-            .unwrap(),
+            .ok()
+            .expect("call timed out"),
         Outcome::Accepted {
             reply: Balance(1),
             ..
@@ -1075,7 +1082,7 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
     hold.store(false, Ordering::SeqCst);
     fix.waker.signal();
     assert!(matches!(
-        stuck.wait_timeout(PATIENCE).unwrap(),
+        stuck.wait_timeout(PATIENCE).ok().expect("call timed out"),
         Outcome::Accepted { .. }
     ));
     wait_for("resident command committed", || fix.answer_count() == 1);
@@ -1092,7 +1099,7 @@ fn a_thread_asleep_in_its_log_is_woken_by_its_residents_descriptor() {
         let root = unique_temp_dir("uring-live");
         let _ = std::fs::remove_dir_all(&root);
         let probe = StdDir::open(&root, StdOptions::default());
-        let has_uring = probe.as_ref().is_ok_and(StdDir::uses_uring);
+        let has_uring = probe.as_ref().is_ok_and(|dir| dir.uses_uring());
         drop(probe);
         let _ = std::fs::remove_dir_all(&root);
         if has_uring {
@@ -1224,11 +1231,18 @@ fn with_spin_zero_a_thread_with_a_resident_sleeps_in_its_poller_at_once() {
 
 #[test]
 fn latency_profile_polls_on_every_turn_and_never_sleeps() {
+    let Some(first) = zr_io::thread::allowed_cores()
+        .filter(|cores| cores.len() >= 2)
+        .and_then(|cores| cores.iter().next())
+    else {
+        return;
+    };
     let disk = fast_disk();
     let runtime = Runtime::builder(Ledger)
+        .profile(Profile::Latency)
         .partitions(1)
         .configure(|c| {
-            c.profile = Profile::Latency;
+            c.pin_from = Some(first);
         })
         .storage(DirStorage::new(disk.dir("data")))
         .start()
@@ -1288,7 +1302,8 @@ fn a_resident_that_finds_the_docks_lock_held_adopts_in_its_next_turn_and_does_no
         .handle()
         .command("a", Command::Deposit(3))
         .wait_timeout(PATIENCE)
-        .unwrap();
+        .ok()
+        .expect("call timed out");
     assert!(matches!(
         out,
         Outcome::Accepted {
@@ -1427,6 +1442,9 @@ fn a_request_and_its_answer_on_a_residents_own_port_count_no_hand_off_and_no_wak
             }
         }
     }
+    let handle = runtime.handle();
+    runtime.shutdown();
+
     let ord = ordinary.path_counts();
     assert_eq!(ord.request_handoffs, n, "{ord:?}");
     assert_eq!(ord.answer_handoffs, n, "{ord:?}");
@@ -1440,14 +1458,13 @@ fn a_request_and_its_answer_on_a_residents_own_port_count_no_hand_off_and_no_wak
         "expected between 1 and {} wake-ups: {ord:?}",
         2 * n
     );
-    let p0_after = runtime.handle().path_counts(0);
+    let p0_after = handle.path_counts(0);
     assert_eq!(p0_after.request_handoffs, n, "{p0_after:?}");
     assert_eq!(p0_after.answer_handoffs, n, "{p0_after:?}");
     assert_eq!(p0_after.total_handoffs(), 2 * n, "{p0_after:?}");
     assert_eq!(p0_after.edge_wakeups, ord.edge_wakeups, "{p0_after:?}");
 
     drop(ordinary);
-    runtime.shutdown();
 }
 
 #[test]
@@ -1558,7 +1575,8 @@ fn a_resident_that_panics_is_dropped_and_the_partition_goes_on() {
         .handle()
         .command(k0.as_str(), Command::Deposit(9))
         .wait_timeout(PATIENCE)
-        .unwrap();
+        .ok()
+        .expect("call timed out");
     assert!(matches!(
         out0,
         Outcome::Accepted {
@@ -1570,7 +1588,8 @@ fn a_resident_that_panics_is_dropped_and_the_partition_goes_on() {
         .handle()
         .command(k1.as_str(), Command::Deposit(4))
         .wait_timeout(PATIENCE)
-        .unwrap();
+        .ok()
+        .expect("call timed out");
     assert!(matches!(
         out1,
         Outcome::Accepted {
@@ -1623,7 +1642,8 @@ fn a_partition_whose_engine_stopped_has_no_resident() {
         .handle()
         .command("a", 13)
         .wait_timeout(PATIENCE)
-        .unwrap();
+        .ok()
+        .expect("call timed out");
     assert!(
         outcome
             .refusal()
@@ -1789,7 +1809,8 @@ fn in_poll_zero_lost_wakeup_stress() {
             let out = h1
                 .command("a", Command::Deposit(1))
                 .wait_timeout(PATIENCE)
-                .unwrap();
+                .ok()
+                .expect("call timed out");
             assert!(matches!(out, Outcome::Accepted { .. }), "{out:?}");
         }
     });
@@ -1798,7 +1819,8 @@ fn in_poll_zero_lost_wakeup_stress() {
             let out = h2
                 .query("a", Query::Balance)
                 .wait_timeout(PATIENCE)
-                .unwrap();
+                .ok()
+                .expect("call timed out");
             assert!(matches!(out, Outcome::Answer { .. }), "{out:?}");
         }
     });
@@ -1822,7 +1844,8 @@ fn in_poll_zero_lost_wakeup_stress() {
         .handle()
         .query("a", Query::Balance)
         .wait_timeout(PATIENCE)
-        .unwrap();
+        .ok()
+        .expect("call timed out");
     assert!(
         matches!(
             final_bal,
@@ -2051,7 +2074,7 @@ fn a_log_that_does_not_watch_the_residents_descriptor_never_enters_in_ring_even_
     // Release the held write and verify both commands commit.
     hold.store(false, Ordering::SeqCst);
     assert!(matches!(
-        stuck.wait_timeout(PATIENCE).unwrap(),
+        stuck.wait_timeout(PATIENCE).ok().expect("call timed out"),
         Outcome::Accepted { .. }
     ));
     wait_for("resident command committed", || fix.answer_count() == 1);
@@ -2093,7 +2116,8 @@ fn non_multiple_spin_waking_from_ring_or_aborted_sleep_polls_immediately() {
         assert!(matches!(
             h.command("a", Command::Deposit(1))
                 .wait_timeout(PATIENCE)
-                .unwrap(),
+                .ok()
+                .expect("call timed out"),
             Outcome::Accepted { .. }
         ));
 
@@ -2128,7 +2152,7 @@ fn non_multiple_spin_waking_from_ring_or_aborted_sleep_polls_immediately() {
         hold.store(false, Ordering::SeqCst);
         fix.waker.signal();
         assert!(matches!(
-            stuck.wait_timeout(PATIENCE).unwrap(),
+            stuck.wait_timeout(PATIENCE).ok().expect("call timed out"),
             Outcome::Accepted { .. }
         ));
 
@@ -2140,7 +2164,8 @@ fn non_multiple_spin_waking_from_ring_or_aborted_sleep_polls_immediately() {
         assert!(matches!(
             h.command("a", Command::Deposit(1))
                 .wait_timeout(PATIENCE)
-                .unwrap(),
+                .ok()
+                .expect("call timed out"),
             Outcome::Accepted { .. }
         ));
         wait_for("post-aborted-sleep take_in mode recorded", || {
@@ -2188,7 +2213,8 @@ fn re_lent_resident_port_filters_stale_answers_and_drops_orphaned_subscriptions(
     assert!(matches!(
         h.command("warmup", Command::Deposit(1))
             .wait_timeout(PATIENCE)
-            .unwrap(),
+            .ok()
+            .expect("call timed out"),
         Outcome::Accepted { .. }
     ));
 
@@ -2268,7 +2294,8 @@ fn re_lent_resident_port_filters_stale_answers_and_drops_orphaned_subscriptions(
     assert!(matches!(
         h.command("acct", Command::Deposit(1))
             .wait_timeout(PATIENCE)
-            .unwrap(),
+            .ok()
+            .expect("call timed out"),
         Outcome::Accepted {
             reply: Balance(16),
             ..
@@ -2286,7 +2313,7 @@ fn re_lent_resident_port_filters_stale_answers_and_drops_orphaned_subscriptions(
         },
     );
 
-    let seen = fix2.answers.lock().unwrap().clone();
+    let seen = fix2.answers.lock().unwrap();
     assert!(
         !seen.iter().any(|(_, out)| matches!(
             out,
@@ -2311,6 +2338,7 @@ fn re_lent_resident_port_filters_stale_answers_and_drops_orphaned_subscriptions(
         })
         .count();
     assert_eq!(deposit1_pushes, 1, "expected exactly 1 live push: {seen:?}");
+    drop(seen);
 
     rhandle2.close(ResidentClose::Drain);
     assert_eq!(rhandle2.wait(PATIENCE), Some(ResidentExit::Closed));
