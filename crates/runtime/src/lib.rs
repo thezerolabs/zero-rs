@@ -200,6 +200,7 @@ pub use archive::{
     DEFAULT_ARCHIVE_SCRUB_INTERVAL, MAX_ARCHIVE_CHUNK_BYTES, MAX_REPAIR_SEGMENT_BYTES,
     PartitionArchive, PeerFetchOutcome, PeerFetchTarget, archive_overloaded_refusal,
 };
+pub use blob::PartitionBlobCounters;
 #[cfg(feature = "latency-breakdown")]
 pub use breakdown::{
     AtomicLatencyBreakdown, BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT,
@@ -243,9 +244,9 @@ pub use stream::{Next, Subscription, TimedOut};
 pub use system::{System, SystemEvent, SystemFeed};
 pub use transfer::{
     Cl5Status, DeviceBudgetBusy, DeviceReadPermit, DeviceTransferConfig, DeviceTransferStats,
-    DiskTransferHub, ModeDecision, NowAdmission, PartitionTransferDriver, RemotePacingGrant,
-    ServeOutcome, SweepHoldEvalParams, SweepHoldSink, TRANSFER_PACED_DETAIL, TransferChunkFrame,
-    TransferDriverError, TransferStreamOffer,
+    DiskTransferHub, ModeDecision, NowAdmission, PartitionTransferDriver, PartitionTransferHandle,
+    RemotePacingGrant, ServeOutcome, SweepHoldEvalParams, SweepHoldSink, TRANSFER_PACED_DETAIL,
+    TransferChunkFrame, TransferDriverError, TransferStreamOffer,
 };
 pub use zr_base::{Histogram, Latency, SmallBytes};
 pub use zr_cluster::{

@@ -99,11 +99,13 @@ pub(crate) enum BlobJob {
         to: StoreTo,
         tenant: Bytes,
         data: Bytes,
+        partition: Option<PartitionId>,
     },
     Load {
         to: LoadTo,
         tenant: Bytes,
         blob: BlobRef,
+        partition: Option<PartitionId>,
     },
 }
 
@@ -172,9 +174,50 @@ pub(crate) const LAST_BLOB_TAG: u8 = BlobMessage::LAST_TAG;
 /// wholeness sync. Enabled whenever blob replication is configured — even in a
 /// single-member group — so growing from one member to two starts with
 /// complete sync tracking.
-#[allow(dead_code, reason = "wired into multi-partition group startup next")]
 pub(crate) const fn tracks_sync(replicates_blobs: bool) -> bool {
     replicates_blobs
+}
+
+/// Control event pushed by partition threads or `GroupControl` into the
+/// node-wide `zr-blob-copy` thread's [`PartitionBlobHub`].
+pub(crate) enum BlobControlEvent {
+    AddPartition {
+        partition: PartitionId,
+        copier: Box<BlobCopier>,
+        record_bytes: Bytes,
+        first_view: u64,
+        initial_sync: Option<Lsn>,
+    },
+    Members {
+        partition: PartitionId,
+        record: GroupRecord,
+        record_bytes: Bytes,
+        role: MemberRole,
+        stint: u64,
+        view: u64,
+    },
+    Proposed {
+        partition: PartitionId,
+        epoch: u32,
+        proposed: Option<Members>,
+    },
+    Role {
+        partition: PartitionId,
+        role: Role,
+        fence_view: u64,
+        loading_open_entry: bool,
+    },
+    WholeQuestion {
+        partition: PartitionId,
+        question: Option<BlobWholeQuestion>,
+    },
+    Retired {
+        partition: PartitionId,
+        area: GroupArea,
+    },
+    DropPartition {
+        partition: PartitionId,
+    },
 }
 
 /// Maximum incoming peer blob frames drained per copier turn so local store
@@ -197,6 +240,7 @@ const SWEEP_BATCH: usize = 1024;
 
 struct PendingOffer {
     id: u64,
+    partition: Option<PartitionId>,
     blob: BlobRef,
     sha256: [u8; 32],
     expires: u64,
@@ -204,6 +248,7 @@ struct PendingOffer {
 
 struct PendingLoad {
     id: u64,
+    partition: Option<PartitionId>,
     blob: BlobRef,
 }
 
@@ -214,6 +259,7 @@ struct GroupBlobState {
     offer_waiters: HashMap<u64, StoreTo>,
     pending_loads: VecDeque<PendingLoad>,
     load_waiters: HashMap<u64, (LoadTo, Bytes, BlobRef)>,
+    control: VecDeque<BlobControlEvent>,
     closed: bool,
     stop_refusal: Option<Refusal>,
 }
@@ -227,6 +273,7 @@ impl Default for GroupBlobState {
             offer_waiters: HashMap::new(),
             pending_loads: VecDeque::new(),
             load_waiters: HashMap::new(),
+            control: VecDeque::new(),
             closed: false,
             stop_refusal: None,
         }
@@ -252,6 +299,7 @@ pub(crate) struct GroupBlobs {
     retry_after_ms: u32,
     state: Mutex<GroupBlobState>,
     inbox: Mutex<BlobPeerQueue>,
+    counters: Mutex<PartitionBlobCounters>,
     has_work: AtomicBool,
     sleeping: AtomicBool,
     thread: OnceLock<Thread>,
@@ -289,6 +337,7 @@ impl GroupBlobs {
             retry_after_ms: init.retry_after_ms,
             state: Mutex::new(GroupBlobState::default()),
             inbox: Mutex::new(BlobPeerQueue::default()),
+            counters: Mutex::new(PartitionBlobCounters::default()),
             has_work: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             thread: OnceLock::new(),
@@ -300,6 +349,40 @@ impl GroupBlobs {
             wanted: init.wanted,
             sync_io: init.sync_io,
         }
+    }
+
+    /// Snapshot of per-partition peer blob routing counters.
+    pub(crate) fn hub_counters(&self) -> PartitionBlobCounters {
+        self.counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn publish_counters(&self, counters: &PartitionBlobCounters) {
+        let mut slot = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot != *counters {
+            *slot = counters.clone();
+        }
+    }
+
+    /// Queues one membership/role/lifecycle control event for `zr-blob-copy`
+    /// and wakes it without blocking the caller.
+    pub(crate) fn push_control(&self, event: BlobControlEvent) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return;
+            }
+            state.control.push_back(event);
+        }
+        self.has_work.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    fn take_control(&self, out: &mut Vec<BlobControlEvent>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(state.control.drain(..));
     }
 
     /// Highest sweep horizon observed on this replica's blob store.
@@ -421,6 +504,7 @@ impl GroupBlobs {
     fn submit_offer(
         &self,
         to: StoreTo,
+        partition: Option<PartitionId>,
         blob: BlobRef,
         sha256: [u8; 32],
         expires: u64,
@@ -443,6 +527,7 @@ impl GroupBlobs {
         state.offer_waiters.insert(id, to);
         state.pending_offers.push_back(PendingOffer {
             id,
+            partition,
             blob,
             sha256,
             expires,
@@ -456,6 +541,7 @@ impl GroupBlobs {
     fn submit_load(
         &self,
         to: LoadTo,
+        partition: Option<PartitionId>,
         tenant: Bytes,
         blob: BlobRef,
     ) -> Result<(), (LoadTo, Refusal)> {
@@ -475,7 +561,11 @@ impl GroupBlobs {
         let id = state.next_load_id;
         state.next_load_id = state.next_load_id.wrapping_add(1).max(1);
         state.load_waiters.insert(id, (to, tenant, blob));
-        state.pending_loads.push_back(PendingLoad { id, blob });
+        state.pending_loads.push_back(PendingLoad {
+            id,
+            partition,
+            blob,
+        });
         drop(state);
         self.has_work.store(true, Ordering::Release);
         self.wake();
@@ -1320,7 +1410,9 @@ fn work<A: App>(
         return work_group(shared, pool, group, blobs, job, retry);
     }
     match job {
-        BlobJob::Store { to, tenant, data } => {
+        BlobJob::Store {
+            to, tenant, data, ..
+        } => {
             let stored = guarded(|| store(&mut *blobs, &tenant, &data, || expiry(shared)));
             let (result, said) = match stored {
                 Ok(result) => (result.map(|(r, _)| r).map_err(|e| refusal(e, retry)), None),
@@ -1328,7 +1420,9 @@ fn work<A: App>(
             };
             (Some(Answer::Stored(to, result)), said)
         }
-        BlobJob::Load { to, tenant, blob } => {
+        BlobJob::Load {
+            to, tenant, blob, ..
+        } => {
             let loaded = guarded(|| load(&*blobs, &tenant, &blob, pool.max_blob, retry));
             let (result, said) = match loaded {
                 Ok(result) => (result, None),
@@ -1348,7 +1442,12 @@ fn work_group<A: App>(
     retry: u32,
 ) -> (Option<Answer>, Option<String>) {
     match job {
-        BlobJob::Store { to, tenant, data } => {
+        BlobJob::Store {
+            to,
+            tenant,
+            data,
+            partition,
+        } => {
             if let Some(r) = group.stop_refusal() {
                 return (Some(Answer::Stored(to, Err(r))), None);
             }
@@ -1357,7 +1456,7 @@ fn work_group<A: App>(
             }) {
                 Ok(Ok(Some((blob, sha256, expires_opt)))) => {
                     let required = expires_opt.map_or(0, |t| t.0.max(1));
-                    match group.submit_offer(to, blob, sha256, required) {
+                    match group.submit_offer(to, partition, blob, sha256, required) {
                         Ok(()) => (None, None),
                         Err((to, r)) => (Some(Answer::Stored(to, Err(r))), None),
                     }
@@ -1385,7 +1484,12 @@ fn work_group<A: App>(
                 }
             }
         }
-        BlobJob::Load { to, tenant, blob } => {
+        BlobJob::Load {
+            to,
+            tenant,
+            blob,
+            partition,
+        } => {
             if blob.len > pool.max_blob {
                 return (Some(Answer::Loaded(to, blob, Err(too_large()))), None);
             }
@@ -1397,10 +1501,12 @@ fn work_group<A: App>(
                 Ok(Ok(LocalLoad::RejectedTenant)) => {
                     (Some(Answer::Loaded(to, blob, Err(not_found()))), None)
                 }
-                Ok(Ok(LocalLoad::Missing)) => match group.submit_load(to, tenant, blob) {
-                    Ok(()) => (None, None),
-                    Err((to, r)) => (Some(Answer::Loaded(to, blob, Err(r))), None),
-                },
+                Ok(Ok(LocalLoad::Missing)) => {
+                    match group.submit_load(to, partition, tenant, blob) {
+                        Ok(()) => (None, None),
+                        Err((to, r)) => (Some(Answer::Loaded(to, blob, Err(r))), None),
+                    }
+                }
                 Ok(Err(e)) if is_fatal_store_error(&e) => {
                     let r = group_store_refusal(&e);
                     group.trip_stop(r.clone(), e.to_string(), pool);
@@ -1734,23 +1840,43 @@ fn note_scope_mismatch<A: App>(shared: &Shared<A>, peer: u16, scope: u64) {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "carries out all copier outputs using caller-owned reusable buffers"
+    reason = "carries out all copier hub outputs using caller-owned reusable buffers"
 )]
-fn handle_outputs<A: App>(
+fn handle_hub_outputs<A: App>(
     shared: &Shared<A>,
     pool: &BlobShared,
     group: &GroupBlobs,
     blobs: &mut dyn BlobStore,
     links: &dyn PeerLinks,
-    out: &mut Vec<BlobOutput>,
-    pending_ops: &mut VecDeque<(BlobOpId, BlobOp)>,
+    hub: &PartitionBlobHub,
+    out: &mut PartitionBlobOutputs,
+    pending_ops: &mut VecDeque<(PartitionId, BlobOpId, BlobOp)>,
     synced_targets: &mut BTreeMap<PartitionId, Lsn>,
     encode_buf: &mut Vec<u8>,
+    on_whole: &dyn Fn(PartitionWholeReport),
 ) {
     let mut versions = [0u16; MAX_REPLICAS as usize];
     let mut read_versions = false;
     let mut woke_followers = false;
-    for item in out.drain(..) {
+    for (to, notice) in out.epoch_notices.drain(..) {
+        if !read_versions {
+            links.versions(&mut versions);
+            read_versions = true;
+        }
+        let version = versions
+            .get(usize::from(to))
+            .copied()
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| Versions::KNOWN.highest());
+        encode_buf.clear();
+        if notice.encode_at(version, encode_buf).is_ok() {
+            let _ = links.send(to, version, Bytes::copy_from_slice(encode_buf));
+        }
+    }
+    for report in out.whole_reports.drain(..) {
+        on_whole(report);
+    }
+    for (partition, item) in out.copier_outputs.drain(..) {
         match item {
             BlobOutput::Send { to, message } => {
                 if !read_versions {
@@ -1760,13 +1886,14 @@ fn handle_outputs<A: App>(
                 let version = versions
                     .get(usize::from(to))
                     .copied()
-                    .unwrap_or(Versions::RELEASED.highest());
+                    .filter(|&v| v != 0)
+                    .unwrap_or_else(|| Versions::RELEASED.highest());
                 encode_buf.clear();
                 message.encode(encode_buf);
                 let _ = links.send(to, version, Bytes::copy_from_slice(encode_buf));
             }
             BlobOutput::Store { id, op } => {
-                pending_ops.push_back((id, op));
+                pending_ops.push_back((partition, id, op));
             }
             BlobOutput::Held { id, blob, .. } => {
                 if let Some(to) = group.take_offer_waiter(id) {
@@ -1837,17 +1964,25 @@ fn handle_outputs<A: App>(
                 }
             }
             BlobOutput::Whole => {
+                let all_copiers_whole = hub.all_active_whole();
                 let mark_result = guarded(|| {
                     let _io = group.sync_io.lock().unwrap_or_else(|e| e.into_inner());
                     let clearable: Vec<PartitionId> = match &group.wanted {
                         Some(wanted) => wanted.take_clearable_sync(synced_targets),
-                        None => synced_targets.keys().copied().collect(),
+                        None => {
+                            if synced_targets.contains_key(&partition) {
+                                vec![partition]
+                            } else {
+                                Vec::new()
+                            }
+                        }
                     };
                     for p in clearable {
                         blobs.clear_sync_mark(p)?;
                         synced_targets.remove(&p);
                     }
-                    let all_clear = synced_targets.is_empty()
+                    let all_clear = all_copiers_whole
+                        && synced_targets.is_empty()
                         && group.wanted.as_ref().is_none_or(|w| !w.has_pending_sync());
                     if all_clear {
                         blobs.mark_joined()?;
@@ -1891,19 +2026,27 @@ fn handle_outputs<A: App>(
             }
         }
     }
+    group.publish_counters(hub.counters());
     if woke_followers {
         wake_followers(shared);
     }
 }
 
-/// Runs the peer blob replication worker thread (`zr-blob-copy`) driving one
-/// node-wide [`BlobCopier`] over `links` and its dedicated `BlobStore` handle.
+/// Runs the peer blob replication worker thread (`zr-blob-copy`) driving the
+/// per-partition [`PartitionBlobHub`] over `links` and its dedicated
+/// `BlobStore` handle.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "thread entry takes ownership of hub, store, links, and callback"
+)]
 pub(crate) fn run_copier<A: App>(
     shared: Arc<Shared<A>>,
     mut blobs: Box<dyn BlobStore>,
-    mut copier: BlobCopier,
+    mut hub: PartitionBlobHub,
     links: Arc<dyn PeerLinks>,
     initial_sync: Vec<(u32, u64)>,
+    retry_every: Nanos,
+    on_whole: impl Fn(PartitionWholeReport),
 ) {
     let Some(pool) = shared.blobs.as_ref() else {
         return;
@@ -1912,39 +2055,36 @@ pub(crate) fn run_copier<A: App>(
         return;
     };
     let _ = group.thread.set(std::thread::current());
-    let tick_every = (copier.config().retry / 2).clamp(MIN_COPIER_TICK, MAX_COPIER_TICK);
+    let tick_every = (retry_every / 2).clamp(MIN_COPIER_TICK, MAX_COPIER_TICK);
     let mut next_tick = shared.clock.now().saturating_add(tick_every);
     let mut synced_targets: BTreeMap<PartitionId, Lsn> = initial_sync
         .into_iter()
         .map(|(p, lsn)| (p, Lsn(lsn)))
         .collect();
-    let mut out: Vec<BlobOutput> = Vec::new();
-    let mut pending_ops: VecDeque<(BlobOpId, BlobOp)> = VecDeque::new();
+    let mut out = PartitionBlobOutputs::default();
+    let mut pending_ops: VecDeque<(PartitionId, BlobOpId, BlobOp)> = VecDeque::new();
     let mut peers_buf: Vec<BlobMessage> = Vec::new();
     let mut offers_buf: Vec<PendingOffer> = Vec::new();
     let mut loads_buf: Vec<PendingLoad> = Vec::new();
+    let mut control_buf: Vec<BlobControlEvent> = Vec::new();
     let mut wants_buf: Vec<BlobRef> = Vec::new();
     let mut encode_buf: Vec<u8> = Vec::new();
     let left = || group.left.load(Ordering::SeqCst);
 
-    // Fixed-membership single-copier path: `group.rs` does not yet forward
-    // per-partition `Output::Role`/`Members`/`Proposed` updates into this
-    // legacy loop, so authorize uploads here until per-partition hub wiring
-    // replaces it.
-    copier.set_role(shared.clock.now(), Role::Primary, 0, false, &mut out);
-
-    if !copier.is_whole() {
-        copier.tick(shared.clock.now(), &mut out);
-        handle_outputs(
+    if !hub.all_active_whole() {
+        hub.tick(shared.clock.now(), &mut out);
+        handle_hub_outputs(
             &shared,
             pool,
             group,
             blobs.as_mut(),
             &*links,
+            &hub,
             &mut out,
             &mut pending_ops,
             &mut synced_targets,
             &mut encode_buf,
+            &on_whole,
         );
     }
 
@@ -1952,7 +2092,7 @@ pub(crate) fn run_copier<A: App>(
         if shared.workers_stop.load(Ordering::SeqCst) || left() {
             break;
         }
-        if group.is_stopped() || copier.is_stopped() {
+        if group.is_stopped() || hub.any_active_stopped() {
             let r = group.stop_refusal().unwrap_or_else(|| {
                 Refusal::new(
                     RefusalCode::Unavailable,
@@ -1974,9 +2114,93 @@ pub(crate) fn run_copier<A: App>(
         let mut worked = false;
         let mut requeued = false;
 
+        group.take_control(&mut control_buf);
+        for event in control_buf.drain(..) {
+            worked = true;
+            match event {
+                BlobControlEvent::AddPartition {
+                    partition,
+                    copier,
+                    record_bytes,
+                    first_view,
+                    initial_sync,
+                } => {
+                    if let Some(target) = initial_sync {
+                        synced_targets
+                            .entry(partition)
+                            .and_modify(|cur| *cur = (*cur).max(target))
+                            .or_insert(target);
+                        group.whole.store(false, Ordering::Release);
+                    }
+                    hub.add_partition(
+                        partition,
+                        *copier,
+                        record_bytes,
+                        first_view,
+                        shared.pins.as_deref(),
+                    );
+                }
+                BlobControlEvent::Members {
+                    partition,
+                    record,
+                    record_bytes,
+                    role,
+                    stint,
+                    view,
+                } => {
+                    let _ = hub.set_members(
+                        now,
+                        partition,
+                        &record,
+                        record_bytes,
+                        role,
+                        stint,
+                        view,
+                        &mut out,
+                    );
+                }
+                BlobControlEvent::Proposed {
+                    partition,
+                    epoch,
+                    proposed,
+                } => {
+                    let _ = hub.set_proposed(now, partition, epoch, proposed.as_ref(), &mut out);
+                }
+                BlobControlEvent::Role {
+                    partition,
+                    role,
+                    fence_view,
+                    loading_open_entry,
+                } => {
+                    hub.set_role(
+                        now,
+                        partition,
+                        role,
+                        fence_view,
+                        loading_open_entry,
+                        &mut out,
+                    );
+                }
+                BlobControlEvent::WholeQuestion {
+                    partition,
+                    question,
+                } => {
+                    hub.sync_whole_question(now, partition, question.as_ref(), &mut out);
+                }
+                BlobControlEvent::Retired { partition, area } => {
+                    synced_targets.remove(&partition);
+                    hub.set_retired(partition, area, shared.pins.as_deref(), &mut out);
+                }
+                BlobControlEvent::DropPartition { partition } => {
+                    synced_targets.remove(&partition);
+                    hub.drop_partition(partition, shared.pins.as_deref(), &mut out);
+                }
+            }
+        }
+
         if let Some(wanted) = &group.wanted {
             for p in 0..wanted.partitions() {
-                let _ = copier.set_pin(p, wanted.pin(p).0);
+                let _ = hub.set_pin(p, wanted.pin(p));
             }
             // Drain unsubmitted wants before pending sync targets so clearing
             // `dirty` inside `drain_unsubmitted` precedes inspecting both maps.
@@ -1990,14 +2214,17 @@ pub(crate) fn run_copier<A: App>(
                     }
                 }
                 group.whole.store(false, Ordering::Release);
-                if let Err(why) = copier.enter_not_whole(now, sync_pins, &mut out) {
-                    let r = Refusal::new(RefusalCode::Unavailable, why);
-                    group.trip_stop(r, why.to_string(), pool);
+                for &(p, lsn) in &sync_pins {
+                    if let Err(why) = hub.enter_not_whole(p, now, vec![(p, lsn)], &mut out) {
+                        let r = Refusal::new(RefusalCode::Unavailable, why);
+                        group.trip_stop(r, why.to_string(), pool);
+                    }
                 }
                 worked = true;
             }
+            let want_part = hub.pick_load_partition(None);
             for blob in wants_buf.drain(..) {
-                match copier.want(now, blob, &mut out) {
+                match hub.submit_want(now, want_part, blob, &mut out) {
                     Ok(()) => worked = true,
                     Err(r) if r.code == RefusalCode::Overloaded => {
                         wanted.requeue(&blob);
@@ -2012,8 +2239,10 @@ pub(crate) fn run_copier<A: App>(
         group.take_requests(&mut offers_buf, &mut loads_buf);
         for offer in offers_buf.drain(..) {
             worked = true;
-            if let Err(r) = copier.offer(
+            let partition = hub.pick_offer_partition(&shared, offer.partition);
+            if let Err(r) = hub.submit_offer(
                 now,
+                partition,
                 offer.id,
                 offer.blob,
                 offer.sha256,
@@ -2026,7 +2255,8 @@ pub(crate) fn run_copier<A: App>(
         }
         for req in loads_buf.drain(..) {
             worked = true;
-            if let Err(r) = copier.load(now, req.id, req.blob, &mut out)
+            let partition = hub.pick_load_partition(req.partition);
+            if let Err(r) = hub.submit_load(now, partition, req.id, req.blob, &mut out)
                 && let Some((to, _, blob)) = group.take_load_waiter(req.id)
             {
                 answer_load(&shared, to, blob, Err(r));
@@ -2036,36 +2266,40 @@ pub(crate) fn run_copier<A: App>(
         let more_peers = group.take_peers(&mut peers_buf, COPIER_PEER_BURST);
         for msg in peers_buf.drain(..) {
             worked = true;
-            copier.receive(now, msg, &mut out);
+            let _ = hub.deliver_peer(now, msg, &mut out);
         }
 
         if now >= next_tick {
             next_tick = now.saturating_add(tick_every);
-            copier.tick(now, &mut out);
+            hub.tick(now, &mut out);
         }
 
         if !out.is_empty() {
-            handle_outputs(
+            handle_hub_outputs(
                 &shared,
                 pool,
                 group,
                 blobs.as_mut(),
                 &*links,
+                &hub,
                 &mut out,
                 &mut pending_ops,
                 &mut synced_targets,
                 &mut encode_buf,
+                &on_whole,
             );
+        } else {
+            group.publish_counters(hub.counters());
         }
 
         let mut ops_done = 0usize;
         while ops_done < COPIER_OP_BURST
             && !group.is_stopped()
-            && !copier.is_stopped()
+            && !hub.any_active_stopped()
             && !shared.workers_stop.load(Ordering::SeqCst)
             && !left()
         {
-            let Some((op_id, op)) = pending_ops.pop_front() else {
+            let Some((partition, op_id, op)) = pending_ops.pop_front() else {
                 break;
             };
             worked = true;
@@ -2086,18 +2320,20 @@ pub(crate) fn run_copier<A: App>(
             if let Some((refusal, reason)) = fatal {
                 group.trip_stop(refusal, reason, pool);
             }
-            copier.store_done(shared.clock.now(), op_id, done, &mut out);
+            hub.store_done(shared.clock.now(), partition, op_id, done, &mut out);
             if !out.is_empty() {
-                handle_outputs(
+                handle_hub_outputs(
                     &shared,
                     pool,
                     group,
                     blobs.as_mut(),
                     &*links,
+                    &hub,
                     &mut out,
                     &mut pending_ops,
                     &mut synced_targets,
                     &mut encode_buf,
+                    &on_whole,
                 );
             }
         }
@@ -2125,30 +2361,22 @@ pub(crate) fn run_copier<A: App>(
 }
 
 /// Diagnostic counters for per-partition peer blob routing.
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PartitionBlobCounters {
+pub struct PartitionBlobCounters {
     /// Incoming peer blob frames dropped silently because the partition is not
     /// held on this node.
-    pub(crate) unknown_partition_drops: u64,
+    pub unknown_partition_drops: u64,
     /// Upload offers refused because the target partition is unheld or retired.
-    pub(crate) unknown_partition_offers_refused: u64,
+    pub unknown_partition_offers_refused: u64,
     /// Epoch notices emitted by active partitions on lower-epoch blob frames.
-    pub(crate) active_epoch_notices: u64,
+    pub active_epoch_notices: u64,
     /// Epoch notices emitted by stateless retired partition slots on
     /// lower-epoch blob frames.
-    pub(crate) retired_epoch_notices: u64,
+    pub retired_epoch_notices: u64,
 }
 
 /// One wholeness report produced by a partition's primary [`BlobCopier`] to be
 /// forwarded to [`zr_cluster::Replica::note_blob_whole`].
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PartitionWholeReport {
     pub(crate) partition: PartitionId,
@@ -2160,10 +2388,6 @@ pub(crate) struct PartitionWholeReport {
 }
 
 /// Aggregated outputs produced by [`PartitionBlobHub`] operations.
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 #[derive(Default)]
 pub(crate) struct PartitionBlobOutputs {
     /// Per-partition [`BlobOutput`]s excluding translated `EpochNotice` and
@@ -2176,20 +2400,20 @@ pub(crate) struct PartitionBlobOutputs {
     pub(crate) whole_reports: Vec<PartitionWholeReport>,
 }
 
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
+impl PartitionBlobOutputs {
+    fn is_empty(&self) -> bool {
+        self.copier_outputs.is_empty()
+            && self.epoch_notices.is_empty()
+            && self.whole_reports.is_empty()
+    }
+}
+
 struct ActivePartition {
     copier: BlobCopier,
     record_bytes: Bytes,
     first_view: u64,
 }
 
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 enum PartitionSlot {
     Active(Box<ActivePartition>),
     Retired(GroupArea),
@@ -2210,10 +2434,6 @@ enum PartitionSlot {
 ///   lower-epoch peer blob frames with rate-limited [`Body::Epoch`] notices via
 ///   [`retired_blob_notice`], while clearing [`BlobPins::set_active`] so
 ///   retired partitions never freeze staged-blob sweeps.
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 pub(crate) struct PartitionBlobHub {
     cluster_id: u64,
     self_node: u16,
@@ -2223,10 +2443,6 @@ pub(crate) struct PartitionBlobHub {
     counters: PartitionBlobCounters,
 }
 
-#[allow(
-    dead_code,
-    reason = "multi-partition membership blob coordinator wired into group runtime next"
-)]
 impl PartitionBlobHub {
     pub(crate) fn new(cluster_id: u64, self_node: u16, notice_retry: Nanos) -> Self {
         Self {
@@ -2243,6 +2459,71 @@ impl PartitionBlobHub {
         &self.counters
     }
 
+    pub(crate) fn all_active_whole(&self) -> bool {
+        self.partitions.values().all(|slot| match slot {
+            PartitionSlot::Active(slot) => slot.copier.is_whole(),
+            PartitionSlot::Retired(_) => true,
+        })
+    }
+
+    pub(crate) fn any_active_stopped(&self) -> bool {
+        self.partitions.values().any(|slot| match slot {
+            PartitionSlot::Active(slot) => slot.copier.is_stopped(),
+            PartitionSlot::Retired(_) => false,
+        })
+    }
+
+    fn pick_offer_partition<A: App>(
+        &self,
+        shared: &Shared<A>,
+        requested: Option<PartitionId>,
+    ) -> PartitionId {
+        if let Some(p) = requested {
+            return p;
+        }
+        for (&p, slot) in &self.partitions {
+            if matches!(slot, PartitionSlot::Active(_))
+                && shared
+                    .parts
+                    .get(p as usize)
+                    .is_some_and(|part| part.leads.load(Ordering::Acquire))
+            {
+                return p;
+            }
+        }
+        self.partitions
+            .iter()
+            .find_map(|(&p, slot)| matches!(slot, PartitionSlot::Active(_)).then_some(p))
+            .unwrap_or(0)
+    }
+
+    fn pick_load_partition(&self, requested: Option<PartitionId>) -> PartitionId {
+        if let Some(p) = requested {
+            return p;
+        }
+        self.partitions
+            .iter()
+            .find_map(|(&p, slot)| matches!(slot, PartitionSlot::Active(_)).then_some(p))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn enter_not_whole(
+        &mut self,
+        partition: PartitionId,
+        now: Nanos,
+        pins: Vec<(u32, u64)>,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), &'static str> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Ok(());
+        };
+        let mut raw = Vec::new();
+        slot.copier.enter_not_whole(now, pins, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn copier(&self, partition: PartitionId) -> Option<&BlobCopier> {
         match self.partitions.get(&partition) {
             Some(PartitionSlot::Active(slot)) => Some(&slot.copier),
@@ -2250,6 +2531,7 @@ impl PartitionBlobHub {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_retired(&self, partition: PartitionId) -> bool {
         matches!(
             self.partitions.get(&partition),
@@ -2630,6 +2912,7 @@ mod tests {
             },
             tenant: Bytes::from_static(tenant),
             data: Bytes::from(vec![0; bytes]),
+            partition: None,
         }
     }
 
@@ -2702,6 +2985,7 @@ mod tests {
             to: StoreTo::Slot(crate::slot::pair().0),
             tenant: Bytes::from_static(b"a"),
             data: Bytes::from(vec![0; 1_000]),
+            partition: None,
         };
         blobs.taken(&embedded);
         assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Idle);
@@ -2730,11 +3014,13 @@ mod tests {
                 hash: [0; 32],
                 len: 0,
             },
+            partition: None,
         };
         let store_job = BlobJob::Store {
             to: StoreTo::Slot(crate::slot::pair().0),
             tenant: Bytes::new(),
             data: Bytes::new(),
+            partition: None,
         };
         blobs.taken(&load);
         assert_eq!(blobs.embedded_state(), EmbeddedBlobs::Waiting);
@@ -3069,6 +3355,7 @@ mod model {
             },
             tenant: Bytes::from_static(tenant),
             data: Bytes::from(vec![0; bytes]),
+            partition: None,
         }
     }
 

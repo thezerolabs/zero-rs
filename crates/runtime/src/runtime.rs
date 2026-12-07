@@ -3436,13 +3436,33 @@ impl<A: App> Handle<A> {
         tenant: impl Into<Bytes>,
         data: impl Into<Bytes>,
     ) -> Call<Result<BlobRef, Refusal>> {
+        self.store_blob_impl(None, tenant.into(), data.into())
+    }
+
+    /// Stores `data` as a blob routed explicitly through `partition`'s
+    /// replication group copier, for `tenant`.
+    pub fn store_blob_on(
+        &self,
+        partition: PartitionId,
+        tenant: impl Into<Bytes>,
+        data: impl Into<Bytes>,
+    ) -> Call<Result<BlobRef, Refusal>> {
+        self.store_blob_impl(Some(partition), tenant.into(), data.into())
+    }
+
+    fn store_blob_impl(
+        &self,
+        partition: Option<PartitionId>,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Call<Result<BlobRef, Refusal>> {
         let (tx, call) = slot::pair();
         let call = self.spun(call);
-        let data = data.into();
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Store {
             to: StoreTo::Slot(tx),
-            tenant: tenant.into(),
+            tenant,
             data,
+            partition,
         }) && let BlobJob::Store {
             to: StoreTo::Slot(tx),
             ..
@@ -3467,12 +3487,33 @@ impl<A: App> Handle<A> {
         tenant: impl Into<Bytes>,
         blob: BlobRef,
     ) -> Call<Result<Bytes, Refusal>> {
+        self.load_blob_impl(None, tenant.into(), blob)
+    }
+
+    /// Loads a blob for `tenant`, routing peer fetches on a local miss
+    /// explicitly through `partition`'s replication group copier.
+    pub fn load_blob_on(
+        &self,
+        partition: PartitionId,
+        tenant: impl Into<Bytes>,
+        blob: BlobRef,
+    ) -> Call<Result<Bytes, Refusal>> {
+        self.load_blob_impl(Some(partition), tenant.into(), blob)
+    }
+
+    fn load_blob_impl(
+        &self,
+        partition: Option<PartitionId>,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Call<Result<Bytes, Refusal>> {
         let (tx, call) = slot::pair();
         let call = self.spun(call);
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Load {
             to: LoadTo::Slot(tx),
-            tenant: tenant.into(),
+            tenant,
             blob,
+            partition,
         }) && let BlobJob::Load {
             to: LoadTo::Slot(tx),
             ..

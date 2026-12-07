@@ -55,6 +55,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
@@ -62,15 +63,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc as std_mps
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use zr_archive::{SecondCopy, SegmentMeta};
 use zr_base::{crc32c, mpsc};
 use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
-    BlobStart, Boot, Bounded, ChangeAccepted, ChangeError, Config as ReplicaConfig,
-    DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp, FoundIncarnation, GroupArea, GroupRecord,
-    JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS, Member as ClusterMember, MemberAddress,
-    MemberChange, MemberRole, Members, MemoryAcks, MemoryStats, Message, NO_NODE, OnLoss,
-    OpenReader, Output, ReadPoint, Replica, Role, Versions, check_join, retired_notice,
-    valid_address,
+    BlobOutput, BlobStart, Body, Boot, Bounded, ChangeAccepted, ChangeError,
+    Config as ReplicaConfig, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp,
+    FoundIncarnation, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
+    Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, MemoryAcks,
+    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadPoint, Replica, Role, Versions,
+    check_join, retired_notice, valid_address,
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
@@ -99,7 +101,15 @@ use crate::admin::{
     ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError, NewGroupResult,
     PartitionMembers, PartitionSlotState, PublishedNode, run_worker,
 };
-use crate::blob::{self, BlobShared, GroupBlobs, GroupBlobsInit};
+use crate::archive::{
+    ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
+    ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, PartitionArchive, PeerFetchOutcome,
+};
+use crate::blob::{
+    self, BlobControlEvent, BlobShared, GroupBlobs, GroupBlobsInit, PartitionBlobCounters,
+    PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport,
+};
+use crate::transfer::{DiskTransferHub, PartitionTransferHandle};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
@@ -127,9 +137,30 @@ use crate::stream::Offer;
 use crate::system::{SystemShared, SystemSide};
 use crate::watch::Stall;
 
+/// Optional per-partition archive directory factory and second-copy configuration
+/// attached to [`GroupConfig`].
+type ArchiveDirFactory = Arc<dyn Fn(PartitionId) -> Result<Arc<dyn Dir>, io::Error> + Send + Sync>;
+
+#[derive(Clone)]
+struct GroupArchiveConfig {
+    base: ArchiveFollowerConfig,
+    open_dir: Option<ArchiveDirFactory>,
+    second_copy: Option<Arc<dyn SecondCopy>>,
+}
+
+impl fmt::Debug for GroupArchiveConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupArchiveConfig")
+            .field("base", &self.base)
+            .field("custom_dir", &self.open_dir.is_some())
+            .field("second_copy", &self.second_copy.is_some())
+            .finish()
+    }
+}
+
 /// How a runtime joins a replication group. Given to
 /// [`Builder::group`](crate::Builder::group).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct GroupConfig {
     /// The group's identity, which every message between its replicas
     /// carries. Messages of another group are dropped. Not 0.
@@ -231,6 +262,50 @@ pub struct GroupConfig {
     /// `accept_loss` flag required to waive the memory view-change rule in one
     /// view. `None` uses a strict majority (`f + 1`).
     pub restart_quorum: Option<usize>,
+    /// Optional per-partition immutable segment archive setup (`None` disables
+    /// archiving on group replicas).
+    archive: Option<GroupArchiveConfig>,
+    /// Optional shared per-device disk checkpoint transfer hub (`None` disables
+    /// transfer hooks on group replicas).
+    transfer_hub: Option<Arc<DiskTransferHub>>,
+}
+
+impl fmt::Debug for GroupConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupConfig")
+            .field("cluster_id", &self.cluster_id)
+            .field("me", &self.me)
+            .field("replicas", &self.replicas)
+            .field("routing_seed", &self.routing_seed)
+            .field("new_group", &self.new_group)
+            .field("inbox", &self.inbox)
+            .field("inbox_bytes", &self.inbox_bytes)
+            .field("disk_queue", &self.disk_queue)
+            .field("fresh_within", &self.fresh_within)
+            .field("blob_offers", &self.blob_offers)
+            .field("blob_transfers", &self.blob_transfers)
+            .field("blob_window", &self.blob_window)
+            .field("blob_copy_timeout", &self.blob_copy_timeout)
+            .field("blob_fetch_waiting", &self.blob_fetch_waiting)
+            .field("blob_inbox", &self.blob_inbox)
+            .field("blob_inbox_bytes", &self.blob_inbox_bytes)
+            .field("initial_partitions", &self.initial_partitions)
+            .field("segment", &self.segment)
+            .field("discover_only", &self.discover_only)
+            .field("formation_members", &self.formation_members)
+            .field("addresses", &self.addresses)
+            .field("memory_acks", &self.memory_acks)
+            .field("default_promise", &self.default_promise)
+            .field("on_loss", &self.on_loss)
+            .field(
+                "incarnation_auto_window_ms",
+                &self.incarnation_auto_window_ms,
+            )
+            .field("restart_quorum", &self.restart_quorum)
+            .field("archive", &self.archive)
+            .field("transfer_hub", &self.transfer_hub.is_some())
+            .finish()
+    }
 }
 
 /// Default size of each pre-written replica segment file (`4 MiB`).
@@ -303,6 +378,8 @@ impl GroupConfig {
             on_loss: OnLoss::Automatic,
             incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
             restart_quorum: None,
+            archive: None,
+            transfer_hub: None,
         }
     }
 
@@ -513,12 +590,64 @@ impl GroupConfig {
         self
     }
 
+    /// Enables per-partition immutable segment archiving backed by
+    /// [`Storage::archive_dir`].
+    ///
+    /// Each partition receives a copy of `cfg` with its partition number set.
+    pub fn with_archive(mut self, cfg: ArchiveFollowerConfig) -> Self {
+        let second_copy = self.archive.as_ref().and_then(|a| a.second_copy.clone());
+        self.archive = Some(GroupArchiveConfig {
+            base: cfg,
+            open_dir: None,
+            second_copy,
+        });
+        self
+    }
+
+    /// Enables per-partition immutable segment archiving backed by directories
+    /// returned from `open_dir(partition)`.
+    pub fn with_archive_dirs(
+        mut self,
+        cfg: ArchiveFollowerConfig,
+        open_dir: impl Fn(PartitionId) -> Result<Arc<dyn Dir>, io::Error> + Send + Sync + 'static,
+    ) -> Self {
+        let second_copy = self.archive.as_ref().and_then(|a| a.second_copy.clone());
+        self.archive = Some(GroupArchiveConfig {
+            base: cfg,
+            open_dir: Some(Arc::new(open_dir)),
+            second_copy,
+        });
+        self
+    }
+
+    /// Attaches a remote [`SecondCopy`] store for verified archive uploads,
+    /// eviction under quota pressure, and fallback repair.
+    ///
+    /// Has no effect until [`Self::with_archive`] or [`Self::with_archive_dirs`]
+    /// is also called.
+    pub fn with_archive_second_copy(mut self, remote: Arc<dyn SecondCopy>) -> Self {
+        if let Some(arch) = self.archive.as_mut() {
+            arch.second_copy = Some(remote);
+        }
+        self
+    }
+
+    /// Attaches a shared per-device [`DiskTransferHub`] to every partition of
+    /// this replication group.
+    pub fn with_transfer_hub(mut self, hub: Arc<DiskTransferHub>) -> Self {
+        self.transfer_hub = Some(hub);
+        self
+    }
+
     /// How long a copy of partition 0's system records is fresh after a
     /// confirmed time ([`GroupConfig::fresh_within`]).
     fn fresh_within(&self) -> Nanos {
         match self.fresh_within {
             Some(within) => u64::try_from(within.as_nanos()).unwrap_or(u64::MAX),
-            None => self.replica_config(0, 0, false).heartbeat.saturating_mul(4),
+            None => self
+                .replica_config(0, 0, false, false)
+                .heartbeat
+                .saturating_mul(4),
         }
     }
 
@@ -528,11 +657,13 @@ impl GroupConfig {
         partition: PartitionId,
         seed: u64,
         relaxed_durability: bool,
+        replicates_blobs: bool,
     ) -> ReplicaConfig {
         let mut c = ReplicaConfig::new(self.cluster_id, partition, self.me, self.replicas, seed);
         if let Some(ref members) = self.formation_members {
             c.members = Some(members.clone());
         }
+        c.replicates_blobs = replicates_blobs;
         c.memory_acks = self.memory_acks;
         c.on_loss = self.on_loss;
         c.incarnation_auto_window_ms = self.incarnation_auto_window_ms;
@@ -1173,12 +1304,13 @@ const PHASE_FAILED: u8 = 4;
 struct PartGo<A: App> {
     tables: Option<Box<PartitionTables<A>>>,
     sink_lead: Option<SinkLead>,
+    archive: Option<Box<GroupArchiveState>>,
     ack: std_mpsc::SyncSender<()>,
 }
 
 /// Type alias for the startup handshake result returned by a live partition
 /// thread after constructing `Replica` and `Member`.
-type ReadyReplica = (ReadPoint, Lsn, Vec<(u32, Lsn, u64)>);
+type ReadyReplica = (ReadPoint, Lsn, Vec<(u32, Lsn, u64)>, BootBlobMeta);
 
 /// Inputs passed to a partition thread so it builds `Replica` and `Member` on
 /// its own thread during a live start or rejoin.
@@ -1242,6 +1374,209 @@ enum PartCmd<A: App> {
     AcceptLoss {
         reply: std_mpsc::SyncSender<Result<(), Refusal>>,
     },
+    BlobWhole {
+        epoch: u32,
+        view: u64,
+        node: u16,
+        stint: u64,
+        nonce: u64,
+    },
+    ArchiveScrub {
+        reply: std_mpsc::SyncSender<Result<ArchiveScrubOutcome, MembershipError>>,
+    },
+    ArchiveFlush {
+        reply: std_mpsc::SyncSender<Result<Option<SegmentMeta>, MembershipError>>,
+    },
+}
+
+/// Published read-only snapshot of one partition's [`PartitionArchive`], read
+/// without blocking the partition thread.
+struct ArchivePublished {
+    stats: Mutex<ArchiveFollowerStats>,
+    health: Mutex<ArchiveFollowerHealth>,
+    log_floor: AtomicU64,
+    overloaded: AtomicBool,
+    full_for_leader_pref: AtomicBool,
+}
+
+impl ArchivePublished {
+    fn new(archive: &PartitionArchive) -> Arc<Self> {
+        Arc::new(Self {
+            stats: Mutex::new(archive.stats()),
+            health: Mutex::new(archive.health()),
+            log_floor: AtomicU64::new(archive.log_floor().map_or(0, |lsn| lsn.0)),
+            overloaded: AtomicBool::new(archive.should_refuse_overloaded()),
+            full_for_leader_pref: AtomicBool::new(archive.is_archive_full_for_leader_pref()),
+        })
+    }
+
+    fn update(&self, archive: &PartitionArchive) {
+        *lock(&self.stats) = archive.stats();
+        *lock(&self.health) = archive.health();
+        self.log_floor.store(
+            archive.log_floor().map_or(0, |lsn| lsn.0),
+            Ordering::Release,
+        );
+        self.overloaded
+            .store(archive.should_refuse_overloaded(), Ordering::Release);
+        self.full_for_leader_pref
+            .store(archive.is_archive_full_for_leader_pref(), Ordering::Release);
+    }
+
+    fn stats(&self) -> ArchiveFollowerStats {
+        *lock(&self.stats)
+    }
+
+    fn health(&self) -> ArchiveFollowerHealth {
+        lock(&self.health).clone()
+    }
+
+    fn log_floor(&self) -> Option<Lsn> {
+        let raw = self.log_floor.load(Ordering::Acquire);
+        (raw != 0).then_some(Lsn(raw))
+    }
+
+    fn overloaded(&self) -> bool {
+        self.overloaded.load(Ordering::Acquire)
+    }
+
+    fn full_for_leader_pref(&self) -> bool {
+        self.full_for_leader_pref.load(Ordering::Acquire)
+    }
+}
+
+/// Maximum durable records polled into one partition's [`PartitionArchive`]
+/// per turn/tick so command latency stays bounded.
+const ARCHIVE_POLL_BATCH: usize = 256;
+
+/// Per-partition runtime archive state owned by [`GroupPart`].
+struct GroupArchiveState {
+    archive: PartitionArchive,
+    reader: Box<dyn LogReader>,
+    second_copy: Option<Arc<dyn SecondCopy>>,
+    published: Arc<ArchivePublished>,
+    last_health_note: Option<String>,
+    inflight_peer: Option<(u16, Nanos)>,
+}
+
+/// Initial replica metadata captured at startup so [`PartitionBlobHub`] mounts
+/// each active partition with its exact epoch, stint, view, and consensus role.
+#[derive(Clone)]
+struct BootBlobMeta {
+    record: GroupRecord,
+    record_bytes: Bytes,
+    member_role: MemberRole,
+    stint: u64,
+    view: u64,
+    consensus_role: Role,
+    fence_view: u64,
+    loading_open_entry: bool,
+}
+
+impl BootBlobMeta {
+    fn from_replica(replica: &Replica) -> Self {
+        let record = replica.group_record().clone();
+        let record_bytes = Bytes::from(record.encode());
+        Self {
+            record,
+            record_bytes,
+            member_role: replica.member_role(),
+            stint: replica.stint(),
+            view: replica.view(),
+            consensus_role: replica.role(),
+            fence_view: replica.fence_view(),
+            loading_open_entry: replica.is_loading_open_entry(),
+        }
+    }
+}
+
+/// Opens a partition's [`GroupArchiveState`] when `group.archive` is configured.
+fn open_partition_archive(
+    partition: PartitionId,
+    group: &GroupConfig,
+    storage: &mut dyn Storage,
+    open: &OpenReader,
+    point: &ReadPoint,
+    initial_role: ArchiveRole,
+    started: Nanos,
+) -> Result<Option<Box<GroupArchiveState>>, RuntimeError> {
+    let Some(ref arch_cfg) = group.archive else {
+        return Ok(None);
+    };
+    let dir = if let Some(ref open_dir) = arch_cfg.open_dir {
+        open_dir(partition).map_err(|e| RuntimeError::Log {
+            partition,
+            error: LogError::Io(e),
+        })?
+    } else {
+        match storage.archive_dir(partition)? {
+            Some(dir) => dir,
+            None => {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: archive requires storage that provides an archive \
+                     directory or GroupConfig::with_archive_dirs"
+                )));
+            }
+        }
+    };
+    let mut cfg = arch_cfg.base.clone();
+    cfg.archive.partition = partition;
+    cfg.role = initial_role;
+    cfg.validate()
+        .map_err(|e| RuntimeError::Config(format!("partition {partition}: archive config: {e}")))?;
+    let archive = PartitionArchive::open_at(dir, cfg, started)
+        .map_err(|e| RuntimeError::Config(format!("partition {partition}: archive open: {e}")))?;
+    let reader = committed_reader(open, point).map_err(|e| RuntimeError::Partition {
+        partition,
+        error: e.into(),
+    })?;
+    let published = ArchivePublished::new(&archive);
+    Ok(Some(Box::new(GroupArchiveState {
+        archive,
+        reader,
+        second_copy: arch_cfg.second_copy.clone(),
+        published,
+        last_health_note: None,
+        inflight_peer: None,
+    })))
+}
+
+/// Constructs and initializes a partition's [`BlobCopier`] from its booted
+/// [`BootBlobMeta`] and starting wholeness state.
+fn build_partition_copier(
+    bc: ClusterBlobConfig,
+    partition: PartitionId,
+    meta: &BootBlobMeta,
+    start: BlobStart,
+    now: Nanos,
+    pin: Option<Lsn>,
+) -> Result<BlobCopier, RuntimeError> {
+    let members = BlobMembers::from_members(&meta.record.members)
+        .map_err(|why| RuntimeError::Config(format!("partition {partition} blobs: {why}")))?;
+    let mut copier = BlobCopier::new(bc, partition, members, start)
+        .map_err(|why| RuntimeError::Config(format!("partition {partition} blobs: {why}")))?;
+    let mut discard: Vec<BlobOutput> = Vec::new();
+    copier
+        .set_group_record(
+            now,
+            &meta.record,
+            meta.member_role,
+            meta.stint,
+            meta.view,
+            &mut discard,
+        )
+        .map_err(|why| RuntimeError::Config(format!("partition {partition} blobs: {why}")))?;
+    copier.set_role(
+        now,
+        meta.consensus_role,
+        meta.fence_view,
+        meta.loading_open_entry,
+        &mut discard,
+    );
+    if let Some(lsn) = pin {
+        let _ = copier.set_pin(partition, lsn.0);
+    }
+    Ok(copier)
 }
 
 struct PendingCmds<A: App> {
@@ -3557,6 +3892,15 @@ struct GroupPart<A: App, H: Hooks<A>> {
     published_memory: MemoryStats,
     /// Last committed incarnation boundary list published to `inbox`.
     last_committed_boundaries: Vec<(u32, Lsn, u64)>,
+    /// Optional per-partition immutable segment archive follower.
+    archive: Option<Box<GroupArchiveState>>,
+    /// Optional per-partition disk checkpoint transfer handle.
+    transfer: Option<Arc<PartitionTransferHandle>>,
+    /// Last `(role, fence_view, loading_open_entry)` pushed to `zr-blob-copy`.
+    last_blob_role: Option<(Role, u64, bool)>,
+    /// Last `(epoch, view, nonce, missing_len)` blob-wholeness question pushed
+    /// to `zr-blob-copy`.
+    last_blob_whole_q: Option<(u32, u64, u64, usize)>,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -3597,6 +3941,7 @@ struct PartShell<A: App, H: Hooks<A>> {
     swept: Timestamp,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
+    transfer: Option<Arc<PartitionTransferHandle>>,
 }
 
 struct ClosePartCmdsOnDrop<'a, A: App>(&'a GroupInbox<A>);
@@ -3757,6 +4102,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         replica.set_wall(start.wall_ms);
         let base = replica.base();
         let committed_boundaries = replica.committed_boundaries();
+        let blob_meta = BootBlobMeta::from_replica(&replica);
         let point = ReadPoint::new();
         point.set_first(base.next());
         point.set(replica.readable());
@@ -3766,7 +4112,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         }
         if start
             .ready
-            .send(Ok((point, base, committed_boundaries)))
+            .send(Ok((point, base, committed_boundaries, blob_meta)))
             .is_err()
         {
             return None;
@@ -3826,6 +4172,9 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let initial_record = replica.group_record().clone();
         self.address_book
             .update_members(self.id, &initial_record, &*self.links);
+        if let Some(pins) = &self.shared.pins {
+            pins.set_active(self.id, true);
+        }
         let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
@@ -3875,6 +4224,10 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             last_peer_versions: [0; MAX_REPLICAS as usize],
             published_memory: MemoryStats::default(),
             last_committed_boundaries,
+            archive: go.archive,
+            transfer: self.transfer,
+            last_blob_role: None,
+            last_blob_whole_q: None,
         };
         part.publish_members(true);
         part
@@ -3912,6 +4265,17 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                                     forgotten: false,
                                 },
                             );
+                            if let Some(gb) =
+                                self.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+                            {
+                                gb.push_control(BlobControlEvent::Retired {
+                                    partition: self.id,
+                                    area: area.clone(),
+                                });
+                            }
+                            if let Some(pins) = &self.shared.pins {
+                                pins.set_active(self.id, false);
+                            }
                             *retired = Some(area);
                             self.inbox.set_retired(true);
                             self.address_book.clear_partition(self.id, &*self.links);
@@ -3924,6 +4288,13 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                         self.inbox.set_retired(false);
                         self.published_node
                             .set_slot(self.id, PartitionSlotState::Empty);
+                        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+                        {
+                            gb.push_control(BlobControlEvent::DropPartition { partition: self.id });
+                        }
+                        if let Some(pins) = &self.shared.pins {
+                            pins.set_active(self.id, false);
+                        }
                         let _ = reply.send(Ok(()));
                         continue;
                     }
@@ -3973,6 +4344,17 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     }
                     PartCmd::AcceptLoss { reply } => {
                         let _ = reply.send(Err(no_replica()));
+                        continue;
+                    }
+                    PartCmd::BlobWhole { .. } => {
+                        continue;
+                    }
+                    PartCmd::ArchiveScrub { reply } => {
+                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
+                        continue;
+                    }
+                    PartCmd::ArchiveFlush { reply } => {
+                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
                         continue;
                     }
                     PartCmd::Start(start) => return Some(*start),
@@ -4173,10 +4555,26 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                                 forgotten: false,
                             },
                         );
+                        if let Some(gb) = shell.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+                        {
+                            gb.push_control(BlobControlEvent::Retired {
+                                partition: shell.id,
+                                area: area.clone(),
+                            });
+                        }
                     } else {
                         shell
                             .published_node
                             .set_slot(shell.id, PartitionSlotState::Empty);
+                        if let Some(gb) = shell.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+                        {
+                            gb.push_control(BlobControlEvent::DropPartition {
+                                partition: shell.id,
+                            });
+                        }
+                    }
+                    if let Some(pins) = &shell.shared.pins {
+                        pins.set_active(shell.id, false);
                     }
                     if let Some(reply) = reply {
                         shell.reopen_for_empty();
@@ -4635,6 +5033,35 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     self.publish_memory(now, true);
                     let _ = reply.send(result);
                 }
+                PartCmd::BlobWhole {
+                    epoch,
+                    view,
+                    node,
+                    stint,
+                    nonce,
+                } => {
+                    let now = self.now();
+                    if self.replica.note_blob_whole(
+                        now,
+                        epoch,
+                        view,
+                        node,
+                        stint,
+                        nonce,
+                        &mut self.out,
+                    ) {
+                        self.after();
+                    }
+                }
+                PartCmd::ArchiveScrub { reply } => {
+                    let now = self.now();
+                    let result = self.scrub_archive_now(now);
+                    let _ = reply.send(result);
+                }
+                PartCmd::ArchiveFlush { reply } => {
+                    let result = self.flush_archive_segment();
+                    let _ = reply.send(result);
+                }
             }
         }
         None
@@ -4742,6 +5169,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             swept: self.swept,
             address_book: self.address_book,
             published_node: self.published_node,
+            transfer: self.transfer,
         }
     }
 
@@ -4944,6 +5372,24 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         while let Some((version, message)) = self.peers.pop_front() {
             self.record_peer_version(message.from, version);
+            match &message.body {
+                Body::ArchiveSegRequest { .. } => {
+                    self.handle_archive_request(&message);
+                    worked = true;
+                    continue;
+                }
+                Body::ArchiveSegReply { .. } => {
+                    self.handle_archive_reply(&message, now);
+                    worked = true;
+                    continue;
+                }
+                Body::PrepareOk { store, .. } if !store.is_none() => {
+                    if let Some(ref xfer) = self.transfer {
+                        let _ = xfer.on_peer_store_position(message.from, store);
+                    }
+                }
+                _ => {}
+            }
             self.replica.receive(now, message, &mut self.out);
             self.after();
             worked = true;
@@ -4960,6 +5406,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.publish_memory(now, true);
             self.address_book
                 .sweep_farewells(Instant::now(), &*self.links);
+            self.tick_archive(now);
+            if let Some(ref xfer) = self.transfer {
+                let _ = xfer.check_pacing_time(now);
+            }
         }
         if self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.retry_at = None;
@@ -5150,7 +5600,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let _ = self.replica.need_snapshot(now, &mut self.out);
         }
         if !self.shared.release_hold.is_held() {
-            let wanted = self.member.point().release_wanted();
+            let mut wanted = self.member.point().release_wanted();
+            if let Some(ref arch) = self.archive {
+                wanted = arch.archive.clamp_release_before(wanted);
+            }
+            if let Some(ref xfer) = self.transfer {
+                let floor = xfer.log_truncation_floor();
+                if floor > 0 {
+                    wanted = wanted.min(Lsn(floor.saturating_add(1)));
+                }
+            }
             self.replica
                 .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
         }
@@ -5176,9 +5635,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let mut versions = [0u16; MAX_REPLICAS as usize];
         let mut read = false;
         self.send_queue.clear();
+        let mut archive_commit_moved = false;
         for output in self.out.drain(..) {
             match output {
-                Output::Send { to, message } => {
+                Output::Send { to, mut message } => {
+                    if let Some(ref xfer) = self.transfer
+                        && xfer.has_local_store_position()
+                        && let Body::PrepareOk { ref mut store, .. } = message.body
+                    {
+                        *store = xfer.local_store_position();
+                    }
                     if !read {
                         self.links.versions(&mut versions);
                         read = true;
@@ -5222,6 +5688,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if let Some(follower) = me.catch_up.follower.get() {
                         follower.unpark();
                     }
+                    if let Some(ref mut arch) = self.archive {
+                        if let Some(next) = arch.archive.archive().expected_next_lsn()
+                            && lsn >= next
+                        {
+                            let _ = arch.archive.record_installed_gap(next, lsn, None);
+                        }
+                        arch.published.update(&arch.archive);
+                    }
                 }
                 Output::Committed { lsn } => {
                     // A round: the commit point moved on the replica that
@@ -5232,6 +5706,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if self.shared.pins.is_some() && lsn > self.last_commit {
                         self.last_commit = lsn;
                         self.last_commit_at = self.shared.clock.now();
+                    }
+                    if let Some(ref mut arch) = self.archive {
+                        arch.archive.advance_durable_commit(lsn);
+                        archive_commit_moved = true;
                     }
                 }
                 Output::Role {
@@ -5250,6 +5728,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                             follower.unpark();
                         }
                     }
+                    if let Some(ref mut arch) = self.archive {
+                        arch.archive.set_role(if role == Role::Primary {
+                            ArchiveRole::Primary
+                        } else {
+                            ArchiveRole::Backup
+                        });
+                        arch.published.update(&arch.archive);
+                    }
+                    if let Some(ref xfer) = self.transfer {
+                        let _ = xfer.on_view_change(self.now(), view);
+                    }
                 }
                 Output::Members {
                     epoch: _,
@@ -5261,6 +5750,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.address_book
                             .update_members(self.id, &rec, &*self.links);
+                        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+                        {
+                            gb.push_control(BlobControlEvent::Members {
+                                partition: self.id,
+                                record: rec,
+                                record_bytes: record,
+                                role,
+                                stint: self.replica.stint(),
+                                view: self.replica.view(),
+                            });
+                        }
                     }
                     if role == MemberRole::Member {
                         self.learner_move = None;
@@ -5275,6 +5775,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         decoded.as_ref(),
                         &*self.links,
                     );
+                    if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+                        gb.push_control(BlobControlEvent::Proposed {
+                            partition: self.id,
+                            epoch,
+                            proposed: decoded,
+                        });
+                    }
                 }
                 Output::Retired { epoch: _, record } => {
                     publish_force = true;
@@ -5292,6 +5799,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
         }
         self.flush_sends();
+        self.sync_blob_hub();
+        if archive_commit_moved {
+            self.poll_archive_now();
+        }
         if read {
             self.sync_peer_versions_from(&versions);
         }
@@ -5392,6 +5903,251 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.send_queue.clear();
     }
 
+    /// Pushes changed consensus role / fence view / blob-wholeness question
+    /// updates to the node-wide [`PartitionBlobHub`] without locking on steady
+    /// hot-path turns.
+    fn sync_blob_hub(&mut self) {
+        let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) else {
+            return;
+        };
+        let role_sig = (
+            self.replica.role(),
+            self.replica.fence_view(),
+            self.replica.is_loading_open_entry(),
+        );
+        if self.last_blob_role != Some(role_sig) {
+            self.last_blob_role = Some(role_sig);
+            gb.push_control(BlobControlEvent::Role {
+                partition: self.id,
+                role: role_sig.0,
+                fence_view: role_sig.1,
+                loading_open_entry: role_sig.2,
+            });
+        }
+        let question = self.replica.blob_whole_question();
+        let q_sig = question
+            .as_ref()
+            .map(|q| (q.epoch, q.view, q.nonce, q.missing.len()));
+        if self.last_blob_whole_q != q_sig {
+            self.last_blob_whole_q = q_sig;
+            gb.push_control(BlobControlEvent::WholeQuestion {
+                partition: self.id,
+                question,
+            });
+        }
+    }
+
+    fn archive_ctx(&self) -> ArchivePeerContext {
+        ArchivePeerContext {
+            cluster_id: self.cluster_id,
+            local_node: self.replica.config().replica,
+            epoch: self.replica.group_record().epoch,
+            stint: self.replica.stint(),
+            view: self.replica.view(),
+        }
+    }
+
+    fn archive_peers(&self) -> Vec<u16> {
+        let local = self.replica.config().replica;
+        self.replica
+            .group_record()
+            .members
+            .iter()
+            .map(|m| m.node)
+            .filter(|&node| node != local)
+            .collect()
+    }
+
+    fn send_archive_msg(&self, to: u16, msg: &Message) -> Result<bool, ()> {
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        self.links.versions(&mut versions);
+        let version = versions
+            .get(usize::from(to))
+            .copied()
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| Versions::RELEASED.highest());
+        let mut bytes = Vec::new();
+        if msg.encode_at(version, &mut bytes).is_err() {
+            return Err(());
+        }
+        Ok(self.links.send(to, version, Bytes::from(bytes)))
+    }
+
+    fn sync_archive_health(&mut self) {
+        let Some(ref mut arch) = self.archive else {
+            return;
+        };
+        arch.published.update(&arch.archive);
+        let entry = arch.archive.health_follower_entry();
+        let next_note = entry.as_ref().map(|(_, _, msg)| msg.clone());
+        if arch.last_health_note == next_note {
+            return;
+        }
+        arch.last_health_note = next_note.clone();
+        let mut errors = lock(&self.shared.follower_errors);
+        errors.retain(|(p, name, _)| !(*p == self.id && name == ARCHIVE_CAUSE));
+        if let Some(msg) = next_note {
+            errors.push((self.id, ARCHIVE_CAUSE.to_string(), msg));
+        }
+    }
+
+    fn poll_archive_now(&mut self) {
+        let durable = self.replica.commit();
+        let Some(ref mut arch) = self.archive else {
+            return;
+        };
+        let _ = arch
+            .archive
+            .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
+        self.sync_archive_health();
+    }
+
+    fn drive_archive_repairs(&mut self, now: Nanos) {
+        if self.archive.is_none() {
+            return;
+        }
+        let ctx = self.archive_ctx();
+        let peers = self.archive_peers();
+        let timeout = self.tick_every.saturating_mul(4).max(MIN_TICK);
+        let mut to_send: Option<(u16, Message)> = None;
+        if let Some(ref mut arch) = self.archive {
+            if !arch.archive.has_pending_repairs() {
+                arch.inflight_peer = None;
+                return;
+            }
+            if let Some((peer, sent_at)) = arch.inflight_peer {
+                if now.saturating_sub(sent_at) < timeout {
+                    return;
+                }
+                arch.archive.on_peer_timeout(peer);
+                arch.inflight_peer = None;
+            }
+            if let Some(req) = arch.archive.next_peer_request(&peers, ctx) {
+                to_send = Some(req);
+            } else if arch.archive.peers_exhausted(&peers, ctx.local_node) {
+                if let Some(ref remote) = arch.second_copy {
+                    let _ = arch.archive.repair_pending_from_second_copy(&**remote);
+                }
+                if arch.archive.has_pending_repairs() {
+                    arch.archive.reset_peer_retries();
+                }
+            }
+        }
+        if let Some((peer, msg)) = to_send {
+            match self.send_archive_msg(peer, &msg) {
+                Ok(true) => {
+                    if let Some(ref mut arch) = self.archive {
+                        arch.inflight_peer = Some((peer, now));
+                    }
+                }
+                Ok(false) => {
+                    if let Some(ref mut arch) = self.archive {
+                        arch.archive.on_peer_timeout(peer);
+                    }
+                }
+                Err(()) => {
+                    if let Some(ref mut arch) = self.archive {
+                        arch.archive.on_peer_unknown_tag(peer);
+                    }
+                }
+            }
+        }
+        self.sync_archive_health();
+    }
+
+    fn tick_archive(&mut self, now: Nanos) {
+        if self.archive.is_none() {
+            return;
+        }
+        let durable = self.replica.commit();
+        let role = if self.replica.role() == Role::Primary {
+            ArchiveRole::Primary
+        } else {
+            ArchiveRole::Backup
+        };
+        if let Some(ref mut arch) = self.archive {
+            arch.archive.set_role(role);
+            let _ = arch
+                .archive
+                .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
+            if let Some(ref remote) = arch.second_copy {
+                let _ = arch.archive.maintain_second_copy(&**remote);
+            }
+            let _ = arch.archive.maybe_scrub(now, arch.second_copy.as_deref());
+        }
+        self.drive_archive_repairs(now);
+        self.sync_archive_health();
+    }
+
+    fn handle_archive_request(&mut self, message: &Message) {
+        let ctx = self.archive_ctx();
+        let reply = {
+            let Some(ref mut arch) = self.archive else {
+                return;
+            };
+            arch.archive.handle_peer_request(message, ctx)
+        };
+        if let Some(reply) = reply {
+            let _ = self.send_archive_msg(message.from, &reply);
+        }
+        self.sync_archive_health();
+    }
+
+    fn handle_archive_reply(&mut self, message: &Message, now: Nanos) {
+        let outcome = {
+            let Some(ref mut arch) = self.archive else {
+                return;
+            };
+            arch.inflight_peer = None;
+            arch.archive.handle_peer_reply(message)
+        };
+        if let Ok(
+            PeerFetchOutcome::InProgress { .. }
+            | PeerFetchOutcome::Installed { .. }
+            | PeerFetchOutcome::PeerMissing { .. }
+            | PeerFetchOutcome::PeerRejected { .. },
+        ) = outcome
+        {
+            self.drive_archive_repairs(now);
+        }
+        self.sync_archive_health();
+    }
+
+    fn scrub_archive_now(&mut self, now: Nanos) -> Result<ArchiveScrubOutcome, MembershipError> {
+        let outcome = {
+            let Some(ref mut arch) = self.archive else {
+                return Err(MembershipError::Invalid(format!(
+                    "partition {} does not have archiving enabled",
+                    self.id
+                )));
+            };
+            arch.archive.run_scrub_now(now, arch.second_copy.as_deref())
+        };
+        self.drive_archive_repairs(now);
+        self.sync_archive_health();
+        Ok(outcome)
+    }
+
+    fn flush_archive_segment(&mut self) -> Result<Option<SegmentMeta>, MembershipError> {
+        let durable = self.replica.commit();
+        let meta = {
+            let Some(ref mut arch) = self.archive else {
+                return Err(MembershipError::Invalid(format!(
+                    "partition {} does not have archiving enabled",
+                    self.id
+                )));
+            };
+            let _ = arch
+                .archive
+                .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
+            arch.archive
+                .flush_segment()
+                .map_err(|e| MembershipError::Failed(e.to_string()))?
+        };
+        self.sync_archive_health();
+        Ok(meta)
+    }
+
     /// The replica is the primary and ready for an engine built at `at`:
     /// asks the follower thread for a copy of the standby there.
     fn want_core(&mut self, at: Lsn) {
@@ -5481,6 +6237,37 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 meta,
                 command,
             } => {
+                if self.member.engine().is_some() {
+                    if let Some(refusal) = self.archive.as_ref().and_then(|a| {
+                        a.archive
+                            .overloaded_refusal(self.shared.cfg.engine.retry_after_ms)
+                    }) {
+                        self.deliver(
+                            Stamped::command(to, now),
+                            Outcome::Refused(refusal),
+                            None,
+                            &mut None,
+                        );
+                        return;
+                    }
+                    if let Some(ref xfer) = self.transfer
+                        && xfer.is_pacing_active()
+                    {
+                        let cmd_bytes = (key
+                            .len()
+                            .saturating_add(std::mem::size_of_val(&command))
+                            .max(1)) as u64;
+                        if let Some(refusal) = xfer.admit_command(now, cmd_bytes).into_refusal() {
+                            self.deliver(
+                                Stamped::command(to, now),
+                                Outcome::Refused(refusal),
+                                None,
+                                &mut None,
+                            );
+                            return;
+                        }
+                    }
+                }
                 let (idem, promise) = meta.unpack();
                 let promise = resolve_command_promise(promise, self.default_promise);
                 let stamped = Stamped::command(to, now);
@@ -6151,6 +6938,7 @@ struct LocalGroupOpened<A: App> {
     point: ReadPoint,
     base: Lsn,
     committed_boundaries: Vec<(u32, Lsn, u64)>,
+    blob_meta: BootBlobMeta,
     touch_note: Option<String>,
 }
 
@@ -6159,12 +6947,14 @@ type LocalGroupOpenResult<A> =
     Result<Result<LocalGroupOpened<A>, RuntimeError>, Box<dyn Any + Send>>;
 
 /// Startup payload handed to a waiting pinned replica partition thread.
-type GroupStartMsg<A> = (
-    Arc<Shared<A>>,
-    Arc<DiskQueue>,
-    Option<Box<PartitionTables<A>>>,
-    Option<SinkLead>,
-);
+struct GroupStartMsg<A: App> {
+    shared: Arc<Shared<A>>,
+    disk: Arc<DiskQueue>,
+    tables: Option<Box<PartitionTables<A>>>,
+    sink_lead: Option<SinkLead>,
+    archive: Option<Box<GroupArchiveState>>,
+    transfer: Option<Arc<PartitionTransferHandle>>,
+}
 
 /// Channel sender handing `Shared`, the disk queue, and table handles to a
 /// waiting replica partition thread.
@@ -6226,6 +7016,8 @@ struct Opened<A: App, H: Hooks<A>> {
     /// Shared leadership handle for leader-only sinks on this partition.
     sink_lead: Option<SinkLead>,
     meta_dir: Arc<dyn Dir>,
+    archive: Option<Box<GroupArchiveState>>,
+    transfer: Option<Arc<PartitionTransferHandle>>,
     origin: PartOrigin<A, H>,
 }
 
@@ -6243,6 +7035,7 @@ struct PartBootArgs<A: App> {
     touch_memory: bool,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
+    transfer: Option<Arc<PartitionTransferHandle>>,
     first_start: StartPayload<A>,
 }
 
@@ -6275,6 +7068,7 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
                 swept: args.swept,
                 address_book: args.address_book,
                 published_node: args.published_node,
+                transfer: args.transfer,
             };
             match catch_unwind(AssertUnwindSafe(|| {
                 shell.prepare_part(args.first_start, args.touch_memory)
@@ -6418,6 +7212,11 @@ pub(crate) struct GroupControl<A: App> {
     sync_io: Arc<Mutex<()>>,
     has_sinks: bool,
     replicate_blobs: bool,
+    blob_cfg: Option<ClusterBlobConfig>,
+    staging: bool,
+    archives: Vec<Mutex<Option<Arc<ArchivePublished>>>>,
+    transfer_hub: Option<Arc<DiskTransferHub>>,
+    transfers: Vec<Option<Arc<PartitionTransferHandle>>>,
     slots: Vec<SlotControl<A>>,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
@@ -6939,7 +7738,7 @@ impl<A: App> GroupControl<A> {
         chosen_boundaries: &[(u32, Lsn, u64)],
         group_pin_limit: Option<u64>,
         inbox: &GroupInbox<A>,
-    ) -> Result<(PartFollowers<A>, Arc<FollowerLagTable>), RuntimeError> {
+    ) -> Result<(PartFollowers<A>, Arc<FollowerLagTable>, Lsn, bool), RuntimeError> {
         let mut followers = PartFollowers::new(
             partition,
             CatchUpFollower::new(Vec::new()).with_partition_rule(shared.placement.rule()),
@@ -6966,7 +7765,7 @@ impl<A: App> GroupControl<A> {
             });
         }
         let first = base.next();
-        let _ = attach_blob_pins(
+        let (start_pin, skipped) = attach_blob_pins(
             &shared.app,
             &shared.cfg,
             partition,
@@ -6981,7 +7780,7 @@ impl<A: App> GroupControl<A> {
         )?;
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(lag_raw, point.clone()));
         let lag = followers.init_lag(lag_reader, shared.cfg.follower_slow_after, Instant::now());
-        Ok((followers, lag))
+        Ok((followers, lag, start_pin, skipped))
     }
 
     /// Starts a replica in `partition` in strict order:
@@ -7027,12 +7826,6 @@ impl<A: App> GroupControl<A> {
         if self.has_sinks {
             return Err(RuntimeError::Config(
                 "live replica start is not supported while sinks are registered".to_string(),
-            ));
-        }
-        if self.replicate_blobs {
-            return Err(RuntimeError::Config(
-                "live replica start is not supported when group blob replication is enabled"
-                    .to_string(),
             ));
         }
         let slot = self.slot(partition)?;
@@ -7129,6 +7922,7 @@ impl<A: App> GroupControl<A> {
             partition,
             seed(self.group.me, partition),
             relaxed_durability,
+            self.replicate_blobs,
         );
         if self.group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
             return Err(RuntimeError::Config(format!(
@@ -7235,6 +8029,7 @@ impl<A: App> GroupControl<A> {
                 touch_memory,
                 address_book: self.address_book.clone(),
                 published_node: self.published_node.clone(),
+                transfer: self.transfers.get(partition as usize).cloned().flatten(),
                 first_start: payload,
             };
             // Step 2: spawn the permanent partition thread to build Replica and Member.
@@ -7260,8 +8055,8 @@ impl<A: App> GroupControl<A> {
             (inbox, disk)
         };
 
-        let (point, base, committed_boundaries) = match ready_rx.recv() {
-            Ok(Ok(triple)) => triple,
+        let (point, base, committed_boundaries, blob_meta) = match ready_rx.recv() {
+            Ok(Ok(quad)) => quad,
             Ok(Err(err)) => {
                 drop(go_tx);
                 sync_rollback(shared, partition, &inbox, &disk);
@@ -7279,8 +8074,36 @@ impl<A: App> GroupControl<A> {
             }
         };
 
+        let archive_state = {
+            let initial_role = if blob_meta.consensus_role == Role::Primary {
+                ArchiveRole::Primary
+            } else {
+                ArchiveRole::Backup
+            };
+            let mut storage_guard = lock(&self.storage);
+            match open_partition_archive(
+                partition,
+                &self.group,
+                &mut **storage_guard,
+                &open,
+                &point,
+                initial_role,
+                started,
+            ) {
+                Ok(arch) => arch,
+                Err(err) => {
+                    drop(storage_guard);
+                    drop(go_tx);
+                    sync_rollback(shared, partition, &inbox, &disk);
+                    self.address_book.clear_partition(partition, &**links);
+                    return Err(err);
+                }
+            }
+        };
+        let archive_published = archive_state.as_ref().map(|a| a.published.clone());
+
         // Step 3: follower thread takes the partition's followers.
-        let (followers, lag) = match self.build_live_followers(
+        let (followers, lag, start_pin, skipped) = match self.build_live_followers(
             shared,
             partition,
             &dirs,
@@ -7301,6 +8124,40 @@ impl<A: App> GroupControl<A> {
                 return Err(err);
             }
         };
+        let blob_add = if self.replicate_blobs
+            && let Some(ref bc) = self.blob_cfg
+        {
+            let need_sync = blob_meta.member_role == MemberRole::Learner || skipped;
+            let (start, initial_sync) = if need_sync {
+                let pins_list = if self.staging {
+                    vec![(partition, start_pin.0)]
+                } else {
+                    Vec::new()
+                };
+                (BlobStart::NotWhole { pins: pins_list }, Some(start_pin))
+            } else {
+                (BlobStart::Whole, None)
+            };
+            let pin_lsn = self.wanted.as_ref().map(|w| w.pin(partition));
+            match build_partition_copier(bc.clone(), partition, &blob_meta, start, started, pin_lsn)
+            {
+                Ok(copier) => Some(BlobControlEvent::AddPartition {
+                    partition,
+                    copier: Box::new(copier),
+                    record_bytes: blob_meta.record_bytes.clone(),
+                    first_view: blob_meta.record.first_view,
+                    initial_sync,
+                }),
+                Err(err) => {
+                    drop(go_tx);
+                    sync_rollback(shared, partition, &inbox, &disk);
+                    self.address_book.clear_partition(partition, &**links);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         if let Err(why) = follower_inbox.take(followers) {
             drop(go_tx);
             sync_rollback(shared, partition, &inbox, &disk);
@@ -7315,6 +8172,7 @@ impl<A: App> GroupControl<A> {
             .send(PartGo {
                 tables: None,
                 sink_lead: None,
+                archive: archive_state,
                 ack: ack_tx,
             })
             .is_err()
@@ -7328,6 +8186,14 @@ impl<A: App> GroupControl<A> {
             return Err(RuntimeError::Config(format!(
                 "partition {partition} thread stopped before serving"
             )));
+        }
+        if let Some(slot_arch) = self.archives.get(partition as usize) {
+            *lock(slot_arch) = archive_published;
+        }
+        if let Some(event) = blob_add
+            && let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+        {
+            gb.push_control(event);
         }
         Ok(())
     }
@@ -7367,6 +8233,15 @@ impl<A: App> GroupControl<A> {
                             forgotten: false,
                         },
                     );
+                    if let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+                        gb.push_control(BlobControlEvent::Retired {
+                            partition,
+                            area: area.clone(),
+                        });
+                    }
+                    if let Some(pins) = &shared.pins {
+                        pins.set_active(partition, false);
+                    }
                     slot.set_boot_retired(Some(area));
                     if let Some(links) = self.links.upgrade() {
                         self.address_book.clear_partition(partition, &*links);
@@ -7431,6 +8306,12 @@ impl<A: App> GroupControl<A> {
         let started = match &*lock(&slot.state) {
             SlotState::NeverStarted { .. } => {
                 slot.set_boot_retired(None);
+                if let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+                    gb.push_control(BlobControlEvent::DropPartition { partition });
+                }
+                if let Some(pins) = &shared.pins {
+                    pins.set_active(partition, false);
+                }
                 None
             }
             SlotState::SpawnFailed => {
@@ -8274,6 +9155,105 @@ impl<A: App> GroupControl<A> {
             .unwrap_or_else(|_| Err(Refusal::new(RefusalCode::Stopped, "the partition stopped")))
     }
 
+    pub(crate) fn archive_stats(&self, partition: PartitionId) -> Option<ArchiveFollowerStats> {
+        let published = lock(self.archives.get(partition as usize)?).clone()?;
+        Some(published.stats())
+    }
+
+    pub(crate) fn archive_health(&self, partition: PartitionId) -> Option<ArchiveFollowerHealth> {
+        let published = lock(self.archives.get(partition as usize)?).clone()?;
+        Some(published.health())
+    }
+
+    pub(crate) fn archive_log_floor(&self, partition: PartitionId) -> Option<Lsn> {
+        let published = lock(self.archives.get(partition as usize)?).clone()?;
+        published.log_floor()
+    }
+
+    pub(crate) fn archive_overloaded(&self, partition: PartitionId) -> bool {
+        self.archives
+            .get(partition as usize)
+            .and_then(|slot| lock(slot).clone())
+            .is_some_and(|published| published.overloaded())
+    }
+
+    pub(crate) fn archive_full_for_leader_pref(&self, partition: PartitionId) -> bool {
+        self.archives
+            .get(partition as usize)
+            .and_then(|slot| lock(slot).clone())
+            .is_some_and(|published| published.full_for_leader_pref())
+    }
+
+    pub(crate) fn archive_scrub_now(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<ArchiveScrubOutcome, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::ArchiveScrub { reply: reply_tx })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    pub(crate) fn archive_flush_segment(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<Option<SegmentMeta>, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::ArchiveFlush { reply: reply_tx })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    pub(crate) fn transfer_hub(&self) -> Option<Arc<DiskTransferHub>> {
+        self.transfer_hub.clone()
+    }
+
+    pub(crate) fn transfer(&self, partition: PartitionId) -> Option<Arc<PartitionTransferHandle>> {
+        self.transfers.get(partition as usize).cloned().flatten()
+    }
+
     fn execute(
         &self,
         shared: &Arc<Shared<A>>,
@@ -8442,6 +9422,111 @@ impl<A: App> Runtime<A> {
         control.accept_loss(&self.shared, partition)
     }
 
+    /// Returns the live [`ArchiveFollowerStats`] snapshot for `partition` when
+    /// per-partition archiving is configured, without blocking the partition
+    /// thread.
+    pub fn archive_stats(&self, partition: PartitionId) -> Option<ArchiveFollowerStats> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .and_then(|control| control.archive_stats(partition))
+    }
+
+    /// Returns the live [`ArchiveFollowerHealth`] snapshot for `partition` when
+    /// per-partition archiving is configured, without blocking the partition
+    /// thread.
+    pub fn archive_health(&self, partition: PartitionId) -> Option<ArchiveFollowerHealth> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .and_then(|control| control.archive_health(partition))
+    }
+
+    /// Returns the current archive log-retention floor for `partition` when
+    /// per-partition archiving is configured (`None` when disabled or when no
+    /// floor is needed).
+    pub fn archive_log_floor(&self, partition: PartitionId) -> Option<Lsn> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .and_then(|control| control.archive_log_floor(partition))
+    }
+
+    /// Whether `partition`'s archive is currently refusing new commands on the
+    /// primary with `Overloaded("archive")`.
+    pub fn archive_overloaded(&self, partition: PartitionId) -> bool {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .is_some_and(|control| control.archive_overloaded(partition))
+    }
+
+    /// Whether `partition`'s archive is full for leader-preference evaluation
+    /// (true on both primary and backup when local bytes reach the cap).
+    pub fn archive_full_for_leader_pref(&self, partition: PartitionId) -> bool {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .is_some_and(|control| control.archive_full_for_leader_pref(partition))
+    }
+
+    /// Runs a full verification scrub immediately on `partition`'s archive
+    /// follower and queues any discovered damage or gaps for peer or
+    /// second-copy repair.
+    pub fn archive_scrub_now(
+        &self,
+        partition: PartitionId,
+    ) -> Result<ArchiveScrubOutcome, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.archive_scrub_now(&self.shared, partition)
+    }
+
+    /// Polls durable log entries into `partition`'s archive and flushes any
+    /// open segment into a closed immutable segment immediately.
+    pub fn archive_flush_segment(
+        &self,
+        partition: PartitionId,
+    ) -> Result<Option<SegmentMeta>, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.archive_flush_segment(&self.shared, partition)
+    }
+
+    /// Returns the shared [`DiskTransferHub`] attached to this replication
+    /// group, if configured via [`GroupConfig::with_transfer_hub`].
+    pub fn transfer_hub(&self) -> Option<Arc<DiskTransferHub>> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .and_then(|control| control.transfer_hub())
+    }
+
+    /// Returns the per-partition [`PartitionTransferHandle`] for `partition`,
+    /// if a [`DiskTransferHub`] was configured on this replication group.
+    pub fn transfer(&self, partition: PartitionId) -> Option<Arc<PartitionTransferHandle>> {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .and_then(|control| control.transfer(partition))
+    }
+
+    /// Returns the latest counters snapshot from the per-partition blob
+    /// replication hub (`zr-blob-copy`), or `None` when peer blob replication
+    /// is not active.
+    pub fn blob_hub_counters(&self) -> Option<PartitionBlobCounters> {
+        self.shared
+            .blobs
+            .as_ref()
+            .and_then(|b| b.group.as_ref())
+            .map(|gb| gb.hub_counters())
+    }
+
     /// Starts a replica in `partition` while the group runtime is running.
     /// When `format` is true and the partition has no superblock yet, formats
     /// an empty log and superblock (refusing if data files already exist).
@@ -8607,6 +9692,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             )));
         }
     }
+    let shared_blob_store = blobs.as_ref().is_some_and(|store| store.shared_by_group());
+    let replicate_blobs = blobs.is_some() && !shared_blob_store;
     let discover_only = group.discover_only && group.formation_members.is_none();
     let relaxed_durability = cfg.engine.durability == Durability::Relaxed;
     let rc = if discover_only {
@@ -8628,6 +9715,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             ));
         }
         let mut probe = ReplicaConfig::new(group.cluster_id, 0, 0, 1, 0);
+        probe.replicates_blobs = replicate_blobs;
         probe.memory_acks = group.memory_acks;
         probe.on_loss = group.on_loss;
         probe.incarnation_auto_window_ms = group.incarnation_auto_window_ms;
@@ -8639,7 +9727,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
         probe
     } else {
-        let rc = group.replica_config(0, 0, relaxed_durability);
+        let rc = group.replica_config(0, 0, relaxed_durability, replicate_blobs);
         if let Err(why) = rc.check() {
             return Err(RuntimeError::Config(format!("the group: {why}")));
         }
@@ -8688,8 +9776,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
         published_node.seed_own_addresses(&me_entry.addresses);
     }
-    let shared_blob_store = blobs.as_ref().is_some_and(|store| store.shared_by_group());
-    let replicate_blobs = blobs.is_some() && !shared_blob_store;
     let blob_cfg = if let Some(store) = blobs.as_ref().filter(|_| replicate_blobs) {
         let timeout_ns = u64::try_from(group.blob_copy_timeout.as_nanos()).unwrap_or(u64::MAX);
         let retry_ns = 100_000_000u64.min((timeout_ns / 4).max(1));
@@ -8711,14 +9797,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     } else {
         None
     };
-    let blob_members = if replicate_blobs {
-        Some(
-            BlobMembers::group(group.replicas)
-                .map_err(|why| RuntimeError::Config(format!("the group blobs: {why}")))?,
-        )
-    } else {
-        None
-    };
     let swept = match &blobs {
         Some(store) => store.swept().map_err(RuntimeError::Storage)?,
         None => Timestamp(0),
@@ -8727,7 +9805,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let pins = staging.then(|| Arc::new(BlobPins::new(cfg.partitions)));
     let wanted = (staging && replicate_blobs).then(|| {
         let cap = blob_cfg.as_ref().map_or(1024, |c| c.wanted);
-        Arc::new(Wanted::new(cfg.partitions, cap, group.replicas > 1))
+        Arc::new(Wanted::new(
+            cfg.partitions,
+            cap,
+            blob::tracks_sync(replicate_blobs),
+        ))
     });
     let sync_io = Arc::new(Mutex::new(()));
     let copier_store = if let Some(store) = blobs.as_ref().filter(|_| replicate_blobs) {
@@ -8754,7 +9836,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
     }
     let mut any_has_data = false;
-    let mut blob_parts: Vec<(PartitionId, Lsn, bool, Option<Lsn>)> = Vec::new();
+    let mut blob_parts: Vec<(PartitionId, Lsn, bool, Option<Lsn>, BootBlobMeta)> = Vec::new();
+    let mut boot_retired_blobs: Vec<(PartitionId, GroupArea)> = Vec::new();
+    let transfers: Vec<Option<Arc<PartitionTransferHandle>>> = (0..cfg.partitions)
+        .map(|p| {
+            group
+                .transfer_hub
+                .as_ref()
+                .map(|hub| Arc::new(PartitionTransferHandle::new(p, hub.clone())))
+        })
+        .collect();
+    let archives_published: Vec<Mutex<Option<Arc<ArchivePublished>>>> =
+        (0..cfg.partitions).map(|_| Mutex::new(None)).collect();
     // The links say the group's cluster in their hello, unless they name
     // another, and then the node does not start.
     links
@@ -8803,6 +9896,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut views_start = OpenedViewsStart::default();
     for partition in 0..cfg.partitions {
         if !initial_active[partition as usize] {
+            if let Some(ref p) = pins {
+                p.set_active(partition, false);
+            }
             let (tx, rx) = make_empty_slot(cfg.request_queue);
             let spawn = make_spawn_fn(hooks(partition), clone_hooks);
             any_empty = true;
@@ -8834,6 +9930,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         "partition {partition} holds data without a superblock; cannot start \
                          without a formation list"
                     )));
+                }
+                if let Some(ref p) = pins {
+                    p.set_active(partition, false);
                 }
                 let (tx, rx) = make_empty_slot(cfg.request_queue);
                 let spawn = make_spawn_fn(hooks(partition), clone_hooks);
@@ -8874,6 +9973,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         forgotten,
                     },
                 );
+                if replicate_blobs {
+                    boot_retired_blobs.push((partition, area.clone()));
+                }
+                if let Some(ref p) = pins {
+                    p.set_active(partition, false);
+                }
                 let (tx, rx) = make_empty_slot(cfg.request_queue);
                 let spawn = make_spawn_fn(hooks(partition), clone_hooks);
                 any_empty = true;
@@ -8912,7 +10017,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 published_node.seed_own_addresses(&me_entry.addresses);
             }
         }
-        let rc = group.replica_config(partition, seed(group.me, partition), relaxed_durability);
+        let rc = group.replica_config(
+            partition,
+            seed(group.me, partition),
+            relaxed_durability,
+            replicate_blobs,
+        );
         if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
             return Err(RuntimeError::Config(format!(
                 "partition {partition}: default_promise Replicated requires memory_acks to be \
@@ -8935,227 +10045,262 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             ..cfg.engine.clone()
         };
         let cluster_id = group.cluster_id;
-        let (tx, inbox, point, base, committed_boundaries, origin) = if let (true, Some(first)) =
-            (cfg.local_memory, cfg.pin_from)
-        {
-            // Make hooks on the starting thread so any thread the application
-            // spawns from them keeps the starting thread's affinity.
-            let partition_hooks = hooks(partition);
-            let core = first + partition as usize;
-            let before = zr_io::mem::private_regions();
-            let (opened_tx, opened_rx) = std_mpsc::sync_channel::<LocalGroupOpenResult<A>>(1);
-            let (start_tx, start_rx) = std_mpsc::sync_channel::<GroupStartMsg<A>>(1);
-            let open_for_part = open.clone();
-            let tally_for_part = tally.clone();
-            let links_for_part = links.clone();
-            let address_book_for_part = address_book.clone();
-            let published_for_part = published_node.clone();
-            let request_queue = cfg.request_queue;
-            let inbox_cap = group.inbox;
-            let inbox_bytes = group.inbox_bytes;
-            let profile = cfg.profile;
-            let huge_pages = cfg.huge_pages;
-            let handle = lock(&lease)
-                .spawn(&format!("zr-part-{partition}"), Some(core), move || {
-                    if profile == Profile::Latency {
-                        zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
-                    }
-                    let built = catch_unwind(AssertUnwindSafe(|| {
-                        let mut out = Vec::new();
-                        let mut replica = Replica::new_with_incarnations(
-                            rc,
-                            boot,
-                            &boot_incarnations,
-                            started,
-                            &mut out,
-                        )
-                        .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-                        replica.set_wall(wall_ms);
-                        let base = replica.base();
-                        let committed_boundaries = replica.committed_boundaries();
-                        let point = ReadPoint::new();
-                        point.set_first(base.next());
-                        point.set(replica.readable());
-                        let member = Member::new(engine_cfg, point.clone(), open_for_part.clone());
-                        let (tx, rx) = mpsc::channel(request_queue);
-                        let inbox =
-                            Arc::new(GroupInbox::new(inbox_cap, inbox_bytes, tally_for_part));
-                        let touch_note = touch_local(before, huge_pages);
-                        published_for_part.set_slot(
-                            partition,
-                            PartitionSlotState::Active(Box::new(active_members_snapshot(
-                                &replica,
-                                durable_epoch,
-                                learner_move,
-                            ))),
-                        );
-                        Ok((
-                            replica,
-                            out,
-                            member,
-                            rx,
-                            inbox.clone(),
-                            LocalGroupOpened {
-                                tx,
-                                inbox,
-                                point,
-                                base,
-                                committed_boundaries,
-                                touch_note,
-                            },
-                        ))
-                    }));
-                    let (replica, out, mut member, rx, inbox) = match built {
-                        Ok(Ok((replica, out, member, rx, inbox, meta))) => {
-                            if opened_tx.send(Ok(Ok(meta))).is_err() {
+        let (tx, inbox, point, base, committed_boundaries, blob_meta, origin) =
+            if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) {
+                // Make hooks on the starting thread so any thread the application
+                // spawns from them keeps the starting thread's affinity.
+                let partition_hooks = hooks(partition);
+                let core = first + partition as usize;
+                let before = zr_io::mem::private_regions();
+                let (opened_tx, opened_rx) = std_mpsc::sync_channel::<LocalGroupOpenResult<A>>(1);
+                let (start_tx, start_rx) = std_mpsc::sync_channel::<GroupStartMsg<A>>(1);
+                let open_for_part = open.clone();
+                let tally_for_part = tally.clone();
+                let links_for_part = links.clone();
+                let address_book_for_part = address_book.clone();
+                let published_for_part = published_node.clone();
+                let request_queue = cfg.request_queue;
+                let inbox_cap = group.inbox;
+                let inbox_bytes = group.inbox_bytes;
+                let profile = cfg.profile;
+                let huge_pages = cfg.huge_pages;
+                let handle = lock(&lease)
+                    .spawn(&format!("zr-part-{partition}"), Some(core), move || {
+                        if profile == Profile::Latency {
+                            zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+                        }
+                        let built = catch_unwind(AssertUnwindSafe(|| {
+                            let mut out = Vec::new();
+                            let mut replica = Replica::new_with_incarnations(
+                                rc,
+                                boot,
+                                &boot_incarnations,
+                                started,
+                                &mut out,
+                            )
+                            .map_err(|e| {
+                                RuntimeError::Config(format!("partition {partition}: {e}"))
+                            })?;
+                            replica.set_wall(wall_ms);
+                            let base = replica.base();
+                            let committed_boundaries = replica.committed_boundaries();
+                            let blob_meta = BootBlobMeta::from_replica(&replica);
+                            let point = ReadPoint::new();
+                            point.set_first(base.next());
+                            point.set(replica.readable());
+                            let member =
+                                Member::new(engine_cfg, point.clone(), open_for_part.clone());
+                            let (tx, rx) = mpsc::channel(request_queue);
+                            let inbox =
+                                Arc::new(GroupInbox::new(inbox_cap, inbox_bytes, tally_for_part));
+                            let touch_note = touch_local(before, huge_pages);
+                            published_for_part.set_slot(
+                                partition,
+                                PartitionSlotState::Active(Box::new(active_members_snapshot(
+                                    &replica,
+                                    durable_epoch,
+                                    learner_move,
+                                ))),
+                            );
+                            Ok((
+                                replica,
+                                out,
+                                member,
+                                rx,
+                                inbox.clone(),
+                                LocalGroupOpened {
+                                    tx,
+                                    inbox,
+                                    point,
+                                    base,
+                                    committed_boundaries,
+                                    blob_meta,
+                                    touch_note,
+                                },
+                            ))
+                        }));
+                        let (replica, out, mut member, rx, inbox) = match built {
+                            Ok(Ok((replica, out, member, rx, inbox, meta))) => {
+                                if opened_tx.send(Ok(Ok(meta))).is_err() {
+                                    return;
+                                }
+                                (replica, out, member, rx, inbox)
+                            }
+                            Ok(Err(err)) => {
+                                let _ = opened_tx.send(Ok(Err(err)));
                                 return;
                             }
-                            (replica, out, member, rx, inbox)
-                        }
-                        Ok(Err(err)) => {
-                            let _ = opened_tx.send(Ok(Err(err)));
+                            Err(payload) => {
+                                let _ = opened_tx.send(Err(payload));
+                                return;
+                            }
+                        };
+                        let Ok(start_msg) = start_rx.recv() else {
                             return;
+                        };
+                        let GroupStartMsg {
+                            shared,
+                            disk,
+                            tables,
+                            sink_lead,
+                            archive,
+                            transfer,
+                        } = start_msg;
+                        if let Some(t) = shared.parts[partition as usize].tables.get() {
+                            member.set_residency(t.residency());
                         }
-                        Err(payload) => {
-                            let _ = opened_tx.send(Err(payload));
-                            return;
+                        let last_commit = replica.commit();
+                        let last_committed_boundaries = replica.committed_boundaries();
+                        let part = GroupPart {
+                            id: partition,
+                            shared,
+                            inbox,
+                            replica,
+                            member,
+                            hooks: partition_hooks,
+                            clone_hooks,
+                            open: open_for_part,
+                            catch_up: None,
+                            rx,
+                            links: links_for_part,
+                            disk,
+                            out,
+                            tick_every,
+                            // The replica did what its start asked for as it was
+                            // made: its first tick is one interval later.
+                            next_tick: started.saturating_add(tick_every),
+                            asked: None,
+                            retry_at: None,
+                            peers: VecDeque::new(),
+                            dones: VecDeque::new(),
+                            touched: Vec::new(),
+                            current: None,
+                            taken: 0,
+                            sent_by_time: 0,
+                            reported_stop: false,
+                            published: EngineStats::default(),
+                            system: (partition == 0).then(SystemSide::default),
+                            tables: tables.map(|t| *t),
+                            sink_lead,
+                            note_calls: 0,
+                            last_unnoted: 0,
+                            swept,
+                            last_commit,
+                            last_commit_at: started,
+                            send_queue: Vec::new(),
+                            send_batch: Vec::new(),
+                            cluster_id,
+                            retired_out: None,
+                            address_book: address_book_for_part,
+                            published_node: published_for_part,
+                            durable_epoch,
+                            pending_disk_areas: VecDeque::new(),
+                            learner_move,
+                            last_pub_sig: None,
+                            last_pub_tick: started,
+                            default_promise,
+                            last_peer_versions: [0; MAX_REPLICAS as usize],
+                            published_memory: MemoryStats::default(),
+                            last_committed_boundaries,
+                            archive,
+                            transfer,
+                            last_blob_role: None,
+                            last_blob_whole_q: None,
+                        };
+                        part.run();
+                    })
+                    .map_err(|e| RuntimeError::starting(partition, e))?;
+                match opened_rx.recv() {
+                    Ok(Ok(Ok(meta))) => {
+                        if let Some(why) = meta.touch_note {
+                            note(notes, "local_memory", why);
                         }
-                    };
-                    let Ok((shared, disk, tables, sink_lead)) = start_rx.recv() else {
-                        return;
-                    };
-                    if let Some(t) = shared.parts[partition as usize].tables.get() {
-                        member.set_residency(t.residency());
+                        (
+                            meta.tx,
+                            meta.inbox,
+                            meta.point,
+                            meta.base,
+                            meta.committed_boundaries,
+                            meta.blob_meta,
+                            PartOrigin::Pinned(PinnedWaiter::new(start_tx, handle)),
+                        )
                     }
-                    let last_commit = replica.commit();
-                    let last_committed_boundaries = replica.committed_boundaries();
-                    let part = GroupPart {
-                        id: partition,
-                        shared,
-                        inbox,
-                        replica,
-                        member,
-                        hooks: partition_hooks,
-                        clone_hooks,
-                        open: open_for_part,
-                        catch_up: None,
-                        rx,
-                        links: links_for_part,
-                        disk,
-                        out,
-                        tick_every,
-                        // The replica did what its start asked for as it was
-                        // made: its first tick is one interval later.
-                        next_tick: started.saturating_add(tick_every),
-                        asked: None,
-                        retry_at: None,
-                        peers: VecDeque::new(),
-                        dones: VecDeque::new(),
-                        touched: Vec::new(),
-                        current: None,
-                        taken: 0,
-                        sent_by_time: 0,
-                        reported_stop: false,
-                        published: EngineStats::default(),
-                        system: (partition == 0).then(SystemSide::default),
-                        tables: tables.map(|t| *t),
-                        sink_lead,
-                        note_calls: 0,
-                        last_unnoted: 0,
-                        swept,
-                        last_commit,
-                        last_commit_at: started,
-                        send_queue: Vec::new(),
-                        send_batch: Vec::new(),
-                        cluster_id,
-                        retired_out: None,
-                        address_book: address_book_for_part,
-                        published_node: published_for_part,
+                    Ok(Ok(Err(err))) => {
+                        handle.join();
+                        return Err(err);
+                    }
+                    Ok(Err(payload)) => {
+                        handle.join();
+                        drop(slot_inits);
+                        resume_unwind(payload);
+                    }
+                    Err(_) => {
+                        handle.join();
+                        return Err(RuntimeError::Thread(io::Error::other(format!(
+                            "partition {partition} thread ended while opening"
+                        ))));
+                    }
+                }
+            } else {
+                let mut out = Vec::new();
+                let mut replica =
+                    Replica::new_with_incarnations(rc, boot, &boot_incarnations, started, &mut out)
+                        .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                replica.set_wall(wall_ms);
+                let base = replica.base();
+                let committed_boundaries = replica.committed_boundaries();
+                let blob_meta = BootBlobMeta::from_replica(&replica);
+                let point = ReadPoint::new();
+                point.set_first(base.next());
+                point.set(replica.readable());
+                let member = Member::new(engine_cfg, point.clone(), open.clone());
+                let (tx, rx) = mpsc::channel(cfg.request_queue);
+                let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
+                published_node.set_slot(
+                    partition,
+                    PartitionSlotState::Active(Box::new(active_members_snapshot(
+                        &replica,
                         durable_epoch,
-                        pending_disk_areas: VecDeque::new(),
                         learner_move,
-                        last_pub_sig: None,
-                        last_pub_tick: started,
-                        default_promise,
-                        last_peer_versions: [0; MAX_REPLICAS as usize],
-                        published_memory: MemoryStats::default(),
-                        last_committed_boundaries,
-                    };
-                    part.run();
-                })
-                .map_err(|e| RuntimeError::starting(partition, e))?;
-            match opened_rx.recv() {
-                Ok(Ok(Ok(meta))) => {
-                    if let Some(why) = meta.touch_note {
-                        note(notes, "local_memory", why);
-                    }
-                    (
-                        meta.tx,
-                        meta.inbox,
-                        meta.point,
-                        meta.base,
-                        meta.committed_boundaries,
-                        PartOrigin::Pinned(PinnedWaiter::new(start_tx, handle)),
-                    )
-                }
-                Ok(Ok(Err(err))) => {
-                    handle.join();
-                    return Err(err);
-                }
-                Ok(Err(payload)) => {
-                    handle.join();
-                    drop(slot_inits);
-                    resume_unwind(payload);
-                }
-                Err(_) => {
-                    handle.join();
-                    return Err(RuntimeError::Thread(io::Error::other(format!(
-                        "partition {partition} thread ended while opening"
-                    ))));
-                }
-            }
+                    ))),
+                );
+                (
+                    tx,
+                    inbox,
+                    point,
+                    base,
+                    committed_boundaries,
+                    blob_meta,
+                    PartOrigin::Unspawned(Box::new(UnspawnedPart {
+                        replica,
+                        out,
+                        started,
+                        tick_every,
+                        member,
+                        hooks: hooks(partition),
+                        open: open.clone(),
+                        rx,
+                        durable_epoch,
+                        learner_move,
+                    })),
+                )
+            };
+        let initial_archive_role = if blob_meta.consensus_role == Role::Primary {
+            ArchiveRole::Primary
         } else {
-            let mut out = Vec::new();
-            let mut replica =
-                Replica::new_with_incarnations(rc, boot, &boot_incarnations, started, &mut out)
-                    .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-            replica.set_wall(wall_ms);
-            let base = replica.base();
-            let committed_boundaries = replica.committed_boundaries();
-            let point = ReadPoint::new();
-            point.set_first(base.next());
-            point.set(replica.readable());
-            let member = Member::new(engine_cfg, point.clone(), open.clone());
-            let (tx, rx) = mpsc::channel(cfg.request_queue);
-            let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
-            published_node.set_slot(
-                partition,
-                PartitionSlotState::Active(Box::new(active_members_snapshot(
-                    &replica,
-                    durable_epoch,
-                    learner_move,
-                ))),
-            );
-            (
-                tx,
-                inbox,
-                point,
-                base,
-                committed_boundaries,
-                PartOrigin::Unspawned(Box::new(UnspawnedPart {
-                    replica,
-                    out,
-                    started,
-                    tick_every,
-                    member,
-                    hooks: hooks(partition),
-                    open: open.clone(),
-                    rx,
-                    durable_epoch,
-                    learner_move,
-                })),
-            )
+            ArchiveRole::Backup
         };
+        let archive_state = open_partition_archive(
+            partition,
+            &group,
+            &mut *storage,
+            &open,
+            &point,
+            initial_archive_role,
+            started,
+        )?;
+        *lock(&archives_published[partition as usize]) =
+            archive_state.as_ref().map(|a| a.published.clone());
         inbox.set_follower(follower_inboxes[partition as usize % follower_threads].clone());
         let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
         let mut part = PartFollowers::new(
@@ -9260,7 +10405,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             part.push_other(FollowerKind::Sink, Box::new(follower), cap);
         }
         part.sink_lead = sink_lead.clone();
-        let existing_sync = if replicate_blobs && group.replicas > 1 {
+        let existing_sync = if blob::tracks_sync(replicate_blobs) {
             match blobs.as_ref() {
                 Some(store) => store.sync_mark(partition).map_err(RuntimeError::Storage)?,
                 None => None,
@@ -9285,7 +10430,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             &mut part,
         )?;
         if replicate_blobs {
-            blob_parts.push((partition, start_pin, skipped, existing_sync));
+            blob_parts.push((partition, start_pin, skipped, existing_sync, blob_meta));
         }
         // Use the uncounted log directory for observability snapshots so
         // polling health or metrics does not inflate replica reader listings.
@@ -9311,18 +10456,32 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             part_tables,
             sink_lead,
             meta_dir: dirs.meta.clone(),
+            archive: archive_state,
+            transfer: transfers[partition as usize].clone(),
             origin,
         })));
     }
-    if any_empty && (!views.is_empty() || link_cfg.is_some() || has_sinks || replicate_blobs) {
+    if any_empty && (!views.is_empty() || link_cfg.is_some() || has_sinks) {
         return Err(RuntimeError::Config(
             "starting a replication group with empty or retired partition slots is not supported \
-             when views, tables, sinks, or group blob replication are configured"
+             when views, tables, or sinks are configured"
                 .to_string(),
         ));
     }
     check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
     check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
+
+    struct ActiveLaunch<A: App, H: Hooks<A>> {
+        id: PartitionId,
+        store: ReplicaLogStore,
+        inbox: Arc<GroupInbox<A>>,
+        disk: Arc<DiskQueue>,
+        part_tables: Option<PartitionTables<A>>,
+        sink_lead: Option<SinkLead>,
+        archive: Option<Box<GroupArchiveState>>,
+        transfer: Option<Arc<PartitionTransferHandle>>,
+        origin: PartOrigin<A, H>,
+    }
 
     let mut parts = Vec::with_capacity(cfg.partitions as usize);
     let mut active_launches = Vec::new();
@@ -9347,15 +10506,17 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     DiskQueue::with_spin(group.disk_queue, cfg.disk_spin).with_meta(o.meta_dir),
                 );
                 slot_controls.push(SlotControl::started(o.inbox.clone(), disk.clone()));
-                active_launches.push((
+                active_launches.push(ActiveLaunch {
                     id,
-                    o.store,
-                    o.inbox,
+                    store: o.store,
+                    inbox: o.inbox,
                     disk,
-                    o.part_tables,
-                    o.sink_lead,
-                    o.origin,
-                ));
+                    part_tables: o.part_tables,
+                    sink_lead: o.sink_lead,
+                    archive: o.archive,
+                    transfer: o.transfer,
+                    origin: o.origin,
+                });
                 followers.push(o.followers);
                 parts.push(part);
             }
@@ -9372,76 +10533,94 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
         }
     }
-    let (group_blobs, copier_state) = if let (Some(bc), Some(members), Some(copier_store)) =
-        (blob_cfg, blob_members, copier_store)
-    {
-        let mut initial_sync: Vec<(u32, u64)> = Vec::new();
-        let start = if let Some(main_store) = blobs.as_mut() {
-            if group.replicas == 1 {
-                if !main_store.joined().map_err(RuntimeError::Storage)? {
-                    main_store.mark_joined().map_err(RuntimeError::Storage)?;
-                }
-                BlobStart::Whole
-            } else {
-                let joined = main_store.joined().map_err(RuntimeError::Storage)?;
-                let need_full_sync = !joined && (!group.new_group || any_has_data);
-                for &(partition, start_pin, skipped, existing_sync) in &blob_parts {
-                    if need_full_sync || skipped || existing_sync.is_some() {
-                        let target = start_pin.max(existing_sync.unwrap_or(Lsn::ZERO));
-                        main_store
-                            .save_sync_mark(partition, target)
-                            .map_err(RuntimeError::Storage)?;
-                        if let Some(w) = &wanted {
-                            w.record_initial_sync(partition, target);
-                        }
-                        initial_sync.push((partition, target.0));
-                    }
-                }
-                if initial_sync.is_empty() {
-                    if !joined {
-                        main_store.mark_joined().map_err(RuntimeError::Storage)?;
-                    }
-                    BlobStart::Whole
+    let blob_cfg_for_control = blob_cfg.clone();
+    let (group_blobs, copier_state) =
+        if let (Some(bc), Some(copier_store)) = (blob_cfg, copier_store) {
+            let mut initial_sync: Vec<(u32, u64)> = Vec::new();
+            let mut hub = PartitionBlobHub::new(group.cluster_id, group.me, bc.retry);
+            let joined = match blobs.as_mut() {
+                Some(main_store) => main_store.joined().map_err(RuntimeError::Storage)?,
+                None => true,
+            };
+            let need_full_sync = !joined && (!group.new_group || any_has_data);
+            let now = clock.now();
+            for (partition, start_pin, skipped, existing_sync, meta) in &blob_parts {
+                let single_member =
+                    meta.record.members.len() == 1 && meta.member_role == MemberRole::Member;
+                let needs_sync = if single_member {
+                    *skipped || existing_sync.is_some()
                 } else {
+                    meta.member_role == MemberRole::Learner
+                        || need_full_sync
+                        || *skipped
+                        || existing_sync.is_some()
+                };
+                let part_start = if needs_sync {
+                    let target = (*start_pin).max(existing_sync.unwrap_or(Lsn::ZERO));
+                    if let Some(main_store) = blobs.as_mut() {
+                        main_store
+                            .save_sync_mark(*partition, target)
+                            .map_err(RuntimeError::Storage)?;
+                    }
+                    if let Some(w) = &wanted {
+                        w.record_initial_sync(*partition, target);
+                    }
+                    initial_sync.push((*partition, target.0));
                     let pins_for_list = if staging {
-                        initial_sync.clone()
+                        vec![(*partition, target.0)]
                     } else {
                         Vec::new()
                     };
                     BlobStart::NotWhole {
                         pins: pins_for_list,
                     }
+                } else {
+                    BlobStart::Whole
+                };
+                let pin_lsn = wanted.as_ref().map(|w| w.pin(*partition));
+                let copier =
+                    build_partition_copier(bc.clone(), *partition, meta, part_start, now, pin_lsn)?;
+                hub.add_partition(
+                    *partition,
+                    copier,
+                    meta.record_bytes.clone(),
+                    meta.record.first_view,
+                    pins.as_deref(),
+                );
+            }
+            if initial_sync.is_empty()
+                && !blob_parts.is_empty()
+                && !joined
+                && let Some(main_store) = blobs.as_mut()
+            {
+                main_store.mark_joined().map_err(RuntimeError::Storage)?;
+            }
+            if !boot_retired_blobs.is_empty() {
+                let mut discard = PartitionBlobOutputs::default();
+                for (partition, area) in boot_retired_blobs {
+                    hub.set_retired(partition, area, pins.as_deref(), &mut discard);
                 }
             }
+            let retry_every = bc.retry;
+            let shared_group = Arc::new(GroupBlobs::new(GroupBlobsInit {
+                offers_cap: group.blob_offers,
+                loads_cap: group.blob_fetch_waiting,
+                inbox_cap: group.blob_inbox,
+                inbox_bytes_cap: group.blob_inbox_bytes,
+                max_blob: cfg.max_blob,
+                retry_after_ms: cfg.engine.retry_after_ms,
+                initially_whole: hub.all_active_whole(),
+                swept,
+                wanted: wanted.clone(),
+                sync_io: sync_io.clone(),
+            }));
+            (
+                Some(shared_group),
+                Some((copier_store, hub, initial_sync, retry_every)),
+            )
         } else {
-            BlobStart::Whole
+            (None, None)
         };
-        let mut copier = BlobCopier::new(bc, 0, members, start)
-            .map_err(|why| RuntimeError::Config(format!("the group blobs: {why}")))?;
-        if let Some(w) = &wanted {
-            for p in 0..cfg.partitions {
-                let _ = copier.set_pin(p, w.pin(p).0);
-            }
-        }
-        let shared_group = Arc::new(GroupBlobs::new(GroupBlobsInit {
-            offers_cap: group.blob_offers,
-            loads_cap: group.blob_fetch_waiting,
-            inbox_cap: group.blob_inbox,
-            inbox_bytes_cap: group.blob_inbox_bytes,
-            max_blob: cfg.max_blob,
-            retry_after_ms: cfg.engine.retry_after_ms,
-            initially_whole: copier.is_whole(),
-            swept,
-            wanted: wanted.clone(),
-            sync_io: sync_io.clone(),
-        }));
-        (
-            Some(shared_group),
-            Some((copier_store, copier, initial_sync)),
-        )
-    } else {
-        (None, None)
-    };
     let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
     while blob_stores.len() < cfg.blob_workers {
         match blob_stores.first().and_then(|first| first.share()) {
@@ -9494,6 +10673,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         sync_io,
         has_sinks,
         replicate_blobs,
+        blob_cfg: blob_cfg_for_control,
+        staging,
+        archives: archives_published,
+        transfer_hub: group.transfer_hub.clone(),
+        transfers,
         slots: slot_controls,
         address_book: address_book.clone(),
         published_node: published_node.clone(),
@@ -9581,7 +10765,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         inbox.set_thread(handle.thread().clone());
         runtime.workers.push(handle);
     }
-    for (id, store, inbox, disk, part_tables, sink_lead, origin) in active_launches {
+    for launch in active_launches {
+        let ActiveLaunch {
+            id,
+            store,
+            inbox,
+            disk,
+            part_tables,
+            sink_lead,
+            archive,
+            transfer,
+            origin,
+        } = launch;
         let partition = id as usize;
         let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
         // Disk thread owns the store.
@@ -9594,9 +10789,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         // Partition thread owns the replica and member.
         match origin {
             PartOrigin::Pinned(waiter) => {
-                if let Some(handle) =
-                    waiter.launch((shared.clone(), disk, part_tables.map(Box::new), sink_lead))
-                {
+                if let Some(handle) = waiter.launch(GroupStartMsg {
+                    shared: shared.clone(),
+                    disk,
+                    tables: part_tables.map(Box::new),
+                    sink_lead,
+                    archive,
+                    transfer,
+                }) {
                     runtime.partitions.push(handle);
                 }
             }
@@ -9657,6 +10857,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     last_peer_versions: [0; MAX_REPLICAS as usize],
                     published_memory: MemoryStats::default(),
                     last_committed_boundaries,
+                    archive,
+                    transfer,
+                    last_blob_role: None,
+                    last_blob_whole_q: None,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -9682,12 +10886,36 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             .map_err(thread)?;
         runtime.workers.push(handle);
     }
-    if let Some((copier_store, copier, initial_sync)) = copier_state {
-        let shared = shared.clone();
+    if let Some((copier_store, hub, initial_sync, retry_every)) = copier_state {
+        let shared_for_copier = shared.clone();
+        let shared_for_whole = shared.clone();
         let links = links.clone();
         let handle = lock(&runtime.lease)
             .spawn(blob::COPIER_THREAD, None, move || {
-                blob::run_copier(shared, copier_store, copier, links, initial_sync)
+                blob::run_copier(
+                    shared_for_copier,
+                    copier_store,
+                    hub,
+                    links,
+                    initial_sync,
+                    retry_every,
+                    move |report: PartitionWholeReport| {
+                        if let Some(part) = shared_for_whole.parts.get(report.partition as usize)
+                            && let Some(inbox) = part.group.get()
+                            && inbox
+                                .push_cmd(PartCmd::BlobWhole {
+                                    epoch: report.epoch,
+                                    view: report.view,
+                                    node: report.node,
+                                    stint: report.stint,
+                                    nonce: report.nonce,
+                                })
+                                .is_ok()
+                        {
+                            part.wake();
+                        }
+                    },
+                )
             })
             .map_err(thread)?;
         runtime.workers.push(handle);

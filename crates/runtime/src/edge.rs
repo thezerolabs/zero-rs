@@ -1813,7 +1813,15 @@ impl<A: App> EdgePort<A> {
             conn,
             request,
         };
-        self.queue_blob(BlobJob::Store { to, tenant, data }, place)?;
+        self.queue_blob(
+            BlobJob::Store {
+                to,
+                tenant,
+                data,
+                partition: None,
+            },
+            place,
+        )?;
         self.blob_sent((conn, request), counted);
         Ok(())
     }
@@ -1846,7 +1854,15 @@ impl<A: App> EdgePort<A> {
             conn,
             request,
         };
-        self.queue_blob(BlobJob::Load { to, tenant, blob }, place)?;
+        self.queue_blob(
+            BlobJob::Load {
+                to,
+                tenant,
+                blob,
+                partition: None,
+            },
+            place,
+        )?;
         self.blob_sent((conn, request), counted);
         Ok(())
     }

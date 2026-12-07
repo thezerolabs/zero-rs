@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zr_cluster::StorePosition;
@@ -1799,6 +1800,339 @@ impl Drop for PartitionTransferDriver {
         if self.senders.values().any(|s| s.hold.is_active()) {
             self.hub.apply_sweep_hold(self.partition, SweepHold::none());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe runtime hook handle (`PartitionTransferHandle`)
+// ---------------------------------------------------------------------------
+
+/// Thread-safe handle attaching a [`PartitionTransferDriver`] to a live
+/// replication-group partition without blocking the command hot path.
+///
+/// The partition thread checks lock-free atomics (`pacing_active`,
+/// `has_store_pos`, `log_truncation_floor`) on every turn and only touches the
+/// internal mutex when [`TransferMode::Now`] pacing is actively engaged or a
+/// peer [`StorePosition`] arrives in a version-2 `PrepareOk`.
+pub struct PartitionTransferHandle {
+    partition: MergePartitionId,
+    hub: Arc<DiskTransferHub>,
+    driver: Mutex<PartitionTransferDriver>,
+    pacing_active: AtomicBool,
+    receiving: AtomicBool,
+    has_store_pos: AtomicBool,
+    local_store_pos: Mutex<StorePosition>,
+    log_truncation_floor: AtomicU64,
+}
+
+impl fmt::Debug for PartitionTransferHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartitionTransferHandle")
+            .field("partition", &self.partition)
+            .field("pacing_active", &self.is_pacing_active())
+            .field("receiving", &self.is_receiving())
+            .field("log_truncation_floor", &self.log_truncation_floor())
+            .finish()
+    }
+}
+
+impl PartitionTransferHandle {
+    /// Creates a new handle for `partition` attached to `hub`.
+    pub fn new(
+        partition: MergePartitionId,
+        hub: Arc<DiskTransferHub>,
+    ) -> Arc<PartitionTransferHandle> {
+        let driver = PartitionTransferDriver::new(partition, hub.clone());
+        Arc::new(PartitionTransferHandle {
+            partition,
+            hub,
+            driver: Mutex::new(driver),
+            pacing_active: AtomicBool::new(false),
+            receiving: AtomicBool::new(false),
+            has_store_pos: AtomicBool::new(false),
+            local_store_pos: Mutex::new(StorePosition::NONE),
+            log_truncation_floor: AtomicU64::new(0),
+        })
+    }
+
+    /// Partition identifier owned by this handle.
+    pub fn partition(&self) -> MergePartitionId {
+        self.partition
+    }
+
+    /// Shared per-device transfer hub.
+    pub fn hub(&self) -> &Arc<DiskTransferHub> {
+        &self.hub
+    }
+
+    /// Lock-free check whether [`TransferMode::Now`] admission pacing is
+    /// currently active on this partition.
+    #[inline]
+    pub fn is_pacing_active(&self) -> bool {
+        self.pacing_active.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free check whether an incoming checkpoint transfer is currently
+    /// active on this partition.
+    #[inline]
+    pub fn is_receiving(&self) -> bool {
+        self.receiving.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check whether a non-empty local [`StorePosition`] is
+    /// published for outbound version-2 `PrepareOk` messages.
+    #[inline]
+    pub fn has_local_store_position(&self) -> bool {
+        self.has_store_pos.load(Ordering::Acquire)
+    }
+
+    /// Lock-free log truncation floor (`0` when no disk seal constrains log
+    /// release).
+    #[inline]
+    pub fn log_truncation_floor(&self) -> u64 {
+        self.log_truncation_floor.load(Ordering::Acquire)
+    }
+
+    /// Updates the log truncation floor (`oldest_kept_seal_position`) directly.
+    pub fn set_log_truncation_floor(&self, floor_lsn: u64) {
+        self.log_truncation_floor
+            .store(floor_lsn, Ordering::Release);
+    }
+
+    /// Publishes `pos` to be carried on outbound version-2 `PrepareOk` frames.
+    ///
+    /// Automatically preserves the live `FLAG_RECEIVING` bit from this handle's
+    /// active receiver state.
+    pub fn set_local_store_position(&self, mut pos: StorePosition) {
+        pos.flags &= StorePosition::FLAGS_MASK;
+        if self.is_receiving() {
+            pos.flags |= StorePosition::FLAG_RECEIVING;
+        }
+        *self
+            .local_store_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pos;
+        self.has_store_pos.store(!pos.is_none(), Ordering::Release);
+    }
+
+    /// Synchronizes both the published outbound [`StorePosition`] and the
+    /// `log_truncation_floor` from `store`.
+    pub fn sync_store_position(&self, store: &DiskStore) {
+        let receiving = self.is_receiving();
+        let pos = cluster_store_position(store, receiving);
+        self.set_local_store_position(pos);
+        self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
+    }
+
+    /// Reads the currently published outbound [`StorePosition`], reflecting
+    /// live receiver state in `FLAG_RECEIVING`.
+    pub fn local_store_position(&self) -> StorePosition {
+        let mut pos = *self
+            .local_store_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_receiving() {
+            pos.flags |= StorePosition::FLAG_RECEIVING;
+        } else {
+            pos.flags &= !StorePosition::FLAG_RECEIVING;
+        }
+        pos
+    }
+
+    /// Runs `f` with mutable access to the underlying
+    /// [`PartitionTransferDriver`] and refreshes all lock-free fast-path
+    /// atomics before returning.
+    pub fn with_driver<R>(&self, f: impl FnOnce(&mut PartitionTransferDriver) -> R) -> R {
+        let mut drv = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut drv);
+        self.sync_atomics(&drv);
+        out
+    }
+
+    fn sync_atomics(&self, drv: &PartitionTransferDriver) {
+        self.pacing_active
+            .store(drv.is_pacing_now(), Ordering::Release);
+        let recv = drv.is_receiving();
+        self.receiving.store(recv, Ordering::Release);
+        let mut pos = self
+            .local_store_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recv {
+            pos.flags |= StorePosition::FLAG_RECEIVING;
+        } else {
+            pos.flags &= !StorePosition::FLAG_RECEIVING;
+        }
+        self.has_store_pos.store(!pos.is_none(), Ordering::Release);
+    }
+
+    /// Fast-path command admission check called by the partition thread when
+    /// [`Self::is_pacing_active`] is `true`.
+    pub(crate) fn admit_command(&self, now_ns: Nanos, cmd_bytes: u64) -> NowAdmission {
+        if !self.is_pacing_active() {
+            return NowAdmission::Admitted;
+        }
+        self.with_driver(|drv| drv.admit_command(now_ns, cmd_bytes))
+    }
+
+    /// Notifies any active `Now` pacer of `new_view` (stops pacing immediately
+    /// on view change).
+    pub(crate) fn on_view_change(&self, now_ns: Nanos, new_view: u64) -> Option<PacingOutcome> {
+        if !self.is_pacing_active() {
+            return None;
+        }
+        self.with_driver(|drv| drv.on_view_change(now_ns, new_view))
+    }
+
+    /// Polls stated-time and `transfer_pin_max` expiry on any active `Now` pacer.
+    pub(crate) fn check_pacing_time(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        if !self.is_pacing_active() {
+            return None;
+        }
+        self.with_driver(|drv| drv.check_pacing_time(now_ns))
+    }
+
+    /// Feeds an inbound peer `PrepareOk` [`StorePosition`] into the partition's
+    /// 64-seal [`Cl5Comparator`].
+    pub(crate) fn on_peer_store_position(
+        &self,
+        peer: u16,
+        pos: &StorePosition,
+    ) -> Result<Cl5Outcome, FormatError> {
+        self.with_driver(|drv| drv.on_peer_store_position(peer, pos))
+    }
+
+    /// Opens an outbound checkpoint transfer sender on `store` at `boundary`.
+    pub fn open_sender(
+        &self,
+        store: &DiskStore,
+        boundary: u64,
+        cfg: SenderConfig,
+        round_tx_ns: Option<Nanos>,
+    ) -> Result<TransferStreamOffer, TransferDriverError> {
+        self.with_driver(|drv| drv.open_sender(store, boundary, cfg, round_tx_ns))
+    }
+
+    /// Serves one bounded verified chunk from outbound `stream_id`.
+    pub fn serve_chunk(
+        &self,
+        stream_id: u64,
+        offset: u64,
+        max_len: usize,
+        now_ns: Nanos,
+    ) -> Result<ServeOutcome, TransferDriverError> {
+        self.with_driver(|drv| drv.serve_chunk(stream_id, offset, max_len, now_ns))
+    }
+
+    /// Evaluates and propagates [`SweepHold`] updates for outbound `stream_id`
+    /// to both `store` and the hub's [`SweepHoldSink`].
+    pub fn evaluate_sweep_hold(
+        &self,
+        stream_id: u64,
+        store: &mut DiskStore,
+        params: SweepHoldEvalParams<'_>,
+    ) -> Result<SweepHoldDecision, TransferDriverError> {
+        self.with_driver(|drv| drv.evaluate_sweep_hold(stream_id, store, params))
+    }
+
+    /// Finishes outbound `stream_id` and clears its sweep hold.
+    pub fn finish_sender(&self, stream_id: u64, store: &mut DiskStore) -> bool {
+        self.with_driver(|drv| drv.finish_sender(stream_id, store))
+    }
+
+    /// Cancels outbound `stream_id` and clears its sweep hold.
+    pub fn cancel_sender(&self, stream_id: u64, store: &mut DiskStore) -> bool {
+        self.with_driver(|drv| drv.cancel_sender(stream_id, store))
+    }
+
+    /// Begins an incoming checkpoint transfer into `store`'s directory.
+    pub fn begin_receive(
+        &self,
+        store: &DiskStore,
+        announced_total: u64,
+        cfg: ReceiverConfig,
+    ) -> Result<TransferProgress, TransferDriverError> {
+        self.with_driver(|drv| drv.begin_receive(store, announced_total, cfg).cloned())
+    }
+
+    /// Feeds one framed chunk into the active checkpoint receiver.
+    pub fn accept_frame(
+        &self,
+        frame: &TransferChunkFrame,
+        now_ns: Nanos,
+    ) -> Result<ChunkOutcome, TransferDriverError> {
+        self.with_driver(|drv| drv.accept_frame(frame, now_ns))
+    }
+
+    /// Installs the verified staged checkpoint into `store` and refreshes
+    /// `local_store_position` and `log_truncation_floor`.
+    pub fn install_received(
+        &self,
+        store: &mut DiskStore,
+        clock: &dyn Clock,
+        cleanup: InstallCleanup,
+    ) -> Result<InstallOutcome, TransferDriverError> {
+        let outcome = self.with_driver(|drv| drv.install_received(store, clock, cleanup))?;
+        self.sync_store_position(store);
+        Ok(outcome)
+    }
+
+    /// Cancels any active incoming checkpoint transfer.
+    pub fn cancel_receive(&self, store: &mut DiskStore) -> Result<bool, TransferDriverError> {
+        let cancelled = self.with_driver(|drv| drv.cancel_receive(store))?;
+        self.sync_store_position(store);
+        Ok(cancelled)
+    }
+
+    /// Records a locally sealed `(boundary, seal_hash)` into the 64-seal ring.
+    pub fn on_local_seal(
+        &self,
+        boundary: u64,
+        seal_hash: [u8; SEAL_HASH_LEN],
+    ) -> Vec<(u16, Cl5Outcome)> {
+        self.with_driver(|drv| drv.on_local_seal(boundary, seal_hash))
+    }
+
+    /// Point-in-time CL5 64-seal peer history comparison summary.
+    pub fn cl5_status(&self) -> Cl5Status {
+        self.driver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cl5_status()
+    }
+
+    /// Starts [`TransferMode::Now`] pacing on this partition's primary for
+    /// `plan` bound to `view`.
+    pub fn start_now_pacing(
+        &self,
+        plan: PacingPlan,
+        view: u64,
+        start_ns: Nanos,
+        pin_max_ns: Nanos,
+        burst_bytes: u64,
+    ) {
+        self.with_driver(|drv| drv.start_now_pacing(plan, view, start_ns, pin_max_ns, burst_bytes));
+    }
+
+    /// Completes any active [`TransferMode::Now`] pacer cleanly.
+    pub fn finish_pacing(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        self.with_driver(|drv| drv.finish_pacing(now_ns))
+    }
+
+    /// Cumulative commands refused with [`TRANSFER_PACED_DETAIL`].
+    pub fn refused_transfer_paced(&self) -> u64 {
+        self.driver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refused_transfer_paced()
+    }
+
+    /// Most recent terminal [`PacingOutcome`], if a `Now` window has ended.
+    pub fn last_pacing_outcome(&self) -> Option<PacingOutcome> {
+        self.driver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pacing_outcome()
     }
 }
 

@@ -2810,7 +2810,7 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         assert_eq!(h.blobs_wanted, 0);
     }
 
-    // Isolate node 1 so upload on node 0 replicates to node 2 alone (2 of 3).
+    // Isolate backup node 1 so upload on primary node 0 replicates to node 2 alone (2 of 3).
     net.cut(1, true);
     let body1 = Bytes::from(vec![0x5Au8; 18_000]);
     let blob1 = nodes[0]
@@ -2820,25 +2820,38 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         .store_blob(body1.clone())
         .wait_timeout(PATIENCE)
         .unwrap_or_else(|_| panic!("store_blob timed out"))
-        .expect("upload succeeds on 2 of 3 replicas");
+        .expect("upload succeeds on primary with 2 of 3 replicas");
 
     // Node 1 does not hold blob1 locally yet.
     let rep1 = zr_blob::verify_blobs(disks[1].dir("blobs").as_ref(), false).unwrap();
     assert!(rep1.is_clean());
     assert_eq!((rep1.blobs_checked, rep1.staged_checked), (0, 0));
 
-    // Uploading on isolated node 1 (1 of 3) must fail Overloaded on timeout.
-    let iso_err = nodes[1]
+    // Uploading on backup node 1 is refused immediately with NotLeader.
+    let backup_err = nodes[1]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(Bytes::from_static(b"backup-upload"))
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("backup store_blob timed out"))
+        .expect_err("backup upload must not succeed");
+    assert_eq!(backup_err.code, RefusalCode::NotLeader);
+
+    // Isolating the primary (1 of 3 reachable) refuses uploads with Overloaded on timeout.
+    net.cut(2, true);
+    let iso_err = nodes[0]
         .as_ref()
         .unwrap()
         .handle()
         .store_blob(Bytes::from_static(b"isolated-upload"))
         .wait_timeout(PATIENCE)
         .unwrap_or_else(|_| panic!("isolated store_blob timed out"))
-        .expect_err("isolated upload must not succeed");
+        .expect_err("isolated primary upload must not succeed");
     assert_eq!(iso_err.code, RefusalCode::Overloaded);
 
-    // Reconnect node 1 and load blob1 from node 1 over peer links.
+    // Reconnect nodes 1 and 2 and load blob1 from node 1 over peer links.
+    net.cut(2, false);
     net.cut(1, false);
     let loaded = nodes[1]
         .as_ref()
@@ -2867,15 +2880,30 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
 
     // Deliver two facts and confirm LeaderOnly sink delivers from primary only.
     let deadline = Instant::now() + SETTLE;
+    let store_on_primary = |nodes: &[Option<Runtime<zr_testkit::inbox::Inbox>>],
+                            body: Bytes,
+                            deadline: Instant|
+     -> zr_core::BlobRef {
+        while Instant::now() < deadline {
+            for node in nodes.iter().flatten() {
+                match node
+                    .handle()
+                    .store_blob(body.clone())
+                    .wait_timeout(PATIENCE)
+                {
+                    Ok(Ok(blob)) => return blob,
+                    Ok(Err(r))
+                        if matches!(r.code, RefusalCode::NotLeader | RefusalCode::Overloaded) => {}
+                    Ok(Err(r)) => panic!("unexpected store_blob refusal: {r:?}"),
+                    Err(_) => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out uploading blob on primary");
+    };
     let body2 = Bytes::from_static(b"second-replicated-body");
-    let blob2 = nodes[2]
-        .as_ref()
-        .unwrap()
-        .handle()
-        .store_blob(body2)
-        .wait_timeout(PATIENCE)
-        .unwrap_or_else(|_| panic!("store_blob 2 timed out"))
-        .expect("upload 2 succeeds");
+    let blob2 = store_on_primary(&nodes, body2, deadline);
     let (leader1, lsn1) = deliver_inbox_group(&nodes, "alice", 1, blob1, deadline);
     let (leader1_b, lsn2) = deliver_inbox_group(&nodes, "alice", 2, blob2, deadline);
     wait_for(|| lock(&sink_log).position >= lsn2);
@@ -2894,16 +2922,8 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
 
     // Shut down the current primary and confirm the next primary takes over.
     nodes[leader1_b].take().unwrap().shutdown();
-    let survivor = (0..3).find(|&i| nodes[i].is_some()).unwrap();
     let body3 = Bytes::from_static(b"after-failover-body");
-    let blob3 = nodes[survivor]
-        .as_ref()
-        .unwrap()
-        .handle()
-        .store_blob(body3.clone())
-        .wait_timeout(PATIENCE)
-        .unwrap_or_else(|_| panic!("store_blob 3 timed out"))
-        .expect("upload 3 succeeds on remaining 2 of 3");
+    let blob3 = store_on_primary(&nodes, body3.clone(), deadline);
     let (leader2, lsn3) = deliver_inbox_group(&nodes, "bob", 3, blob3, deadline);
     assert_ne!(leader2, leader1_b);
     wait_for(|| lock(&sink_log).position >= lsn3);

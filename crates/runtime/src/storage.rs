@@ -237,6 +237,17 @@ pub trait Storage: Send + 'static {
         Ok(None)
     }
 
+    /// Opens the directory holding a partition's immutable segment archive
+    /// when archiving is configured on [`crate::GroupConfig`].
+    ///
+    /// The default returns `Ok(None)`.
+    fn archive_dir(
+        &mut self,
+        _partition: PartitionId,
+    ) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Has the logs opened from now on write past the page cache, each
     /// write its own sync, where this storage can; otherwise says why not.
     /// The runtime asks it as it starts, before any log is opened, where
@@ -1102,6 +1113,19 @@ impl Storage for DirStorage {
     fn state_device_dir(&mut self) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
         let dir = made_in(&*self.root, "state-device")
             .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+        Ok(Some(dir))
+    }
+
+    fn archive_dir(
+        &mut self,
+        partition: PartitionId,
+    ) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        let io = |e| RuntimeError::Storage(StoreError::Io(e));
+        let dir = self
+            .partition_dir(partition)
+            .and_then(|dir| made_in(&*dir, "replica"))
+            .and_then(|dir| made_in(&*dir, "archive"))
+            .map_err(io)?;
         Ok(Some(dir))
     }
 
