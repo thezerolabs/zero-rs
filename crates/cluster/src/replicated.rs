@@ -326,6 +326,12 @@ impl Log for ReplicatedLog {
             cell.done = Some(Ok(cell.settled));
             return Ok(());
         }
+        if records.framed_len() > self.max_batch {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the batch is larger than the log's batch limit",
+            )));
+        }
         cell.pending.clear();
         for record in records.iter() {
             cell.pending.push(record);

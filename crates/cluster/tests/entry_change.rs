@@ -1256,6 +1256,23 @@ fn test4_all_single_step_refusals_and_idempotency() {
         &mut out,
     )
     .expect("boot shorthand");
+    let mut ops: VecDeque<DiskOp> = out
+        .drain(..)
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    while let Some(_op) = ops.pop_front() {
+        let mut next = Vec::new();
+        rep.disk_done(100 * MS, DiskDone::Done, &mut next);
+        for o in next {
+            if let Output::Disk(op) = o {
+                ops.push_back(op);
+            }
+        }
+    }
+    assert_eq!(rep.role(), Role::Primary);
     assert!(matches!(
         rep.change(100 * MS, MemberChange::Add(member(1, 2)), 0, &mut out),
         Err(ChangeError::InvalidAddress(_))

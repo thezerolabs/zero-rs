@@ -2743,6 +2743,22 @@ impl Replica {
         check_view_only: bool,
         out: &mut Vec<Output>,
     ) {
+        // A higher-epoch notice that re-lists our own node number under a
+        // different stint cannot cross by fetching headers: every member of
+        // that epoch drops our read-only requests as a stint mismatch (R6) and
+        // replies with only the notice. No single-step entry changes a member's
+        // stint, so `epoch + 1` is malformed; `epoch + 2` or higher retires us
+        // straight to that record while keeping our old stint.
+        if self.role_in_record(&rec) == MemberRole::Retired
+            && rec.members.position_of_node(self.cfg.replica).is_some()
+        {
+            if rec.epoch <= self.record.epoch.saturating_add(1) {
+                self.counters.bad_notices += 1;
+            } else {
+                self.retire_to(rec, raw, out);
+            }
+            return;
+        }
         let Some(source) = self.pick_crossing_source(&rec, Some((from, stint)), None) else {
             return;
         };

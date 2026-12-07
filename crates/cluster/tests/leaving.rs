@@ -640,8 +640,16 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
     )
     .unwrap();
     assert_eq!(old_rep.stint(), 0);
-    // An epoch-2 forged frame with old stint 0 hits stint mismatch on primary `p`.
-    // Advance past one heartbeat so notice rate-limiting allows the reply.
+    // Flush any startup disk write on `old_rep` before driving retirement.
+    let mut old_disk: VecDeque<DiskOp> = old_out
+        .drain(..)
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    // An epoch-2 forged PrepareOk with old stint 0 hits stint mismatch on
+    // primary `p` and is silently dropped without a notice (R6).
     net.now += 20 * MS;
     let before_mm = net.r(p).counters().stint_mismatches;
     let pv = net.r(p).view();
@@ -670,18 +678,45 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
         &mut pout,
     );
     assert_eq!(net.r(p).counters().stint_mismatches, before_mm + 1);
-    // Feed the epoch-2 notice back to old_rep and pump its read-only crossing
-    // requests against primary `p` -> verifies epoch 2, retires, and NEVER takes stint 777!
-    let notice = pout
+    assert!(
+        pout.is_empty(),
+        "non-read-only same-epoch wrong-stint frame must be dropped without reply"
+    );
+    // A lower-epoch read-only request from the old disk (epoch 0, stint 0) is
+    // refused for wrong stint (no Headers reply) and receives ONLY the epoch-2
+    // notice (R5 + R6).
+    net.nodes.get_mut(&p).unwrap().replica.receive(
+        net.now,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            victim,
+            0,
+            0,
+            1,
+            Body::HeadersRequest { after: 0 },
+        ),
+        &mut pout,
+    );
+    assert_eq!(net.r(p).counters().stint_mismatches, before_mm + 2);
+    let replies: Vec<Message> = pout
         .into_iter()
-        .find_map(|o| match o {
+        .filter_map(|o| match o {
             Output::Send { to, message } if to == victim => Some(message),
             _ => None,
         })
-        .expect("primary replies with epoch-2 notice");
+        .collect();
+    assert_eq!(
+        replies.len(),
+        1,
+        "wrong-stint read-only request must receive only the notice"
+    );
+    let notice = replies.into_iter().next().unwrap();
+    assert!(matches!(notice.body, Body::Epoch { .. }));
+    // Feed the epoch-2 notice back to old_rep -> retires cleanly while keeping
+    // its old stint 0 (never takes stint 777), even though R6 denies headers!
     let mut to_old: VecDeque<Message> = VecDeque::from([notice]);
     let mut to_primary: VecDeque<Message> = VecDeque::new();
-    let mut old_disk: VecDeque<DiskOp> = VecDeque::new();
     let mut saw_retired = false;
     for _ in 0..200 {
         let mut progressed = false;
