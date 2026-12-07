@@ -1481,6 +1481,9 @@ enum WaitResult {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 struct OutQueue {
     inner: Arc<ClassQueues>,
+    /// Earliest turn each non-protocol class (`0` = control, `1` = bulk) was
+    /// left unserved while non-empty behind higher-priority traffic.
+    starved_since: Mutex<[Option<Instant>; 2]>,
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1491,6 +1494,7 @@ impl OutQueue {
         let counters = Arc::new(AtomicCounters::new());
         OutQueue {
             inner: Arc::new(ClassQueues::new(limits, wake, counters)),
+            starved_since: Mutex::new([None; 2]),
         }
     }
 
@@ -1580,20 +1584,28 @@ impl OutQueue {
     }
 
     /// Pops queued messages up to [`GATHER`] framed bytes honoring class
-    /// priority (`Protocol` > `Control` > `Bulk`), aged per-turn floors
-    /// (`64 KiB` control, `4 MiB` bulk after `50 ms`), and per-partition
-    /// round-robin on bulk.
-    fn pop_gather(&self, mut each: impl FnMut(u16, &Bytes)) -> u64 {
-        let now = Instant::now();
+    /// priority (`Protocol` > `Control` > `Bulk`), starvation-gated per-turn
+    /// floors (`64 KiB` control, `4 MiB` bulk after `50 ms` without service),
+    /// and per-partition round-robin on bulk.
+    fn pop_gather(&self, each: impl FnMut(u16, &Bytes)) -> u64 {
+        self.pop_gather_at(Instant::now(), each)
+    }
+
+    fn pop_gather_at(&self, now: Instant, mut each: impl FnMut(u16, &Bytes)) -> u64 {
         let limits = self.inner.limits();
-        let ctrl_due = self
-            .inner
-            .oldest_age(Lane::Control, now)
-            .is_some_and(|age| age >= limits.floor_wait);
-        let bulk_due = self
-            .inner
-            .oldest_age(Lane::Bulk, now)
-            .is_some_and(|age| age >= limits.floor_wait);
+        let starved = *lock(&self.starved_since);
+        let ctrl_due = starved[0]
+            .is_some_and(|since| now.saturating_duration_since(since) >= limits.floor_wait)
+            && self
+                .inner
+                .oldest_age(Lane::Control, now)
+                .is_some_and(|age| age >= limits.floor_wait);
+        let bulk_due = starved[1]
+            .is_some_and(|since| now.saturating_duration_since(since) >= limits.floor_wait)
+            && self
+                .inner
+                .oldest_age(Lane::Bulk, now)
+                .is_some_and(|age| age >= limits.floor_wait);
         let mut schedule = [(Lane::Protocol, 0usize); 5];
         let mut len = 0usize;
         if ctrl_due {
@@ -1615,6 +1627,7 @@ impl OutQueue {
             len += 1;
         }
         let (mut total_bytes, mut count) = (0usize, 0u64);
+        let (mut popped_ctrl, mut popped_bulk) = (false, false);
         for &(lane, budget) in &schedule[..len] {
             let mut class_bytes = 0usize;
             while (count == 0 || total_bytes < GATHER) && (class_bytes == 0 || class_bytes < budget)
@@ -1622,6 +1635,11 @@ impl OutQueue {
                 let Some(msg) = self.inner.pop(lane) else {
                     break;
                 };
+                match lane {
+                    Lane::Control => popped_ctrl = true,
+                    Lane::Bulk => popped_bulk = true,
+                    Lane::Protocol => {}
+                }
                 let framed = 4usize.saturating_add(msg.bytes.len());
                 each(msg.version, &msg.bytes);
                 total_bytes = total_bytes.saturating_add(framed);
@@ -1631,6 +1649,17 @@ impl OutQueue {
             if count > 0 && total_bytes >= GATHER {
                 break;
             }
+        }
+        let mut starved = lock(&self.starved_since);
+        if popped_ctrl || self.inner.is_empty(Lane::Control) {
+            starved[0] = None;
+        } else {
+            starved[0].get_or_insert(now);
+        }
+        if popped_bulk || self.inner.is_empty(Lane::Bulk) {
+            starved[1] = None;
+        } else {
+            starved[1].get_or_insert(now);
         }
         count
     }
@@ -1732,6 +1761,9 @@ struct QueueBuf {
     control: VecDeque<PortableItem>,
     control_bytes: usize,
     bulk: PortableBulk,
+    /// Earliest turn each non-protocol class (`0` = control, `1` = bulk) was
+    /// left unserved while non-empty behind higher-priority traffic.
+    starved_since: [Option<Instant>; 2],
     closed: bool,
     waiting: bool,
     rung: bool,
@@ -1941,17 +1973,24 @@ impl OutQueue {
         }
     }
 
-    fn pop_gather(&self, mut each: impl FnMut(u16, &Bytes)) -> u64 {
-        let now = Instant::now();
+    fn pop_gather(&self, each: impl FnMut(u16, &Bytes)) -> u64 {
+        self.pop_gather_at(Instant::now(), each)
+    }
+
+    fn pop_gather_at(&self, now: Instant, mut each: impl FnMut(u16, &Bytes)) -> u64 {
         let mut buf = lock(&self.inner);
-        let ctrl_due = buf
-            .control
-            .front()
-            .is_some_and(|m| now.saturating_duration_since(m.enqueued_at) >= CLASS_FLOOR_WAIT);
-        let bulk_due = buf
-            .bulk
-            .oldest()
-            .is_some_and(|t| now.saturating_duration_since(t) >= CLASS_FLOOR_WAIT);
+        let ctrl_due = buf.starved_since[0]
+            .is_some_and(|since| now.saturating_duration_since(since) >= CLASS_FLOOR_WAIT)
+            && buf
+                .control
+                .front()
+                .is_some_and(|m| now.saturating_duration_since(m.enqueued_at) >= CLASS_FLOOR_WAIT);
+        let bulk_due = buf.starved_since[1]
+            .is_some_and(|since| now.saturating_duration_since(since) >= CLASS_FLOOR_WAIT)
+            && buf
+                .bulk
+                .oldest()
+                .is_some_and(|t| now.saturating_duration_since(t) >= CLASS_FLOOR_WAIT);
         let mut schedule = [(CLASS_PROTOCOL, 0usize); 5];
         let mut len = 0usize;
         if ctrl_due {
@@ -1973,6 +2012,7 @@ impl OutQueue {
             len += 1;
         }
         let (mut total_bytes, mut count) = (0usize, 0u64);
+        let (mut popped_ctrl, mut popped_bulk) = (false, false);
         for &(class, budget) in &schedule[..len] {
             let mut class_bytes = 0usize;
             while (count == 0 || total_bytes < GATHER) && (class_bytes == 0 || class_bytes < budget)
@@ -1980,6 +2020,11 @@ impl OutQueue {
                 let Some(item) = buf.pop_class(class) else {
                     break;
                 };
+                match class {
+                    CLASS_CONTROL => popped_ctrl = true,
+                    CLASS_BULK => popped_bulk = true,
+                    _ => {}
+                }
                 let framed = 4usize.saturating_add(item.bytes.len());
                 each(item.version, &item.bytes);
                 total_bytes = total_bytes.saturating_add(framed);
@@ -1989,6 +2034,16 @@ impl OutQueue {
             if count > 0 && total_bytes >= GATHER {
                 break;
             }
+        }
+        if popped_ctrl || buf.control.is_empty() {
+            buf.starved_since[0] = None;
+        } else {
+            buf.starved_since[0].get_or_insert(now);
+        }
+        if popped_bulk || buf.bulk.len == 0 {
+            buf.starved_since[1] = None;
+        } else {
+            buf.starved_since[1].get_or_insert(now);
         }
         for c in 0..NUM_CLASSES {
             self.counts[c].store(buf.class_len(c), Ordering::Release);
@@ -9007,5 +9062,98 @@ mod tests {
             la.stop();
             lb.stop();
         }
+    }
+
+    #[test]
+    fn out_queue_never_starves_protocol_behind_aged_bulk_and_grants_floors_under_protocol_flood() {
+        let tagged = |tag: u8, len: usize| -> Bytes {
+            let mut buf = vec![0u8; len.max(16)];
+            buf[0] = tag;
+            Bytes::from(buf)
+        };
+        let proto_tag = 3u8; // Commit (CLASS_PROTOCOL)
+        let ctrl_tag = 8u8; // Headers (CLASS_CONTROL)
+        let bulk_tag = 13u8; // InstallSnap (CLASS_BULK)
+        assert_eq!(class_index_of_tag(proto_tag), CLASS_PROTOCOL);
+        assert_eq!(class_index_of_tag(ctrl_tag), CLASS_CONTROL);
+        assert_eq!(class_index_of_tag(bulk_tag), CLASS_BULK);
+
+        // 1. Aged 1 MiB bulk backlog (31 frames, all > CLASS_FLOOR_WAIT old)
+        //    must NEVER starve protocol heartbeats, even when every write turn
+        //    advances by more than CLASS_FLOOR_WAIT (simulating a slow link).
+        let queue = OutQueue::new(64);
+        let bulk_1mib = tagged(bulk_tag, 1024 * 1024);
+        for _ in 0..31 {
+            assert!(queue.try_push((AT, bulk_1mib.clone())));
+        }
+        let mut now = Instant::now() + CLASS_FLOOR_WAIT * 2;
+        let proto_hb = tagged(proto_tag, 64);
+        for turn in 0..10 {
+            assert!(queue.try_push((AT, proto_hb.clone())));
+            let mut tags = Vec::new();
+            let popped = queue.pop_gather_at(now, |_, msg| tags.push(msg[0]));
+            assert!(popped >= 2, "turn {turn} popped {popped}");
+            assert_eq!(
+                tags[0], proto_tag,
+                "turn {turn}: aged bulk frame starved protocol heartbeat ({tags:?})"
+            );
+            assert!(
+                tags.contains(&bulk_tag),
+                "turn {turn}: bulk should still make progress behind small heartbeat ({tags:?})"
+            );
+            // Refill the consumed bulk chunk and advance past CLASS_FLOOR_WAIT.
+            assert!(queue.try_push((AT, bulk_1mib.clone())));
+            now += CLASS_FLOOR_WAIT + Duration::from_millis(10);
+        }
+
+        // 2. Under sustained protocol saturation (>= GATHER every turn), control
+        //    and bulk are granted their rescue floors once starved for
+        //    CLASS_FLOOR_WAIT, after which protocol immediately regains priority
+        //    even if further aged control/bulk frames remain queued.
+        let flooded = OutQueue::new(512);
+        let proto_chunk = tagged(proto_tag, 16 * 1024);
+        let ctrl_chunk = tagged(ctrl_tag, CONTROL_FLOOR_BYTES);
+        let bulk_chunk = tagged(bulk_tag, 1024 * 1024);
+        for _ in 0..2 {
+            assert!(flooded.try_push((AT, ctrl_chunk.clone())));
+            assert!(flooded.try_push((AT, bulk_chunk.clone())));
+        }
+        for _ in 0..128 {
+            assert!(flooded.try_push((AT, proto_chunk.clone())));
+        }
+        let t0 = Instant::now();
+
+        // Turn 1 (t0): protocol fills GATHER; control and bulk start aging as starved.
+        let mut turn1 = Vec::new();
+        assert!(flooded.pop_gather_at(t0, |_, m| turn1.push(m[0])) > 0);
+        assert!(turn1.iter().all(|&t| t == proto_tag), "{turn1:?}");
+
+        // Turn 2 (t0 + 25 ms): still under CLASS_FLOOR_WAIT -> protocol keeps priority.
+        let mut turn2 = Vec::new();
+        assert!(flooded.pop_gather_at(t0 + Duration::from_millis(25), |_, m| turn2.push(m[0])) > 0);
+        assert!(turn2.iter().all(|&t| t == proto_tag), "{turn2:?}");
+
+        // Turn 3 (t0 + CLASS_FLOOR_WAIT): both control and bulk floors are granted.
+        let mut turn3 = Vec::new();
+        assert!(flooded.pop_gather_at(t0 + CLASS_FLOOR_WAIT, |_, m| turn3.push(m[0])) >= 2);
+        assert_eq!(
+            turn3[0], ctrl_tag,
+            "expected control floor first: {turn3:?}"
+        );
+        assert!(
+            turn3.contains(&bulk_tag),
+            "expected bulk floor in same rescue turn: {turn3:?}"
+        );
+
+        // Turn 4 (t0 + CLASS_FLOOR_WAIT + 1 ms): second control and bulk frames
+        // are still >= CLASS_FLOOR_WAIT old, yet cooldown was reset on Turn 3 so
+        // protocol immediately regains priority.
+        let mut turn4 = Vec::new();
+        assert!(
+            flooded.pop_gather_at(t0 + CLASS_FLOOR_WAIT + Duration::from_millis(1), |_, m| {
+                turn4.push(m[0])
+            }) > 0
+        );
+        assert!(turn4.iter().all(|&t| t == proto_tag), "{turn4:?}");
     }
 }

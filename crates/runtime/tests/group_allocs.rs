@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, GroupStats, Handle, LinkConfig, Outcome, RdmaConfig, RdmaMode,
-    ReplicaConfig, Runtime, RuntimeConfig, TcpLinks,
+    Call, DirStorage, FollowerKind, GroupConfig, GroupStats, Handle, LinkConfig, Outcome,
+    RdmaConfig, RdmaMode, ReplicaConfig, Runtime, RuntimeConfig, TcpLinks,
 };
 use zr_base::alloc::Counting;
 use zr_cluster::{
@@ -778,6 +778,40 @@ fn group_stats_of(runtime: &Runtime<Ledger>) -> GroupStats {
         .expect("group stats")
 }
 
+/// Waits until every node's snapshot follower has caught up to its committed
+/// log (`records == 0`) and, when `min_snapshot` is set, has saved and noted
+/// a durable snapshot at or past `min_snapshot` so asynchronous snapshot and
+/// log-release work settles before starting the next allocation window.
+fn wait_followers_settled(runtimes: &[Runtime<Ledger>], min_snapshot: Option<Lsn>) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let settled = runtimes.iter().all(|rt| {
+            let caught_up = rt.handle().stats_snapshot(0).is_some_and(|stats| {
+                stats
+                    .followers
+                    .iter()
+                    .any(|f| f.kind == FollowerKind::Snapshot && f.records == 0)
+            });
+            let snap_ok = match min_snapshot {
+                None => true,
+                Some(target) => rt
+                    .group_time_note(0)
+                    .and_then(|note| note.noted)
+                    .is_some_and(|(lsn, _)| lsn >= target),
+            };
+            caught_up && snap_ok
+        });
+        if settled {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for all 3 nodes' snapshot followers to settle (min_snapshot={min_snapshot:?})"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     let keys: Vec<String> = (0..KEYS).map(|i| format!("k{i}")).collect();
@@ -889,8 +923,9 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
 
     // Warm up links, segment stores, standby followers, and handle call slots.
     run_pipelined(&primary_handle, &keys, &mut waiting, RT_WARMUP);
+    wait_followers_settled(&runtimes, None);
 
-    // Short-log steady-state window (~1,000 -> ~3,000 committed commands).
+    // Short-log steady-state window (~1,001 -> ~3,001 committed commands).
     let stats_before_short = group_stats_of(&runtimes[primary_idx]);
     let live_before_short = ALLOCATOR.bytes();
     ALLOCATOR.start();
@@ -899,11 +934,13 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     let live_after_short = ALLOCATOR.bytes();
     let short_delta = group_stats_of(&runtimes[primary_idx]).since(&stats_before_short);
 
-    // Advance by 16,000 commands (crossing multiple snapshots, log releases,
-    // and segment rolls -> ~19,000 committed commands).
+    // Advance by 14,000 commands (crossing snapshots and log releases at
+    // 4k, 8k, 12k, 16k -> ~17,001 committed commands) and wait for all 3 nodes'
+    // asynchronous snapshot/release work to settle before measuring.
     run_pipelined(&primary_handle, &keys, &mut waiting, RT_ADVANCE);
+    wait_followers_settled(&runtimes, Some(Lsn(16_000)));
 
-    // Long-log steady-state window (~19,000 -> ~21,000 committed commands).
+    // Long-log steady-state window (~17,001 -> ~19,001 committed commands).
     let stats_before_long = group_stats_of(&runtimes[primary_idx]);
     let live_before_long = ALLOCATOR.bytes();
     ALLOCATOR.start();

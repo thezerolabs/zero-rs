@@ -288,6 +288,51 @@ impl Inbound for NoopInbound {
     fn deliver(&self, _version: u16, _message: Bytes) {}
 }
 
+/// RAII guard that stops a [`TcpLinks`] instance on drop even when a test
+/// assertion unwinds.
+struct StopLinksGuard(Arc<TcpLinks>);
+
+impl Drop for StopLinksGuard {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// RAII guard that releases a [`DialGate`] on drop so a panicking test never
+/// leaves a sender thread parked inside [`BarrierSecurity::dial`].
+struct ReleaseGateGuard(Arc<DialGate>);
+
+impl Drop for ReleaseGateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// RAII guard that signals and joins the bulk flooder thread on normal
+/// completion or assertion panic.
+struct FlooderGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FlooderGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("bulk flooder exits cleanly");
+        }
+    }
+}
+
+impl Drop for FlooderGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn tcp_config(queue: usize, direct_send: bool) -> LinkConfig {
     LinkConfig {
         queue,
@@ -316,31 +361,41 @@ fn peer_queues_enforce_byte_and_message_bounds_and_deliver_protocol_ahead_of_bul
     let gate = Arc::new(DialGate::default());
     let cfg = tcp_config(PROTO_CAP, false);
 
-    let la = TcpLinks::new(0, l0, peers.clone(), cfg)
-        .unwrap()
-        .secured(Arc::new(BarrierSecurity {
-            accept_peer: 1,
-            gate: Some(gate.clone()),
-        }));
-    let lb = TcpLinks::new(1, l1, peers, cfg)
-        .unwrap()
-        .secured(Arc::new(BarrierSecurity {
+    let la = Arc::new(
+        TcpLinks::new(0, l0, peers.clone(), cfg)
+            .unwrap()
+            .secured(Arc::new(BarrierSecurity {
+                accept_peer: 1,
+                gate: Some(gate.clone()),
+            })),
+    );
+    let lb = Arc::new(TcpLinks::new(1, l1, peers, cfg).unwrap().secured(Arc::new(
+        BarrierSecurity {
             accept_peer: 0,
             gate: None,
-        }));
+        },
+    )));
+    // Drop order is reverse of declaration: release gate first, then stop lb, then stop la.
+    let _stop_la = StopLinksGuard(la.clone());
+    let _stop_lb = StopLinksGuard(lb.clone());
+    let _release_gate = ReleaseGateGuard(gate.clone());
 
     let collector = OrderCollector::new(PROTO_CAP);
     la.start(Arc::new(NoopInbound)).unwrap();
     lb.start(collector.clone()).unwrap();
 
-    // Pre-build frames before tripping the dial barrier so the 2 s setup
-    // deadline is barely touched while saturating all three traffic classes.
+    // Pre-build all bulk, control, and protocol frames before tripping the dial
+    // barrier so the 2 s setup deadline is barely touched while saturating all
+    // three traffic classes.
     let bulk_frame = bulk_snapshot_frame(0, 0, 0, SNAP_CHUNK_BYTES);
     let ctrl_frame = control_headers_frame(0, 7_000);
+    let proto_frames: Vec<Bytes> = (1..=(PROTO_CAP as u64 + 5))
+        .map(|round| heartbeat_frame(0, round))
+        .collect();
 
     // Send 1 protocol heartbeat to wake node 0's sender thread into the dial
     // barrier; the sender thread does not pop from OutQueue until dial returns.
-    assert!(la.send(1, AT, heartbeat_frame(0, 1)));
+    assert!(la.send(1, AT, proto_frames[0].clone()));
     gate.wait_entered();
 
     // 1. Saturate CLASS_BULK with 1 MiB snapshot chunks -> capped strictly at BULK_MAX_BYTES (32 MiB).
@@ -398,30 +453,31 @@ fn peer_queues_enforce_byte_and_message_bounds_and_deliver_protocol_ahead_of_bul
 
     // 3. Even while bulk (32 MiB) and control (8 MiB) are 100% full, protocol
     //    accepts all remaining slots up to `cfg.queue` and rejects past it.
-    for round in 2..=(PROTO_CAP as u64) {
+    for (idx, frame) in proto_frames[1..PROTO_CAP].iter().enumerate() {
+        let round = idx + 2;
         assert!(
-            la.send(1, AT, heartbeat_frame(0, round)),
+            la.send(1, AT, frame.clone()),
             "protocol frame {round} must not be blocked by full bulk/control queues"
         );
     }
     let dropped_before_proto_overflow = la.stats().dropped;
-    for round in 1..=5u64 {
+    for frame in &proto_frames[PROTO_CAP..] {
         assert!(
-            !la.send(1, AT, heartbeat_frame(0, PROTO_CAP as u64 + round)),
+            !la.send(1, AT, frame.clone()),
             "full protocol queue must reject past cfg.queue"
         );
     }
     assert_eq!(la.stats().dropped, dropped_before_proto_overflow + 5);
+
+    // 4. Release the dial barrier first so no I/O happens while held, then
+    //    verify protocol heartbeats overtake the 31+ MiB bulk backlog.
+    gate.release();
 
     println!(
         "bulk_heartbeat [bounds] bulk={accepted_bulk} frames ({accepted_bulk_bytes}/{BULK_MAX_BYTES} B) \
          control={accepted_ctrl} frames ({accepted_ctrl_bytes}/{CONTROL_MAX_BYTES} B) \
          protocol={PROTO_CAP}/{PROTO_CAP} frames"
     );
-
-    // 4. Release the dial barrier and verify protocol heartbeats overtake the
-    //    31+ MiB bulk backlog already queued ahead of them.
-    gate.release();
 
     wait_for("all protocol heartbeats delivered", || {
         collector.protocol.load(Ordering::Acquire) == PROTO_CAP
@@ -443,9 +499,6 @@ fn peer_queues_enforce_byte_and_message_bounds_and_deliver_protocol_ahead_of_bul
         collector.control.load(Ordering::Acquire) == accepted_ctrl
             && collector.bulk.load(Ordering::Acquire) == accepted_bulk
     });
-
-    la.stop();
-    lb.stop();
 }
 
 #[test]
@@ -454,26 +507,33 @@ fn bulk_and_control_message_caps_also_bound_small_frames() {
     let gate = Arc::new(DialGate::default());
     let cfg = tcp_config(4_096, false);
 
-    let la = TcpLinks::new(0, l0, peers.clone(), cfg)
-        .unwrap()
-        .secured(Arc::new(BarrierSecurity {
-            accept_peer: 1,
-            gate: Some(gate.clone()),
-        }));
-    let lb = TcpLinks::new(1, l1, peers, cfg)
-        .unwrap()
-        .secured(Arc::new(BarrierSecurity {
+    let la = Arc::new(
+        TcpLinks::new(0, l0, peers.clone(), cfg)
+            .unwrap()
+            .secured(Arc::new(BarrierSecurity {
+                accept_peer: 1,
+                gate: Some(gate.clone()),
+            })),
+    );
+    let lb = Arc::new(TcpLinks::new(1, l1, peers, cfg).unwrap().secured(Arc::new(
+        BarrierSecurity {
             accept_peer: 0,
             gate: None,
-        }));
+        },
+    )));
+    let _stop_la = StopLinksGuard(la.clone());
+    let _stop_lb = StopLinksGuard(lb.clone());
+    let _release_gate = ReleaseGateGuard(gate.clone());
 
     la.start(Arc::new(NoopInbound)).unwrap();
     lb.start(Arc::new(NoopInbound)).unwrap();
 
     let small_bulk = bulk_snapshot_frame(0, 0, 0, 64);
     let small_ctrl = small_control_frame(0, 0);
+    let proto1 = heartbeat_frame(0, 1);
+    let proto2 = heartbeat_frame(0, 2);
 
-    assert!(la.send(1, AT, heartbeat_frame(0, 1)));
+    assert!(la.send(1, AT, proto1));
     gate.wait_entered();
 
     let mut bulk_ok = 0usize;
@@ -491,11 +551,9 @@ fn bulk_and_control_message_caps_also_bound_small_frames() {
     assert_eq!(ctrl_ok, MAX_NON_PROTOCOL_MSGS);
 
     // Protocol remains open independently of both non-protocol message caps.
-    assert!(la.send(1, AT, heartbeat_frame(0, 2)));
+    assert!(la.send(1, AT, proto2));
 
     gate.release();
-    la.stop();
-    lb.stop();
 }
 
 // ---- Live loopback full-rate snapshot flood + heartbeat p99 latency probe
@@ -580,6 +638,8 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
     let cfg = tcp_config(4_096, direct_send);
     let la = Arc::new(TcpLinks::new(0, l0, peers.clone(), cfg).unwrap());
     let lb = Arc::new(TcpLinks::new(1, l1, peers, cfg).unwrap());
+    let _stop_la = StopLinksGuard(la.clone());
+    let _stop_lb = StopLinksGuard(lb.clone());
 
     let inbound = LatencyInbound::new(HEARTBEATS);
     la.start(Arc::new(NoopInbound)).unwrap();
@@ -611,19 +671,22 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
     let flood_links = la.clone();
     let flood_stop = stop_flood.clone();
     let flood_rej = flood_rejected.clone();
-    let flooder = std::thread::spawn(move || {
-        let mut idx = 0usize;
-        while !flood_stop.load(Ordering::Relaxed) {
-            let frame = chunks[idx & 3].clone();
-            idx = idx.wrapping_add(1);
-            if !flood_links.send(1, AT, frame) {
-                flood_rej.fetch_add(1, Ordering::Relaxed);
-                // Bulk queue is already at its 32 MiB brim; yield briefly so we
-                // stay saturated without starving the sender or heartbeat thread.
-                std::thread::yield_now();
+    let mut flooder = FlooderGuard {
+        stop: stop_flood,
+        handle: Some(std::thread::spawn(move || {
+            let mut idx = 0usize;
+            while !flood_stop.load(Ordering::Relaxed) {
+                let frame = chunks[idx & 3].clone();
+                idx = idx.wrapping_add(1);
+                if !flood_links.send(1, AT, frame) {
+                    flood_rej.fetch_add(1, Ordering::Relaxed);
+                    // Bulk queue is already at its 32 MiB brim; yield briefly so we
+                    // stay saturated without starving the sender or heartbeat thread.
+                    std::thread::yield_now();
+                }
             }
-        }
-    });
+        })),
+    };
 
     // Wait until full-rate bulk frames are actively flowing across TCP.
     wait_for("bulk saturation to begin", || {
@@ -660,8 +723,7 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
         .load(Ordering::Relaxed)
         .saturating_sub(bulk_bytes_start);
 
-    stop_flood.store(true, Ordering::Relaxed);
-    flooder.join().expect("bulk flooder exits cleanly");
+    flooder.stop_and_join();
 
     let mut samples = inbound.latencies_ns.lock().unwrap().clone();
     assert_eq!(samples.len(), HEARTBEATS);
@@ -699,9 +761,6 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
         "heartbeat p99 latency {p99:?} exceeded bound {HEARTBEAT_P99_BOUND:?} behind full-rate \
          snapshot transfer (direct_send={direct_send}, p50={p50:?}, p95={p95:?}, max={max:?})"
     );
-
-    la.stop();
-    lb.stop();
 }
 
 #[test]
