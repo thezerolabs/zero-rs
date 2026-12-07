@@ -270,6 +270,8 @@ const CALLS: &[(&str, &str)] = &[
     ("incarnation", "reads"),
     ("query_with_incarnation", "refused"),
     ("subscribe_after_with_incarnation", "refused"),
+    ("subscribe_as", "refused"),
+    ("subscribe_as_with", "refused"),
     ("wait_durable", "refused"),
     ("boundaries", "refused"),
 ];
@@ -302,9 +304,11 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     );
     e.wait_durable(22, 0, Lsn::ZERO);
     e.boundaries(23, None);
+    e.subscribe_as(24, b"caller", b"a", None);
+    e.subscribe_as_with(25, b"caller", b"a", None, None, Promise::Replicated);
     assert!(!e.tick());
     let out = drain(e);
-    for token in 10..=23 {
+    for token in 10..=25 {
         let given = answers(&out, token);
         assert_eq!(given.len(), 1, "request {token}: {out:?}");
         let refusal = given[0]

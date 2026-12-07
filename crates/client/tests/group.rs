@@ -11,12 +11,13 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{
-    FrameLimits, GroupClient, IdemKey, Kind, Lsn, MAX_HOPS, Message, Outbound, Position, Refusal,
-    RefusalCode, RefusalRoute, Reply,
+    DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES, DEFAULT_EXCEPTION_CACHE_TTL, FrameLimits, GroupClient,
+    IdemKey, Kind, Lsn, MAX_HOPS, Message, Outbound, PartitionRule, Position, Refusal, RefusalCode,
+    RefusalRoute, Reply,
 };
 use zr_wire::PREFACE;
 use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
@@ -276,6 +277,18 @@ impl ScriptNode {
     fn start(
         capabilities: u32,
         hint_only_not_leader: bool,
+        answer: impl FnMut(&Message) -> Reply + Send + 'static,
+    ) -> ScriptNode {
+        let server = ServerHello {
+            capabilities,
+            ..ServerHello::new()
+        };
+        ScriptNode::start_with_hello(server, hint_only_not_leader, answer)
+    }
+
+    fn start_with_hello(
+        server: ServerHello,
+        hint_only_not_leader: bool,
         mut answer: impl FnMut(&Message) -> Reply + Send + 'static,
     ) -> ScriptNode {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local port");
@@ -316,10 +329,6 @@ impl ScriptNode {
                 assert_ne!(client_hello.capabilities & frame::CAP_NOT_LEADER, 0);
                 assert_ne!(client_hello.capabilities & frame::CAP_MOVED, 0);
                 let mut out = Vec::new();
-                let server = ServerHello {
-                    capabilities,
-                    ..ServerHello::new()
-                };
                 frame::put_server_hello(&mut out, &server).unwrap();
                 conn.write(&out);
 
@@ -726,4 +735,352 @@ fn failed_target_prunes_stale_partition_hint_for_future_moved_redirects() {
     drop(client);
     assert_eq!(n0.done().len(), 1);
     assert_eq!(n1.done().len(), 1);
+}
+
+#[test]
+fn exception_cache_avoids_extra_hop_for_queries_commands_and_subscribes() {
+    // n0 owns partition 1 ("home"), redirects "hot" -> Moved(7).
+    // n1 owns partition 7 ("hot"), redirects "home" -> NotLeader(0, 1).
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |m| {
+        if m.key.as_ref() == b"hot" {
+            Reply::Refused(Refusal::moved(Some(7), "moved"))
+        } else {
+            answer_at(1, 1, m)
+        }
+    });
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| {
+        if m.key.as_ref() == b"hot" {
+            match m.kind {
+                Kind::Subscribe => Reply::Subscribed {
+                    mark: Position {
+                        partition: 7,
+                        lsn: Lsn(5),
+                    }
+                    .into(),
+                },
+                _ => answer_at(7, 5, m),
+            }
+        } else {
+            Reply::Refused(Refusal::not_leader(Some(0), "not leader").with_partition(1))
+        }
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert_eq!(
+        client.exception_cache_max_entries(),
+        DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES
+    );
+    assert_eq!(client.exception_cache_ttl(), DEFAULT_EXCEPTION_CACHE_TTL);
+
+    // First call to "hot" hits n0 -> Moved(7) -> n1 (1 hop), populating cache.
+    assert!(matches!(
+        client.command("put", "hot", "v").unwrap(),
+        Reply::Accepted {
+            position: Position { partition: 7, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.hops(), 1);
+    assert_eq!(client.cached_exception(b"hot"), Some(7));
+
+    // Call normal key "home": moves default `client.node()` back to 0 without caching "home".
+    assert!(matches!(
+        client.query("get", "home", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 1, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.node(), 0);
+    assert_eq!(client.hops(), 2);
+    assert_eq!(client.cached_exception(b"home"), None);
+
+    // Now calling "hot" (query + subscribe) skips n0 and goes straight to n1 with 0 hops.
+    assert!(matches!(
+        client.query("get", "hot", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 7, .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        client.call(Message::subscribe(0, "hot")).unwrap(),
+        Reply::Subscribed { .. }
+    ));
+    assert_eq!(client.hops(), 2);
+    // Unrelated "home" still goes straight to n0 with 0 hops.
+    assert!(matches!(
+        client.query("get", "home", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 1, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.hops(), 2);
+
+    drop(client);
+    // n0 saw: initial "hot" (Moved), first "home", second "home" = 3 messages.
+    assert_eq!(n0.done().len(), 3);
+    // n1 saw: initial "hot", first "home" (NotLeader), cached query "hot", cached subscribe "hot" = 4.
+    assert_eq!(n1.done().len(), 4);
+}
+
+#[test]
+fn exception_cache_updates_on_stale_moved_and_invalidates_on_nameless_moved() {
+    let moved_again = Arc::new(AtomicBool::new(false));
+    let n1_moved = Arc::clone(&moved_again);
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |m| {
+        if m.key.as_ref() == b"scope" {
+            Reply::Refused(Refusal::moved(Some(1), "moved to 1"))
+        } else {
+            answer_at(0, 1, m)
+        }
+    });
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, move |m| {
+        if m.key.as_ref() == b"scope" {
+            if n1_moved.load(Ordering::Acquire) {
+                Reply::Refused(Refusal::moved(Some(2), "moved to 2"))
+            } else {
+                answer_at(1, 2, m)
+            }
+        } else {
+            Reply::Refused(Refusal::not_leader(Some(0), "back to 0").with_partition(0))
+        }
+    });
+    let drop_hint = Arc::new(AtomicBool::new(false));
+    let n2_drop = Arc::clone(&drop_hint);
+    let n2 = ScriptNode::start(frame::CAPABILITIES, false, move |m| {
+        if m.key.as_ref() == b"scope" {
+            if n2_drop.load(Ordering::Acquire) {
+                Reply::Refused(Refusal::moved(None, "moved somewhere"))
+            } else {
+                answer_at(2, 3, m)
+            }
+        } else {
+            Reply::Refused(Refusal::not_leader(Some(0), "back to 0").with_partition(0))
+        }
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr, n2.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+
+    // Learn scope -> partition 1 on n1.
+    assert!(matches!(
+        client.query("get", "scope", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 1, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.cached_exception(b"scope"), Some(1));
+    assert_eq!(client.hops(), 1);
+
+    // Move scope from partition 1 (n1) -> partition 2 (n2); stale cache gets corrected.
+    moved_again.store(true, Ordering::Release);
+    assert!(matches!(
+        client.query("get", "scope", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 2, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.cached_exception(b"scope"), Some(2));
+    assert_eq!(client.hops(), 2);
+
+    // Move default node back to 0, then verify scope hits n2 directly with 0 hops.
+    assert!(matches!(
+        client.query("get", "other", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 0, .. },
+            ..
+        }
+    ));
+    let hops_before = client.hops();
+    assert!(matches!(
+        client.query("get", "scope", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 2, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.hops(), hops_before);
+
+    // Moved(None) invalidates the cached entry (non-repeatable message returns immediately).
+    drop_hint.store(true, Ordering::Release);
+    let reply = client
+        .call(Message::command(0, "put", "scope", "no-idem"))
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Refused(Refusal {
+            code: RefusalCode::Moved,
+            partition: None,
+            ..
+        })
+    ));
+    assert_eq!(client.cached_exception(b"scope"), None);
+}
+
+#[test]
+fn exception_cache_prefix_rule_and_partition_bound_from_server_hello() {
+    let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+    let make_hello = || ServerHello {
+        capabilities: frame::CAPABILITIES,
+        partitions: Some(8),
+        partition_rule: Some(rule),
+        ..ServerHello::new()
+    };
+    let n0 = ScriptNode::start_with_hello(make_hello(), false, |m| {
+        if m.key.starts_with(b"acme\x1Froom1") {
+            Reply::Refused(Refusal::moved(Some(5), "moved"))
+        } else if m.key.starts_with(b"acme\x1Foob") {
+            // Out-of-range partition (>= 8): must not be cached.
+            Reply::Refused(Refusal::moved(Some(99), "out of range"))
+        } else {
+            answer_at(0, 1, m)
+        }
+    });
+    let n1 = ScriptNode::start_with_hello(make_hello(), false, |m| {
+        if m.key.starts_with(b"acme\x1Froom1") {
+            answer_at(5, 10, m)
+        } else if m.key.starts_with(b"acme\x1Foob") {
+            answer_at(3, 1, m)
+        } else {
+            Reply::Refused(Refusal::not_leader(Some(0), "home").with_partition(0))
+        }
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+
+    // Learn exception for placement prefix "acme\x1Froom1" via sub-key "msgs".
+    assert!(matches!(
+        client.query("get", "acme\x1Froom1\x1Fmsgs", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 5, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.partition_rule(), rule);
+    assert_eq!(client.cached_exception(b"acme\x1Froom1"), Some(5));
+
+    // Switch default node back to n0.
+    assert!(matches!(
+        client.query("get", "acme\x1Fhome\x1Fmsgs", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 0, .. },
+            ..
+        }
+    ));
+    let hops_before = client.hops();
+
+    // Different sub-key sharing placement prefix "acme\x1Froom1" hits n1 with 0 hops.
+    assert!(matches!(
+        client
+            .query("get", "acme\x1Froom1\x1Fpresence", "")
+            .unwrap(),
+        Reply::Answer {
+            position: Position { partition: 5, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.hops(), hops_before);
+
+    // Out-of-range Moved(99) is ignored by the exception cache.
+    assert!(matches!(
+        client.query("get", "acme\x1Foob\x1Fmsgs", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 3, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.cached_exception(b"acme\x1Foob"), None);
+}
+
+#[test]
+fn exception_cache_ttl_expiry_cap_disabled_and_loop_cutoff() {
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |m| {
+        if m.key.starts_with(b"mv-") {
+            Reply::Refused(Refusal::moved(Some(2), "moved"))
+        } else {
+            answer_at(0, 1, m)
+        }
+    });
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| {
+        if m.key.starts_with(b"mv-") {
+            answer_at(2, 1, m)
+        } else {
+            Reply::Refused(Refusal::not_leader(Some(0), "home").with_partition(0))
+        }
+    });
+
+    // TTL expiry via injectable `call_at`.
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_exception_cache_ttl(Duration::from_secs(30));
+    let t0 = Instant::now();
+    client
+        .call_at(Message::query(0, "get", "mv-a", ""), t0)
+        .unwrap();
+    client
+        .call_at(Message::query(0, "get", "home", ""), t0)
+        .unwrap();
+    let hops_cached = client.hops();
+    // Before TTL: 0 extra hops (and reply refreshes confirmation timestamp to t0 + 10s).
+    client
+        .call_at(
+            Message::query(0, "get", "mv-a", ""),
+            t0 + Duration::from_secs(10),
+        )
+        .unwrap();
+    assert_eq!(client.hops(), hops_cached);
+    // Past TTL from last confirmation (t0 + 10s + 30s = t0 + 40s): triggers 1 hop again.
+    client
+        .call_at(
+            Message::query(0, "get", "mv-a", ""),
+            t0 + Duration::from_secs(41),
+        )
+        .unwrap();
+    assert_eq!(client.hops(), hops_cached + 1);
+
+    // Bounded max_entries enforcement over wire.
+    client.clear_exception_cache();
+    client.set_exception_cache_max_entries(2);
+    for k in ["mv-1", "mv-2", "mv-3", "mv-4"] {
+        client.set_node(0);
+        client.query("get", k, "").unwrap();
+        assert!(client.exception_cache_len() <= 2);
+    }
+    assert_eq!(client.exception_cache_len(), 2);
+
+    // max_entries == 0 disables caching completely.
+    client.set_exception_cache_max_entries(0);
+    assert_eq!(client.exception_cache_len(), 0);
+    client.set_node(0);
+    client.query("get", "mv-1", "").unwrap();
+    assert_eq!(client.exception_cache_len(), 0);
+    assert_eq!(client.cached_exception(b"mv-1"), None);
+
+    // Loop combining Moved and NotLeader cuts off at unified MAX_HOPS = 3.
+    let l0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(1), "go 1"))
+    });
+    let l1 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::not_leader(Some(2), "go 2").with_partition(1))
+    });
+    let l2 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(0), "back to 0"))
+    });
+    let mut looper = GroupClient::new(vec![l0.addr, l1.addr, l2.addr]);
+    looper.set_read_timeout(Some(PATIENCE)).unwrap();
+    let res = looper.query("get", "loop-key", "").unwrap();
+    assert!(matches!(
+        res,
+        Reply::Refused(Refusal {
+            code: RefusalCode::Moved | RefusalCode::NotLeader,
+            ..
+        })
+    ));
+    assert_eq!(looper.hops(), u64::from(MAX_HOPS));
 }
