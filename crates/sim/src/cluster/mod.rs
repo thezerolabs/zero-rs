@@ -46,8 +46,8 @@ use zr_cluster::{
     Config, Counters, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DecodeError, DiskDone, DiskOp,
     EncodeError, GroupArea, GroupRecord, IncarnationCause, JoinDecision, JoinError, Member,
     MemberAddress, MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryStats,
-    Message, NO_NODE, OnLoss, Output, Replica, Role, Versions, check_join, draw_stint,
-    parse_incarnation_batch_body, retired_blob_notice, retired_notice,
+    Message, NO_NODE, OnLoss, Output, Replica, Role, TransferError, TransferStatus, Versions,
+    check_join, draw_stint, parse_incarnation_batch_body, retired_blob_notice, retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
@@ -4330,6 +4330,11 @@ impl ClusterWorld {
                 || r.member_role() != MemberRole::Member
                 || r.is_crossing()
                 || expected_epoch.is_some_and(|ep| r.epoch() != ep)
+                || node.keeper.as_ref().is_some_and(|k| k.state().0 < r.base())
+                || self
+                    .served
+                    .as_ref()
+                    .is_some_and(|s| !s.standby_ready(i, r.base()))
             {
                 return false;
             }
@@ -5799,6 +5804,59 @@ impl ClusterWorld {
         }
         self.handle(slot, self.now);
         res
+    }
+
+    /// Initiates a graceful leadership transfer from the current active
+    /// primary to `target_node` via [`Replica::transfer_leadership`].
+    pub fn transfer_leadership(
+        &mut self,
+        target_node: u16,
+    ) -> Result<TransferStatus, TransferError> {
+        let Some(slot) = self.primary() else {
+            return Err(TransferError::NotPrimary);
+        };
+        let from_node = self.nodes[slot].node_id;
+        self.transfer_leadership_from(from_node, target_node)
+    }
+
+    /// Initiates a graceful leadership transfer by calling
+    /// [`Replica::transfer_leadership`] on `from_node` targeting `target_node`.
+    pub fn transfer_leadership_from(
+        &mut self,
+        from_node: u16,
+        target_node: u16,
+    ) -> Result<TransferStatus, TransferError> {
+        let Some(&slot) = self.slot_of.get(&from_node) else {
+            return Err(TransferError::NotPrimary);
+        };
+        let local_now = self.local(slot, self.now);
+        let res = match self.nodes[slot].replica.as_mut() {
+            Some(r) => {
+                r.set_wall(local_now / MS);
+                r.transfer_leadership(target_node, local_now, &mut self.out)
+            }
+            None => Err(TransferError::NotPrimary),
+        };
+        if let Ok(TransferStatus::Started { target, view }) = res {
+            self.note(|| {
+                format!(
+                    "node {from_node}: leadership transfer started toward node {target} (view {view})"
+                )
+            });
+        }
+        self.handle(slot, self.now);
+        res
+    }
+
+    /// Cancels any active leadership transfer drain on the current primary.
+    pub fn cancel_transfer(&mut self) -> bool {
+        let Some(slot) = self.primary() else {
+            return false;
+        };
+        self.nodes[slot]
+            .replica
+            .as_mut()
+            .is_some_and(Replica::cancel_transfer)
     }
 
     /// Drops `node`'s partition directory and returns the slot to `Empty`,

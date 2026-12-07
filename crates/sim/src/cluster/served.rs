@@ -923,6 +923,13 @@ impl Served {
         }
     }
 
+    /// Whether replica `i`'s standby is absent or has already reached `base`.
+    pub(crate) fn standby_ready(&self, i: usize, base: Lsn) -> bool {
+        self.hosts[i]
+            .as_ref()
+            .is_none_or(|h| h.standby.core().applied() >= base)
+    }
+
     /// Has replica `i`'s log released behind its standby's snapshots, at
     /// the replica's time `now`: the replica learns of the standby's newest
     /// snapshot, which it can send a peer, and releases what the standby's
@@ -937,6 +944,9 @@ impl Served {
         let Some(host) = self.hosts[i].as_mut() else {
             return;
         };
+        if host.standby.core().applied() < replica.base() {
+            return;
+        }
         replica.snapshot_saved(host.standby.newest());
         let wanted = host.member.point().release_wanted();
         replica.release(now, Lsn(wanted.0.saturating_sub(1)), out);
@@ -1045,70 +1055,94 @@ impl Served {
         let Some(host) = self.hosts[i].as_mut() else {
             return written;
         };
+        let mut wait_snapshot = false;
         if host.standby.core().applied() < replica.base() {
-            // A snapshot from a peer was installed, and the log now starts
-            // past the standby: it starts again from the newest snapshot.
-            let (open, point) = (host.open.clone(), host.member.point().clone());
-            match self.standby(i, &open, &point) {
-                Ok(standby) if standby.core().applied() >= replica.base() => {
-                    let at = standby.core().applied();
-                    replica.note_time(at, standby.core().at(), standby.core().incarnations());
-                    if let Some(host) = self.hosts[i].as_mut() {
-                        host.standby = standby;
+            // A snapshot from a peer was installed, or local snapshots were
+            // damaged behind `replica.base()` (D376). Re-open local snapshots
+            // unless a peer repair is already in flight; if still behind, ask a
+            // peer for a replacement snapshot.
+            if !replica.needs_snapshot() {
+                let (open, point) = (host.open.clone(), host.member.point().clone());
+                match self.standby(i, &open, &point) {
+                    Ok(standby) if standby.core().applied() >= replica.base() => {
+                        let at = standby.core().applied();
+                        replica.note_time(at, standby.core().at(), standby.core().incarnations());
+                        if let Some(host) = self.hosts[i].as_mut() {
+                            host.standby = standby;
+                        }
+                        self.counts.restored += 1;
+                        self.notes
+                            .push(format!("replica {i}: its standby starts again at {at}"));
                     }
-                    self.counts.restored += 1;
-                    self.notes
-                        .push(format!("replica {i}: its standby starts again at {at}"));
-                }
-                Ok(standby) => protocol.broke(
-                    ClusterRule::Engine(Rule::Fallback),
-                    format!(
-                        "replica {i}'s log starts after {}, and its newest snapshot is at {}",
-                        replica.base(),
-                        standby.core().applied()
-                    ),
-                ),
-                Err(e) => protocol.broke(
-                    ClusterRule::Engine(Rule::Fallback),
-                    format!("replica {i} could not start its standby again: {e}"),
-                ),
-            }
-        }
-        let Some(host) = self.hosts[i].as_mut() else {
-            return written;
-        };
-        let prev_newest = host.standby.newest();
-        let mut failed = None;
-        for _ in 0..4 {
-            match host.standby.step() {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => {
-                    failed = Some(e.to_string());
-                    break;
+                    Ok(_) => {}
+                    Err(e) => {
+                        protocol.broke(
+                            ClusterRule::Engine(Rule::Fallback),
+                            format!("replica {i} could not start its standby again: {e}"),
+                        );
+                        wait_snapshot = true;
+                    }
                 }
             }
+            if !wait_snapshot
+                && self.hosts[i]
+                    .as_ref()
+                    .is_some_and(|h| h.standby.core().applied() < replica.base())
+            {
+                if replica.need_snapshot(now, out) {
+                    wait_snapshot = true;
+                } else {
+                    let at = self.hosts[i]
+                        .as_ref()
+                        .map_or(Lsn::ZERO, |h| h.standby.core().applied());
+                    protocol.broke(
+                        ClusterRule::Engine(Rule::Fallback),
+                        format!(
+                            "replica {i}'s log starts after {}, and its newest snapshot is at {at}",
+                            replica.base(),
+                        ),
+                    );
+                    wait_snapshot = true;
+                }
+            }
         }
-        if host.standby.newest() > prev_newest {
-            replica.note_time(
-                host.standby.newest(),
-                host.standby.core().at(),
-                host.standby.core().incarnations(),
-            );
-        }
-        if failed.is_none()
-            && let Err(e) = host.standby.release(Lsn(u64::MAX))
-        {
-            failed = Some(e.to_string());
-        }
-        if let Some(e) = failed {
-            protocol.broke(
-                ClusterRule::Engine(Rule::Diverged),
-                format!("the standby of replica {i} could not apply the committed log: {e}"),
-            );
-        }
-        if let Some(head) = host.member.wants_core(replica) {
-            self.promote(i, head, replica);
+        if !wait_snapshot {
+            let Some(host) = self.hosts[i].as_mut() else {
+                return written;
+            };
+            let prev_newest = host.standby.newest();
+            let mut failed = None;
+            for _ in 0..4 {
+                match host.standby.step() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        failed = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            if host.standby.newest() > prev_newest {
+                replica.note_time(
+                    host.standby.newest(),
+                    host.standby.core().at(),
+                    host.standby.core().incarnations(),
+                );
+            }
+            if failed.is_none()
+                && let Err(e) = host.standby.release(Lsn(u64::MAX))
+            {
+                failed = Some(e.to_string());
+            }
+            if let Some(e) = failed {
+                protocol.broke(
+                    ClusterRule::Engine(Rule::Diverged),
+                    format!("the standby of replica {i} could not apply the committed log: {e}"),
+                );
+            }
+            if let Some(head) = host.member.wants_core(replica) {
+                self.promote(i, head, replica);
+            }
         }
         let quiet = !had
             && self.hosts[i]

@@ -271,8 +271,13 @@ impl Keeper {
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         if self.at < replica.base() {
-            self.restore()?;
+            if !replica.needs_snapshot() {
+                self.restore()?;
+            }
             if self.at < replica.base() {
+                if replica.need_snapshot(now, out) {
+                    return Ok(());
+                }
                 return Err(Stop::Broken(format!(
                     "the log starts after {}, and the newest snapshot on the disk is at {}",
                     replica.base(),
