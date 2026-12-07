@@ -206,6 +206,14 @@ fn ledger_outcome(outcome: Outcome<ServedLedger>) -> Outcome<Ledger> {
         Outcome::Push { key, place, body } => Outcome::Push { key, place, body },
         Outcome::Lagged { key, position } => Outcome::Lagged { key, position },
         Outcome::Ended { key, refusal } => Outcome::Ended { key, refusal },
+        Outcome::Durable {
+            incarnation,
+            position,
+        } => Outcome::Durable {
+            incarnation,
+            position,
+        },
+        Outcome::Boundaries(list) => Outcome::Boundaries(list),
         Outcome::Refused(refusal) => Outcome::Refused(refusal),
     }
 }
