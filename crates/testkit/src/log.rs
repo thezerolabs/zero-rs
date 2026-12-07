@@ -683,7 +683,7 @@ fn rules(open: &mut dyn FnMut() -> Box<dyn Log>, tick: &mut dyn FnMut(), kind: L
             assert_eq!(log.last(), before.next(), "{rule}");
             assert!(log.poll_append().is_none(), "{rule}");
             let got = collect(log.as_mut(), before.next(), rule);
-            assert_eq!(got, vec![rec.to_vec()], "{rule}");
+            assert_eq!(got, vec![(before.next(), rec.to_vec())], "{rule}");
         }
     }
 }

@@ -36,8 +36,11 @@ fn quick(c: &mut Config) {
 }
 
 fn addr(node: u16, port_base: u16) -> MemberAddress {
-    MemberAddress::new(AddressUse::Peer, format!("127.0.0.1:{}", port_base + node))
-        .expect("valid peer address")
+    MemberAddress::new(
+        AddressUse::Peer,
+        format!("127.0.0.1:{}", port_base.wrapping_add(node).max(1)),
+    )
+    .expect("valid peer address")
 }
 
 fn member(node: u16, stint: u64) -> Member {
@@ -140,8 +143,10 @@ impl Net {
             };
             let mut out = Vec::new();
             let replica = Replica::new(cfg, boot, net.now, &mut out).expect("boot member");
-            let mut store = Store::default();
-            store.superblock = Some(sb);
+            let store = Store {
+                superblock: Some(sb),
+                ..Store::default()
+            };
             let node = Node {
                 replica,
                 store,
@@ -205,9 +210,11 @@ impl Net {
             };
             let mut out = Vec::new();
             let replica = Replica::new(cfg, boot, net.now, &mut out).expect("boot from record");
-            let mut store = Store::default();
-            store.superblock = Some(sb);
-            store.area = Some(area);
+            let store = Store {
+                superblock: Some(sb),
+                area: Some(area),
+                ..Store::default()
+            };
             net.nodes.insert(
                 m.node,
                 Node {
@@ -252,9 +259,11 @@ impl Net {
         };
         let mut out = Vec::new();
         let replica = Replica::new(cfg, boot, self.now, &mut out).expect("boot learner");
-        let mut store = Store::default();
-        store.superblock = Some(sb);
-        store.area = Some(area);
+        let store = Store {
+            superblock: Some(sb),
+            area: Some(area),
+            ..Store::default()
+        };
         self.nodes.insert(
             node_id,
             Node {
@@ -286,6 +295,7 @@ impl Net {
             batches: old.store.batches.clone(),
             pending: VecDeque::new(),
             truncated: Vec::new(),
+            ..Store::default()
         };
         let snaps = old.snaps.clone();
         let mut cfg = Config::new(
@@ -474,7 +484,7 @@ impl Net {
                     node.incoming_snap[start..end].copy_from_slice(&bytes);
                     DiskDone::Done
                 }
-                DiskOp::SnapInstall { lsn } => {
+                DiskOp::SnapInstall { lsn, .. } => {
                     let blob = Bytes::from(std::mem::take(&mut node.incoming_snap));
                     node.snaps.insert(lsn, blob);
                     DiskDone::Done
@@ -568,7 +578,7 @@ impl Net {
         best.map(|(_, _, id)| id)
     }
 
-    fn submit(&mut self, id: u16, data: &[u8]) -> Result<Lsn, zero_rs_cluster::Output> {
+    fn submit(&mut self, id: u16, data: &[u8]) -> Result<Lsn, ()> {
         let mut out = Vec::new();
         let r = payload_records(data);
         let lsn = self
@@ -642,6 +652,7 @@ impl Net {
         let now = self.now;
         let n = self.nodes.get_mut(&id).expect("node");
         n.snaps.insert(upto, Bytes::copy_from_slice(blob));
+        n.replica.snapshot_saved(Lsn(upto));
         let mut out = Vec::new();
         n.replica.release(now, Lsn(upto), &mut out);
         self.ingest(id, out);
@@ -799,7 +810,13 @@ fn test2_remove_three_to_two_waits_for_staying_backup() {
         Ok(ChangeAccepted::UnderWay)
     );
     net.settle(10);
-    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out emitted");
+    let (_, body) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out emitted");
 
     // Partition `stay` away: primary `p` + `leave` form an old majority (2 of 3)
     // but only 1 of 2 in the new list [p, stay].
@@ -860,7 +877,13 @@ fn test3_hand_out_window_and_open_entry_blocks_writes_and_reads() {
         Ok(ChangeAccepted::UnderWay)
     );
     net.settle(10);
-    let (_, body1) = net.nodes[&p].hand_outs.pop().expect("first hand-out");
+    let (_, body1) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("first hand-out");
 
     // In the window between HandOut and submit_change:
     // 1. Ordinary submit IS accepted and lands below q.
@@ -922,7 +945,13 @@ fn test3_hand_out_window_and_open_entry_blocks_writes_and_reads() {
         Some("no engine mounted")
     );
     net.step_ms(15);
-    let (_, body2) = net.nodes[&p].hand_outs.pop().expect("retried hand-out");
+    let (_, body2) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("retried hand-out");
     assert_eq!(body1, body2);
 
     // Queue a read before submitting the marked entry, hold backups' disk so entry stays open.
@@ -1252,7 +1281,13 @@ fn test5_view_change_inherits_majority_entry_and_replaces_minority_entry() {
         Ok(ChangeAccepted::UnderWay)
     );
     net.settle(15);
-    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out");
+    let (_, body) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
 
     // Isolate peers[1] and learner 3 so entry reaches only {p, peers[0]} (old majority, NOT new 3-of-4).
     net.isolate(&[peers[1], 3], &[p, peers[0]]);
@@ -1294,7 +1329,13 @@ fn test5_view_change_inherits_majority_entry_and_replaces_minority_entry() {
         Ok(ChangeAccepted::UnderWay)
     );
     net_b.settle(15);
-    let (_, body_b) = net_b.nodes[&pb].hand_outs.pop().expect("hand-out");
+    let (_, body_b) = net_b
+        .nodes
+        .get_mut(&pb)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
 
     // Isolate both backups so ONLY {pb, learner 3} receive the marked entry at LSN 1.
     net_b.isolate(&rest, &[pb, 3]);
@@ -1388,7 +1429,13 @@ fn test6_primary_crashes_at_protocol_steps_and_adopting_write_gate() {
     )
     .unwrap();
     net.settle(15);
-    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out");
+    let (_, body) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
     let rec = group_record_bytes(net.now, &body);
     let mut out = Vec::new();
     net.nodes
@@ -1463,7 +1510,13 @@ fn test7_and_8_old_majority_elects_after_replace_blocks_writes_and_stale_reads()
         Ok(ChangeAccepted::UnderWay)
     );
     net.settle(15);
-    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out");
+    let (_, body) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
     let rec = group_record_bytes(net.now, &body);
     let mut out = Vec::new();
     net.nodes
@@ -1648,8 +1701,10 @@ fn test15_unmarked_inert_and_damaged_inherited_entry_repaired() {
             voted_view: 1,
             ..SuperblockState::default()
         };
-        let mut store = Store::default();
-        store.superblock = Some(sb);
+        let mut store = Store {
+            superblock: Some(sb),
+            ..Store::default()
+        };
         // Node 2 (primary of view 2 after node 1 restarts and hands view 1 on)
         // has the corrupt body on disk; nodes 0 and 1 hold the good copy.
         let frame = if id == 2 {
@@ -1729,15 +1784,7 @@ fn test15_unmarked_inert_and_damaged_inherited_entry_repaired() {
         &payload_records(b"past-open-entry"),
     );
     let mut bout = Vec::new();
-    let mk = |body| Message {
-        cluster_id: CLUSTER,
-        partition: 0,
-        from: bp,
-        epoch: 0,
-        stint: 0,
-        view: bv,
-        body,
-    };
+    let mk = |body| Message::in_epoch(CLUSTER, 0, bp, 0, 0, bv, body);
     bnet.nodes.get_mut(&bak).unwrap().replica.receive(
         bnet.now,
         mk(Body::Prepare {
@@ -2033,14 +2080,14 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
         let _ = slow.try_submit(0, &[50 + i]);
         // Deliver heartbeat echo from learner at head 0 so it stays heard.
         let round = i as u64 + 1;
-        let msg = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 1,
-            epoch: 0,
-            stint: 291,
-            view: slow.r(0).view(),
-            body: Body::PrepareOk {
+        let msg = Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            0,
+            291,
+            slow.r(0).view(),
+            Body::PrepareOk {
                 head: 0,
                 hash: 0,
                 round,
@@ -2050,7 +2097,7 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
                 low_water: 0,
                 store: zero_rs_cluster::StorePosition::NONE,
             },
-        };
+        );
         let mut out = Vec::new();
         slow.nodes
             .get_mut(&0)
@@ -2088,14 +2135,14 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
     let mut out = Vec::new();
     cool.nodes.get_mut(&0).unwrap().replica.receive(
         cool.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 1,
-            epoch: 0,
-            stint: 292,
-            view: v,
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            0,
+            292,
+            v,
+            Body::PrepareOk {
                 head: 4,
                 hash: h4,
                 round: 0,
@@ -2105,7 +2152,7 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
                 low_water: 0,
                 store: zero_rs_cluster::StorePosition::NONE,
             },
-        },
+        ),
         &mut out,
     );
     cool.ingest(0, out);
@@ -2130,14 +2177,14 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
         let mut o2 = Vec::new();
         cool.nodes.get_mut(&0).unwrap().replica.receive(
             cool.now,
-            Message {
-                cluster_id: CLUSTER,
-                partition: 0,
-                from: 1,
-                epoch: 0,
-                stint: 292,
-                view: v,
-                body: Body::PrepareOk {
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                1,
+                0,
+                292,
+                v,
+                Body::PrepareOk {
                     head: 4,
                     hash: h4,
                     round: 0,
@@ -2147,7 +2194,7 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
                     low_water: 0,
                     store: zero_rs_cluster::StorePosition::NONE,
                 },
-            },
+            ),
             &mut o2,
         );
         cool.ingest(0, o2);
@@ -2175,14 +2222,14 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
     let mut zout = Vec::new();
     znet.nodes.get_mut(&0).unwrap().replica.receive(
         znet.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 1,
-            epoch: 0,
-            stint: 293,
-            view: zv,
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            0,
+            293,
+            zv,
+            Body::PrepareOk {
                 head: 3,
                 hash: h3,
                 round: 0,
@@ -2192,7 +2239,7 @@ fn test29_head_hold_faster_slower_cooldown_and_zero_hold() {
                 low_water: 0,
                 store: zero_rs_cluster::StorePosition::NONE,
             },
-        },
+        ),
         &mut zout,
     );
     znet.ingest(0, zout);
@@ -2316,17 +2363,17 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
     out.clear();
     r.receive(
         101 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: 4,
-            body: Body::Epoch {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            4,
+            Body::Epoch {
                 record: rec1.to_bytes(),
             },
-        },
+        ),
         &mut out,
     );
     // SuperblockWithArea for epoch 1 has NOT completed yet!
@@ -2347,17 +2394,17 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
     out.clear();
     r.receive(
         102 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 2,
-            stint: 0,
-            view: 7,
-            body: Body::Epoch {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            2,
+            0,
+            7,
+            Body::Epoch {
                 record: rec_retire.to_bytes(),
             },
-        },
+        ),
         &mut out,
     );
     assert_eq!(
@@ -2427,33 +2474,40 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
         &mut out,
     )
     .unwrap();
-    out.clear();
+    let startup_ops = out
+        .drain(..)
+        .filter(|o| matches!(o, Output::Disk(_)))
+        .count();
+    for _ in 0..startup_ops {
+        let mut next = Vec::new();
+        rs.disk_done(100 * MS, DiskDone::Done, &mut next);
+    }
     rs.receive(
         101 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: 4,
-            body: Body::Epoch {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            4,
+            Body::Epoch {
                 record: real_rec1.to_bytes(),
             },
-        },
+        ),
         &mut out,
     );
     out.clear();
     rs.receive(
         102 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: 4,
-            body: Body::Headers {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            4,
+            Body::Headers {
                 normal: true,
                 log_view: 4,
                 head: 3,
@@ -2477,40 +2531,40 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
                     },
                 ],
             },
-        },
+        ),
         &mut out,
     );
     out.clear();
     rs.receive(
         103 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: 4,
-            body: Body::Repair {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            4,
+            Body::Repair {
                 first: 1,
                 hash: h1,
                 base: 1,
                 frame: None,
             },
-        },
+        ),
         &mut out,
     );
     let snap = Bytes::from_static(b"snap1");
     out.clear();
     rs.receive(
         104 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: 4,
-            body: Body::InstallSnap {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            4,
+            Body::InstallSnap {
                 snap_lsn: 1,
                 total_len: snap.len() as u64,
                 base: 1,
@@ -2519,14 +2573,32 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
                 crc: crc32c(&snap),
                 chunk: snap,
             },
-        },
+        ),
         &mut out,
     );
-    // Complete SnapWrite and SnapInstall, stop BEFORE SuperblockWithArea finishes.
-    for _ in 0..2 {
+    // Drain initial startup Superblock (if any), SnapWrite, and SnapInstall,
+    // stopping BEFORE the cross-epoch R10 SuperblockWithArea finishes.
+    let mut snap_ops: VecDeque<DiskOp> = VecDeque::new();
+    let mut saw_sb_area = false;
+    for o in out.drain(..) {
+        if let Output::Disk(op) = o {
+            snap_ops.push_back(op);
+        }
+    }
+    while let Some(op) = snap_ops.pop_front() {
+        if matches!(op, DiskOp::SuperblockWithArea(..)) {
+            saw_sb_area = true;
+            break;
+        }
         let mut next = Vec::new();
         rs.disk_done(105 * MS, DiskDone::Done, &mut next);
+        for o in next {
+            if let Output::Disk(dop) = o {
+                snap_ops.push_back(dop);
+            }
+        }
     }
+    assert!(saw_sb_area, "cross-epoch R10 must issue SuperblockWithArea");
     assert_eq!(rs.epoch(), 1);
     assert_eq!(
         rs.check_join(&rec_retire),
@@ -2578,8 +2650,10 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
             voted_view: 1,
             ..SuperblockState::default()
         };
-        let mut store = Store::default();
-        store.superblock = Some(sb);
+        let mut store = Store {
+            superblock: Some(sb),
+            ..Store::default()
+        };
         store.batches.insert(1, eframe.clone());
         let boot = Boot {
             superblock: Some(sb),
@@ -2667,15 +2741,7 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
     let mut rout = Vec::new();
     net.nodes.get_mut(&2).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 3,
-            epoch: 0,
-            stint: 33,
-            view: 0,
-            body: Body::Recovery { nonce: 99 },
-        },
+        Message::in_epoch(CLUSTER, 0, 3, 0, 33, 0, Body::Recovery { nonce: 99 }),
         &mut rout,
     );
     net.ingest(2, rout);
@@ -2689,14 +2755,14 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
     let mut pout = Vec::new();
     net.nodes.get_mut(&2).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 3,
-            epoch: 0,
-            stint: 33,
-            view: v2,
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            3,
+            0,
+            33,
+            v2,
+            Body::PrepareOk {
                 head: 1,
                 hash: ehash,
                 round: 0,
@@ -2706,7 +2772,7 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
                 low_water: 0,
                 store: StorePosition::NONE,
             },
-        },
+        ),
         &mut pout,
     );
     net.ingest(2, pout);
@@ -2723,14 +2789,14 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
     let mut pout2 = Vec::new();
     net.nodes.get_mut(&2).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 3,
-            epoch: 0,
-            stint: 33,
-            view: v2,
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            3,
+            0,
+            33,
+            v2,
+            Body::PrepareOk {
                 head: 1,
                 hash: ehash,
                 round: 1,
@@ -2740,7 +2806,7 @@ fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
                 low_water: 0,
                 store: StorePosition::NONE,
             },
-        },
+        ),
         &mut pout2,
     );
     net.ingest(2, pout2);
@@ -2802,17 +2868,17 @@ fn b2_cold_cache_promoting_learner_adopts_on_first_epoch_notice() {
     out.clear();
     learner.receive(
         101 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: 0,
-            epoch: 1,
-            stint: 0,
-            view: fv,
-            body: Body::Epoch {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            1,
+            0,
+            fv,
+            Body::Epoch {
                 record: rec1.to_bytes(),
             },
-        },
+        ),
         &mut out,
     );
     let mut saw_read = false;

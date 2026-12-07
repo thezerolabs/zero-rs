@@ -6822,8 +6822,10 @@ pub fn verify_segments(
                                 }
                                 report.batches_checked += 1;
                                 report.records_checked += u64::from(header.count);
-                                if let Some((existing, _, _)) = batches.get(&header.first.0) {
-                                    if existing != header {
+                                if let Some((existing, existing_marked, _, _)) =
+                                    batches.get(&header.first.0)
+                                {
+                                    if existing != header || existing_marked != marked {
                                         report.findings.push(StoreFinding::new(
                                             name,
                                             offset,
@@ -6952,8 +6954,8 @@ pub fn verify_segments(
                         }
                         report.batches_checked += 1;
                         report.records_checked += u64::from(h.count);
-                        if let Some((existing, _, _)) = batches.get(&first) {
-                            if existing != &h {
+                        if let Some((existing, existing_marked, _, _)) = batches.get(&first) {
+                            if existing != &h || *existing_marked != marked {
                                 report.findings.push(StoreFinding::new(
                                     rel,
                                     BATCH_AT,
@@ -7070,7 +7072,7 @@ pub fn verify_segments(
     } else {
         let mut expected_next: Option<u64> = None;
         let mut expected_parent: Option<u64> = None;
-        for (&first, (h, file_label, off)) in &batches {
+        for (&first, (h, marked, file_label, off)) in &batches {
             let last = first + u64::from(h.count - 1);
             if let Some(want_first) = expected_next
                 && first != want_first
@@ -7093,7 +7095,7 @@ pub fn verify_segments(
                 ));
             }
             expected_next = last.checked_add(1);
-            expected_parent = Some(hash);
+            expected_parent = Some(batch_header_hash(h, *marked));
         }
     }
 

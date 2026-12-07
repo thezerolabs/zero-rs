@@ -408,7 +408,7 @@ mod tests {
         assert!(check_replica_batch(&two).is_err());
 
         // Replica segment frame round-trip preserves bit 0 byte-for-byte.
-        let layout = format::Layout::new(4096, LogSecret(0xdead_beef)).expect("valid layout");
+        let layout = format::Layout::new(4096, LogSecret::new(0xdead_beef)).expect("valid layout");
         let mut seg_frame = Vec::new();
         let (sh, sm) = format::encode_replica_frame_marked(&mut seg_frame, layout, &marked)
             .expect("segment frame accepts marked batch");

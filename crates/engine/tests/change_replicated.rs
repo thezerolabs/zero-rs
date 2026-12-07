@@ -424,15 +424,17 @@ fn real_engine_and_member_stay_primary_on_add_and_step_down_on_self_remove() {
     c.join_learner(3, 501, p);
     c.settle(30);
 
-    // Hold backups so `before` stays in flight when the change is handed out.
-    for id in [0, 1, 2, 3] {
+    // Hold backups' disks so `before` stays in flight (not yet committed) while
+    // learner 3 echoes the primary's Commit and triggers Output::HandOut -> Engine::change.
+    for id in [0, 1, 2] {
         if id != p {
             c.peers.get_mut(&id).unwrap().hold_disk = true;
         }
     }
     c.deposit(p, 1, b"acct", 10);
 
-    // Register Add(3): Member::after feeds Output::HandOut straight into Engine::change.
+    // Register Add(3) and pump messages until Member::after feeds Output::HandOut
+    // into Engine::change behind in-flight `before` (LSN 1).
     let mut out = Vec::new();
     let res = c.peers.get_mut(&p).unwrap().replica.change(
         c.now,
@@ -442,11 +444,22 @@ fn real_engine_and_member_stay_primary_on_add_and_step_down_on_self_remove() {
     );
     assert_eq!(res, Ok(ChangeAccepted::UnderWay));
     c.after(p, out);
+    c.drain(200);
+    assert!(
+        c.peers[&p]
+            .replica
+            .members()
+            .pending
+            .as_ref()
+            .is_some_and(|info| info.handed_out),
+        "entry body must be handed out while LSN 1 is still in flight"
+    );
+    assert_eq!(c.peers[&p].replica.commit(), Lsn::ZERO);
 
-    // Submit `after` while the entry is queued behind `before`.
+    // Submit `after` while the entry is queued behind `before` -> gets LSN 3!
     c.deposit(p, 2, b"acct", 25);
 
-    for id in [0, 1, 2, 3] {
+    for id in [0, 1, 2] {
         c.peers.get_mut(&id).unwrap().hold_disk = false;
     }
     c.settle(80);
@@ -875,14 +888,8 @@ fn step_down_after_engine_change_ok_resolves_from_log() {
         .find(|&id| ca.peers[&id].replica.role() == Role::Primary)
         .expect("new primary in rest_a");
     let core = Core::new(Arc::new(Ledger), 0, 1000, 1 << 20);
-    assert!(
-        ca.peers
-            .get_mut(&npa)
-            .unwrap()
-            .member
-            .promote(&ca.peers[&npa].replica, core, ())
-            .unwrap()
-    );
+    let peer = ca.peers.get_mut(&npa).unwrap();
+    assert!(peer.member.promote(&peer.replica, core, ()).unwrap());
     ca.deposit(npa, 11, b"x", 9);
     ca.settle(40);
     assert_eq!(ca.peers[&npa].replica.epoch(), 0);

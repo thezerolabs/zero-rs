@@ -64,11 +64,11 @@ use crate::config::{Config, MAX_REPLICAS, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
 use crate::members::{
-    AddressUse, AreaMark, ChangeAccepted, ChangeError, ChangeKind, ENTRY_BODY_MAX, EntryBody,
-    GroupArea, GroupRecord, HealingMark, JoinDecision, JoinError, MAX_CHANGE_HOLD, MemberChange,
-    MemberRole, Members, MembersInfo, NO_NODE, NotConverging, OpenEntryInfo, PendingChangeInfo,
-    check_join, check_replica_batch, compute_first_view, decode_replica_batch_header,
-    encode_marked_batch, header_hash, parse_marked_batch_body, plan_member_change,
+    AddressUse, AreaMark, ChangeAccepted, ChangeError, ENTRY_BODY_MAX, EntryBody, GroupArea,
+    GroupRecord, HealingMark, JoinDecision, JoinError, MAX_CHANGE_HOLD, MemberChange, MemberRole,
+    Members, MembersInfo, NO_NODE, NotConverging, OpenEntryInfo, PendingChangeInfo, check_join,
+    check_replica_batch, compute_first_view, decode_replica_batch_header, encode_marked_batch,
+    header_hash, parse_marked_batch_body, plan_member_change,
 };
 use crate::message::{Body, MarkedHeader, Message, StorePosition};
 

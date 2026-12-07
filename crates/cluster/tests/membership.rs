@@ -1478,17 +1478,20 @@ fn view_change_inherits_majority_marked_entry_and_replaces_minority_and_learner(
         ..SuperblockState::default()
     };
 
-    // Part A: majority [10, 20] holds E at q = 2; node 30 holds only b1.
+    // Part A: majority [10, 20] holds E at q = 2; isolate node 30 first so old
+    // majority (2 of 3) holds E while new majority (3 of 4) does not yet,
+    // keeping E unadopted across the R9/R2/R7 checks.
     let mut ga = pool_with_record(&rec0, &[], sb, 50, |id, map| {
         map.insert(1, b1.clone());
         if id == 10 || id == 20 {
             map.insert(2, e_frame.clone());
         }
     });
+    ga.partition(&[30], &[10, 20], true);
     assert!(
         ga.run_until(3_000, |g| {
             g.primary().is_some_and(|p| g.replica(p).view() >= 2)
-                && [10, 20, 30].iter().all(|&id| {
+                && [10, 20].iter().all(|&id| {
                     let r = g.replica(id);
                     r.head() == Lsn(2) && r.hash_at(Lsn(2)) == Some(hq)
                 })
@@ -1511,7 +1514,9 @@ fn view_change_inherits_majority_marked_entry_and_replaces_minority_and_learner(
         "primary must refuse client reads while marked entry is unadopted"
     );
 
-    // Deliver epoch-1 notice: all three adopt epoch 1 at first_view with commit == 2.
+    // Reconnect node 30 and deliver epoch-1 notice: all three hold E and adopt
+    // epoch 1 at first_view with commit == 2.
+    ga.partition(&[30], &[10, 20], false);
     let notice = rec1.to_bytes();
     ga.with(p, |r, now, out| {
         r.receive(
@@ -1894,6 +1899,9 @@ fn r8_epoch_crossing_allows_view_decrease_and_boot_checks_r8_and_r9() {
         map.insert(1, b1.clone());
         map.insert(2, e_frame.clone());
     });
+    // Isolate node 30 first so old majority [10, 20] (2 of 3) stops below
+    // unadopted marked entry q = 2 while new majority (3 of 4) is incomplete.
+    g.partition(&[30], &[10, 20], true);
     assert!(g.run_until(2_000, |g| {
         g.primary()
             .is_some_and(|p| g.replica(p).view() > rec1.first_view)
@@ -1906,7 +1914,8 @@ fn r8_epoch_crossing_allows_view_decrease_and_boot_checks_r8_and_r9() {
     assert!(g.submit(p, b"blocked").is_err());
     assert!(g.read(p, 1).is_err());
 
-    // Adopting epoch 1 lowers view from >= 8 to first_view = 5 cleanly.
+    // Reconnect node 30 and adopt epoch 1: view lowers from >= 8 to first_view = 5 cleanly.
+    g.partition(&[30], &[10, 20], false);
     g.with(p, |r, now, out| {
         r.receive(
             now,

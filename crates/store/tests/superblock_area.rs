@@ -608,7 +608,7 @@ fn marked_group_entry_batch_round_trips_batch_and_segment_stores() {
         .list()
         .expect("list")
         .into_iter()
-        .find(|n| n.ends_with(".seg"))
+        .find(|n| n.ends_with(".rseg"))
         .expect("segment file");
     assert!(sdisk.corrupt(LOG, &seg_name, 5 * 4096, 0xff));
     let (_, dmg_boot, _) =
@@ -700,17 +700,17 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
     out.clear();
     rep.receive(
         1_000_000,
-        Message {
-            cluster_id: CLUSTER,
-            partition: PARTITION,
-            from: 0,
-            epoch: 3,
-            stint: 1,
-            view: 9,
-            body: Body::Epoch {
+        Message::in_epoch(
+            CLUSTER,
+            PARTITION,
+            0,
+            3,
+            1,
+            9,
+            Body::Epoch {
                 record: rec3.to_bytes(),
             },
-        },
+        ),
         &mut out,
     );
     let mut saw_retired = false;
@@ -763,15 +763,7 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
                     let mut next = Vec::new();
                     rep.receive(
                         2_000_000,
-                        Message {
-                            cluster_id: CLUSTER,
-                            partition: PARTITION,
-                            from: 0,
-                            epoch: 3,
-                            stint: 1,
-                            view: 9,
-                            body,
-                        },
+                        Message::in_epoch(CLUSTER, PARTITION, 0, 3, 1, 9, body),
                         &mut next,
                     );
                     out.extend(next);

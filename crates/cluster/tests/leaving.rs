@@ -130,8 +130,10 @@ impl Net {
                 &mut out,
             )
             .expect("boot");
-            let mut store = Store::default();
-            store.superblock = Some(sb);
+            let store = Store {
+                superblock: Some(sb),
+                ..Store::default()
+            };
             net.nodes.insert(
                 id,
                 Node {
@@ -194,9 +196,11 @@ impl Net {
                 &mut out,
             )
             .expect("boot from record");
-            let mut store = Store::default();
-            store.superblock = Some(sb);
-            store.area = Some(area);
+            let store = Store {
+                superblock: Some(sb),
+                area: Some(area),
+                ..Store::default()
+            };
             net.nodes.insert(
                 m.node,
                 Node {
@@ -237,9 +241,11 @@ impl Net {
             &mut out,
         )
         .expect("boot learner");
-        let mut store = Store::default();
-        store.superblock = Some(sb);
-        store.area = Some(area);
+        let store = Store {
+            superblock: Some(sb),
+            area: Some(area),
+            ..Store::default()
+        };
         self.nodes.insert(
             id,
             Node {
@@ -262,6 +268,7 @@ impl Net {
             batches: old.store.batches.clone(),
             pending: VecDeque::new(),
             truncated: Vec::new(),
+            ..Store::default()
         };
         let mut cfg = Config::new(CLUSTER, 0, id, 1, 500 + self.seed + u64::from(id));
         self.seed += 1;
@@ -571,14 +578,16 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
     let retired_area = GroupArea::decode(net.nodes[&victim].store.area.as_deref().unwrap())
         .expect("decode retired area");
     assert_eq!(retired_area.role, MemberRole::Retired);
-    let probe = |cluster_id, partition, from, epoch| Message {
-        cluster_id,
-        partition,
-        from,
-        epoch,
-        stint: 0,
-        view: 1,
-        body: Body::StartViewChange,
+    let probe = |cluster_id, partition, from, epoch| {
+        Message::in_epoch(
+            cluster_id,
+            partition,
+            from,
+            epoch,
+            0,
+            1,
+            Body::StartViewChange,
+        )
     };
     let ans = retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, stay, 0))
         .expect("lower epoch gets notice");
@@ -612,9 +621,11 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
     let mut old_cfg = Config::new(CLUSTER, 0, victim, 3, 999);
     old_cfg.members = Some(form_list);
     quick(&mut old_cfg);
-    let mut old_store = Store::default();
-    old_store.superblock = old_sb;
-    old_store.batches = old_batches;
+    let mut old_store = Store {
+        superblock: old_sb,
+        batches: old_batches,
+        ..Store::default()
+    };
     let mut old_out = Vec::new();
     let mut old_rep = Replica::new(
         old_cfg,
@@ -630,28 +641,32 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
     .unwrap();
     assert_eq!(old_rep.stint(), 0);
     // An epoch-2 forged frame with old stint 0 hits stint mismatch on primary `p`.
+    // Advance past one heartbeat so notice rate-limiting allows the reply.
+    net.now += 20 * MS;
     let before_mm = net.r(p).counters().stint_mismatches;
+    let pv = net.r(p).view();
+    let ph1 = net.r(p).hash_at(Lsn(1)).unwrap();
     let mut pout = Vec::new();
     net.nodes.get_mut(&p).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: victim,
-            epoch: 2,
-            stint: 0,
-            view: net.r(p).view(),
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            victim,
+            2,
+            0,
+            pv,
+            Body::PrepareOk {
                 head: 1,
-                hash: net.r(p).hash_at(Lsn(1)).unwrap(),
+                hash: ph1,
                 round: 1,
                 lease: 0,
                 memory: 1,
-                memory_hash: net.r(p).hash_at(Lsn(1)).unwrap(),
+                memory_hash: ph1,
                 low_water: 0,
                 store: StorePosition::NONE,
             },
-        },
+        ),
         &mut pout,
     );
     assert_eq!(net.r(p).counters().stint_mismatches, before_mm + 1);
@@ -767,17 +782,18 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
     let h = net.r(p2).hash_at(lsn).unwrap();
     let mm_before = net.r(p2).counters().stint_mismatches;
     let commit_before = net.r(p2).commit();
+    let p2v = net.r(p2).view();
     let mut b4_out = Vec::new();
     net.nodes.get_mut(&p2).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: stay,
-            epoch: 2,
-            stint: 12_345,
-            view: net.r(p2).view(),
-            body: Body::PrepareOk {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            stay,
+            2,
+            12_345,
+            p2v,
+            Body::PrepareOk {
                 head: lsn.0,
                 hash: h,
                 round: 1,
@@ -787,7 +803,7 @@ fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_reject
                 low_water: 0,
                 store: StorePosition::NONE,
             },
-        },
+        ),
         &mut b4_out,
     );
     assert_eq!(net.r(p2).counters().stint_mismatches, mm_before + 1);
@@ -949,7 +965,13 @@ fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
     )
     .unwrap();
     na.settle(15);
-    let (_, body_a) = na.nodes[&pa].hand_outs.pop().expect("hand-out");
+    let (_, body_a) = na
+        .nodes
+        .get_mut(&pa)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
     let rec_a = group_record_bytes(na.now, &body_a);
     let mut out = Vec::new();
     na.nodes
@@ -984,15 +1006,15 @@ fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
             CLUSTER,
             0,
             &area,
-            &Message {
-                cluster_id: CLUSTER,
-                partition: 0,
-                from: stay_a[0],
-                epoch: 1,
-                stint: na.r(stay_a[0]).stint(),
-                view: 5,
-                body: Body::StartViewChange,
-            },
+            &Message::in_epoch(
+                CLUSTER,
+                0,
+                stay_a[0],
+                1,
+                na.r(stay_a[0]).stint(),
+                5,
+                Body::StartViewChange
+            ),
         )
         .is_some()
     );
@@ -1019,7 +1041,13 @@ fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
     )
     .unwrap();
     nb.settle(15);
-    let (_, body_b) = nb.nodes[&pb].hand_outs.pop().expect("hand-out");
+    let (_, body_b) = nb
+        .nodes
+        .get_mut(&pb)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
     let rec_b = group_record_bytes(nb.now, &body_b);
     let mut out_b = Vec::new();
     nb.nodes
@@ -1132,7 +1160,13 @@ fn test30_s5_can_drop_partition_drop_change_and_release_cap() {
             .drop_change(&mut dout),
         Err(ChangeError::HandedOut)
     );
-    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out");
+    let (_, body) = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .hand_outs
+        .pop()
+        .expect("hand-out");
 
     // Isolate both backups so ONLY {p, learner 3} receive the marked entry at q = 2.
     net.isolate(&rest, &[p, 3]);
@@ -1226,24 +1260,25 @@ fn test30_s5_can_drop_partition_drop_change_and_release_cap() {
     let mut uout = Vec::new();
     net.nodes.get_mut(&4).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p_now,
-            epoch: 0,
-            stint: 0,
-            view: v,
-            body: Body::Prepare {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p_now,
+            0,
+            0,
+            v,
+            Body::Prepare {
                 commit: 2,
                 commit_mem: 2,
                 want: 0,
                 frame: Bytes::from(ubuf),
             },
-        },
+        ),
         &mut uout,
     );
     net.ingest(4, uout);
-    net.flush_disk_one(4);
+    while net.flush_disk_one(4) {}
+    assert_eq!(net.r(4).held(), Lsn(3));
     assert_eq!(
         net.r(4).can_drop_partition(),
         Ok(()),
@@ -1410,38 +1445,38 @@ fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() 
     let mut uout = Vec::new();
     net.nodes.get_mut(&8).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p,
-            epoch: 0,
-            stint: 0,
-            view: v,
-            body: Body::Prepare {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p,
+            0,
+            0,
+            v,
+            Body::Prepare {
                 commit: 0,
                 commit_mem: 0,
                 want: 0,
                 frame: Bytes::from(b1),
             },
-        },
+        ),
         &mut uout,
     );
     net.nodes.get_mut(&8).unwrap().replica.receive(
         net.now,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p,
-            epoch: 0,
-            stint: 0,
-            view: v,
-            body: Body::Prepare {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p,
+            0,
+            0,
+            v,
+            Body::Prepare {
                 commit: 0,
                 commit_mem: 0,
                 want: 0,
                 frame: Bytes::from(ubuf),
             },
-        },
+        ),
         &mut uout,
     );
     net.ingest(8, uout);
@@ -1458,35 +1493,35 @@ fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() 
     let mut sout = Vec::new();
     net.nodes.get_mut(&8).unwrap().replica.receive(
         net.now + MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p,
-            epoch: 0,
-            stint: 0,
-            view: v_next,
-            body: Body::StartView {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p,
+            0,
+            0,
+            v_next,
+            Body::StartView {
                 commit: 1,
-                head: 1,
+                head: 3,
                 incarnation: 0,
                 incarnation_at: 0,
             },
-        },
+        ),
         &mut sout,
     );
     net.nodes.get_mut(&8).unwrap().replica.receive(
         net.now + 2 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p,
-            epoch: 0,
-            stint: 0,
-            view: v_next,
-            body: Body::Headers {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p,
+            0,
+            0,
+            v_next,
+            Body::Headers {
                 normal: true,
                 log_view: v_next,
-                head: 1,
+                head: 3,
                 head_hash: alt_hash,
                 after: 0,
                 after_hash: 0,
@@ -1494,19 +1529,19 @@ fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() 
                 base_hash: alt_hash,
                 headers: Vec::new(),
             },
-        },
+        ),
         &mut sout,
     );
     net.nodes.get_mut(&8).unwrap().replica.receive(
         net.now + 3 * MS,
-        Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p,
-            epoch: 0,
-            stint: 0,
-            view: v_next,
-            body: Body::InstallSnap {
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            p,
+            0,
+            0,
+            v_next,
+            Body::InstallSnap {
                 snap_lsn: 1,
                 total_len: snap.len() as u64,
                 base: 1,
@@ -1515,7 +1550,7 @@ fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() 
                 crc: crc32c(&snap),
                 chunk: snap,
             },
-        },
+        ),
         &mut sout,
     );
     net.ingest(8, sout);

@@ -322,6 +322,10 @@ impl Log for ReplicatedLog {
         {
             return Err(LogError::Busy);
         }
+        if records.is_empty() {
+            cell.done = Some(Ok(cell.settled));
+            return Ok(());
+        }
         cell.pending.clear();
         for record in records.iter() {
             cell.pending.push(record);
