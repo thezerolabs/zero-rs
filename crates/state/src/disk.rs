@@ -28,8 +28,8 @@ use zr_io::{Clock, Dir};
 use crate::block::{BlockKind, Op};
 use crate::cache::{self, BlockCache, Class, NotPinned};
 use crate::checkpoint::{
-    self, CheckpointError, CheckpointManager, CountedSealOutcome, DEFAULT_FROZEN_MAX,
-    DEFAULT_L0_HARD, DEFAULT_L0_MAX,
+    CheckpointError, CheckpointManager, CountedSealOutcome, DEFAULT_FROZEN_MAX, DEFAULT_L0_HARD,
+    DEFAULT_L0_MAX,
 };
 use crate::damage::{
     self, DamageTracker, LoaderPool, MAX_READ_RANGES as DAMAGE_MAX_READ_RANGES, PartReadReq,
@@ -509,7 +509,7 @@ impl DiskVersion {
             outcome.candidates_checked += 1;
             if damaged_files.contains(&meta.id) {
                 hit_damaged = true;
-                continue;
+                break;
             }
             if let Some(req) = filter_part_req_for_key(&run, table.0, &ikey)
                 && let Some(part_bytes) = self.cache.get(Class::Part, req.file, req.slot)
@@ -612,7 +612,10 @@ impl StateVersion for DiskVersion {
         self.at
     }
 
-    fn kept(&self, _older: Lsn) -> u64 {
+    fn kept(&self, older: Lsn) -> u64 {
+        if older >= self.at {
+            return 0;
+        }
         let frozen_bytes: u64 = self.frozen.iter().map(|t| t.logical_bytes).sum();
         self.active.logical_bytes.saturating_add(frozen_bytes)
     }
@@ -646,7 +649,8 @@ impl StateVersion for DiskVersion {
                 continue;
             };
             let tr = &footer.tables[t_idx];
-            if ikey < tr.first_key.as_slice() || ikey > tr.last_key.as_slice() {
+            if ikey.as_slice() < tr.first_key.as_slice() || ikey.as_slice() > tr.last_key.as_slice()
+            {
                 continue;
             }
             if tr.entries == 0 {
@@ -662,8 +666,9 @@ impl StateVersion for DiskVersion {
                 // Table declared with 0 filter bits: cannot prove absence without disk.
                 return Err(NotLoaded);
             }
-            let idx = from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey);
-            if idx == to || ikey < parts[idx].first_key.as_slice() {
+            let idx =
+                from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey.as_slice());
+            if idx == to || ikey.as_slice() < parts[idx].first_key.as_slice() {
                 if run.deletes(&ikey) {
                     return Ok(None);
                 }
@@ -718,9 +723,6 @@ impl StateVersion for DiskVersion {
         limit: usize,
         visit: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<bool, StoreError> {
-        if limit == 0 {
-            return Ok(true);
-        }
         let lanes = self.lanes_of(table);
         let lo = match range.start() {
             Bound::Included(k) | Bound::Excluded(k) => encode_key(table, k),
@@ -1461,6 +1463,20 @@ impl DiskStore {
         config.measure_config.reads = config.reads();
         let reads = config.reads();
 
+        // Execute the startup recovery ladder FIRST so a settings/rule mismatch or unrecoverable
+        // checkpoint never mutates `device_dir`.
+        let recovered = ladder::recover(
+            &*dir,
+            &settings,
+            RecoveryOptions {
+                reads,
+                in_group: config.in_group,
+                read_only: false,
+                counters: Some(&counters),
+            },
+        )
+        .map_err(DiskOpenError::Ladder)?;
+
         // Load or recover the device record (never refuses open on missing/corrupt record).
         let loaded_device = merge::load_or_recover_device_record(
             &*device_dir,
@@ -1475,44 +1491,21 @@ impl DiskStore {
         rate_monitor.set_explicit_merge_threads(config.explicit_merge_threads);
         let bg_measure = BackgroundMeasure::new(config.measure_config, config.device_measure);
 
-        // Execute the startup recovery ladder (verifies recorded settings before touching files).
-        let recovered = ladder::recover(
-            &*dir,
-            &settings,
-            RecoveryOptions {
-                reads,
-                in_group: config.in_group,
-                read_only: false,
-                counters: Some(&counters),
-            },
-        )
-        .map_err(DiskOpenError::Ladder)?;
-
         let mut checkpoints = CheckpointManager::new();
         checkpoints.seed_kept_seals(&recovered.kept_seals);
 
         let meta_cache = Arc::new(RunMetaCache::new());
         let (position, last_boundary, footers_vec, declared) = match recovered.checkpoint {
-            Some(cp) => {
+            Some(mut cp) => {
                 let mut fvec = Vec::with_capacity(cp.footers.len());
-                let bs = settings.block_size as usize;
                 for sf in &cp.seal.files {
-                    if let Some(footer) = cp.footers.get(&sf.id) {
-                        if let Ok(layout) = Layout::for_file(sf.len, bs, settings.parity) {
-                            if footer.range_crcs.is_empty() {
-                                meta_cache.insert_parts(footer.clone(), layout, Vec::new());
-                            } else if let Ok(file) = dir.open(&sf.id.file_name()) {
-                                let blocks = FileBlocks::new(&*file, bs, reads);
-                                if let Ok(run) =
-                                    Run::open(&blocks, sf.id, sf.len, bs, settings.parity)
-                                {
-                                    meta_cache.insert(Arc::new(run));
-                                } else {
-                                    meta_cache.insert_parts(footer.clone(), layout, Vec::new());
-                                }
-                            }
+                    if let Some(footer) = cp.footers.remove(&sf.id) {
+                        if let (Some(layout), Some(ranges)) =
+                            (cp.layouts.remove(&sf.id), cp.ranges.remove(&sf.id))
+                        {
+                            meta_cache.insert_parts(footer.clone(), layout, ranges);
                         }
-                        fvec.push(footer.clone());
+                        fvec.push(footer);
                     }
                 }
                 (
@@ -1540,11 +1533,7 @@ impl DiskStore {
         };
         let prefetch_pool = LoaderPool::new(bs, align);
 
-        let last_checkpoint_bucket = if settings.snapshot_every > 0 {
-            position.0 / settings.snapshot_every
-        } else {
-            0
-        };
+        let last_checkpoint_bucket = position.0.checked_div(settings.snapshot_every).unwrap_or(0);
         let active_snap = Arc::new(MemTable::default());
         let settings_arc = Arc::new(settings);
         let tables_arc: Arc<[TableSpec]> = specs.clone().into();
@@ -1674,11 +1663,11 @@ impl DiskStore {
             return None;
         }
         self.record_open = false;
-        let bucket = if self.settings.snapshot_every > 0 {
-            self.position.0 / self.settings.snapshot_every
-        } else {
-            self.last_checkpoint_bucket
-        };
+        let bucket = self
+            .position
+            .0
+            .checked_div(self.settings.snapshot_every)
+            .unwrap_or(self.last_checkpoint_bucket);
         let crossed_snap = bucket > self.last_checkpoint_bucket;
         let requested = self.boundary_requested;
         let full = self.active.logical_bytes >= self.settings.table_bytes;
@@ -1705,8 +1694,8 @@ impl DiskStore {
     pub fn freeze_boundary(&mut self, is_checkpoint: bool, small: Vec<u8>) -> u64 {
         self.record_open = false;
         self.boundary_requested = false;
-        if self.settings.snapshot_every > 0 {
-            self.last_checkpoint_bucket = self.position.0 / self.settings.snapshot_every;
+        if let Some(bucket) = self.position.0.checked_div(self.settings.snapshot_every) {
+            self.last_checkpoint_bucket = bucket;
         }
         self.freeze_active_inner(
             is_checkpoint,
@@ -1795,11 +1784,15 @@ impl DiskStore {
                 let built = builder.finish().map_err(fmt_err_to_store)?;
                 let ranges = ft.table.ranges.clone();
 
+                let expected_len = built.image.len() as u64;
+                let expected_fhash = built.footer_hash();
                 let adopted_opt = if self.config.adopt_existing {
                     ladder::adopt_flush_run(
                         &*self.dir,
                         ft.boundary,
                         &built.footer,
+                        expected_len,
+                        &expected_fhash,
                         &self.settings,
                         reads,
                     )
@@ -1813,7 +1806,7 @@ impl DiskStore {
                         Some(af.meta),
                         true,
                         Some(af.footer),
-                        Some(built.layout),
+                        Some(af.layout),
                         ranges,
                         af.pinned,
                     )
@@ -1871,6 +1864,10 @@ impl DiskStore {
             )
             .map_err(fmt_err_to_store)?;
 
+        let newly_planned = flush_res.newly_planned.len();
+        self.pending_pieces.extend(flush_res.newly_planned);
+        self.rebuild_newest_version();
+
         let cache_limit = self.update_cache_from_footers();
         let intent_written = match flush_res.intent {
             Some(ref intent) => Some(
@@ -1899,10 +1896,6 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
-
-        let newly_planned = flush_res.newly_planned.len();
-        self.pending_pieces.extend(flush_res.newly_planned);
-        self.rebuild_newest_version();
 
         Ok(Some(FlushStepOutcome {
             boundary: ft.boundary,
@@ -1988,6 +1981,10 @@ impl DiskStore {
             .levels
             .complete_piece(output)
             .map_err(fmt_err_to_store)?;
+        let newly_planned = res.newly_planned.len();
+        self.pending_pieces.extend(res.newly_planned);
+        self.rebuild_newest_version();
+
         let cache_limit = self.update_cache_from_footers();
 
         let mut intents_written = Vec::with_capacity(res.newly_intents.len());
@@ -2016,10 +2013,6 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
-
-        let newly_planned = res.newly_planned.len();
-        self.pending_pieces.extend(res.newly_planned);
-        self.rebuild_newest_version();
 
         Ok(PieceStepOutcome {
             held: res.held,

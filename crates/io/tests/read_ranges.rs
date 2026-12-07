@@ -234,7 +234,7 @@ fn std_dir_and_file_read_ranges_work_and_isolate_errors() {
 
     let res = dir.read_ranges(&mut reqs).unwrap();
     assert_eq!(res.len(), 8);
-    for i in 0..6 {
+    for i in 0..6usize {
         let off = if i.is_multiple_of(2) { 0 } else { block };
         assert_eq!(*res[i].as_ref().unwrap(), block);
         assert_eq!(bufs[i], contents[i][off..off + block]);

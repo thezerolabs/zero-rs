@@ -337,6 +337,10 @@ fn a_lookups_filter_part_reads_go_together() {
     assert_eq!(res2.damaged.len(), 1);
     assert_eq!(res2.damaged[0].file, bad_id);
     assert_eq!(res2.damaged[0].slot, bad_slot);
+    assert_eq!(
+        res2.candidates_checked, 4,
+        "stop evaluating older runs after encountering damaged candidate"
+    );
 
     // Send ONLY the 1 damaged range to fallback recovery (step 2: parity repair).
     let disp = store.handle_damage(&res2.damaged[0]).unwrap();
@@ -527,10 +531,10 @@ fn crash_tests_of_piece_and_seal() {
     // Boundary 2..4: flush with merges stalled so intent exists, seal does NOT exist yet.
     store.set_merges_stalled(true);
     let replay_start_lsn = lsn;
-    let replay_records: Vec<(u64, &[u8], &[u8], [i128; 2], bool)> = vec![
-        (lsn, b"beta", b"2", [5, -1], false),
-        (lsn + 1, b"gamma", b"3", [7, 3], false),
-        (lsn + 2, b"delta", b"4", [1, 1], true),
+    let replay_records = [
+        (lsn, b"beta".as_slice(), b"2".as_slice(), [5i128, -1], false),
+        (lsn + 1, b"gamma".as_slice(), b"3".as_slice(), [7, 3], false),
+        (lsn + 2, b"delta".as_slice(), b"4".as_slice(), [1, 1], true),
     ];
     for &(r_lsn, k, v, d, is_cp) in &replay_records {
         if let Some(w) = store.record(Lsn(r_lsn)) {
@@ -1675,14 +1679,12 @@ fn after_a_restart_the_newest_parts_are_loaded_ahead() {
         1,
     )
     .unwrap();
-    let mut lsn = 1u64;
     for b in 1..=3u64 {
-        if let Some(w) = store.record(Lsn(lsn)) {
+        if let Some(w) = store.record(Lsn(b)) {
             w.put(TableId(1), b"a-000", format!("lo-{b}").as_bytes());
             w.put(TableId(1), b"z-999", format!("hi-{b}").as_bytes());
             w.put(TableId(1), format!("m-{b:03}").as_bytes(), b"val");
         }
-        lsn += 1;
         store.freeze_boundary(b == 3, Vec::new());
         drain_all_steps(&mut store);
     }
@@ -2032,4 +2034,366 @@ fn admission_by_runs_owed_and_hold_refusals_and_log_room() {
     assert!(parse_schedstat("bad").is_none());
     #[cfg(target_os = "linux")]
     let _ = zero_rs_state::merge::read_thread_schedstat();
+}
+
+#[test]
+fn range_deleted_keys_stay_deleted_after_reopen() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(31, (*clock).clone());
+    let dir = disk.dir("part");
+    let dev = disk.dir("dev");
+    let tables = vec![TableSpec::records(TableId(1), "t").filter_bits(12)];
+    let mut cfg = base_config(&tables, 1 << 20, 10_000);
+    cfg.settings.tier_ratio = 8; // keep range-delete L0 run unmerged across seal & reopen
+
+    let mut store = DiskStore::open(
+        dir.clone(),
+        dev.clone(),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    if let Some(w) = store.record(Lsn(1)) {
+        for i in 1..=6u8 {
+            w.put(
+                TableId(1),
+                format!("k-{i:02}").as_bytes(),
+                format!("v-{i:02}").as_bytes(),
+            );
+        }
+    }
+    store.freeze_boundary(false, Vec::new());
+    let _ = store.flush_next().unwrap();
+
+    // Flush a range deletion covering [k-02, k-06) and seal the checkpoint.
+    if let Some(w) = store.record(Lsn(2)) {
+        w.delete_range(TableId(1), b"k-02", b"k-06");
+        w.put(TableId(1), b"k-07", b"v-07");
+    }
+    store.freeze_boundary(true, b"rdel-cp".to_vec());
+    let rdel_id = store.flush_next().unwrap().unwrap().file.unwrap();
+    drain_all_steps(&mut store);
+    drop(store);
+
+    // Reopen cleanly: verified ranges from startup footer reading populate meta_cache directly
+    // without a second Run::open or empty-range fallback.
+    let mut reopened = DiskStore::open(dir, dev, &tables, cfg, clock.clone(), 2).unwrap();
+    let cached_run = reopened
+        .meta_cache()
+        .get(rdel_id)
+        .expect("range-delete run must be cached from startup");
+    assert!(cached_run.deletes(&zero_rs_state::disk::encode_key(TableId(1), b"k-03")));
+
+    let ver = reopened.disk_version();
+    for i in 2..=5u8 {
+        let key = format!("k-{i:02}");
+        let mut out = Vec::new();
+        assert!(
+            !ver.get(TableId(1), key.as_bytes(), &mut out).unwrap(),
+            "{key} must stay deleted after reopen"
+        );
+    }
+    for i in [1u8, 6, 7] {
+        let key = format!("k-{i:02}");
+        let mut out = Vec::new();
+        assert!(ver.get(TableId(1), key.as_bytes(), &mut out).unwrap());
+        assert_eq!(out, format!("v-{i:02}").as_bytes());
+    }
+    assert_eq!(
+        collect_table(&*ver, TableId(1))
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![b"k-01".to_vec(), b"k-06".to_vec(), b"k-07".to_vec()]
+    );
+
+    // Warm pinned blocks via prefetcher and confirm get_in_memory also honors range deletion.
+    loop {
+        match reopened.step_prefetch(clock.now()).unwrap() {
+            PrefetchStep::Done { .. } => break,
+            PrefetchStep::Wait(ns) => clock.advance(ns),
+            PrefetchStep::Loaded { damaged, .. } => assert!(damaged.is_empty()),
+        }
+    }
+    assert_eq!(
+        reopened.disk_version().get_in_memory(TableId(1), b"k-03"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn settings_mismatch_leaves_device_dir_and_temps_untouched() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(32, (*clock).clone());
+    let tables = sample_tables();
+    let cfg = base_config(&tables, 1 << 20, 10_000);
+
+    // Case 1: sealed checkpoint with mismatched settings must NOT touch empty device_dir.
+    let part1 = disk.dir("part1");
+    let dev_init = disk.dir("dev_init");
+    let mut store = DiskStore::open(
+        part1.clone(),
+        dev_init,
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    if let Some(w) = store.record(Lsn(1)) {
+        w.put(TableId(1), b"a", b"1");
+    }
+    store.freeze_boundary(true, b"s1".to_vec());
+    drain_all_steps(&mut store);
+    drop(store);
+
+    let fresh_dev = disk.dir("fresh_dev");
+    assert!(!fresh_dev.exists(DEVICE_RECORD_NAME).unwrap());
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.stated_device_rate = None;
+    bad_cfg.settings.tier_ratio = 9;
+    assert!(matches!(
+        DiskStore::open(
+            part1,
+            fresh_dev.clone(),
+            &tables,
+            bad_cfg.clone(),
+            clock.clone(),
+            2
+        ),
+        Err(DiskOpenError::Ladder(LadderError::SettingsMismatch(_)))
+    ));
+    assert!(
+        !fresh_dev.exists(DEVICE_RECORD_NAME).unwrap(),
+        "settings mismatch must not create or mutate device record"
+    );
+
+    // Case 2: unsealed intact `.intent` only (no `.seal`) with mismatched settings still refuses
+    // BEFORE removing any leftover `.tmp` file.
+    let part2 = disk.dir("part2");
+    let intent = zero_rs_state::listing::Intent {
+        settings: cfg.settings.clone(),
+        boundary: 1,
+        position: 1,
+        places: Vec::new(),
+        merges: Vec::new(),
+        files: Vec::new(),
+        pieces: Vec::new(),
+        small: Vec::new(),
+    };
+    let _ = checkpoint::write_intent(&*part2, &intent, Reads::Direct).unwrap();
+    {
+        let mut t = part2.create("unsealed.tmp").unwrap();
+        t.write_at(0, b"keep").unwrap();
+        t.sync().unwrap();
+    }
+    part2.sync().unwrap();
+
+    let fresh_dev2 = disk.dir("fresh_dev2");
+    assert!(matches!(
+        DiskStore::open(
+            part2.clone(),
+            fresh_dev2.clone(),
+            &tables,
+            bad_cfg,
+            clock,
+            3
+        ),
+        Err(DiskOpenError::Ladder(LadderError::SettingsMismatch(_)))
+    ));
+    assert!(
+        part2.exists("unsealed.tmp").unwrap(),
+        "intent settings mismatch must not delete temp files"
+    );
+    assert!(!fresh_dev2.exists(DEVICE_RECORD_NAME).unwrap());
+}
+
+#[test]
+fn range_limit_zero_kept_and_flush_adoption_hash_check() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(33, (*clock).clone());
+    let part = disk.dir("part");
+    let dev = disk.dir("dev");
+    let tables = vec![TableSpec::records(TableId(1), "t").filter_bits(10)];
+    let cfg = base_config(&tables, 1 << 20, 10_000);
+
+    let mut store = DiskStore::open(part.clone(), dev, &tables, cfg.clone(), clock, 1).unwrap();
+    let mut mem = MemStore::new(&tables);
+
+    // Empty store: limit == 0 returns Ok(true) on both MemStore and DiskStore.
+    assert!(
+        store
+            .version()
+            .range(TableId(1), KeyRange::all(), 0, &mut |_, _| {
+                panic!("must not visit with limit 0")
+            })
+            .unwrap()
+    );
+    assert!(
+        mem.version()
+            .range(TableId(1), KeyRange::all(), 0, &mut |_, _| {
+                panic!("must not visit with limit 0")
+            })
+            .unwrap()
+    );
+
+    if let Some(w) = store.record(Lsn(5)) {
+        w.put(TableId(1), b"alpha", b"payload");
+    }
+    if let Some(w) = mem.record(Lsn(5)) {
+        w.put(TableId(1), b"alpha", b"payload");
+    }
+    let _ = store.publish();
+    let _ = mem.publish();
+
+    // Non-empty store: limit == 0 returns Ok(false) matching MemStore.
+    let d_done = store
+        .version()
+        .range(TableId(1), KeyRange::all(), 0, &mut |_, _| {
+            panic!("must not visit with limit 0")
+        })
+        .unwrap();
+    let m_done = mem
+        .version()
+        .range(TableId(1), KeyRange::all(), 0, &mut |_, _| {
+            panic!("must not visit with limit 0")
+        })
+        .unwrap();
+    assert!(!m_done);
+    assert_eq!(d_done, m_done);
+
+    // StateVersion::kept returns 0 for older >= position and > 0 for older < position.
+    let ver = store.version();
+    assert_eq!(ver.position(), Lsn(5));
+    assert_eq!(ver.kept(Lsn(5)), 0);
+    assert_eq!(ver.kept(Lsn(6)), 0);
+    assert!(ver.kept(Lsn(4)) > 0);
+    assert!(ver.kept(Lsn(0)) > 0);
+
+    // Flush adoption checks both byte length and index+footer SHA-256 hash.
+    store.freeze_boundary(false, Vec::new());
+    let out = store.flush_next().unwrap().unwrap();
+    let fid = out.file.unwrap();
+    let run = store.meta_cache().get(fid).unwrap();
+    let file = part.open(&fid.file_name()).unwrap();
+    let actual_len = file.len().unwrap();
+    let blocks = zero_rs_state::run::FileBlocks::new(&*file, 4096, Reads::Direct);
+    let actual_hash = run.footer_hash(&blocks).unwrap();
+    let mut wrong_hash = actual_hash;
+    wrong_hash[0] ^= 0xff;
+
+    assert!(
+        zero_rs_state::ladder::adopt_flush_run(
+            &*part,
+            out.boundary,
+            run.footer(),
+            actual_len + 4096,
+            &actual_hash,
+            &cfg.settings,
+            Reads::Direct,
+        )
+        .unwrap()
+        .is_none(),
+        "wrong length must refuse flush adoption"
+    );
+    assert!(
+        zero_rs_state::ladder::adopt_flush_run(
+            &*part,
+            out.boundary,
+            run.footer(),
+            actual_len,
+            &wrong_hash,
+            &cfg.settings,
+            Reads::Direct,
+        )
+        .unwrap()
+        .is_none(),
+        "wrong footer hash must refuse flush adoption"
+    );
+    let adopted = zero_rs_state::ladder::adopt_flush_run(
+        &*part,
+        out.boundary,
+        run.footer(),
+        actual_len,
+        &actual_hash,
+        &cfg.settings,
+        Reads::Direct,
+    )
+    .unwrap()
+    .expect("matching length and footer hash must adopt");
+    assert_eq!(adopted.layout, *run.layout());
+}
+
+#[test]
+fn merge_device_io_ns_counts_input_reads() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(34, (*clock).clone());
+    let part = disk.dir("part");
+    let dev = disk.dir("dev");
+    let tables = vec![TableSpec::records(TableId(1), "t").filter_bits(10)];
+    let mut cfg = base_config(&tables, 1 << 20, 10_000);
+    cfg.settings.tier_ratio = 2;
+    cfg.run_merges_in_step = false;
+
+    let mut store =
+        DiskStore::open(part.clone(), dev, &tables, cfg.clone(), clock.clone(), 1).unwrap();
+    if let Some(w) = store.record(Lsn(1)) {
+        w.put(TableId(1), b"k1", b"value-one");
+    }
+    store.freeze_boundary(false, Vec::new());
+    let _ = store.flush_next().unwrap();
+
+    if let Some(w) = store.record(Lsn(2)) {
+        w.delete(TableId(1), b"k1");
+    }
+    store.freeze_boundary(false, Vec::new());
+    let _ = store.flush_next().unwrap();
+
+    let pieces = store.take_planned_pieces();
+    assert!(!pieces.is_empty());
+
+    // Arm deterministic per-I/O stall so every disk read advances SimClock by 5_000 ns.
+    disk.set_faults(zr_io::Faults {
+        stall: (1, 1),
+        stall_for: (5_000, 5_000),
+        ..zr_io::Faults::default()
+    });
+
+    let pacer = Mutex::new(zero_rs_state::merge::Pacer::new(0));
+    let io_ns = std::sync::atomic::AtomicU64::new(0);
+    let opts = MergeOptions {
+        drop_tombstones: Some(true), // cancel k1 + delete -> ZERO output files written!
+        pacer: Some((&pacer, &*clock)),
+        device_io_ns: Some(&io_ns),
+        ..MergeOptions::default()
+    };
+    let out = zero_rs_state::merge::execute_piece(
+        part.clone(),
+        &pieces[0],
+        &cfg.settings,
+        Reads::Direct,
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        out.written.is_empty(),
+        "tombstone cancellation wrote no file"
+    );
+    assert!(
+        io_ns.load(Ordering::Relaxed) >= 5_000,
+        "input run reads must contribute to device_io_ns even with zero output files"
+    );
+
+    // DirRunSource::with_io_timer also credits input block reads.
+    let src_io = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let src = zero_rs_state::merge::DirRunSource::new(part, &cfg.settings, Reads::Direct, None)
+        .with_io_timer(src_io.clone(), clock);
+    let _ = store
+        .levels()
+        .installed()
+        .scan_forward(&src, &cfg.settings, b"", None)
+        .unwrap();
+    assert!(src_io.load(Ordering::Relaxed) >= 5_000);
 }

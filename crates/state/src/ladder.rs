@@ -29,6 +29,7 @@ use crate::format::{FileId, FormatError, Settings};
 use crate::levels::{FileMeta, Levels};
 use crate::listing::{DamageMark, Intent, SEAL_HASH_LEN, Seal, SealedFile};
 use crate::merge::DeviceCounters;
+use crate::parity::Layout;
 use crate::rule;
 use crate::run::{self, FileBlocks, Reads, Run, RunError};
 use crate::scrub::{self, RunScrubOutcome, ScrubMode};
@@ -129,6 +130,9 @@ impl fmt::Display for LadderError {
 
 impl std::error::Error for LadderError {}
 
+/// Coalesced half-open `[start, end)` range deletions verified for a single run file.
+pub type RunRanges = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Verified checkpoint state loaded at startup.
 #[derive(Clone, Debug)]
 pub struct RecoveredCheckpoint {
@@ -140,6 +144,10 @@ pub struct RecoveredCheckpoint {
     pub intent: Intent,
     /// Decoded footers of every live file in `seal`, keyed by [`FileId`].
     pub footers: BTreeMap<FileId, Footer>,
+    /// Verified file layouts of every live file in `seal`, keyed by [`FileId`].
+    pub layouts: BTreeMap<FileId, Layout>,
+    /// Verified range deletions of every live file in `seal`, keyed by [`FileId`].
+    pub ranges: BTreeMap<FileId, RunRanges>,
     /// Total filter and index bytes declared across all live footers (for initial cache sizing).
     pub declared_part_bytes: u64,
 }
@@ -191,10 +199,9 @@ pub fn recover(
 
     let listing = checkpoint::list_checkpoints(dir)?;
 
-    // First verify that NO intact seal file disagrees with `configured` settings before we touch
-    // any temporary file, repair any run, or drop down the ladder.
-    let mut decoded_seals: Vec<(u64, Result<(Seal, [u8; SEAL_HASH_LEN]), CheckpointError>)> =
-        Vec::with_capacity(listing.seals.len());
+    // First verify that NO intact seal or intent file disagrees with `configured` settings before
+    // we touch any temporary file, repair any run, or drop down the ladder.
+    let mut decoded_seals = Vec::with_capacity(listing.seals.len());
     for &boundary in listing.seals.iter().rev() {
         let res = checkpoint::read_seal(dir, boundary, opts.reads);
         if let Ok((ref seal, _)) = res {
@@ -205,6 +212,19 @@ pub fn recover(
                 .map_err(LadderError::SettingsMismatch)?;
         }
         decoded_seals.push((boundary, res));
+    }
+    let mut decoded_intents: BTreeMap<u64, Result<Intent, CheckpointError>> = BTreeMap::new();
+    for &boundary in &listing.intents {
+        let res = checkpoint::read_intent(dir, boundary, opts.reads);
+        if let Ok(ref intent) = res {
+            rule::check_version(intent.settings.rule_version)
+                .map_err(LadderError::SettingsMismatch)?;
+            intent
+                .settings
+                .compare(configured)
+                .map_err(LadderError::SettingsMismatch)?;
+        }
+        decoded_intents.insert(boundary, res);
     }
 
     let stale_temps_removed = if opts.read_only {
@@ -217,7 +237,7 @@ pub fn recover(
         }
     };
 
-    let mut damage_tracker = DamageTracker::load(dir).unwrap_or_else(|_| DamageTracker::new());
+    let mut damage_tracker = DamageTracker::load(dir).unwrap_or_default();
 
     if decoded_seals.is_empty() {
         let levels = Levels::new(configured.clone()).map_err(LadderError::SettingsMismatch)?;
@@ -254,7 +274,11 @@ pub fn recover(
             }
         };
 
-        let intent = match checkpoint::read_intent(dir, *boundary, opts.reads) {
+        let intent_res = match decoded_intents.remove(boundary) {
+            Some(r) => r,
+            None => checkpoint::read_intent(dir, *boundary, opts.reads),
+        };
+        let intent = match intent_res {
             Ok(int) => {
                 rule::check_version(int.settings.rule_version)
                     .map_err(LadderError::SettingsMismatch)?;
@@ -403,14 +427,20 @@ pub fn recover(
             continue;
         }
 
-        // Build `FileMeta` for each verified run file.
+        // Build `FileMeta` for each verified run file while preserving its already-verified
+        // footer, layout, and range deletions so callers never re-read or lose range tombstones.
         let mut metas = Vec::with_capacity(verified.len());
         let mut footers = BTreeMap::new();
+        let mut layouts = BTreeMap::new();
+        let mut ranges = BTreeMap::new();
         let mut meta_err: Option<PeerRepairFile> = None;
         for of in verified {
-            match build_meta_from_dir(dir, &of, bs, configured.parity, opts.reads) {
+            match build_meta_from_dir(dir, &of, bs, opts.reads) {
                 Ok(meta) => {
-                    footers.insert(of.sealed.id, of.footer);
+                    let id = of.sealed.id;
+                    footers.insert(id, of.footer);
+                    layouts.insert(id, of.layout);
+                    ranges.insert(id, of.ranges);
                     metas.push(meta);
                 }
                 Err(reason) => {
@@ -479,6 +509,8 @@ pub fn recover(
                 seal_hash,
                 intent,
                 footers,
+                layouts,
+                ranges,
                 declared_part_bytes,
             }),
             kept_seals,
@@ -521,15 +553,13 @@ fn build_meta_from_dir(
     dir: &dyn Dir,
     of: &OpenedFooter,
     bs: usize,
-    parity: crate::format::Parity,
     reads: Reads,
 ) -> Result<FileMeta, String> {
     let file = dir
         .open(&of.sealed.id.file_name())
         .map_err(|e| e.to_string())?;
     let blocks = FileBlocks::new(&*file, bs, reads);
-    let run =
-        Run::open(&blocks, of.sealed.id, of.sealed.len, bs, parity).map_err(|e| e.to_string())?;
+    let run = Run::from_parts(of.footer.clone(), of.layout, of.ranges.clone());
     FileMeta::from_run(&run, &blocks, of.sealed.level, of.sealed.footer_hash)
         .map_err(|e| e.to_string())
 }
@@ -541,17 +571,22 @@ pub struct AdoptedFlush {
     pub meta: FileMeta,
     /// Verified footer of the adopted file.
     pub footer: Footer,
+    /// Verified parity/trailer layout matching the adopted file on disk.
+    pub layout: Layout,
     /// Filter parts and index blocks read from the adopted file so they can enter the cache.
     pub pinned: Vec<(u32, Arc<[u8]>)>,
 }
 
 /// Checks whether the flushed run `FileId(boundary, 0, 0)` already exists whole on disk and
-/// matches `expected_footer` (id, level 0, last flag, empty inputs, log span, counts, and key
-/// span). Returns `Ok(Some(...))` when it can be adopted without rewriting.
+/// matches `expected_footer`, `expected_len`, and `expected_footer_hash` (id, level 0, last flag,
+/// empty inputs, log span, counts, key span, byte length, and index+footer SHA-256). Returns
+/// `Ok(Some(...))` when it can be adopted without rewriting.
 pub fn adopt_flush_run(
     dir: &dyn Dir,
     boundary: u64,
     expected_footer: &Footer,
+    expected_len: u64,
+    expected_footer_hash: &[u8; 32],
     settings: &Settings,
     reads: Reads,
 ) -> Result<Option<AdoptedFlush>, RunError> {
@@ -567,6 +602,9 @@ pub fn adopt_flush_run(
     }
     let file = dir.open(&name).map_err(RunError::Io)?;
     let len = file.len().map_err(RunError::Io)?;
+    if len != expected_len {
+        return Ok(None);
+    }
     let blocks = FileBlocks::new(&*file, bs, reads);
     let run = Run::open(&blocks, id, len, bs, settings.parity)?;
     let found = run.footer();
@@ -583,7 +621,11 @@ pub fn adopt_flush_run(
         return Ok(None);
     }
     let fhash = run.footer_hash(&blocks)?;
+    if fhash != *expected_footer_hash {
+        return Ok(None);
+    }
     let meta = FileMeta::from_run(&run, &blocks, 0, fhash)?;
+    let layout = *run.layout();
     let mut pinned = Vec::with_capacity(found.parts.len() + found.index.len());
     let mut buf = vec![0u8; bs];
     for p in &found.parts {
@@ -599,6 +641,7 @@ pub fn adopt_flush_run(
     Ok(Some(AdoptedFlush {
         meta,
         footer: found.clone(),
+        layout,
         pinned,
     }))
 }

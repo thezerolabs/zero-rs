@@ -1809,21 +1809,24 @@ thread_local! {
 }
 
 fn take_read_ring() -> Option<IoUring> {
-    READ_RING.with(|cell| {
-        if let Some(mut ring) = cell.borrow_mut().take() {
-            let sq_empty = ring.submission().is_empty();
-            let cq_empty = ring.completion().is_empty();
-            if sq_empty && cq_empty {
-                return Some(ring);
+    READ_RING
+        .try_with(|cell| {
+            if let Some(mut ring) = cell.borrow_mut().take() {
+                let sq_empty = ring.submission().is_empty();
+                let cq_empty = ring.completion().is_empty();
+                if sq_empty && cq_empty {
+                    return Some(ring);
+                }
+                drop(ring);
             }
-            drop(ring);
-        }
-        IoUring::new(READ_RING_ENTRIES).ok()
-    })
+            IoUring::new(READ_RING_ENTRIES).ok()
+        })
+        .ok()
+        .flatten()
 }
 
 fn put_read_ring(ring: IoUring) {
-    READ_RING.with(|cell| {
+    let _ = READ_RING.try_with(|cell| {
         *cell.borrow_mut() = Some(ring);
     });
 }
@@ -2012,6 +2015,33 @@ fn drain_read_cqes(
     }
 }
 
+struct InFlightGuard<'a> {
+    files: &'a mut [Option<fs::File>],
+    jobs: &'a mut [BatchReadJob],
+}
+
+impl InFlightGuard<'_> {
+    fn leak_in_flight(&mut self) {
+        for job in self.jobs.iter_mut() {
+            if job.in_flight {
+                if let Some(buf) = job.staging.take() {
+                    std::mem::forget(buf);
+                }
+                if let Some(file) = self.files.get_mut(job.file_idx).and_then(Option::take) {
+                    std::mem::forget(file);
+                }
+                job.in_flight = false;
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.leak_in_flight();
+    }
+}
+
 fn run_read_batch(
     mut ring: IoUring,
     files: &mut [Option<fs::File>],
@@ -2023,6 +2053,7 @@ fn run_read_batch(
         put_read_ring(ring);
         return;
     }
+    let mut guard = InFlightGuard { files, jobs };
     let mut counted_batch = false;
     let mut ring_broken = false;
 
@@ -2030,11 +2061,11 @@ fn run_read_batch(
         let mut remaining = 0usize;
         {
             let mut sq = ring.submission();
-            for (job_idx, job) in jobs.iter_mut().enumerate() {
+            for (job_idx, job) in guard.jobs.iter_mut().enumerate() {
                 if job.outcome.is_some() {
                     continue;
                 }
-                let Some(file) = files.get(job.file_idx).and_then(Option::as_ref) else {
+                let Some(file) = guard.files.get(job.file_idx).and_then(Option::as_ref) else {
                     job.outcome = Some(Err(io::Error::other("missing file descriptor for read")));
                     continue;
                 };
@@ -2067,8 +2098,9 @@ fn run_read_batch(
                 // unique to `job_idx` with at least `len32` writable bytes (aligned to
                 // `job.direct_align` for `O_DIRECT` reads). Neither `buf` nor `files[job.file_idx]`
                 // is touched or dropped while `job.in_flight` is true: we wait for the CQE before
-                // reading `buf`, and if `submit_and_wait` fails with entries still in flight we
-                // `mem::forget` every in-flight buffer and its owned `fs::File` descriptor so the
+                // reading `buf`, and if `submit_and_wait` fails or a panic unwinds with entries
+                // still in flight, `InFlightGuard::drop` runs before `ring` drops and
+                // `mem::forget`s every in-flight buffer and its owned `fs::File` descriptor so the
                 // kernel can never access freed memory or a closed/reused descriptor.
                 if unsafe { sq.push(&entry) }.is_err() {
                     ring_broken = true;
@@ -2095,21 +2127,21 @@ fn run_read_batch(
         while remaining > 0 {
             match ring.submit_and_wait(remaining) {
                 Ok(_) => {
-                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    drain_read_cqes(&mut ring, guard.jobs, &mut remaining, copy_into);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    drain_read_cqes(&mut ring, guard.jobs, &mut remaining, copy_into);
                 }
                 Err(err)
                     if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY))
                         && transient < READ_RING_TRANSIENT_RETRIES =>
                 {
                     transient += 1;
-                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    drain_read_cqes(&mut ring, guard.jobs, &mut remaining, copy_into);
                     std::thread::yield_now();
                 }
                 Err(err) => {
-                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    drain_read_cqes(&mut ring, guard.jobs, &mut remaining, copy_into);
                     if remaining > 0 {
                         fatal_err = Some(err);
                     }
@@ -2120,24 +2152,16 @@ fn run_read_batch(
 
         if let Some(err) = fatal_err {
             ring_broken = true;
-            for job in jobs.iter_mut() {
-                if job.in_flight {
-                    if let Some(buf) = job.staging.take() {
-                        std::mem::forget(buf);
-                    }
-                    if let Some(file) = files.get_mut(job.file_idx).and_then(Option::take) {
-                        std::mem::forget(file);
-                    }
-                    job.in_flight = false;
-                    job.outcome = Some(Err(io::Error::new(err.kind(), err.to_string())));
-                } else if job.outcome.is_none() {
+            guard.leak_in_flight();
+            for job in guard.jobs.iter_mut() {
+                if job.outcome.is_none() {
                     job.outcome = Some(Err(io::Error::new(err.kind(), err.to_string())));
                 }
             }
             break;
         }
         if ring_broken {
-            for job in jobs.iter_mut() {
+            for job in guard.jobs.iter_mut() {
                 if job.outcome.is_none() {
                     job.outcome = Some(Err(io::Error::other("io_uring submission queue full")));
                 }
@@ -2146,6 +2170,7 @@ fn run_read_batch(
         }
     }
 
+    drop(guard);
     if !ring_broken {
         let sq_empty = ring.submission().is_empty();
         let cq_empty = ring.completion().is_empty();
@@ -2333,8 +2358,11 @@ pub(crate) fn read_dir_direct_ranges_batch(
     counters: &Counters,
 ) -> Option<Vec<io::Result<usize>>> {
     let ring = take_read_ring()?;
-    let mut by_name: HashMap<String, Result<(usize, usize), (io::ErrorKind, String)>> =
-        HashMap::new();
+    enum DirectOpenCache {
+        Ready(usize, usize),
+        Failed(io::ErrorKind, String),
+    }
+    let mut by_name: HashMap<String, DirectOpenCache> = HashMap::new();
     let mut files: Vec<Option<fs::File>> = Vec::new();
     let mut slots: Vec<Option<io::Result<usize>>> = (0..ranges.len()).map(|_| None).collect();
     let mut jobs = Vec::with_capacity(ranges.len());
@@ -2346,8 +2374,8 @@ pub(crate) fn read_dir_direct_ranges_batch(
         }
         let opened = if let Some(cached_entry) = by_name.get(*name) {
             match cached_entry {
-                Ok(&pair) => Ok(pair),
-                Err((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+                DirectOpenCache::Ready(fi, align) => Ok((*fi, *align)),
+                DirectOpenCache::Failed(kind, msg) => Err(io::Error::new(*kind, msg.clone())),
             }
         } else {
             let full = dir_path.join(*name);
@@ -2392,11 +2420,14 @@ pub(crate) fn read_dir_direct_ranges_batch(
                     Ok((fi, eff_align))
                 });
             match &res {
-                Ok(&pair) => {
-                    by_name.insert((*name).to_string(), Ok(pair));
+                Ok((fi, align)) => {
+                    by_name.insert((*name).to_string(), DirectOpenCache::Ready(*fi, *align));
                 }
                 Err(err) => {
-                    by_name.insert((*name).to_string(), Err((err.kind(), err.to_string())));
+                    by_name.insert(
+                        (*name).to_string(),
+                        DirectOpenCache::Failed(err.kind(), err.to_string()),
+                    );
                 }
             }
             res

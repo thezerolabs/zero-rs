@@ -764,6 +764,9 @@ impl DeviceRateMonitor {
     }
 
     fn update_bind_warnings(&mut self, sample: &RateWindowSample) {
+        // Non-backlogged, held, and background-run windows are not recorded windows, so any
+        // prior bind warning intentionally stays latched until a later backlogged window clears
+        // it (or a measured rate replaces a provisional B).
         if !sample.backlogged
             || sample.duration_ns == 0
             || sample.hold_occurred
@@ -890,8 +893,7 @@ impl MeasureConfig {
     fn effective_chunk(&self) -> usize {
         let cap = usize::try_from(self.ring_bytes.max(1)).unwrap_or(usize::MAX);
         self.chunk_bytes
-            .max(4096)
-            .min(BG_RUN_MAX_IN_FLIGHT_BYTES)
+            .clamp(4096, BG_RUN_MAX_IN_FLIGHT_BYTES)
             .min(cap)
     }
 
@@ -909,7 +911,7 @@ impl MeasureConfig {
 /// Deterministic non-zero chunk payload used during measurement so storage compression or
 /// zero-page deduplication cannot inflate results.
 fn fill_measure_chunk(buf: &mut [u8], offset: u64) {
-    let mut x = offset.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f;
+    let mut x = (offset.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f) | 1;
     for chunk in buf.chunks_mut(8) {
         x ^= x << 13;
         x ^= x >> 7;
@@ -1415,7 +1417,7 @@ impl BackgroundMeasure {
             self.cap_reached = true;
             let _ = dir.remove(MEASURE_TEMP_NAME);
             let _ = dir.sync();
-            if let Some(s) = scrubber.as_deref_mut() {
+            if let Some(s) = scrubber {
                 s.resume_from_background_run();
             }
             write_device_record(dir, monitor.record(), self.config.reads)?;

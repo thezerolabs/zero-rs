@@ -798,9 +798,6 @@ pub fn handle_damaged_range(
             for m in marks {
                 tracker.record_in_memory(m);
             }
-            if !tracker.is_block_damaged(primary.file, primary.block) {
-                tracker.record_and_persist(ctx.dir, primary)?;
-            }
             if ctx.in_group {
                 Ok(RepairDisposition::NeedsPeer {
                     file: damage.file,

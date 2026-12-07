@@ -423,6 +423,36 @@ impl<'a> MergeOptions<'a> {
     }
 }
 
+type IoTimer<'a> = (&'a AtomicU64, &'a dyn Clock);
+
+fn io_timer<'a>(opts: &MergeOptions<'a>) -> Option<IoTimer<'a>> {
+    match (opts.device_io_ns, opts.pacer) {
+        (Some(acc), Some((_, clk))) => Some((acc, clk)),
+        _ => None,
+    }
+}
+
+fn time_io<R>(timer: Option<IoTimer<'_>>, f: impl FnOnce() -> R) -> R {
+    let Some((acc, clk)) = timer else {
+        return f();
+    };
+    let t0 = clk.now();
+    let out = f();
+    acc.fetch_add(clk.now().saturating_sub(t0), AtomOrd::Relaxed);
+    out
+}
+
+struct TimedBlocks<'a, B: Blocks + ?Sized> {
+    inner: &'a B,
+    timer: Option<IoTimer<'a>>,
+}
+
+impl<B: Blocks + ?Sized> Blocks for TimedBlocks<'_, B> {
+    fn read(&self, slot: u32, out: &mut [u8]) -> Result<(), RunError> {
+        time_io(self.timer, || self.inner.read(slot, out))
+    }
+}
+
 /// [`RunSource`] backed by a [`Dir`] and optional [`BlockCache`].
 pub struct DirRunSource {
     dir: Arc<dyn Dir>,
@@ -430,6 +460,7 @@ pub struct DirRunSource {
     parity: Parity,
     reads: Reads,
     cache: Option<Arc<BlockCache>>,
+    io_timer: Option<(Arc<AtomicU64>, Arc<dyn Clock>)>,
 }
 
 impl DirRunSource {
@@ -446,7 +477,14 @@ impl DirRunSource {
             parity: settings.parity,
             reads,
             cache,
+            io_timer: None,
         }
+    }
+
+    /// Attaches a monotonic clock and nanosecond accumulator charged for each input block read.
+    pub fn with_io_timer(mut self, acc: Arc<AtomicU64>, clock: Arc<dyn Clock>) -> DirRunSource {
+        self.io_timer = Some((acc, clock));
+        self
     }
 }
 
@@ -456,9 +494,16 @@ impl RunSource for DirRunSource {
         meta: &FileMeta,
         f: impl FnOnce(&Run, &dyn Blocks, Option<&BlockCache>) -> Result<R, RunError>,
     ) -> Result<R, RunError> {
-        let file = self.dir.open(&meta.id.file_name()).map_err(RunError::Io)?;
+        let timer = self
+            .io_timer
+            .as_ref()
+            .map(|(acc, clk)| (acc.as_ref(), clk.as_ref()));
+        let file = time_io(timer, || {
+            self.dir.open(&meta.id.file_name()).map_err(RunError::Io)
+        })?;
         let len = file.len().map_err(RunError::Io)?;
-        let blocks = FileBlocks::new(&*file, self.block_size, self.reads);
+        let raw = FileBlocks::new(&*file, self.block_size, self.reads);
+        let blocks = TimedBlocks { inner: &raw, timer };
         let run = Run::open(&blocks, meta.id, len, self.block_size, self.parity)?;
         f(&run, &blocks, self.cache.as_deref())
     }
@@ -576,7 +621,7 @@ pub fn inspect_adoption(
 }
 
 /// Opens a single run file and streams entries one data block at a time (`O(block_size)` RAM).
-struct OpenFileCursor {
+struct OpenFileCursor<'a> {
     file: Box<dyn File>,
     run: Run,
     block_size: usize,
@@ -588,9 +633,10 @@ struct OpenFileCursor {
     at: usize,
     end: Option<Vec<u8>>,
     bytes_read: u64,
+    timer: Option<IoTimer<'a>>,
 }
 
-impl OpenFileCursor {
+impl<'a> OpenFileCursor<'a> {
     fn open(
         dir: &dyn Dir,
         meta: &FileMeta,
@@ -598,11 +644,15 @@ impl OpenFileCursor {
         reads: Reads,
         start: &[u8],
         end: Option<Vec<u8>>,
-    ) -> Result<OpenFileCursor, RunError> {
+        timer: Option<IoTimer<'a>>,
+    ) -> Result<OpenFileCursor<'a>, RunError> {
         let bs = settings.block_size as usize;
-        let file = dir.open(&meta.id.file_name()).map_err(RunError::Io)?;
+        let file = time_io(timer, || {
+            dir.open(&meta.id.file_name()).map_err(RunError::Io)
+        })?;
         let len = file.len().map_err(RunError::Io)?;
-        let blocks = FileBlocks::new(&*file, bs, reads);
+        let raw = FileBlocks::new(&*file, bs, reads);
+        let blocks = TimedBlocks { inner: &raw, timer };
         let run = Run::open(&blocks, meta.id, len, bs, settings.parity)?;
         let data_blocks = run.footer().data_blocks;
 
@@ -618,13 +668,18 @@ impl OpenFileCursor {
             at: 0,
             end,
             bytes_read: 0,
+            timer,
         };
 
         let dir_entries = &cur.run.footer().index;
         let d = dir_entries.partition_point(|e| e.last_key.as_slice() < start);
         if let Some(e) = dir_entries.get(d) {
             let mut ib = vec![0u8; bs];
-            let blocks = FileBlocks::new(&*cur.file, bs, reads);
+            let raw = FileBlocks::new(&*cur.file, bs, reads);
+            let blocks = TimedBlocks {
+                inner: &raw,
+                timer: cur.timer,
+            };
             blocks.read(e.slot, &mut ib)?;
             cur.bytes_read += bs as u64;
             if crate::block::trailer_crc(&ib) != e.crc {
@@ -658,7 +713,11 @@ impl OpenFileCursor {
             return Ok(());
         }
         let bs = self.block_size;
-        let blocks = FileBlocks::new(&*self.file, bs, self.reads);
+        let raw = FileBlocks::new(&*self.file, bs, self.reads);
+        let blocks = TimedBlocks {
+            inner: &raw,
+            timer: self.timer,
+        };
         blocks.read(self.slot, &mut self.block_buf)?;
         self.bytes_read += bs as u64;
         let header = crate::block::check(&self.block_buf, footer.id, self.slot)?;
@@ -753,26 +812,28 @@ impl OpenFileCursor {
 
 /// Streams across a single sorted input [`RunGroup`], holding at most one open file and one block
 /// buffer at a time.
-struct StreamRun<'s> {
+struct StreamRun<'a> {
     files: Vec<FileMeta>,
     next_file: usize,
-    current: Option<OpenFileCursor>,
+    current: Option<OpenFileCursor<'a>>,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     range_idx: usize,
     start: Vec<u8>,
     end: Option<Vec<u8>>,
-    settings: &'s Settings,
+    settings: &'a Settings,
     reads: Reads,
     bytes_read: u64,
+    timer: Option<IoTimer<'a>>,
 }
 
-impl<'s> StreamRun<'s> {
+impl<'a> StreamRun<'a> {
     fn new(
         files: Vec<FileMeta>,
         range: &KeyRange,
-        settings: &'s Settings,
+        settings: &'a Settings,
         reads: Reads,
-    ) -> StreamRun<'s> {
+        timer: Option<IoTimer<'a>>,
+    ) -> StreamRun<'a> {
         let mut ranges = Vec::new();
         for f in &files {
             for (s, e) in &f.ranges {
@@ -792,6 +853,7 @@ impl<'s> StreamRun<'s> {
             settings,
             reads,
             bytes_read: 0,
+            timer,
         }
     }
 
@@ -819,6 +881,7 @@ impl<'s> StreamRun<'s> {
                 self.reads,
                 &self.start,
                 self.end.clone(),
+                self.timer,
             )?;
             self.current = Some(cur);
         }
@@ -925,7 +988,8 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
     }
 
     fn drain_checked(&mut self) -> Result<(), RunError> {
-        for c in self.writer.take_checked() {
+        let checked = time_io(io_timer(self.opts), || self.writer.take_checked());
+        for c in checked {
             c.outcome?;
             if let Some(parts) = self.pending_pinned.remove(&c.id)
                 && let Some(cache) = self.opts.cache
@@ -964,16 +1028,7 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
 
         let len = built.image.len() as u64;
         pace_bytes(self.opts, len);
-        let io_start = self
-            .opts
-            .device_io_ns
-            .and_then(|_| self.opts.pacer.map(|(_, clk)| clk.now()));
-        self.writer.write(&built)?;
-        if let (Some(acc), Some(t0), Some((_, clk))) =
-            (self.opts.device_io_ns, io_start, self.opts.pacer)
-        {
-            acc.fetch_add(clk.now().saturating_sub(t0), AtomOrd::Relaxed);
-        }
+        time_io(io_timer(self.opts), || self.writer.write(&built))?;
         self.stats.bytes_written = self.stats.bytes_written.saturating_add(len);
         if let Some(c) = self.opts.counters {
             c.add_written(len);
@@ -1166,7 +1221,8 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
         }
 
         let cache = self.opts.cache;
-        for c in self.writer.finish() {
+        let finished = time_io(io_timer(self.opts), || self.writer.finish());
+        for c in finished {
             c.outcome?;
             if let Some(parts) = self.pending_pinned.remove(&c.id)
                 && let Some(cache) = cache
@@ -1267,10 +1323,14 @@ fn execute_erase_cut(
         });
     }
 
+    let timer = io_timer(opts);
     let bs = settings.block_size as usize;
-    let file = dir.open(&target.id.file_name()).map_err(RunError::Io)?;
+    let file = time_io(timer, || {
+        dir.open(&target.id.file_name()).map_err(RunError::Io)
+    })?;
     let len = file.len().map_err(RunError::Io)?;
-    let blocks = FileBlocks::new(&*file, bs, reads);
+    let raw = FileBlocks::new(&*file, bs, reads);
+    let blocks = TimedBlocks { inner: &raw, timer };
     let run = Run::open(&blocks, target.id, len, bs, settings.parity)?;
     let out_id = FileId::new(piece.boundary, u32::from(piece.job), 0)?;
     let cap = builder_capacity(len, settings.block_size, len);
@@ -1298,8 +1358,9 @@ fn execute_erase_cut(
         let wlen = built.image.len() as u64;
         pace_bytes(opts, wlen);
         let mut writer = RunWriter::new(dir, reads);
-        writer.write(&built)?;
-        for c in writer.finish() {
+        time_io(timer, || writer.write(&built))?;
+        let finished = time_io(timer, || writer.finish());
+        for c in finished {
             c.outcome?;
         }
         stats.bytes_written = wlen;
@@ -1408,7 +1469,13 @@ fn execute_merge_piece(
             continue;
         }
         files.sort_by(|a, b| a.first_key.cmp(&b.first_key).then_with(|| a.id.cmp(&b.id)));
-        streams.push(StreamRun::new(files, range, settings, reads));
+        streams.push(StreamRun::new(
+            files,
+            range,
+            settings,
+            reads,
+            io_timer(opts),
+        ));
     }
 
     // Collect retained output range deletions (dropped when `drop_tombstones` is true).

@@ -975,6 +975,20 @@ impl Dir for CountedDir {
     ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
         self.inner.lock_anywhere(name)
     }
+
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_direct_ranges(ranges)
+    }
 }
 
 /// The directory of a replica's log as its readers are given it: it counts
@@ -1084,6 +1098,20 @@ impl Dir for ListedDir {
         name: &str,
     ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
         self.inner.lock_anywhere(name)
+    }
+
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_ranges(ranges)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        self.inner.read_direct_ranges(ranges)
     }
 }
 
