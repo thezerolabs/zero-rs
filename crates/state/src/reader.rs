@@ -466,6 +466,10 @@ struct Hold {
     has_export: std::sync::atomic::AtomicBool,
     #[cfg(not(all(test, loom)))]
     export_lease: std::sync::Mutex<Option<ExportLease>>,
+    #[cfg(not(all(test, loom)))]
+    has_pins: std::sync::atomic::AtomicBool,
+    #[cfg(not(all(test, loom)))]
+    pinned_files: std::sync::Mutex<Option<Version>>,
 }
 
 impl Hold {
@@ -484,6 +488,10 @@ impl Hold {
             has_export: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(all(test, loom)))]
             export_lease: std::sync::Mutex::new(None),
+            #[cfg(not(all(test, loom)))]
+            has_pins: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(all(test, loom)))]
+            pinned_files: std::sync::Mutex::new(None),
         }
     }
 
@@ -503,6 +511,15 @@ impl Hold {
         self.position.store(published.position.0, Ordering::Relaxed);
         self.opened.store(opened, Ordering::Relaxed);
         self.deadline.store(deadline, Ordering::Relaxed);
+        #[cfg(not(all(test, loom)))]
+        if extra & EXPORTED == 0 && !published.version.run_files().is_empty() {
+            *self
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(published.version.clone());
+            self.has_pins
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.write_version(Some(published.version.clone()));
         self.word.store(LIVE | VIEW | extra, Ordering::Release);
     }
@@ -626,15 +643,10 @@ impl Hold {
         }
     }
 
-    /// Sets the mark, and why, on a live hold that is not revoked yet. With
-    /// no call in flight the revoker hands the version back itself;
-    /// otherwise the last call to leave does. Never waits.
-    fn revoke(&self, why: u64) -> bool {
-        self.revoke_masked(why, 0)
-    }
-
-    /// Sets the mark like [`Hold::revoke`], failing if any bit in `forbid` is
-    /// already set on `word`.
+    /// Sets the mark, and why, on a live hold that is not revoked yet, failing
+    /// if any bit in `forbid` is already set on `word`. With no call in flight
+    /// the revoker hands the version back itself; otherwise the last call to
+    /// leave does. Never waits.
     fn revoke_masked(&self, why: u64, forbid: u64) -> bool {
         let mut word = self.word.load(Ordering::Relaxed);
         loop {
@@ -660,10 +672,26 @@ impl Hold {
     /// Hands the version back, once for each hold: the slot's reference is
     /// let go, so the version's memory goes back to the store unless the
     /// store or another hold still keeps it.
+    ///
+    /// When the hold carries an export lease, dropping the last lease on a
+    /// file unlinks and syncs `exports/` synchronously; keep export expiry
+    /// housekeeping off the partition command thread.
     fn hand_back(&self) {
         let version = self.write_version(None);
         self.handed.fetch_add(1, Ordering::Relaxed);
         drop(version);
+        #[cfg(not(all(test, loom)))]
+        if self
+            .has_pins
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let pinned = self
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(pinned);
+        }
         #[cfg(not(all(test, loom)))]
         if self
             .has_export
@@ -1033,6 +1061,17 @@ impl Shared {
         }
         let kind_idx = hold.kind.load(Ordering::Relaxed) as usize;
         drop(slot_lease);
+        if hold
+            .has_pins
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let pinned = hold
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(pinned);
+        }
         if let Some(current) = self.current.get(kind_idx) {
             let named = (generation << SLOT_BITS) | slot as u64;
             let _ = current.compare_exchange(named, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -1040,6 +1079,31 @@ impl Shared {
         self.views_made_exports.fetch_add(1, Ordering::Relaxed);
         hold.drop_view();
         Ok(())
+    }
+
+    /// Collects every [`FileId`] referenced by a non-exported hold whose
+    /// version has not yet been handed back (`LIVE != 0 && GONE == 0`),
+    /// including revoked holds (`MARK != 0`) that still have reader calls in
+    /// flight. Never touches `hold.version`, preserving `stalls == 0`.
+    pub(crate) fn pinned_pooled_files(&self, out: &mut std::collections::BTreeSet<FileId>) {
+        for hold in self.holds.iter() {
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE == 0 || word & GONE != 0 || word & EXPORTED != 0 {
+                continue;
+            }
+            if !hold.has_pins.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let guard = hold
+                .pinned_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(version) = guard.as_deref() {
+                for &(id, _) in version.run_files() {
+                    out.insert(id);
+                }
+            }
+        }
     }
 
     pub(crate) fn revoke_slot_for_budget(&self, slot: usize, generation: u64) -> bool {
@@ -1395,7 +1459,7 @@ impl Readers {
     }
 
     #[cfg(not(all(test, loom)))]
-    pub(crate) fn attach_export_gate(&self, gate: std::sync::Arc<dyn pool::ExportGate>) {
+    fn attach_export_gate(&self, gate: std::sync::Arc<dyn pool::ExportGate>) {
         *self
             .shared
             .export_gate
@@ -1404,12 +1468,12 @@ impl Readers {
     }
 
     #[cfg(not(all(test, loom)))]
-    pub(crate) fn shared_handle(&self) -> Arc<Shared> {
+    fn shared_handle(&self) -> Arc<Shared> {
         self.shared.clone()
     }
 
     #[cfg(not(all(test, loom)))]
-    pub(crate) fn view_hold_ns(&self) -> Nanos {
+    fn view_hold_ns(&self) -> Nanos {
         self.shared.view_hold
     }
 }

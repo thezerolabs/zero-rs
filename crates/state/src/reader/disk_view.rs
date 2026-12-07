@@ -37,11 +37,11 @@ const MAX_SPLIT_INDEX_BLOCKS: usize = 4_096;
 
 /// Directory view shared by a partition's reader snapshots.
 ///
-/// While no export has ever been created on the partition (`exports` unset),
-/// every read passes straight through to `primary` with zero overhead. Once
-/// an export link exists in `exports/`, reads check `exports/` first (where
-/// hard-linked run files remain intact even after merges unlink their primary
-/// names) and fall back to `primary` on [`io::ErrorKind::NotFound`].
+/// Reads check `primary` first (preserving full batched multi-range I/O on the
+/// hot path even after exports have been created). Only on
+/// [`io::ErrorKind::NotFound`] do reads re-read `exports` and retry inside the
+/// `exports/` subdirectory, where hard links are always synced before primary
+/// unlinks, avoiding any promotion-vs-unlink race.
 pub struct ExportAwareDir {
     primary: Arc<dyn Dir>,
     exports: Arc<OnceLock<Arc<dyn Dir>>>,
@@ -79,23 +79,24 @@ impl Dir for ExportAwareDir {
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
-        if let Some(exp) = self.exports.get()
-            && exp.exists(name)?
-        {
+        if self.primary.exists(name)? {
             return Ok(true);
         }
-        self.primary.exists(name)
+        if let Some(exp) = self.exports.get() {
+            return exp.exists(name);
+        }
+        Ok(false)
     }
 
     fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
-        if let Some(exp) = self.exports.get() {
-            match exp.open(name) {
-                Ok(file) => return Ok(file),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
+        match self.primary.open(name) {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match self.exports.get() {
+                Some(exp) => exp.open(name),
+                None => Err(err),
+            },
+            Err(err) => Err(err),
         }
-        self.primary.open(name)
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
@@ -143,11 +144,17 @@ impl Dir for ExportAwareDir {
     }
 
     fn direct(&self) -> io::Result<Arc<dyn Dir>> {
-        self.primary.direct()
+        Ok(Arc::new(ExportAwareDir {
+            primary: self.primary.direct()?,
+            exports: Arc::clone(&self.exports),
+        }))
     }
 
     fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
-        self.primary.writes_in_flight(k)
+        Ok(Arc::new(ExportAwareDir {
+            primary: self.primary.writes_in_flight(k)?,
+            exports: Arc::clone(&self.exports),
+        }))
     }
 
     fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
@@ -166,17 +173,22 @@ impl Dir for ExportAwareDir {
         &self,
         ranges: &mut [(&str, u64, &mut [u8])],
     ) -> io::Result<Vec<io::Result<usize>>> {
+        let mut results = self.primary.read_ranges(ranges)?;
         let Some(exp) = self.exports.get() else {
-            return self.primary.read_ranges(ranges);
+            return Ok(results);
         };
-        let mut results = exp.read_ranges(ranges)?;
-        for (idx, res) in results.iter_mut().enumerate() {
-            if matches!(res, Err(err) if err.kind() == io::ErrorKind::NotFound) {
-                let (name, offset, buf) = &mut ranges[idx];
-                *res = self
-                    .primary
-                    .open(name)
-                    .and_then(|file| file.read_at(*offset, buf));
+        let mut missed_idx: Vec<usize> = Vec::new();
+        let mut missed: Vec<(&str, u64, &mut [u8])> = Vec::new();
+        for (idx, (name, offset, buf)) in ranges.iter_mut().enumerate() {
+            if matches!(results.get(idx), Some(Err(err)) if err.kind() == io::ErrorKind::NotFound) {
+                missed_idx.push(idx);
+                missed.push((*name, *offset, &mut **buf));
+            }
+        }
+        if !missed.is_empty() {
+            let fallback = exp.read_ranges(&mut missed)?;
+            for (idx, res) in missed_idx.into_iter().zip(fallback) {
+                results[idx] = res;
             }
         }
         Ok(results)
@@ -186,17 +198,22 @@ impl Dir for ExportAwareDir {
         &self,
         ranges: &mut [(&str, u64, &mut [u8])],
     ) -> io::Result<Vec<io::Result<usize>>> {
+        let mut results = self.primary.read_direct_ranges(ranges)?;
         let Some(exp) = self.exports.get() else {
-            return self.primary.read_direct_ranges(ranges);
+            return Ok(results);
         };
-        let mut results = exp.read_direct_ranges(ranges)?;
-        for (idx, res) in results.iter_mut().enumerate() {
-            if matches!(res, Err(err) if err.kind() == io::ErrorKind::NotFound) {
-                let (name, offset, buf) = &mut ranges[idx];
-                *res = self
-                    .primary
-                    .open(name)
-                    .and_then(|file| file.read_direct(*offset, buf));
+        let mut missed_idx: Vec<usize> = Vec::new();
+        let mut missed: Vec<(&str, u64, &mut [u8])> = Vec::new();
+        for (idx, (name, offset, buf)) in ranges.iter_mut().enumerate() {
+            if matches!(results.get(idx), Some(Err(err)) if err.kind() == io::ErrorKind::NotFound) {
+                missed_idx.push(idx);
+                missed.push((*name, *offset, &mut **buf));
+            }
+        }
+        if !missed.is_empty() {
+            let fallback = exp.read_direct_ranges(&mut missed)?;
+            for (idx, res) in missed_idx.into_iter().zip(fallback) {
+                results[idx] = res;
             }
         }
         Ok(results)
@@ -534,7 +551,14 @@ fn load_index_block(
     let mut buf = vec![0u8; block_size];
     let offset = u64::from(entry.slot).saturating_mul(block_size as u64);
     run::read_exact(&*file, offset, &mut buf, reads)?;
-    block::check(&buf, file_id, entry.slot).map_err(|err| StoreError::Corrupt(err.to_string()))?;
+    let header = block::check(&buf, file_id, entry.slot)
+        .map_err(|err| StoreError::Corrupt(err.to_string()))?;
+    if header.kind != BlockKind::Index {
+        return Err(StoreError::Corrupt(format!(
+            "block {} of file {} has kind {:?}, expected Index",
+            entry.slot, file_id, header.kind
+        )));
+    }
     if block::trailer_crc(&buf) != entry.crc {
         return Err(StoreError::Corrupt(format!(
             "index block {} of file {} failed checksum",

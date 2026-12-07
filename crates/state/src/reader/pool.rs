@@ -230,7 +230,28 @@ impl PartitionExports {
             for (_, name) in &need_link {
                 match self.primary.link_into(name, EXPORT_SUBDIR, name) {
                     Ok(()) => linked_now.push(name.clone()),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        // `self.table` is held and `id` is absent from `guard.links`, so
+                        // any existing file in `exports/` is a stale orphan inode. Remove
+                        // it once and relink the current primary inode.
+                        if let Err(rm_err) = exp_dir.remove(name)
+                            && rm_err.kind() != io::ErrorKind::NotFound
+                        {
+                            for rollback in linked_now {
+                                let _ = exp_dir.remove(&rollback);
+                            }
+                            return Err(ReadError::Failed(rm_err.to_string()));
+                        }
+                        match self.primary.link_into(name, EXPORT_SUBDIR, name) {
+                            Ok(()) => linked_now.push(name.clone()),
+                            Err(relink_err) => {
+                                for rollback in linked_now {
+                                    let _ = exp_dir.remove(&rollback);
+                                }
+                                return Err(ReadError::Failed(relink_err.to_string()));
+                            }
+                        }
+                    }
                     Err(err) => {
                         for rollback in linked_now {
                             let _ = exp_dir.remove(&rollback);
@@ -270,6 +291,11 @@ impl PartitionExports {
         })
     }
 
+    /// Releases one lease's file references. When a file's count reaches zero,
+    /// performs synchronous `exp_dir.remove` and `exp_dir.sync()` under
+    /// `self.table`, so export expiry housekeeping (`ViewPool::enforce`,
+    /// `Readers::housekeep`, or dropping the last `View`) should run off the
+    /// partition command thread.
     fn release_lease(&self, files: &[FileId], explicit: bool) {
         // Keep `self.table` locked across `exp_dir.remove` so a concurrent
         // `link_files` for the same `FileId` cannot race and have its newly
@@ -439,6 +465,11 @@ struct PartitionSnapshot {
 }
 
 /// Shared device-wide view pool layered above per-partition [`Readers`].
+///
+/// Expiry and promotion perform hard-link creation, unlinking, and directory
+/// syncs on the `exports` subdirectory, so call [`ViewPool::enforce`] from a
+/// background or reader-housekeeping thread rather than the partition command
+/// thread.
 #[derive(Clone)]
 pub struct ViewPool {
     inner: Arc<Mutex<PoolState>>,
@@ -567,10 +598,12 @@ impl ViewPool {
         }
     }
 
-    /// Collects all [`FileId`]s held by live **non-exported** pooled views of
-    /// `partition_id` so checkpoint reclamation never unlinks them from the
-    /// partition directory. Files held only by exports are protected by hard
-    /// links inside `exports/` and are intentionally excluded.
+    /// Collects all [`FileId`]s held by **non-exported** pooled holds of
+    /// `partition_id` whose versions have not yet been handed back — including
+    /// revoked holds that still have reader calls in flight — so checkpoint
+    /// reclamation never unlinks a file underneath a running read. Files held
+    /// only by exports are protected by hard links inside `exports/` and are
+    /// intentionally excluded.
     pub fn pinned_files(&self, partition_id: u64) -> BTreeSet<FileId> {
         let reg = {
             let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -580,11 +613,7 @@ impl ViewPool {
             return BTreeSet::new();
         };
         let mut pinned = BTreeSet::new();
-        for hold in reg.shared.live_pooled_holds() {
-            for &(id, _) in &hold.files {
-                pinned.insert(id);
-            }
-        }
+        reg.shared.pinned_pooled_files(&mut pinned);
         pinned
     }
 

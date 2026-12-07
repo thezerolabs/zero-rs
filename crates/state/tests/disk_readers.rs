@@ -3,8 +3,9 @@
 //! `export_bytes` budgets, and index-only `splits` and `estimate`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ struct SimRunSnapshot {
 }
 
 impl SimRunSnapshot {
-    fn new(
+    fn shared(
         position: Lsn,
         files: Vec<(FileId, u64)>,
         view_dir: Arc<ExportAwareDir>,
@@ -137,21 +138,21 @@ fn fid(boundary: u64, job: u32, index: u32) -> FileId {
 }
 
 fn reader_settings_defaults() -> ReaderSettings {
-    ReaderSettings {
-        view_hold: DEFAULT_VIEW_HOLD,
-        scan_hold: DEFAULT_SCAN_HOLD,
-        export_hold: DEFAULT_EXPORT_HOLD,
-        view_bytes: u64::MAX,
-        view_check: Duration::from_millis(10),
-        slots: 128,
-    }
+    let mut settings = ReaderSettings::default();
+    settings.view_hold = DEFAULT_VIEW_HOLD;
+    settings.scan_hold = DEFAULT_SCAN_HOLD;
+    settings.export_hold = DEFAULT_EXPORT_HOLD;
+    settings.view_bytes = u64::MAX;
+    settings.view_check = Duration::from_millis(10);
+    settings.slots = 128;
+    settings
 }
 
 fn make_store_config(
     tables: &[TableSpec],
     table_bytes: u64,
     snapshot_every: u64,
-    tier_ratio: u16,
+    tier_ratio: u8,
     piece_bytes: u64,
 ) -> DiskStoreConfig {
     let settings = settings_for_tables(
@@ -184,13 +185,15 @@ fn drain_all_steps(store: &mut DiskStore) {
     }
 }
 
+type KeyValue = (Vec<u8>, Vec<u8>);
+
 fn scan_all_pages(
     view: &View,
     table: TableId,
     range: KeyRange<'_>,
     max_records: usize,
     max_bytes: usize,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ReadError> {
+) -> Result<Vec<KeyValue>, ReadError> {
     let mut page = Page::new(max_records, max_bytes);
     let mut out = Vec::new();
     let mut after: Option<Vec<u8>> = None;
@@ -267,14 +270,15 @@ fn a_fresh_view_lasts_thirty_seconds_at_full_load() {
     }
     pool.update_live_files(0, live.clone());
 
-    let snap0 = SimRunSnapshot::new(Lsn(10), initial_files.clone(), view_dir.clone(), b"v0");
+    let snap0 = SimRunSnapshot::shared(Lsn(10), initial_files.clone(), view_dir.clone(), b"v0");
     readers.publish(snap0.clone(), clock.now()).ok().unwrap();
     readers.publish_checkpoint(snap0, clock.now()).ok().unwrap();
 
+    let t0 = clock.now();
     let v_fresh = reader.view().expect("open fresh view");
     let v_cp = reader.checkpoint_view(false).expect("open checkpoint view");
-    assert_eq!(v_fresh.deadline(), 1_000 + 30 * SEC_NS);
-    assert_eq!(v_cp.deadline(), 1_000 + 600 * SEC_NS);
+    assert_eq!(v_fresh.deadline(), t0 + 30 * SEC_NS);
+    assert_eq!(v_cp.deadline(), t0 + 600 * SEC_NS);
 
     // Every second for 30 s, retire 3 GB (full merge write pace on a 6 GB/s device)
     // and publish a replacement version while keeping overlapping fresh views.
@@ -295,7 +299,7 @@ fn a_fresh_view_lasts_thirty_seconds_at_full_load() {
         pool.update_live_files(0, live.clone());
 
         let cur_files: Vec<(FileId, u64)> = live.iter().map(|&id| (id, 3 * GB)).collect();
-        let snap = SimRunSnapshot::new(
+        let snap = SimRunSnapshot::shared(
             Lsn(10 + sec),
             cur_files,
             view_dir.clone(),
@@ -375,7 +379,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
         }
         pool.update_live_files(p, live.clone());
         let snap =
-            SimRunSnapshot::new(Lsn(1), initial.clone(), view_dir.clone(), format!("p{p}-0"));
+            SimRunSnapshot::shared(Lsn(1), initial.clone(), view_dir.clone(), format!("p{p}-0"));
         readers.publish(snap.clone(), clock.now()).ok().unwrap();
         readers.publish_checkpoint(snap, clock.now()).ok().unwrap();
         parts.push(Part {
@@ -432,7 +436,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
     for (p_idx, part) in parts.iter_mut().enumerate().skip(1) {
         let f_id = fid(100, p_idx as u32, 0);
         create_placeholder(&*part.dir, f_id);
-        let snap = SimRunSnapshot::new(
+        let snap = SimRunSnapshot::shared(
             Lsn(50),
             vec![(f_id, 12 * GB)],
             part.view_dir.clone(),
@@ -480,7 +484,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
     parts[1]
         .readers
         .publish_checkpoint(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(100),
                 vec![(p1_file, 10 * GB)],
                 parts[1].view_dir.clone(),
@@ -493,7 +497,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
     parts[2]
         .readers
         .publish_checkpoint(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(100),
                 vec![(p2_file, 8 * GB)],
                 parts[2].view_dir.clone(),
@@ -515,7 +519,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
     parts[0]
         .readers
         .publish(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(200),
                 vec![(hot_file, 60 * GB)],
                 parts[0].view_dir.clone(),
@@ -534,7 +538,12 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
         create_placeholder(&*part.dir, oid);
         part.readers
             .publish(
-                SimRunSnapshot::new(Lsn(200), vec![(oid, 4 * GB)], part.view_dir.clone(), b"oth"),
+                SimRunSnapshot::shared(
+                    Lsn(200),
+                    vec![(oid, 4 * GB)],
+                    part.view_dir.clone(),
+                    b"oth",
+                ),
                 clock.now(),
             )
             .ok()
@@ -582,7 +591,7 @@ fn eight_partitions_hold_thirty_second_views_on_one_device() {
     parts[0]
         .readers
         .publish(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(201),
                 vec![(hot_file2, 20 * GB)],
                 parts[0].view_dir.clone(),
@@ -633,7 +642,7 @@ fn provisional_b_with_pace_binding_and_pool_lowers_with_l() {
     pool.update_live_files(0, live.clone());
     readers
         .publish(
-            SimRunSnapshot::new(Lsn(1), files.clone(), view_dir.clone(), b"prov0"),
+            SimRunSnapshot::shared(Lsn(1), files.clone(), view_dir.clone(), b"prov0"),
             clock.now(),
         )
         .ok()
@@ -666,7 +675,7 @@ fn provisional_b_with_pace_binding_and_pool_lowers_with_l() {
     create_placeholder(&*dir, f_b);
     readers
         .publish(
-            SimRunSnapshot::new(Lsn(50), vec![(f_a, 30 * GB)], view_dir.clone(), b"a"),
+            SimRunSnapshot::shared(Lsn(50), vec![(f_a, 30 * GB)], view_dir.clone(), b"a"),
             clock.now(),
         )
         .ok()
@@ -675,7 +684,7 @@ fn provisional_b_with_pace_binding_and_pool_lowers_with_l() {
     clock.advance(SEC_NS);
     readers
         .publish(
-            SimRunSnapshot::new(Lsn(51), vec![(f_b, 30 * GB)], view_dir, b"b"),
+            SimRunSnapshot::shared(Lsn(51), vec![(f_b, 30 * GB)], view_dir, b"b"),
             clock.now(),
         )
         .ok()
@@ -716,7 +725,7 @@ fn promoted_view_keeps_original_deadline_and_frees_export_bytes() {
     create_placeholder(&*dir, f1);
     readers
         .publish(
-            SimRunSnapshot::new(Lsn(1), vec![(f1, 20 * GB)], view_dir.clone(), b"fresh"),
+            SimRunSnapshot::shared(Lsn(1), vec![(f1, 20 * GB)], view_dir.clone(), b"fresh"),
             clock.now(),
         )
         .ok()
@@ -754,7 +763,7 @@ fn promoted_view_keeps_original_deadline_and_frees_export_bytes() {
     let t_open = clock.now();
     readers
         .publish_checkpoint(
-            SimRunSnapshot::new(Lsn(2), vec![(f2, 20 * GB)], view_dir, b"cp"),
+            SimRunSnapshot::shared(Lsn(2), vec![(f2, 20 * GB)], view_dir, b"cp"),
             t_open,
         )
         .ok()
@@ -808,7 +817,7 @@ fn export_bytes_ordering_refuses_explicit_and_never_displaces_export() {
     pool.update_live_files(0, live_set.clone());
     readers
         .publish_checkpoint(
-            SimRunSnapshot::new(Lsn(1), live_files, view_dir.clone(), b"live40g"),
+            SimRunSnapshot::shared(Lsn(1), live_files, view_dir.clone(), b"live40g"),
             clock.now(),
         )
         .ok()
@@ -825,7 +834,7 @@ fn export_bytes_ordering_refuses_explicit_and_never_displaces_export() {
     create_placeholder(&*dir, promo_id);
     readers
         .publish(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(2),
                 vec![(promo_id, 20 * GB)],
                 view_dir.clone(),
@@ -849,7 +858,7 @@ fn export_bytes_ordering_refuses_explicit_and_never_displaces_export() {
     // Explicit export must be refused with ExportFull while promoted view remains untouched.
     readers
         .publish_checkpoint(
-            SimRunSnapshot::new(Lsn(3), vec![(live_cp_id, 4 * GB)], view_dir.clone(), b"cp3"),
+            SimRunSnapshot::shared(Lsn(3), vec![(live_cp_id, 4 * GB)], view_dir.clone(), b"cp3"),
             clock.now(),
         )
         .ok()
@@ -880,7 +889,7 @@ fn export_bytes_ordering_refuses_explicit_and_never_displaces_export() {
     pool.update_live_files(0, s);
     readers
         .publish_checkpoint(
-            SimRunSnapshot::new(
+            SimRunSnapshot::shared(
                 Lsn(4),
                 vec![(exp_id, 20 * GB)],
                 view_dir.clone(),
@@ -899,7 +908,7 @@ fn export_bytes_ordering_refuses_explicit_and_never_displaces_export() {
     create_placeholder(&*dir, victim_id);
     readers
         .publish(
-            SimRunSnapshot::new(Lsn(5), vec![(victim_id, 10 * GB)], view_dir, b"victim"),
+            SimRunSnapshot::shared(Lsn(5), vec![(victim_id, 10 * GB)], view_dir, b"victim"),
             clock.now(),
         )
         .ok()
@@ -1313,7 +1322,7 @@ fn index_splits_and_estimate_read_no_data_blocks() {
         .expect("subrange splits");
     assert!(!sub_splits.is_empty() && sub_splits.len() < 4);
     for k in &sub_splits {
-        assert!(k.as_slice() > b"k-0100" && k.as_slice() < b"k-0300");
+        assert!(k.as_slice() > b"k-0100".as_slice() && k.as_slice() < b"k-0300".as_slice());
     }
     for w in sub_splits.windows(2) {
         assert!(w[0] < w[1]);
@@ -1389,6 +1398,7 @@ fn index_splits_and_estimate_read_no_data_blocks() {
     let w = cold.record(Lsn(lsn)).unwrap();
     w.delete(TableId(4), b"m-01");
     w.delete_range(TableId(4), b"m-10", b"m-15");
+    let _ = cold.publish();
     readers
         .publish(
             Arc::new(DiskSnapshot::new(cold.disk_version())),
@@ -1530,8 +1540,7 @@ fn view_is_one_position_and_streams_resume_after_budget_revoke() {
         .ok()
         .unwrap();
 
-    let paused: Vec<(View, Vec<u8>, Vec<u8>, Vec<u8>)> =
-        streams.into_iter().map(|h| h.join().unwrap()).collect();
+    let paused: Vec<_> = streams.into_iter().map(|h| h.join().unwrap()).collect();
 
     // Shrink pool limit to 0 with export_bytes = 0 -> view1 is revoked for budget.
     pool.set_limit_bytes(0);
@@ -1645,4 +1654,271 @@ fn active_merge_cursor_clips_estimate_and_splits_without_double_counting() {
         saw_mid_merge,
         "expected small piece_bytes compaction to expose an active LevelSlot::Merging"
     );
+}
+
+#[test]
+fn revoked_pooled_hold_keeps_files_pinned_until_inflight_call_exits() {
+    struct BlockingSnapshot {
+        file: (FileId, u64),
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+
+    impl Snapshot for BlockingSnapshot {
+        fn position(&self) -> Lsn {
+            Lsn(1)
+        }
+        fn kept(&self, _older: Lsn) -> u64 {
+            0
+        }
+        fn run_files(&self) -> &[(FileId, u64)] {
+            std::slice::from_ref(&self.file)
+        }
+        fn get(&self, _table: TableId, _key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
+            self.entered.wait();
+            self.release.wait();
+            out.clear();
+            out.extend_from_slice(b"whole");
+            Ok(true)
+        }
+        fn count(
+            &self,
+            _table: TableId,
+            _key: &[u8],
+            values: &mut [i128],
+        ) -> Result<bool, ReadError> {
+            values.fill(0);
+            Ok(false)
+        }
+        fn scan(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _after: Option<&[u8]>,
+            _page: &mut Page,
+        ) -> Result<bool, ReadError> {
+            Ok(true)
+        }
+        fn splits(
+            &self,
+            _table: TableId,
+            _range: KeyRange<'_>,
+            _parts: usize,
+            out: &mut Vec<Vec<u8>>,
+        ) -> Result<(), ReadError> {
+            out.clear();
+            Ok(())
+        }
+        fn estimate(&self, _table: TableId, _range: KeyRange<'_>) -> Result<Estimate, ReadError> {
+            Ok(Estimate::default())
+        }
+    }
+
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(111, (*clock).clone());
+    let dir = disk.dir("inflight");
+    let pool = ViewPool::new(10 * GB);
+    let readers = Readers::new(reader_settings_defaults(), clock.clone());
+    let _view_dir = pool.register_partition(1, dir.clone(), 0, &readers);
+
+    let file_id = fid(1, 0, 1);
+    create_placeholder(&*dir, file_id);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let snap: Arc<dyn Snapshot> = Arc::new(BlockingSnapshot {
+        file: (file_id, 4 * GB),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    readers.publish(snap, clock.now()).ok().unwrap();
+    let view = readers.reader().view().unwrap();
+
+    let vc = view.clone();
+    let handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let found = vc
+            .get(TableId(1), b"k", &mut out)
+            .expect("in-flight read finishes whole");
+        assert!(found);
+        assert_eq!(out, b"whole");
+    });
+
+    // Wait until the reader call is parked inside `Snapshot::get`.
+    entered.wait();
+
+    // Mark the file retired and revoke the hold for budget while the call is still active.
+    pool.update_live_files(1, BTreeSet::new());
+    pool.set_limit_bytes(0);
+    let outcome = pool.enforce(clock.now());
+    assert_eq!(outcome.views_revoked_for_budget, 1);
+
+    // Even though `MARK` is set, the file MUST remain pinned until the in-flight call exits.
+    assert!(
+        pool.pinned_files(1).contains(&file_id),
+        "file unpinned while revoked hold still had an in-flight call"
+    );
+    assert_eq!(readers.stats().stalls, 0);
+
+    // Let the in-flight call exit; `hand_back` clears the pin and marks `GONE`.
+    release.wait();
+    handle.join().unwrap();
+
+    assert!(
+        !pool.pinned_files(1).contains(&file_id),
+        "file remained pinned after last in-flight call exited"
+    );
+    assert_eq!(readers.stats().stalls, 0);
+    let mut out = Vec::new();
+    let err = view.get(TableId(1), b"k", &mut out).unwrap_err();
+    assert!(matches!(err, ReadError::Expired(ref e) if e.reason == ExpiredReason::Budget));
+}
+
+#[test]
+fn export_aware_dir_batches_primary_first_and_falls_back_on_not_found() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(112, (*clock).clone());
+    let dir = disk.dir("batch");
+    let pool = ViewPool::new(10 * GB);
+    let readers = Readers::new(reader_settings_defaults(), clock.clone());
+    let view_dir = pool.register_partition(1, dir.clone(), 10 * GB, &readers);
+
+    let f_primary = fid(1, 0, 0);
+    let f_exported = fid(1, 0, 1);
+    let f_missing = fid(1, 0, 2);
+
+    let write_bytes = |d: &dyn Dir, name: &str, data: &[u8]| {
+        let mut f = d.create(name).unwrap();
+        f.write_at(0, data).unwrap();
+        f.sync().unwrap();
+    };
+    write_bytes(&*dir, &f_primary.file_name(), b"PRIM");
+    write_bytes(&*dir, &f_exported.file_name(), b"EXPO");
+
+    // Open an explicit export of `f_exported` so `exports/` is initialized and linked.
+    let mut live = BTreeSet::new();
+    live.insert(f_primary);
+    live.insert(f_exported);
+    pool.update_live_files(1, live);
+    readers
+        .publish_checkpoint(
+            SimRunSnapshot::shared(Lsn(1), vec![(f_exported, 4096)], view_dir.clone(), b"exp"),
+            clock.now(),
+        )
+        .ok()
+        .unwrap();
+    let _exp = readers.reader().checkpoint_view(true).unwrap();
+
+    // Unlink `f_exported` from primary only; place a distinct file under `f_primary`'s name
+    // inside `exports/` to prove primary is consulted first.
+    dir.remove(&f_exported.file_name()).unwrap();
+    let exp_subdir = dir.open_subdir(EXPORT_SUBDIR).unwrap().unwrap();
+    write_bytes(&*exp_subdir, &f_primary.file_name(), b"OLDX");
+
+    assert!(view_dir.exists(&f_primary.file_name()).unwrap());
+    assert!(view_dir.exists(&f_exported.file_name()).unwrap());
+    assert!(!view_dir.exists(&f_missing.file_name()).unwrap());
+
+    let p_name = f_primary.file_name();
+    let e_name = f_exported.file_name();
+    let m_name = f_missing.file_name();
+
+    // Verify `read_ranges`: primary hit, `exports/` fallback hit, and genuine `NotFound`.
+    let mut b_p = [0u8; 4];
+    let mut b_e = [0u8; 4];
+    let mut b_m = [0u8; 4];
+    let mut reqs: Vec<(&str, u64, &mut [u8])> = vec![
+        (&p_name, 0, &mut b_p),
+        (&e_name, 0, &mut b_e),
+        (&m_name, 0, &mut b_m),
+    ];
+    let res = view_dir.read_ranges(&mut reqs).unwrap();
+    assert_eq!(res.len(), 3);
+    assert_eq!(res[0].as_ref().copied().unwrap(), 4);
+    assert_eq!(res[1].as_ref().copied().unwrap(), 4);
+    assert_eq!(res[2].as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(&b_p, b"PRIM");
+    assert_eq!(&b_e, b"EXPO");
+
+    // Verify `read_direct_ranges` follows the same primary-first + batched fallback contract.
+    let mut d_p = [0u8; 4];
+    let mut d_e = [0u8; 4];
+    let mut d_m = [0u8; 4];
+    let mut d_reqs: Vec<(&str, u64, &mut [u8])> = vec![
+        (&p_name, 0, &mut d_p),
+        (&e_name, 0, &mut d_e),
+        (&m_name, 0, &mut d_m),
+    ];
+    let d_res = view_dir.read_direct_ranges(&mut d_reqs).unwrap();
+    assert_eq!(d_res.len(), 3);
+    assert_eq!(d_res[0].as_ref().copied().unwrap(), 4);
+    assert_eq!(d_res[1].as_ref().copied().unwrap(), 4);
+    assert_eq!(
+        d_res[2].as_ref().unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(&d_p, b"PRIM");
+    assert_eq!(&d_e, b"EXPO");
+
+    // Verify `open` consults primary first and falls back to `exports/` on `NotFound`.
+    let mut ob = [0u8; 4];
+    view_dir.open(&p_name).unwrap().read_at(0, &mut ob).unwrap();
+    assert_eq!(&ob, b"PRIM");
+    view_dir.open(&e_name).unwrap().read_at(0, &mut ob).unwrap();
+    assert_eq!(&ob, b"EXPO");
+    assert_eq!(
+        view_dir.open(&m_name).err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn export_replaces_stale_orphan_inode_on_already_exists() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(113, (*clock).clone());
+    let dir = disk.dir("orphan");
+    let pool = ViewPool::new(10 * GB);
+    let readers = Readers::new(reader_settings_defaults(), clock.clone());
+    let view_dir = pool.register_partition(1, dir.clone(), 10 * GB, &readers);
+
+    let file_id = fid(7, 0, 0);
+    let name = file_id.file_name();
+
+    // Seed a stale orphan inode in `exports/` with the same filename (e.g. skipped startup cleanup).
+    let exp_dir = dir.subdir(EXPORT_SUBDIR).unwrap();
+    let mut stale = exp_dir.create(&name).unwrap();
+    stale.write_at(0, b"STALE!!!").unwrap();
+    stale.sync().unwrap();
+    exp_dir.sync().unwrap();
+
+    // Write the current primary inode with distinct bytes.
+    let mut cur = dir.create(&name).unwrap();
+    cur.write_at(0, b"CURRENT!").unwrap();
+    cur.sync().unwrap();
+    dir.sync().unwrap();
+
+    let mut live = BTreeSet::new();
+    live.insert(file_id);
+    pool.update_live_files(1, live);
+    readers
+        .publish_checkpoint(
+            SimRunSnapshot::shared(Lsn(7), vec![(file_id, 4096)], view_dir.clone(), b"cur"),
+            clock.now(),
+        )
+        .ok()
+        .unwrap();
+
+    let exp_view = readers.reader().checkpoint_view(true).unwrap();
+    assert!(exp_view.is_exported());
+
+    // Remove the primary name so reads MUST come from `exports/{name}`.
+    dir.remove(&name).unwrap();
+    let mut got = [0u8; 8];
+    view_dir.open(&name).unwrap().read_at(0, &mut got).unwrap();
+    assert_eq!(
+        &got, b"CURRENT!",
+        "stale orphan inode in exports/ was not replaced on AlreadyExists"
+    );
+
+    drop(exp_view);
+    assert!(list_exports(&*dir).is_empty());
 }
