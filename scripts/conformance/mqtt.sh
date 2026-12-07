@@ -35,7 +35,9 @@ pyversion="$(python3 --version 2>&1 | sed 's/^Python //')"
 label="MQTT 3.1.1"
 # -B: nothing is written into the owner's checkout. Paho's stdout, Paho's stderr (tracebacks, logging,
 # warnings), and unittest's verbose report are written to separate files.
-report="$conf_work/paho-mqtt-3.1.1.report"
+# Resolve the report path to an absolute path before changing into the Paho suite directory so
+# relative CONF_WORK paths still write back to the caller's working directory.
+report="$(cd "$conf_work" && pwd)/paho-mqtt-3.1.1.report"
 : > "$report"
 (cd "$suite/interoperability" &&
   conf_run python3 -B - "$host" "$CONF_MQTT_PORT" "$report" << 'PY'
