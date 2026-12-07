@@ -208,17 +208,16 @@ impl LogReader for Bounded {
                 if at < self.point.first() || !anchor.contains(at) {
                     return Ok(None);
                 }
-                let last = anchor
-                    .first
-                    .0
-                    .saturating_add(u64::from(anchor.count))
-                    .saturating_sub(1);
+                let Some(last) = anchor.first.0.checked_add(u64::from(anchor.count - 1)) else {
+                    return Ok(None);
+                };
                 if last > upto.0 {
                     return Ok(None);
                 }
                 Ok(Some(anchor))
             }
             Ok(None) | Err(LogError::OutOfRange(_)) => Ok(None),
+            Err(LogError::Corrupt { .. }) if at < self.point.first() => Ok(None),
             Err(LogError::Corrupt { lsn, detail }) => {
                 self.point.suspect(lsn);
                 Err(LogError::Corrupt { lsn, detail })

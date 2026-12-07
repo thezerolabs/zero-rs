@@ -277,9 +277,28 @@ fn parse_batch_frame(name: &str) -> Option<u64> {
         .flatten()
 }
 
-/// Byte offset where the format-2 batch frame starts inside a `.frame` file
-/// (after the 512-byte persist header sector).
-const BATCH_FRAME_OFFSET: u64 = 512;
+/// Reads exactly `buf.len()` bytes from `file` starting at `offset`, looping
+/// across short reads until filled or EOF/error.
+fn read_exact_at(file: &dyn zr_io::File, offset: u64, buf: &mut [u8]) -> bool {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read_at(offset.saturating_add(read as u64), &mut buf[read..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => read += n,
+        }
+    }
+    true
+}
+
+/// Last log snapshot for which a standing backup pin was confirmed within its
+/// byte and replication-group batch bounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CheckedPin {
+    pin: Lsn,
+    first: Lsn,
+    log_last: Option<Lsn>,
+    inbox_batches: u64,
+}
 
 /// Replication-group batch cap applied to view backup pins so a pin never
 /// consumes the `2 * snapshot_every` batch headroom reserved for snapshots.
@@ -308,8 +327,7 @@ impl GroupPinCap {
             let fname = format!("{first:020}.frame");
             if let Ok(file) = self.log_dir.open(&fname) {
                 let mut head = [0u8; zr_wal::batch::BATCH_HEADER];
-                if file.read_at(BATCH_FRAME_OFFSET, &mut head).ok()
-                    == Some(zr_wal::batch::BATCH_HEADER)
+                if read_exact_at(&*file, zr_store::batches::BATCH_AT, &mut head)
                     && let Ok((header, _)) = zr_wal::batch::decode_replica_batch_header(&head)
                     && header.last() >= from
                 {
@@ -573,6 +591,9 @@ pub(crate) struct PartFollowers<A: App> {
     out_of_service: Vec<bool>,
     /// Highest backup pin position permanently dropped for each entry in `others`.
     dropped_pins: Vec<Option<Lsn>>,
+    /// Last log snapshot for which each entry's standing backup pin passed its
+    /// byte and batch bounds, avoiding redundant scans on idle rounds.
+    checked_pins: Vec<Option<CheckedPin>>,
     /// Replication-group batch cap for view backup pins (`max_batches - 2 * snapshot_every`).
     pub(crate) group_pin_cap: Option<GroupPinCap>,
     /// Shared lag table read by `health()` and `stats_snapshot()`.
@@ -642,6 +663,7 @@ impl<A: App> PartFollowers<A> {
             cut_notes: Vec::new(),
             out_of_service: Vec::new(),
             dropped_pins: Vec::new(),
+            checked_pins: Vec::new(),
             group_pin_cap: None,
             lag: None,
             replica_slot: None,
@@ -679,6 +701,7 @@ impl<A: App> PartFollowers<A> {
         self.cut_notes.push(None);
         self.out_of_service.push(false);
         self.dropped_pins.push(None);
+        self.checked_pins.push(None);
         self.waits.push(Backoff::default());
     }
 
@@ -691,6 +714,7 @@ impl<A: App> PartFollowers<A> {
         self.cut_notes.push(None);
         self.out_of_service.push(out_of_service);
         self.dropped_pins.push(None);
+        self.checked_pins.push(None);
         self.waits.push(Backoff::default());
     }
 
@@ -1397,49 +1421,86 @@ impl<A: App> PartFollowers<A> {
         if self.dropped_pins.len() != self.others.len() {
             self.dropped_pins.resize(self.others.len(), None);
         }
+        if self.checked_pins.len() != self.others.len() {
+            self.checked_pins.resize(self.others.len(), None);
+        }
         let limit_bytes = shared.cfg.view_pin_bytes;
+        let inbox_batches = shared.parts[self.partition as usize]
+            .group
+            .get()
+            .map_or(0, |inbox| inbox.log_batches());
         let mut min_pin = Lsn(u64::MAX);
         for at in 0..self.others.len() {
             let Some(pin) = self.others[at].pin() else {
+                self.checked_pins[at] = None;
                 continue;
             };
             if self.dropped_pins[at].is_some_and(|dropped| pin <= dropped) {
+                self.checked_pins[at] = None;
                 continue;
             }
             if limit_bytes == 0 {
+                self.checked_pins[at] = None;
                 continue;
             }
             if self.dropped_pins[at].is_some() {
                 // A newer complete backup supersedes the earlier dropped pin note.
                 self.dropped_pins[at] = None;
+                self.checked_pins[at] = None;
                 let name = self.others[at].name().to_string();
                 self.set_pin_note(shared, &name, None);
             }
+            let log_last = self.others[at].log_last();
+            let key = CheckedPin {
+                pin,
+                first,
+                log_last,
+                inbox_batches,
+            };
+            if self.checked_pins[at] == Some(key) {
+                min_pin = min_pin.min(pin);
+                continue;
+            }
             let from = Lsn(pin.0.saturating_add(1));
             let mut drop_why: Option<String> = None;
+            let mut cacheable = true;
             if from < first {
                 drop_why = Some(format!("the log now starts at {first}, past {from}"));
-            } else if !self.others[at].log_last().is_some_and(|last| from > last) {
-                if let Some(held) = self.others[at].held_bytes(from)
-                    && held > limit_bytes
+            } else if !log_last.is_some_and(|last| from > last) {
+                match self.others[at].held_bytes(from) {
+                    Some(held) if held > limit_bytes => {
+                        drop_why = Some(format!(
+                            "held log bytes ({held}) passed view_pin_bytes ({limit_bytes})"
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Do not cache when held_bytes failed transiently on a
+                        // reader that supports measuring bytes.
+                        if self.lag.as_ref().is_some_and(|l| l.can_measure_bytes()) {
+                            cacheable = false;
+                        }
+                    }
+                }
+                if drop_why.is_none()
+                    && let Some(cap) = &self.group_pin_cap
+                    && inbox_batches > cap.limit
                 {
-                    drop_why = Some(format!(
-                        "held log bytes ({held}) passed view_pin_bytes ({limit_bytes})"
-                    ));
-                } else if let Some(cap) = &self.group_pin_cap
-                    && let Some(inbox) = shared.parts[self.partition as usize].group.get()
-                    && inbox.log_batches() > cap.limit
-                    && let Some(batches) = cap.held_batches(from)
-                    && batches > cap.limit
-                {
-                    drop_why = Some(format!(
-                        "held replica batches ({batches}) passed group pin cap ({})",
-                        cap.limit
-                    ));
+                    match cap.held_batches(from) {
+                        Some(batches) if batches > cap.limit => {
+                            drop_why = Some(format!(
+                                "held replica batches ({batches}) passed group pin cap ({})",
+                                cap.limit
+                            ));
+                        }
+                        Some(_) => {}
+                        None => cacheable = false,
+                    }
                 }
             }
             if let Some(why) = drop_why {
                 self.dropped_pins[at] = Some(pin);
+                self.checked_pins[at] = None;
                 shared.view_pins_dropped.fetch_add(1, Ordering::Relaxed);
                 let name = self.others[at].name().to_string();
                 self.set_pin_note(
@@ -1448,6 +1509,9 @@ impl<A: App> PartFollowers<A> {
                     Some(format!("backup at {pin} no longer pins the log: {why}")),
                 );
             } else {
+                if cacheable {
+                    self.checked_pins[at] = Some(key);
+                }
                 min_pin = min_pin.min(pin);
             }
         }
