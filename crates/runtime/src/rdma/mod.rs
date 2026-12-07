@@ -17,7 +17,12 @@
 //!   wrapper, three bounded class queues (with per-partition round-robin on
 //!   bulk), single-poster [`PeerSender`], and [`Node`] completion poller.
 
+//! - [`layer`]: runtime coordinator spawning the optional `zr-rdma` poller
+//!   thread, running startup selection and self-test, driving the offerer-only
+//!   latency guard, and bridging [`Node`] and [`PeerSender`] into `TcpLinks`.
+
 pub mod control;
+pub mod layer;
 pub mod select;
 pub mod session;
 pub mod wait;
@@ -27,6 +32,7 @@ pub use control::{
     NoReason, OfferFrame, PROBE_PAYLOAD_LEN, ProbePayload, Sealing, class_of, message_lane,
     message_partition,
 };
+pub use layer::{GUARD_PING_PAYLOAD_LEN, RdmaProvider, RdmaTestConfig};
 pub use select::{
     BACKOFF_INITIAL, BACKOFF_MAX, BACKOFF_RESET_UPTIME, Backoff, CREDIT_STALL_TIMEOUT, Cause,
     DeviceRejected, GUARD_SAMPLES, GuardMeasurement, HANDOVER_BOUND, PeerState, PeerStats,
@@ -35,9 +41,10 @@ pub use select::{
     timeout_worst_case_ns,
 };
 pub use session::{
-    AskWord, AtomicCounters, BatchDelivery, ClassLimits, ClassQueues, CloseResult, Direction,
-    Entropy, HandoverState, InboundWrap, KeyParams, Node, NodeConfig, PeerGates, PeerSender,
-    PeerShared, PendingFragment, QueuedMessage, RdmaKeys, ResendError, SessionHandle, SessionSpec,
-    SessionState, TcpWriteBatch, Transport, WireItem, encode_tcp_message, parse_tcp_wire,
+    AskWord, AtomicCounters, BatchDelivery, ClassLimits, ClassQueues, CloseResult,
+    DirectLanePoster, DirectPostOutcome, Direction, Entropy, HandoverState, InboundWrap, KeyParams,
+    Node, NodeConfig, PeerGates, PeerSender, PeerShared, PendingFragment, QueuedMessage, RdmaKeys,
+    ResendError, SessionHandle, SessionSpec, SessionState, TcpWriteBatch, Transport, WireItem,
+    encode_tcp_message, parse_tcp_wire,
 };
 pub use wait::{DEFAULT_POLL, WaitPolicy, Wake, arm_and_wait, drain_async_events, run_guarded};

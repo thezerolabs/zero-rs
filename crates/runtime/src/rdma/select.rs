@@ -9,6 +9,7 @@ use zr_io::rdma::net::{Interface, Sysfs, choose_gid, software_signs};
 use zr_io::rdma::verbs::{Gid, LinkLayer, Refused, Verbs};
 
 use super::control::{NoReason, Sealing};
+pub use crate::links::{RdmaConfig, RdmaMode, RdmaPoll};
 
 /// Bound on waiting for a peer's `Down` control frame during fallback.
 pub const HANDOVER_BOUND: Duration = Duration::from_millis(100);
@@ -48,46 +49,6 @@ const TIMER_WORST_CASE_FACTOR: u128 = 4;
 
 /// Nominal base tick of the transport timer: 4.096 microseconds.
 const TIMER_BASE_NS: u128 = 4_096;
-
-/// How a node chooses whether to use RDMA for peer links.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RdmaMode {
-    /// Use a proven hardware device when it is not slower than TCP; stay on
-    /// TCP with no error otherwise.
-    #[default]
-    Auto,
-    /// Require a local device at start (refusing startup if unavailable), and
-    /// report an error while carrying traffic over TCP for any peer without a
-    /// live session.
-    On,
-    /// Never load or use RDMA.
-    Off,
-}
-
-/// How the RDMA completion poller waits for completions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RdmaPoll {
-    /// Follow the runtime's [`Profile`](crate::Profile): wait on completion
-    /// events under frugal, spin then wait under latency.
-    #[default]
-    Profile,
-    /// Poll continuously without sleeping, dedicating one processor core.
-    Busy,
-}
-
-/// Configuration for RDMA peer links.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct RdmaConfig {
-    /// Whether RDMA is automatic, required, or disabled.
-    pub mode: RdmaMode,
-    /// Operator assertion that the fabric is trusted; both sides must enable
-    /// this to leave a TLS-backed RDMA session unsealed.
-    pub trusted_fabric: bool,
-    /// Allow `auto` to use software RDMA providers (intended for testing).
-    pub software: bool,
-    /// Completion waiting policy.
-    pub poll: RdmaPoll,
-}
 
 /// Current state of one peer's RDMA lifecycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

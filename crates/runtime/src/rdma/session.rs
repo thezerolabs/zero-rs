@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -753,6 +753,7 @@ pub struct SessionHandle {
     credit_only_seq: [AtomicU64; 3],
     probe_out: [OnceLock<ProbePayload>; 3],
     probe_answer_out: [OnceLock<ProbePayload>; 3],
+    probe_answered: [AtomicBool; 3],
     recv_lock: Mutex<RecvInner>,
     recv_lock_count: AtomicU64,
 }
@@ -856,6 +857,11 @@ impl SessionHandle {
             credit_only_seq: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             probe_out: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             probe_answer_out: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            probe_answered: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
             recv_lock: Mutex::new(RecvInner {
                 closed: false,
                 delivered: [0; 3],
@@ -974,6 +980,12 @@ impl SessionHandle {
     #[inline]
     pub fn nonce_b(&self) -> Option<[u8; 16]> {
         self.nonce_b.get().copied()
+    }
+
+    /// Reads whether `lane`'s peer setup probe has been verified and answered (`Acquire`).
+    #[inline]
+    pub fn is_probe_answered(&self, lane: Lane) -> bool {
+        self.probe_answered[lane.index()].load(Ordering::Acquire)
     }
 
     /// Reads whether `lane`'s receive gate is currently open (`Acquire`).
@@ -1228,6 +1240,18 @@ impl PeerGates {
         }
     }
 
+    /// Number of peer slots supported by this gate table (`0..len`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the gate table holds zero peer slots.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// Lock-free single-load check reporting whether `peer`'s `lane` receive
     /// gate is currently open.
     #[inline]
@@ -1306,12 +1330,9 @@ impl InboundWrap {
             on_close,
         }
     }
-}
-
-impl Inbound for InboundWrap {
-    fn deliver(&self, version: u16, message: Bytes) {
-        if let Some(peer) = sender_of(&message) {
-            let lane = message_lane(&message);
+    fn check_tcp_open_gate(&self, message: &Bytes) {
+        if let Some(peer) = sender_of(message) {
+            let lane = message_lane(message);
             if self.gates.is_lane_open(peer, lane)
                 && let Some(session) = self.gates.get(peer)
                 && let Some(closed) = session.close_if_gate_open(lane, Instant::now())
@@ -1320,7 +1341,22 @@ impl Inbound for InboundWrap {
                 (self.on_close)(peer, session.session_id, closed.delivered);
             }
         }
+    }
+}
+
+impl Inbound for InboundWrap {
+    fn deliver(&self, version: u16, message: Bytes) {
+        self.check_tcp_open_gate(&message);
         self.inner.deliver(version, message);
+    }
+
+    fn deliver_deferred(&self, version: u16, message: Bytes) -> Option<u32> {
+        self.check_tcp_open_gate(&message);
+        self.inner.deliver_deferred(version, message)
+    }
+
+    fn wake_batch(&self, targets: &[u32]) {
+        self.inner.wake_batch(targets);
     }
 
     fn placement(&self) -> KeyPlacement {
@@ -1506,6 +1542,7 @@ pub struct ClassQueues {
     bulk: Mutex<BulkPartitionQueue>,
     counts: [AtomicUsize; 3],
     dropped: [AtomicU64; 3],
+    closed: AtomicBool,
     wake: Arc<Wake>,
     counters: Arc<AtomicCounters>,
 }
@@ -1524,15 +1561,42 @@ impl ClassQueues {
                 AtomicUsize::new(0),
             ],
             dropped: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            closed: AtomicBool::new(false),
             wake,
             counters,
         }
     }
 
+    /// Marks the queues closed so future [`Self::try_send`] calls refuse and
+    /// wakes the peer sender thread immediately.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _p = lock_unpoisoned(&self.protocol);
+        drop(_p);
+        let _c = lock_unpoisoned(&self.control);
+        drop(_c);
+        let _b = lock_unpoisoned(&self.bulk);
+        drop(_b);
+        self.wake.ring();
+    }
+
+    /// Returns whether [`Self::close`] has been called.
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Shared message-free wake-up signal attached to these queues.
+    #[inline]
+    pub fn wake(&self) -> &Arc<Wake> {
+        &self.wake
+    }
+
     /// Enqueues `message` in its tag's class queue without blocking. Returns
-    /// `false` and increments the class's drop count when full.
+    /// `false` and increments the class's drop count when full or closed.
     pub fn try_send(&self, version: u16, message: Bytes, now: Instant) -> bool {
         let lane = message_lane(&message);
+        let idx = lane.index();
         let item = QueuedMessage {
             version,
             bytes: message,
@@ -1541,35 +1605,45 @@ impl ClassQueues {
         let accepted = match lane {
             Lane::Protocol => {
                 let mut q = lock_unpoisoned(&self.protocol);
-                if q.items.len() >= self.limits.protocol_messages {
+                if self.closed.load(Ordering::Acquire)
+                    || q.items.len() >= self.limits.protocol_messages
+                {
                     false
                 } else {
                     q.bytes = q.bytes.saturating_add(item.bytes.len());
                     q.items.push_back(item);
+                    self.counts[idx].store(q.items.len(), Ordering::Release);
                     true
                 }
             }
             Lane::Control => {
                 let mut q = lock_unpoisoned(&self.control);
                 let next_bytes = q.bytes.checked_add(item.bytes.len());
-                if q.items.len() >= self.limits.control_messages
+                if self.closed.load(Ordering::Acquire)
+                    || q.items.len() >= self.limits.control_messages
                     || next_bytes.is_none_or(|b| b > self.limits.control_bytes)
                 {
                     false
                 } else {
                     q.bytes = next_bytes.unwrap_or(q.bytes);
                     q.items.push_back(item);
+                    self.counts[idx].store(q.items.len(), Ordering::Release);
                     true
                 }
             }
             Lane::Bulk => {
                 let mut q = lock_unpoisoned(&self.bulk);
-                q.push(item, self.limits.bulk_messages, self.limits.bulk_bytes)
+                if self.closed.load(Ordering::Acquire) {
+                    false
+                } else if q.push(item, self.limits.bulk_messages, self.limits.bulk_bytes) {
+                    self.counts[idx].store(q.len, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
             }
         };
-        let idx = lane.index();
         if accepted {
-            self.counts[idx].fetch_add(1, Ordering::Release);
             self.wake.ring();
             true
         } else {
@@ -1584,7 +1658,8 @@ impl ClassQueues {
     /// Removes the next message from `lane`'s queue (`Bulk` pops round-robin
     /// by partition).
     pub fn pop(&self, lane: Lane) -> Option<QueuedMessage> {
-        if self.counts[lane.index()].load(Ordering::Acquire) == 0 {
+        let idx = lane.index();
+        if self.counts[idx].load(Ordering::Acquire) == 0 {
             return None;
         }
         let msg = match lane {
@@ -1592,24 +1667,31 @@ impl ClassQueues {
                 let mut q = lock_unpoisoned(&self.protocol);
                 let item = q.items.pop_front()?;
                 q.bytes = q.bytes.saturating_sub(item.bytes.len());
+                self.counts[idx].store(q.items.len(), Ordering::Release);
                 item
             }
             Lane::Control => {
                 let mut q = lock_unpoisoned(&self.control);
                 let item = q.items.pop_front()?;
                 q.bytes = q.bytes.saturating_sub(item.bytes.len());
+                self.counts[idx].store(q.items.len(), Ordering::Release);
                 item
             }
-            Lane::Bulk => lock_unpoisoned(&self.bulk).pop()?,
+            Lane::Bulk => {
+                let mut q = lock_unpoisoned(&self.bulk);
+                let item = q.pop()?;
+                self.counts[idx].store(q.len, Ordering::Release);
+                item
+            }
         };
-        self.counts[lane.index()].fetch_sub(1, Ordering::Release);
         Some(msg)
     }
 
     /// Removes the next message from `lane`'s queue only if its payload fits
     /// within `max_len` bytes, leaving larger messages in the queue.
     pub fn pop_if_fits(&self, lane: Lane, max_len: usize) -> Option<QueuedMessage> {
-        if self.counts[lane.index()].load(Ordering::Acquire) == 0 {
+        let idx = lane.index();
+        if self.counts[idx].load(Ordering::Acquire) == 0 {
             return None;
         }
         let msg = match lane {
@@ -1620,6 +1702,7 @@ impl ClassQueues {
                 }
                 let item = q.items.pop_front()?;
                 q.bytes = q.bytes.saturating_sub(item.bytes.len());
+                self.counts[idx].store(q.items.len(), Ordering::Release);
                 item
             }
             Lane::Control => {
@@ -1629,11 +1712,16 @@ impl ClassQueues {
                 }
                 let item = q.items.pop_front()?;
                 q.bytes = q.bytes.saturating_sub(item.bytes.len());
+                self.counts[idx].store(q.items.len(), Ordering::Release);
                 item
             }
-            Lane::Bulk => lock_unpoisoned(&self.bulk).pop_if_fits(max_len)?,
+            Lane::Bulk => {
+                let mut q = lock_unpoisoned(&self.bulk);
+                let item = q.pop_if_fits(max_len)?;
+                self.counts[idx].store(q.len, Ordering::Release);
+                item
+            }
         };
-        self.counts[lane.index()].fetch_sub(1, Ordering::Release);
         Some(msg)
     }
 
@@ -1641,6 +1729,14 @@ impl ClassQueues {
     #[inline]
     pub fn is_empty(&self, lane: Lane) -> bool {
         self.counts[lane.index()].load(Ordering::Acquire) == 0
+    }
+
+    /// Lock-free emptiness query across all three traffic classes.
+    #[inline]
+    pub fn is_all_empty(&self) -> bool {
+        self.counts[0].load(Ordering::Acquire) == 0
+            && self.counts[1].load(Ordering::Acquire) == 0
+            && self.counts[2].load(Ordering::Acquire) == 0
     }
 
     /// Current message count in `lane`'s queue.
@@ -1767,8 +1863,11 @@ pub fn parse_tcp_wire(
 pub struct TcpWriteBatch {
     /// Raw wire bytes framed identically to `TcpLinks`.
     pub bytes: Vec<u8>,
-    /// Number of partition messages included in `bytes`.
+    /// Number of partition messages included in `bytes` (new and resent).
     pub messages: u64,
+    /// Subset of `messages` drawn from RDMA fallback resend blocks (already
+    /// counted in `rdma_sent`).
+    pub resent_messages: u64,
     /// Number of control frames included in `bytes`.
     pub controls: u64,
 }
@@ -1778,6 +1877,7 @@ impl TcpWriteBatch {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.messages = 0;
+        self.resent_messages = 0;
         self.controls = 0;
     }
 
@@ -1822,8 +1922,15 @@ impl PeerShared {
         wake: Arc<Wake>,
         counters: Arc<AtomicCounters>,
     ) -> Self {
-        let ask = Arc::new(AskWord::new(Arc::clone(&wake)));
         let queues = Arc::new(ClassQueues::new(limits, wake, Arc::clone(&counters)));
+        Self::with_queues(peer, queues, counters)
+    }
+
+    /// Creates shared state for `peer` reusing existing bounded class `queues`
+    /// and their wake-up signal so TCP-only peers attach to RDMA without
+    /// swapping queues.
+    pub fn with_queues(peer: u16, queues: Arc<ClassQueues>, counters: Arc<AtomicCounters>) -> Self {
+        let ask = Arc::new(AskWord::new(Arc::clone(queues.wake())));
         Self {
             peer,
             ask,
@@ -1895,7 +2002,8 @@ impl PeerShared {
         self.ask.set(AskWord::CONTROL_TCP);
     }
 
-    fn has_outbound_control(&self) -> bool {
+    /// Whether at least one outbound kind-5 control frame is queued.
+    pub fn has_outbound_control(&self) -> bool {
         !lock_unpoisoned(&self.outbound_control).is_empty()
     }
 
@@ -1905,7 +2013,7 @@ impl PeerShared {
         out.extend(q.drain(..));
     }
 
-    fn note_close_request(&self, session_id: u64, cause: Cause) {
+    pub(crate) fn note_close_request(&self, session_id: u64, cause: Cause) {
         lock_unpoisoned(&self.close_requests).push_back((session_id, cause));
     }
 
@@ -1931,6 +2039,24 @@ impl PeerShared {
     }
 }
 
+/// Maximum inline SEND byte size staged on the stack by [`DirectLanePoster`].
+const DIRECT_INLINE_MAX: usize = 512;
+
+/// Outcome of attempting a non-blocking direct RDMA SEND from a caller thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPostOutcome {
+    /// All messages were posted directly on the lane (or recorded in `resend`
+    /// on a post failure and must **not** be re-queued).
+    Accepted,
+    /// Either the per-lane lock `S(L)` or the buffer owner lock was busy.
+    Contended,
+    /// Ordering, credit window, batch size, version, or buffer availability
+    /// requires handing the messages to the peer's class queue.
+    Queued,
+    /// The lane is not on an active, postable RDMA session (or was disarmed).
+    Fallback,
+}
+
 /// One message whose first byte has been posted onto an RDMA lane.
 #[derive(Clone, Debug)]
 struct ResentEntry {
@@ -1941,6 +2067,8 @@ struct ResentEntry {
     /// SEND number of the fragment carrying this message's final byte, or
     /// `None` while the message is still posted in part (or failed mid-post).
     last_send: Option<u64>,
+    /// Whether this message was already counted in `counters.rdma_sent`.
+    counted_sent: bool,
 }
 
 /// Snapshot of a closed session's fallback queues while its lanes drain over TCP.
@@ -1948,7 +2076,7 @@ struct HoldingState {
     session: Arc<SessionHandle>,
     prepared: bool,
     resend: [VecDeque<ResentEntry>; 3],
-    resend_block: [VecDeque<QueuedMessage>; 3],
+    resend_block: [VecDeque<(QueuedMessage, bool)>; 3],
     held: [VecDeque<QueuedMessage>; 3],
     handed_over: [bool; 3],
 }
@@ -1962,6 +2090,62 @@ impl HoldingState {
             resend_block: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             held: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             handed_over: [false; 3],
+        }
+    }
+}
+
+/// Closes `session` and its queue pairs without holding any per-lane lock `S(L)`,
+/// queuing `Down` once and asking the peer sender to fall back.
+fn fail_session_unlocked<V: Verbs>(
+    owner_lock: &Arc<Mutex<Owner<V>>>,
+    shared: &PeerShared,
+    session: &SessionHandle,
+    cause: Cause,
+    now: Instant,
+) {
+    let closed = session.close(cause, now);
+    {
+        let mut owner = lock_unpoisoned(owner_lock);
+        for lane in Lane::ALL {
+            let posting = session.postings[lane.index()];
+            if owner_matches_posting(&owner, posting) {
+                let _ = owner.close(posting.slot);
+            }
+        }
+    }
+    if closed.first {
+        shared.counters.note_cause(cause);
+        shared.queue_control(ControlFrame::Down {
+            session_id: session.session_id,
+            unknown: false,
+            delivered: closed.delivered,
+        });
+        shared.note_close_request(session.session_id, cause);
+    }
+    shared.ask.set(AskWord::FALL_BACK_ALL);
+}
+
+/// Acquires per-lane lock `S(L)`. If a prior holder panicked and poisoned the
+/// mutex, clears poison, releases `S(L)`, closes any active session outside
+/// `S(L)`, and re-acquires cleanly.
+fn lock_lane<'a, V: Verbs>(
+    lane_lock: &'a Mutex<LaneSendState>,
+    owner_lock: &Arc<Mutex<Owner<V>>>,
+    shared: &PeerShared,
+    now: Instant,
+) -> MutexGuard<'a, LaneSendState> {
+    match lane_lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            lane_lock.clear_poison();
+            let session = guard.active_session.take();
+            guard.partial = None;
+            drop(guard);
+            if let Some(session) = session {
+                fail_session_unlocked(owner_lock, shared, &session, Cause::Panic, now);
+            }
+            lane_lock.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
 }
@@ -1986,11 +2170,18 @@ impl PosterAudit {
     }
 }
 
-/// Per-lane sender state owned solely by [`PeerSender`] (no lane lock).
+/// Per-lane sender state guarded by per-lane lock `S(L)`.
+///
+/// Lock order: `W` (TCP write slot) -> `S(L)` -> `Q(L)` or `O` (`Owner`).
+/// At most one `S(L)` is held at a time. Callers drop `S(L)` before closing a
+/// session (`R`).
 struct LaneSendState {
     lane: Lane,
     transport: Transport,
+    active_session: Option<Arc<SessionHandle>>,
     deferred_switch: Option<Arc<SessionHandle>>,
+    /// True while the peer sender holds unposted data for this lane outside `pending`.
+    sender_holding: bool,
     /// Messages taken from the class queue with zero bytes posted.
     pending: VecDeque<QueuedMessage>,
     pending_bytes: usize,
@@ -2017,6 +2208,9 @@ struct LaneSendState {
     pending_probe: bool,
     pending_probe_answer: bool,
     pending_credit: bool,
+    max_outstanding: u64,
+    credit_only_posted: u64,
+    direct_scratch: Vec<Bytes>,
     audit: PosterAudit,
 }
 
@@ -2025,7 +2219,9 @@ impl LaneSendState {
         Self {
             lane,
             transport: Transport::Tcp,
+            active_session: None,
             deferred_switch: None,
+            sender_holding: false,
             pending: VecDeque::new(),
             pending_bytes: 0,
             resend: VecDeque::new(),
@@ -2047,6 +2243,9 @@ impl LaneSendState {
             pending_probe: false,
             pending_probe_answer: false,
             pending_credit: false,
+            max_outstanding: 0,
+            credit_only_posted: 0,
+            direct_scratch: Vec::new(),
             audit: PosterAudit::default(),
         }
     }
@@ -2055,6 +2254,12 @@ impl LaneSendState {
     fn outstanding(&self) -> u64 {
         self.total_sends_posted
             .saturating_sub(self.peer_credits_unwrapped)
+    }
+
+    #[inline]
+    fn is_handed_over(&self, session: &SessionHandle) -> bool {
+        let posting = session.postings[self.lane.index()];
+        self.handed_over == Some((session.session_id, posting.generation))
     }
 
     fn reset_session_fields(&mut self) {
@@ -2102,15 +2307,672 @@ impl LaneSendState {
         self.pending_bytes = self.pending_bytes.saturating_sub(msg.bytes.len());
         Some(msg)
     }
+
+    fn ensure_writer(
+        &mut self,
+        session: &SessionHandle,
+        keys: Option<&Arc<dyn RdmaKeys>>,
+        epoch_len: u64,
+    ) -> Result<(), ()> {
+        let idx = self.lane.index();
+        let key = (session.session_id, session.postings[idx].generation);
+        if self.writer_key == Some(key) {
+            return Ok(());
+        }
+        let sealed = session.is_sealed();
+        let seal = if sealed {
+            let keys = keys.ok_or(())?;
+            let key_gen = session.key_gen_out().ok_or(())?;
+            let nonce_b = session.nonce_b().ok_or(())?;
+            let base = KeyParams {
+                cluster_id: session.cluster_id,
+                sender: session.local,
+                receiver: session.peer,
+                peer: session.peer,
+                direction: Direction::Out,
+                lane: self.lane,
+                session_id: session.session_id,
+                nonce_a: session.nonce_a,
+                nonce_b,
+                epoch: 0,
+            };
+            Some(EpochSeal::new(Arc::clone(keys), base, key_gen, epoch_len))
+        } else {
+            None
+        };
+        let keep_probe = self.pending_probe;
+        let keep_answer = self.pending_probe_answer;
+        let keep_credit = self.pending_credit;
+        self.reset_session_fields();
+        self.pending_probe = keep_probe;
+        self.pending_probe_answer = keep_answer;
+        self.pending_credit = keep_credit;
+        self.writer_key = Some(key);
+        self.writer = Some(Writer::new(session.session_low(), self.lane, sealed));
+        self.seal = seal;
+        Ok(())
+    }
+
+    fn refresh_peer_credits(&mut self, session: &SessionHandle) -> Result<bool, Cause> {
+        let idx = self.lane.index();
+        let packed = session.peer_credits_packed[idx].load(Ordering::Acquire);
+        if packed == self.last_credit_packed {
+            return Ok(false);
+        }
+        let reported_30 = (packed as u32) & CREDIT_MASK;
+        let delta = reported_30.wrapping_sub(self.last_credit_30) & CREDIT_MASK;
+        let new_total = self
+            .peer_credits_unwrapped
+            .checked_add(u64::from(delta))
+            .ok_or(Cause::CheckFailed)?;
+        if new_total > self.total_sends_posted {
+            return Err(Cause::CheckFailed);
+        }
+        self.last_credit_packed = packed;
+        self.last_credit_30 = reported_30;
+        let moved = new_total > self.peer_credits_unwrapped;
+        self.peer_credits_unwrapped = new_total;
+        while let Some(front) = self.resend.front() {
+            match front.last_send {
+                Some(last_send) if self.peer_credits_unwrapped > last_send => {
+                    self.resend.pop_front();
+                }
+                _ => break,
+            }
+        }
+        if self.transport == Transport::Rdma(session.session_id) {
+            let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
+            let data_acked = self
+                .first_data_send_after_switch
+                .is_some_and(|first| self.peer_credits_unwrapped > first);
+            if co_seq != self.switch_credit_only_seq || data_acked {
+                self.switch_repeat_at = None;
+            }
+        }
+        Ok(moved)
+    }
+
+    fn post_probe_kind<V: Verbs>(
+        &mut self,
+        owner_lock: &Arc<Mutex<Owner<V>>>,
+        session: &SessionHandle,
+        keys: Option<&Arc<dyn RdmaKeys>>,
+        epoch_len: u64,
+        payload: &[u8; PROBE_PAYLOAD_LEN],
+        is_answer: bool,
+    ) -> Result<bool, Cause> {
+        if self.ensure_writer(session, keys, epoch_len).is_err() {
+            return Err(Cause::KeysChanged);
+        }
+        let idx = self.lane.index();
+        let posting = session.postings[idx];
+        let shape = session.shapes[idx];
+        if self.outstanding() >= u64::from(shape.recv) {
+            return Ok(false);
+        }
+        let needed = min_fragment_len(session.is_sealed()) + PROBE_PAYLOAD_LEN;
+        let credits = session.reportable_credits(self.lane);
+        let credits_30 = (credits as u32) & CREDIT_MASK;
+
+        let mut owner = lock_unpoisoned(owner_lock);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
+        if needed <= shape.inline as usize {
+            let mut stack_buf = [0u8; SEALED_OVERHEAD + PROBE_PAYLOAD_LEN];
+            let Some(writer) = self.writer.as_mut() else {
+                return Err(Cause::CheckFailed);
+            };
+            let Some(next_num) = writer.next_send() else {
+                return Err(Cause::CheckFailed);
+            };
+            let seal = match self.seal.as_mut() {
+                Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+                None => None,
+            };
+            let written = if is_answer {
+                writer.write_probe_answer(payload, credits_30, &mut stack_buf[..needed], seal)
+            } else {
+                writer.write_probe(payload, credits_30, &mut stack_buf[..needed], seal)
+            }
+            .map_err(|_| Cause::CheckFailed)?;
+            self.audit.record();
+            let res = owner.post_small(
+                posting.slot,
+                &stack_buf[..written.len as usize],
+                Some(written.immediate),
+            );
+            if writer.record_post(res).is_err() {
+                return Err(Cause::PostFailed);
+            }
+            self.total_sends_posted = self.total_sends_posted.saturating_add(1);
+            self.last_sent_credits = credits;
+            session.note_sent_credits(self.lane, credits);
+            return Ok(true);
+        }
+
+        let Some(mut writing) = owner.writer(posting.slot) else {
+            return Ok(false);
+        };
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(Cause::CheckFailed);
+        };
+        let Some(next_num) = writer.next_send() else {
+            return Err(Cause::CheckFailed);
+        };
+        let seal = match self.seal.as_mut() {
+            Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+            None => None,
+        };
+        let written = if is_answer {
+            writer.write_probe_answer(payload, credits_30, writing.bytes_mut(), seal)
+        } else {
+            writer.write_probe(payload, credits_30, writing.bytes_mut(), seal)
+        }
+        .map_err(|_| Cause::CheckFailed)?;
+        self.audit.record();
+        if writer
+            .record_post(writing.post(written.len, Some(written.immediate)))
+            .is_err()
+        {
+            return Err(Cause::PostFailed);
+        }
+        self.total_sends_posted = self.total_sends_posted.saturating_add(1);
+        self.last_sent_credits = credits;
+        session.note_sent_credits(self.lane, credits);
+        Ok(true)
+    }
+
+    fn post_credit_only<V: Verbs>(
+        &mut self,
+        owner_lock: &Arc<Mutex<Owner<V>>>,
+        session: &SessionHandle,
+        keys: Option<&Arc<dyn RdmaKeys>>,
+        epoch_len: u64,
+    ) -> Result<bool, Cause> {
+        if self.ensure_writer(session, keys, epoch_len).is_err() {
+            return Err(Cause::KeysChanged);
+        }
+        let idx = self.lane.index();
+        let posting = session.postings[idx];
+        let shape = session.shapes[idx];
+        if self.outstanding() >= u64::from(shape.recv) {
+            return Ok(false);
+        }
+        let needed = min_fragment_len(session.is_sealed());
+        let credits = session.reportable_credits(self.lane);
+        let credits_30 = (credits as u32) & CREDIT_MASK;
+
+        let mut owner = lock_unpoisoned(owner_lock);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
+        if needed <= shape.inline as usize {
+            let mut stack_buf = [0u8; SEALED_OVERHEAD];
+            let Some(writer) = self.writer.as_mut() else {
+                return Err(Cause::CheckFailed);
+            };
+            let Some(next_num) = writer.next_send() else {
+                return Err(Cause::CheckFailed);
+            };
+            let seal = match self.seal.as_mut() {
+                Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+                None => None,
+            };
+            let written = writer
+                .write_credit_only(&mut stack_buf[..needed], credits_30, seal)
+                .map_err(|_| Cause::CheckFailed)?;
+            self.audit.record();
+            let res = owner.post_small(
+                posting.slot,
+                &stack_buf[..written.len as usize],
+                Some(written.immediate),
+            );
+            if writer.record_post(res).is_err() {
+                return Err(Cause::PostFailed);
+            }
+            self.total_sends_posted = self.total_sends_posted.saturating_add(1);
+            self.last_sent_credits = credits;
+            session.note_sent_credits(self.lane, credits);
+            self.credit_only_posted = self.credit_only_posted.saturating_add(1);
+            return Ok(true);
+        }
+
+        let Some(mut writing) = owner.writer(posting.slot) else {
+            return Ok(false);
+        };
+        let Some(writer) = self.writer.as_mut() else {
+            return Err(Cause::CheckFailed);
+        };
+        let Some(next_num) = writer.next_send() else {
+            return Err(Cause::CheckFailed);
+        };
+        let seal = match self.seal.as_mut() {
+            Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+            None => None,
+        };
+        let written = writer
+            .write_credit_only(writing.bytes_mut(), credits_30, seal)
+            .map_err(|_| Cause::CheckFailed)?;
+        self.audit.record();
+        if writer
+            .record_post(writing.post(written.len, Some(written.immediate)))
+            .is_err()
+        {
+            return Err(Cause::PostFailed);
+        }
+        self.total_sends_posted = self.total_sends_posted.saturating_add(1);
+        self.last_sent_credits = credits;
+        session.note_sent_credits(self.lane, credits);
+        self.credit_only_posted = self.credit_only_posted.saturating_add(1);
+        Ok(true)
+    }
+
+    fn post_one_data_fragment<V: Verbs>(
+        &mut self,
+        owner_lock: &Arc<Mutex<Owner<V>>>,
+        shared: &PeerShared,
+        session: &SessionHandle,
+        pack_scratch: &mut Vec<Bytes>,
+    ) -> Result<bool, Cause> {
+        let idx = self.lane.index();
+        let posting = session.postings[idx];
+        let payload_cap = max_payload(session.is_sealed());
+        let credits = session.reportable_credits(self.lane);
+        let credits_30 = (credits as u32) & CREDIT_MASK;
+
+        let mut owner = lock_unpoisoned(owner_lock);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
+        let Some(mut writing) = owner.writer(posting.slot) else {
+            return Ok(false);
+        };
+
+        pack_scratch.clear();
+        let had_partial = self.partial.is_some();
+        let mut planned_bytes = 0usize;
+        if let Some(off) = self.partial {
+            let Some(tail) = self.resend.back() else {
+                return Err(Cause::CheckFailed);
+            };
+            let rem = (MESSAGE_LEN_PREFIX + tail.bytes.len()).saturating_sub(off);
+            pack_scratch.push(tail.bytes.clone());
+            planned_bytes = planned_bytes.saturating_add(rem);
+        }
+        for msg in &self.pending {
+            if planned_bytes >= payload_cap {
+                break;
+            }
+            pack_scratch.push(msg.bytes.clone());
+            planned_bytes = planned_bytes
+                .saturating_add(MESSAGE_LEN_PREFIX)
+                .saturating_add(msg.bytes.len());
+        }
+        if pack_scratch.is_empty() {
+            return Ok(false);
+        }
+
+        let mut cursor = Cursor {
+            message: 0,
+            offset: self.partial.unwrap_or(0),
+        };
+        let Some(writer) = self.writer.as_mut() else {
+            pack_scratch.clear();
+            return Err(Cause::CheckFailed);
+        };
+        let Some(next_num) = writer.next_send() else {
+            pack_scratch.clear();
+            return Err(Cause::CheckFailed);
+        };
+        let seal = match self.seal.as_mut() {
+            Some(es) => match es.for_send(next_num) {
+                Some(s) => Some(s),
+                None => {
+                    pack_scratch.clear();
+                    return Err(Cause::KeysChanged);
+                }
+            },
+            None => None,
+        };
+        let written = match writer.write_data(
+            pack_scratch,
+            &mut cursor,
+            writing.bytes_mut(),
+            credits_30,
+            seal,
+        ) {
+            Ok(w) => w,
+            Err(_) => {
+                pack_scratch.clear();
+                return Err(Cause::CheckFailed);
+            }
+        };
+        pack_scratch.clear();
+
+        self.audit.record();
+        let post_result = writer.record_post(writing.post(written.len, Some(written.immediate)));
+        let send_num = written.send_number;
+        let post_ok = post_result.is_ok();
+
+        // Single-list invariant: every message with >= 1 byte packed enters `resend`
+        // and leaves `pending` immediately, whether the post succeeded or failed.
+        let touched_total = if cursor.offset > 0 {
+            cursor.message + 1
+        } else {
+            cursor.message
+        };
+        let finished_count = cursor.message;
+        let start_from_pending = usize::from(had_partial);
+        if had_partial
+            && finished_count >= 1
+            && post_ok
+            && let Some(tail) = self.resend.back_mut()
+        {
+            tail.last_send = Some(send_num);
+        }
+        let mut newly_started = 0u64;
+        for scratch_idx in start_from_pending..touched_total {
+            if let Some(msg) = self.pop_pending() {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.saturating_add(1);
+                let finished = scratch_idx < finished_count;
+                self.resend.push_back(ResentEntry {
+                    seq,
+                    version: msg.version,
+                    bytes: msg.bytes,
+                    enqueued_at: msg.enqueued_at,
+                    last_send: (finished && post_ok).then_some(send_num),
+                    counted_sent: post_ok,
+                });
+                newly_started = newly_started.saturating_add(1);
+            }
+        }
+
+        if !post_ok {
+            self.partial = None;
+            return Err(Cause::PostFailed);
+        }
+
+        self.partial = (cursor.offset > 0).then_some(cursor.offset);
+        self.first_data_send_after_switch.get_or_insert(send_num);
+        self.total_sends_posted = self.total_sends_posted.saturating_add(1);
+        let out = self.outstanding();
+        if out > self.max_outstanding {
+            self.max_outstanding = out;
+        }
+        self.last_sent_credits = credits;
+        session.note_sent_credits(self.lane, credits);
+        if newly_started > 0 {
+            shared
+                .counters
+                .rdma_sent
+                .fetch_add(newly_started, Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+}
+
+/// Non-blocking direct RDMA poster handle for one peer lane (`S(L)`).
+///
+/// Holds only a [`Weak`] reference to the buffer owner so `Node::stop` can
+/// reclaim exclusive ownership once all [`PeerSender`] instances exit and
+/// every poster is disarmed.
+pub struct DirectLanePoster<V: Verbs> {
+    lane: Lane,
+    lane_state: Arc<Mutex<LaneSendState>>,
+    shared: Arc<PeerShared>,
+    owner: Weak<Mutex<Owner<V>>>,
+    disarmed: AtomicBool,
+}
+
+impl<V: Verbs> DirectLanePoster<V> {
+    /// Attempts to post `messages` (all belonging to `self.lane`) directly as a
+    /// single RDMA SEND without ever blocking the caller thread.
+    pub fn try_post(&self, messages: &[(u16, Bytes)], now: Instant) -> DirectPostOutcome {
+        if messages.is_empty() {
+            return DirectPostOutcome::Accepted;
+        }
+        if self.disarmed.load(Ordering::Acquire) {
+            return DirectPostOutcome::Fallback;
+        }
+        let mut l = match self.lane_state.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return DirectPostOutcome::Contended,
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut guard = poisoned.into_inner();
+                self.lane_state.clear_poison();
+                let session = guard.active_session.take();
+                guard.partial = None;
+                drop(guard);
+                if let (Some(session), Some(owner_arc)) = (session, self.owner.upgrade()) {
+                    fail_session_unlocked(&owner_arc, &self.shared, &session, Cause::Panic, now);
+                }
+                return DirectPostOutcome::Fallback;
+            }
+        };
+        if self.disarmed.load(Ordering::Acquire) {
+            return DirectPostOutcome::Fallback;
+        }
+        let Transport::Rdma(sid) = l.transport else {
+            return DirectPostOutcome::Fallback;
+        };
+        let Some(session) = l
+            .active_session
+            .as_ref()
+            .filter(|s| s.session_id == sid)
+            .cloned()
+        else {
+            return DirectPostOutcome::Fallback;
+        };
+        let idx = self.lane.index();
+        let posting = session.postings[idx];
+        if !session.state.takes_posts() || l.is_handed_over(&session) {
+            return DirectPostOutcome::Fallback;
+        }
+        // Strict FIFO & partial-message interlock (`S(L)`): refuse direct post whenever
+        // `T` holds an unposted message, a partial multi-fragment tail is in flight, or
+        // the class queue is non-empty.
+        if l.sender_holding
+            || !l.pending.is_empty()
+            || l.partial.is_some()
+            || !self.shared.queues.is_empty(self.lane)
+        {
+            return DirectPostOutcome::Queued;
+        }
+
+        let cap = max_payload(session.is_sealed());
+        let mut total_payload = 0usize;
+        for (version, bytes) in messages {
+            if *version != session.v_out || bytes.is_empty() {
+                return DirectPostOutcome::Queued;
+            }
+            let Some(next) = total_payload
+                .checked_add(MESSAGE_LEN_PREFIX)
+                .and_then(|n| n.checked_add(bytes.len()))
+            else {
+                return DirectPostOutcome::Queued;
+            };
+            if next > cap {
+                return DirectPostOutcome::Queued;
+            }
+            total_payload = next;
+        }
+
+        match l.refresh_peer_credits(&session) {
+            Ok(true) => l.stalled_since = None,
+            Ok(false) => {}
+            Err(cause) => {
+                drop(l);
+                if let Some(owner_arc) = self.owner.upgrade() {
+                    fail_session_unlocked(&owner_arc, &self.shared, &session, cause, now);
+                }
+                return DirectPostOutcome::Fallback;
+            }
+        }
+        let b = u64::from(session.shapes[idx].send);
+        if l.outstanding() >= b || l.writer_key != Some((sid, posting.generation)) {
+            return DirectPostOutcome::Queued;
+        }
+
+        let Some(owner_arc) = self.owner.upgrade() else {
+            return DirectPostOutcome::Fallback;
+        };
+        let mut owner = match owner_arc.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return DirectPostOutcome::Contended,
+            Err(TryLockError::Poisoned(_)) => {
+                drop(l);
+                fail_session_unlocked(&owner_arc, &self.shared, &session, Cause::Panic, now);
+                return DirectPostOutcome::Fallback;
+            }
+        };
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return DirectPostOutcome::Fallback;
+        }
+
+        let shape = session.shapes[idx];
+        let needed = min_fragment_len(session.is_sealed()) + total_payload;
+        let credits = session.reportable_credits(self.lane);
+        let credits_30 = (credits as u32) & CREDIT_MASK;
+        let mut cursor = Cursor {
+            message: 0,
+            offset: 0,
+        };
+        let inline_cap = (shape.inline as usize).min(DIRECT_INLINE_MAX);
+        let lane_mut = &mut *l;
+        let msg_slice: &[Bytes] = if messages.len() == 1 {
+            core::slice::from_ref(&messages[0].1)
+        } else {
+            lane_mut.direct_scratch.clear();
+            for (_, bytes) in messages {
+                lane_mut.direct_scratch.push(bytes.clone());
+            }
+            lane_mut.direct_scratch.as_slice()
+        };
+
+        let post_outcome: Result<(u64, bool), Cause> = if needed <= inline_cap {
+            let mut stack_buf = [0u8; DIRECT_INLINE_MAX];
+            (|| {
+                let writer = lane_mut.writer.as_mut().ok_or(Cause::CheckFailed)?;
+                let next_num = writer.next_send().ok_or(Cause::CheckFailed)?;
+                let seal = match lane_mut.seal.as_mut() {
+                    Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+                    None => None,
+                };
+                let written = writer
+                    .write_data(
+                        msg_slice,
+                        &mut cursor,
+                        &mut stack_buf[..needed],
+                        credits_30,
+                        seal,
+                    )
+                    .map_err(|_| Cause::CheckFailed)?;
+                lane_mut.audit.record();
+                let res = owner.post_small(
+                    posting.slot,
+                    &stack_buf[..written.len as usize],
+                    Some(written.immediate),
+                );
+                let ok = writer.record_post(res).is_ok();
+                Ok((written.send_number, ok))
+            })()
+        } else {
+            let Some(mut writing) = owner.writer(posting.slot) else {
+                lane_mut.direct_scratch.clear();
+                return DirectPostOutcome::Queued;
+            };
+            (|| {
+                let writer = lane_mut.writer.as_mut().ok_or(Cause::CheckFailed)?;
+                let next_num = writer.next_send().ok_or(Cause::CheckFailed)?;
+                let seal = match lane_mut.seal.as_mut() {
+                    Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+                    None => None,
+                };
+                let written = writer
+                    .write_data(
+                        msg_slice,
+                        &mut cursor,
+                        writing.bytes_mut(),
+                        credits_30,
+                        seal,
+                    )
+                    .map_err(|_| Cause::CheckFailed)?;
+                lane_mut.audit.record();
+                let ok = writer
+                    .record_post(writing.post(written.len, Some(written.immediate)))
+                    .is_ok();
+                Ok((written.send_number, ok))
+            })()
+        };
+        lane_mut.direct_scratch.clear();
+
+        let (send_num, post_ok) = match post_outcome {
+            Ok(pair) => pair,
+            Err(cause) => {
+                drop(owner);
+                drop(l);
+                fail_session_unlocked(&owner_arc, &self.shared, &session, cause, now);
+                return DirectPostOutcome::Fallback;
+            }
+        };
+
+        for (version, bytes) in messages {
+            let seq = lane_mut.next_seq;
+            lane_mut.next_seq = lane_mut.next_seq.saturating_add(1);
+            lane_mut.resend.push_back(ResentEntry {
+                seq,
+                version: *version,
+                bytes: bytes.clone(),
+                enqueued_at: now,
+                last_send: post_ok.then_some(send_num),
+                counted_sent: post_ok,
+            });
+        }
+
+        if !post_ok {
+            drop(owner);
+            drop(l);
+            fail_session_unlocked(&owner_arc, &self.shared, &session, Cause::PostFailed, now);
+            return DirectPostOutcome::Accepted;
+        }
+
+        lane_mut
+            .first_data_send_after_switch
+            .get_or_insert(send_num);
+        lane_mut.total_sends_posted = lane_mut.total_sends_posted.saturating_add(1);
+        let out = lane_mut.outstanding();
+        if out > lane_mut.max_outstanding {
+            lane_mut.max_outstanding = out;
+        }
+        lane_mut.last_sent_credits = credits;
+        lane_mut.pending_credit = false;
+        session.note_sent_credits(self.lane, credits);
+        self.shared
+            .counters
+            .rdma_sent
+            .fetch_add(messages.len() as u64, Ordering::Relaxed);
+        DirectPostOutcome::Accepted
+    }
+
+    /// Disarms this poster and synchronizes on `S(L)` so no direct post remains
+    /// inside its buffer-owner critical section when `Node::stop` runs.
+    pub fn disarm(&self) {
+        self.disarmed.store(true, Ordering::Release);
+        let mut guard = lock_unpoisoned(&self.lane_state);
+        guard.active_session = None;
+    }
 }
 
 /// Model of one peer's dedicated sender thread (`T`): sole consumer of all
 /// three [`ClassQueues`], sole writer of each lane's [`Transport`], writer of
-/// `Switch` on TCP, and sole poster of every SEND on every lane's queue pair.
+/// `Switch` on TCP, and coordinator of RDMA SEND posting (sharing per-lane lock
+/// `S(L)` only with non-blocking [`DirectLanePoster`] calls).
 pub struct PeerSender<V: Verbs> {
     shared: Arc<PeerShared>,
     owner: Arc<Mutex<Owner<V>>>,
-    lanes: [LaneSendState; 3],
+    lanes: [Arc<Mutex<LaneSendState>>; 3],
     active_session: Option<Arc<SessionHandle>>,
     holdings: VecDeque<HoldingState>,
     tcp_version: u16,
@@ -2121,10 +2983,6 @@ pub struct PeerSender<V: Verbs> {
     epoch_len: u64,
     pack_scratch: Vec<Bytes>,
     control_scratch: Vec<ControlFrame>,
-    /// Maximum `outstanding` observed across the sender's lifetime per lane.
-    max_outstanding: [u64; 3],
-    /// Count of credit-only fragments posted per lane.
-    credit_only_posted: [u64; 3],
     /// Count of `Switch` frames written (including repeats) per lane.
     switches_written: [u64; 3],
     /// Count of sessions whose resend block preparation executed.
@@ -2144,9 +3002,9 @@ impl<V: Verbs> PeerSender<V> {
             shared,
             owner,
             lanes: [
-                LaneSendState::new(Lane::Protocol),
-                LaneSendState::new(Lane::Control),
-                LaneSendState::new(Lane::Bulk),
+                Arc::new(Mutex::new(LaneSendState::new(Lane::Protocol))),
+                Arc::new(Mutex::new(LaneSendState::new(Lane::Control))),
+                Arc::new(Mutex::new(LaneSendState::new(Lane::Bulk))),
             ],
             active_session: None,
             holdings: VecDeque::new(),
@@ -2158,11 +3016,41 @@ impl<V: Verbs> PeerSender<V> {
             epoch_len: epoch_len.max(1),
             pack_scratch: Vec::with_capacity(64),
             control_scratch: Vec::with_capacity(8),
-            max_outstanding: [0; 3],
-            credit_only_posted: [0; 3],
             switches_written: [0; 3],
             resend_runs: 0,
         }
+    }
+
+    /// Creates a non-blocking [`DirectLanePoster`] handle sharing `lane`'s lock `S(L)`.
+    pub fn lane_poster(&self, lane: Lane) -> DirectLanePoster<V> {
+        DirectLanePoster {
+            lane,
+            lane_state: Arc::clone(&self.lanes[lane.index()]),
+            shared: Arc::clone(&self.shared),
+            owner: Arc::downgrade(&self.owner),
+            disarmed: AtomicBool::new(false),
+        }
+    }
+
+    /// Sets the `sender_holding` interlock flag on `lane` for direct-post
+    /// ordering tests.
+    pub fn set_sender_holding(&self, lane: Lane, holding: bool) {
+        lock_unpoisoned(&self.lanes[lane.index()]).sender_holding = holding;
+    }
+
+    /// Encodes each lane's current transport as `0` (TCP), `1` (RDMA), or `2` (Holding).
+    pub fn transports_u8(&self) -> [u8; 3] {
+        std::array::from_fn(|i| match lock_unpoisoned(&self.lanes[i]).transport {
+            Transport::Tcp => 0,
+            Transport::Rdma(_) => 1,
+            Transport::Holding(_) => 2,
+        })
+    }
+
+    /// Shared peer state handle.
+    #[inline]
+    pub fn shared(&self) -> &Arc<PeerShared> {
+        &self.shared
     }
 
     /// Updates the outbound TCP connection's state and negotiated version.
@@ -2184,25 +3072,25 @@ impl<V: Verbs> PeerSender<V> {
     /// Current transport of `lane`.
     #[inline]
     pub fn transport(&self, lane: Lane) -> Transport {
-        self.lanes[lane.index()].transport
+        lock_unpoisoned(&self.lanes[lane.index()]).transport
     }
 
     /// Current `outstanding` SEND count on `lane`.
     #[inline]
     pub fn outstanding(&self, lane: Lane) -> u64 {
-        self.lanes[lane.index()].outstanding()
+        lock_unpoisoned(&self.lanes[lane.index()]).outstanding()
     }
 
     /// Highest `outstanding` SEND count observed on `lane`.
     #[inline]
     pub fn max_outstanding(&self, lane: Lane) -> u64 {
-        self.max_outstanding[lane.index()]
+        lock_unpoisoned(&self.lanes[lane.index()]).max_outstanding
     }
 
     /// Number of `CreditOnly` fragments posted on `lane`.
     #[inline]
     pub fn credit_only_posted(&self, lane: Lane) -> u64 {
-        self.credit_only_posted[lane.index()]
+        lock_unpoisoned(&self.lanes[lane.index()]).credit_only_posted
     }
 
     /// Number of `Switch` frames written on TCP for `lane` (including repeats).
@@ -2247,7 +3135,7 @@ impl<V: Verbs> PeerSender<V> {
     /// Current number of messages sitting in `lane`'s active or holding resend list.
     pub fn resend_len(&self, lane: Lane) -> usize {
         let idx = lane.index();
-        let active = self.lanes[idx].resend.len();
+        let active = lock_unpoisoned(&self.lanes[idx]).resend.len();
         let held: usize = self.holdings.iter().map(|h| h.resend[idx].len()).sum();
         active + held
     }
@@ -2264,12 +3152,12 @@ impl<V: Verbs> PeerSender<V> {
     /// True if `lane` currently has a partially posted message offset.
     #[inline]
     pub fn has_partial(&self, lane: Lane) -> bool {
-        self.lanes[lane.index()].partial.is_some()
+        lock_unpoisoned(&self.lanes[lane.index()]).partial.is_some()
     }
 
     /// Whether the active writer on `lane` is closed (e.g. after a failed post).
     pub fn is_writer_closed(&self, lane: Lane) -> bool {
-        self.lanes[lane.index()]
+        lock_unpoisoned(&self.lanes[lane.index()])
             .writer
             .as_ref()
             .is_some_and(Writer::is_closed)
@@ -2277,7 +3165,7 @@ impl<V: Verbs> PeerSender<V> {
 
     /// Next SEND number on `lane`, if a writer is attached and open.
     pub fn next_send_number(&self, lane: Lane) -> Option<u64> {
-        self.lanes[lane.index()]
+        lock_unpoisoned(&self.lanes[lane.index()])
             .writer
             .as_ref()
             .and_then(Writer::next_send)
@@ -2285,8 +3173,34 @@ impl<V: Verbs> PeerSender<V> {
 
     /// Returns `(single_thread_id, total_posts, violated)` for `lane`.
     pub fn poster_audit(&self, lane: Lane) -> (Option<ThreadId>, u64, bool) {
-        let a = &self.lanes[lane.index()].audit;
-        (a.thread, a.posts, a.multi_thread)
+        let guard = lock_unpoisoned(&self.lanes[lane.index()]);
+        (
+            guard.audit.thread,
+            guard.audit.posts,
+            guard.audit.multi_thread,
+        )
+    }
+
+    /// Hands over every active, current, or holding session slot before the
+    /// sender thread exits so the node poller can reclaim the buffer owner.
+    pub fn hand_over_on_exit(&mut self, now: Instant) {
+        if let Some(session) = self.active_session.clone() {
+            self.hand_over_all_lanes(&session, now);
+        }
+        if let Some(session) = self.shared.current_session() {
+            self.hand_over_all_lanes(&session, now);
+        }
+        let len = self.holdings.len();
+        for i in 0..len {
+            let session = Arc::clone(&self.holdings[i].session);
+            self.hand_over_all_lanes(&session, now);
+        }
+        for lane in Lane::ALL {
+            let mut l = lock_unpoisoned(&self.lanes[lane.index()]);
+            l.active_session = None;
+            l.transport = Transport::Tcp;
+        }
+        self.active_session = None;
     }
 
     /// Sleep predicate: `true` if the sender currently has at least one action
@@ -2299,7 +3213,7 @@ impl<V: Verbs> PeerSender<V> {
         let limits = self.shared.queues.limits();
         for lane in Lane::ALL {
             let idx = lane.index();
-            let l = &self.lanes[idx];
+            let l = lock_unpoisoned(&self.lanes[idx]);
             match l.transport {
                 Transport::Tcp => {
                     if l.deferred_switch.is_some()
@@ -2307,12 +3221,16 @@ impl<V: Verbs> PeerSender<V> {
                     {
                         return true;
                     }
-                    if (l.pending_probe || l.pending_probe_answer || l.pending_credit)
-                        && let Some(cur) = self.shared.current_session()
+                    if let Some(cur) = self.shared.current_session()
                         && cur.state.takes_posts()
-                        && l.outstanding() < u64::from(cur.shapes[idx].recv)
                     {
-                        return true;
+                        let packed = cur.peer_credits_packed[idx].load(Ordering::Acquire);
+                        if (l.pending_probe || l.pending_probe_answer || l.pending_credit)
+                            && (l.outstanding() < u64::from(cur.shapes[idx].recv)
+                                || packed != l.last_credit_packed)
+                        {
+                            return true;
+                        }
                     }
                 }
                 Transport::Rdma(_) => {
@@ -2343,6 +3261,7 @@ impl<V: Verbs> PeerSender<V> {
                     }
                 }
                 Transport::Holding(sid) => {
+                    drop(l);
                     if let Some(h) = self.holding_for(sid) {
                         if h.prepared && self.tcp_connected {
                             return true;
@@ -2368,7 +3287,42 @@ impl<V: Verbs> PeerSender<V> {
     pub fn apply_ask_only(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
         self.drain_outbound_control(batch);
         let bits = self.shared.ask.take();
-        self.process_ask_bits(bits, now, batch);
+        self.process_ask_bits(bits, now, batch, true);
+    }
+
+    /// Runs the TCP and transport-transition half of one sender pass (meant to
+    /// execute under TCP write slot lock `W`, so every mutation of `transport`
+    /// respects `W -> S(L)` without doing RDMA posts while holding `W`).
+    pub fn step_tcp_and_transitions(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
+        batch.clear();
+        self.drain_outbound_control(batch);
+        let bits = self.shared.ask.take();
+        self.process_ask_bits(bits, now, batch, false);
+        self.emit_switch_repeats(now, batch);
+        if self.tcp_connected {
+            self.drive_tcp_turns(now, batch);
+        }
+        self.finish_holding_if_complete(now, batch);
+        self.drain_outbound_control(batch);
+    }
+
+    /// Runs the RDMA posting half of one sender pass outside TCP write lock `W`.
+    ///
+    /// Returns `true` if a session closed or failed during posting and the
+    /// caller should run [`Self::step_tcp_and_transitions`] under `W` to move
+    /// lanes into `Holding` and emit `Down` immediately.
+    pub fn step_rdma_posts(&mut self, now: Instant) -> bool {
+        let mut needs_sync = false;
+        if let Some(session) = self.shared.current_session()
+            && session.state.takes_posts()
+            && self.post_pending_control_sends(&session, now, false)
+        {
+            needs_sync = true;
+        }
+        if self.drive_rdma_lanes(now, None) {
+            needs_sync = true;
+        }
+        needs_sync
     }
 
     /// Runs one complete sender pass: drains outbound control frames, acts on
@@ -2380,9 +3334,9 @@ impl<V: Verbs> PeerSender<V> {
         batch.clear();
         self.drain_outbound_control(batch);
         let bits = self.shared.ask.take();
-        self.process_ask_bits(bits, now, batch);
+        self.process_ask_bits(bits, now, batch, true);
         self.emit_switch_repeats(now, batch);
-        self.drive_rdma_lanes(now, batch);
+        let _ = self.drive_rdma_lanes(now, Some(batch));
         if self.tcp_connected {
             self.drive_tcp_turns(now, batch);
         }
@@ -2402,7 +3356,13 @@ impl<V: Verbs> PeerSender<V> {
         }
     }
 
-    fn process_ask_bits(&mut self, bits: u32, now: Instant, batch: &mut TcpWriteBatch) {
+    fn process_ask_bits(
+        &mut self,
+        bits: u32,
+        now: Instant,
+        batch: &mut TcpWriteBatch,
+        post_control_now: bool,
+    ) {
         // 1. Switch (binding first): only when target is current and state == Up.
         for lane in Lane::ALL {
             let idx = lane.index();
@@ -2417,10 +3377,18 @@ impl<V: Verbs> PeerSender<V> {
                         .dropped_switches
                         .fetch_add(1, Ordering::Relaxed);
                 }
-            } else if self.lanes[idx].transport == Transport::Tcp
-                && let Some(deferred) = self.lanes[idx].deferred_switch.take()
-            {
-                self.try_switch_lane(lane, deferred, now, batch);
+            } else {
+                let deferred = {
+                    let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                    if l.transport == Transport::Tcp {
+                        l.deferred_switch.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(deferred) = deferred {
+                    self.try_switch_lane(lane, deferred, now, batch);
+                }
             }
         }
 
@@ -2455,7 +3423,7 @@ impl<V: Verbs> PeerSender<V> {
                 .iter()
                 .any(|h| !h.prepared && h.session.state.load() == HandoverState::Resend);
         if want_resend {
-            self.prepare_resend_if_ready();
+            self.prepare_resend_if_ready(now);
         }
 
         // 4. Timed out (binding fourth): drop resend lists once per session when state == TimedOut.
@@ -2465,29 +3433,36 @@ impl<V: Verbs> PeerSender<V> {
                 .iter()
                 .any(|h| !h.prepared && h.session.state.load() == HandoverState::TimedOut);
         if want_timeout {
-            self.prepare_timeout_if_ready();
+            self.prepare_timeout_if_ready(now);
         }
 
         // Release any Holding lanes that became empty and apply deferred switches.
         self.finish_holding_if_complete(now, batch);
 
-        // 5. Single-poster non-data SENDs (binding fifth): probes, answers, gate-open credits.
+        // 5. Non-data SEND requests (binding fifth): probes, answers, gate-open credits.
         for lane in Lane::ALL {
             let idx = lane.index();
-            if bits & AskWord::probe_bit(lane) != 0 {
-                self.lanes[idx].pending_probe = true;
-            }
-            if bits & AskWord::probe_answer_bit(lane) != 0 {
-                self.lanes[idx].pending_probe_answer = true;
-            }
-            if bits & AskWord::credit_bit(lane) != 0 {
-                self.lanes[idx].pending_credit = true;
+            let set_probe = bits & AskWord::probe_bit(lane) != 0;
+            let set_answer = bits & AskWord::probe_answer_bit(lane) != 0;
+            let set_credit = bits & AskWord::credit_bit(lane) != 0;
+            if set_probe || set_answer || set_credit {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                if set_probe {
+                    l.pending_probe = true;
+                }
+                if set_answer {
+                    l.pending_probe_answer = true;
+                }
+                if set_credit {
+                    l.pending_credit = true;
+                }
             }
         }
-        if let Some(session) = self.shared.current_session()
+        if post_control_now
+            && let Some(session) = self.shared.current_session()
             && session.state.takes_posts()
         {
-            self.post_pending_control_sends(&session, now);
+            let _ = self.post_pending_control_sends(&session, now, true);
         }
     }
 
@@ -2506,67 +3481,96 @@ impl<V: Verbs> PeerSender<V> {
             return;
         }
         let idx = lane.index();
-        match self.lanes[idx].transport {
-            Transport::Tcp => {
-                if !self.tcp_connected {
-                    self.lanes[idx].deferred_switch = Some(target);
-                    return;
+        let keys = self.keys.as_ref();
+        let epoch_len = self.epoch_len;
+        enum SwitchAction {
+            None,
+            Switched,
+            FailKeys,
+            DropSwitch,
+        }
+        let action = {
+            let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+            match l.transport {
+                Transport::Tcp => {
+                    if !self.tcp_connected {
+                        l.deferred_switch = Some(target);
+                        return;
+                    }
+                    if l.ensure_writer(&target, keys, epoch_len).is_err() {
+                        SwitchAction::FailKeys
+                    } else {
+                        l.switch_credit_only_seq =
+                            target.credit_only_seq[idx].load(Ordering::Acquire);
+                        l.first_data_send_after_switch = None;
+                        l.transport = Transport::Rdma(target.session_id);
+                        l.active_session = Some(Arc::clone(&target));
+                        l.switch_repeat_at = Some(now.checked_add(REPEAT_INTERVAL).unwrap_or(now));
+                        SwitchAction::Switched
+                    }
                 }
-                if self.ensure_writer(lane, &target).is_err() {
-                    self.fail_session_from_sender(&target, Cause::KeysChanged, now);
-                    return;
+                Transport::Holding(old_id) if old_id != target.session_id => {
+                    l.deferred_switch = Some(target);
+                    SwitchAction::None
                 }
-                self.lanes[idx].switch_credit_only_seq =
-                    target.credit_only_seq[idx].load(Ordering::Acquire);
-                self.lanes[idx].first_data_send_after_switch = None;
+                Transport::Holding(_) => SwitchAction::DropSwitch,
+                Transport::Rdma(cur_id) if cur_id == target.session_id => SwitchAction::None,
+                Transport::Rdma(_) => {
+                    l.deferred_switch = Some(target);
+                    SwitchAction::None
+                }
+            }
+        };
+        match action {
+            SwitchAction::None => {}
+            SwitchAction::DropSwitch => {
+                self.shared
+                    .counters
+                    .dropped_switches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SwitchAction::FailKeys => {
+                self.fail_session_from_sender(&target, Cause::KeysChanged, now);
+            }
+            SwitchAction::Switched => {
                 batch.push_control(&ControlFrame::Switch {
                     session_id: target.session_id,
                     lane,
                 });
                 self.switches_written[idx] = self.switches_written[idx].saturating_add(1);
-                self.lanes[idx].transport = Transport::Rdma(target.session_id);
-                self.lanes[idx].switch_repeat_at =
-                    Some(now.checked_add(REPEAT_INTERVAL).unwrap_or(now));
                 self.active_session = Some(target);
                 self.shared
                     .counters
                     .rdma_switches
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Transport::Holding(old_id) if old_id != target.session_id => {
-                self.lanes[idx].deferred_switch = Some(target);
-            }
-            Transport::Holding(_) => {
-                self.shared
-                    .counters
-                    .dropped_switches
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Transport::Rdma(cur_id) if cur_id == target.session_id => {}
-            Transport::Rdma(_) => {
-                self.lanes[idx].deferred_switch = Some(target);
-            }
         }
     }
 
     fn is_handed_over(&self, lane: Lane, session: &SessionHandle) -> bool {
-        let posting = session.postings[lane.index()];
-        self.lanes[lane.index()].handed_over == Some((session.session_id, posting.generation))
+        lock_unpoisoned(&self.lanes[lane.index()]).is_handed_over(session)
     }
 
     fn hand_over_lane(&mut self, lane: Lane, session: &SessionHandle, now: Instant) {
         let idx = lane.index();
         let posting = session.postings[idx];
-        if self.lanes[idx].handed_over == Some((session.session_id, posting.generation)) {
+        let already =
+            lock_lane(&self.lanes[idx], &self.owner, &self.shared, now).is_handed_over(session);
+        if already {
             if let Some(h) = self.holding_for_session_mut(session) {
                 h.handed_over[idx] = true;
             }
             return;
         }
-        let mut owner = lock_unpoisoned(&self.owner);
-        let _ = owner.hand_over(posting.slot, posting.generation, now);
-        drop(owner);
-        self.lanes[idx].handed_over = Some((session.session_id, posting.generation));
+        {
+            let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+            if !l.is_handed_over(session) {
+                let mut owner = lock_unpoisoned(&self.owner);
+                let _ = owner.hand_over(posting.slot, posting.generation, now);
+                drop(owner);
+                l.handed_over = Some((session.session_id, posting.generation));
+            }
+        }
         if let Some(h) = self.holding_for_session_mut(session) {
             h.handed_over[idx] = true;
         }
@@ -2583,7 +3587,7 @@ impl<V: Verbs> PeerSender<V> {
         let gen0 = session.postings[0].generation;
         let mut any_rdma = false;
         for lane in Lane::ALL {
-            if self.lanes[lane.index()].transport == Transport::Rdma(sid) {
+            if lock_unpoisoned(&self.lanes[lane.index()]).transport == Transport::Rdma(sid) {
                 any_rdma = true;
             }
         }
@@ -2627,23 +3631,39 @@ impl<V: Verbs> PeerSender<V> {
         for lane in Lane::ALL {
             let idx = lane.index();
             let posting = session.postings[idx];
-            if self.lanes[idx].transport == Transport::Rdma(sid) {
-                self.lanes[idx].transport = Transport::Holding(sid);
-                self.lanes[idx].switch_repeat_at = None;
-                self.lanes[idx].stalled_since = None;
-                self.lanes[idx].partial = None;
-                // Messages already in `resend` (including any posted in part) stay in
-                // `resend`; ONLY messages in `pending` (zero bytes posted) become `held`.
-                let moved_pending = core::mem::take(&mut self.lanes[idx].pending);
-                self.lanes[idx].pending_bytes = 0;
-                let moved_resend = core::mem::take(&mut self.lanes[idx].resend);
-                if let Some(h) = self.holding_for_session_mut(session) {
-                    h.held[idx].extend(moved_pending);
-                    h.resend[idx].extend(moved_resend);
+            let moved = {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                let moved = if l.transport == Transport::Rdma(sid) {
+                    l.transport = Transport::Holding(sid);
+                    l.active_session = None;
+                    l.switch_repeat_at = None;
+                    l.stalled_since = None;
+                    l.partial = None;
+                    // Messages already in `resend` (including any posted in part) stay in
+                    // `resend`; ONLY messages in `pending` (zero bytes posted) become `held`.
+                    let moved_pending = core::mem::take(&mut l.pending);
+                    l.pending_bytes = 0;
+                    let moved_resend = core::mem::take(&mut l.resend);
+                    Some((moved_pending, moved_resend))
+                } else {
+                    if l.active_session
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == sid && s.postings[0].generation == gen0)
+                    {
+                        l.active_session = None;
+                    }
+                    None
+                };
+                if l.writer_key == Some((sid, posting.generation)) {
+                    l.reset_session_fields();
                 }
-            }
-            if self.lanes[idx].writer_key == Some((sid, posting.generation)) {
-                self.lanes[idx].reset_session_fields();
+                moved
+            };
+            if let Some((moved_pending, moved_resend)) = moved
+                && let Some(h) = self.holding_for_session_mut(session)
+            {
+                h.held[idx].extend(moved_pending);
+                h.resend[idx].extend(moved_resend);
             }
             self.hand_over_lane(lane, session, now);
         }
@@ -2657,7 +3677,7 @@ impl<V: Verbs> PeerSender<V> {
         }
     }
 
-    fn prepare_resend_if_ready(&mut self) {
+    fn prepare_resend_if_ready(&mut self, now: Instant) {
         let mut total_resent = 0u64;
         for h in &mut self.holdings {
             if h.prepared || h.session.state.load() != HandoverState::Resend {
@@ -2672,19 +3692,22 @@ impl<V: Verbs> PeerSender<V> {
                 let d = delivered[idx];
                 while let Some(entry) = h.resend[idx].pop_front() {
                     if entry.seq >= d {
-                        h.resend_block[idx].push_back(QueuedMessage {
-                            version: entry.version,
-                            bytes: entry.bytes,
-                            enqueued_at: entry.enqueued_at,
-                        });
+                        h.resend_block[idx].push_back((
+                            QueuedMessage {
+                                version: entry.version,
+                                bytes: entry.bytes,
+                                enqueued_at: entry.enqueued_at,
+                            },
+                            entry.counted_sent,
+                        ));
                         total_resent = total_resent.saturating_add(1);
                     }
                 }
-                if self.lanes[idx].transport == Transport::Holding(sid)
-                    && h.resend_block[idx].is_empty()
-                    && h.held[idx].is_empty()
-                {
-                    self.lanes[idx].transport = Transport::Tcp;
+                if h.resend_block[idx].is_empty() && h.held[idx].is_empty() {
+                    let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                    if l.transport == Transport::Holding(sid) {
+                        l.transport = Transport::Tcp;
+                    }
                 }
             }
             h.prepared = true;
@@ -2698,7 +3721,7 @@ impl<V: Verbs> PeerSender<V> {
         }
     }
 
-    fn prepare_timeout_if_ready(&mut self) {
+    fn prepare_timeout_if_ready(&mut self, now: Instant) {
         let mut total_lost = 0u64;
         for h in &mut self.holdings {
             if h.prepared || h.session.state.load() != HandoverState::TimedOut {
@@ -2709,8 +3732,11 @@ impl<V: Verbs> PeerSender<V> {
                 let idx = lane.index();
                 total_lost = total_lost.saturating_add(h.resend[idx].len() as u64);
                 h.resend[idx].clear();
-                if self.lanes[idx].transport == Transport::Holding(sid) && h.held[idx].is_empty() {
-                    self.lanes[idx].transport = Transport::Tcp;
+                if h.held[idx].is_empty() {
+                    let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                    if l.transport == Transport::Holding(sid) {
+                        l.transport = Transport::Tcp;
+                    }
                 }
             }
             h.prepared = true;
@@ -2727,9 +3753,9 @@ impl<V: Verbs> PeerSender<V> {
         let mut i = 0usize;
         while i < self.holdings.len() {
             let sid = self.holdings[i].session.session_id;
-            let all_tcp = Lane::ALL
-                .iter()
-                .all(|&l| self.lanes[l.index()].transport != Transport::Holding(sid));
+            let all_tcp = Lane::ALL.iter().all(|&l| {
+                lock_unpoisoned(&self.lanes[l.index()]).transport != Transport::Holding(sid)
+            });
             let empty_queues = Lane::ALL.iter().all(|&l| {
                 let idx = l.index();
                 self.holdings[i].resend_block[idx].is_empty()
@@ -2750,98 +3776,18 @@ impl<V: Verbs> PeerSender<V> {
         }
         for lane in Lane::ALL {
             let idx = lane.index();
-            if self.lanes[idx].transport == Transport::Tcp
-                && let Some(deferred) = self.lanes[idx].deferred_switch.take()
-            {
+            let deferred = {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                if l.transport == Transport::Tcp {
+                    l.deferred_switch.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(deferred) = deferred {
                 self.try_switch_lane(lane, deferred, now, batch);
             }
         }
-    }
-
-    fn ensure_writer(&mut self, lane: Lane, session: &SessionHandle) -> Result<(), ()> {
-        let idx = lane.index();
-        let key = (session.session_id, session.postings[idx].generation);
-        if self.lanes[idx].writer_key == Some(key) {
-            return Ok(());
-        }
-        let sealed = session.is_sealed();
-        let seal = if sealed {
-            let keys = self.keys.as_ref().ok_or(())?;
-            let key_gen = session.key_gen_out().ok_or(())?;
-            let nonce_b = session.nonce_b().ok_or(())?;
-            let base = KeyParams {
-                cluster_id: session.cluster_id,
-                sender: session.local,
-                receiver: session.peer,
-                peer: session.peer,
-                direction: Direction::Out,
-                lane,
-                session_id: session.session_id,
-                nonce_a: session.nonce_a,
-                nonce_b,
-                epoch: 0,
-            };
-            Some(EpochSeal::new(
-                Arc::clone(keys),
-                base,
-                key_gen,
-                self.epoch_len,
-            ))
-        } else {
-            None
-        };
-        let l = &mut self.lanes[idx];
-        let keep_probe = l.pending_probe;
-        let keep_answer = l.pending_probe_answer;
-        let keep_credit = l.pending_credit;
-        l.reset_session_fields();
-        l.pending_probe = keep_probe;
-        l.pending_probe_answer = keep_answer;
-        l.pending_credit = keep_credit;
-        l.writer_key = Some(key);
-        l.writer = Some(Writer::new(session.session_low(), lane, sealed));
-        l.seal = seal;
-        Ok(())
-    }
-
-    fn refresh_peer_credits(&mut self, lane: Lane, session: &SessionHandle) -> Result<bool, Cause> {
-        let idx = lane.index();
-        let packed = session.peer_credits_packed[idx].load(Ordering::Acquire);
-        let l = &mut self.lanes[idx];
-        if packed == l.last_credit_packed {
-            return Ok(false);
-        }
-        let reported_30 = (packed as u32) & CREDIT_MASK;
-        let delta = reported_30.wrapping_sub(l.last_credit_30) & CREDIT_MASK;
-        let new_total = l
-            .peer_credits_unwrapped
-            .checked_add(u64::from(delta))
-            .ok_or(Cause::CheckFailed)?;
-        if new_total > l.total_sends_posted {
-            return Err(Cause::CheckFailed);
-        }
-        l.last_credit_packed = packed;
-        l.last_credit_30 = reported_30;
-        let moved = new_total > l.peer_credits_unwrapped;
-        l.peer_credits_unwrapped = new_total;
-        while let Some(front) = l.resend.front() {
-            match front.last_send {
-                Some(last_send) if l.peer_credits_unwrapped > last_send => {
-                    l.resend.pop_front();
-                }
-                _ => break,
-            }
-        }
-        if l.transport == Transport::Rdma(session.session_id) {
-            let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
-            let data_acked = l
-                .first_data_send_after_switch
-                .is_some_and(|first| l.peer_credits_unwrapped > first);
-            if co_seq != l.switch_credit_only_seq || data_acked {
-                l.switch_repeat_at = None;
-            }
-        }
-        Ok(moved)
     }
 
     fn emit_switch_repeats(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
@@ -2856,501 +3802,281 @@ impl<V: Verbs> PeerSender<V> {
         }
         for lane in Lane::ALL {
             let idx = lane.index();
-            if self.lanes[idx].transport != Transport::Rdma(session.session_id) {
-                continue;
-            }
-            if let Err(cause) = self.refresh_peer_credits(lane, &session) {
-                self.fail_session_from_sender(&session, cause, now);
-                return;
-            }
-            let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
-            let data_acked = self.lanes[idx]
-                .first_data_send_after_switch
-                .is_some_and(|first| self.lanes[idx].peer_credits_unwrapped > first);
-            if co_seq != self.lanes[idx].switch_credit_only_seq || data_acked {
-                self.lanes[idx].switch_repeat_at = None;
-                continue;
-            }
-            if let Some(due) = self.lanes[idx].switch_repeat_at
-                && now >= due
-            {
-                batch.push_control(&ControlFrame::Switch {
-                    session_id: session.session_id,
-                    lane,
-                });
-                self.switches_written[idx] = self.switches_written[idx].saturating_add(1);
-                self.lanes[idx].switch_repeat_at =
-                    Some(now.checked_add(REPEAT_INTERVAL).unwrap_or(now));
-            }
-        }
-    }
-
-    fn post_pending_control_sends(&mut self, session: &Arc<SessionHandle>, now: Instant) {
-        for lane in Lane::ALL {
-            let idx = lane.index();
-            if !session.state.takes_posts() || self.is_handed_over(lane, session) {
-                return;
-            }
-            if self.lanes[idx].pending_probe
-                && let Some(&payload) = session.probe_out[idx].get()
-            {
-                match self.post_probe_kind(lane, session, &payload.encode(), false) {
-                    Ok(true) => self.lanes[idx].pending_probe = false,
-                    Ok(false) => {}
-                    Err(cause) => {
-                        self.fail_session_from_sender(session, cause, now);
-                        return;
+            let outcome: Result<bool, Cause> = {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                if l.transport != Transport::Rdma(session.session_id) {
+                    Ok(false)
+                } else if let Err(cause) = l.refresh_peer_credits(&session) {
+                    Err(cause)
+                } else {
+                    let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
+                    let data_acked = l
+                        .first_data_send_after_switch
+                        .is_some_and(|first| l.peer_credits_unwrapped > first);
+                    if co_seq != l.switch_credit_only_seq || data_acked {
+                        l.switch_repeat_at = None;
+                        Ok(false)
+                    } else if let Some(due) = l.switch_repeat_at
+                        && now >= due
+                    {
+                        l.switch_repeat_at = Some(now.checked_add(REPEAT_INTERVAL).unwrap_or(now));
+                        Ok(true)
+                    } else {
+                        Ok(false)
                     }
                 }
-            }
-            if self.lanes[idx].pending_probe_answer
-                && let Some(&payload) = session.probe_answer_out[idx].get()
-            {
-                match self.post_probe_kind(lane, session, &payload.encode(), true) {
-                    Ok(true) => self.lanes[idx].pending_probe_answer = false,
-                    Ok(false) => {}
-                    Err(cause) => {
-                        self.fail_session_from_sender(session, cause, now);
-                        return;
-                    }
+            };
+            match outcome {
+                Ok(true) => {
+                    batch.push_control(&ControlFrame::Switch {
+                        session_id: session.session_id,
+                        lane,
+                    });
+                    self.switches_written[idx] = self.switches_written[idx].saturating_add(1);
                 }
-            }
-            let half = u64::from(session.shapes[idx].send / 2).max(1);
-            let gate_owed = session.gate_credit_owed[idx].load(Ordering::Acquire);
-            let asymmetric_half = self.lanes[idx].transport != Transport::Rdma(session.session_id)
-                && self.lanes[idx].pending_credit
-                && session
-                    .reportable_credits(lane)
-                    .saturating_sub(self.lanes[idx].last_sent_credits)
-                    >= half;
-            if gate_owed || asymmetric_half {
-                match self.post_credit_only(lane, session) {
-                    Ok(true) => {
-                        session.gate_credit_owed[idx].store(false, Ordering::Release);
-                        self.lanes[idx].pending_credit = false;
-                    }
-                    Ok(false) => {}
-                    Err(cause) => {
-                        self.fail_session_from_sender(session, cause, now);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    fn post_probe_kind(
-        &mut self,
-        lane: Lane,
-        session: &SessionHandle,
-        payload: &[u8; PROBE_PAYLOAD_LEN],
-        is_answer: bool,
-    ) -> Result<bool, Cause> {
-        if self.ensure_writer(lane, session).is_err() {
-            return Err(Cause::KeysChanged);
-        }
-        let idx = lane.index();
-        let posting = session.postings[idx];
-        let shape = session.shapes[idx];
-        if self.lanes[idx].outstanding() >= u64::from(shape.recv) {
-            return Ok(false);
-        }
-        let needed = min_fragment_len(session.is_sealed()) + PROBE_PAYLOAD_LEN;
-        let credits = session.reportable_credits(lane);
-        let credits_30 = (credits as u32) & CREDIT_MASK;
-
-        let mut owner = lock_unpoisoned(&self.owner);
-        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
-            return Ok(false);
-        }
-        if needed <= shape.inline as usize {
-            let mut stack_buf = [0u8; SEALED_OVERHEAD + PROBE_PAYLOAD_LEN];
-            let l = &mut self.lanes[idx];
-            let Some(writer) = l.writer.as_mut() else {
-                return Err(Cause::CheckFailed);
-            };
-            let Some(next_num) = writer.next_send() else {
-                return Err(Cause::CheckFailed);
-            };
-            let seal = match l.seal.as_mut() {
-                Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
-                None => None,
-            };
-            let written = if is_answer {
-                writer.write_probe_answer(payload, credits_30, &mut stack_buf[..needed], seal)
-            } else {
-                writer.write_probe(payload, credits_30, &mut stack_buf[..needed], seal)
-            }
-            .map_err(|_| Cause::CheckFailed)?;
-            l.audit.record();
-            let res = owner.post_small(
-                posting.slot,
-                &stack_buf[..written.len as usize],
-                Some(written.immediate),
-            );
-            let res = writer.record_post(res);
-            if res.is_err() {
-                return Err(Cause::PostFailed);
-            }
-            l.total_sends_posted = l.total_sends_posted.saturating_add(1);
-            l.last_sent_credits = credits;
-            session.note_sent_credits(lane, credits);
-            return Ok(true);
-        }
-
-        let Some(mut writing) = owner.writer(posting.slot) else {
-            return Ok(false);
-        };
-        let l = &mut self.lanes[idx];
-        let Some(writer) = l.writer.as_mut() else {
-            return Err(Cause::CheckFailed);
-        };
-        let Some(next_num) = writer.next_send() else {
-            return Err(Cause::CheckFailed);
-        };
-        let seal = match l.seal.as_mut() {
-            Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
-            None => None,
-        };
-        let written = if is_answer {
-            writer.write_probe_answer(payload, credits_30, writing.bytes_mut(), seal)
-        } else {
-            writer.write_probe(payload, credits_30, writing.bytes_mut(), seal)
-        }
-        .map_err(|_| Cause::CheckFailed)?;
-        l.audit.record();
-        let res = writer.record_post(writing.post(written.len, Some(written.immediate)));
-        if res.is_err() {
-            return Err(Cause::PostFailed);
-        }
-        l.total_sends_posted = l.total_sends_posted.saturating_add(1);
-        l.last_sent_credits = credits;
-        session.note_sent_credits(lane, credits);
-        Ok(true)
-    }
-
-    fn post_credit_only(&mut self, lane: Lane, session: &SessionHandle) -> Result<bool, Cause> {
-        if self.ensure_writer(lane, session).is_err() {
-            return Err(Cause::KeysChanged);
-        }
-        let idx = lane.index();
-        let posting = session.postings[idx];
-        let shape = session.shapes[idx];
-        if self.lanes[idx].outstanding() >= u64::from(shape.recv) {
-            return Ok(false);
-        }
-        let needed = min_fragment_len(session.is_sealed());
-        let credits = session.reportable_credits(lane);
-        let credits_30 = (credits as u32) & CREDIT_MASK;
-
-        let mut owner = lock_unpoisoned(&self.owner);
-        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
-            return Ok(false);
-        }
-        if needed <= shape.inline as usize {
-            let mut stack_buf = [0u8; SEALED_OVERHEAD];
-            let l = &mut self.lanes[idx];
-            let Some(writer) = l.writer.as_mut() else {
-                return Err(Cause::CheckFailed);
-            };
-            let Some(next_num) = writer.next_send() else {
-                return Err(Cause::CheckFailed);
-            };
-            let seal = match l.seal.as_mut() {
-                Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
-                None => None,
-            };
-            let written = writer
-                .write_credit_only(&mut stack_buf[..needed], credits_30, seal)
-                .map_err(|_| Cause::CheckFailed)?;
-            l.audit.record();
-            let res = owner.post_small(
-                posting.slot,
-                &stack_buf[..written.len as usize],
-                Some(written.immediate),
-            );
-            let res = writer.record_post(res);
-            if res.is_err() {
-                return Err(Cause::PostFailed);
-            }
-            l.total_sends_posted = l.total_sends_posted.saturating_add(1);
-            l.last_sent_credits = credits;
-            session.note_sent_credits(lane, credits);
-            self.credit_only_posted[idx] = self.credit_only_posted[idx].saturating_add(1);
-            return Ok(true);
-        }
-
-        let Some(mut writing) = owner.writer(posting.slot) else {
-            return Ok(false);
-        };
-        let l = &mut self.lanes[idx];
-        let Some(writer) = l.writer.as_mut() else {
-            return Err(Cause::CheckFailed);
-        };
-        let Some(next_num) = writer.next_send() else {
-            return Err(Cause::CheckFailed);
-        };
-        let seal = match l.seal.as_mut() {
-            Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
-            None => None,
-        };
-        let written = writer
-            .write_credit_only(writing.bytes_mut(), credits_30, seal)
-            .map_err(|_| Cause::CheckFailed)?;
-        l.audit.record();
-        let res = writer.record_post(writing.post(written.len, Some(written.immediate)));
-        if res.is_err() {
-            return Err(Cause::PostFailed);
-        }
-        l.total_sends_posted = l.total_sends_posted.saturating_add(1);
-        l.last_sent_credits = credits;
-        session.note_sent_credits(lane, credits);
-        self.credit_only_posted[idx] = self.credit_only_posted[idx].saturating_add(1);
-        Ok(true)
-    }
-
-    fn drive_rdma_lanes(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
-        let Some(session) = self.active_session.clone() else {
-            return;
-        };
-        let limits = self.shared.queues.limits();
-        for lane in Lane::ALL {
-            let idx = lane.index();
-            if self.lanes[idx].transport != Transport::Rdma(session.session_id) {
-                continue;
-            }
-            if !session.state.takes_posts() || self.is_handed_over(lane, &session) {
-                self.fall_back_session(&session, now);
-                return;
-            }
-            let moved = match self.refresh_peer_credits(lane, &session) {
-                Ok(moved) => moved,
+                Ok(false) => {}
                 Err(cause) => {
                     self.fail_session_from_sender(&session, cause, now);
                     return;
                 }
-            };
-            if moved {
-                self.lanes[idx].stalled_since = None;
-            }
-
-            // Pull from Q(L) into pending while pending remains strictly inside the class bound.
-            while !self.lanes[idx].pending_is_full(limits) {
-                let room = self.lanes[idx].pending_room_bytes(limits);
-                let Some(msg) = self.shared.queues.pop_if_fits(lane, room) else {
-                    break;
-                };
-                if msg.version != session.v_out {
-                    self.shared
-                        .counters
-                        .stale_versions
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if msg.bytes.is_empty() {
-                    continue;
-                }
-                self.lanes[idx].push_pending(msg);
-            }
-
-            let b = u64::from(session.shapes[idx].send);
-            let mut posted_any_data = false;
-            while (self.lanes[idx].partial.is_some() || !self.lanes[idx].pending.is_empty())
-                && self.lanes[idx].outstanding() < b
-            {
-                match self.post_one_data_fragment(lane, &session) {
-                    Ok(true) => {
-                        posted_any_data = true;
-                        let out = self.lanes[idx].outstanding();
-                        if out > self.max_outstanding[idx] {
-                            self.max_outstanding[idx] = out;
-                        }
-                    }
-                    Ok(false) => break,
-                    Err(cause) => {
-                        self.fail_session_from_sender(&session, cause, now);
-                        self.finish_holding_if_complete(now, batch);
-                        return;
-                    }
-                }
-            }
-
-            let waiting_for_credit = (self.lanes[idx].partial.is_some()
-                || !self.lanes[idx].pending.is_empty()
-                || !self.shared.queues.is_empty(lane))
-                && self.lanes[idx].outstanding() >= b;
-            if waiting_for_credit {
-                match self.lanes[idx].stalled_since {
-                    None => self.lanes[idx].stalled_since = Some(now),
-                    Some(since) if now.saturating_duration_since(since) >= CREDIT_STALL_TIMEOUT => {
-                        self.fail_session_from_sender(&session, Cause::CreditStall, now);
-                        return;
-                    }
-                    Some(_) => {}
-                }
-            } else {
-                self.lanes[idx].stalled_since = None;
-            }
-
-            // Return credits in halves when no data fragment already piggybacked them.
-            let reportable = session.reportable_credits(lane);
-            let unreported = reportable.saturating_sub(self.lanes[idx].last_sent_credits);
-            let half = (b / 2).max(1);
-            let gate_owed = session.gate_credit_owed[idx].load(Ordering::Acquire);
-            if gate_owed || (!posted_any_data && unreported >= half) {
-                match self.post_credit_only(lane, &session) {
-                    Ok(true) => {
-                        session.gate_credit_owed[idx].store(false, Ordering::Release);
-                        self.lanes[idx].pending_credit = false;
-                    }
-                    Ok(false) => {}
-                    Err(cause) => {
-                        self.fail_session_from_sender(&session, cause, now);
-                        return;
-                    }
-                }
-            } else if posted_any_data || unreported < half {
-                self.lanes[idx].pending_credit = false;
             }
         }
     }
 
-    fn post_one_data_fragment(
+    fn post_pending_control_sends(
         &mut self,
-        lane: Lane,
-        session: &SessionHandle,
-    ) -> Result<bool, Cause> {
-        let idx = lane.index();
-        let posting = session.postings[idx];
-        let payload_cap = max_payload(session.is_sealed());
-        let credits = session.reportable_credits(lane);
-        let credits_30 = (credits as u32) & CREDIT_MASK;
-
-        let mut owner = lock_unpoisoned(&self.owner);
-        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
-            return Ok(false);
-        }
-        let Some(mut writing) = owner.writer(posting.slot) else {
-            return Ok(false);
-        };
-
-        let l = &mut self.lanes[idx];
-        self.pack_scratch.clear();
-        let had_partial = l.partial.is_some();
-        let mut planned_bytes = 0usize;
-        if let Some(off) = l.partial {
-            let Some(tail) = l.resend.back() else {
-                return Err(Cause::CheckFailed);
-            };
-            let rem = (MESSAGE_LEN_PREFIX + tail.bytes.len()).saturating_sub(off);
-            self.pack_scratch.push(tail.bytes.clone());
-            planned_bytes = planned_bytes.saturating_add(rem);
-        }
-        for msg in &l.pending {
-            if planned_bytes >= payload_cap {
-                break;
+        session: &Arc<SessionHandle>,
+        now: Instant,
+        fall_back_inline: bool,
+    ) -> bool {
+        let keys = self.keys.as_ref();
+        let epoch_len = self.epoch_len;
+        for lane in Lane::ALL {
+            let idx = lane.index();
+            if !session.state.takes_posts() {
+                return true;
             }
-            self.pack_scratch.push(msg.bytes.clone());
-            planned_bytes = planned_bytes
-                .saturating_add(MESSAGE_LEN_PREFIX)
-                .saturating_add(msg.bytes.len());
-        }
-        if self.pack_scratch.is_empty() {
-            return Ok(false);
-        }
-
-        let mut cursor = Cursor {
-            message: 0,
-            offset: l.partial.unwrap_or(0),
-        };
-        let Some(writer) = l.writer.as_mut() else {
-            self.pack_scratch.clear();
-            return Err(Cause::CheckFailed);
-        };
-        let Some(next_num) = writer.next_send() else {
-            self.pack_scratch.clear();
-            return Err(Cause::CheckFailed);
-        };
-        let seal = match l.seal.as_mut() {
-            Some(es) => match es.for_send(next_num) {
-                Some(s) => Some(s),
-                None => {
-                    self.pack_scratch.clear();
-                    return Err(Cause::KeysChanged);
+            let failed: Option<Cause> = {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                if l.is_handed_over(session) {
+                    return false;
                 }
-            },
-            None => None,
-        };
-        let written = match writer.write_data(
-            &self.pack_scratch,
-            &mut cursor,
-            writing.bytes_mut(),
-            credits_30,
-            seal,
-        ) {
-            Ok(w) => w,
-            Err(_) => {
-                self.pack_scratch.clear();
-                return Err(Cause::CheckFailed);
+                if let Err(cause) = l.refresh_peer_credits(session) {
+                    Some(cause)
+                } else {
+                    let mut err = None;
+                    if l.pending_probe
+                        && let Some(&payload) = session.probe_out[idx].get()
+                    {
+                        match l.post_probe_kind(
+                            &self.owner,
+                            session,
+                            keys,
+                            epoch_len,
+                            &payload.encode(),
+                            false,
+                        ) {
+                            Ok(true) => l.pending_probe = false,
+                            Ok(false) => {}
+                            Err(cause) => err = Some(cause),
+                        }
+                    }
+                    if err.is_none()
+                        && l.pending_probe_answer
+                        && let Some(&payload) = session.probe_answer_out[idx].get()
+                    {
+                        match l.post_probe_kind(
+                            &self.owner,
+                            session,
+                            keys,
+                            epoch_len,
+                            &payload.encode(),
+                            true,
+                        ) {
+                            Ok(true) => l.pending_probe_answer = false,
+                            Ok(false) => {}
+                            Err(cause) => err = Some(cause),
+                        }
+                    }
+                    if err.is_none() {
+                        let half = u64::from(session.shapes[idx].send / 2).max(1);
+                        let gate_owed = session.gate_credit_owed[idx].load(Ordering::Acquire);
+                        let asymmetric_half = l.transport != Transport::Rdma(session.session_id)
+                            && l.pending_credit
+                            && session
+                                .reportable_credits(lane)
+                                .saturating_sub(l.last_sent_credits)
+                                >= half;
+                        if gate_owed || asymmetric_half {
+                            match l.post_credit_only(&self.owner, session, keys, epoch_len) {
+                                Ok(true) => {
+                                    session.gate_credit_owed[idx].store(false, Ordering::Release);
+                                    l.pending_credit = false;
+                                }
+                                Ok(false) => {}
+                                Err(cause) => err = Some(cause),
+                            }
+                        }
+                    }
+                    err
+                }
+            };
+            if let Some(cause) = failed {
+                if fall_back_inline {
+                    self.fail_session_from_sender(session, cause, now);
+                } else {
+                    fail_session_unlocked(&self.owner, &self.shared, session, cause, now);
+                }
+                return true;
             }
-        };
-        self.pack_scratch.clear();
-
-        l.audit.record();
-        let post_result = writer.record_post(writing.post(written.len, Some(written.immediate)));
-        let send_num = written.send_number;
-        let post_ok = post_result.is_ok();
-
-        // Single-list invariant: every message with >= 1 byte packed enters `resend`
-        // and leaves `pending` immediately, whether the post succeeded or failed.
-        let touched_total = if cursor.offset > 0 {
-            cursor.message + 1
-        } else {
-            cursor.message
-        };
-        let finished_count = cursor.message;
-        let start_from_pending = usize::from(had_partial);
-        if had_partial
-            && finished_count >= 1
-            && post_ok
-            && let Some(tail) = l.resend.back_mut()
-        {
-            tail.last_send = Some(send_num);
         }
-        let mut newly_started = 0u64;
-        for scratch_idx in start_from_pending..touched_total {
-            if let Some(msg) = l.pop_pending() {
-                let seq = l.next_seq;
-                l.next_seq = l.next_seq.saturating_add(1);
-                let finished = scratch_idx < finished_count;
-                l.resend.push_back(ResentEntry {
-                    seq,
-                    version: msg.version,
-                    bytes: msg.bytes,
-                    enqueued_at: msg.enqueued_at,
-                    last_send: (finished && post_ok).then_some(send_num),
-                });
-                newly_started = newly_started.saturating_add(1);
+        false
+    }
+
+    fn drive_rdma_lanes(&mut self, now: Instant, batch: Option<&mut TcpWriteBatch>) -> bool {
+        let Some(session) = self.active_session.clone() else {
+            return false;
+        };
+        let limits = self.shared.queues.limits();
+        let keys = self.keys.as_ref();
+        let epoch_len = self.epoch_len;
+        enum LaneStep {
+            Ok,
+            Closed,
+            Fail(Cause),
+        }
+        for lane in Lane::ALL {
+            let idx = lane.index();
+            let outcome = {
+                let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                if l.transport != Transport::Rdma(session.session_id) {
+                    LaneStep::Ok
+                } else if !session.state.takes_posts() || l.is_handed_over(&session) {
+                    LaneStep::Closed
+                } else {
+                    match l.refresh_peer_credits(&session) {
+                        Err(cause) => LaneStep::Fail(cause),
+                        Ok(moved) => {
+                            if moved {
+                                l.stalled_since = None;
+                            }
+                            // Pull from Q(L) into pending while strictly inside the class bound.
+                            while !l.pending_is_full(limits) {
+                                let room = l.pending_room_bytes(limits);
+                                let Some(msg) = self.shared.queues.pop_if_fits(lane, room) else {
+                                    break;
+                                };
+                                if msg.version != session.v_out {
+                                    self.shared
+                                        .counters
+                                        .stale_versions
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                if msg.bytes.is_empty() {
+                                    continue;
+                                }
+                                l.push_pending(msg);
+                            }
+
+                            let b = u64::from(session.shapes[idx].send);
+                            let mut posted_any_data = false;
+                            let mut step_err = None;
+                            while (l.partial.is_some() || !l.pending.is_empty())
+                                && l.outstanding() < b
+                            {
+                                match l.post_one_data_fragment(
+                                    &self.owner,
+                                    &self.shared,
+                                    &session,
+                                    &mut self.pack_scratch,
+                                ) {
+                                    Ok(true) => posted_any_data = true,
+                                    Ok(false) => break,
+                                    Err(cause) => {
+                                        step_err = Some(cause);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(cause) = step_err {
+                                LaneStep::Fail(cause)
+                            } else {
+                                let waiting_for_credit = (l.partial.is_some()
+                                    || !l.pending.is_empty()
+                                    || !self.shared.queues.is_empty(lane))
+                                    && l.outstanding() >= b;
+                                if waiting_for_credit {
+                                    match l.stalled_since {
+                                        None => l.stalled_since = Some(now),
+                                        Some(since)
+                                            if now.saturating_duration_since(since)
+                                                >= CREDIT_STALL_TIMEOUT =>
+                                        {
+                                            step_err = Some(Cause::CreditStall);
+                                        }
+                                        Some(_) => {}
+                                    }
+                                } else {
+                                    l.stalled_since = None;
+                                }
+                                if let Some(cause) = step_err {
+                                    LaneStep::Fail(cause)
+                                } else {
+                                    // Return credits in halves when no data fragment piggybacked them.
+                                    let reportable = session.reportable_credits(lane);
+                                    let unreported = reportable.saturating_sub(l.last_sent_credits);
+                                    let half = (b / 2).max(1);
+                                    let gate_owed =
+                                        session.gate_credit_owed[idx].load(Ordering::Acquire);
+                                    if gate_owed || (!posted_any_data && unreported >= half) {
+                                        match l.post_credit_only(
+                                            &self.owner,
+                                            &session,
+                                            keys,
+                                            epoch_len,
+                                        ) {
+                                            Ok(true) => {
+                                                session.gate_credit_owed[idx]
+                                                    .store(false, Ordering::Release);
+                                                l.pending_credit = false;
+                                                LaneStep::Ok
+                                            }
+                                            Ok(false) => LaneStep::Ok,
+                                            Err(cause) => LaneStep::Fail(cause),
+                                        }
+                                    } else {
+                                        if posted_any_data || unreported < half {
+                                            l.pending_credit = false;
+                                        }
+                                        LaneStep::Ok
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            match outcome {
+                LaneStep::Ok => {}
+                LaneStep::Closed => {
+                    if batch.is_some() {
+                        self.fall_back_session(&session, now);
+                    }
+                    return true;
+                }
+                LaneStep::Fail(cause) => {
+                    if let Some(b) = batch {
+                        self.fail_session_from_sender(&session, cause, now);
+                        self.finish_holding_if_complete(now, b);
+                    } else {
+                        fail_session_unlocked(&self.owner, &self.shared, &session, cause, now);
+                    }
+                    return true;
+                }
             }
         }
-
-        if !post_ok {
-            l.partial = None;
-            return Err(Cause::PostFailed);
-        }
-
-        l.partial = (cursor.offset > 0).then_some(cursor.offset);
-        l.first_data_send_after_switch.get_or_insert(send_num);
-        l.total_sends_posted = l.total_sends_posted.saturating_add(1);
-        l.last_sent_credits = credits;
-        session.note_sent_credits(lane, credits);
-        if newly_started > 0 {
-            self.shared
-                .counters
-                .rdma_sent
-                .fetch_add(newly_started, Ordering::Relaxed);
-        }
-        Ok(true)
+        false
     }
 
     fn fail_session_from_sender(
@@ -3359,31 +4085,13 @@ impl<V: Verbs> PeerSender<V> {
         cause: Cause,
         now: Instant,
     ) {
-        let closed = session.close(cause, now);
-        {
-            let mut owner = lock_unpoisoned(&self.owner);
-            for lane in Lane::ALL {
-                let posting = session.postings[lane.index()];
-                if owner_matches_posting(&owner, posting) {
-                    let _ = owner.close(posting.slot);
-                }
-            }
-        }
-        if closed.first {
-            self.shared.counters.note_cause(cause);
-            self.shared.queue_control(ControlFrame::Down {
-                session_id: session.session_id,
-                unknown: false,
-                delivered: closed.delivered,
-            });
-            self.shared.note_close_request(session.session_id, cause);
-        }
+        fail_session_unlocked(&self.owner, &self.shared, session, cause, now);
         self.fall_back_session(session, now);
     }
 
     fn oldest_tcp_age(&self, lane: Lane, now: Instant) -> Option<Duration> {
         let idx = lane.index();
-        match self.lanes[idx].transport {
+        match lock_unpoisoned(&self.lanes[idx]).transport {
             Transport::Tcp => self.shared.queues.oldest_age(lane, now),
             Transport::Holding(sid) => {
                 let h = self.holding_for(sid)?;
@@ -3392,6 +4100,7 @@ impl<V: Verbs> PeerSender<V> {
                 }
                 let oldest = h.resend_block[idx]
                     .front()
+                    .map(|(m, _)| m)
                     .or_else(|| h.held[idx].front())
                     .map(|m| m.enqueued_at)?;
                 Some(now.saturating_duration_since(oldest))
@@ -3459,13 +4168,18 @@ impl<V: Verbs> PeerSender<V> {
             if batch.bytes.len() >= self.gather_limit && !batch.is_empty() {
                 break;
             }
-            match self.lanes[idx].transport {
+            let tr = lock_unpoisoned(&self.lanes[idx]).transport;
+            match tr {
                 Transport::Rdma(_) => break,
                 Transport::Holding(sid) => {
-                    let next_msg = match self.holding_for_mut(sid) {
-                        Some(h) if h.prepared => h.resend_block[idx]
-                            .pop_front()
-                            .or_else(|| h.held[idx].pop_front()),
+                    let (next_msg, already_counted) = match self.holding_for_mut(sid) {
+                        Some(h) if h.prepared => {
+                            if let Some((msg, counted)) = h.resend_block[idx].pop_front() {
+                                (Some(msg), counted)
+                            } else {
+                                (h.held[idx].pop_front(), false)
+                            }
+                        }
                         _ => break,
                     };
                     if let Some(msg) = next_msg {
@@ -3477,6 +4191,9 @@ impl<V: Verbs> PeerSender<V> {
                         } else {
                             let framed = 4 + msg.bytes.len();
                             batch.push_message(&msg.bytes);
+                            if already_counted {
+                                batch.resent_messages = batch.resent_messages.saturating_add(1);
+                            }
                             class_bytes = class_bytes.saturating_add(framed);
                         }
                     }
@@ -3485,10 +4202,14 @@ impl<V: Verbs> PeerSender<V> {
                         .is_none_or(|h| h.resend_block[idx].is_empty() && h.held[idx].is_empty());
                     if done {
                         // Only leave Holding once the last byte of resend_block and held is written.
-                        self.lanes[idx].transport = Transport::Tcp;
-                        if let Some(deferred) = self.lanes[idx].deferred_switch.take() {
+                        let deferred = {
+                            let mut l = lock_lane(&self.lanes[idx], &self.owner, &self.shared, now);
+                            l.transport = Transport::Tcp;
+                            l.deferred_switch.take()
+                        };
+                        if let Some(deferred) = deferred {
                             self.try_switch_lane(lane, deferred, now, batch);
-                            if self.lanes[idx].transport != Transport::Tcp {
+                            if lock_unpoisoned(&self.lanes[idx]).transport != Transport::Tcp {
                                 break;
                             }
                         }
@@ -3676,6 +4397,7 @@ struct PeerEntry {
     last_reason: Option<String>,
     guard: Option<GuardMeasurement>,
     guard_pongs: Vec<u32>,
+    guard_probe_answers: u64,
 }
 
 impl PeerEntry {
@@ -3771,37 +4493,46 @@ impl<V: Verbs> Node<V> {
         })
     }
 
-    /// Registers a peer replica, allocating its three lane buffer slots and
-    /// returning its shared handle and dedicated [`PeerSender`].
-    pub fn add_peer(
+    /// Registers a peer replica using a caller-supplied [`PeerShared`] (so
+    /// `TcpLinks` can share the peer's three [`ClassQueues`] directly),
+    /// allocating its three lane buffer slots on first registration and
+    /// returning its dedicated [`PeerSender`].
+    pub fn add_peer_with_shared(
         &mut self,
-        peer: u16,
+        shared: Arc<PeerShared>,
         tcp_version: u16,
-        wake: Arc<Wake>,
-    ) -> Result<(Arc<PeerShared>, PeerSender<V>), String> {
+    ) -> Result<PeerSender<V>, String> {
+        let peer = shared.peer();
         if peer == self.cfg.local {
             return Err("cannot add local node as peer".to_owned());
         }
-        let mut slots = [0u16; 3];
-        {
+        if usize::from(peer) >= self.peer_gates.len() {
+            return Err(format!(
+                "peer {peer} exceeds RDMA gate table capacity {}",
+                self.peer_gates.len()
+            ));
+        }
+        let (slots, existing_closing) = if let Some(existing) = self.peers.remove(&peer) {
+            if existing.dead {
+                self.peers.insert(peer, existing);
+                return Err(format!("peer {peer} RDMA slot is permanently disabled"));
+            }
+            (existing.slots, existing.closing)
+        } else {
+            let mut allocated = [0u16; 3];
             let mut owner = lock_unpoisoned(&self.owner);
             for lane in Lane::ALL {
                 let slot = owner
                     .add_slot(self.cfg.shapes[lane.index()])
                     .map_err(|e| e.to_string())?;
-                slots[lane.index()] = slot;
+                allocated[lane.index()] = slot;
                 while self.slot_map.len() <= usize::from(slot) {
                     self.slot_map.push((0, Lane::Protocol));
                 }
                 self.slot_map[usize::from(slot)] = (peer, lane);
             }
-        }
-        let shared = Arc::new(PeerShared::new(
-            peer,
-            self.cfg.class_limits,
-            wake,
-            Arc::clone(&self.counters),
-        ));
+            (allocated, None)
+        };
         let sender = PeerSender::new(
             Arc::clone(&shared),
             Arc::clone(&self.owner),
@@ -3814,7 +4545,7 @@ impl<V: Verbs> Node<V> {
             PeerEntry {
                 peer,
                 slots,
-                shared: Arc::clone(&shared),
+                shared,
                 is_member: true,
                 dead: false,
                 out_up: false,
@@ -3823,7 +4554,7 @@ impl<V: Verbs> Node<V> {
                 in_version: tcp_version,
                 backoff: Backoff::new(),
                 active: None,
-                closing: None,
+                closing: existing_closing,
                 pending_offer: None,
                 offered_id: None,
                 offered_psns: [0; 3],
@@ -3831,8 +4562,27 @@ impl<V: Verbs> Node<V> {
                 last_reason: None,
                 guard: None,
                 guard_pongs: Vec::new(),
+                guard_probe_answers: 0,
             },
         );
+        Ok(sender)
+    }
+
+    /// Registers a peer replica, allocating its three lane buffer slots and
+    /// returning its shared handle and dedicated [`PeerSender`].
+    pub fn add_peer(
+        &mut self,
+        peer: u16,
+        tcp_version: u16,
+        wake: Arc<Wake>,
+    ) -> Result<(Arc<PeerShared>, PeerSender<V>), String> {
+        let shared = Arc::new(PeerShared::new(
+            peer,
+            self.cfg.class_limits,
+            wake,
+            Arc::clone(&self.counters),
+        ));
+        let sender = self.add_peer_with_shared(Arc::clone(&shared), tcp_version)?;
         Ok((shared, sender))
     }
 
@@ -3985,6 +4735,165 @@ impl<V: Verbs> Node<V> {
         }
     }
 
+    /// Records `measurement` for `peer` and promotes the session unconditionally
+    /// when this node is the offerer and all setup probes have succeeded.
+    ///
+    /// Used when an operator explicitly opts into a software RDMA device under
+    /// `RdmaMode::Auto`, where the latency guard measurement is still collected
+    /// and exposed in [`PeerStats::guard`] without rejecting the software path.
+    pub fn force_guard_go(&mut self, peer: u16, measurement: GuardMeasurement, now: Instant) {
+        let ready = match self.peers.get_mut(&peer) {
+            Some(entry) => {
+                entry.guard = Some(measurement);
+                entry.active.as_ref().is_some_and(|rx| {
+                    rx.session.is_offerer
+                        && !rx.offerer_sent_go
+                        && rx.session.state.load() == HandoverState::SettingUp
+                        && rx.all_own_probes_proven()
+                        && rx.all_peer_probes_answered()
+                })
+            }
+            None => false,
+        };
+        if ready {
+            self.offerer_announce_go(peer, now);
+        }
+    }
+
+    /// Fills `out` with `(peer, session_id)` for every offerer session whose
+    /// setup probes have all succeeded and that is awaiting the latency guard.
+    pub fn guard_ready_peers(&self, out: &mut Vec<(u16, u64)>) {
+        out.clear();
+        for (&peer, entry) in &self.peers {
+            if let Some(rx) = &entry.active
+                && rx.session.is_offerer
+                && !rx.offerer_sent_go
+                && rx.session.state.load() == HandoverState::SettingUp
+                && rx.all_own_probes_proven()
+                && rx.all_peer_probes_answered()
+            {
+                out.push((peer, rx.session.session_id));
+            }
+        }
+    }
+
+    /// Verified `ProbeAnswer` count received on `Lane::Protocol` for `peer`'s
+    /// active `SettingUp` session matching `session_id`, or `None` if ended.
+    pub fn guard_probe_answers(&self, peer: u16, session_id: u64) -> Option<u64> {
+        let entry = self.peers.get(&peer)?;
+        let rx = entry.active.as_ref()?;
+        if rx.session.session_id == session_id
+            && rx.session.state.load() == HandoverState::SettingUp
+        {
+            Some(entry.guard_probe_answers)
+        } else {
+            None
+        }
+    }
+
+    /// Asks `peer`'s sender thread to post one `Probe` on `Lane::Protocol` for
+    /// the setup latency guard.
+    pub fn send_guard_probe(&self, peer: u16, session_id: u64) -> bool {
+        let Some(entry) = self.peers.get(&peer) else {
+            return false;
+        };
+        let Some(rx) = entry.active.as_ref() else {
+            return false;
+        };
+        if rx.session.session_id != session_id || !rx.session.state.takes_posts() {
+            return false;
+        }
+        entry.shared.ask.set(AskWord::probe_bit(Lane::Protocol));
+        true
+    }
+
+    /// Queues one TCP `Ping { go: false }` carrying `payload_len` zero bytes
+    /// for the setup latency guard.
+    pub fn send_guard_ping(
+        &self,
+        peer: u16,
+        session_id: u64,
+        seq: u32,
+        payload_len: usize,
+    ) -> bool {
+        if payload_len > MAX_PING_PAYLOAD {
+            return false;
+        }
+        let Some(entry) = self.peers.get(&peer) else {
+            return false;
+        };
+        let Some(rx) = entry.active.as_ref() else {
+            return false;
+        };
+        if rx.session.session_id != session_id
+            || rx.session.state.load() != HandoverState::SettingUp
+        {
+            return false;
+        }
+        entry.shared.queue_control(ControlFrame::Ping {
+            session_id,
+            seq,
+            go: false,
+            payload: vec![0u8; payload_len],
+        });
+        true
+    }
+
+    /// Returns whether any peer currently has a session setting up or closing.
+    pub fn has_setting_up_or_closing(&self) -> bool {
+        self.peers.values().any(|entry| {
+            entry.closing.is_some()
+                || entry
+                    .active
+                    .as_ref()
+                    .is_some_and(|rx| rx.session.state.load() != HandoverState::Up)
+        })
+    }
+
+    /// Returns whether any peer currently has an active RDMA session (`Up`).
+    pub fn has_live_rdma(&self) -> bool {
+        self.peers.values().any(|entry| {
+            entry
+                .active
+                .as_ref()
+                .is_some_and(|rx| rx.session.state.load() == HandoverState::Up)
+        })
+    }
+
+    /// Number of peers whose active RDMA session is currently `Up`.
+    pub fn rdma_peer_count(&self) -> u64 {
+        self.peers
+            .values()
+            .filter(|entry| {
+                entry
+                    .active
+                    .as_ref()
+                    .is_some_and(|rx| rx.session.state.load() == HandoverState::Up)
+            })
+            .count() as u64
+    }
+
+    /// Moves `peer`'s open queue pair on `lane` directly into the verbs error
+    /// state so completion-queue flush/error handling drives fallback (used by
+    /// device and stand-in fault-injection tests).
+    pub fn fail_lane_qp(&mut self, peer: u16, lane: Lane) -> bool {
+        let Some(entry) = self.peers.get(&peer) else {
+            return false;
+        };
+        let Some(rx) = entry.active.as_ref() else {
+            return false;
+        };
+        let posting = rx.session.postings[lane.index()];
+        let owner = lock_unpoisoned(&self.owner);
+        if !owner_matches_posting(&owner, posting) {
+            return false;
+        }
+        let Some(qp) = owner.open_qp(posting.slot) else {
+            return false;
+        };
+        owner.verbs().modify(qp, &Change::Error).is_ok()
+    }
+
     /// Returns the chosen queue pair transport timer code.
     #[inline]
     pub const fn timeout_code(&self) -> u8 {
@@ -4117,6 +5026,7 @@ impl<V: Verbs> Node<V> {
         if let Some(entry) = self.peers.get_mut(&peer) {
             entry.closing = None;
             entry.guard_pongs.clear();
+            entry.guard_probe_answers = 0;
             entry.offered_id = Some(session_id);
             entry.offered_psns = psns;
             entry.shared.set_current(Some(Arc::clone(&session)));
@@ -4522,6 +5432,7 @@ impl<V: Verbs> Node<V> {
         if let Some(entry_mut) = self.peers.get_mut(&from_peer) {
             entry_mut.pending_offer = None;
             entry_mut.guard_pongs.clear();
+            entry_mut.guard_probe_answers = 0;
             entry_mut.shared.set_current(Some(Arc::clone(&session)));
             self.peer_gates.set(from_peer, Some(session));
             entry_mut.active = Some(rx);
@@ -4922,6 +5833,7 @@ impl<V: Verbs> Node<V> {
         let closed = rx.session.close(cause, now);
         self.peer_gates.set(peer, None);
         entry.guard_pongs.clear();
+        entry.guard_probe_answers = 0;
         if let Some(up_since) = rx.up_since {
             entry
                 .backoff
@@ -5224,6 +6136,7 @@ impl<V: Verbs> Node<V> {
                         let mut bits = AskWord::probe_answer_bit(lane);
                         let idx = lane.index();
                         rx.lanes[idx].probe_answered = true;
+                        rx.session.probe_answered[idx].store(true, Ordering::Release);
                         if core::mem::take(&mut rx.lanes[idx].pending_switch)
                             && rx
                                 .session
@@ -5305,6 +6218,9 @@ impl<V: Verbs> Node<V> {
                     } else {
                         rx.session.publish_peer_credits(lane, credits, false);
                         rx.lanes[lane.index()].own_probe_proven = true;
+                        if lane == Lane::Protocol {
+                            entry.guard_probe_answers = entry.guard_probe_answers.saturating_add(1);
+                        }
                         if rx.session.is_offerer
                             && self.cfg.auto_go_after_probe
                             && !rx.offerer_sent_go

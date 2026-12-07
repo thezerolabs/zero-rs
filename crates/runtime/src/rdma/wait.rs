@@ -99,6 +99,12 @@ impl Wake {
         }
     }
 
+    /// Returns whether a ring is pending without clearing it.
+    #[inline]
+    pub fn peek(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
     /// Returns whether a ring is pending, clearing it if so.
     #[inline]
     pub fn take(&self) -> bool {
@@ -134,6 +140,53 @@ impl Wake {
         self.parked.store(false, Ordering::Relaxed);
         drop(guard);
         self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Waits up to `timeout` until either `ready()` returns `true` or
+    /// [`Self::ring`] fires. When `allow_spin` is `true` and `spin` is
+    /// non-zero, polls `pending` and `ready()` for at most `spin.min(timeout)`
+    /// before parking.
+    pub fn wait_timeout_if(
+        &self,
+        timeout: Duration,
+        spin: Duration,
+        allow_spin: bool,
+        ready: impl Fn() -> bool,
+    ) -> bool {
+        let mut remaining = timeout;
+        if allow_spin && !spin.is_zero() && !self.pending.load(Ordering::Acquire) && !ready() {
+            let budget = spin.min(timeout);
+            if !budget.is_zero() {
+                let start = Instant::now();
+                while !self.pending.load(Ordering::Acquire) && !ready() {
+                    if start.elapsed() >= budget {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                remaining = timeout.saturating_sub(start.elapsed());
+            }
+        }
+        if self.pending.swap(false, Ordering::AcqRel) || ready() {
+            return true;
+        }
+        if remaining.is_zero() {
+            return false;
+        }
+        let guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        self.parked.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if self.pending.swap(false, Ordering::AcqRel) || ready() {
+            self.parked.store(false, Ordering::Relaxed);
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(PoisonError::into_inner);
+        self.parked.store(false, Ordering::Relaxed);
+        drop(guard);
+        self.pending.swap(false, Ordering::AcqRel) || ready()
     }
 }
 

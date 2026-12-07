@@ -350,7 +350,16 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   (peer sockets where a non-zero `LinkConfig::busy_poll_us` `SO_BUSY_POLL`
   option succeeded), `busy_poll_unset` (peer sockets where a non-zero
   `SO_BUSY_POLL` option was refused by the kernel or unsupported on the host;
-  does not refuse connections or stop the node).
+  does not refuse connections or stop the node), `rdma_peers` (peers currently
+  carrying replication traffic over an active RDMA session), `rdma_sent` (of
+  `sent`, messages posted over RDMA queue pairs), `rdma_received` (of
+  `received`, messages delivered from RDMA queue pairs), `rdma_switches`
+  (traffic-path switches from TCP to RDMA across all peers), `rdma_fallbacks`
+  (RDMA session fallbacks back to TCP across all peers), `rdma_resent`
+  (unconfirmed RDMA messages re-queued on TCP after a session fallback),
+  `rdma_lost` (of `dropped`, unconfirmed RDMA messages dropped when a fallback
+  hand-over timed out or the peer restarted), `rdma_required_unmet` (times a
+  peer failed or stayed off RDMA while `RdmaMode::On` was configured).
 - **`TenantUse`** (`BlobStore::tenant_use(tenant)` -> `Option<TenantUse>`,
   `FileBlobStore::tenant_use(tenant)` -> `TenantUse`): `staged`, `staged_bytes`,
   `added_bytes`. Tenants are keyed by 32-byte HMAC so they are not enumerated

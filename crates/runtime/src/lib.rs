@@ -183,9 +183,11 @@ pub use config::{LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profil
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use group::{GroupConfig, GroupTimeNote};
+#[doc(hidden)]
+pub use links::message_class_for_tag;
 pub use links::{
     Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
-    LinkStream, PeerLinks, TcpLinks, Unanswered,
+    LinkStream, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll, TcpLinks, Unanswered,
 };
 pub use runtime::{BreachWindow, Builder, Handle, Health, Runtime, View};
 pub use shared::{DroppedMessage, ReleaseHold, Sleeps};

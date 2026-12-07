@@ -858,6 +858,14 @@ fn every_in_process_stats_field_is_documented() {
         link.reader_wakes_coalesced,
         link.busy_poll_applied,
         link.busy_poll_unset,
+        link.rdma_peers,
+        link.rdma_sent,
+        link.rdma_received,
+        link.rdma_switches,
+        link.rdma_fallbacks,
+        link.rdma_resent,
+        link.rdma_lost,
+        link.rdma_required_unmet,
     );
     let links_rs = read_workspace(root, "crates/runtime/src/links.rs");
     for field in extract_pub_struct_fields(production_source(&links_rs), "LinkStats") {

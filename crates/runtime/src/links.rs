@@ -120,16 +120,33 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-};
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+use std::sync::Condvar;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_cluster::Versions;
 use zr_core::{PartitionRule, PlacementKeyError, RoutingSeed};
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma::control::{ControlFrame, Decoded, KIND_RDMA};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma::layer::{DirectLane, Layer, PeerDriver, StartParams};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma::select::{REPEAT_INTERVAL, RdmaCounters, RdmaStats};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma::session::{
+    AtomicCounters, ClassLimits, ClassQueues, DirectPostOutcome, RdmaKeys, TcpWriteBatch,
+};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::rdma::wait::Wake;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use zr_io::rdma::frame::Lane;
 
 /// Where a node's links hand the messages that arrive, and what they ask of
 /// the node: how it places keys, and whom to name when a peer places them
@@ -266,6 +283,14 @@ pub trait PeerLinks: Send + Sync + 'static {
         let _ = spin;
     }
 
+    /// Tells the links the failure-detection bound derived from the group's
+    /// smallest election timeout (`smallest_election_timeout / 2`), called by
+    /// the runtime before [`start`](Self::start) so transport retry timers stay
+    /// inside that bound. Does nothing by default.
+    fn bound_failure_detection(&self, within: Duration) {
+        let _ = within;
+    }
+
     /// Writes into `into[i]`, for each replica `i` it has room for, the
     /// version of the peer protocol the link to that replica speaks: the
     /// version its last connection agreed, or the highest this node speaks
@@ -362,6 +387,56 @@ pub trait LinkSecurity: Send + Sync + 'static {
         tcp: TcpStream,
         give_up: &dyn Fn() -> bool,
     ) -> io::Result<(Box<dyn LinkStream>, u16)>;
+
+    /// Optional TLS-exported key source used to seal RDMA frames when a
+    /// security is configured without [`RdmaConfig::trusted_fabric`].
+    ///
+    /// Returns `None` by default, leaving secured links on TCP unless the
+    /// fabric is explicitly trusted.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rdma_keys(&self) -> Option<Arc<dyn RdmaKeys>> {
+        None
+    }
+}
+
+/// How a node chooses whether to use RDMA for peer links.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RdmaMode {
+    /// Use a proven hardware device when it is not slower than TCP; stay on
+    /// TCP with no error otherwise.
+    #[default]
+    Auto,
+    /// Require a local device at start (refusing startup if unavailable), and
+    /// report an error while carrying traffic over TCP for any peer without a
+    /// live session.
+    On,
+    /// Never load or use RDMA.
+    Off,
+}
+
+/// How the RDMA completion poller waits for completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RdmaPoll {
+    /// Follow the runtime's [`Profile`](crate::Profile): wait on completion
+    /// events under frugal, spin then wait under latency.
+    #[default]
+    Profile,
+    /// Poll continuously without sleeping, dedicating one processor core.
+    Busy,
+}
+
+/// Configuration for RDMA peer links.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RdmaConfig {
+    /// Whether RDMA is automatic, required, or disabled.
+    pub mode: RdmaMode,
+    /// Operator assertion that the fabric is trusted; both sides must enable
+    /// this to leave a TLS-backed RDMA session unsealed.
+    pub trusted_fabric: bool,
+    /// Allow `auto` to use software RDMA providers (intended for testing).
+    pub software: bool,
+    /// Completion waiting policy.
+    pub poll: RdmaPoll,
 }
 
 /// The limits of [`TcpLinks`].
@@ -489,6 +564,9 @@ pub struct LinkConfig {
     /// the connection or stopping the node. On non-Linux systems any non-zero
     /// value is a no-op counted in [`LinkStats::busy_poll_unset`].
     pub busy_poll_us: u32,
+    /// RDMA peer-link settings (`auto` by default; stays on TCP with zero
+    /// extra threads or mapped memory when no usable hardware device is found).
+    pub rdma: RdmaConfig,
 }
 
 impl Default for LinkConfig {
@@ -507,6 +585,7 @@ impl Default for LinkConfig {
             direct_send: true,
             spin: Duration::ZERO,
             busy_poll_us: 0,
+            rdma: RdmaConfig::default(),
         }
     }
 }
@@ -727,6 +806,23 @@ pub struct LinkStats {
     /// [`LinkConfig::busy_poll_us`] was requested but refused by the kernel or
     /// unsupported on this platform.
     pub busy_poll_unset: u64,
+    /// Peers currently carrying replication traffic over an active RDMA session.
+    pub rdma_peers: u64,
+    /// Of [`sent`](Self::sent), messages posted over RDMA queue pairs.
+    pub rdma_sent: u64,
+    /// Of [`received`](Self::received), messages delivered from RDMA queue pairs.
+    pub rdma_received: u64,
+    /// Traffic-path switches from TCP to RDMA across all peers.
+    pub rdma_switches: u64,
+    /// RDMA session fallbacks back to TCP across all peers.
+    pub rdma_fallbacks: u64,
+    /// Unconfirmed RDMA messages re-queued on TCP after a session fallback.
+    pub rdma_resent: u64,
+    /// Of [`dropped`](Self::dropped), unconfirmed RDMA messages dropped when a
+    /// fallback hand-over timed out or the peer restarted.
+    pub rdma_lost: u64,
+    /// Times a peer failed or stayed off RDMA while [`RdmaMode::On`] was configured.
+    pub rdma_required_unmet: u64,
 }
 
 /// Why a link was refused at its hello: a [`LinkRefused`] says it, with which
@@ -1199,8 +1295,101 @@ const UNPROVEN_READ_BUF: usize = 4 * 1024;
 /// Reader buffer size used for proven peer connections to coalesce multiple
 /// frames arriving in a single socket read.
 const PROVEN_READ_BUF: usize = 64 * 1024;
+/// Number of outbound traffic classes per peer (`Protocol`, `Control`, `Bulk`).
+const NUM_CLASSES: usize = 3;
+/// Consensus and view-change traffic class index.
+const CLASS_PROTOCOL: usize = 0;
+/// Catch-up request, header reply, and blob metadata traffic class index.
+const CLASS_CONTROL: usize = 1;
+/// Repair, snapshot install, and blob chunk transfer traffic class index.
+const CLASS_BULK: usize = 2;
+/// Maximum queued messages for non-protocol classes.
+const MAX_NON_PROTOCOL_MSGS: usize = 2_048;
+/// Byte bound of the control class queue (8 MiB).
+const CONTROL_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Byte bound of the bulk class queue (32 MiB).
+const BULK_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Per-turn byte floor granted to an aged control class queue (64 KiB).
+const CONTROL_FLOOR_BYTES: usize = 64 * 1024;
+/// Per-turn byte floor granted to an aged bulk class queue (4 MiB).
+const BULK_FLOOR_BYTES: usize = 4 * 1024 * 1024;
+/// Age threshold before control and bulk floors are served ahead of protocol.
+const CLASS_FLOOR_WAIT: Duration = Duration::from_millis(50);
+/// Default failure-detection bound (`500 ms` default election timeout / 2).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const DEFAULT_FAILURE_BOUND: Duration = Duration::from_millis(250);
+/// Maximum queued fallback node-level control replies (`No` / `Down`) on a
+/// plain-TCP peer whose RDMA layer is inactive.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAX_REPLY_CONTROL: usize = 16;
 /// Transport tag recorded inside a peer's write slot while traffic uses TCP.
 const TRANSPORT_TCP: u8 = 0;
+/// Transport tag recorded inside a peer's write slot while traffic uses RDMA.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRANSPORT_RDMA: u8 = 1;
+/// Transport tag recorded inside a peer's write slot while draining fallback
+/// resend and held messages before returning to TCP.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRANSPORT_HOLDING: u8 = 2;
+
+/// Maps a peer message tag byte to its traffic class index (`0` = protocol,
+/// `1` = control, `2` = bulk), shared with `crate::rdma::control::class_of`.
+#[inline]
+const fn class_index_of_tag(tag: u8) -> usize {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        crate::rdma::control::class_of(tag).index()
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        match tag {
+            7 | 8 | 9 | 14 | 64 | 65 | 66 | 68 | 69 | 70 => CLASS_CONTROL,
+            10 | 13 | 67 => CLASS_BULK,
+            _ => CLASS_PROTOCOL,
+        }
+    }
+}
+
+/// Exposes the TCP class-queue index of message tag `tag` for integration tests
+/// verifying consistency across TCP and RDMA.
+#[doc(hidden)]
+#[inline]
+pub const fn message_class_for_tag(tag: u8) -> u8 {
+    class_index_of_tag(tag) as u8
+}
+
+#[inline]
+fn message_class(message: &[u8]) -> usize {
+    message
+        .first()
+        .copied()
+        .map_or(CLASS_PROTOCOL, class_index_of_tag)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+const fn lane_of_class(class: usize) -> Lane {
+    match class {
+        CLASS_CONTROL => Lane::Control,
+        CLASS_BULK => Lane::Bulk,
+        _ => Lane::Protocol,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn class_limits_for(cap: usize) -> ClassLimits {
+    let cap = cap.max(1);
+    ClassLimits {
+        protocol_messages: cap,
+        control_messages: cap.min(MAX_NON_PROTOCOL_MSGS),
+        control_bytes: CONTROL_MAX_BYTES,
+        bulk_messages: cap.min(MAX_NON_PROTOCOL_MSGS),
+        bulk_bytes: BULK_MAX_BYTES,
+        control_floor_bytes: CONTROL_FLOOR_BYTES,
+        bulk_floor_bytes: BULK_FLOOR_BYTES,
+        floor_wait: CLASS_FLOOR_WAIT,
+    }
+}
 /// How long a [`LinkSecurity`] may take to set up a connection and the
 /// hello to be exchanged after it, and a connection over plain TCP to bring
 /// its hello and its first whole message.
@@ -1274,14 +1463,6 @@ struct SaidClaim {
     tls: bool,
 }
 
-#[derive(Default)]
-struct QueueBuf {
-    items: VecDeque<Queued>,
-    closed: bool,
-    waiting: bool,
-    rung: bool,
-}
-
 /// Outcome of waiting for outbound work on a peer's [`OutQueue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitResult {
@@ -1293,49 +1474,382 @@ enum WaitResult {
     Closed,
 }
 
-/// Bounded per-peer outbound queue supporting producer-visible emptiness and
-/// message-free wake-ups so direct partial writes (and future transport
-/// switches) can wake the sender thread without occupying a queue slot.
+/// Three-class bounded per-peer outbound queue (`Protocol`, `Control`, `Bulk`)
+/// supporting lock-free per-class emptiness reads and message-free wake-ups.
+///
+/// On Linux with glibc this shares the exact [`ClassQueues`] instance owned by
+/// the peer's RDMA sender driver when RDMA is active; on other platforms it
+/// uses an equivalent portable three-class implementation.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct OutQueue {
+    inner: Arc<ClassQueues>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl OutQueue {
+    fn new(cap: usize) -> OutQueue {
+        let limits = class_limits_for(cap);
+        let wake = Arc::new(Wake::new());
+        let counters = Arc::new(AtomicCounters::new());
+        OutQueue {
+            inner: Arc::new(ClassQueues::new(limits, wake, counters)),
+        }
+    }
+
+    fn raw_queues(&self) -> Arc<ClassQueues> {
+        Arc::clone(&self.inner)
+    }
+
+    #[inline]
+    fn is_class_empty(&self, class: usize) -> bool {
+        self.inner.is_empty(lane_of_class(class))
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inner.is_all_empty()
+    }
+
+    #[cfg(test)]
+    fn has_signal(&self) -> bool {
+        !self.inner.is_all_empty() || self.inner.wake().peek()
+    }
+
+    #[cfg(test)]
+    fn is_waiting(&self) -> bool {
+        self.inner.wake().is_parked()
+    }
+
+    /// Pushes `item` into its tag's class queue if open and within bounds.
+    fn try_push(&self, item: Queued) -> bool {
+        self.inner.try_send(item.0, item.1, Instant::now())
+    }
+
+    /// Wakes the sender thread without queuing a message.
+    fn ring(&self) {
+        self.inner.wake().ring();
+    }
+
+    /// Closes all three class queues and wakes the sender thread immediately.
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    /// Waits up to `timeout` until any class queue is non-empty, `ring()` fires,
+    /// or `stop()` / `close()` triggers.
+    fn wait_for_work(
+        &self,
+        timeout: Duration,
+        spin: Duration,
+        allow_spin: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> WaitResult {
+        self.wait_for_predicate(timeout, spin, allow_spin, stop, || {
+            !self.inner.is_all_empty()
+        })
+    }
+
+    /// Waits up to `timeout` until `can_take()` returns `true`, a wake-up ring
+    /// fires, or `stop()` / `close()` triggers.
+    fn wait_for_predicate(
+        &self,
+        timeout: Duration,
+        spin: Duration,
+        allow_spin: bool,
+        stop: &dyn Fn() -> bool,
+        can_take: impl Fn() -> bool,
+    ) -> WaitResult {
+        let woke = self
+            .inner
+            .wake()
+            .wait_timeout_if(timeout, spin, allow_spin, || {
+                stop() || self.inner.is_closed() || can_take()
+            });
+        if stop() {
+            return WaitResult::Closed;
+        }
+        if can_take() {
+            return WaitResult::Ready;
+        }
+        if self.inner.is_closed() {
+            return WaitResult::Closed;
+        }
+        if woke {
+            WaitResult::Ready
+        } else {
+            WaitResult::Timeout
+        }
+    }
+
+    /// Pops queued messages up to [`GATHER`] framed bytes honoring class
+    /// priority (`Protocol` > `Control` > `Bulk`), aged per-turn floors
+    /// (`64 KiB` control, `4 MiB` bulk after `50 ms`), and per-partition
+    /// round-robin on bulk.
+    fn pop_gather(&self, mut each: impl FnMut(u16, &Bytes)) -> u64 {
+        let now = Instant::now();
+        let limits = self.inner.limits();
+        let ctrl_due = self
+            .inner
+            .oldest_age(Lane::Control, now)
+            .is_some_and(|age| age >= limits.floor_wait);
+        let bulk_due = self
+            .inner
+            .oldest_age(Lane::Bulk, now)
+            .is_some_and(|age| age >= limits.floor_wait);
+        let mut schedule = [(Lane::Protocol, 0usize); 5];
+        let mut len = 0usize;
+        if ctrl_due {
+            schedule[len] = (Lane::Control, limits.control_floor_bytes);
+            len += 1;
+        }
+        if bulk_due {
+            schedule[len] = (Lane::Bulk, limits.bulk_floor_bytes);
+            len += 1;
+        }
+        schedule[len] = (Lane::Protocol, usize::MAX);
+        len += 1;
+        if !ctrl_due {
+            schedule[len] = (Lane::Control, limits.control_floor_bytes);
+            len += 1;
+        }
+        if !bulk_due {
+            schedule[len] = (Lane::Bulk, limits.bulk_floor_bytes);
+            len += 1;
+        }
+        let (mut total_bytes, mut count) = (0usize, 0u64);
+        for &(lane, budget) in &schedule[..len] {
+            let mut class_bytes = 0usize;
+            while (count == 0 || total_bytes < GATHER) && (class_bytes == 0 || class_bytes < budget)
+            {
+                let Some(msg) = self.inner.pop(lane) else {
+                    break;
+                };
+                let framed = 4usize.saturating_add(msg.bytes.len());
+                each(msg.version, &msg.bytes);
+                total_bytes = total_bytes.saturating_add(framed);
+                class_bytes = class_bytes.saturating_add(framed);
+                count += 1;
+            }
+            if count > 0 && total_bytes >= GATHER {
+                break;
+            }
+        }
+        count
+    }
+
+    /// Drops queued messages from `class` up to [`GATHER`] framed bytes when a
+    /// peer cannot be reached over TCP.
+    fn drop_class_gather(&self, class: usize) -> u64 {
+        let lane = lane_of_class(class);
+        let (mut bytes, mut count) = (0usize, 0u64);
+        while count == 0 || bytes < GATHER {
+            let Some(msg) = self.inner.pop(lane) else {
+                break;
+            };
+            bytes = bytes.saturating_add(4usize.saturating_add(msg.bytes.len()));
+            count += 1;
+        }
+        count
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+struct PortableItem {
+    version: u16,
+    bytes: Bytes,
+    enqueued_at: Instant,
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[derive(Default)]
+struct PortableBulk {
+    by_partition: HashMap<u32, VecDeque<PortableItem>>,
+    order: VecDeque<u32>,
+    len: usize,
+    bytes: usize,
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl PortableBulk {
+    fn partition_of(message: &[u8]) -> u32 {
+        if message.len() < SENDER_AT + 2 {
+            return 0;
+        }
+        match message.get(9..13) {
+            Some(s) => u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            None => 0,
+        }
+    }
+
+    fn push(&mut self, item: PortableItem, max_msgs: usize, max_bytes: usize) -> bool {
+        let Some(next_bytes) = self.bytes.checked_add(item.bytes.len()) else {
+            return false;
+        };
+        if self.len >= max_msgs || next_bytes > max_bytes {
+            return false;
+        }
+        let part = Self::partition_of(&item.bytes);
+        let entry = self.by_partition.entry(part).or_default();
+        if entry.is_empty() {
+            self.order.push_back(part);
+        }
+        self.bytes = next_bytes;
+        self.len += 1;
+        entry.push_back(item);
+        true
+    }
+
+    fn pop(&mut self) -> Option<PortableItem> {
+        while let Some(part) = self.order.pop_front() {
+            let Some(q) = self.by_partition.get_mut(&part) else {
+                continue;
+            };
+            if let Some(item) = q.pop_front() {
+                self.len -= 1;
+                self.bytes = self.bytes.saturating_sub(item.bytes.len());
+                if q.is_empty() {
+                    self.by_partition.remove(&part);
+                } else {
+                    self.order.push_back(part);
+                }
+                return Some(item);
+            }
+            self.by_partition.remove(&part);
+        }
+        None
+    }
+
+    fn oldest(&self) -> Option<Instant> {
+        self.by_partition
+            .values()
+            .filter_map(|q| q.front().map(|m| m.enqueued_at))
+            .min()
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[derive(Default)]
+struct QueueBuf {
+    protocol: VecDeque<PortableItem>,
+    control: VecDeque<PortableItem>,
+    control_bytes: usize,
+    bulk: PortableBulk,
+    closed: bool,
+    waiting: bool,
+    rung: bool,
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+impl QueueBuf {
+    fn is_all_empty(&self) -> bool {
+        self.protocol.is_empty() && self.control.is_empty() && self.bulk.len == 0
+    }
+
+    fn pop_class(&mut self, class: usize) -> Option<PortableItem> {
+        match class {
+            CLASS_CONTROL => {
+                let item = self.control.pop_front()?;
+                self.control_bytes = self.control_bytes.saturating_sub(item.bytes.len());
+                Some(item)
+            }
+            CLASS_BULK => self.bulk.pop(),
+            _ => self.protocol.pop_front(),
+        }
+    }
+
+    fn class_len(&self, class: usize) -> usize {
+        match class {
+            CLASS_CONTROL => self.control.len(),
+            CLASS_BULK => self.bulk.len,
+            _ => self.protocol.len(),
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 struct OutQueue {
     inner: Mutex<QueueBuf>,
     ready: Condvar,
-    /// Current item count updated under `inner` (`Release`) so callers check
-    /// emptiness (`Acquire`) without locking `inner`.
-    len: AtomicUsize,
-    /// Mirrors `QueueBuf::rung` so spinning sender threads poll without
-    /// acquiring `inner`.
+    counts: [AtomicUsize; NUM_CLASSES],
     rung: AtomicBool,
-    cap: usize,
+    proto_cap: usize,
+    other_cap: usize,
 }
 
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 impl OutQueue {
     fn new(cap: usize) -> OutQueue {
+        let proto_cap = cap.max(1);
         OutQueue {
             inner: Mutex::new(QueueBuf::default()),
             ready: Condvar::new(),
-            len: AtomicUsize::new(0),
+            counts: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
             rung: AtomicBool::new(false),
-            cap: cap.max(1),
+            proto_cap,
+            other_cap: proto_cap.min(MAX_NON_PROTOCOL_MSGS),
         }
     }
 
+    #[inline]
+    fn is_class_empty(&self, class: usize) -> bool {
+        self.counts[class].load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
     fn is_empty(&self) -> bool {
-        self.len.load(Ordering::Acquire) == 0
+        self.counts.iter().all(|c| c.load(Ordering::Acquire) == 0)
     }
 
     fn has_signal(&self) -> bool {
-        self.len.load(Ordering::Acquire) > 0 || self.rung.load(Ordering::Acquire)
+        !self.is_empty() || self.rung.load(Ordering::Acquire)
     }
 
-    /// Pushes `item` if the queue is open and below its bound, waking the
-    /// sender thread only when it is parked in [`Self::wait_for_work`].
-    fn try_push(&self, item: Queued) -> bool {
+    #[cfg(test)]
+    fn is_waiting(&self) -> bool {
+        lock(&self.inner).waiting
+    }
+
+    fn try_push(&self, (version, bytes): Queued) -> bool {
+        let class = message_class(&bytes);
+        let item = PortableItem {
+            version,
+            bytes,
+            enqueued_at: Instant::now(),
+        };
         let mut buf = lock(&self.inner);
-        if buf.closed || buf.items.len() >= self.cap {
+        if buf.closed {
             return false;
         }
-        buf.items.push_back(item);
-        self.len.store(buf.items.len(), Ordering::Release);
+        let ok = match class {
+            CLASS_CONTROL => {
+                let next = buf.control_bytes.checked_add(item.bytes.len());
+                if buf.control.len() >= self.other_cap || next.is_none_or(|b| b > CONTROL_MAX_BYTES)
+                {
+                    false
+                } else {
+                    buf.control_bytes = next.unwrap_or(buf.control_bytes);
+                    buf.control.push_back(item);
+                    true
+                }
+            }
+            CLASS_BULK => buf.bulk.push(item, self.other_cap, BULK_MAX_BYTES),
+            _ => {
+                if buf.protocol.len() >= self.proto_cap {
+                    false
+                } else {
+                    buf.protocol.push_back(item);
+                    true
+                }
+            }
+        };
+        if !ok {
+            return false;
+        }
+        self.counts[class].store(buf.class_len(class), Ordering::Release);
         let notify = std::mem::take(&mut buf.waiting);
         drop(buf);
         if notify {
@@ -1344,9 +1858,6 @@ impl OutQueue {
         true
     }
 
-    /// Wakes the sender thread without queuing a message (for example after a
-    /// partial direct write leaves tail bytes or buffered TLS ciphertext to
-    /// drain, or after a fatal direct write error).
     fn ring(&self) {
         let mut buf = lock(&self.inner);
         buf.rung = true;
@@ -1358,7 +1869,6 @@ impl OutQueue {
         }
     }
 
-    /// Closes the queue and wakes the sender thread immediately.
     fn close(&self) {
         let mut buf = lock(&self.inner);
         buf.closed = true;
@@ -1369,11 +1879,6 @@ impl OutQueue {
         self.ready.notify_all();
     }
 
-    /// Waits up to `timeout` without popping queued messages, so
-    /// [`Self::is_empty`] remains `false` until the sender thread acquires the
-    /// peer's write lock `W` and calls [`Self::pop_gather`]. When `allow_spin`
-    /// is true and `spin` is non-zero, polls atomics for at most
-    /// `spin.min(timeout)` before parking.
     fn wait_for_work(
         &self,
         timeout: Duration,
@@ -1387,8 +1892,7 @@ impl OutQueue {
             if !budget.is_zero() {
                 let start = Instant::now();
                 while !self.has_signal() && !stop() {
-                    let elapsed = start.elapsed();
-                    if elapsed >= budget {
+                    if start.elapsed() >= budget {
                         break;
                     }
                     std::hint::spin_loop();
@@ -1400,10 +1904,10 @@ impl OutQueue {
             return WaitResult::Closed;
         }
         let mut buf = lock(&self.inner);
-        if !buf.items.is_empty() || buf.rung {
+        if !buf.is_all_empty() || buf.rung {
             buf.rung = false;
             self.rung.store(false, Ordering::Release);
-            return if buf.closed && buf.items.is_empty() {
+            return if buf.closed && buf.is_all_empty() {
                 WaitResult::Closed
             } else {
                 WaitResult::Ready
@@ -1424,10 +1928,10 @@ impl OutQueue {
         if stop() {
             return WaitResult::Closed;
         }
-        if !buf.items.is_empty() || buf.rung {
+        if !buf.is_all_empty() || buf.rung {
             buf.rung = false;
             self.rung.store(false, Ordering::Release);
-            if buf.closed && buf.items.is_empty() {
+            if buf.closed && buf.is_all_empty() {
                 WaitResult::Closed
             } else {
                 WaitResult::Ready
@@ -1439,20 +1943,58 @@ impl OutQueue {
         }
     }
 
-    /// Pops queued messages up to [`GATHER`] framed bytes (always taking at
-    /// least one if non-empty), passing each to `each`, and updates `len`.
     fn pop_gather(&self, mut each: impl FnMut(u16, &Bytes)) -> u64 {
+        let now = Instant::now();
         let mut buf = lock(&self.inner);
-        let (mut bytes, mut count) = (0usize, 0u64);
-        while let Some((version, message)) = buf.items.pop_front() {
-            bytes = bytes.saturating_add(4 + message.len());
-            each(version, &message);
-            count += 1;
-            if bytes >= GATHER {
+        let ctrl_due = buf
+            .control
+            .front()
+            .is_some_and(|m| now.saturating_duration_since(m.enqueued_at) >= CLASS_FLOOR_WAIT);
+        let bulk_due = buf
+            .bulk
+            .oldest()
+            .is_some_and(|t| now.saturating_duration_since(t) >= CLASS_FLOOR_WAIT);
+        let mut schedule = [(CLASS_PROTOCOL, 0usize); 5];
+        let mut len = 0usize;
+        if ctrl_due {
+            schedule[len] = (CLASS_CONTROL, CONTROL_FLOOR_BYTES);
+            len += 1;
+        }
+        if bulk_due {
+            schedule[len] = (CLASS_BULK, BULK_FLOOR_BYTES);
+            len += 1;
+        }
+        schedule[len] = (CLASS_PROTOCOL, usize::MAX);
+        len += 1;
+        if !ctrl_due {
+            schedule[len] = (CLASS_CONTROL, CONTROL_FLOOR_BYTES);
+            len += 1;
+        }
+        if !bulk_due {
+            schedule[len] = (CLASS_BULK, BULK_FLOOR_BYTES);
+            len += 1;
+        }
+        let (mut total_bytes, mut count) = (0usize, 0u64);
+        for &(class, budget) in &schedule[..len] {
+            let mut class_bytes = 0usize;
+            while (count == 0 || total_bytes < GATHER) && (class_bytes == 0 || class_bytes < budget)
+            {
+                let Some(item) = buf.pop_class(class) else {
+                    break;
+                };
+                let framed = 4usize.saturating_add(item.bytes.len());
+                each(item.version, &item.bytes);
+                total_bytes = total_bytes.saturating_add(framed);
+                class_bytes = class_bytes.saturating_add(framed);
+                count += 1;
+            }
+            if count > 0 && total_bytes >= GATHER {
                 break;
             }
         }
-        self.len.store(buf.items.len(), Ordering::Release);
+        for c in 0..NUM_CLASSES {
+            self.counts[c].store(buf.class_len(c), Ordering::Release);
+        }
         count
     }
 }
@@ -1466,17 +2008,17 @@ fn shrink_tail(tail: &mut Vec<u8>) {
 
 /// Shared outbound socket state for one peer, guarded by write lock `W`.
 ///
-/// Global lock order for outbound state is strictly `W -> Q` (`OutQueue::inner`).
-/// `W` never nests with `State::peers`, `State::inbound`, or `PeerEntry::target`.
-/// Callers in `send`/`send_batch` acquire `W` only via `try_lock` and drop `W`
-/// before calling `OutQueue::try_push` or `OutQueue::ring`.
+/// Global lock order for outbound state is strictly `W -> S(L) -> Q(L)` and
+/// `W -> S(L) -> O`. `W` never nests with `State::peers`, `State::inbound`, or
+/// `PeerEntry::target`. Callers in `send`/`send_batch` take at most one lock at
+/// a time via `try_lock` and drop it before queueing or ringing.
 struct WriteSlot {
     conn: Option<OutConn>,
-    /// Active transport tag checked under `W` before any direct TCP write.
-    transport: u8,
-    /// True while the sender thread holds messages popped from `OutQueue` that
-    /// have not finished writing to `conn`.
-    sender_holding: bool,
+    /// Per-class active transport tag checked under `W` before any direct TCP write.
+    transport: [u8; NUM_CLASSES],
+    /// Per-class interlock set while the sender thread holds messages popped
+    /// from that class queue that have not finished writing to `conn`.
+    sender_holding: [bool; NUM_CLASSES],
     /// Unwritten tail bytes (`tail[tail_pos..]`) from a partial direct write,
     /// drained strictly ahead of any queued frame so frames never interleave.
     tail: Vec<u8>,
@@ -1496,8 +2038,8 @@ impl Default for WriteSlot {
     fn default() -> WriteSlot {
         WriteSlot {
             conn: None,
-            transport: TRANSPORT_TCP,
-            sender_holding: false,
+            transport: [TRANSPORT_TCP; NUM_CLASSES],
+            sender_holding: [false; NUM_CLASSES],
             tail: Vec::new(),
             tail_pos: 0,
             pending_flush: false,
@@ -1526,7 +2068,7 @@ impl WriteSlot {
         let dead = self.conn.take();
         let lost = std::mem::take(&mut self.pending_count);
         self.clear_pending();
-        self.sender_holding = false;
+        self.sender_holding = [false; NUM_CLASSES];
         self.broken = true;
         if lost > 0 {
             state.dropped.fetch_add(lost, Ordering::Relaxed);
@@ -1559,6 +2101,19 @@ enum DirectOutcome {
 struct PeerOut {
     queue: OutQueue,
     writer: Mutex<WriteSlot>,
+    /// Lock-free per-class route hint (`TRANSPORT_TCP` / `RDMA` / `HOLDING`),
+    /// written only by the peer's sender thread under `W`.
+    route: [AtomicU8; NUM_CLASSES],
+    /// Non-blocking direct RDMA posters (populated only when RDMA is active and
+    /// touched only when `route[class] == TRANSPORT_RDMA`).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    direct_rdma: RwLock<Option<[Arc<dyn DirectLane>; NUM_CLASSES]>>,
+    /// Fast flag indicating queued fallback kind-5 control replies (`No` /
+    /// `Down { unknown: true }`) when RDMA is inactive on this node.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    has_reply_control: AtomicBool,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    reply_control: Mutex<VecDeque<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     target_gen: Arc<AtomicU64>,
 }
@@ -1568,8 +2123,130 @@ impl PeerOut {
         PeerOut {
             queue: OutQueue::new(cap),
             writer: Mutex::new(WriteSlot::default()),
+            route: [
+                AtomicU8::new(TRANSPORT_TCP),
+                AtomicU8::new(TRANSPORT_TCP),
+                AtomicU8::new(TRANSPORT_TCP),
+            ],
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            direct_rdma: RwLock::new(None),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            has_reply_control: AtomicBool::new(false),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            reply_control: Mutex::new(VecDeque::new()),
             stop,
             target_gen,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn install_direct_rdma(&self, lanes: [Arc<dyn DirectLane>; NUM_CLASSES]) {
+        *write_lock(&self.direct_rdma) = Some(lanes);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn disarm_direct_rdma(&self) {
+        for r in &self.route {
+            r.store(TRANSPORT_TCP, Ordering::Release);
+        }
+        let taken = write_lock(&self.direct_rdma).take();
+        if let Some(lanes) = taken {
+            for lane in lanes {
+                lane.disarm();
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn push_reply_control(&self, wire: Vec<u8>) {
+        let mut q = lock(&self.reply_control);
+        if q.len() >= MAX_REPLY_CONTROL {
+            return;
+        }
+        q.push_back(wire);
+        self.has_reply_control.store(true, Ordering::Release);
+        drop(q);
+        self.queue.ring();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[inline]
+    fn has_reply_control(&self) -> bool {
+        self.has_reply_control.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn drain_reply_control(&self, dst: &mut Vec<u8>) -> bool {
+        if !self.has_reply_control.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut q = lock(&self.reply_control);
+        let mut any = false;
+        while let Some(frame) = q.pop_front() {
+            dst.extend_from_slice(&frame);
+            any = true;
+        }
+        self.has_reply_control.store(false, Ordering::Release);
+        any
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn try_direct_rdma(
+        &self,
+        state: &State,
+        class: usize,
+        messages: &[(u16, Bytes)],
+    ) -> DirectOutcome {
+        if messages.is_empty() {
+            return DirectOutcome::Accepted;
+        }
+        let count = messages.len() as u64;
+        state
+            .direct_send_attempts
+            .fetch_add(count, Ordering::Relaxed);
+        if !self.queue.is_class_empty(class) {
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        }
+        let poster = read_lock(&self.direct_rdma)
+            .as_ref()
+            .map(|lanes| Arc::clone(&lanes[class]));
+        let Some(poster) = poster else {
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        };
+        match poster.try_post(messages, Instant::now()) {
+            DirectPostOutcome::Accepted => {
+                state.direct_send_hits.fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Accepted
+            }
+            DirectPostOutcome::Contended => {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_contended
+                    .fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Fallback
+            }
+            DirectPostOutcome::Queued => {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Fallback
+            }
+            DirectPostOutcome::Fallback => {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Fallback
+            }
         }
     }
 
@@ -1605,7 +2282,8 @@ impl PeerOut {
     }
 
     /// Tries to write all framed `messages` directly in one non-blocking write
-    /// call without blocking the caller or overtaking queued frames.
+    /// call without blocking the caller or overtaking queued frames of any
+    /// touched traffic class.
     fn try_direct_batch(&self, state: &State, messages: &[(u16, Bytes)]) -> DirectOutcome {
         if messages.is_empty() {
             return DirectOutcome::Accepted;
@@ -1620,7 +2298,9 @@ impl PeerOut {
             GATHER
         };
         let mut total = 0usize;
+        let mut class_mask = 0u8;
         for (_, msg) in messages {
+            class_mask |= 1u8 << message_class(msg);
             let Some(frame_len) = msg.len().checked_add(4) else {
                 state
                     .direct_send_fallbacks
@@ -1641,12 +2321,14 @@ impl PeerOut {
                 return DirectOutcome::Fallback;
             }
         }
-        if !self.queue.is_empty() {
-            state
-                .direct_send_fallbacks
-                .fetch_add(count, Ordering::Relaxed);
-            state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
-            return DirectOutcome::Fallback;
+        for c in 0..NUM_CLASSES {
+            if class_mask & (1u8 << c) != 0 && !self.queue.is_class_empty(c) {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            }
         }
         let mut slot = match self.try_lock_writer(state) {
             WriterTry::Guard(guard) => guard,
@@ -1666,14 +2348,20 @@ impl PeerOut {
                 return DirectOutcome::Fallback;
             }
         };
-        if slot.transport != TRANSPORT_TCP {
-            drop(slot);
-            state
-                .direct_send_fallbacks
-                .fetch_add(count, Ordering::Relaxed);
-            return DirectOutcome::Fallback;
+        for c in 0..NUM_CLASSES {
+            if class_mask & (1u8 << c) != 0 && slot.transport[c] != TRANSPORT_TCP {
+                drop(slot);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            }
         }
-        if slot.sender_holding || slot.has_pending() || !self.queue.is_empty() {
+        let class_busy = (0..NUM_CLASSES).any(|c| {
+            class_mask & (1u8 << c) != 0
+                && (slot.sender_holding[c] || !self.queue.is_class_empty(c))
+        });
+        if slot.has_pending() || class_busy {
             drop(slot);
             state
                 .direct_send_fallbacks
@@ -1908,6 +2596,8 @@ struct SpawnSpec {
     target: Arc<Mutex<Target>>,
     target_gen: Arc<AtomicU64>,
     node: Node,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rdma_driver: Option<Box<dyn PeerDriver>>,
 }
 
 /// Sender resources returned for signalling and dropping outside
@@ -1920,6 +2610,8 @@ struct RemovedPeer {
 impl RemovedPeer {
     fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.out.disarm_direct_rdma();
         self.out.queue.close();
     }
 }
@@ -2019,6 +2711,8 @@ impl PeerTable {
                     target: target.clone(),
                     target_gen: target_gen.clone(),
                     node,
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    rdma_driver: None,
                 })),
             ),
             None => (false, None),
@@ -2271,6 +2965,18 @@ struct State {
     refusals: Mutex<VecDeque<LinkRefused>>,
     /// Live sender threads (reaped as new ones start, joined at stop).
     senders: Mutex<Vec<SenderThread>>,
+    /// Failure-detection bound in nanoseconds (`smallest_election_timeout / 2`).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    failure_bound_nanos: AtomicU64,
+    /// Optional RDMA coordinator installed by [`PeerLinks::start`].
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rdma_layer: RwLock<Option<Arc<Layer>>>,
+    /// Monotonic counter identifying each proven inbound TCP connection so a
+    /// replaced older reader cannot clear a newer connection's `in_up` state.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    in_conn_seq: AtomicU64,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    in_conn_latest: Mutex<HashMap<u16, u64>>,
 }
 
 impl State {
@@ -2279,6 +2985,19 @@ impl State {
             .entries
             .get(&node)
             .is_some_and(|entry| entry.record.is_some())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn matches_record_ip(&self, node: u16, from: IpAddr) -> bool {
+        read_lock(&self.peers)
+            .entries
+            .get(&node)
+            .is_some_and(|entry| entry.record_ip == Some(from))
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rdma_layer(&self) -> Option<Arc<Layer>> {
+        read_lock(&self.rdma_layer).clone()
     }
 
     fn said_address(&self) -> Option<String> {
@@ -2824,6 +3543,8 @@ pub struct TcpLinks {
     local: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
     security: Option<Arc<dyn LinkSecurity>>,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rdma_provider: Option<crate::rdma::RdmaProvider>,
     state: Arc<State>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
 }
@@ -2867,8 +3588,12 @@ impl TcpLinks {
             local,
             listener: Mutex::new(Some(listener)),
             security: None,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            rdma_provider: None,
             state: Arc::new(State {
                 spin_nanos: AtomicU64::new(duration_to_nanos(cfg.spin)),
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                failure_bound_nanos: AtomicU64::new(duration_to_nanos(DEFAULT_FAILURE_BOUND)),
                 default_version,
                 peers: RwLock::new(PeerTable {
                     me,
@@ -2965,6 +3690,78 @@ impl TcpLinks {
         lock(&self.state.refusals).iter().copied().collect()
     }
 
+    /// Injects a custom RDMA verbs provider (such as the in-process stand-in)
+    /// before [`PeerLinks::start`] is called.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn with_rdma_provider(mut self, provider: crate::rdma::RdmaProvider) -> TcpLinks {
+        self.rdma_provider = Some(provider);
+        self
+    }
+
+    /// Snapshot of RDMA availability, per-peer state, setup latency guard
+    /// measurements, and detailed transport counters.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub fn rdma(&self) -> RdmaStats {
+        match self.state.rdma_layer() {
+            Some(layer) => layer.stats(),
+            None => RdmaStats::default(),
+        }
+    }
+
+    /// Whether the `zr-rdma` completion-poller thread was started.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_thread_started(&self) -> bool {
+        self.state.rdma_layer().is_some_and(|l| l.is_active())
+    }
+
+    /// Whether inbound TCP messages pass through the RDMA open-gate wrapper.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_reader_wrapped(&self) -> bool {
+        self.state.rdma_layer().is_some_and(|l| l.reader_wrapped())
+    }
+
+    /// Completion queue capacity (in entries) allocated for the RDMA device,
+    /// if a device was opened.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_cq_capacity(&self) -> Option<u32> {
+        self.state.rdma_layer().and_then(|l| l.cq_capacity())
+    }
+
+    /// Chosen verbs transport timer code (`4.096 µs * 2^code`), if a device was
+    /// opened.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_timeout_code(&self) -> Option<u8> {
+        self.state.rdma_layer().and_then(|l| l.timeout_code())
+    }
+
+    /// Returns `(go_outcomes_sent, stay_outcomes_sent)` emitted by this node's
+    /// setup latency guard.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_guard_outcomes(&self) -> (u64, u64) {
+        self.state
+            .rdma_layer()
+            .map_or((0, 0), |l| l.guard_outcomes())
+    }
+
+    /// Moves `peer`'s active RDMA queue pair on traffic class `lane` (`0..3`)
+    /// into the error state to exercise fallback and recovery in tests.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn fail_rdma_lane(&self, peer: u16, lane: usize) -> bool {
+        let Some(l) = Lane::ALL.get(lane).copied() else {
+            return false;
+        };
+        self.state
+            .rdma_layer()
+            .is_some_and(|layer| layer.fail_lane_qp(peer, l))
+    }
+
     /// What the links have done.
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;
@@ -2975,11 +3772,56 @@ impl TcpLinks {
                 (gate.held.open + gate.held.kept) as u64,
             )
         };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let rc = s
+            .rdma_layer()
+            .map_or_else(RdmaCounters::default, |l| l.quick_counters());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let (
+            rdma_peers,
+            rdma_sent,
+            rdma_received,
+            rdma_switches,
+            rdma_fallbacks,
+            rdma_resent,
+            rdma_lost,
+            rdma_required_unmet,
+            rdma_stale,
+        ) = (
+            rc.rdma_peers,
+            rc.rdma_sent,
+            rc.rdma_received,
+            rc.rdma_switches,
+            rc.rdma_fallbacks,
+            rc.rdma_resent,
+            rc.rdma_lost,
+            rc.rdma_required_unmet,
+            rc.stale_versions,
+        );
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let (
+            rdma_peers,
+            rdma_sent,
+            rdma_received,
+            rdma_switches,
+            rdma_fallbacks,
+            rdma_resent,
+            rdma_lost,
+            rdma_required_unmet,
+            rdma_stale,
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
         LinkStats {
-            sent: s.sent.load(Ordering::Relaxed),
-            received: s.received.load(Ordering::Relaxed),
-            dropped: s.dropped.load(Ordering::Relaxed),
-            stale: s.stale.load(Ordering::Relaxed),
+            sent: s.sent.load(Ordering::Relaxed).saturating_add(rdma_sent),
+            received: s
+                .received
+                .load(Ordering::Relaxed)
+                .saturating_add(rdma_received),
+            dropped: s
+                .dropped
+                .load(Ordering::Relaxed)
+                .saturating_add(rdma_lost)
+                .saturating_add(rdma_stale),
+            stale: s.stale.load(Ordering::Relaxed).saturating_add(rdma_stale),
             connects: s.connects.load(Ordering::Relaxed),
             failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
@@ -3000,6 +3842,14 @@ impl TcpLinks {
             reader_wakes_coalesced: s.reader_wakes_coalesced.load(Ordering::Relaxed),
             busy_poll_applied: s.busy_poll_applied.load(Ordering::Relaxed),
             busy_poll_unset: s.busy_poll_unset.load(Ordering::Relaxed),
+            rdma_peers,
+            rdma_sent,
+            rdma_received,
+            rdma_switches,
+            rdma_fallbacks,
+            rdma_resent,
+            rdma_lost,
+            rdma_required_unmet,
         }
     }
 }
@@ -3047,6 +3897,21 @@ fn spawn_sender(state: &Arc<State>, spec: SpawnSpec) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn attach_dynamic_rdma(state: &State, spec: &mut SpawnSpec) {
+    let Some(layer) = state.rdma_layer() else {
+        return;
+    };
+    if !layer.is_active() {
+        return;
+    }
+    let version = spec.version.load(Ordering::Relaxed);
+    if let Some(handles) = layer.add_peer(spec.to, spec.out.queue.raw_queues(), version) {
+        spec.out.install_direct_rdma(handles.direct);
+        spec.rdma_driver = Some(handles.driver);
+    }
+}
+
 /// Records `addr` as `peer`'s way-back address for `slot`, verifying under
 /// `peers -> inbound` that a secured `slot` is still the active proven
 /// connection and spawning a sender thread outside [`State::peers`] when
@@ -3091,17 +3956,102 @@ fn install_said(
         }
         SaidOutcome::Stored(Some(spec)) => {
             let id = spec.id;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let spec = {
+                let mut spec = spec;
+                attach_dynamic_rdma(state, &mut spec);
+                spec
+            };
             if spawn_sender(state, *spec).is_ok() {
                 slot.said = Some(peer);
             } else {
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                if let Some(layer) = state.rdma_layer() {
+                    layer.remove_peer(peer);
+                }
                 state.rollback_failed_spawn(peer, id);
             }
         }
     }
 }
 
+fn enqueue_slice(state: &State, out: &PeerOut, messages: &[(u16, Bytes)]) -> usize {
+    let mut accepted = 0;
+    let mut dropped = 0u64;
+    for (version, message) in messages {
+        if out.queue.try_push((*version, message.clone())) {
+            accepted += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        state.dropped.fetch_add(dropped, Ordering::Relaxed);
+    }
+    accepted
+}
+
+fn send_class_run(
+    state: &State,
+    out: &PeerOut,
+    direct_send: bool,
+    class: usize,
+    run: &[(u16, Bytes)],
+) -> usize {
+    if run.is_empty() {
+        return 0;
+    }
+    if direct_send {
+        let route = out.route[class].load(Ordering::Relaxed);
+        if route == TRANSPORT_TCP {
+            match out.try_direct_batch(state, run) {
+                DirectOutcome::Accepted => return run.len(),
+                DirectOutcome::Dropped => return 0,
+                DirectOutcome::Fallback => {}
+            }
+        } else {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if route == TRANSPORT_RDMA {
+                match out.try_direct_rdma(state, class, run) {
+                    DirectOutcome::Accepted => return run.len(),
+                    DirectOutcome::Dropped => return 0,
+                    DirectOutcome::Fallback => {}
+                }
+            } else {
+                let count = run.len() as u64;
+                state
+                    .direct_send_attempts
+                    .fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            {
+                let count = run.len() as u64;
+                state
+                    .direct_send_attempts
+                    .fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+    enqueue_slice(state, out, run)
+}
+
 impl PeerLinks for TcpLinks {
     fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        if self.cfg.rdma.mode == RdmaMode::On {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RDMA is built only for Linux with glibc",
+            ));
+        }
         let Some(listener) = lock(&self.listener).take() else {
             return Err(io::Error::other("the links have started already"));
         };
@@ -3112,20 +4062,99 @@ impl PeerLinks for TcpLinks {
         } else {
             self.cfg.spin
         };
+        let cluster_id = self.cluster.load(Ordering::Relaxed);
+        let placement = inbound.placement();
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let (reader_inbound, mut rdma_peers) = {
+            let (initial_peers, peer_addrs) = {
+                let table = read_lock(&self.state.peers);
+                let mut init = Vec::with_capacity(table.entries.len());
+                let mut addrs = Vec::with_capacity(table.entries.len());
+                for (&peer, entry) in &table.entries {
+                    init.push((
+                        peer,
+                        entry.out.queue.raw_queues(),
+                        entry.version.load(Ordering::Relaxed),
+                    ));
+                    if let Some(rec) = entry.record.as_deref()
+                        && let Ok(sa) = rec.parse::<SocketAddr>()
+                    {
+                        addrs.push((peer, sa));
+                    }
+                }
+                (init, addrs)
+            };
+            let profile = if spin.is_zero() {
+                crate::config::Profile::Frugal
+            } else {
+                crate::config::Profile::Latency
+            };
+            let failure_bound =
+                Duration::from_nanos(self.state.failure_bound_nanos.load(Ordering::Relaxed));
+            let keys = self.security.as_ref().and_then(|sec| sec.rdma_keys());
+            let started = match Layer::start(StartParams {
+                local: me,
+                cluster_id,
+                local_addr: self.local,
+                peer_addrs,
+                max_peers: self.cfg.max_peers,
+                max_message: self.cfg.max_message,
+                rdma: self.cfg.rdma,
+                profile,
+                latency_spin: spin,
+                failure_bound,
+                tls: self.security.is_some(),
+                keys,
+                class_limits: class_limits_for(self.cfg.queue),
+                initial_peers,
+                inbound,
+                provider: self.rdma_provider.clone(),
+            }) {
+                Ok(started) => started,
+                Err(err) => {
+                    *lock(&self.listener) = Some(listener);
+                    return Err(err);
+                }
+            };
+            *write_lock(&self.state.rdma_layer) = Some(Arc::new(started.layer));
+            (started.inbound, started.peers)
+        };
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let reader_inbound = inbound;
+
         let node = Node {
             me,
             cfg: LinkConfig {
-                cluster_id: self.cluster.load(Ordering::Relaxed),
+                cluster_id,
                 spin,
                 ..self.cfg
             },
             security: self.security.clone(),
-            placement: inbound.placement(),
+            placement,
         };
         let (state, accepting) = (self.state.clone(), node.clone());
-        let handle = spawn(format!("zr-links-{me}"), move || {
-            accept(&state, &listener, &inbound, &accepting)
-        })?;
+        let handle = match spawn(format!("zr-links-{me}"), move || {
+            accept(&state, &listener, &reader_inbound, &accepting)
+        }) {
+            Ok(h) => h,
+            Err(err) => {
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                {
+                    let now = Instant::now();
+                    for (_, mut h) in rdma_peers {
+                        for d in &h.direct {
+                            d.disarm();
+                        }
+                        h.driver.hand_over_on_exit(now);
+                    }
+                    if let Some(layer) = self.state.rdma_layer() {
+                        layer.stop();
+                    }
+                }
+                return Err(err);
+            }
+        };
         *lock(&self.acceptor) = Some(handle);
         let initial: Vec<SpawnSpec> = {
             let mut table = write_lock(&self.state.peers);
@@ -3138,6 +4167,11 @@ impl PeerLinks for TcpLinks {
                         return None;
                     }
                     entry.spawned = true;
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    let rdma_driver = rdma_peers.remove(&to).map(|handles| {
+                        entry.out.install_direct_rdma(handles.direct);
+                        handles.driver
+                    });
                     Some(SpawnSpec {
                         to,
                         id: entry.id,
@@ -3147,10 +4181,19 @@ impl PeerLinks for TcpLinks {
                         target: entry.target.clone(),
                         target_gen: entry.target_gen.clone(),
                         node: node.clone(),
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        rdma_driver,
                     })
                 })
                 .collect()
         };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        for (_, mut unused) in rdma_peers {
+            for d in &unused.direct {
+                d.disarm();
+            }
+            unused.driver.hand_over_on_exit(Instant::now());
+        }
         for spec in initial {
             spawn_sender(&self.state, spec)?;
         }
@@ -3180,12 +4223,47 @@ impl PeerLinks for TcpLinks {
             self.state.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let class = message_class(&message);
         let item = (version, message);
         if self.cfg.direct_send {
-            match out.try_direct_batch(&self.state, std::slice::from_ref(&item)) {
-                DirectOutcome::Accepted => return true,
-                DirectOutcome::Dropped => return false,
-                DirectOutcome::Fallback => {}
+            let route = out.route[class].load(Ordering::Relaxed);
+            if route == TRANSPORT_TCP {
+                match out.try_direct_batch(&self.state, std::slice::from_ref(&item)) {
+                    DirectOutcome::Accepted => return true,
+                    DirectOutcome::Dropped => return false,
+                    DirectOutcome::Fallback => {}
+                }
+            } else {
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                if route == TRANSPORT_RDMA {
+                    match out.try_direct_rdma(&self.state, class, std::slice::from_ref(&item)) {
+                        DirectOutcome::Accepted => return true,
+                        DirectOutcome::Dropped => return false,
+                        DirectOutcome::Fallback => {}
+                    }
+                } else {
+                    self.state
+                        .direct_send_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.state
+                        .direct_send_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.state
+                        .direct_send_queued
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+                {
+                    self.state
+                        .direct_send_attempts
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.state
+                        .direct_send_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.state
+                        .direct_send_queued
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         if out.queue.try_push(item) {
@@ -3213,24 +4291,31 @@ impl PeerLinks for TcpLinks {
                 .fetch_add(messages.len() as u64, Ordering::Relaxed);
             return 0;
         }
-        if self.cfg.direct_send {
+        if !self.cfg.direct_send {
+            return enqueue_slice(&self.state, &out, messages);
+        }
+        let all_tcp = (0..NUM_CLASSES)
+            .all(|c| out.route[c].load(Ordering::Relaxed) == TRANSPORT_TCP)
+            || messages
+                .iter()
+                .all(|(_, m)| out.route[message_class(m)].load(Ordering::Relaxed) == TRANSPORT_TCP);
+        if all_tcp {
             match out.try_direct_batch(&self.state, messages) {
                 DirectOutcome::Accepted => return messages.len(),
                 DirectOutcome::Dropped => return 0,
-                DirectOutcome::Fallback => {}
+                DirectOutcome::Fallback => return enqueue_slice(&self.state, &out, messages),
             }
         }
         let mut accepted = 0;
-        let mut dropped = 0u64;
-        for (version, message) in messages {
-            if out.queue.try_push((*version, message.clone())) {
-                accepted += 1;
-            } else {
-                dropped += 1;
+        let mut start = 0;
+        while start < messages.len() {
+            let class = message_class(&messages[start].1);
+            let mut end = start + 1;
+            while end < messages.len() && message_class(&messages[end].1) == class {
+                end += 1;
             }
-        }
-        if dropped > 0 {
-            self.state.dropped.fetch_add(dropped, Ordering::Relaxed);
+            accepted += send_class_run(&self.state, &out, true, class, &messages[start..end]);
+            start = end;
         }
         accepted
     }
@@ -3241,6 +4326,15 @@ impl PeerLinks for TcpLinks {
                 .spin_nanos
                 .store(duration_to_nanos(spin), Ordering::Relaxed);
         }
+    }
+
+    fn bound_failure_detection(&self, within: Duration) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        self.state
+            .failure_bound_nanos
+            .store(duration_to_nanos(within), Ordering::Relaxed);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = within;
     }
 
     fn versions(&self, into: &mut [u16]) {
@@ -3295,7 +4389,17 @@ impl PeerLinks for TcpLinks {
                 };
                 if let Some(spec) = spawn {
                     let id = spec.id;
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    let spec = {
+                        let mut spec = spec;
+                        attach_dynamic_rdma(&self.state, &mut spec);
+                        spec
+                    };
                     if spawn_sender(&self.state, *spec).is_err() {
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        if let Some(layer) = self.state.rdma_layer() {
+                            layer.remove_peer(node);
+                        }
                         self.state.rollback_failed_spawn(node, id);
                     }
                 }
@@ -3312,6 +4416,10 @@ impl PeerLinks for TcpLinks {
                 };
                 if let Some(removed) = removed {
                     removed.shutdown();
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    if let Some(layer) = self.state.rdma_layer() {
+                        layer.remove_peer(node);
+                    }
                 }
             }
         }
@@ -3324,15 +4432,26 @@ impl PeerLinks for TcpLinks {
             .values()
             .map(|entry| entry.out.clone())
             .collect();
-        for out in outs {
+        for out in &outs {
             out.queue.close();
         }
         if let Some(handle) = lock(&self.acceptor).take() {
             let _ = handle.join();
         }
+        // Join every peer sender thread BEFORE stopping the RDMA poller so
+        // every poster hands over and drops its buffer-owner reference first.
         let senders: Vec<SenderThread> = lock(&self.state.senders).drain(..).collect();
         for sender in senders {
             let _ = sender.handle.join();
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            for out in &outs {
+                out.disarm_direct_rdma();
+            }
+            if let Some(layer) = self.state.rdma_layer() {
+                layer.stop();
+            }
         }
         // The readers end within a poll; they hold nothing to wait for.
         let deadline = Instant::now() + 4 * POLL;
@@ -3922,6 +5041,11 @@ impl ReadBuf {
         &self.buf[start..start + n]
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn peek_first(&self) -> Option<u8> {
+        (self.pos < self.end).then(|| self.buf[self.pos])
+    }
+
     fn drain_into(&mut self, dst: &mut [u8]) -> usize {
         let n = self.available().min(dst.len());
         dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
@@ -4030,6 +5154,154 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Multiple complete frames yielded by a single socket read are delivered via
 /// [`Inbound::deliver_deferred`] and each affected destination partition is
 /// woken at most once before the next read call (or on exit).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct InConnGuard<'a> {
+    state: &'a State,
+    layer: Option<Arc<Layer>>,
+    peer: u16,
+    version: u16,
+    seq: u64,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl<'a> InConnGuard<'a> {
+    fn new(state: &'a State, peer: u16, version: u16) -> Self {
+        Self {
+            state,
+            layer: None,
+            peer,
+            version,
+            seq: 0,
+        }
+    }
+
+    fn activate(&mut self) {
+        if self.layer.is_some() {
+            return;
+        }
+        let Some(layer) = self.state.rdma_layer() else {
+            return;
+        };
+        if !layer.is_active() {
+            return;
+        }
+        let seq = self.state.in_conn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        // Hold `in_conn_latest` across `set_tcp_in` (strict leaf order
+        // `in_conn_latest -> layer.events`) so concurrent reader replacements
+        // cannot invert `true`/`false` notifications.
+        let mut latest = lock(&self.state.in_conn_latest);
+        latest.insert(self.peer, seq);
+        layer.set_tcp_in(self.peer, true, self.version);
+        drop(latest);
+        self.seq = seq;
+        self.layer = Some(layer);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for InConnGuard<'_> {
+    fn drop(&mut self) {
+        let Some(layer) = self.layer.take() else {
+            return;
+        };
+        let mut latest = lock(&self.state.in_conn_latest);
+        if latest.get(&self.peer) == Some(&self.seq) {
+            latest.remove(&self.peer);
+            layer.set_tcp_in(self.peer, false, self.version);
+        }
+    }
+}
+
+/// Dispatches one verified kind-5 RDMA control frame read on a proven peer TCP
+/// connection. Returns `false` when the connection must be refused and closed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn handle_rdma_node_frame(
+    state: &State,
+    slot: &Slot,
+    conn: &ReadConn,
+    frame: &[u8],
+    batch: &mut ReaderBatch<'_>,
+) -> bool {
+    let decoded = match ControlFrame::decode_frame(frame) {
+        Ok(d) => d,
+        Err(_) => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    };
+    let Some(layer) = state.rdma_layer() else {
+        state.skipped.fetch_add(1, Ordering::Relaxed);
+        return true;
+    };
+    match decoded {
+        Decoded::UnknownSubKind(_) => {
+            state.skipped.fetch_add(1, Ordering::Relaxed);
+            if layer.is_active() {
+                layer.on_decoded_control(conn.peer, decoded);
+            }
+            true
+        }
+        Decoded::Frame(ctrl) => {
+            if matches!(ctrl, ControlFrame::Offer(_))
+                && !conn.tls
+                && !state.matches_record_ip(conn.peer, slot.from)
+            {
+                state.refused.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if layer.is_active() {
+                match ctrl {
+                    ControlFrame::Switch { session_id, lane } => {
+                        // Rule 5: flush all preceding TCP messages before opening
+                        // the lane's RDMA receive gate.
+                        batch.flush();
+                        if !layer.try_open_switch_gate_sync(conn.peer, session_id, lane) {
+                            layer.on_decoded_control(
+                                conn.peer,
+                                Decoded::Frame(ControlFrame::Switch { session_id, lane }),
+                            );
+                        }
+                    }
+                    ControlFrame::Down { .. } => {
+                        batch.flush();
+                        layer.on_decoded_control(conn.peer, Decoded::Frame(ctrl));
+                    }
+                    other => {
+                        layer.on_decoded_control(conn.peer, Decoded::Frame(other));
+                    }
+                }
+            } else {
+                let reply = match ctrl {
+                    ControlFrame::Offer(offer) => Some(ControlFrame::No {
+                        session_id: offer.session_id,
+                        reason: layer.no_reason(),
+                    }),
+                    ControlFrame::Down {
+                        session_id,
+                        unknown: false,
+                        ..
+                    } => Some(ControlFrame::Down {
+                        session_id,
+                        unknown: true,
+                        delivered: [0; 3],
+                    }),
+                    _ => None,
+                };
+                if let Some(frame_out) = reply {
+                    let out = read_lock(&state.peers)
+                        .entries
+                        .get(&conn.peer)
+                        .map(|e| e.out.clone());
+                    if let Some(out) = out {
+                        out.push_reply_control(frame_out.to_wire());
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
 fn read<S: LinkStream + ?Sized>(
     state: &Arc<State>,
     stream: &mut S,
@@ -4043,6 +5315,12 @@ fn read<S: LinkStream + ?Sized>(
         .keep_alive_ms
         .map(|ms| Duration::from_millis(ms.saturating_mul(3)));
     let mut verified = conn.tls;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let mut in_guard = InConnGuard::new(state, conn.peer, conn.version);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if verified {
+        in_guard.activate();
+    }
     let mut idle_by = if verified {
         idle_deadline(idle_timeout)
     } else {
@@ -4082,6 +5360,27 @@ fn read<S: LinkStream + ?Sized>(
             return;
         }
         if word & NODE_FRAME != 0 {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if verified && len > 0 {
+                if !rbuf.ensure(&mut ctx, 1, by, refuse_late, || batch.flush()) {
+                    return;
+                }
+                if rbuf.peek_first() == Some(KIND_RDMA) {
+                    if len > PROVEN_READ_BUF {
+                        state.refused.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    if !rbuf.ensure(&mut ctx, len, by, refuse_late, || batch.flush()) {
+                        return;
+                    }
+                    let frame = rbuf.take_slice(len);
+                    if !handle_rdma_node_frame(state, slot, &conn, frame, &mut batch) {
+                        return;
+                    }
+                    idle_by = idle_deadline(idle_timeout);
+                    continue;
+                }
+            }
             let skipped_buf = rbuf.discard(len);
             let rem = len - skipped_buf;
             if rem > 0 {
@@ -4138,6 +5437,8 @@ fn read<S: LinkStream + ?Sized>(
                 install_said(state, slot, conn.peer, addr, false, proof_seq);
             }
             rbuf.grow_to(PROVEN_READ_BUF);
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            in_guard.activate();
         }
         idle_by = idle_deadline(idle_timeout);
         state.received.fetch_add(1, Ordering::Relaxed);
@@ -4423,7 +5724,7 @@ fn drop_slot_on_exit(state: &State, out: &PeerOut) {
         let mut slot = out.lock_writer(state);
         let lost = std::mem::take(&mut slot.pending_count);
         slot.clear_pending();
-        slot.sender_holding = false;
+        slot.sender_holding = [false; NUM_CLASSES];
         (lost, slot.conn.take())
     };
     drop(dead);
@@ -4465,7 +5766,316 @@ fn maybe_keep_alive(
 /// frames while holding the peer's write lock `W` (`W -> Q`). When a
 /// connection is open and `keep_alive` is enabled, it writes an empty frame
 /// once per period while quiet; it never opens a connection for a keep-alive.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn sync_slot_routes(out: &PeerOut, slot: &mut WriteSlot, driver: &dyn PeerDriver) {
+    let tr = driver.transports_u8();
+    slot.transport = tr;
+    for (dst, &val) in out.route.iter().zip(&tr) {
+        dst.store(val, Ordering::Release);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn write_rdma_tcp_batch(
+    state: &State,
+    slot: &mut WriteSlot,
+    batch: &TcpWriteBatch,
+    stop: &dyn Fn() -> bool,
+    spin: Duration,
+) -> Result<bool, Option<OutConn>> {
+    if batch.is_empty() {
+        return Ok(false);
+    }
+    slot.sender_holding = [true; NUM_CLASSES];
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let ok = slot
+        .conn
+        .as_mut()
+        .is_some_and(|active| write_all_out(active, &batch.bytes, stop, deadline, spin).is_ok());
+    slot.sender_holding = [false; NUM_CLASSES];
+    let fresh = batch.messages.saturating_sub(batch.resent_messages);
+    if ok {
+        if let Some(active) = slot.conn.as_mut() {
+            active.last_write = Instant::now();
+        }
+        if fresh > 0 {
+            state.sent.fetch_add(fresh, Ordering::Relaxed);
+        }
+        Ok(true)
+    } else {
+        slot.clear_pending();
+        if fresh > 0 {
+            state.dropped.fetch_add(fresh, Ordering::Relaxed);
+        }
+        Err(slot.conn.take())
+    }
+}
+
+/// Sender thread body when this peer is attached to an active RDMA layer.
+///
+/// Preserves the strict lock order `W -> S(L) -> Q(L)` during transport
+/// transitions and TCP gathers, executes RDMA posts outside `W` (`S(L) -> Q(L)`
+/// and `S(L) -> O`), and parks whenever `driver.can_take_now(now)` is false.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>) {
+    let to = spec.to;
+    let id = spec.id;
+    let out = spec.out;
+    let peer_stop = spec.stop;
+    let version_slot = spec.version;
+    let target = spec.target;
+    let target_gen = spec.target_gen;
+    let node = spec.node;
+    let _ = spec.rdma_driver.take();
+
+    let layer = state.rdma_layer();
+    let keep_alive = node.cfg.keep_alive_ms().map(Duration::from_millis);
+    let link_spin = node.cfg.spin;
+    let mut backoff = FIRST_BACKOFF;
+    let mut retry_at = Instant::now();
+    let mut last_target_gen = target_gen.load(Ordering::Acquire);
+    let mut allow_spin = false;
+    let mut tcp_up = false;
+    let mut tcp_ver = version_slot.load(Ordering::Relaxed);
+    let mut batch = TcpWriteBatch::default();
+    driver.set_tcp_connection(false, tcp_ver);
+
+    let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
+    let notify_tcp =
+        |driver: &mut dyn PeerDriver, tcp_up: &mut bool, tcp_ver: &mut u16, up: bool, ver: u16| {
+            if *tcp_up != up || (up && *tcp_ver != ver) {
+                *tcp_up = up;
+                *tcp_ver = ver;
+                driver.set_tcp_connection(up, ver);
+                if let Some(ref l) = layer {
+                    l.set_tcp_out(to, up, ver);
+                }
+            }
+        };
+    let finish = |driver: &mut dyn PeerDriver, tcp_up: &mut bool, tcp_ver: &mut u16| {
+        drop_slot_on_exit(state, &out);
+        notify_tcp(driver, tcp_up, tcp_ver, false, *tcp_ver);
+        driver.hand_over_on_exit(Instant::now());
+        for r in &out.route {
+            r.store(TRANSPORT_TCP, Ordering::Release);
+        }
+    };
+
+    loop {
+        if is_stopping() {
+            finish(&mut *driver, &mut tcp_up, &mut tcp_ver);
+            return;
+        }
+        if revalidate_conn(state, &out, &target, &target_gen) {
+            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+            backoff = FIRST_BACKOFF;
+            retry_at = Instant::now();
+        }
+
+        // Phase 1: under write lock `W`, flush any partial direct TCP write,
+        // apply transport transitions (`W -> S(L)`), sync per-class routes, and
+        // write gathered TCP control/resend/data frames.
+        let mut did_work = false;
+        let (has_conn, need_dial, transports, wait) = {
+            let mut slot = out.lock_writer(state);
+            if slot.broken {
+                slot.broken = false;
+                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                retry_at = Instant::now() + backoff;
+            }
+            if slot.has_pending() {
+                if let Err(dead) = drain_pending(state, &mut slot, &is_stopping, link_spin) {
+                    drop(slot);
+                    drop(dead);
+                    notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                    retry_at = Instant::now() + backoff;
+                    allow_spin = false;
+                    continue;
+                }
+                did_work = true;
+            }
+            match slot.conn.as_ref().map(|c| c.version) {
+                Some(ver) => notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, true, ver),
+                None => notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver),
+            }
+            let now = Instant::now();
+            driver.step_tcp_and_transitions(now, &mut batch);
+            sync_slot_routes(&out, &mut slot, &*driver);
+            if !batch.is_empty() && slot.conn.is_some() {
+                match write_rdma_tcp_batch(state, &mut slot, &batch, &is_stopping, link_spin) {
+                    Ok(wrote) => did_work |= wrote,
+                    Err(dead) => {
+                        drop(slot);
+                        drop(dead);
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                        retry_at = Instant::now() + backoff;
+                        allow_spin = false;
+                        continue;
+                    }
+                }
+            }
+            let tr = slot.transport;
+            let has_conn = slot.conn.is_some();
+            let need_dial = !has_conn
+                && (driver.has_outbound_control()
+                    || tr.iter().enumerate().any(|(c, &t)| {
+                        t == TRANSPORT_HOLDING
+                            || (t == TRANSPORT_TCP && !out.queue.is_class_empty(c))
+                    }));
+            let mut wait = match (slot.conn.as_ref(), keep_alive) {
+                (Some(active), Some(period)) => {
+                    POLL.min(period.saturating_sub(active.last_write.elapsed()))
+                }
+                _ => POLL,
+            };
+            if tr.contains(&TRANSPORT_RDMA) || tr.contains(&TRANSPORT_HOLDING) {
+                wait = wait.min(REPEAT_INTERVAL);
+            }
+            (has_conn, need_dial, tr, wait)
+        };
+
+        // Phase 2: outside `W`, post RDMA probes, answers, data, and credits
+        // under per-lane lock `S(L)`. If a session closed or failed, loop back
+        // immediately so Phase 1 transitions to `Holding` under `W` and sends `Down`.
+        if driver.step_rdma_posts(Instant::now()) {
+            allow_spin = true;
+            continue;
+        }
+
+        // Phase 3: open outbound TCP connection when control, Holding, or TCP
+        // class work needs it.
+        if need_dial {
+            let tgen = target_gen.load(Ordering::Acquire);
+            if tgen != last_target_gen {
+                last_target_gen = tgen;
+                backoff = FIRST_BACKOFF;
+                retry_at = Instant::now();
+            }
+            let now = Instant::now();
+            if now >= retry_at {
+                let sgen = state.said_gen.load(Ordering::Acquire);
+                let snap = lock(&target).clone();
+                match open_target(state, to, &snap, &node, &peer_stop) {
+                    Ok((dialed, addr, used_said)) => {
+                        let ver = dialed.version;
+                        let opened = OutConn {
+                            stream: dialed.stream,
+                            socket: dialed.socket,
+                            version: ver,
+                            addr,
+                            used_said,
+                            target_gen: tgen,
+                            said_gen: sgen,
+                            last_write: Instant::now(),
+                        };
+                        state.connects.fetch_add(1, Ordering::Relaxed);
+                        backoff = FIRST_BACKOFF;
+                        state.set_version(to, id, &version_slot, ver);
+                        {
+                            let mut slot = out.lock_writer(state);
+                            slot.conn = Some(opened);
+                            slot.broken = false;
+                        }
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, true, ver);
+                        allow_spin = true;
+                        continue;
+                    }
+                    Err(_) => {
+                        if !is_stopping() {
+                            state.failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
+                    }
+                }
+            }
+            // Drop unreachable plain-TCP messages (leaving RDMA control frames
+            // and Holding resend blocks intact for when the peer reconnects).
+            let mut dropped = 0u64;
+            for (c, &t) in transports.iter().enumerate() {
+                if t == TRANSPORT_TCP {
+                    dropped = dropped.saturating_add(out.queue.drop_class_gather(c));
+                }
+            }
+            if dropped > 0 {
+                state.dropped.fetch_add(dropped, Ordering::Relaxed);
+            }
+            allow_spin = false;
+            let dial_wait = retry_at.saturating_duration_since(Instant::now()).min(wait);
+            match out.queue.wait_for_predicate(
+                dial_wait,
+                Duration::ZERO,
+                false,
+                &is_stopping,
+                || false,
+            ) {
+                WaitResult::Closed => {
+                    finish(&mut *driver, &mut tcp_up, &mut tcp_ver);
+                    return;
+                }
+                WaitResult::Ready | WaitResult::Timeout => continue,
+            }
+        }
+
+        // Phase 4: park strictly when there is nothing this sender may take now.
+        match out
+            .queue
+            .wait_for_predicate(wait, link_spin, allow_spin, &is_stopping, || {
+                driver.can_take_now(Instant::now())
+            }) {
+            WaitResult::Closed => {
+                finish(&mut *driver, &mut tcp_up, &mut tcp_ver);
+                return;
+            }
+            WaitResult::Timeout => {
+                allow_spin = false;
+                if has_conn {
+                    if revalidate_conn(state, &out, &target, &target_gen) {
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                        backoff = FIRST_BACKOFF;
+                        retry_at = Instant::now();
+                    } else {
+                        let mut slot = out.lock_writer(state);
+                        if slot.has_pending() {
+                            if let Err(dead) =
+                                drain_pending(state, &mut slot, &is_stopping, link_spin)
+                            {
+                                drop(slot);
+                                drop(dead);
+                                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                                retry_at = Instant::now() + backoff;
+                            } else {
+                                allow_spin = true;
+                            }
+                        } else if let Some(active) = slot.conn.as_mut()
+                            && !maybe_keep_alive(active, keep_alive, &is_stopping, link_spin)
+                        {
+                            let dead = slot.conn.take();
+                            drop(slot);
+                            drop(dead);
+                            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                            retry_at = Instant::now() + backoff;
+                        }
+                    }
+                }
+            }
+            WaitResult::Ready => {
+                allow_spin = did_work;
+            }
+        }
+    }
+}
+
 fn send(state: &State, spec: SpawnSpec) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let spec = {
+        let mut spec = spec;
+        if let Some(driver) = spec.rdma_driver.take() {
+            send_rdma(state, spec, driver);
+            return;
+        }
+        spec
+    };
     let SpawnSpec {
         to,
         id,
@@ -4475,7 +6085,12 @@ fn send(state: &State, spec: SpawnSpec) {
         target,
         target_gen,
         node,
+        ..
     } = spec;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let has_queued = || !out.queue.is_empty() || out.has_reply_control();
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let has_queued = || !out.queue.is_empty();
     let keep_alive = node.cfg.keep_alive_ms().map(Duration::from_millis);
     let link_spin = node.cfg.spin;
     let mut backoff = FIRST_BACKOFF;
@@ -4570,7 +6185,7 @@ fn send(state: &State, spec: SpawnSpec) {
                     drop(dead);
                     retry_at = Instant::now() + backoff;
                     allow_spin = false;
-                    !out.queue.is_empty()
+                    has_queued()
                 } else {
                     match drain_queued_under_lock(
                         state,
@@ -4597,7 +6212,7 @@ fn send(state: &State, spec: SpawnSpec) {
                     }
                 }
             } else if slot.conn.is_none() {
-                !out.queue.is_empty()
+                has_queued()
             } else {
                 match drain_queued_under_lock(
                     state,
@@ -4729,8 +6344,12 @@ fn drain_queued_under_lock(
     let Some(version) = slot.conn.as_ref().map(|c| c.version) else {
         return Ok(false);
     };
-    slot.sender_holding = true;
+    slot.sender_holding = [true; NUM_CLASSES];
     buf.clear();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let wrote_reply_ctrl = out.drain_reply_control(buf);
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let wrote_reply_ctrl = false;
     let mut stale = 0u64;
     let handed = out.queue.pop_gather(|at, message| {
         if at == version {
@@ -4739,8 +6358,8 @@ fn drain_queued_under_lock(
             stale += 1;
         }
     });
-    if handed == 0 {
-        slot.sender_holding = false;
+    if handed == 0 && !wrote_reply_ctrl {
+        slot.sender_holding = [false; NUM_CLASSES];
         return Ok(false);
     }
     let count = handed - stale;
@@ -4748,12 +6367,12 @@ fn drain_queued_under_lock(
         state.stale.fetch_add(stale, Ordering::Relaxed);
         state.dropped.fetch_add(stale, Ordering::Relaxed);
     }
-    if count == 0 {
+    if count == 0 && !wrote_reply_ctrl {
         let alive = slot
             .conn
             .as_mut()
             .is_some_and(|active| maybe_keep_alive(active, opts.keep_alive, opts.stop, opts.spin));
-        slot.sender_holding = false;
+        slot.sender_holding = [false; NUM_CLASSES];
         return if alive {
             Ok(false)
         } else {
@@ -4765,16 +6384,20 @@ fn drain_queued_under_lock(
         .conn
         .as_mut()
         .is_some_and(|active| write_all_out(active, buf, opts.stop, deadline, opts.spin).is_ok());
-    slot.sender_holding = false;
+    slot.sender_holding = [false; NUM_CLASSES];
     if ok {
         if let Some(active) = slot.conn.as_mut() {
             active.last_write = Instant::now();
         }
-        state.sent.fetch_add(count, Ordering::Relaxed);
+        if count > 0 {
+            state.sent.fetch_add(count, Ordering::Relaxed);
+        }
         Ok(true)
     } else {
         slot.clear_pending();
-        state.dropped.fetch_add(count, Ordering::Relaxed);
+        if count > 0 {
+            state.dropped.fetch_add(count, Ordering::Relaxed);
+        }
         Err(slot.conn.take())
     }
 }
@@ -6849,21 +8472,21 @@ mod tests {
         assert_eq!(state.direct_send_contended.load(Ordering::Relaxed), 1);
 
         // 2. Non-TCP transport tag forces fallback without writing bytes.
-        lock(&out.writer).transport = 1;
+        lock(&out.writer).transport[CLASS_PROTOCOL] = 1;
         assert_eq!(
             out.try_direct_batch(&state, &[(AT, m1.clone())]),
             DirectOutcome::Fallback
         );
-        lock(&out.writer).transport = TRANSPORT_TCP;
+        lock(&out.writer).transport[CLASS_PROTOCOL] = TRANSPORT_TCP;
         assert!(lock(&wire).is_empty());
 
         // 3. sender_holding forces fallback so direct writes never pass popped data.
-        lock(&out.writer).sender_holding = true;
+        lock(&out.writer).sender_holding[CLASS_PROTOCOL] = true;
         assert_eq!(
             out.try_direct_batch(&state, &[(AT, m1.clone())]),
             DirectOutcome::Fallback
         );
-        lock(&out.writer).sender_holding = false;
+        lock(&out.writer).sender_holding[CLASS_PROTOCOL] = false;
         assert_eq!(state.direct_send_queued.load(Ordering::Relaxed), 1);
 
         // 4. Write accepts all bytes, flush returns WouldBlock -> pending_flush
@@ -6957,7 +8580,7 @@ mod tests {
             slot.conn = Some(mock_out_conn(Box::new(AlwaysWouldBlock)));
             slot.pending_flush = true;
             slot.pending_count = 3;
-            slot.sender_holding = true;
+            slot.sender_holding[CLASS_PROTOCOL] = true;
         }
         let pclone = pout.clone();
         assert!(
@@ -6980,7 +8603,7 @@ mod tests {
             let mut slot = pout.lock_writer(&pstate);
             assert!(slot.conn.is_none());
             assert!(!slot.has_pending());
-            assert!(!slot.sender_holding);
+            assert_eq!(slot.sender_holding, [false; NUM_CLASSES]);
             assert!(slot.broken);
             slot.broken = false;
             slot.conn = Some(mock_out_conn(Box::new(FlushStallStream {
@@ -7214,7 +8837,7 @@ mod tests {
         );
         let q2 = queue.clone();
         let ringer = std::thread::spawn(move || {
-            wait_for(|| lock(&q2.inner).waiting);
+            wait_for(|| q2.is_waiting());
             q2.ring();
         });
         assert_eq!(

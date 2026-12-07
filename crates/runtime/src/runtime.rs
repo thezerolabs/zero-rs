@@ -385,6 +385,21 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
             };
+            let mut min_election_ns = u64::MAX;
+            for part in 0..cfg.partitions.max(1) {
+                let mut rc = zr_cluster::Config::new(
+                    setup.cfg.cluster_id,
+                    part,
+                    setup.cfg.me,
+                    setup.cfg.replicas,
+                    0,
+                );
+                (setup.cfg.tune)(&mut rc);
+                min_election_ns = min_election_ns.min(rc.election_timeout);
+            }
+            setup
+                .links
+                .bound_failure_detection(Duration::from_nanos(min_election_ns / 2));
             let mut runtime = crate::group::start(crate::group::Start {
                 app,
                 cfg,
