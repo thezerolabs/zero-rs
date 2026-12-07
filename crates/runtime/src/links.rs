@@ -1083,7 +1083,8 @@ struct PeerEntry {
     /// Bounded outbound queue to this peer's sender thread.
     tx: SyncSender<Queued>,
     /// Queue receiver waiting until [`PeerLinks::start`] spawns the thread.
-    pending_rx: Option<Receiver<Queued>>,
+    /// Wrapped in [`Mutex`] so [`PeerEntry`] is `Sync` under [`RwLock`].
+    pending_rx: Option<Mutex<Receiver<Queued>>>,
     /// Signals this peer's sender thread to end when the entry is removed.
     stop: Arc<AtomicBool>,
     /// Version of the peer protocol last agreed on this peer's link.
@@ -1223,7 +1224,7 @@ impl PeerTable {
                     node,
                 })),
             ),
-            None => (Some(rx), None),
+            None => (Some(Mutex::new(rx)), None),
         };
         let entry = PeerEntry {
             id,
@@ -2312,7 +2313,11 @@ impl PeerLinks for TcpLinks {
                 .entries
                 .iter_mut()
                 .filter_map(|(&to, entry)| {
-                    let rx = entry.pending_rx.take()?;
+                    let rx = entry
+                        .pending_rx
+                        .take()?
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     Some(SpawnSpec {
                         to,
                         id: entry.id,
