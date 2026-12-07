@@ -1140,7 +1140,8 @@ fn test4_all_single_step_refusals_and_idempotency() {
     assert_eq!(net.drop_change(p), Ok(true));
     assert_eq!(net.drop_change(p), Ok(false));
 
-    // Blobs unsupported refusal.
+    // Replicated-blobs groups now accept membership changes and gate hand-out
+    // on blob-wholeness confirmation for the active registration nonce.
     fn with_blobs(c: &mut Config) {
         quick(c);
         c.replicates_blobs = true;
@@ -1148,8 +1149,17 @@ fn test4_all_single_step_refusals_and_idempotency() {
     let mut bnet = Net::formation(&[0], with_blobs);
     assert_eq!(
         bnet.change(0, MemberChange::Add(member(1, 1)), DEFAULT_CHANGE_HOLD),
-        Err(ChangeError::BlobsUnsupported)
+        Ok(ChangeAccepted::UnderWay)
     );
+    let q = bnet.nodes[&0]
+        .replica
+        .blob_whole_question()
+        .expect("active blob wholeness question");
+    assert_eq!(q.epoch, 0);
+    assert_ne!(q.nonce, 0);
+    assert_eq!(q.missing, vec![(0, 0), (1, 1)]);
+    assert_eq!(bnet.drop_change(0), Ok(true));
+    assert!(bnet.nodes[&0].replica.blob_whole_question().is_none());
 
     // Sole member: EmptyList on Remove, ReplaceSoleMember on Replace.
     let mut snet = Net::formation(&[0], quick);

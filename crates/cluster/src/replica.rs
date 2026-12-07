@@ -63,6 +63,8 @@ use zr_wal::batch::{
     decode_batch_header, encode_batch,
 };
 
+use crate::blob::BlobWholeQuestion;
+
 use crate::config::{Config, MAX_REPLICAS, MemoryAcks, OnLoss, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
 use crate::log::{Entry, Log};
@@ -515,6 +517,14 @@ struct HandedOut {
     view: u64,
 }
 
+/// Per-registration blob-wholeness tracking for clause 3 before hand-out.
+#[derive(Clone, Debug)]
+struct BlobWholeTrack {
+    nonce: u64,
+    pin_lsn: u64,
+    reported: BTreeSet<(u16, u64)>,
+}
+
 /// In-memory membership change registered at the primary before its marked
 /// entry enters the log.
 #[derive(Clone, Debug)]
@@ -523,6 +533,7 @@ struct PendingChange {
     proposed: Members,
     hold: Nanos,
     learner: Option<LearnerTrack>,
+    blob_whole: Option<BlobWholeTrack>,
     holding_since: Option<Nanos>,
     hold_cooldown_until: Nanos,
     handed_out: Option<HandedOut>,
@@ -1207,6 +1218,8 @@ pub struct Replica {
     batches_appended: u64,
     /// In-memory registered membership change prior to entry append.
     pending_change: Option<PendingChange>,
+    /// Strictly monotonic non-zero nonce generator for blob-wholeness checks.
+    next_blob_nonce: u64,
     /// Open marked membership entry above `commit` driven by the primary.
     open_entry: Option<OpenEntry>,
     /// Position of an inherited open marked entry currently being read from disk.
@@ -1742,6 +1755,7 @@ impl Replica {
             peer_heard: vec![None; n],
             batches_appended: 0,
             pending_change: None,
+            next_blob_nonce: 1,
             open_entry: None,
             loading_open_entry: None,
             loading_learner_recovered: 0,
@@ -2887,7 +2901,11 @@ impl Replica {
     }
 
     fn stop_acting_in_old_epoch(&mut self, out: &mut Vec<Output>) {
-        self.clear_view_state(out);
+        self.stop_acting_in_old_epoch_inner(false, out);
+    }
+
+    fn stop_acting_in_old_epoch_inner(&mut self, keep_proposed: bool, out: &mut Vec<Output>) {
+        self.clear_view_state_inner(keep_proposed, out);
         self.promised_until = 0;
         self.fetch.clear();
         self.repairs.clear();
@@ -4112,12 +4130,15 @@ impl Replica {
     }
 
     fn retire_to(&mut self, record: GroupRecord, record_bytes: Bytes, out: &mut Vec<Output>) {
+        let was_stay_primary = self.adopting.as_ref().is_some_and(|a| a.stay_primary);
         self.stop_acting_in_old_epoch(out);
         self.transfer = None;
         self.crossing = None;
         self.verifying_notice = None;
         if self.status != Status::Crossing {
             self.note_left_normal(self.last_now);
+        }
+        if self.status != Status::Crossing || was_stay_primary {
             self.status = Status::Crossing;
             out.push(Output::Role {
                 epoch: self.record.epoch,
@@ -4235,6 +4256,7 @@ impl Replica {
                 .range(commit_at.saturating_add(1)..)
                 .next()
                 .is_some();
+        let was_stay_primary = self.adopting.as_ref().is_some_and(|a| a.stay_primary);
         let stay_primary = self.is_primary()
             && new_role == MemberRole::Member
             && record.epoch == self.record.epoch.saturating_add(1)
@@ -4244,9 +4266,21 @@ impl Replica {
         self.crossing = None;
         self.transfer = None;
         self.verifying_notice = None;
-        self.stop_acting_in_old_epoch(out);
+        // Keep `Output::Proposed` active across the adopting superblock write
+        // while staying primary so blob uploads cannot fall back to the old
+        // member list alone before `finish_adoption` emits `Output::Members`.
+        self.stop_acting_in_old_epoch_inner(stay_primary, out);
+        if stay_primary && !self.proposed_emitted {
+            self.proposed_emitted = true;
+            out.push(Output::Proposed {
+                epoch: self.record.epoch,
+                members: Some(record.members.to_bytes()),
+            });
+        }
         if self.status != Status::Crossing {
             self.note_left_normal(now);
+        }
+        if self.status != Status::Crossing || (was_stay_primary && !stay_primary) {
             self.status = Status::Crossing;
             if !stay_primary {
                 out.push(Output::Role {
@@ -5151,9 +5185,6 @@ impl Replica {
                 leader: self.leader(),
             });
         }
-        if self.cfg.replicates_blobs {
-            return Err(ChangeError::BlobsUnsupported);
-        }
         if let Some(pending) = &self.pending_change {
             if pending.handed_out.is_some() {
                 return Err(ChangeError::HandedOut);
@@ -5207,12 +5238,24 @@ impl Replica {
                 not_converging: None,
             }
         });
+        let blob_whole = (self.cfg.replicates_blobs
+            && !matches!(change, MemberChange::NewAddress { .. }))
+        .then(|| {
+            let nonce = self.next_blob_nonce;
+            self.next_blob_nonce = self.next_blob_nonce.wrapping_add(1).max(1);
+            BlobWholeTrack {
+                nonce,
+                pin_lsn: self.commit,
+                reported: BTreeSet::new(),
+            }
+        });
         let proposed_bytes = proposed.to_bytes();
         self.pending_change = Some(PendingChange {
             change,
             proposed,
             hold,
             learner,
+            blob_whole,
             holding_since: None,
             hold_cooldown_until: 0,
             handed_out: None,
@@ -5717,6 +5760,107 @@ impl Replica {
             Status::Recovering | Status::Crossing => Role::Recovering,
             Status::Stopped => Role::Stopped,
         }
+    }
+
+    /// Highest view number this replica has participated in or voted for in
+    /// the current epoch, used to fence stale-view blob replication messages.
+    pub fn fence_view(&self) -> u64 {
+        if self.adopting.is_some() {
+            self.view
+        } else {
+            self.view.max(self.sb_durable.voted_view)
+        }
+    }
+
+    /// Whether this primary is currently loading an inherited open membership
+    /// entry from disk before emitting [`Output::Proposed`].
+    ///
+    /// While `true`, blob uploads must not be accepted because the proposed
+    /// member list for the open entry is not yet known to the blob copier.
+    pub fn is_loading_open_entry(&self) -> bool {
+        self.is_primary()
+            && (self.loading_open_entry.is_some()
+                || (self.open_entry.is_none()
+                    && self.adopting.is_none()
+                    && self.log.has_marked_after(self.commit.max(self.record.q))))
+    }
+
+    /// Returns the active blob-wholeness question for an open membership
+    /// registration waiting on clause 3 confirmation, if any.
+    pub fn blob_whole_question(&self) -> Option<BlobWholeQuestion> {
+        if !self.is_primary() || self.adopting.is_some() || self.open_entry.is_some() {
+            return None;
+        }
+        let pending = self.pending_change.as_ref()?;
+        if pending.handed_out.is_some() {
+            return None;
+        }
+        let bw = pending.blob_whole.as_ref()?;
+        let missing: Vec<(u16, u64)> = pending
+            .proposed
+            .iter()
+            .map(|m| (m.node, m.stint))
+            .filter(|pair| !bw.reported.contains(pair))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(BlobWholeQuestion {
+            epoch: self.record.epoch,
+            view: self.view,
+            nonce: bw.nonce,
+            pin_lsn: bw.pin_lsn,
+            missing,
+        })
+    }
+
+    /// Records that proposed member `(node, stint)` confirmed blob wholeness
+    /// for `(epoch, view, nonce)`, and re-evaluates whether the open change
+    /// may now be handed out.
+    ///
+    /// Returns `true` if the statement matched the active registration's
+    /// `(epoch, view, nonce)` and `(node, stint)` belonged to the proposed
+    /// member list; ignores stale or mismatched statements and returns `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_blob_whole(
+        &mut self,
+        now: Nanos,
+        epoch: u32,
+        view: u64,
+        node: u16,
+        stint: u64,
+        nonce: u64,
+        out: &mut Vec<Output>,
+    ) -> bool {
+        self.last_now = self.last_now.max(now);
+        if !self.is_primary()
+            || self.record.epoch != epoch
+            || self.view != view
+            || self.adopting.is_some()
+            || self.open_entry.is_some()
+        {
+            return false;
+        }
+        let accepted = {
+            let Some(pending) = self.pending_change.as_mut() else {
+                return false;
+            };
+            if pending.handed_out.is_some() {
+                return false;
+            }
+            let Some(bw) = pending.blob_whole.as_mut() else {
+                return false;
+            };
+            if bw.nonce != nonce || pending.proposed.position_of(node, stint).is_none() {
+                return false;
+            }
+            bw.reported.insert((node, stint));
+            true
+        };
+        if accepted {
+            self.update_change_progress(now, out);
+        }
+        accepted
     }
 
     /// Its durable commit point.
@@ -7404,7 +7548,19 @@ impl Replica {
 
     /// Forgets what belonged to the view being left.
     fn clear_view_state(&mut self, out: &mut Vec<Output>) {
-        self.clear_proposed(out);
+        self.clear_view_state_inner(false, out);
+    }
+
+    fn clear_view_state_inner(&mut self, keep_proposed: bool, out: &mut Vec<Output>) {
+        if keep_proposed {
+            self.end_active_hold(self.last_now);
+            self.pending_change = None;
+            self.open_entry = None;
+            self.loading_open_entry = None;
+            self.loading_learner_recovered = 0;
+        } else {
+            self.clear_proposed(out);
+        }
         self.peer_heard.fill(None);
         self.continued_from = None;
         for r in self.reads.drain(..) {
@@ -9501,6 +9657,14 @@ impl Replica {
             self.acks[pos] = 0;
             self.acks_mem[pos] = 0;
             self.recovered[pos] = self.round + 1;
+            let member_stint = self.members.as_slice()[pos].stint;
+            if let Some(bw) = self
+                .pending_change
+                .as_mut()
+                .and_then(|p| p.blob_whole.as_mut())
+            {
+                bw.reported.remove(&(from, member_stint));
+            }
         }
         // Refuse to anchor the other member of a pair while this replica still
         // carries `lost_memory` outside normal primary status — whether from an
@@ -12755,10 +12919,8 @@ impl Replica {
         }
         let mut mismatch = false;
         let mut matched = false;
-        if let Some(l) = self
-            .pending_change
-            .as_mut()
-            .and_then(|p| p.learner.as_mut())
+        if let Some(p) = self.pending_change.as_mut()
+            && let Some(l) = p.learner.as_mut()
             && l.node == from
         {
             if l.stint != stint {
@@ -12766,6 +12928,9 @@ impl Replica {
             } else {
                 l.held = 0;
                 l.recovered_round = next_round;
+                if let Some(bw) = p.blob_whole.as_mut() {
+                    bw.reported.remove(&(from, stint));
+                }
                 matched = true;
             }
         }
@@ -12985,7 +13150,7 @@ impl Replica {
         {
             return;
         }
-        let (learner_heard, clause1_ok, clause2_ok, is_add) = {
+        let (learner_heard, clause1_ok, clause2_ok, clause3_ok, clause3_learner_ok, is_add) = {
             let Some(p) = self.pending_change.as_ref() else {
                 return;
             };
@@ -13037,10 +13202,27 @@ impl Replica {
             } else {
                 p.proposed.quorum()
             };
+            let (clause3_ok, clause3_learner_ok) = match &p.blob_whole {
+                None => (true, true),
+                Some(bw) => {
+                    let reported = p
+                        .proposed
+                        .iter()
+                        .filter(|m| bw.reported.contains(&(m.node, m.stint)))
+                        .count();
+                    let learner_ok = match &p.learner {
+                        None => true,
+                        Some(l) => bw.reported.contains(&(l.node, l.stint)),
+                    };
+                    (reported >= p.proposed.quorum() && learner_ok, learner_ok)
+                }
+            };
             (
                 learner_heard,
                 clause1_ok,
                 old_heard >= old_need && new_heard >= new_need,
+                clause3_ok,
+                clause3_learner_ok,
                 is_add,
             )
         };
@@ -13061,6 +13243,16 @@ impl Replica {
                         .to_string()
                 } else {
                     "waiting to hear from a majority of both lists".to_string()
+                });
+            }
+            return;
+        }
+        if !clause3_ok {
+            if let Some(p) = self.pending_change.as_mut() {
+                p.blocked_reason = Some(if !clause3_learner_ok {
+                    "waiting for learner to confirm blob wholeness".to_string()
+                } else {
+                    "waiting for proposed quorum to confirm blob wholeness".to_string()
                 });
             }
             return;
