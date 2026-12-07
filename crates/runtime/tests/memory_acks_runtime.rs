@@ -24,7 +24,7 @@ use zr_engine::Core;
 use zr_io::{Clock, Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::FileSnapshotStore;
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
-use zr_wal::superblock::verify_superblock;
+use zr_wal::verify_superblock;
 
 const MS: u64 = 1_000_000;
 const GROUP_SEED: RoutingSeed = RoutingSeed::from_bytes([19; 16]);
@@ -821,7 +821,7 @@ fn shutdown_that_gives_up_releases_no_durable_answer_held_only_in_memory() {
         || {
             live[leader]
                 .memory_stats(0)
-                .is_some_and(|s| s.commit_mem.0 >= rep_pos.lsn.0 + 1 && s.commit == base_commit)
+                .is_some_and(|s| s.commit_mem.0 > rep_pos.lsn.0 && s.commit == base_commit)
         },
     );
 
