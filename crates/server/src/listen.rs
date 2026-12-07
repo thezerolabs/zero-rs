@@ -90,10 +90,22 @@ fn is_connect_in_progress(err: &io::Error) -> bool {
         target_os = "openbsd",
         target_os = "dragonfly"
     ))]
-    if err.raw_os_error() == Some(EINPROGRESS) {
-        return true;
+    {
+        err.raw_os_error() == Some(EINPROGRESS)
     }
-    false
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        false
+    }
 }
 
 /// Binds a non-blocking Unix-domain stream listener at `path` with POSIX
