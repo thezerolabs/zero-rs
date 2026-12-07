@@ -754,7 +754,9 @@ fn format_with_area(
     }
     let write_res = (|| -> Result<(), RuntimeError> {
         let mut sb = Superblock::open_with_area(dirs.meta.clone()).map_err(log_err)?;
-        let state = *sb.state();
+        let mut state = *sb.state();
+        state.view = state.view.max(area.record.first_view);
+        state.voted_view = state.voted_view.max(area.record.first_view);
         sb.begin_write(&state, Some(&area_bytes)).map_err(log_err)?;
         while sb.write_step().map_err(log_err)?.is_none() {}
         Ok(())
