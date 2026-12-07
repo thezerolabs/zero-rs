@@ -3372,13 +3372,14 @@ impl ClusterWorld {
             .map(|i| match &self.nodes[i].replica {
                 None => format!("replica {i} down"),
                 Some(r) => format!(
-                    "replica {i} {:?} v{} commit {} head {} whole={} wanted={} pinned={}",
+                    "replica {i} {:?} v{} commit {} head {} whole={} wanted={} active={} pinned={}",
                     r.role(),
                     r.view(),
                     r.commit().0,
                     r.head().0,
                     self.blob_whole(i),
                     self.blob_wanted(i),
+                    self.blob_active_transfers(i),
                     self.blob_pinned_to(i).0,
                 ),
             })

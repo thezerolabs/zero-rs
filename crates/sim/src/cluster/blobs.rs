@@ -1394,6 +1394,10 @@ impl ServedBlobs {
                 || !host.copier.is_whole()
                 || !host.wanted.is_empty()
                 || host.copier.open_wants() > 0
+                || host.copier.active_transfers() > 0
+                || host.copier.open_offers() > 0
+                || host.copier.open_loads() > 0
+                || host.copier.taking() > 0
             {
                 return false;
             }
