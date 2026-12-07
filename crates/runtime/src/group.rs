@@ -54,7 +54,7 @@
 //! (DX22016).
 
 use std::any::Any;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
@@ -62,11 +62,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc as std_mps
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use zr_base::mpsc;
+use zr_base::{crc32c, mpsc};
 use zr_cluster::{
-    AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage, BlobStart,
-    Boot, Bounded, Config as ReplicaConfig, DiskDone, DiskOp, GroupArea, GroupRecord, MAX_REPLICAS,
-    MemberRole, Message, OpenReader, Output, ReadPoint, Replica, Role, Versions, retired_notice,
+    AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
+    BlobStart, Boot, Bounded, ChangeAccepted, ChangeError, Config as ReplicaConfig, DiskDone,
+    DiskOp, GroupArea, GroupRecord, JoinDecision, JoinError, MAX_AREA_ADDRESSES, MAX_REPLICAS,
+    Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, Message, NO_NODE,
+    OpenReader, Output, ReadPoint, Replica, Role, Versions, check_join, retired_notice,
+    valid_address,
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
@@ -85,8 +88,13 @@ use zr_store::segments::{
     MAX_SEGMENT_UNITS, SegmentConfig, SegmentStore, Shape, pool_of, segment_of,
 };
 use zr_wal::segments::{MIN_SEGMENT_UNITS, ReplicaSegment};
-use zr_wal::{LogSecret, StoreKind, verify_superblock};
+use zr_wal::{LogSecret, StoreKind, Superblock, verify_superblock};
 
+use crate::admin::{
+    ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue, ExpectedChange,
+    ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError, NewGroupResult,
+    PartitionMembers, PartitionSlotState, PublishedNode, run_worker,
+};
 use crate::blob::{self, BlobShared, GroupBlobs, GroupBlobsInit};
 
 use crate::catchup::deliver as deliver_item;
@@ -190,6 +198,15 @@ pub struct GroupConfig {
     /// replicas (existing directories always auto-detect their store kind from
     /// the superblock).
     segment: SegmentStoreOptions,
+    /// When `true`, start without a static formation list: discover partitions,
+    /// peers, and addresses from superblocks on disk alone, leaving unformatted
+    /// partition slots empty until joined or formed live.
+    discover_only: bool,
+    /// Explicit formation member list (with addresses) used when formatting a
+    /// new group with epoch-0 superblock group areas.
+    formation_members: Option<Vec<ClusterMember>>,
+    /// This node's own advertised listener addresses by use (peer, client, admin).
+    addresses: Vec<MemberAddress>,
 }
 
 /// Default size of each pre-written replica segment file (`4 MiB`).
@@ -254,7 +271,90 @@ impl GroupConfig {
             blob_inbox_bytes: 16 << 20,
             initial_partitions: None,
             segment: SegmentStoreOptions::default(),
+            discover_only: false,
+            formation_members: None,
+            addresses: Vec::new(),
         }
+    }
+
+    /// Starts this node (`me`) in cluster `cluster_id` without a fixed
+    /// formation member list.
+    ///
+    /// Partitions whose superblocks carry a durable group area start
+    /// automatically, publishing their peer addresses to the runtime's address
+    /// book; retired superblocks remain tombstones answering lower-epoch
+    /// notices; unformatted slots remain empty until joined as learners
+    /// ([`Runtime::join`]) or formed live ([`Runtime::new_group`]).
+    pub fn node(cluster_id: u64, me: u16, routing_seed: RoutingSeed) -> GroupConfig {
+        let mut cfg = GroupConfig::new(cluster_id, me, 0, routing_seed);
+        cfg.discover_only = true;
+        cfg
+    }
+
+    /// Supplies an explicit epoch-0 formation member list (including member
+    /// addresses). When `new_group` is set, each newly formatted partition
+    /// writes this epoch-0 record into both copies of its superblock so later
+    /// restarts can boot with [`GroupConfig::node`] without repeating the list.
+    pub fn with_formation_members(mut self, members: Vec<ClusterMember>) -> Self {
+        if self.replicas == 0 {
+            self.replicas = u16::try_from(members.len()).unwrap_or(u16::MAX);
+        }
+        self.formation_members = Some(members);
+        self
+    }
+
+    /// Configures one advertised listener address for this node, replacing any
+    /// earlier address configured for the same [`AddressUse`].
+    pub fn with_address(mut self, address: MemberAddress) -> Self {
+        if let Some(existing) = self
+            .addresses
+            .iter_mut()
+            .find(|a| a.use_kind == address.use_kind)
+        {
+            existing.address = address.address;
+        } else {
+            self.addresses.push(address);
+        }
+        self
+    }
+
+    /// Configures this node's advertised peer link address (`"host:port"`).
+    /// Validated when the runtime starts.
+    pub fn with_peer_address(self, address: impl Into<String>) -> Self {
+        self.with_address(MemberAddress {
+            use_kind: AddressUse::Peer,
+            address: address.into(),
+        })
+    }
+
+    /// Configures this node's advertised native client address (`"host:port"`).
+    /// Validated when the runtime starts.
+    pub fn with_client_address(self, address: impl Into<String>) -> Self {
+        self.with_address(MemberAddress {
+            use_kind: AddressUse::Client,
+            address: address.into(),
+        })
+    }
+
+    /// Configures this node's advertised administration HTTP address
+    /// (`"host:port"`). Validated when the runtime starts.
+    pub fn with_admin_address(self, address: impl Into<String>) -> Self {
+        self.with_address(MemberAddress {
+            use_kind: AddressUse::Admin,
+            address: address.into(),
+        })
+    }
+
+    /// Configured advertised addresses of this node.
+    pub fn addresses(&self) -> &[MemberAddress] {
+        &self.addresses
+    }
+
+    fn peer_address(&self) -> Option<&str> {
+        self.addresses
+            .iter()
+            .find(|a| a.use_kind == AddressUse::Peer)
+            .map(|a| a.address.as_str())
     }
 
     /// Formats newly created replica logs using pre-written, reusable format-4
@@ -396,9 +496,460 @@ impl GroupConfig {
     /// The settings of the replica of `partition`.
     fn replica_config(&self, partition: PartitionId, seed: u64) -> ReplicaConfig {
         let mut c = ReplicaConfig::new(self.cluster_id, partition, self.me, self.replicas, seed);
+        if let Some(ref members) = self.formation_members {
+            c.members = Some(members.clone());
+        }
         (self.tune)(&mut c);
         c
     }
+}
+
+/// Durable learner move/change record stored beside the superblock in
+/// `dirs.meta` so concurrent moves to the same node never share or cancel each
+/// other's learner.
+const LEARNER_MOVE_FILE: &str = "learner.move";
+const LEARNER_MOVE_TMP: &str = "learner.move.tmp";
+const LEARNER_MOVE_MAGIC: [u8; 8] = *b"ZRMOVE\0\x01";
+const LEARNER_MOVE_LEN: usize = 40;
+
+fn now_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn draw_nonzero_stint(avoid: Option<u64>) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    for _ in 0..32 {
+        getrandom::fill(&mut buf).map_err(io::Error::other)?;
+        let stint = u64::from_le_bytes(buf);
+        if stint != 0 && avoid != Some(stint) {
+            return Ok(stint);
+        }
+    }
+    Err(io::Error::other(
+        "could not draw a non-zero membership stint",
+    ))
+}
+
+fn write_learner_move(meta: &dyn Dir, stint: u64, info: LearnerMoveInfo) -> io::Result<()> {
+    let mut buf = [0u8; LEARNER_MOVE_LEN];
+    buf[..8].copy_from_slice(&LEARNER_MOVE_MAGIC);
+    buf[8..16].copy_from_slice(&stint.to_le_bytes());
+    buf[16..24].copy_from_slice(&info.joined_at_ms.to_le_bytes());
+    match info.move_for.replace {
+        Some((from_node, from_stint)) => {
+            buf[24] = 1;
+            buf[26..28].copy_from_slice(&from_node.to_le_bytes());
+            buf[28..36].copy_from_slice(&from_stint.to_le_bytes());
+        }
+        None => {
+            buf[24] = 0;
+        }
+    }
+    let crc = crc32c(&buf[..36]);
+    buf[36..40].copy_from_slice(&crc.to_le_bytes());
+    match meta.remove(LEARNER_MOVE_TMP) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = meta.create(LEARNER_MOVE_TMP)?;
+    file.write_at(0, &buf)?;
+    file.sync()?;
+    drop(file);
+    meta.rename(LEARNER_MOVE_TMP, LEARNER_MOVE_FILE)?;
+    meta.sync()
+}
+
+fn read_learner_move(meta: &dyn Dir) -> io::Result<Option<(u64, LearnerMoveInfo)>> {
+    if !meta.exists(LEARNER_MOVE_FILE)? {
+        return Ok(None);
+    }
+    let file = meta.open(LEARNER_MOVE_FILE)?;
+    if file.len()? != LEARNER_MOVE_LEN as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "learner move record has invalid length",
+        ));
+    }
+    let mut buf = [0u8; LEARNER_MOVE_LEN];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = file.read_at(filled as u64, &mut buf[filled..])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "learner move record truncated",
+            ));
+        }
+        filled += n;
+    }
+    if buf[..8] != LEARNER_MOVE_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "learner move record magic mismatch",
+        ));
+    }
+    let expected_crc = u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]);
+    if crc32c(&buf[..36]) != expected_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "learner move record checksum mismatch",
+        ));
+    }
+    let stint = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let joined_at_ms = u64::from_le_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    let has_replace = buf[24];
+    if buf[25] != 0 || has_replace > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "learner move record flags invalid",
+        ));
+    }
+    let from_node = u16::from_le_bytes([buf[26], buf[27]]);
+    let from_stint = u64::from_le_bytes([
+        buf[28], buf[29], buf[30], buf[31], buf[32], buf[33], buf[34], buf[35],
+    ]);
+    let replace = if has_replace == 1 {
+        Some((from_node, from_stint))
+    } else {
+        if from_node != 0 || from_stint != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "learner move add record carries non-zero replacement fields",
+            ));
+        }
+        None
+    };
+    Ok(Some((
+        stint,
+        LearnerMoveInfo {
+            move_for: LearnerMove { replace },
+            joined_at_ms,
+        },
+    )))
+}
+
+fn remove_learner_move(meta: &dyn Dir) -> io::Result<()> {
+    let mut removed = false;
+    for name in [LEARNER_MOVE_FILE, LEARNER_MOVE_TMP] {
+        match meta.remove(name) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if removed {
+        meta.sync()?;
+    }
+    Ok(())
+}
+
+/// Formats an empty partition directory and durably writes `area` into both
+/// copies of its superblock.
+fn format_with_area(
+    partition: PartitionId,
+    group: &GroupConfig,
+    dirs: &crate::storage::ReplicaDirs,
+    area: &GroupArea,
+) -> Result<(), RuntimeError> {
+    let io = |e: io::Error| RuntimeError::Log {
+        partition,
+        error: LogError::Io(e),
+    };
+    let log_err = |error: LogError| RuntimeError::Log { partition, error };
+    area.check()
+        .map_err(|why| RuntimeError::Config(format!("partition {partition}: {why}")))?;
+    let area_bytes = area.to_arc();
+    if group.uses_segments() {
+        let log_dir = if group.segment.direct_io {
+            dirs.log.direct().unwrap_or_else(|_| dirs.log.clone())
+        } else {
+            dirs.log.clone()
+        };
+        let shape = group.segment_shape(partition, &*log_dir)?;
+        group
+            .segment_config()
+            .validate(shape)
+            .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+        SegmentStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
+            .map_err(io)?;
+    } else {
+        BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
+            .map_err(io)?;
+    }
+    let mut sb = Superblock::open_with_area(dirs.meta.clone()).map_err(log_err)?;
+    let state = *sb.state();
+    sb.begin_write(&state, Some(&area_bytes)).map_err(log_err)?;
+    while sb.write_step().map_err(log_err)?.is_none() {}
+    Ok(())
+}
+
+/// Inspects a non-running partition directory's superblock for a durable
+/// [`GroupArea`]. Returns `Ok(None)` when unformatted, `Ok(Some(None))` when
+/// formatted without a group area, or `Ok(Some(Some(area)))` when formatted
+/// with a decoded group area.
+fn read_disk_area(
+    partition: PartitionId,
+    dirs: &crate::storage::ReplicaDirs,
+) -> Result<Option<Option<GroupArea>>, RuntimeError> {
+    let io = |e: io::Error| RuntimeError::Log {
+        partition,
+        error: LogError::Io(e),
+    };
+    if !BatchStore::formatted(&*dirs.meta).map_err(io)? {
+        return Ok(None);
+    }
+    let sb = Superblock::open_with_area(dirs.meta.clone())
+        .map_err(|error| RuntimeError::Log { partition, error })?;
+    let raw = sb.area();
+    if raw.is_empty() {
+        return Ok(Some(None));
+    }
+    let area = GroupArea::decode(raw).map_err(|why| RuntimeError::Log {
+        partition,
+        error: LogError::Corrupt {
+            lsn: Lsn::ZERO,
+            detail: format!("superblock group area is invalid: {why}"),
+        },
+    })?;
+    Ok(Some(Some(area)))
+}
+
+fn dir_has_files(dir: &dyn Dir) -> io::Result<bool> {
+    if !dir.list()?.is_empty() {
+        return Ok(true);
+    }
+    if let Some(park) = dir.open_subdir("park")?
+        && !park.list()?.is_empty()
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Default)]
+struct PartitionPeers {
+    active_epoch: u32,
+    active_seq: u64,
+    active: HashMap<u16, String>,
+    proposed_epoch: u32,
+    proposed_seq: u64,
+    proposed: HashMap<u16, String>,
+}
+
+struct AddressBookState {
+    seq: u64,
+    configured_self_peer: Option<String>,
+    partitions: Vec<PartitionPeers>,
+    /// Last address published by this book to `PeerLinks::peer`, per node.
+    /// Nodes never published here are never cleared, preserving fixed
+    /// `TcpLinks::bind` peer tables when records carry no peer addresses.
+    published: HashMap<u16, String>,
+}
+
+/// Node-wide peer address book fed by active partition records and primary
+/// change proposals, updating [`PeerLinks::peer`] without standing links for
+/// retired partitions.
+struct AddressBook {
+    me: u16,
+    state: Mutex<AddressBookState>,
+}
+
+impl AddressBook {
+    fn new(me: u16, partitions: usize, configured_self_peer: Option<String>) -> Self {
+        Self {
+            me,
+            state: Mutex::new(AddressBookState {
+                seq: 0,
+                configured_self_peer,
+                partitions: (0..partitions).map(|_| PartitionPeers::default()).collect(),
+                published: HashMap::new(),
+            }),
+        }
+    }
+
+    fn seed_self_peer_if_unset(&self, addr: &str) {
+        let mut st = lock(&self.state);
+        if st.configured_self_peer.is_none() && valid_address(addr) {
+            st.configured_self_peer = Some(addr.to_string());
+        }
+    }
+
+    fn seed_from_record(&self, partition: PartitionId, record: &GroupRecord) {
+        let mut st = lock(&self.state);
+        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+            return;
+        };
+        st.seq += 1;
+        let seq = st.seq;
+        slot.active_epoch = record.epoch;
+        slot.active_seq = seq;
+        slot.active.clear();
+        for m in record.members.iter() {
+            if let Some(addr) = m.address(AddressUse::Peer) {
+                slot.active.insert(m.node, addr.to_string());
+            }
+        }
+        slot.proposed.clear();
+    }
+
+    fn update_members(&self, partition: PartitionId, record: &GroupRecord, links: &dyn PeerLinks) {
+        let diffs = {
+            let mut st = lock(&self.state);
+            let Some(slot) = st.partitions.get_mut(partition as usize) else {
+                return;
+            };
+            st.seq += 1;
+            let seq = st.seq;
+            slot.active_epoch = record.epoch;
+            slot.active_seq = seq;
+            slot.active.clear();
+            for m in record.members.iter() {
+                if let Some(addr) = m.address(AddressUse::Peer) {
+                    slot.active.insert(m.node, addr.to_string());
+                }
+            }
+            slot.proposed.clear();
+            Self::compute_diffs(self.me, &mut st)
+        };
+        Self::apply_diffs(diffs, links);
+    }
+
+    fn update_proposed(
+        &self,
+        partition: PartitionId,
+        epoch: u32,
+        proposed: Option<&Members>,
+        links: &dyn PeerLinks,
+    ) {
+        let diffs = {
+            let mut st = lock(&self.state);
+            let Some(slot) = st.partitions.get_mut(partition as usize) else {
+                return;
+            };
+            st.seq += 1;
+            let seq = st.seq;
+            slot.proposed_epoch = epoch.saturating_add(1);
+            slot.proposed_seq = seq;
+            slot.proposed.clear();
+            if let Some(members) = proposed {
+                for m in members.iter() {
+                    if let Some(addr) = m.address(AddressUse::Peer) {
+                        slot.proposed.insert(m.node, addr.to_string());
+                    }
+                }
+            }
+            Self::compute_diffs(self.me, &mut st)
+        };
+        Self::apply_diffs(diffs, links);
+    }
+
+    fn clear_partition(&self, partition: PartitionId, links: &dyn PeerLinks) {
+        let diffs = {
+            let mut st = lock(&self.state);
+            let Some(slot) = st.partitions.get_mut(partition as usize) else {
+                return;
+            };
+            slot.active.clear();
+            slot.proposed.clear();
+            Self::compute_diffs(self.me, &mut st)
+        };
+        Self::apply_diffs(diffs, links);
+    }
+
+    fn sync_links(&self, links: &dyn PeerLinks) {
+        let diffs = {
+            let mut st = lock(&self.state);
+            Self::compute_diffs(self.me, &mut st)
+        };
+        Self::apply_diffs(diffs, links);
+    }
+
+    fn compute_diffs(me: u16, st: &mut AddressBookState) -> Vec<(u16, Option<String>)> {
+        let mut desired: HashMap<u16, ((u32, u64), String)> = HashMap::new();
+        for slot in &st.partitions {
+            let active_key = (slot.active_epoch, slot.active_seq);
+            for (&node, addr) in &slot.active {
+                match desired.get_mut(&node) {
+                    Some((best_key, best_addr)) if active_key > *best_key => {
+                        *best_key = active_key;
+                        best_addr.clone_from(addr);
+                    }
+                    None => {
+                        desired.insert(node, (active_key, addr.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            let prop_key = (slot.proposed_epoch, slot.proposed_seq);
+            for (&node, addr) in &slot.proposed {
+                match desired.get_mut(&node) {
+                    Some((best_key, best_addr)) if prop_key > *best_key => {
+                        *best_key = prop_key;
+                        best_addr.clone_from(addr);
+                    }
+                    None => {
+                        desired.insert(node, (prop_key, addr.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(addr) = &st.configured_self_peer {
+            desired.entry(me).or_insert(((0, 0), addr.clone()));
+        }
+        let mut diffs = Vec::new();
+        let removed: Vec<u16> = st
+            .published
+            .keys()
+            .copied()
+            .filter(|node| !desired.contains_key(node))
+            .collect();
+        for node in removed {
+            st.published.remove(&node);
+            diffs.push((node, None));
+        }
+        for (node, (_, addr)) in desired {
+            let unchanged = st
+                .published
+                .get(&node)
+                .is_some_and(|cur| cur.as_str() == addr.as_str());
+            if !unchanged {
+                st.published.insert(node, addr.clone());
+                diffs.push((node, Some(addr)));
+            }
+        }
+        diffs
+    }
+
+    fn apply_diffs(diffs: Vec<(u16, Option<String>)>, links: &dyn PeerLinks) {
+        for (node, addr) in diffs {
+            links.peer(node, addr.as_deref());
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PubSig {
+    epoch: u32,
+    durable_epoch: Option<u32>,
+    stint: u64,
+    member_role: MemberRole,
+    consensus_role: Role,
+    view: u64,
+    leader: Option<u16>,
+    has_pending: bool,
+    pending_handed_out: bool,
+    pending_holding: bool,
+    has_open_entry: bool,
+    has_learner_move: bool,
+    wait_reason: Option<&'static str>,
 }
 
 /// How many readers a primary's subscriptions catching up share.
@@ -467,8 +1018,19 @@ struct StartPayload<A: App> {
     engine_cfg: EngineConfig,
     open: OpenReader,
     initial_batches: u64,
+    durable_epoch: Option<u32>,
+    learner_move: Option<LearnerMoveInfo>,
     ready: std_mpsc::SyncSender<Result<(ReadPoint, Lsn), RuntimeError>>,
     go: std_mpsc::Receiver<PartGo<A>>,
+}
+
+/// Reply from a live partition thread checking a learner join request.
+enum JoinActiveCheck {
+    ExistingLearner {
+        stint: u64,
+        learner_move: Option<LearnerMoveInfo>,
+    },
+    NotRunning,
 }
 
 /// Control request sent into a partition slot's thread through [`GroupInbox`].
@@ -480,6 +1042,27 @@ enum PartCmd<A: App> {
     },
     Forget {
         reply: std_mpsc::SyncSender<Result<(), RuntimeError>>,
+    },
+    Members {
+        reply: std_mpsc::SyncSender<PartitionMembers>,
+    },
+    Change {
+        change: MemberChange,
+        hold: Nanos,
+        reply: std_mpsc::SyncSender<Result<ChangeAccepted, MembershipError>>,
+    },
+    DropChange {
+        expected: Option<ExpectedChange>,
+        reply: std_mpsc::SyncSender<Result<bool, MembershipError>>,
+    },
+    CheckJoin {
+        incoming: GroupRecord,
+        reply: std_mpsc::SyncSender<Result<JoinActiveCheck, MembershipError>>,
+    },
+    DropLearner {
+        stint: Option<u64>,
+        expected_move: Option<LearnerMove>,
+        reply: std_mpsc::SyncSender<Result<bool, MembershipError>>,
     },
 }
 
@@ -2595,6 +3178,21 @@ struct GroupPart<A: App, H: Hooks<A>> {
     cluster_id: u64,
     /// Set during [`Self::after`] when the replica emits `Output::Retired`.
     retired_out: Option<GroupArea>,
+    /// Node-wide peer address book updated from active records and proposals.
+    address_book: Arc<AddressBook>,
+    /// Node-wide published membership snapshot read without blocking by edge threads.
+    published_node: Arc<PublishedNode>,
+    /// Epoch of the superblock pair last written and synced on disk.
+    durable_epoch: Option<u32>,
+    /// FIFO mirror of `DiskOp`s given to the disk thread: `Some(epoch)` for
+    /// `DiskOp::SuperblockWithArea`, `None` for all other disk ops.
+    pending_disk_areas: VecDeque<Option<u32>>,
+    /// Durable learner move metadata when this replica is a learner.
+    learner_move: Option<LearnerMoveInfo>,
+    /// Compact signature of the last structural membership snapshot published.
+    last_pub_sig: Option<PubSig>,
+    /// Monotonic time of the last periodic progress snapshot publication.
+    last_pub_tick: Nanos,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -2603,11 +3201,13 @@ enum ServeExit {
     Shutdown,
     /// The application or standby panicked; refuse requests as `Stopped`.
     Failed,
-    /// The replica was stopped by a live control command (`reply: Some`) or
-    /// retired autonomously on `Output::Retired` (`reply: None`).
+    /// The replica was stopped by a live control command (`reply: Some`),
+    /// dropped atomically as an uncounted learner (`drop_done: Some`), or
+    /// retired autonomously on `Output::Retired` (both `None`).
     Stopped {
         retired: Option<GroupArea>,
         reply: Option<std_mpsc::SyncSender<()>>,
+        drop_done: Option<std_mpsc::SyncSender<Result<bool, MembershipError>>>,
     },
 }
 
@@ -2631,6 +3231,8 @@ struct PartShell<A: App, H: Hooks<A>> {
     send_queue: Vec<(u16, u16, Bytes)>,
     send_batch: Vec<(u16, Bytes)>,
     swept: Timestamp,
+    address_book: Arc<AddressBook>,
+    published_node: Arc<PublishedNode>,
 }
 
 struct ClosePartCmdsOnDrop<'a, A: App>(&'a GroupInbox<A>);
@@ -2711,6 +3313,8 @@ struct PreparedPart<A: App, H: Hooks<A>> {
     tick_every: Nanos,
     started: Nanos,
     initial_batches: u64,
+    durable_epoch: Option<u32>,
+    learner_move: Option<LearnerMoveInfo>,
     go: PartGo<A>,
 }
 
@@ -2800,6 +3404,8 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             tick_every: start.tick_every,
             started: start.started,
             initial_batches: start.initial_batches,
+            durable_epoch: start.durable_epoch,
+            learner_move: start.learner_move,
             go,
         }))
     }
@@ -2815,6 +3421,8 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             tick_every,
             started,
             initial_batches,
+            durable_epoch,
+            learner_move,
             go,
         } = prepared;
         let me = &self.shared.parts[self.id as usize];
@@ -2834,7 +3442,10 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         self.inbox.set_phase(PHASE_RUNNING);
         let _ = go.ack.send(());
         let last_commit = replica.commit();
-        GroupPart {
+        let initial_record = replica.group_record().clone();
+        self.address_book
+            .update_members(self.id, &initial_record, &*self.links);
+        let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
             inbox: self.inbox,
@@ -2872,7 +3483,16 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             send_batch: self.send_batch,
             cluster_id: self.cluster_id,
             retired_out: None,
-        }
+            address_book: self.address_book,
+            published_node: self.published_node,
+            durable_epoch,
+            pending_disk_areas: VecDeque::new(),
+            learner_move,
+            last_pub_sig: None,
+            last_pub_tick: started,
+        };
+        part.publish_members(true);
+        part
     }
 
     /// Second loop for a slot with no replica and no member: refuses client
@@ -2898,8 +3518,18 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                                 .as_ref()
                                 .is_none_or(|cur| area.record.epoch >= cur.record.epoch)
                         {
+                            self.published_node.set_slot(
+                                self.id,
+                                PartitionSlotState::Retired {
+                                    stint: area.stint,
+                                    record: area.record.clone(),
+                                    durable_epoch: area.record.epoch,
+                                    forgotten: false,
+                                },
+                            );
                             *retired = Some(area);
                             self.inbox.set_retired(true);
+                            self.address_book.clear_partition(self.id, &*self.links);
                         }
                         let _ = reply.send(());
                         continue;
@@ -2907,7 +3537,49 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     PartCmd::Forget { reply } => {
                         *retired = None;
                         self.inbox.set_retired(false);
+                        self.published_node
+                            .set_slot(self.id, PartitionSlotState::Empty);
                         let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    PartCmd::Members { reply } => {
+                        let snap = self.published_node.members(self.id).unwrap_or_else(|| {
+                            PartitionMembers {
+                                partition: self.id,
+                                cluster_id: self.cluster_id,
+                                node: self.published_node.node(),
+                                state: match retired.as_ref() {
+                                    Some(area) => PartitionSlotState::Retired {
+                                        stint: area.stint,
+                                        record: area.record.clone(),
+                                        durable_epoch: area.record.epoch,
+                                        forgotten: false,
+                                    },
+                                    None => PartitionSlotState::Empty,
+                                },
+                            }
+                        });
+                        let _ = reply.send(snap);
+                        continue;
+                    }
+                    PartCmd::Change { reply, .. } | PartCmd::DropChange { reply, .. } => {
+                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
+                        continue;
+                    }
+                    PartCmd::CheckJoin { reply, .. } => {
+                        let _ = reply.send(Ok(JoinActiveCheck::NotRunning));
+                        continue;
+                    }
+                    PartCmd::DropLearner { reply, .. } => {
+                        if retired.is_some() {
+                            let _ = reply.send(Err(MembershipError::DropRefused(
+                                "partition is retired; use forget to reclaim its log and snapshot \
+                                 space while keeping its tombstone"
+                                    .to_string(),
+                            )));
+                        } else {
+                            let _ = reply.send(Ok(false));
+                        }
                         continue;
                     }
                     PartCmd::Start(start) => return Some(*start),
@@ -3048,11 +3720,17 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     }
                     return;
                 }
-                Ok(ServeExit::Stopped { retired, reply }) => {
+                Ok(ServeExit::Stopped {
+                    retired,
+                    reply,
+                    drop_done,
+                }) => {
                     let autonomous = reply.is_none();
                     let shared = part.shared.clone();
                     let id = part.id;
                     let disk = part.disk.clone();
+                    let address_book = part.address_book.clone();
+                    let links = part.links.clone();
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         if autonomous && let Some(follower) = part.inbox.follower() {
                             // Reverse stop order: follower gives up partition first.
@@ -3062,6 +3740,7 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     })) {
                         part.give_up(&*payload);
                         part.inbox.set_phase(PHASE_FAILED);
+                        address_book.clear_partition(id, &*links);
                         return;
                     }
                     // `stop_replica` left `rx` closed and drained with
@@ -3078,6 +3757,7 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                             shared.parts[id as usize].report_stop(reason.clone());
                             inbox.set_phase(PHASE_FAILED);
                             guarded(|| disk.stop());
+                            guarded(|| address_book.clear_partition(id, &*links));
                             if id == 0 {
                                 let refusal = Refusal::new(RefusalCode::Stopped, reason);
                                 guarded(|| shared.system.close(&refusal));
@@ -3089,12 +3769,28 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                         }
                     };
                     shell.inbox.set_retired(retired.is_some());
+                    shell.address_book.clear_partition(shell.id, &*shell.links);
+                    if let Some(area) = retired.as_ref() {
+                        shell.published_node.set_slot(
+                            shell.id,
+                            PartitionSlotState::Retired {
+                                stint: area.stint,
+                                record: area.record.clone(),
+                                durable_epoch: area.record.epoch,
+                                forgotten: false,
+                            },
+                        );
+                    } else {
+                        shell
+                            .published_node
+                            .set_slot(shell.id, PartitionSlotState::Empty);
+                    }
                     if let Some(reply) = reply {
                         shell.reopen_for_empty();
                         let _ = reply.send(());
                     } else {
-                        // Autonomous retirement: disk thread drains queued ops
-                        // and drops the store last.
+                        // Autonomous retirement or atomic learner drop: disk
+                        // thread drains queued ops and drops the store last.
                         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                             shell.disk.give_up();
                         })) {
@@ -3104,6 +3800,9 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                         shell.inbox.clear_disk();
                         shell.reopen_for_empty();
                         shell.inbox.set_phase(PHASE_EMPTY);
+                        if let Some(done) = drop_done {
+                            let _ = done.send(Ok(true));
+                        }
                     }
                     empty = Some((shell, retired));
                 }
@@ -3185,6 +3884,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             return ServeExit::Stopped {
                 retired: Some(area),
                 reply: None,
+                drop_done: None,
             };
         }
         while !failed && !shared.shutdown.load(Ordering::Relaxed) {
@@ -3192,6 +3892,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 && let Some(exit) = self.handle_cmd()
             {
                 return exit;
+            }
+            if let Some(area) = self.retired_out.take() {
+                self.inbox.set_phase(PHASE_RETIRING);
+                return ServeExit::Stopped {
+                    retired: Some(area),
+                    reply: None,
+                    drop_done: None,
+                };
             }
             if let Some(reason) = self.inbox.failure() {
                 // The application panicked in the standby, on the follower
@@ -3220,6 +3928,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 return ServeExit::Stopped {
                     retired: Some(area),
                     reply: None,
+                    drop_done: None,
                 };
             }
             if worked {
@@ -3262,8 +3971,110 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
+    fn leader_admin_for_node(&self, leader: Option<u16>) -> Option<String> {
+        let node = leader?;
+        self.replica
+            .group_record()
+            .members
+            .address_of(node, AddressUse::Admin)
+            .map(str::to_string)
+    }
+
+    fn leader_admin_for(&self, err: &ChangeError) -> Option<String> {
+        match err {
+            ChangeError::NotPrimary { leader } => self.leader_admin_for_node(*leader),
+            _ => None,
+        }
+    }
+
+    fn build_active_members(&self) -> ActiveMembers {
+        let info = self.replica.members();
+        let leader = self.replica.leader();
+        let leader_admin = leader.and_then(|node| {
+            info.record
+                .members
+                .address_of(node, AddressUse::Admin)
+                .map(str::to_string)
+        });
+        let learner_move = if info.role == MemberRole::Learner {
+            self.learner_move
+        } else {
+            None
+        };
+        ActiveMembers {
+            info,
+            durable_epoch: self.durable_epoch,
+            consensus_role: self.replica.role(),
+            view: self.replica.view(),
+            leader,
+            leader_admin,
+            learner_move,
+            commit: self.replica.commit().0,
+            readable: self.replica.readable().0,
+            held: self.replica.held().0,
+        }
+    }
+
+    fn publish_members(&mut self, force: bool) {
+        let commit = self.replica.commit().0;
+        let readable = self.replica.readable().0;
+        let held = self.replica.held().0;
+        self.published_node
+            .set_positions(self.id, commit, readable, held);
+        let now = self.now();
+        let info_preview = if force {
+            Some(self.build_active_members())
+        } else {
+            // Fast path: avoid allocating MembersInfo on hot command turns when
+            // no membership transition, role change, or pending change exists.
+            let has_active_change = self
+                .last_pub_sig
+                .is_some_and(|s| s.has_pending || s.has_open_entry);
+            let tick_due = has_active_change
+                && now.saturating_sub(self.last_pub_tick) >= self.tick_every.max(MIN_TICK);
+            let quick_changed = self.last_pub_sig.is_none_or(|prev| {
+                prev.epoch != self.replica.epoch()
+                    || prev.durable_epoch != self.durable_epoch
+                    || prev.stint != self.replica.stint()
+                    || prev.member_role != self.replica.member_role()
+                    || prev.consensus_role != self.replica.role()
+                    || prev.view != self.replica.view()
+                    || prev.leader != self.replica.leader()
+                    || prev.has_learner_move != self.learner_move.is_some()
+            });
+            if quick_changed || tick_due {
+                Some(self.build_active_members())
+            } else {
+                None
+            }
+        };
+        if let Some(active) = info_preview {
+            let sig = PubSig {
+                epoch: active.info.record.epoch,
+                durable_epoch: active.durable_epoch,
+                stint: active.info.stint,
+                member_role: active.info.role,
+                consensus_role: active.consensus_role,
+                view: active.view,
+                leader: active.leader,
+                has_pending: active.info.pending.is_some(),
+                pending_handed_out: active.info.pending.as_ref().is_some_and(|p| p.handed_out),
+                pending_holding: active.info.pending.as_ref().is_some_and(|p| p.holding),
+                has_open_entry: active.info.open_entry.is_some(),
+                has_learner_move: active.learner_move.is_some(),
+                wait_reason: active.info.wait_reason,
+            };
+            self.last_pub_sig = Some(sig);
+            self.last_pub_tick = now;
+            self.published_node
+                .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
+        }
+    }
+
     /// Processes control requests arriving while a replica is mounted: refuses
-    /// duplicate `Start` and premature `Forget`, and yields on `Stop`.
+    /// duplicate `Start` and premature `Forget`, handles live membership
+    /// queries/changes/drops atomically on this thread, and yields on `Stop`
+    /// or `DropLearner`.
     fn handle_cmd(&mut self) -> Option<ServeExit> {
         while let Some(cmd) = self.inbox.take_cmd() {
             match cmd {
@@ -3284,6 +4095,140 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     return Some(ServeExit::Stopped {
                         retired,
                         reply: Some(reply),
+                        drop_done: None,
+                    });
+                }
+                PartCmd::Members { reply } => {
+                    let active = self.build_active_members();
+                    let snap = PartitionMembers {
+                        partition: self.id,
+                        cluster_id: self.cluster_id,
+                        node: self.replica.config().replica,
+                        state: PartitionSlotState::Active(Box::new(active.clone())),
+                    };
+                    self.published_node
+                        .set_slot(self.id, PartitionSlotState::Active(Box::new(active)));
+                    let _ = reply.send(snap);
+                }
+                PartCmd::Change {
+                    change,
+                    hold,
+                    reply,
+                } => {
+                    let now = self.now();
+                    let result = self
+                        .replica
+                        .change(now, change, hold, &mut self.out)
+                        .map_err(|error| MembershipError::Change {
+                            leader_admin: self.leader_admin_for(&error),
+                            error,
+                        });
+                    self.after();
+                    self.publish_members(true);
+                    let _ = reply.send(result);
+                }
+                PartCmd::DropChange { expected, reply } => {
+                    let result = if let Some(exp) = expected {
+                        if self.replica.role() != Role::Primary {
+                            let leader = self.replica.leader();
+                            Err(MembershipError::Change {
+                                leader_admin: self.leader_admin_for_node(leader),
+                                error: ChangeError::NotPrimary { leader },
+                            })
+                        } else {
+                            let info = self.replica.members();
+                            if info.open_entry.is_none()
+                                && let Some(pending) = &info.pending
+                                && !exp.matches(&pending.change)
+                            {
+                                Err(MembershipError::ChangeMismatch {
+                                    detail: format!(
+                                        "registered change on partition {} does not match \
+                                         expected change",
+                                        self.id
+                                    ),
+                                })
+                            } else {
+                                self.replica.drop_change(&mut self.out).map_err(|error| {
+                                    MembershipError::Change {
+                                        leader_admin: self.leader_admin_for(&error),
+                                        error,
+                                    }
+                                })
+                            }
+                        }
+                    } else {
+                        self.replica.drop_change(&mut self.out).map_err(|error| {
+                            MembershipError::Change {
+                                leader_admin: self.leader_admin_for(&error),
+                                error,
+                            }
+                        })
+                    };
+                    self.after();
+                    self.publish_members(true);
+                    let _ = reply.send(result);
+                }
+                PartCmd::CheckJoin { incoming, reply } => {
+                    let result = match self.replica.check_join(&incoming) {
+                        Ok(JoinDecision::ExistingLearner { stint }) => {
+                            Ok(JoinActiveCheck::ExistingLearner {
+                                stint,
+                                learner_move: self.learner_move,
+                            })
+                        }
+                        Ok(JoinDecision::Fresh | JoinDecision::ReplaceRetired) => {
+                            Err(MembershipError::Busy(format!(
+                                "partition {} currently has a running replica",
+                                self.id
+                            )))
+                        }
+                        Err(err) => Err(MembershipError::Join(err)),
+                    };
+                    let _ = reply.send(result);
+                }
+                PartCmd::DropLearner {
+                    stint,
+                    expected_move,
+                    reply,
+                } => {
+                    if let Err(error) = self.replica.can_drop_partition() {
+                        let _ = reply.send(Err(MembershipError::Change {
+                            error,
+                            leader_admin: None,
+                        }));
+                        continue;
+                    }
+                    if self.replica.member_role() != MemberRole::Learner {
+                        let _ = reply.send(Err(MembershipError::Change {
+                            error: ChangeError::DropRefusedMember,
+                            leader_admin: None,
+                        }));
+                        continue;
+                    }
+                    if let Some(want_stint) = stint
+                        && self.replica.stint() != want_stint
+                    {
+                        let _ = reply.send(Err(MembershipError::DropRefused(format!(
+                            "learner stint {} does not match requested stint {want_stint}",
+                            self.replica.stint()
+                        ))));
+                        continue;
+                    }
+                    if let Some(want_move) = expected_move
+                        && self.learner_move.map(|m| m.move_for) != Some(want_move)
+                    {
+                        let _ = reply.send(Err(MembershipError::DropRefused(
+                            "learner move record does not match the move being cancelled"
+                                .to_string(),
+                        )));
+                        continue;
+                    }
+                    self.inbox.set_phase(PHASE_RETIRING);
+                    return Some(ServeExit::Stopped {
+                        retired: None,
+                        reply: None,
+                        drop_done: Some(reply),
                     });
                 }
             }
@@ -3391,6 +4336,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             send_queue: self.send_queue,
             send_batch: self.send_batch,
             swept: self.swept,
+            address_book: self.address_book,
+            published_node: self.published_node,
         }
     }
 
@@ -3521,6 +4468,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked |= tables.before_group(self.member.engine_mut());
         }
         while let Some((done, _)) = self.dones.pop_front() {
+            let done_area_epoch = self.pending_disk_areas.pop_front().flatten();
+            if matches!(done, DiskDone::Done)
+                && let Some(epoch) = done_area_epoch
+            {
+                self.durable_epoch = Some(self.durable_epoch.map_or(epoch, |cur| cur.max(epoch)));
+            }
             self.replica.disk_done(now, done, &mut self.out);
             self.after();
             worked = true;
@@ -3734,6 +4687,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Brings the member in line with the replica after a call into it,
     /// then carries out what the replica asked for, in order.
     fn after(&mut self) {
+        let mut publish_force = self.out.iter().any(|o| matches!(o, Output::HandOut { .. }));
         self.member
             .after(&mut self.replica, &mut self.out, &mut |_, _| {});
         self.inbox
@@ -3754,7 +4708,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     let version = versions
                         .get(usize::from(to))
                         .copied()
-                        .unwrap_or(Versions::RELEASED.highest());
+                        .filter(|&v| v != 0)
+                        .unwrap_or_else(|| Versions::RELEASED.highest());
                     let mut bytes = Vec::new();
                     // A message the links drop is lost as on a network: the
                     // protocol sends again what matters. So is one with no
@@ -3769,7 +4724,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     }
                 }
                 Output::Disk(op) => {
+                    let area_epoch = match &op {
+                        DiskOp::SuperblockWithArea(_, area) => {
+                            GroupArea::decode(area).ok().map(|a| a.record.epoch)
+                        }
+                        _ => None,
+                    };
                     if let Some(woke) = self.disk.give(op) {
+                        self.pending_disk_areas.push_back(area_epoch);
                         bump(&counts.disk_given, 1);
                         bump(&counts.disk_woken, u64::from(woke));
                     }
@@ -3799,6 +4761,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     view,
                     role,
                 } => {
+                    publish_force = true;
                     if let Some(lead) = &self.sink_lead {
                         let next = if role == Role::Primary { view } else { 0 };
                         lead.set_view(next);
@@ -3810,7 +4773,28 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                 }
+                Output::Members { epoch: _, record } => {
+                    publish_force = true;
+                    if let Ok(rec) = GroupRecord::decode(&record) {
+                        self.address_book
+                            .update_members(self.id, &rec, &*self.links);
+                    }
+                    if self.replica.member_role() == MemberRole::Member {
+                        self.learner_move = None;
+                    }
+                }
+                Output::Proposed { epoch, members } => {
+                    publish_force = true;
+                    let decoded = members.as_deref().and_then(|b| Members::decode(b).ok());
+                    self.address_book.update_proposed(
+                        self.id,
+                        epoch,
+                        decoded.as_ref(),
+                        &*self.links,
+                    );
+                }
                 Output::Retired { epoch: _, record } => {
+                    publish_force = true;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.retired_out = Some(GroupArea {
                             role: MemberRole::Retired,
@@ -3821,11 +4805,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         });
                     }
                 }
-                Output::ReadReady { .. }
-                | Output::ReadFailed { .. }
-                | Output::Members { .. }
-                | Output::Proposed { .. }
-                | Output::HandOut { .. } => {}
+                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::HandOut { .. } => {}
             }
         }
         self.flush_sends();
@@ -3834,6 +4814,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if me.leads.load(Ordering::Relaxed) != is_primary {
             me.leads.store(is_primary, Ordering::Release);
         }
+        self.publish_members(publish_force);
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
@@ -4621,7 +5602,7 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) links: Arc<dyn PeerLinks>,
     pub(crate) threads: usize,
     /// What the runtime's threads are started with: the storage's lock.
-    pub(crate) lease: Lease,
+    pub(crate) lease: Arc<Mutex<Lease>>,
     /// Settings refused during startup, reported in `Health::refused`.
     pub(crate) notes: &'a mut Notes,
 }
@@ -4638,6 +5619,8 @@ struct UnspawnedPart<A: App, H: Hooks<A>> {
     hooks: H,
     open: OpenReader,
     rx: mpsc::Receiver<Request<A>>,
+    durable_epoch: Option<u32>,
+    learner_move: Option<LearnerMoveInfo>,
 }
 
 /// Metadata returned by a pinned replica partition thread after allocating its
@@ -4736,6 +5719,8 @@ struct PartBootArgs<A: App> {
     disk: Arc<DiskQueue>,
     swept: Timestamp,
     touch_memory: bool,
+    address_book: Arc<AddressBook>,
+    published_node: Arc<PublishedNode>,
     first_start: StartPayload<A>,
 }
 
@@ -4766,6 +5751,8 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
                 send_queue: Vec::new(),
                 send_batch: Vec::new(),
                 swept: args.swept,
+                address_book: args.address_book,
+                published_node: args.published_node,
             };
             match catch_unwind(AssertUnwindSafe(|| {
                 shell.prepare_part(args.first_start, args.touch_memory)
@@ -4817,7 +5804,7 @@ enum SlotInit<A: App, H: Hooks<A>> {
     Empty {
         tx: mpsc::Sender<Request<A>>,
         rx: mpsc::Receiver<Request<A>>,
-        retired: Option<GroupArea>,
+        retired: Option<(GroupArea, bool)>,
         spawn: SpawnPartFn<A>,
     },
 }
@@ -4910,6 +5897,12 @@ pub(crate) struct GroupControl<A: App> {
     has_sinks: bool,
     replicate_blobs: bool,
     slots: Vec<SlotControl<A>>,
+    address_book: Arc<AddressBook>,
+    published_node: Arc<PublishedNode>,
+    links: Weak<dyn PeerLinks>,
+    lease: Arc<Mutex<Lease>>,
+    spawned_partitions: Mutex<Vec<Thread>>,
+    spawned_workers: Mutex<Vec<Thread>>,
 }
 
 struct ActiveBoot {
@@ -4918,11 +5911,14 @@ struct ActiveBoot {
     snapshots: Option<Arc<dyn Dir>>,
     has_batches: bool,
     initial_batches: u64,
+    durable_epoch: Option<u32>,
+    learner_move: Option<LearnerMoveInfo>,
+    boot_area: Option<GroupArea>,
 }
 
 enum BootedStore {
     Active(Box<ActiveBoot>),
-    Retired(GroupArea),
+    Retired { area: GroupArea, forgotten: bool },
 }
 
 /// Formats (when permitted and unformatted) and boots a partition's replica
@@ -4954,7 +5950,33 @@ fn boot_partition_store(
                 "partition {partition} holds data, so it cannot start a new group"
             )));
         }
-        if group.uses_segments() {
+        if let Some(ref formation) = group.formation_members {
+            let members = Members::from_vec(formation.clone())
+                .map_err(|why| RuntimeError::Config(format!("partition {partition}: {why}")))?;
+            if members.len().is_multiple_of(2) {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: the number of replicas is not odd"
+                )));
+            }
+            if members.iter().any(|m| m.stint != 0) {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: formation members must have stint 0"
+                )));
+            }
+            if members.position_of(group.me, 0).is_none() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: this node is not in the formation member list"
+                )));
+            }
+            let area = GroupArea {
+                role: MemberRole::Member,
+                mark: AreaMark::None,
+                node: group.me,
+                stint: 0,
+                record: GroupRecord::formation(members),
+            };
+            format_with_area(partition, group, dirs, &area)?;
+        } else if group.uses_segments() {
             let log_dir = if group.segment.direct_io {
                 dirs.log.direct().unwrap_or_else(|_| dirs.log.clone())
             } else {
@@ -5010,12 +6032,48 @@ fn boot_partition_store(
         .map_err(io)?;
         (ReplicaLogStore::batches(store), boot, found)
     };
-    if let Some(bytes) = boot.area.as_deref()
-        && let Ok(area) = GroupArea::decode(bytes)
-        && area.role == MemberRole::Retired
-    {
-        return Ok(BootedStore::Retired(area));
+    let boot_area = match boot.area.as_deref() {
+        Some(bytes) => Some(GroupArea::decode(bytes).map_err(|why| {
+            RuntimeError::Config(format!(
+                "partition {partition}: superblock group area is invalid: {why}"
+            ))
+        })?),
+        None => None,
+    };
+    if let Some(area) = &boot_area {
+        if area.node != group.me {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: superblock group area is for node {}, not {}",
+                area.node, group.me
+            )));
+        }
+        if area.role == MemberRole::Retired {
+            let log_empty = !dir_has_files(&*dirs.log).map_err(io)?;
+            let snaps_empty = match &dirs.snapshots {
+                Some(dir) => !dir_has_files(&**dir).map_err(io)?,
+                None => true,
+            };
+            return Ok(BootedStore::Retired {
+                area: area.clone(),
+                forgotten: log_empty && snaps_empty,
+            });
+        }
     }
+    let durable_epoch = if boot.superblock.is_some() {
+        Some(boot_area.as_ref().map_or(0, |a| a.record.epoch))
+    } else {
+        None
+    };
+    let learner_move = if let Some(area) = &boot_area
+        && area.role == MemberRole::Learner
+    {
+        match read_learner_move(&*dirs.meta) {
+            Ok(Some((stint, info))) if stint == area.stint => Some(info),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let has_batches = !boot.batches.is_empty();
     let initial_batches = boot.batches.len() as u64;
     tally.started(&found);
@@ -5038,6 +6096,9 @@ fn boot_partition_store(
         snapshots,
         has_batches,
         initial_batches,
+        durable_epoch,
+        learner_move,
+        boot_area,
     })))
 }
 
@@ -5203,6 +6264,16 @@ fn sync_rollback<A: App>(
 }
 
 impl<A: App> GroupControl<A> {
+    pub(crate) fn take_spawned(&self) -> (Vec<Thread>, Vec<Thread>) {
+        let parts = std::mem::take(&mut *lock(&self.spawned_partitions));
+        let workers = std::mem::take(&mut *lock(&self.spawned_workers));
+        (parts, workers)
+    }
+
+    pub(crate) fn spawned_count(&self) -> usize {
+        lock(&self.spawned_partitions).len() + lock(&self.spawned_workers).len()
+    }
+
     fn boot_retired(&self, partition: PartitionId) -> Option<GroupArea> {
         self.slots.get(partition as usize)?.boot_retired()
     }
@@ -5213,8 +6284,24 @@ impl<A: App> GroupControl<A> {
             .ok_or_else(|| RuntimeError::Config(format!("no such partition {partition}")))
     }
 
+    fn slot_checked(&self, partition: PartitionId) -> Result<&SlotControl<A>, MembershipError> {
+        self.slots
+            .get(partition as usize)
+            .ok_or(MembershipError::UnknownPartition(partition))
+    }
+
     fn follower_for(&self, partition: PartitionId) -> &Arc<FollowerInbox<A>> {
         &self.follower_inboxes[partition as usize % self.follower_inboxes.len()]
+    }
+
+    fn wait_while_retiring(inbox: &GroupInbox<A>) {
+        if inbox.phase() != PHASE_RETIRING {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inbox.phase() == PHASE_RETIRING && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5275,20 +6362,29 @@ impl<A: App> GroupControl<A> {
     }
 
     /// Starts a replica in `partition` in strict order:
-    /// 1. Disk thread takes the [`BatchStore`].
+    /// 1. Disk thread takes the log store.
     /// 2. Partition thread builds [`Replica`] and [`Member`].
     /// 3. Follower thread takes [`PartFollowers`].
     /// 4. Partition thread reopens the queue (if closed) and enters `serve`.
-    #[allow(clippy::too_many_arguments)]
     fn start_replica(
         &self,
         shared: &Arc<Shared<A>>,
         links: &Arc<dyn PeerLinks>,
-        lease: &Lease,
-        partitions: &mut Vec<Thread>,
-        workers: &mut Vec<Thread>,
         partition: PartitionId,
         format: bool,
+    ) -> Result<(), RuntimeError> {
+        let slot = self.slot(partition)?;
+        let op = lock(&slot.op_lock);
+        self.start_replica_locked(shared, links, partition, format, &op)
+    }
+
+    fn start_replica_locked(
+        &self,
+        shared: &Arc<Shared<A>>,
+        links: &Arc<dyn PeerLinks>,
+        partition: PartitionId,
+        format: bool,
+        _op: &MutexGuard<'_, ()>,
     ) -> Result<(), RuntimeError> {
         if shared.shutdown.load(Ordering::SeqCst) {
             return Err(RuntimeError::Config(
@@ -5317,7 +6413,6 @@ impl<A: App> GroupControl<A> {
             ));
         }
         let slot = self.slot(partition)?;
-        let _op = lock(&slot.op_lock);
         let existing = match &*lock(&slot.state) {
             SlotState::NeverStarted { .. } => {
                 if slot.has_boot_retired.load(Ordering::Acquire) {
@@ -5361,7 +6456,7 @@ impl<A: App> GroupControl<A> {
             Some((inbox, _)) => inbox.disk_tally(),
             None => Arc::new(AtomicDiskStats::default()),
         };
-        let (store, boot, snapshots, initial_batches) = match boot_partition_store(
+        let active = match boot_partition_store(
             partition,
             &self.group,
             &dirs,
@@ -5369,21 +6464,39 @@ impl<A: App> GroupControl<A> {
             format,
             &tally,
         )? {
-            BootedStore::Active(active) => (
-                active.store,
-                active.boot,
-                active.snapshots,
-                active.initial_batches,
-            ),
-            BootedStore::Retired(area) => {
+            BootedStore::Active(active) => *active,
+            BootedStore::Retired { area, forgotten } => {
                 if existing.is_none() {
-                    slot.set_boot_retired(Some(area));
+                    slot.set_boot_retired(Some(area.clone()));
                 }
+                self.published_node.set_slot(
+                    partition,
+                    PartitionSlotState::Retired {
+                        stint: area.stint,
+                        record: area.record.clone(),
+                        durable_epoch: area.record.epoch,
+                        forgotten,
+                    },
+                );
                 return Err(RuntimeError::Config(format!(
                     "partition {partition} superblock is retired; forget it before joining again"
                 )));
             }
         };
+        let ActiveBoot {
+            store,
+            boot,
+            snapshots,
+            initial_batches,
+            durable_epoch,
+            learner_move,
+            boot_area,
+            ..
+        } = active;
+        if let Some(area) = &boot_area {
+            self.address_book
+                .update_members(partition, &area.record, &**links);
+        }
         let rc = self
             .group
             .replica_config(partition, seed(self.group.me, partition));
@@ -5412,6 +6525,8 @@ impl<A: App> GroupControl<A> {
             engine_cfg,
             open: open.clone(),
             initial_batches,
+            durable_epoch,
+            learner_move,
             ready: ready_tx,
             go: go_rx,
         };
@@ -5444,12 +6559,12 @@ impl<A: App> GroupControl<A> {
             ));
             // Step 1: spawn the permanent disk thread owning `store`.
             let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
-            let disk_handle = lease
+            let disk_handle = lock(&self.lease)
                 .spawn(&format!("zr-disk-{partition}"), None, move || {
                     disk_run(shared2, inbox2, partition, store, disk2)
                 })
                 .map_err(RuntimeError::Thread)?;
-            workers.push(disk_handle);
+            lock(&self.spawned_workers).push(disk_handle);
 
             let taken = {
                 let mut state = lock(&slot.state);
@@ -5478,18 +6593,24 @@ impl<A: App> GroupControl<A> {
                 disk: disk.clone(),
                 swept: self.swept,
                 touch_memory,
+                address_book: self.address_book.clone(),
+                published_node: self.published_node.clone(),
                 first_start: payload,
             };
             // Step 2: spawn the permanent partition thread to build Replica and Member.
-            let part_handle = match spawn_fn(lease, &format!("zr-part-{partition}"), core, args) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    disk.give_up();
-                    disk.stop();
-                    return Err(RuntimeError::starting(partition, err));
+            let part_handle = {
+                let lease = lock(&self.lease);
+                match spawn_fn(&lease, &format!("zr-part-{partition}"), core, args) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        drop(lease);
+                        disk.give_up();
+                        disk.stop();
+                        return Err(RuntimeError::starting(partition, err));
+                    }
                 }
             };
-            partitions.push(part_handle);
+            lock(&self.spawned_partitions).push(part_handle);
             slot.set_boot_retired(None);
             *lock(&slot.state) = SlotState::Started {
                 inbox: inbox.clone(),
@@ -5504,12 +6625,14 @@ impl<A: App> GroupControl<A> {
             Ok(Err(err)) => {
                 drop(go_tx);
                 sync_rollback(shared, partition, &inbox, &disk);
+                self.address_book.clear_partition(partition, &**links);
                 return Err(err);
             }
             Err(_) => {
                 drop(go_tx);
                 disk.give_up();
                 inbox.clear_disk();
+                self.address_book.clear_partition(partition, &**links);
                 return Err(RuntimeError::Config(format!(
                     "partition {partition} thread stopped while building the replica"
                 )));
@@ -5533,12 +6656,14 @@ impl<A: App> GroupControl<A> {
             Err(err) => {
                 drop(go_tx);
                 sync_rollback(shared, partition, &inbox, &disk);
+                self.address_book.clear_partition(partition, &**links);
                 return Err(err);
             }
         };
         if let Err(why) = follower_inbox.take(followers) {
             drop(go_tx);
             sync_rollback(shared, partition, &inbox, &disk);
+            self.address_book.clear_partition(partition, &**links);
             return Err(RuntimeError::Config(why));
         }
         shared.parts[partition as usize].set_follower_lag(Some(lag));
@@ -5558,6 +6683,7 @@ impl<A: App> GroupControl<A> {
                 shared.parts[partition as usize].set_follower_lag(None);
             }
             sync_rollback(shared, partition, &inbox, &disk);
+            self.address_book.clear_partition(partition, &**links);
             return Err(RuntimeError::Config(format!(
                 "partition {partition} thread stopped before serving"
             )));
@@ -5570,7 +6696,7 @@ impl<A: App> GroupControl<A> {
     /// 2. Partition thread steps down its engine (`NotLeader`), drains the
     ///    queue (`NotLeader`), drops [`Member`] and [`Replica`], and enters
     ///    the empty-slot loop (retaining `retired` when `Some`).
-    /// 3. Disk thread drains queued operations and drops [`BatchStore`].
+    /// 3. Disk thread drains queued operations and drops its log store.
     fn stop_or_retire(
         &self,
         shared: &Shared<A>,
@@ -5591,7 +6717,19 @@ impl<A: App> GroupControl<A> {
         let started = match &*lock(&slot.state) {
             SlotState::NeverStarted { .. } => {
                 if let Some(area) = retired {
+                    self.published_node.set_slot(
+                        partition,
+                        PartitionSlotState::Retired {
+                            stint: area.stint,
+                            record: area.record.clone(),
+                            durable_epoch: area.record.epoch,
+                            forgotten: false,
+                        },
+                    );
                     slot.set_boot_retired(Some(area));
+                    if let Some(links) = self.links.upgrade() {
+                        self.address_book.clear_partition(partition, &*links);
+                    }
                 }
                 return Ok(false);
             }
@@ -5706,6 +6844,8 @@ impl<A: App> GroupControl<A> {
         if let Some(snap) = &dirs.snapshots {
             clear_dir(&**snap).map_err(io)?;
         }
+        self.published_node
+            .set_slot(partition, PartitionSlotState::Empty);
         let me = &shared.parts[partition as usize];
         me.stopped.store(false, Ordering::SeqCst);
         *lock(&me.reason) = None;
@@ -5732,6 +6872,740 @@ impl<A: App> GroupControl<A> {
             SlotState::SpawnFailed => false,
         }
     }
+
+    fn members_live(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<PartitionMembers, MembershipError> {
+        let slot = self.slot_checked(partition)?;
+        let running_inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => {
+                Some(inbox.clone())
+            }
+            _ => None,
+        };
+        if let Some(inbox) = running_inbox {
+            let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+            if inbox.push_cmd(PartCmd::Members { reply: reply_tx }).is_ok() {
+                shared.parts[partition as usize].wake();
+                if let Ok(snap) = reply_rx.recv() {
+                    return Ok(snap);
+                }
+            }
+        }
+        self.published_node
+            .members(partition)
+            .ok_or(MembershipError::UnknownPartition(partition))
+    }
+
+    fn check_learner_move_match(
+        &self,
+        partition: PartitionId,
+        stint: u64,
+        existing: Option<LearnerMoveInfo>,
+        requested: LearnerMove,
+    ) -> Result<(), MembershipError> {
+        match existing {
+            Some(info) if info.move_for == requested => Ok(()),
+            Some(info) => Err(MembershipError::ConflictingMove {
+                partition,
+                node: self.group.me,
+                existing_stint: stint,
+                existing_replace: info.move_for.replace,
+                joined_at_ms: info.joined_at_ms,
+            }),
+            None if requested.replace.is_none() => Ok(()),
+            None => Err(MembershipError::ConflictingMove {
+                partition,
+                node: self.group.me,
+                existing_stint: stint,
+                existing_replace: None,
+                joined_at_ms: 0,
+            }),
+        }
+    }
+
+    fn join(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: PartitionId,
+        incoming: GroupRecord,
+        move_for: LearnerMove,
+    ) -> Result<JoinResult, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
+        let slot = self.slot_checked(partition)?;
+        let op = lock(&slot.op_lock);
+        let started_inbox = match &*lock(&slot.state) {
+            SlotState::NeverStarted { .. } => None,
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            SlotState::Started { inbox, .. } => Some(inbox.clone()),
+        };
+        if let Some(inbox) = &started_inbox {
+            Self::wait_while_retiring(inbox);
+            match inbox.phase() {
+                PHASE_RUNNING => {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+                    inbox
+                        .push_cmd(PartCmd::CheckJoin {
+                            incoming: incoming.clone(),
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| MembershipError::ShuttingDown)?;
+                    shared.parts[partition as usize].wake();
+                    match reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)? {
+                        Ok(JoinActiveCheck::ExistingLearner {
+                            stint,
+                            learner_move,
+                        }) => {
+                            self.check_learner_move_match(
+                                partition,
+                                stint,
+                                learner_move,
+                                move_for,
+                            )?;
+                            return Ok(JoinResult {
+                                partition,
+                                node: self.group.me,
+                                stint,
+                                addresses: self.published_node.own_addresses(),
+                                already_learner: true,
+                                move_for,
+                            });
+                        }
+                        Ok(JoinActiveCheck::NotRunning) => {
+                            Self::wait_while_retiring(inbox);
+                            if inbox.phase() == PHASE_RETIRING {
+                                return Err(MembershipError::Busy(format!(
+                                    "partition {partition} is still stopping; retry join"
+                                )));
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                PHASE_RETIRING => {
+                    return Err(MembershipError::Busy(format!(
+                        "partition {partition} is currently stopping; retry join"
+                    )));
+                }
+                PHASE_FAILED => {
+                    return Err(MembershipError::Failed(format!(
+                        "partition {partition} failed and cannot accept a join"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let dirs = lock(&self.storage)
+            .replica(partition)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_disk =
+            read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_area = match existing_disk {
+            None => None,
+            Some(None) => {
+                return Err(MembershipError::Invalid(format!(
+                    "partition {partition} already holds a formatted replica without a group area"
+                )));
+            }
+            Some(Some(area)) => Some(area),
+        };
+        let decision = check_join(self.group.me, existing_area.as_ref(), &incoming)
+            .map_err(MembershipError::Join)?;
+        match decision {
+            JoinDecision::ExistingLearner { stint } => {
+                let existing_move = match read_learner_move(&*dirs.meta) {
+                    Ok(Some((s, info))) if s == stint => Some(info),
+                    _ => None,
+                };
+                self.check_learner_move_match(partition, stint, existing_move, move_for)?;
+                self.start_replica_locked(shared, &links, partition, false, &op)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                Ok(JoinResult {
+                    partition,
+                    node: self.group.me,
+                    stint,
+                    addresses: self.published_node.own_addresses(),
+                    already_learner: true,
+                    move_for,
+                })
+            }
+            JoinDecision::Fresh => {
+                let has_log = dir_has_files(&*dirs.log)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let has_snaps = match &dirs.snapshots {
+                    Some(s) => {
+                        dir_has_files(&**s).map_err(|e| MembershipError::Failed(e.to_string()))?
+                    }
+                    None => false,
+                };
+                if has_log || has_snaps {
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} holds data without a superblock"
+                    )));
+                }
+                let stint =
+                    draw_nonzero_stint(None).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let area = GroupArea::new_learner(self.group.me, stint, incoming)
+                    .map_err(|why| MembershipError::Invalid(why.to_string()))?;
+                format_with_area(partition, &self.group, &dirs, &area)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let move_info = LearnerMoveInfo {
+                    move_for,
+                    joined_at_ms: now_wall_ms(),
+                };
+                write_learner_move(&*dirs.meta, stint, move_info)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(shared, &links, partition, false, &op)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                Ok(JoinResult {
+                    partition,
+                    node: self.group.me,
+                    stint,
+                    addresses: self.published_node.own_addresses(),
+                    already_learner: false,
+                    move_for,
+                })
+            }
+            JoinDecision::ReplaceRetired => {
+                let old_stint = existing_area.as_ref().map(|a| a.stint);
+                if let Some(inbox) = &started_inbox {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+                    inbox
+                        .push_cmd(PartCmd::Forget { reply: reply_tx })
+                        .map_err(|_| MembershipError::ShuttingDown)?;
+                    shared.parts[partition as usize].wake();
+                    reply_rx
+                        .recv()
+                        .map_err(|_| MembershipError::ShuttingDown)?
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                } else {
+                    slot.set_boot_retired(None);
+                }
+                clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                if let Some(snap) = &dirs.snapshots {
+                    clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                }
+                let stint = draw_nonzero_stint(old_stint)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let area = GroupArea::new_learner(self.group.me, stint, incoming)
+                    .map_err(|why| MembershipError::Invalid(why.to_string()))?;
+                format_with_area(partition, &self.group, &dirs, &area)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let move_info = LearnerMoveInfo {
+                    move_for,
+                    joined_at_ms: now_wall_ms(),
+                };
+                write_learner_move(&*dirs.meta, stint, move_info)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(shared, &links, partition, false, &op)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                Ok(JoinResult {
+                    partition,
+                    node: self.group.me,
+                    stint,
+                    addresses: self.published_node.own_addresses(),
+                    already_learner: false,
+                    move_for,
+                })
+            }
+        }
+    }
+
+    fn change(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        change: MemberChange,
+        hold: Nanos,
+    ) -> Result<ChangeAccepted, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::Change {
+                change,
+                hold,
+                reply: reply_tx,
+            })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    fn drop_change(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        expected: Option<ExpectedChange>,
+    ) -> Result<bool, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} replica failed"
+                )));
+            }
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            _ => return Err(MembershipError::NotHeld(partition)),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        inbox
+            .push_cmd(PartCmd::DropChange {
+                expected,
+                reply: reply_tx,
+            })
+            .map_err(|_| MembershipError::ShuttingDown)?;
+        shared.parts[partition as usize].wake();
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    fn drop_partition(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        stint: Option<u64>,
+        expected_move: Option<LearnerMove>,
+    ) -> Result<bool, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let _op = lock(&slot.op_lock);
+        let started_inbox = match &*lock(&slot.state) {
+            SlotState::NeverStarted { .. } => None,
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            SlotState::Started { inbox, .. } => Some(inbox.clone()),
+        };
+        if let Some(inbox) = &started_inbox {
+            Self::wait_while_retiring(inbox);
+            match inbox.phase() {
+                PHASE_RUNNING => {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+                    inbox
+                        .push_cmd(PartCmd::DropLearner {
+                            stint,
+                            expected_move,
+                            reply: reply_tx,
+                        })
+                        .map_err(|_| MembershipError::ShuttingDown)?;
+                    shared.parts[partition as usize].wake();
+                    let dropped = reply_rx
+                        .recv()
+                        .map_err(|_| MembershipError::ShuttingDown)??;
+                    if !dropped {
+                        return Ok(false);
+                    }
+                    let dirs = lock(&self.storage)
+                        .replica(partition)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    if let Some(snap) = &dirs.snapshots {
+                        clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    }
+                    self.published_node
+                        .set_slot(partition, PartitionSlotState::Empty);
+                    let me = &shared.parts[partition as usize];
+                    me.stopped.store(false, Ordering::SeqCst);
+                    *lock(&me.reason) = None;
+                    return Ok(true);
+                }
+                PHASE_RETIRING => {
+                    return Err(MembershipError::Busy(format!(
+                        "partition {partition} is currently stopping"
+                    )));
+                }
+                PHASE_FAILED => {
+                    return Err(MembershipError::Failed(format!(
+                        "partition {partition} replica failed"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let dirs = lock(&self.storage)
+            .replica(partition)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_disk =
+            read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
+        match existing_disk {
+            None => Ok(false),
+            Some(None) => Err(MembershipError::Change {
+                error: ChangeError::DropRefusedMember,
+                leader_admin: None,
+            }),
+            Some(Some(area)) => match area.role {
+                MemberRole::Member => Err(MembershipError::Change {
+                    error: ChangeError::DropRefusedMember,
+                    leader_admin: None,
+                }),
+                MemberRole::Retired => Err(MembershipError::DropRefused(
+                    "partition is retired; use forget to reclaim its log and snapshot space while \
+                     keeping its tombstone"
+                        .to_string(),
+                )),
+                MemberRole::Learner => {
+                    if let Some(want_stint) = stint
+                        && area.stint != want_stint
+                    {
+                        return Err(MembershipError::DropRefused(format!(
+                            "learner stint {} does not match requested stint {want_stint}",
+                            area.stint
+                        )));
+                    }
+                    if let Some(want_move) = expected_move {
+                        let stored = match read_learner_move(&*dirs.meta) {
+                            Ok(Some((s, info))) if s == area.stint => Some(info.move_for),
+                            _ => None,
+                        };
+                        if stored != Some(want_move) {
+                            return Err(MembershipError::DropRefused(
+                                "learner move record does not match the move being cancelled"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                    clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    if let Some(snap) = &dirs.snapshots {
+                        clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    }
+                    self.published_node
+                        .set_slot(partition, PartitionSlotState::Empty);
+                    Ok(true)
+                }
+            },
+        }
+    }
+
+    /// Reclaims log and snapshot space of a retired partition while keeping its
+    /// retired superblock pair tombstone and notice responder intact.
+    fn forget(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+    ) -> Result<ForgetResult, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let slot = self.slot_checked(partition)?;
+        let _op = lock(&slot.op_lock);
+        match &*lock(&slot.state) {
+            SlotState::NeverStarted { .. } => {}
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            SlotState::Started { inbox, .. } => {
+                Self::wait_while_retiring(inbox);
+                match inbox.phase() {
+                    PHASE_RUNNING | PHASE_RETIRING => {
+                        return Err(MembershipError::Busy(format!(
+                            "partition {partition} is still active; wait until it retires before \
+                             forgetting"
+                        )));
+                    }
+                    PHASE_FAILED => {
+                        return Err(MembershipError::Failed(format!(
+                            "partition {partition} replica failed"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let dirs = lock(&self.storage)
+            .replica(partition)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_disk =
+            read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
+        match existing_disk {
+            None => Ok(ForgetResult {
+                partition,
+                deleted_data: false,
+                kept_tombstone: false,
+                epoch: None,
+            }),
+            Some(None) => Err(MembershipError::Invalid(format!(
+                "partition {partition} is not retired"
+            ))),
+            Some(Some(area)) => {
+                if area.node != self.group.me {
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} belongs to node {}, not {}",
+                        area.node, self.group.me
+                    )));
+                }
+                if area.role != MemberRole::Retired {
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} is not retired"
+                    )));
+                }
+                let had_log = dir_has_files(&*dirs.log)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let had_snaps = match &dirs.snapshots {
+                    Some(snap) => dir_has_files(&**snap)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?,
+                    None => false,
+                };
+                clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                if let Some(snap) = &dirs.snapshots {
+                    clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
+                }
+                remove_learner_move(&*dirs.meta)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                // Keep the retired superblock pair tombstone and notice
+                // responder intact so delayed lower-epoch peers still learn
+                // the newer epoch across restarts.
+                self.published_node.set_slot(
+                    partition,
+                    PartitionSlotState::Retired {
+                        stint: area.stint,
+                        record: area.record.clone(),
+                        durable_epoch: area.record.epoch,
+                        forgotten: true,
+                    },
+                );
+                Ok(ForgetResult {
+                    partition,
+                    deleted_data: had_log || had_snaps,
+                    kept_tombstone: true,
+                    epoch: Some(area.record.epoch),
+                })
+            }
+        }
+    }
+
+    fn new_group(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: PartitionId,
+        members: Members,
+    ) -> Result<NewGroupResult, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        if members.len().is_multiple_of(2) {
+            return Err(MembershipError::Invalid(
+                "a new group must have an odd number of members".to_string(),
+            ));
+        }
+        for m in members.iter() {
+            if m.stint != 0 {
+                return Err(MembershipError::Invalid(
+                    "formation members must have stint 0".to_string(),
+                ));
+            }
+            if m.address(AddressUse::Peer).is_none() {
+                return Err(MembershipError::Invalid(format!(
+                    "member {} is missing a peer address",
+                    m.node
+                )));
+            }
+            if m.addresses.len() > MAX_AREA_ADDRESSES {
+                return Err(MembershipError::Invalid(format!(
+                    "member {} lists too many addresses",
+                    m.node
+                )));
+            }
+        }
+        if members.position_of(self.group.me, 0).is_none() {
+            return Err(MembershipError::Invalid(format!(
+                "this node ({}) is not in the new group's member list",
+                self.group.me
+            )));
+        }
+        let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
+        let slot = self.slot_checked(partition)?;
+        let op = lock(&slot.op_lock);
+        let started_inbox = match &*lock(&slot.state) {
+            SlotState::NeverStarted { .. } => None,
+            SlotState::SpawnFailed => {
+                return Err(MembershipError::Failed(format!(
+                    "partition {partition} thread failed to spawn earlier"
+                )));
+            }
+            SlotState::Started { inbox, .. } => Some(inbox.clone()),
+        };
+        if let Some(inbox) = &started_inbox {
+            Self::wait_while_retiring(inbox);
+            match inbox.phase() {
+                PHASE_RUNNING => {
+                    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+                    inbox
+                        .push_cmd(PartCmd::Members { reply: reply_tx })
+                        .map_err(|_| MembershipError::ShuttingDown)?;
+                    shared.parts[partition as usize].wake();
+                    let current = reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?;
+                    if let PartitionSlotState::Active(active) = current.state
+                        && active.info.record.epoch == 0
+                        && active.info.role == MemberRole::Member
+                        && active.info.stint == 0
+                        && active.info.record.members == members
+                    {
+                        return Ok(NewGroupResult {
+                            partition,
+                            epoch: 0,
+                            members,
+                            already_formed: true,
+                        });
+                    }
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} is already running with another membership"
+                    )));
+                }
+                PHASE_RETIRING => {
+                    return Err(MembershipError::Busy(format!(
+                        "partition {partition} is currently stopping"
+                    )));
+                }
+                PHASE_FAILED => {
+                    return Err(MembershipError::Failed(format!(
+                        "partition {partition} replica failed"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let dirs = lock(&self.storage)
+            .replica(partition)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_disk =
+            read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
+        match existing_disk {
+            Some(Some(area))
+                if area.role == MemberRole::Member
+                    && area.node == self.group.me
+                    && area.stint == 0
+                    && area.record.epoch == 0
+                    && area.record.members == members =>
+            {
+                self.start_replica_locked(shared, &links, partition, false, &op)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                Ok(NewGroupResult {
+                    partition,
+                    epoch: 0,
+                    members,
+                    already_formed: true,
+                })
+            }
+            Some(_) => Err(MembershipError::Invalid(format!(
+                "partition {partition} already holds a superblock; refusing to form a new group"
+            ))),
+            None => {
+                let has_log = dir_has_files(&*dirs.log)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let has_snaps = match &dirs.snapshots {
+                    Some(snap) => dir_has_files(&**snap)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?,
+                    None => false,
+                };
+                if has_log || has_snaps {
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} holds data, so it cannot form a new group"
+                    )));
+                }
+                let area = GroupArea {
+                    role: MemberRole::Member,
+                    mark: AreaMark::None,
+                    node: self.group.me,
+                    stint: 0,
+                    record: GroupRecord::formation(members.clone()),
+                };
+                format_with_area(partition, &self.group, &dirs, &area)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(shared, &links, partition, false, &op)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                Ok(NewGroupResult {
+                    partition,
+                    epoch: 0,
+                    members,
+                    already_formed: false,
+                })
+            }
+        }
+    }
+
+    fn execute(
+        &self,
+        shared: &Arc<Shared<A>>,
+        command: AdminCommand,
+    ) -> Result<AdminOutcome, MembershipError> {
+        match command {
+            AdminCommand::Join {
+                partition,
+                record,
+                move_for,
+            } => self
+                .join(shared, partition, record, move_for)
+                .map(AdminOutcome::Joined),
+            AdminCommand::Change {
+                partition,
+                change,
+                hold,
+            } => self
+                .change(shared, partition, change, hold)
+                .map(AdminOutcome::Changed),
+            AdminCommand::DropChange {
+                partition,
+                expected,
+            } => self
+                .drop_change(shared, partition, expected)
+                .map(AdminOutcome::DroppedChange),
+            AdminCommand::DropPartition {
+                partition,
+                stint,
+                expected_move,
+            } => self
+                .drop_partition(shared, partition, stint, expected_move)
+                .map(AdminOutcome::DroppedPartition),
+            AdminCommand::Forget { partition } => {
+                self.forget(shared, partition).map(AdminOutcome::Forgotten)
+            }
+            AdminCommand::NewGroup { partition, members } => self
+                .new_group(shared, partition, members)
+                .map(AdminOutcome::Formed),
+        }
+    }
 }
 
 impl<A: App> Runtime<A> {
@@ -5743,6 +7617,94 @@ impl<A: App> Runtime<A> {
             .ok_or_else(|| {
                 RuntimeError::Config("runtime was not started as a replication group".to_string())
             })
+    }
+
+    fn group_control_membership(&self) -> Result<&Arc<GroupControl<A>>, MembershipError> {
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .ok_or(MembershipError::NotGrouped)
+    }
+
+    /// Returns the live membership snapshot for `partition`, including both its
+    /// in-memory epoch and its last durably synced superblock epoch.
+    pub fn members(&self, partition: PartitionId) -> Result<PartitionMembers, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.members_live(&self.shared, partition)
+    }
+
+    /// Joins this node as a learner of `partition` using `record` and durable
+    /// move descriptor `move_for`, returning its non-zero stint and advertised
+    /// addresses. Idempotent when re-invoked for the same move; refuses
+    /// conflicting open moves naming the remedy.
+    pub fn join(
+        &self,
+        partition: PartitionId,
+        record: GroupRecord,
+        move_for: LearnerMove,
+    ) -> Result<JoinResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.join(&self.shared, partition, record, move_for)
+    }
+
+    /// Registers a single-step membership `change` on `partition`'s primary
+    /// with maximum head-hold duration `hold` (`0..=MAX_CHANGE_HOLD`).
+    pub fn change(
+        &self,
+        partition: PartitionId,
+        change: MemberChange,
+        hold: Nanos,
+    ) -> Result<ChangeAccepted, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.change(&self.shared, partition, change, hold)
+    }
+
+    /// Drops a pending membership change registration on `partition`'s primary,
+    /// atomically checking `expected` on the partition thread when supplied.
+    pub fn drop_change(
+        &self,
+        partition: PartitionId,
+        expected: Option<ExpectedChange>,
+    ) -> Result<bool, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.drop_change(&self.shared, partition, expected)
+    }
+
+    /// Atomically checks and stops an unwanted learner replica of `partition`
+    /// on this node, deleting its local directory only if it is still a learner
+    /// whose log cannot have been counted toward any marked entry and whose
+    /// optional `stint` and `expected_move` match.
+    pub fn drop_partition(
+        &self,
+        partition: PartitionId,
+        stint: Option<u64>,
+        expected_move: Option<LearnerMove>,
+    ) -> Result<bool, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.drop_partition(&self.shared, partition, stint, expected_move)
+    }
+
+    /// Deletes log and snapshot files of a retired `partition` while preserving
+    /// its retired superblock pair tombstone and lower-epoch notice responder.
+    pub fn forget(&self, partition: PartitionId) -> Result<ForgetResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.forget(&self.shared, partition)
+    }
+
+    /// Formats an empty, unformatted `partition` slot with an explicit odd
+    /// epoch-0 member list (every member having stint `0` and a peer address),
+    /// writes the epoch-0 record to both superblock copies, and starts it.
+    pub fn new_group(
+        &self,
+        partition: PartitionId,
+        members: Members,
+    ) -> Result<NewGroupResult, MembershipError> {
+        let control = self.group_control_membership()?;
+        control.new_group(&self.shared, partition, members)
     }
 
     /// Starts a replica in `partition` while the group runtime is running.
@@ -5763,15 +7725,7 @@ impl<A: App> Runtime<A> {
         let links = self.links.clone().ok_or_else(|| {
             RuntimeError::Config("runtime has no peer links for group replication".to_string())
         })?;
-        control.start_replica(
-            &self.shared,
-            &links,
-            &self.lease,
-            &mut self.partitions,
-            &mut self.workers,
-            partition,
-            format,
-        )
+        control.start_replica(&self.shared, &links, partition, format)
     }
 
     /// Stops `partition`'s running replica in reverse ownership order
@@ -5844,7 +7798,48 @@ impl<A: App> Runtime<A> {
     /// Number of partition and worker threads currently owned by this runtime.
     #[doc(hidden)]
     pub fn thread_count(&self) -> usize {
-        self.partitions.len() + self.workers.len()
+        let extra = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .map_or(0, |control| control.spawned_count());
+        self.partitions.len()
+            + self.workers.len()
+            + usize::from(self.admin_thread.is_some())
+            + extra
+    }
+}
+
+fn active_members_snapshot(
+    replica: &Replica,
+    durable_epoch: Option<u32>,
+    learner_move: Option<LearnerMoveInfo>,
+) -> ActiveMembers {
+    let info = replica.members();
+    let leader = replica.leader();
+    let leader_admin = leader.and_then(|node| {
+        info.record
+            .members
+            .address_of(node, AddressUse::Admin)
+            .map(str::to_string)
+    });
+    let learner_move = if info.role == MemberRole::Learner {
+        learner_move
+    } else {
+        None
+    };
+    ActiveMembers {
+        info,
+        durable_epoch,
+        consensus_role: replica.role(),
+        view: replica.view(),
+        leader,
+        leader_admin,
+        learner_move,
+        commit: replica.commit().0,
+        readable: replica.readable().0,
+        held: replica.held().0,
     }
 }
 
@@ -5869,10 +7864,46 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         lease,
         notes,
     } = s;
-    let rc = group.replica_config(0, 0);
-    if let Err(why) = rc.check() {
-        return Err(RuntimeError::Config(format!("the group: {why}")));
+    for addr in &group.addresses {
+        if !valid_address(&addr.address) {
+            return Err(RuntimeError::Config(format!(
+                "the group: invalid node address {:?}",
+                addr.address
+            )));
+        }
     }
+    let discover_only = group.discover_only && group.formation_members.is_none();
+    let rc = if discover_only {
+        if group.cluster_id == 0 {
+            return Err(RuntimeError::Config(
+                "the group: the cluster id is 0".to_string(),
+            ));
+        }
+        if group.me == NO_NODE {
+            return Err(RuntimeError::Config(
+                "the group: the replica uses the reserved node number 65535".to_string(),
+            ));
+        }
+        if group.new_group {
+            return Err(RuntimeError::Config(
+                "the group: new_group requires a formation member list (use GroupConfig::new or \
+                 with_formation_members, or call Runtime::new_group after startup)"
+                    .to_string(),
+            ));
+        }
+        let mut probe = ReplicaConfig::new(group.cluster_id, 0, 0, 1, 0);
+        (group.tune)(&mut probe);
+        if let Err(why) = probe.check() {
+            return Err(RuntimeError::Config(format!("the group: {why}")));
+        }
+        probe
+    } else {
+        let rc = group.replica_config(0, 0);
+        if let Err(why) = rc.check() {
+            return Err(RuntimeError::Config(format!("the group: {why}")));
+        }
+        rc
+    };
     if group.fresh_within.is_some_and(|within| within.is_zero()) {
         return Err(RuntimeError::Config(
             "the group: fresh_within is zero, so no copy of the system records would ever be \
@@ -5891,6 +7922,25 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         return Err(RuntimeError::Config(
             "the group: blob replication bounds and timeout must be greater than zero".to_string(),
         ));
+    }
+    let address_book = Arc::new(AddressBook::new(
+        group.me,
+        cfg.partitions as usize,
+        group.peer_address().map(str::to_string),
+    ));
+    let published_node = Arc::new(PublishedNode::new(
+        group.me,
+        group.cluster_id,
+        cfg.partitions as usize,
+        group.addresses.clone(),
+    ));
+    if let Some(ref formation) = group.formation_members
+        && let Some(me_entry) = formation.iter().find(|m| m.node == group.me)
+    {
+        if let Some(peer) = me_entry.address(AddressUse::Peer) {
+            address_book.seed_self_peer_if_unset(peer);
+        }
+        published_node.seed_own_addresses(&me_entry.addresses);
     }
     let shared_blob_store = blobs.as_ref().is_some_and(|store| store.shared_by_group());
     let replicate_blobs = blobs.is_some() && !shared_blob_store;
@@ -6020,12 +8070,43 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
         let failed = |error| RuntimeError::Partition { partition, error };
         let dirs = storage.replica(partition)?;
+        if discover_only {
+            let io_err = |e: io::Error| RuntimeError::Log {
+                partition,
+                error: LogError::Io(e),
+            };
+            if !BatchStore::formatted(&*dirs.meta).map_err(io_err)? {
+                let has_log = dir_has_files(&*dirs.log).map_err(io_err)?;
+                let has_snaps = match &dirs.snapshots {
+                    Some(dir) => !FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?
+                        .held()
+                        .is_empty(),
+                    None => false,
+                };
+                if has_log || has_snaps {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {partition} holds data without a superblock; cannot start \
+                         without a formation list"
+                    )));
+                }
+                let (tx, rx) = make_empty_slot(cfg.request_queue);
+                let spawn = make_spawn_fn(hooks(partition), clone_hooks);
+                any_empty = true;
+                slot_inits.push(SlotInit::Empty {
+                    tx,
+                    rx,
+                    retired: None,
+                    spawn,
+                });
+                continue;
+            }
+        }
         // The store is handed directories that count its disk work, from
         // here on. The store itself runs on the unpinned disk thread, while
         // the readers of the log and the standby run on other threads, so
         // they stay off the partition's pinned processor.
         let tally = Arc::new(AtomicDiskStats::default());
-        let (store, boot, snapshots, has_batches, initial_batches) = match boot_partition_store(
+        let active_boot = match boot_partition_store(
             partition,
             &group,
             &dirs,
@@ -6033,29 +8114,57 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             group.new_group,
             &tally,
         )? {
-            BootedStore::Active(active) => (
-                active.store,
-                active.boot,
-                active.snapshots,
-                active.has_batches,
-                active.initial_batches,
-            ),
-            BootedStore::Retired(area) => {
+            BootedStore::Active(active) => *active,
+            BootedStore::Retired { area, forgotten } => {
                 // Retired superblock: do not start a replica or spawn threads.
                 // Retain the record so lower-epoch peer messages still get the
-                // stateless `Epoch` notice until `forget_replica` removes it.
+                // stateless `Epoch` notice until forgotten or rejoined.
+                published_node.set_slot(
+                    partition,
+                    PartitionSlotState::Retired {
+                        stint: area.stint,
+                        record: area.record.clone(),
+                        durable_epoch: area.record.epoch,
+                        forgotten,
+                    },
+                );
                 let (tx, rx) = make_empty_slot(cfg.request_queue);
                 let spawn = make_spawn_fn(hooks(partition), clone_hooks);
                 any_empty = true;
                 slot_inits.push(SlotInit::Empty {
                     tx,
                     rx,
-                    retired: Some(area),
+                    retired: Some((area, forgotten)),
                     spawn,
                 });
                 continue;
             }
         };
+        let ActiveBoot {
+            store,
+            boot,
+            snapshots,
+            has_batches,
+            initial_batches,
+            durable_epoch,
+            learner_move,
+            boot_area,
+        } = active_boot;
+        if discover_only && boot_area.is_none() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} superblock carries no group area; cannot discover \
+                 membership without a formation list"
+            )));
+        }
+        if let Some(area) = &boot_area {
+            address_book.seed_from_record(partition, &area.record);
+            if let Some(me_entry) = area.record.members.iter().find(|m| m.node == group.me) {
+                if let Some(peer) = me_entry.address(AddressUse::Peer) {
+                    address_book.seed_self_peer_if_unset(peer);
+                }
+                published_node.seed_own_addresses(&me_entry.addresses);
+            }
+        }
         let rc = group.replica_config(partition, seed(group.me, partition));
         let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
@@ -6084,12 +8193,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             let open_for_part = open.clone();
             let tally_for_part = tally.clone();
             let links_for_part = links.clone();
+            let address_book_for_part = address_book.clone();
+            let published_for_part = published_node.clone();
             let request_queue = cfg.request_queue;
             let inbox_cap = group.inbox;
             let inbox_bytes = group.inbox_bytes;
             let profile = cfg.profile;
             let huge_pages = cfg.huge_pages;
-            let handle = lease
+            let handle = lock(&lease)
                 .spawn(&format!("zr-part-{partition}"), Some(core), move || {
                     if profile == Profile::Latency {
                         zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
@@ -6108,6 +8219,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         let inbox =
                             Arc::new(GroupInbox::new(inbox_cap, inbox_bytes, tally_for_part));
                         let touch_note = touch_local(before, huge_pages);
+                        published_for_part.set_slot(
+                            partition,
+                            PartitionSlotState::Active(Box::new(active_members_snapshot(
+                                &replica,
+                                durable_epoch,
+                                learner_move,
+                            ))),
+                        );
                         Ok((
                             replica,
                             out,
@@ -6186,6 +8305,13 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         send_batch: Vec::new(),
                         cluster_id,
                         retired_out: None,
+                        address_book: address_book_for_part,
+                        published_node: published_for_part,
+                        durable_epoch,
+                        pending_disk_areas: VecDeque::new(),
+                        learner_move,
+                        last_pub_sig: None,
+                        last_pub_tick: started,
                     };
                     part.run();
                 })
@@ -6230,6 +8356,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             let member = Member::new(engine_cfg, point.clone(), open.clone());
             let (tx, rx) = mpsc::channel(cfg.request_queue);
             let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
+            published_node.set_slot(
+                partition,
+                PartitionSlotState::Active(Box::new(active_members_snapshot(
+                    &replica,
+                    durable_epoch,
+                    learner_move,
+                ))),
+            );
             (
                 tx,
                 inbox,
@@ -6244,6 +8378,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     hooks: hooks(partition),
                     open: open.clone(),
                     rx,
+                    durable_epoch,
+                    learner_move,
                 })),
             )
         };
@@ -6438,7 +8574,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 spawn,
             } => {
                 let part = make_slot(tx, true);
-                slot_controls.push(SlotControl::never_started(rx, spawn, retired));
+                let retired_area = retired.map(|(area, _)| area);
+                slot_controls.push(SlotControl::never_started(rx, spawn, retired_area));
                 parts.push(part);
             }
         }
@@ -6566,10 +8703,17 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         has_sinks,
         replicate_blobs,
         slots: slot_controls,
+        address_book: address_book.clone(),
+        published_node: published_node.clone(),
+        links: Arc::downgrade(&links),
+        lease: lease.clone(),
+        spawned_partitions: Mutex::new(Vec::new()),
+        spawned_workers: Mutex::new(Vec::new()),
     });
     if let Some(first) = parts.first() {
-        let _ = first.group_control.set(group_control);
+        let _ = first.group_control.set(group_control.clone());
     }
+    let left_running = lock(&lease).left();
     let shared = Arc::new(Shared {
         app,
         clock,
@@ -6596,19 +8740,24 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         view_pin_warning,
         follower_threads,
         followers_by: OnceLock::new(),
-        left_running: lease.left(),
+        left_running,
         peers_refused: Mutex::new(Vec::new()),
         peer_drops: PeerDrops::default(),
         release_hold: Arc::default(),
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
+    let admin_queue = Arc::new(AdminQueue::new());
+    let admin_handle = AdminHandle::new(published_node.clone(), admin_queue.clone());
     let mut runtime = Runtime {
         shared: shared.clone(),
         partitions: Vec::new(),
         workers: Vec::new(),
         links: Some(links.clone()),
         lease,
+        admin_queue: Some(admin_queue.clone()),
+        admin_handle: Some(admin_handle),
+        admin_thread: None,
         down: false,
     };
     let thread = RuntimeError::Thread;
@@ -6626,11 +8775,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     for (at, (parts, inbox)) in groups.into_iter().zip(&follower_inboxes).enumerate() {
         let shared = shared.clone();
         let inbox_for_thread = inbox.clone();
-        let handle = match runtime
-            .lease
-            .spawn(&format!("zr-follow-{at}"), None, move || {
-                follow::run_with_inbox(shared, parts, inbox_for_thread)
-            }) {
+        let handle = match lock(&runtime.lease).spawn(&format!("zr-follow-{at}"), None, move || {
+            follow::run_with_inbox(shared, parts, inbox_for_thread)
+        }) {
             Ok(handle) => handle,
             Err(err) => {
                 for inbox in &follower_inboxes {
@@ -6646,8 +8793,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let partition = id as usize;
         let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
         // Disk thread owns the store.
-        let handle = runtime
-            .lease
+        let handle = lock(&runtime.lease)
             .spawn(&format!("zr-disk-{id}"), None, move || {
                 disk_run(shared2, inbox2, id, store, disk2)
             })
@@ -6707,21 +8853,32 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     send_batch: Vec::new(),
                     cluster_id: group.cluster_id,
                     retired_out: None,
+                    address_book: address_book.clone(),
+                    published_node: published_node.clone(),
+                    durable_epoch: u.durable_epoch,
+                    pending_disk_areas: VecDeque::new(),
+                    learner_move: u.learner_move,
+                    last_pub_sig: None,
+                    last_pub_tick: u.started,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
-                let handle = runtime
-                    .lease
+                let handle = lock(&runtime.lease)
                     .spawn(&format!("zr-part-{id}"), core, move || part.run())
                     .map_err(|e| RuntimeError::starting(id, e))?;
                 runtime.partitions.push(handle);
             }
         }
     }
-    load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
+    load::spawn(
+        &lock(&runtime.lease),
+        &shared,
+        loader_parts,
+        &mut runtime.workers,
+    )
+    .map_err(thread)?;
     for (index, store) in blob_stores.into_iter().enumerate() {
         let shared = shared.clone();
-        let handle = runtime
-            .lease
+        let handle = lock(&runtime.lease)
             .spawn(&format!("zr-blobs-{index}"), None, move || {
                 blob::run(shared, index, store)
             })
@@ -6731,14 +8888,30 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     if let Some((copier_store, copier, initial_sync)) = copier_state {
         let shared = shared.clone();
         let links = links.clone();
-        let handle = runtime
-            .lease
+        let handle = lock(&runtime.lease)
             .spawn(blob::COPIER_THREAD, None, move || {
                 blob::run_copier(shared, copier_store, copier, links, initial_sync)
             })
             .map_err(thread)?;
         runtime.workers.push(handle);
     }
+    {
+        let shared_weak = Arc::downgrade(&shared);
+        let control_for_admin = group_control;
+        let queue_for_admin = admin_queue;
+        let admin_handle_thread = lock(&runtime.lease)
+            .spawn("zr-rt-admin", None, move || {
+                run_worker(queue_for_admin, move |cmd| {
+                    let Some(shared) = shared_weak.upgrade() else {
+                        return Err(MembershipError::ShuttingDown);
+                    };
+                    control_for_admin.execute(&shared, cmd)
+                });
+            })
+            .map_err(thread)?;
+        runtime.admin_thread = Some(admin_handle_thread);
+    }
+    address_book.sync_links(&*links);
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
@@ -7695,5 +9868,127 @@ mod tests {
 
         queue.stop();
         handle.join().unwrap();
+    }
+
+    #[derive(Default)]
+    struct SpyLinks {
+        calls: Mutex<Vec<(u16, Option<String>)>>,
+    }
+
+    impl PeerLinks for SpyLinks {
+        fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            Ok(())
+        }
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+        fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
+            true
+        }
+        fn peer(&self, node: u16, address: Option<&str>) {
+            lock(&self.calls).push((node, address.map(str::to_string)));
+        }
+        fn stop(&self) {}
+    }
+
+    #[test]
+    fn address_book_tracks_partitions_epochs_proposals_and_retirement() {
+        let links = SpyLinks::default();
+        let book = AddressBook::new(0, 2, Some("127.0.0.1:7000".to_string()));
+        let mk = |node: u16, stint: u64, addr: &str| {
+            ClusterMember::new(
+                node,
+                stint,
+                vec![MemberAddress::new(AddressUse::Peer, addr).unwrap()],
+            )
+            .unwrap()
+        };
+        let rec0 = GroupRecord::formation(
+            Members::from_vec(vec![
+                mk(0, 0, "127.0.0.1:7000"),
+                mk(1, 0, "127.0.0.1:7001"),
+                mk(2, 0, "127.0.0.1:7002"),
+            ])
+            .unwrap(),
+        );
+        book.seed_from_record(0, &rec0);
+        book.seed_from_record(1, &rec0);
+        book.sync_links(&links);
+        let first_calls = std::mem::take(&mut *lock(&links.calls));
+        assert!(first_calls.contains(&(0, Some("127.0.0.1:7000".to_string()))));
+        assert!(first_calls.contains(&(1, Some("127.0.0.1:7001".to_string()))));
+        assert!(first_calls.contains(&(2, Some("127.0.0.1:7002".to_string()))));
+
+        // Proposal adds learner 3 and moves peer 2 to a newer address at epoch 1.
+        let proposed = Members::from_vec(vec![
+            mk(0, 0, "127.0.0.1:7000"),
+            mk(1, 0, "127.0.0.1:7001"),
+            mk(2, 0, "127.0.0.1:7022"),
+            mk(3, 9, "127.0.0.1:7003"),
+        ])
+        .unwrap();
+        book.update_proposed(0, 0, Some(&proposed), &links);
+        let prop_calls = std::mem::take(&mut *lock(&links.calls));
+        assert!(prop_calls.contains(&(2, Some("127.0.0.1:7022".to_string()))));
+        assert!(prop_calls.contains(&(3, Some("127.0.0.1:7003".to_string()))));
+
+        // Clearing proposal drops learner 3 and reverts peer 2 back to epoch-0 address.
+        book.update_proposed(0, 0, None, &links);
+        let clear_calls = std::mem::take(&mut *lock(&links.calls));
+        assert!(clear_calls.contains(&(3, None)));
+        assert!(clear_calls.contains(&(2, Some("127.0.0.1:7002".to_string()))));
+
+        // Retiring partition 0 keeps peers 1 and 2 because partition 1 still needs them.
+        book.clear_partition(0, &links);
+        assert!(lock(&links.calls).is_empty());
+
+        // Retiring partition 1 drops peers 1 and 2, while preserving configured self address.
+        book.clear_partition(1, &links);
+        let retire_calls = std::mem::take(&mut *lock(&links.calls));
+        assert!(retire_calls.contains(&(1, None)));
+        assert!(retire_calls.contains(&(2, None)));
+        assert!(!retire_calls.iter().any(|(n, _)| *n == 0));
+    }
+
+    #[test]
+    fn address_book_never_clears_unmanaged_fixed_formation_links() {
+        let links = SpyLinks::default();
+        let book = AddressBook::new(0, 1, None);
+        let rec0 = GroupRecord::formation(Members::formation(3).unwrap());
+        book.update_members(0, &rec0, &links);
+        book.clear_partition(0, &links);
+        assert!(lock(&links.calls).is_empty());
+    }
+
+    #[test]
+    fn learner_move_roundtrips_detects_corruption_and_removes() {
+        let disk = SimDisk::new(7, SimClock::new(0));
+        let meta = disk.dir("meta");
+        assert!(read_learner_move(&*meta).unwrap().is_none());
+
+        let info = LearnerMoveInfo {
+            move_for: LearnerMove {
+                replace: Some((2, 42)),
+            },
+            joined_at_ms: 1_700_000_000_123,
+        };
+        write_learner_move(&*meta, 99, info).unwrap();
+        assert_eq!(read_learner_move(&*meta).unwrap(), Some((99, info)));
+
+        // Corrupt one byte and ensure checksum check fails closed.
+        let mut raw = vec![0u8; LEARNER_MOVE_LEN];
+        meta.open(LEARNER_MOVE_FILE)
+            .unwrap()
+            .read_at(0, &mut raw)
+            .unwrap();
+        raw[10] ^= 0x55;
+        let mut f = meta.open(LEARNER_MOVE_FILE).unwrap();
+        f.write_at(0, &raw).unwrap();
+        f.sync().unwrap();
+        drop(f);
+        assert!(read_learner_move(&*meta).is_err());
+
+        remove_learner_move(&*meta).unwrap();
+        assert!(read_learner_move(&*meta).unwrap().is_none());
     }
 }

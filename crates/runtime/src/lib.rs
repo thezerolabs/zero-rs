@@ -152,6 +152,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod admin;
 pub mod archive;
 mod blob;
 mod catchup;
@@ -185,6 +186,12 @@ mod trip;
 pub mod view_tools;
 mod watch;
 
+pub use admin::{
+    ActiveMembers, AdminCommand, AdminCommandStatus, AdminHandle, AdminNodeSnapshot, AdminOutcome,
+    AdminQueueError, ExpectedChange, ForgetResult, JoinResult, KEPT_ADMIN_OUTCOMES, LearnerMove,
+    LearnerMoveInfo, MAX_ADMIN_QUEUE, MembershipError, NewGroupResult, NodePartitionRole,
+    PartitionMembers, PartitionSlotState,
+};
 pub use archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
     ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, DEFAULT_ARCHIVE_CHUNK_BYTES,
@@ -234,7 +241,12 @@ pub use transfer::{
     TransferDriverError, TransferStreamOffer,
 };
 pub use zr_base::{Histogram, Latency, SmallBytes};
-pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
+pub use zr_cluster::{
+    AddressUse, AreaMark, ChangeAccepted, ChangeError, Config as ReplicaConfig,
+    DEFAULT_CHANGE_HOLD, GroupArea, GroupRecord, HealingMark, JoinError, MAX_CHANGE_HOLD, Member,
+    MemberAddress, MemberChange, MemberRole, Members, MembersInfo, NO_NODE, NotConverging,
+    OpenEntryInfo, PendingChangeInfo, QueryMode, Role, quorum,
+};
 pub use zr_core::{SinkEvent, SinkMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
 /// The lock that [`Storage::lock`] returns, held while a runtime runs, so

@@ -32,6 +32,7 @@ use zr_state::merge::{
 use zr_state::reader::{cleanup_export_dir, default_export_bytes};
 use zr_state::{DiskStore, DiskStoreConfig, ViewPool, ViewPoolStats};
 
+use crate::admin::{AdminHandle, AdminQueue};
 use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
 use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgePort, Notify, Origin};
@@ -358,7 +359,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut storage = storage?;
         // Before anything of the storage is read: no other runtime has it,
         // nor any thread one left running at its shutdown.
-        let lease = Lease::new(storage.lock()?);
+        let lease = Arc::new(Mutex::new(Lease::new(storage.lock()?)));
         // A replica places keys with its group's seed, which its storage
         // must keep; a runtime on its own, with the seed its storage keeps.
         // Both check and record the partition rule beside the partition count.
@@ -448,8 +449,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 lease,
                 notes: &mut notes,
             })?;
-            let watch = crate::watch::spawn(&runtime.lease, &runtime.shared)
-                .map_err(RuntimeError::Thread)?;
+            let watch = crate::watch::spawn(
+                &runtime
+                    .lease
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                &runtime.shared,
+            )
+            .map_err(RuntimeError::Thread)?;
             runtime.workers.push(watch);
             note_refused(&runtime, &notes);
             note_refused(&runtime, &settle_memory(&runtime.shared.cfg));
@@ -577,6 +584,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let huge_pages = cfg.huge_pages;
                 let mut moved_storage = storage;
                 let handle = lease
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .spawn(&format!("zr-part-{partition}"), Some(core), move || {
                         // Install ring-worker affinity and doorbell before the
                         // log opens, in case opening creates a ring on this
@@ -1011,7 +1020,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             view_pin_warning,
             follower_threads: threads.min(cfg.partitions as usize),
             followers_by: OnceLock::new(),
-            left_running: lease.left(),
+            left_running: lease
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .left(),
             peers_refused: Mutex::new(Vec::new()),
             peer_drops: PeerDrops::default(),
             release_hold: Arc::default(),
@@ -1030,6 +1042,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             workers: Vec::new(),
             links: None,
             lease,
+            admin_queue: None,
+            admin_handle: None,
+            admin_thread: None,
             down: false,
         };
         note_refused(&runtime, &notes);
@@ -1070,6 +1085,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let after = shared.clone();
                 let handle = runtime
                     .lease
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .spawn(&format!("zr-part-{partition}"), core, move || {
                         part.run();
                         // The log is dropped with the partition: no write of it
@@ -1095,6 +1112,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let shared = shared.clone();
             let handle = runtime
                 .lease
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .spawn(&format!("zr-follow-{at}"), None, move || {
                     follow::run(shared, group)
                 })
@@ -1104,18 +1123,36 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // The loaders of an application with tables: each serves the
         // partitions whose number leaves its own when divided by how many
         // there are.
-        load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
+        load::spawn(
+            &runtime
+                .lease
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &shared,
+            loader_parts,
+            &mut runtime.workers,
+        )
+        .map_err(thread)?;
         for (index, blobs) in blob_stores.into_iter().enumerate() {
             let shared = shared.clone();
             let handle = runtime
                 .lease
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .spawn(&format!("zr-blobs-{index}"), None, move || {
                     blob::run(shared, index, blobs)
                 })
                 .map_err(thread)?;
             runtime.workers.push(handle);
         }
-        let watch = crate::watch::spawn(&runtime.lease, &shared).map_err(thread)?;
+        let watch = crate::watch::spawn(
+            &runtime
+                .lease
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &shared,
+        )
+        .map_err(thread)?;
         runtime.workers.push(watch);
         // Last, so that every thread's stack is there to be touched.
         note_refused(&runtime, &settle_memory(&shared.cfg));
@@ -1578,7 +1615,13 @@ pub struct Runtime<A: App> {
     pub(crate) links: Option<Arc<dyn PeerLinks>>,
     /// What the runtime's threads are started with: the storage's lock,
     /// held by the runtime until it has stopped.
-    pub(crate) lease: Lease,
+    pub(crate) lease: Arc<Mutex<Lease>>,
+    /// Bounded administration command queue for a replication group runtime.
+    pub(crate) admin_queue: Option<Arc<AdminQueue>>,
+    /// Non-blocking administration handle for HTTP edge threads.
+    pub(crate) admin_handle: Option<AdminHandle>,
+    /// Dedicated `zr-rt-admin` thread executing queued membership commands.
+    pub(crate) admin_thread: Option<Thread>,
     pub(crate) down: bool,
 }
 
@@ -1603,6 +1646,12 @@ impl<A: App> Runtime<A> {
         Handle {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Non-blocking administration handle for a replication group runtime, or
+    /// `None` on a single-node runtime.
+    pub fn admin(&self) -> Option<AdminHandle> {
+        self.admin_handle.clone()
     }
 
     /// Opens a port for a thread that owns connections. `notify` wakes that
@@ -2080,6 +2129,9 @@ impl<A: App> Runtime<A> {
         // still making progress is not left. What they had not read yet they
         // read at the next start.
         let _ = self.shared.followers_by.set(by(Duration::ZERO));
+        if let Some(queue) = &self.admin_queue {
+            queue.stop();
+        }
         self.shared.shutdown.store(true, Ordering::SeqCst);
         // The readers' views are told the store closed, and their versions
         // let go, whoever still holds a handle.
@@ -2092,10 +2144,24 @@ impl<A: App> Runtime<A> {
         for part in &self.shared.parts {
             part.wake();
         }
+        let mut left = Vec::new();
+        if let Some(admin) = self.admin_thread.take() {
+            admin.thread().unpark();
+            left.extend(join_by(admin, partitions_by));
+        }
+        if let Some(ctrl) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        {
+            let (extra_parts, extra_workers) = ctrl.take_spawned();
+            self.partitions.extend(extra_parts);
+            self.workers.extend(extra_workers);
+        }
         for handle in &self.partitions {
             handle.thread().unpark();
         }
-        let mut left = Vec::new();
         for handle in self.partitions.drain(..) {
             left.extend(join_by(handle, partitions_by));
         }
@@ -2105,6 +2171,16 @@ impl<A: App> Runtime<A> {
             part.clear_resident_port();
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);
+        if let Some(ctrl) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        {
+            let (extra_parts, extra_workers) = ctrl.take_spawned();
+            self.workers.extend(extra_parts);
+            self.workers.extend(extra_workers);
+        }
         for handle in &self.workers {
             handle.thread().unpark();
         }
@@ -2124,7 +2200,10 @@ impl<A: App> Runtime<A> {
             links.stop();
         }
         // The threads left keep the storage; the runtime lets it go.
-        self.lease.let_go();
+        self.lease
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .let_go();
     }
 }
 
