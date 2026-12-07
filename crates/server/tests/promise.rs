@@ -599,7 +599,6 @@ fn warm_leader(nodes: &[Runtime<Ledger>]) -> usize {
 fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_and_the_default_reaches_only_a_capable_client()
  {
     let gate = SyncGate::new();
-    let _resume = ResumeOnDrop(gate.clone());
     let net = Net::new(3);
     let disks: Vec<SimDisk> = (0..3)
         .map(|i| {
@@ -616,7 +615,11 @@ fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_a
             let mut gcfg = GroupConfig::new(41, me, 3, GROUP_SEED);
             gcfg.new_group = true;
             gcfg.tune = fast_tuning;
-            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+            gcfg.memory_acks = MemoryAcks::On {
+                quorum: MemoryQuorum::Majority,
+                max_unsynced_bytes: 8 << 20,
+                max_unsynced_age: 5_000 * MS,
+            };
             gcfg.default_promise = Promise::Replicated;
             Runtime::builder(Ledger)
                 .partitions(1)
@@ -632,6 +635,7 @@ fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_a
                 .expect("start memory-acks replica")
         })
         .collect();
+    let _resume = ResumeOnDrop(gate.clone());
 
     // Warm up exposure on every member while disk syncs are open so no
     // superblock write is pending when we pause disk syncs below.

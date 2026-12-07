@@ -2780,3 +2780,31 @@ fn want_memory_promotes_in_flight_durable_batch_to_memory_commit() {
         .want_memory(durable_lsn, &mut again);
     assert!(again.is_empty());
 }
+
+#[test]
+fn set_now_prevents_stale_clock_from_age_capping_fresh_batch_under_all() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
+    });
+    let p = net.settle(500);
+    let base = net.prime_exposure();
+
+    // Advance monotonic time by 50 ms (> DEFAULT_MAX_UNSYNCED_AGE = 10 ms)
+    // without running a tick on the primary, then refresh the primary clock
+    // with set_now before submitting a fresh Replicated batch.
+    net.now += 50 * MS;
+    net.hold_all_disks(true);
+    let now = net.now;
+    net.nodes.get_mut(&p).expect("p").replica.set_now(now);
+    let lsn = net
+        .submit_with_promise(p, b"after-idle", Promise::Replicated)
+        .expect("submit after idle");
+    net.exchange_net();
+
+    assert_eq!(
+        net.r(p).commit_mem(),
+        lsn,
+        "fresh batch submitted after idle gap must not be age-capped on the primary"
+    );
+    assert_eq!(net.r(p).commit(), base);
+}

@@ -5164,6 +5164,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Brings the member in line with the replica after a call into it,
     /// then carries out what the replica asked for, in order.
     fn after(&mut self) {
+        self.replica.set_now(self.now());
         let mut publish_force = self.out.iter().any(|o| matches!(o, Output::HandOut { .. }));
         self.member
             .after(&mut self.replica, &mut self.out, &mut |_, _| {});

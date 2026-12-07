@@ -2335,6 +2335,16 @@ impl Replica {
 
     // ----- Calls -----
 
+    /// Advances the replica's monotonic clock without running timers.
+    ///
+    /// Drivers that submit batches between ticks should refresh the clock with
+    /// the current monotonic time before [`Replica::submit`] or
+    /// [`Replica::submit_with_promise`] so newly queued batches record their
+    /// actual submission time against `max_unsynced_age`.
+    pub fn set_now(&mut self, now: Nanos) {
+        self.last_now = self.last_now.max(now);
+    }
+
     /// Lets time pass: heartbeats, timeouts, requests sent again, and
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {

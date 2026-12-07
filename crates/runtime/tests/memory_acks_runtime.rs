@@ -42,6 +42,17 @@ fn fast_tuning(c: &mut ReplicaConfig) {
     c.release_step = 4;
 }
 
+/// Memory-ack configuration for paused-disk integration tests that hold syncs
+/// paused across multi-millisecond assertions without hitting the 10 ms default
+/// unsynced-age cap.
+fn paused_disk_memory_acks(quorum: MemoryQuorum) -> MemoryAcks {
+    MemoryAcks::On {
+        quorum,
+        max_unsynced_bytes: 8 << 20,
+        max_unsynced_age: 5_000 * MS,
+    }
+}
+
 struct StepWallClock {
     started: Instant,
     wall_ns: AtomicU64,
@@ -574,7 +585,6 @@ fn group_config_refuses_invalid_memory_acks_and_default_promise_combinations() {
 
 fn run_quorum_integration(quorum: MemoryQuorum, expected_q: u8, cluster_id: u64) {
     let gate = SyncGate::new();
-    let _resume = ResumeOnDrop(gate.clone());
     let net = Net::new(3);
     let disks: Vec<SimDisk> = (0..3)
         .map(|i| new_disk(200 + cluster_id * 10 + i))
@@ -584,7 +594,7 @@ fn run_quorum_integration(quorum: MemoryQuorum, expected_q: u8, cluster_id: u64)
             let mut gcfg = GroupConfig::new(cluster_id, me, 3, GROUP_SEED);
             gcfg.new_group = true;
             gcfg.tune = fast_tuning;
-            gcfg.memory_acks = MemoryAcks::with_defaults(quorum);
+            gcfg.memory_acks = paused_disk_memory_acks(quorum);
             gcfg.default_promise = Promise::Durable;
             Runtime::builder(Ledger)
                 .partitions(1)
@@ -600,6 +610,7 @@ fn run_quorum_integration(quorum: MemoryQuorum, expected_q: u8, cluster_id: u64)
                 .expect("start group replica")
         })
         .collect();
+    let _resume = ResumeOnDrop(gate.clone());
 
     let (leader, bal_before) = warm_exposure(&nodes, expected_q);
     let handle = nodes[leader].handle();
@@ -765,7 +776,6 @@ fn three_node_memory_acks_majority_and_all_replicated_wait_durable_boundaries_an
 #[test]
 fn shutdown_that_gives_up_releases_no_durable_answer_held_only_in_memory() {
     let gate = SyncGate::new();
-    let _resume = ResumeOnDrop(gate.clone());
     let net = Net::new(3);
     let disks: Vec<SimDisk> = (0..3).map(|i| new_disk(300 + i)).collect();
     let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
@@ -773,7 +783,7 @@ fn shutdown_that_gives_up_releases_no_durable_answer_held_only_in_memory() {
             let mut gcfg = GroupConfig::new(53, me, 3, GROUP_SEED);
             gcfg.new_group = true;
             gcfg.tune = fast_tuning;
-            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+            gcfg.memory_acks = paused_disk_memory_acks(MemoryQuorum::Majority);
             Runtime::builder(Ledger)
                 .partitions(1)
                 .configure(|c: &mut RuntimeConfig| {
@@ -790,6 +800,7 @@ fn shutdown_that_gives_up_releases_no_durable_answer_held_only_in_memory() {
         })
         .map(Some)
         .collect();
+    let _resume = ResumeOnDrop(gate.clone());
 
     let live: Vec<&Runtime<Ledger>> = nodes.iter().map(|n| n.as_ref().unwrap()).collect();
     let leader = {
@@ -1183,7 +1194,6 @@ fn standby_snapshot_past_incarnation_boundary_is_discarded_and_rebuilt_on_live_r
 #[test]
 fn peer_protocol_version_one_disables_memory_acks_until_upgraded_to_version_two() {
     let gate = SyncGate::new();
-    let _resume = ResumeOnDrop(gate.clone());
     let net = Net::new(3);
     // Start with node 2 speaking peer protocol version 1.
     net.set_node_version(2, 1);
@@ -1194,7 +1204,7 @@ fn peer_protocol_version_one_disables_memory_acks_until_upgraded_to_version_two(
             let mut gcfg = GroupConfig::new(56, me, 3, GROUP_SEED);
             gcfg.new_group = true;
             gcfg.tune = fast_tuning;
-            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+            gcfg.memory_acks = paused_disk_memory_acks(MemoryQuorum::Majority);
             Runtime::builder(Ledger)
                 .partitions(1)
                 .configure(|c: &mut RuntimeConfig| {
@@ -1209,6 +1219,7 @@ fn peer_protocol_version_one_disables_memory_acks_until_upgraded_to_version_two(
                 .expect("start mixed-version replica")
         })
         .collect();
+    let _resume = ResumeOnDrop(gate.clone());
 
     // While node 2 speaks v1, memory acks must remain inactive and never expose.
     let (leader, pos1, _) = deposit_on_leader(&nodes, 5, Some(Promise::Replicated));
