@@ -858,6 +858,8 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
     world.damage_blob_chunks((1, 25), BlobChunkDamage::Mixed);
+    let f = world.faults();
+    let damaged = world.mark_damaged(f);
 
     let mut next_idem = 1u128;
     let mut pending_uploads: Vec<(u64, Bytes, Option<u64>)> = Vec::new();
@@ -865,7 +867,7 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
     let mut pending_cmds: Vec<(u64, BlobRef, Bytes, Option<u64>)> = Vec::new();
     let mut committed_live: Vec<(BlobRef, Bytes)> = Vec::new();
     let mut pending_loads: Vec<(u64, BlobRef, Bytes)> = Vec::new();
-    let mut partition_until: Option<Nanos> = None;
+    let mut partition_until: Option<(Nanos, usize)> = None;
 
     for step in 0..steps {
         let dt = if step.is_multiple_of(90) {
@@ -1008,32 +1010,65 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
             }
         }
 
-        // Faults: crashes, kills, stalls, partitions, and bounded disk losses.
-        if !up.is_empty() && rng.chance(1, 45) {
-            let target = up[rng.below(up.len() as u64) as usize];
+        // Faults within the f-replica fault model: keep at least f + 1 healthy,
+        // whole, caught-up replicas so absence quorums and wholeness sync can
+        // complete, and restrict full disk loss to the marked f replicas.
+        if partition_until.is_some_and(|(t, _)| world.now() >= t) {
+            partition_until = None;
+            world.heal_links();
+        }
+        let isolated = partition_until.map(|(_, v)| v);
+        let max_base = (0..n)
+            .filter_map(|i| world.replica(i).map(zr_cluster::Replica::base))
+            .max()
+            .unwrap_or(Lsn::ZERO);
+        let is_healthy_whole = |w: &ClusterWorld, i: usize| -> bool {
+            isolated != Some(i)
+                && w.blob_whole(i)
+                && w.blob_pinned_to(i) >= max_base
+                && w.replica(i).is_some_and(|r| {
+                    !matches!(
+                        r.role(),
+                        zr_cluster::Role::Recovering | zr_cluster::Role::Stopped
+                    ) && r.commit() >= max_base
+                })
+        };
+        let healthy_count = (0..n).filter(|&i| is_healthy_whole(&world, i)).count();
+        let faultable_up: Vec<usize> = up
+            .iter()
+            .copied()
+            .filter(|&i| !is_healthy_whole(&world, i) || healthy_count > f + 1)
+            .collect();
+
+        if !faultable_up.is_empty() && rng.chance(1, 45) {
+            let target = faultable_up[rng.below(faultable_up.len() as u64) as usize];
             if rng.chance(1, 2) {
                 world.crash(target);
             } else {
                 world.kill(target);
             }
             world.restart_after(target, rng.range(10 * MS, 120 * MS));
-        } else if !up.is_empty() && rng.chance(1, 60) {
-            let target = up[rng.below(up.len() as u64) as usize];
+        } else if !faultable_up.is_empty() && rng.chance(1, 60) {
+            let target = faultable_up[rng.below(faultable_up.len() as u64) as usize];
             world.stall(target, rng.range(10 * MS, 80 * MS));
-        } else if !up.is_empty() && rng.chance(1, 90) && (0..n).all(|i| world.blob_whole(i)) {
-            // Wipe at most one disk while every replica is whole (<= f).
-            let target = up[rng.below(up.len() as u64) as usize];
-            world.lose_disk(target);
-            world.restart_after(target, rng.range(20 * MS, 120 * MS));
+        } else if !damaged.is_empty() && healthy_count == n && rng.chance(1, 90) {
+            let target = damaged[rng.below(damaged.len() as u64) as usize];
+            if !world.is_down(target) {
+                world.lose_disk(target);
+                world.restart_after(target, rng.range(20 * MS, 120 * MS));
+            }
         }
 
-        if partition_until.is_some_and(|t| world.now() >= t) {
-            partition_until = None;
-            world.heal_links();
-        } else if partition_until.is_none() && rng.chance(1, 40) {
-            let victim = rng.below(n as u64) as usize;
-            world.isolate(victim, true);
-            partition_until = Some(world.now() + rng.range(20 * MS, 200 * MS));
+        if partition_until.is_none() && rng.chance(1, 40) {
+            let healthy_now = (0..n).filter(|&i| is_healthy_whole(&world, i)).count();
+            let candidates: Vec<usize> = (0..n)
+                .filter(|&i| !is_healthy_whole(&world, i) || healthy_now > f + 1)
+                .collect();
+            if !candidates.is_empty() {
+                let victim = candidates[rng.below(candidates.len() as u64) as usize];
+                world.isolate(victim, true);
+                partition_until = Some((world.now() + rng.range(20 * MS, 200 * MS), victim));
+            }
         }
     }
 
