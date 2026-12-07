@@ -104,7 +104,7 @@ impl ReturnQueue {
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         out.extend(inner.tickets.drain(..));
-        self.has_pending.store(false, Ordering::Relaxed);
+        self.has_pending.store(false, Ordering::Release);
     }
 
     /// Stops accepting tickets once the owning edge has ended, freeing any
@@ -113,7 +113,7 @@ impl ReturnQueue {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.closed = true;
         inner.tickets.clear();
-        self.has_pending.store(false, Ordering::Relaxed);
+        self.has_pending.store(false, Ordering::Release);
     }
 }
 
@@ -164,10 +164,12 @@ impl Drop for PlaceGuard {
 }
 
 /// An established TCP/TLS native connection waiting in a partition's dock
-/// together with its place guard.
+/// together with its place guard and the edge's trust-reload generation at the
+/// moment of hand-over.
 pub(crate) struct DockedConn {
     pub(crate) conn: Conn,
     pub(crate) guard: PlaceGuard,
+    pub(crate) trusted_at: u64,
 }
 
 /// Outcome of a non-blocking [`Dock::try_take`] call on a partition thread.
@@ -571,6 +573,7 @@ mod tests {
         dock.push(DockedConn {
             conn: c1,
             guard: g1,
+            trusted_at: 0,
         })
         .unwrap();
         assert!(dock.has_waiting());
@@ -607,7 +610,7 @@ mod tests {
         returns.drain(&mut got);
         assert_eq!(
             got,
-            vec![ReturnTicket {
+            [ReturnTicket {
                 source: src,
                 label: Some(Label::Zr1)
             }]
@@ -623,7 +626,12 @@ mod tests {
         let dock = Dock::new(4, wake);
         let g = dock.reserve().unwrap();
         let (c, _p) = make_conn();
-        dock.push(DockedConn { conn: c, guard: g }).unwrap();
+        dock.push(DockedConn {
+            conn: c,
+            guard: g,
+            trusted_at: 0,
+        })
+        .unwrap();
 
         let _lock = dock.inner.lock().unwrap();
         let mut taken = Vec::new();
@@ -653,7 +661,12 @@ mod tests {
             },
         );
         let (c, _p) = make_conn();
-        dock.push(DockedConn { conn: c, guard: g }).unwrap();
+        dock.push(DockedConn {
+            conn: c,
+            guard: g,
+            trusted_at: 0,
+        })
+        .unwrap();
         assert_eq!(dock.taken(), 1);
         assert!(dock.has_waiting());
 
@@ -672,7 +685,7 @@ mod tests {
         returns.drain(&mut tickets);
         assert_eq!(
             tickets,
-            vec![ReturnTicket {
+            [ReturnTicket {
                 source: src,
                 label: Some(Label::Zr1),
             }]

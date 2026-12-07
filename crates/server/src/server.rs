@@ -1638,6 +1638,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             self.token_keys_loader.take(),
         ));
         server.tokens = tokens.clone();
+        let mut resident_wakers = Vec::with_capacity(resident_polls.len());
         if let Some(docks) = &shared.docks {
             let intake_burst = self.runtime.config().intake_burst;
             for (p, res_poll) in resident_polls.into_iter().enumerate() {
@@ -1664,7 +1665,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .runtime
                     .attach_resident(partition, Box::new(resident))?;
                 server.residents.push(handle);
-                server.wakers.push(wakers[inbox_index].clone());
+                resident_wakers.push(wakers[inbox_index].clone());
             }
         }
         for (index, poll) in polls.into_iter().enumerate() {
@@ -1777,6 +1778,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             server.wakers.push(waker);
             server.threads.push(thread);
         }
+        server.wakers.extend(resident_wakers);
         if let Some((feed, revokes, published)) = feed {
             let thread = zr_io::thread::spawn("zr-revokes", None, move || {
                 revokes::feed(feed, revokes, published, shared, wakers)

@@ -151,6 +151,9 @@ impl<A: App> ServerResident<A> {
 
 impl<A: App> Resident for ServerResident<A> {
     fn take_in(&mut self, mode: PollMode) -> bool {
+        if self.done {
+            return false;
+        }
         let start = self.edge.now();
         self.exit = ExitState::Panicked;
 
@@ -205,12 +208,16 @@ impl<A: App> Resident for ServerResident<A> {
         );
         match result {
             Ok((worked, _report)) => {
+                if self.shared.stop.load(Ordering::Acquire) && self.closing_mode.is_none() {
+                    self.begin_drain_inner();
+                }
                 if self.closing_mode == Some(ResidentClose::Drain)
                     && self.edge.resident_drain_finished()
+                    && self.poll_failed.is_none()
                 {
                     self.done = true;
                     self.exit = ExitState::Clean;
-                } else {
+                } else if self.poll_failed.is_none() {
                     self.exit = ExitState::Running;
                 }
                 let elapsed = self.edge.now().saturating_sub(start);
@@ -231,16 +238,22 @@ impl<A: App> Resident for ServerResident<A> {
     }
 
     fn hand_out(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
         let start = self.edge.now();
         self.exit = ExitState::Panicked;
 
         let (worked, _report) = self.edge.resident_hand_out(HandOutBudget::default());
         self.hand_out_saturated = self.edge.has_hand_out_backlog();
 
-        if self.closing_mode == Some(ResidentClose::Drain) && self.edge.resident_drain_finished() {
+        if self.closing_mode == Some(ResidentClose::Drain)
+            && self.edge.resident_drain_finished()
+            && self.poll_failed.is_none()
+        {
             self.done = true;
             self.exit = ExitState::Clean;
-        } else {
+        } else if self.poll_failed.is_none() {
             self.exit = ExitState::Running;
         }
 
@@ -255,13 +268,20 @@ impl<A: App> Resident for ServerResident<A> {
     }
 
     fn has_pending_work(&self) -> bool {
+        if self.done {
+            return false;
+        }
         self.events_pending
             || self.dock_more
             || self.dock.has_waiting()
+            || (self.shared.stop.load(Ordering::Acquire) && self.closing_mode.is_none())
             || self.edge.has_resident_pending_work(self.edge.now())
     }
 
     fn sleep(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
         self.exit = ExitState::Panicked;
         if self.has_pending_work() {
             self.exit = ExitState::Running;
@@ -283,6 +303,9 @@ impl<A: App> Resident for ServerResident<A> {
     }
 
     fn wait(&mut self, timeout: Duration) {
+        if self.done {
+            return;
+        }
         self.exit = ExitState::Panicked;
         match self.edge.poll_wait(&mut self.events, timeout) {
             Ok(()) => {
@@ -301,9 +324,15 @@ impl<A: App> Resident for ServerResident<A> {
     }
 
     fn awake(&mut self) {
+        if self.done || self.poll_failed.is_some() {
+            self.edge.resident_port_awake();
+            return;
+        }
         self.exit = ExitState::Panicked;
         self.edge.resident_port_awake();
-        self.exit = ExitState::Running;
+        if !self.done && self.poll_failed.is_none() {
+            self.exit = ExitState::Running;
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -330,15 +359,19 @@ impl<A: App> Resident for ServerResident<A> {
                 self.edge.begin_resident_drain();
                 if self.edge.resident_drain_finished() {
                     self.done = true;
-                    self.exit = ExitState::Clean;
-                } else {
+                    if self.poll_failed.is_none() {
+                        self.exit = ExitState::Clean;
+                    }
+                } else if self.poll_failed.is_none() {
                     self.exit = ExitState::Running;
                 }
             }
             ResidentClose::Immediate => {
                 self.edge.shutdown_now();
                 self.done = true;
-                self.exit = ExitState::Clean;
+                if self.poll_failed.is_none() {
+                    self.exit = ExitState::Clean;
+                }
             }
         }
     }
@@ -443,7 +476,7 @@ mod tests {
 
         let poll = Poll::new().unwrap();
         let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
-        let all_wakers: Arc<[Arc<Waker>]> = vec![waker.clone()].into();
+        let all_wakers: Arc<[Arc<Waker>]> = Arc::from([waker.clone()]);
 
         let mut config = ServerConfig::default();
         config.edges = 1;
@@ -459,12 +492,12 @@ mod tests {
             h2,
             budget,
             share,
-            health: vec![Mutex::new(EdgeHealth::default())].into(),
+            health: Arc::from([Mutex::new(EdgeHealth::default())]),
             policies: Vec::new(),
             certificates: Arc::new(Certificates::new(None, None, None, None, None)),
             recheck: Vec::new().into(),
             admin_cert_policy: None,
-            inboxes: vec![
+            inboxes: [
                 CachePadded::new(Inbox::default()),
                 CachePadded::new(Inbox::default()),
             ]
@@ -473,15 +506,15 @@ mod tests {
             partitions: handle.partitions(),
             routing_hash: handle.routing_hash(),
             partition_rule: handle.partition_rule(),
-            docks: Some(vec![dock.clone()].into()),
-            resident_stats: vec![CachePadded::new(ResidentBlock::default())].into(),
-            resident_health: vec![Mutex::new(None)].into(),
-            edge_lent: vec![std::sync::atomic::AtomicUsize::new(0)].into(),
+            docks: Some(Arc::from([dock.clone()])),
+            resident_stats: Arc::from([CachePadded::new(ResidentBlock::default())]),
+            resident_health: Arc::from([Mutex::new(None)]),
+            edge_lent: Arc::from([std::sync::atomic::AtomicUsize::new(0)]),
             faults: Faults::default(),
             config,
             tls: Vec::new().into(),
             routers: Vec::new().into(),
-            edge_stats: vec![CachePadded::new(EdgeBlock::default())].into(),
+            edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
         });
@@ -522,7 +555,12 @@ mod tests {
                 label: Some(Label::Zr1),
             },
         );
-        dock.push(DockedConn { conn, guard }).unwrap();
+        dock.push(DockedConn {
+            conn,
+            guard,
+            trusted_at: 0,
+        })
+        .unwrap();
         dock.poison_for_test();
 
         // Simulate a resident panic: exit is Panicked when Drop runs.
@@ -537,10 +575,103 @@ mod tests {
         returns.drain(&mut tickets);
         assert_eq!(
             tickets,
-            vec![ReturnTicket {
+            [ReturnTicket {
                 source: src,
                 label: Some(Label::Zr1),
             }]
+        );
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn fatal_poll_failure_is_not_overwritten_by_subsequent_callbacks() {
+        let runtime = Runtime::builder(Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let port = runtime.lend_resident_port(0).unwrap();
+        let wake = runtime.partition_wake(0).unwrap();
+        let dock = Dock::new(4, wake);
+
+        let poll = Poll::new().unwrap();
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+        let all_wakers: Arc<[Arc<Waker>]> = Arc::from([waker.clone()]);
+
+        let mut config = ServerConfig::default();
+        config.edges = 1;
+        config.attach_to_partitions = true;
+        config.max_attached = 4;
+        let h1 = config.h1.clone();
+        let h2 = config.h2.clone();
+        let budget = Budget::new(config.memory_budget);
+        let share = config.share();
+        let handle = runtime.handle();
+        let shared = Arc::new(Shared {
+            h1,
+            h2,
+            budget,
+            share,
+            health: Arc::from([Mutex::new(EdgeHealth::default())]),
+            policies: Vec::new(),
+            certificates: Arc::new(Certificates::new(None, None, None, None, None)),
+            recheck: Vec::new().into(),
+            admin_cert_policy: None,
+            inboxes: [
+                CachePadded::new(Inbox::default()),
+                CachePadded::new(Inbox::default()),
+            ]
+            .into(),
+            changes: Mutex::new(0),
+            partitions: handle.partitions(),
+            routing_hash: handle.routing_hash(),
+            partition_rule: handle.partition_rule(),
+            docks: Some(Arc::from([dock.clone()])),
+            resident_stats: Arc::from([CachePadded::new(ResidentBlock::default())]),
+            resident_health: Arc::from([Mutex::new(None)]),
+            edge_lent: Arc::from([std::sync::atomic::AtomicUsize::new(0)]),
+            faults: Faults::default(),
+            config,
+            tls: Vec::new().into(),
+            routers: Vec::new().into(),
+            edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
+            stop: AtomicBool::new(false),
+            clock: SystemClock::new(),
+        });
+
+        let mut resident = ServerResident::new(
+            0,
+            1,
+            poll,
+            waker,
+            all_wakers,
+            port,
+            Checks::new(),
+            dock,
+            shared.clone(),
+            runtime.config().intake_burst,
+        );
+
+        // Simulate wait() recording a fatal poller error.
+        resident.exit = ExitState::Panicked;
+        resident.poll_failed = Some("the resident's poll failed: injected".to_string());
+        resident.done = true;
+
+        // Follow-up lifecycle callbacks must short-circuit without clearing Panicked.
+        resident.awake();
+        assert!(!resident.take_in(PollMode::Poll));
+        assert!(!resident.hand_out());
+        assert!(!resident.sleep());
+        resident.wait(Duration::from_millis(1));
+        assert!(!resident.has_pending_work());
+        assert!(resident.is_done());
+        assert_eq!(resident.exit, ExitState::Panicked);
+
+        drop(resident);
+        assert!(shared.resident_stats[0].load(0).dead);
+        assert_eq!(
+            shared.resident_health[0].lock().unwrap().as_deref(),
+            Some("the resident's poll failed: injected")
         );
         runtime.shutdown();
     }

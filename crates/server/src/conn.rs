@@ -554,7 +554,8 @@ impl Conn {
     /// that arrived while the socket was between pollers, so both `readable`
     /// and `writable` are reset to `true`. Clearing `queued` and `filed`
     /// guarantees the resident's ready queue and timer set accept the
-    /// connection afresh.
+    /// connection afresh. `link.info().id` is unused post-adoption; all
+    /// gateway and runtime routing keys off `self.state.id()`.
     pub(crate) fn reset_for_adoption(&mut self, new_id: u64) {
         self.state.set_id(new_id);
         self.queued = false;

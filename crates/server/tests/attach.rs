@@ -18,14 +18,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{
-    Check, CheckCtx, Checks, Protocol, Server, ServerConfig, Slot, TlsSettings, Verdict,
+    Check, CheckCtx, Checks, ClientAuth, EdgeFailure, Protocol, Server, ServerConfig, Slot,
+    TlsSettings, Verdict,
 };
 use zr_core::{BlobRef, PartitionId, Refusal, RefusalCode, Timestamp};
 use zr_gateway::{Changed, Ends, Message, Outbound, Reply};
 use zr_runtime::{Handle, Runtime};
 use zr_testkit::Ledger;
-use zr_transport::pki_types::ServerName;
-use zr_transport::rustls::{ClientConnection, StreamOwned};
+use zr_transport::pki_types::pem::PemObject;
+use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use zr_transport::rustls::{self, ClientConnection, StreamOwned};
 use zr_wire::ClientEvent;
 use zr_wire::frame::{
     self, Attached, ClientHello, Direction, FrameDecoder, FrameLimits, OutboundBatch, ServerHello,
@@ -94,6 +96,35 @@ impl WireConn<StreamOwned<ClientConnection, TcpStream>> {
         tcp.set_write_timeout(Some(DEADLINE)).unwrap();
         let mut tls = StreamOwned::new(conn, tcp);
         // Complete the TLS 1.3 handshake before handing over to native wire framing.
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock).unwrap();
+        }
+        WireConn::new(tls)
+    }
+
+    fn connect_mtls(
+        addr: SocketAddr,
+        server_cert: &CertificateDer<'static>,
+        client_cert: CertificateDer<'static>,
+        client_key: PrivateKeyDer<'static>,
+    ) -> WireConn<StreamOwned<ClientConnection, TcpStream>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server_cert.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![client_cert], client_key)
+            .unwrap();
+        cfg.alpn_protocols = vec![zr_wire::ALPN.to_vec()];
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = ClientConnection::new(Arc::new(cfg), name).unwrap();
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(DEADLINE)).unwrap();
+        tcp.set_write_timeout(Some(DEADLINE)).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
         while tls.conn.is_handshaking() {
             tls.conn.complete_io(&mut tls.sock).unwrap();
         }
@@ -269,6 +300,25 @@ fn attach_disabled_by_default_refuses_attach_and_leaves_zero_residents() {
     let out = client.command(1, "deposit", "alice", b"5");
     assert!(matches!(out.reply, Reply::Accepted { .. }), "{out:?}");
 
+    // Sending an unsolicited ATTACH when CAP_AFFINE was not negotiated is
+    // rejected as an unknown frame type with GOAWAY(BadMessage) and closes.
+    let mut unsolicited = WireConn::connect(addr);
+    let hello2 = unsolicited.hello(frame::CAP_AFFINE);
+    assert_eq!(hello2.capabilities & frame::CAP_AFFINE, 0);
+    let mut raw_attach = Vec::new();
+    frame::put_attach(&mut raw_attach, 0).unwrap();
+    unsolicited.send_raw(&raw_attach);
+    match unsolicited.next_item().unwrap() {
+        WireItem::GoAway { code, .. } => assert_eq!(code, RefusalCode::BadMessage),
+        other => panic!("expected GOAWAY(BadMessage) on unsolicited ATTACH, got {other:?}"),
+    }
+    assert!(matches!(
+        unsolicited.next_item(),
+        Ok(WireItem::Eof) | Err(_)
+    ));
+
+    drop(client);
+    drop(unsolicited);
     server.shutdown();
     runtime.shutdown();
 }
@@ -519,7 +569,7 @@ fn an_attached_connection_stays_counted_at_its_edge_and_its_address_until_it_end
             .find(|p| p.name == "zr1")
             .unwrap()
             .open;
-        server.edge_lent() == vec![2] && stats[0].connections == 2 && zr1 == 2
+        server.edge_lent() == [2] && stats[0].connections == 2 && zr1 == 2
     });
 
     // 3rd connection from loopback must be rejected immediately because the 2
@@ -551,7 +601,7 @@ fn an_attached_connection_stays_counted_at_its_edge_and_its_address_until_it_end
             .find(|p| p.name == "zr1")
             .unwrap()
             .open;
-        server.edge_lent() == vec![1] && stats[0].connections == 1 && zr1 == 1
+        server.edge_lent() == [1] && stats[0].connections == 1 && zr1 == 1
     });
 
     // A 4th connection from loopback now succeeds (proving both max_connections
@@ -571,7 +621,7 @@ fn an_attached_connection_stays_counted_at_its_edge_and_its_address_until_it_end
             .find(|p| p.name == "zr1")
             .unwrap()
             .open;
-        server.edge_lent() == vec![0] && stats[0].connections == 0 && zr1 == 0
+        server.edge_lent() == [0] && stats[0].connections == 0 && zr1 == 0
     });
 
     server.shutdown();
@@ -790,7 +840,7 @@ fn a_resident_that_dies_closes_its_connections_and_gives_back_their_places() {
     assert!(c2.hello_and_attach(0).1.is_ok());
 
     wait_until("2 lent connections before resident panic", || {
-        server.edge_lent() == vec![2] && server.resident_stats()[0].attached == 2
+        server.edge_lent() == [2] && server.resident_stats()[0].attached == 2
     });
 
     // Trigger panic inside Resident 0's take_in via check on c1.
@@ -809,7 +859,7 @@ fn a_resident_that_dies_closes_its_connections_and_gives_back_their_places() {
             && rs[0].attached == 0
             && !health.is_ok()
             && health.dead.iter().any(|(idx, _)| *idx == 1)
-            && server.edge_lent() == vec![0]
+            && server.edge_lent() == [0]
             && server.edge_stats()[0].connections == 0
     });
 
@@ -923,7 +973,7 @@ fn a_connection_waiting_in_the_dock_when_the_resident_ends_is_closed() {
     cb.send_raw(&attach_frame);
 
     wait_until("Connection B docked while Resident 0 paused", || {
-        server.edge_lent() == vec![2]
+        server.edge_lent() == [2]
     });
 
     // Release Resident 0 so it panics: Drop must close dock[0] and drop
@@ -939,7 +989,7 @@ fn a_connection_waiting_in_the_dock_when_the_resident_ends_is_closed() {
     drop(ca);
     drop(cb);
     wait_until("both places returned after dock close", || {
-        server.resident_stats()[0].dead && server.edge_lent() == vec![0]
+        server.resident_stats()[0].dead && server.edge_lent() == [0]
     });
 
     server.shutdown();
@@ -1355,12 +1405,13 @@ fn commit_latency_remains_bounded_while_attached_connections_saturate_budgets() 
         // Let saturation build briefly.
         thread::sleep(Duration::from_millis(30));
 
-        // Measure 40 sequential commits on a dedicated attached probe client.
-        let mut samples_us = Vec::with_capacity(40);
+        // Measure 100 sequential commits on a dedicated attached probe client
+        // so p99 and max are distinct.
+        let mut samples_us = Vec::with_capacity(100);
         if use_tls {
             let mut probe = WireConn::connect_tls(addr);
             assert!(probe.hello_and_attach(0).1.is_ok());
-            for req in 1..=40u64 {
+            for req in 1..=100u64 {
                 let t0 = Instant::now();
                 let out = probe.command(req, "deposit", "probe", b"1");
                 let dt = t0.elapsed();
@@ -1370,7 +1421,7 @@ fn commit_latency_remains_bounded_while_attached_connections_saturate_budgets() 
         } else {
             let mut probe = WireConn::connect(addr);
             assert!(probe.hello_and_attach(0).1.is_ok());
-            for req in 1..=40u64 {
+            for req in 1..=100u64 {
                 let t0 = Instant::now();
                 let out = probe.command(req, "deposit", "probe", b"1");
                 let dt = t0.elapsed();
@@ -1481,7 +1532,7 @@ fn checks_factory_receives_total_instance_count_and_changes_reach_residents() {
     // Factory must be called once per edge and once per resident with total = edges + partitions = 4.
     assert_eq!(
         *factory_calls.lock().unwrap(),
-        vec![(0, 4), (1, 4), (2, 4), (3, 4)]
+        [(0, 4), (1, 4), (2, 4), (3, 4)]
     );
 
     let mut client = WireConn::connect(server.addr(Protocol::Native).unwrap());
@@ -1512,6 +1563,284 @@ fn checks_factory_receives_total_instance_count_and_changes_reach_residents() {
     }
 
     drop(client);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn pipelined_commands_resume_cleanly_across_multi_turn_frame_allowance_pauses() {
+    // Small intake_burst forces multiple FrameAllowance pauses across both
+    // connections, including turns where a connection is visited while
+    // FrameAllowance is already exhausted by its peer.
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(1)
+        .configure(|c| c.intake_burst = 8)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+
+    let mut c1 = WireConn::connect(addr);
+    assert!(c1.hello_and_attach(0).1.is_ok());
+    let mut c2 = WireConn::connect(addr);
+    assert!(c2.hello_and_attach(0).1.is_ok());
+
+    const COUNT: u64 = 64;
+    let mut batch1 = Vec::new();
+    let mut batch2 = Vec::new();
+    for req in 1..=COUNT {
+        frame::put_message(
+            &mut batch1,
+            &Message::command(req, "deposit", "pipelined-a", b"1".to_vec()),
+            usize::MAX,
+        )
+        .unwrap();
+        frame::put_message(
+            &mut batch2,
+            &Message::command(req, "deposit", "pipelined-b", b"1".to_vec()),
+            usize::MAX,
+        )
+        .unwrap();
+    }
+    c1.send_raw(&batch1);
+    c2.send_raw(&batch2);
+
+    for req in 1..=COUNT {
+        let r1 = c1.next_outbound();
+        assert_eq!(r1.request, req);
+        assert!(matches!(r1.reply, Reply::Accepted { .. }), "{r1:?}");
+    }
+    for req in 1..=COUNT {
+        let r2 = c2.next_outbound();
+        assert_eq!(r2.request, req);
+        assert!(matches!(r2.reply, Reply::Accepted { .. }), "{r2:?}");
+    }
+
+    let q1 = c1.query(COUNT + 1, "balance", "pipelined-a");
+    match q1.reply {
+        Reply::Answer { body, .. } => assert_eq!(&body[..], COUNT.to_string().as_bytes()),
+        other => panic!("expected Answer({COUNT}), got {other:?}"),
+    }
+    let q2 = c2.query(COUNT + 1, "balance", "pipelined-b");
+    match q2.reply {
+        Reply::Answer { body, .. } => assert_eq!(&body[..], COUNT.to_string().as_bytes()),
+        other => panic!("expected Answer({COUNT}), got {other:?}"),
+    }
+
+    drop(c1);
+    drop(c2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+struct TestIssued {
+    cert_pem: String,
+    key_pem: String,
+}
+
+impl TestIssued {
+    fn self_signed(names: &[&str]) -> TestIssued {
+        let names: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        let made = rcgen::generate_simple_self_signed(names).unwrap();
+        TestIssued {
+            cert_pem: made.cert.pem(),
+            key_pem: made.key_pair.serialize_pem(),
+        }
+    }
+
+    fn der(&self) -> CertificateDer<'static> {
+        CertificateDer::from_pem_slice(self.cert_pem.as_bytes()).unwrap()
+    }
+
+    fn key_der(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes()).unwrap()
+    }
+}
+
+struct TestCa {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl TestCa {
+    fn new() -> TestCa {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        TestCa { cert, key }
+    }
+
+    fn der(&self) -> CertificateDer<'static> {
+        self.cert.der().clone()
+    }
+
+    fn client(&self, name: &str) -> TestIssued {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        TestIssued {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+}
+
+#[test]
+fn live_mtls_reload_disconnects_attached_connection_and_returns_its_place() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(1)
+        .start()
+        .unwrap();
+    let server_cert = TestIssued::self_signed(&["localhost"]);
+    let ca1 = TestCa::new();
+    let ca2 = TestCa::new();
+    let alice = ca1.client("alice.clients.test");
+    let bob = ca2.client("bob.clients.test");
+
+    let tls1 = TlsSettings::new(vec![server_cert.der()], server_cert.key_der())
+        .with_client_roots(vec![ca1.der()]);
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+            c.max_attached = 1;
+            c.max_connections = 2;
+        })
+        .tls(tls1)
+        .listen_with_client_auth(Protocol::Https, local(), ClientAuth::Required)
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+
+    // Alice authenticates under ca1 and attaches to partition 0.
+    let mut c_alice =
+        WireConn::connect_mtls(addr, &server_cert.der(), alice.der(), alice.key_der());
+    assert!(c_alice.hello_and_attach(0).1.is_ok());
+    let dep = c_alice.command(1, "deposit", "alice", b"5");
+    assert!(matches!(dep.reply, Reply::Accepted { .. }), "{dep:?}");
+    wait_until("alice attached on resident 0", || {
+        server.resident_stats()[0].attached == 1 && server.edge_lent() == [1]
+    });
+
+    // Replace client roots with ca2: resident 0 must drop Alice and return her place.
+    let tls2 = TlsSettings::new(vec![server_cert.der()], server_cert.key_der())
+        .with_client_roots(vec![ca2.der()]);
+    assert!(server.reload_tls(tls2).unwrap());
+
+    assert!(
+        matches!(c_alice.next_item(), Ok(WireItem::Eof) | Err(_)),
+        "attached connection with revoked client CA must close"
+    );
+    drop(c_alice);
+
+    wait_until("revoked attached connection reclaimed", || {
+        server.resident_stats()[0].attached == 0
+            && server.edge_lent() == [0]
+            && !server.last_untrusted().is_empty()
+    });
+
+    // Bob (signed by ca2) can now claim the freed max_attached = 1 place.
+    let mut c_bob = WireConn::connect_mtls(addr, &server_cert.der(), bob.der(), bob.key_der());
+    assert!(c_bob.hello_and_attach(0).1.is_ok());
+    let dep2 = c_bob.command(1, "deposit", "alice", b"7");
+    match dep2.reply {
+        Reply::Accepted { body, .. } => assert_eq!(&body[..], b"12"),
+        other => panic!("expected Accepted(12), got {other:?}"),
+    }
+
+    drop(c_bob);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn edge_failure_stop_shuts_down_surviving_edges_and_residents_when_resident_dies() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let key0 = key_for(&handle, 0);
+
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+            c.on_edge_failure = EdgeFailure::Stop;
+            c.shutdown_grace = Duration::from_millis(250);
+        })
+        .checks(|_| {
+            Checks::new().with(
+                Slot::Custom,
+                Box::new(PanicOnCommand {
+                    trigger: "panic_now",
+                }),
+            )
+        })
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+
+    // One attached connection on each partition plus one ordinary connection on edge 0.
+    let mut c0 = WireConn::connect(addr);
+    assert!(c0.hello_and_attach(0).1.is_ok());
+    let mut c1 = WireConn::connect(addr);
+    assert!(c1.hello_and_attach(1).1.is_ok());
+    let mut ord = WireConn::connect(addr);
+    let _ = ord.hello(0);
+
+    wait_until("both residents have 1 attached connection", || {
+        let rs = server.resident_stats();
+        rs[0].attached == 1 && rs[1].attached == 1 && server.edge_lent() == [2]
+    });
+
+    // Panic resident 0: EdgeFailure::Stop must propagate to edge 0 and resident 1.
+    c0.send_message(&Message::command(1, "panic_now", key0, Vec::new()));
+
+    assert!(matches!(c0.next_item(), Ok(WireItem::Eof) | Err(_)));
+    match c1.next_item() {
+        Ok(WireItem::GoAway {
+            code: RefusalCode::ShuttingDown,
+            ..
+        })
+        | Ok(WireItem::Eof)
+        | Err(_) => {}
+        other => panic!("expected surviving resident 1 connection to drain, got {other:?}"),
+    }
+    match ord.next_item() {
+        Ok(WireItem::GoAway {
+            code: RefusalCode::ShuttingDown,
+            ..
+        })
+        | Ok(WireItem::Eof)
+        | Err(_) => {}
+        other => panic!("expected edge 0 connection to drain, got {other:?}"),
+    }
+
+    drop(c0);
+    drop(c1);
+    drop(ord);
+
+    wait_until(
+        "resident 0 dead and resident 1 drained under EdgeFailure::Stop",
+        || {
+            let rs = server.resident_stats();
+            rs[0].dead && rs[1].attached == 0 && !server.health().is_ok()
+        },
+    );
+
     server.shutdown();
     runtime.shutdown();
 }

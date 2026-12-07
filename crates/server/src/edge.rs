@@ -1308,6 +1308,7 @@ impl<A: App> Edge<A> {
             self.begin_drain(now);
         }
         self.drain_step(now);
+        self.gateway.backend_mut().flush_port();
     }
 
     pub(crate) fn resident_drain_finished(&self) -> bool {
@@ -3264,7 +3265,7 @@ impl<A: App> Edge<A> {
             let mut write_failed = false;
             let mut write_blocked = false;
             if matches!(conn.phase, Phase::Running(_)) {
-                if conn.budget_readable() {
+                if !frame_paused_before && conn.budget_readable() {
                     conn.set_budget_readable(false);
                     if !conn.held.iter().any(|ev| {
                         matches!(
@@ -3451,6 +3452,9 @@ impl<A: App> Edge<A> {
                     .and_then(|a| a.frames.as_deref())
                     .is_some_and(FrameAllowance::exhausted);
                 let frame_stopped = read_suppressed || (!frame_paused_before && frame_paused_after);
+                if frame_stopped {
+                    conn.set_budget_readable(true);
+                }
                 if more_input
                     || taken > 0
                     || frame_stopped
@@ -3606,7 +3610,11 @@ impl<A: App> Edge<A> {
         let source = conn.source.take();
         let label = conn.label;
         guard.attach_ticket(self.returns.clone(), ReturnTicket { source, label });
-        match dock.push(DockedConn { conn, guard }) {
+        match dock.push(DockedConn {
+            conn,
+            guard,
+            trusted_at: self.trusted_at,
+        }) {
             Ok(()) => {
                 self.lent += 1;
                 if let Some(slot) = self.shared.edge_lent.get(self.index) {
@@ -3766,7 +3774,29 @@ impl<A: App> Edge<A> {
         frame_budget: &mut FrameAllowance,
         report: &mut edge_turn::TurnReport,
     ) {
-        let DockedConn { mut conn, guard } = docked;
+        let DockedConn {
+            mut conn,
+            guard,
+            trusted_at,
+        } = docked;
+        if let Some(certs) = self
+            .shared
+            .recheck
+            .get(conn.listener)
+            .and_then(Option::as_ref)
+            && (trusted_at != self.shared.certificates.trusted() || self.trusted_at != trusted_at)
+            && let Some(chain) = conn.link.client_chain()
+            && !certs.trusts(chain)
+        {
+            self.shared
+                .certificates
+                .note_untrusted(untrusted_line(self.index, conn.state.info()));
+            conn.link.close(0, UNTRUSTED);
+            self.close_gateway_state(&mut conn.state);
+            drop(conn);
+            drop(guard);
+            return;
+        }
         let Some(new_id) = self.conns.vacant_key() else {
             drop(conn);
             drop(guard);
@@ -3855,6 +3885,9 @@ impl<A: App> Edge<A> {
         }
         if write_blocked {
             conn.set_budget_writable(true);
+        }
+        if frame_budget.exhausted() {
+            conn.set_budget_readable(true);
         }
         let flush = conn.flush(&mut self.pool, Some(*flush_rem));
         *flush_rem = flush_rem.saturating_sub(flush.written);
@@ -5675,7 +5708,7 @@ pub mod edge_turn {
                 docks: None,
                 resident_stats: Vec::new().into(),
                 resident_health: Vec::new().into(),
-                edge_lent: vec![AtomicUsize::new(0)].into(),
+                edge_lent: Arc::from([AtomicUsize::new(0)]),
                 #[cfg(test)]
                 faults: Faults::default(),
                 config,
