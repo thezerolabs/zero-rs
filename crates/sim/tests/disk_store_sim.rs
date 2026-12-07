@@ -21,8 +21,8 @@ use zr_base::Rng;
 use zr_cluster::{Config, DiskOp, Message, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::record::RecordView;
 use zr_core::{
-    App, IdemKey, KeyRange, Log, LogReader, Lsn, Nanos, ReadSet, StateStore, StateVersion,
-    StoreError, TableId, Timestamp,
+    App, CodecCtx, DecodeOutcome, IdemKey, KeyRange, Log, LogReader, Lsn, Nanos, Position, ReadSet,
+    StateStore, StateVersion, StoreError, TableId, Timestamp,
 };
 use zr_engine::{Caller, Core, Engine, EngineConfig, LoadJob, Member, Outcome, Residency};
 use zr_io::{Clock, Faults, SimClock, SimDisk};
@@ -372,8 +372,19 @@ fn apply_record_to_disk(
     // records already flushed to on-disk `.run` files without I/O inside `apply`.
     let mut reads = ReadSet::new();
     let rv = RecordView::parse(payload).expect("parse record for apply_reads");
+    let ctx = CodecCtx::new(
+        core.partition(),
+        rv.key,
+        Position {
+            partition: core.partition(),
+            lsn,
+        },
+    );
     for fbytes in rv.facts() {
-        let fact = core.app().decode_fact(fbytes).expect("decode fact");
+        let DecodeOutcome::Value(fact) = core.app().decode_fact(fbytes, &ctx).expect("decode fact")
+        else {
+            panic!("unexpected erased fact in disk store simulator");
+        };
         core.app().apply_reads(&fact, &mut reads);
     }
     if !reads.is_empty() {
@@ -1144,7 +1155,18 @@ fn run_single_node_seed(seed: u64) -> SingleStats {
             "seed {seed}: acknowledged reply {pos} lost after crash"
         );
         let rv = RecordView::parse(&log_records[pos]).expect("parse record");
-        let stored = app.decode_reply(rv.reply).expect("decode reply");
+        let ctx = CodecCtx::new(
+            0,
+            rv.key,
+            Position {
+                partition: 0,
+                lsn: *pos,
+            },
+        );
+        let DecodeOutcome::Value(stored) = app.decode_reply(rv.reply, &ctx).expect("decode reply")
+        else {
+            panic!("seed {seed}: unexpected erased reply at {pos}");
+        };
         assert_eq!(*reply, stored, "seed {seed}: reply mismatch at {pos}");
     }
     // Verify every query answer at its exact position.
@@ -2073,7 +2095,19 @@ impl DiskCluster {
                 self.seed
             );
             let rv = RecordView::parse(&self.committed_log[pos]).expect("parse record");
-            let stored = self.app.decode_reply(rv.reply).expect("decode reply");
+            let ctx = CodecCtx::new(
+                0,
+                rv.key,
+                Position {
+                    partition: 0,
+                    lsn: *pos,
+                },
+            );
+            let DecodeOutcome::Value(stored) =
+                self.app.decode_reply(rv.reply, &ctx).expect("decode reply")
+            else {
+                panic!("seed {}: unexpected erased reply at {pos}", self.seed);
+            };
             assert_eq!(
                 *reply, stored,
                 "seed {}: reply mismatch at {pos}",
