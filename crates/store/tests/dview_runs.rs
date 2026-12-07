@@ -155,6 +155,10 @@ fn assert_no_orphans(disk: &SimDisk, what: &str) -> (u64, BTreeSet<u64>) {
             parse_run_tmp_name(name).is_none(),
             "{what}: leftover temp run {name} in {names:?}"
         );
+        assert!(
+            !name.ends_with(".unsynced"),
+            "{what}: leftover manifest doubt mark {name} in {names:?}"
+        );
         if let Some(g) = parse_manifest_name(name) {
             manifests.push(g);
         } else if let Some(r) = parse_run_name(name) {
@@ -2704,4 +2708,181 @@ fn backup_overwrites_stale_target_run_and_marks_wrong_length_source_run() {
         panic!("expected Corrupt on extended source run backup");
     };
     verify_durable_mark_after_crash(&disk2, &cfg, store2, &text2, "extended source backup");
+}
+
+#[test]
+fn failed_manifest_dir_sync_survives_process_restart_and_machine_crash() {
+    let cfg = small_runs_config(DEFAULT_L0_STOP);
+    let m1 = manifest_file_name(1);
+    let m1_mark = format!("{m1}.unsynced");
+    let m2 = manifest_file_name(2);
+    let m2_mark = format!("{m2}.unsynced");
+
+    // 1. Fresh MANIFEST-1 dir.sync() fails -> process-only restart (page cache kept)
+    //    re-persists MANIFEST-1 before clearing its doubt mark, surviving a later crash.
+    let mut saw_dropped_initial = false;
+    for seed in 1u64..=64 {
+        let disk = SimDisk::new(seed, SimClock::new(100));
+        disk.fail_next_dir_syncs_in(DIR, 1);
+        let err =
+            DiskViewStore::open_runs_with_clock(disk.dir(DIR), cfg.clone(), Arc::new(disk.clock()))
+                .err()
+                .expect("fresh open fails when initial manifest dir sync fails");
+        assert!(matches!(err, StoreError::Io(_)), "seed {seed}: {err:?}");
+        assert!(disk.dir(DIR).exists(&m1).expect("exists m1"));
+        assert!(disk.dir(DIR).exists(&m1_mark).expect("exists m1 mark"));
+        let was_dropped = !disk.durable_names(DIR).contains(&m1);
+        if was_dropped {
+            saw_dropped_initial = true;
+        }
+
+        disk.fail_next_dir_syncs_in(DIR, 0);
+        let mut store = open_runs(&disk, &cfg);
+        assert_eq!(store.damage(), None, "seed {seed}: unexpected damage");
+        assert!(
+            disk.durable_names(DIR).contains(&m1),
+            "seed {seed}: MANIFEST-1 must be durable after reopen"
+        );
+        assert_no_orphans(&disk, "after initial manifest recovery");
+        store
+            .commit(&put_batch("k1", "val1"), Lsn(1))
+            .expect("commit after recovery");
+        drop(store);
+
+        disk.crash();
+        let reopened = open_runs(&disk, &cfg);
+        assert_eq!(reopened.damage(), None, "seed {seed}: damaged after crash");
+        assert_eq!(reopened.checkpoint(), Lsn(1));
+        assert_eq!(
+            reopened.get(b"k1").expect("get k1").as_deref(),
+            Some(b"val1".as_slice())
+        );
+        assert_no_orphans(&disk, "after initial manifest crash");
+        if saw_dropped_initial {
+            break;
+        }
+    }
+    assert!(
+        saw_dropped_initial,
+        "no seed dropped MANIFEST-1 from durable directory names"
+    );
+
+    // 2. Flush installing MANIFEST-2 fails dir.sync() -> process-only restart (keeping
+    //    page cache) must re-persist MANIFEST-2 before removing MANIFEST-1, and a second
+    //    failed dir.sync() during reopen must leave both MANIFEST-1 and the doubt mark intact.
+    let mut saw_single_fail_dropped = false;
+    let mut saw_double_fail_dropped = false;
+    for seed in 1u64..=128 {
+        let disk = SimDisk::new(seed, SimClock::new(200));
+        let mut store = open_runs(&disk, &cfg);
+        let faults = Faults {
+            dir_sync_fail: (1, 2),
+            ..disk.faults()
+        };
+        disk.set_faults(faults);
+        let _ = store.commit(&put_batch("k1", "val1"), Lsn(1));
+        for _ in 0..8 {
+            if disk.dir(DIR).exists(&m2).expect("exists m2") {
+                break;
+            }
+            if store.step().is_err() {
+                break;
+            }
+        }
+        let dir = disk.dir(DIR);
+        if !(dir.exists(&m2).expect("exists m2") && dir.exists(&m2_mark).expect("exists m2 mark")) {
+            continue;
+        }
+        assert!(
+            dir.exists(&m1).expect("exists m1"),
+            "seed {seed}: MANIFEST-1 removed while MANIFEST-2 was in doubt"
+        );
+        assert_eq!(
+            store.damage(),
+            None,
+            "seed {seed}: flush error marked damage"
+        );
+        let was_dropped = !disk.durable_names(DIR).contains(&m2);
+
+        disk.set_faults(Faults::default());
+        drop(store);
+
+        if was_dropped && saw_single_fail_dropped && !saw_double_fail_dropped {
+            disk.fail_next_dir_syncs_in(DIR, 1);
+            let err = DiskViewStore::open_runs_with_clock(
+                disk.dir(DIR),
+                cfg.clone(),
+                Arc::new(disk.clock()),
+            )
+            .err()
+            .expect("reopen fails when manifest re-sync fails");
+            assert!(matches!(err, StoreError::Io(_)), "seed {seed}: {err:?}");
+            assert!(
+                dir.exists(&m1).expect("m1 kept"),
+                "seed {seed}: MANIFEST-1 removed after failed reopen re-sync"
+            );
+            assert!(
+                dir.exists(&m2_mark).expect("m2 mark kept"),
+                "seed {seed}: doubt mark removed after failed reopen re-sync"
+            );
+            disk.fail_next_dir_syncs_in(DIR, 0);
+            disk.crash();
+            let reopened = open_runs(&disk, &cfg);
+            assert_eq!(reopened.damage(), None, "seed {seed}: double-fail damaged");
+            assert_eq!(reopened.checkpoint(), Lsn(1));
+            assert_eq!(
+                reopened.get(b"k1").expect("get k1").as_deref(),
+                Some(b"val1".as_slice())
+            );
+            assert_no_orphans(&disk, "after double dir sync failure and crash");
+            saw_double_fail_dropped = true;
+        } else {
+            let reopened = open_runs(&disk, &cfg);
+            assert_eq!(reopened.damage(), None, "seed {seed}: reopen damaged");
+            assert!(
+                disk.durable_names(DIR).contains(&m2),
+                "seed {seed}: MANIFEST-2 must be durable after reopen"
+            );
+            assert_no_orphans(&disk, "after process-only restart");
+            drop(reopened);
+
+            disk.crash();
+            let after_crash = open_runs(&disk, &cfg);
+            assert_eq!(
+                after_crash.damage(),
+                None,
+                "seed {seed}: damaged after restart then machine crash"
+            );
+            assert_eq!(after_crash.checkpoint(), Lsn(1));
+            assert_eq!(
+                after_crash.get(b"k1").expect("get k1").as_deref(),
+                Some(b"val1".as_slice())
+            );
+            assert_no_orphans(&disk, "after restart then machine crash");
+            if was_dropped {
+                saw_single_fail_dropped = true;
+            }
+        }
+        if saw_single_fail_dropped && saw_double_fail_dropped {
+            break;
+        }
+    }
+    assert!(
+        saw_single_fail_dropped,
+        "no seed dropped MANIFEST-2 from durable directory names"
+    );
+    assert!(
+        saw_double_fail_dropped,
+        "no seed exercised double dir sync failure with dropped MANIFEST-2"
+    );
+
+    // 3. Orphan `.unsynced` mark left after a crash that dropped MANIFEST-2 is swept cleanly.
+    let disk3 = SimDisk::new(999, SimClock::new(300));
+    let store3 = open_runs(&disk3, &cfg);
+    drop(store3);
+    drop(disk3.dir(DIR).create(&m2_mark).expect("create orphan mark"));
+    disk3.dir(DIR).sync().expect("sync orphan mark");
+    let reopened3 = open_runs(&disk3, &cfg);
+    assert_eq!(reopened3.damage(), None);
+    assert_no_orphans(&disk3, "after sweeping orphan doubt mark");
 }

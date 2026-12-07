@@ -46,7 +46,8 @@ use super::cache::RunCaches;
 use super::levels::{LevelPicker, LevelPolicy, MergePlan};
 use super::manifest::{
     MANIFEST_TMP, MAX_LEVELS, Manifest, ManifestIdentity, ManifestRun, is_zero_manifest_name,
-    journal_secret_bytes, manifest_file_name, parse_manifest_name, read_manifest,
+    journal_secret_bytes, manifest_file_name, manifest_unsynced_name, parse_manifest_name,
+    parse_manifest_unsynced_name, read_manifest, write_manifest_durable,
 };
 use super::merge::{
     CompletedMerge, MergeError, MergeProgress, PendingMerge, remove_runs_best_effort,
@@ -418,10 +419,48 @@ impl RunBack {
         }
         drop(file);
 
+        let mark_name = manifest_unsynced_name(new_manifest.header.generation);
+        let mark_exists = match self.dir.exists(&mark_name) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = remove_if_present(&*self.dir, MANIFEST_TMP);
+                remove_runs_best_effort(&*self.dir, created_runs);
+                let se = StoreError::Io(e);
+                if !is_no_room(&se) {
+                    self.stopped = true;
+                }
+                return Err(BackError::Store(se));
+            }
+        };
+        if !mark_exists {
+            match self.dir.create(&mark_name) {
+                Ok(mark_file) => drop(mark_file),
+                Err(e) => {
+                    let _ = remove_if_present(&*self.dir, MANIFEST_TMP);
+                    remove_runs_best_effort(&*self.dir, created_runs);
+                    let se = StoreError::Io(e);
+                    if !is_no_room(&se) {
+                        self.stopped = true;
+                    }
+                    return Err(BackError::Store(se));
+                }
+            }
+        }
+
         let final_name = manifest_file_name(new_manifest.header.generation);
         // From rename onward, the new manifest may survive a crash: never remove
-        // `created_runs` or the previous manifest on failure.
+        // `created_runs`, `mark_name`, or the previous manifest on failure.
         if let Err(e) = self.dir.rename(MANIFEST_TMP, &final_name) {
+            self.stopped = true;
+            return Err(BackError::Store(StoreError::Io(e)));
+        }
+        if let Err(e) = self.dir.sync() {
+            self.stopped = true;
+            return Err(BackError::Store(StoreError::Io(e)));
+        }
+        // The new manifest's name is durable; remove its doubt mark and sync so
+        // a crash does not bring the mark back.
+        if let Err(e) = remove_if_present(&*self.dir, &mark_name) {
             self.stopped = true;
             return Err(BackError::Store(StoreError::Io(e)));
         }
@@ -471,6 +510,7 @@ impl RunBack {
         keep.extend(in_progress_final);
         let current_gen = self.manifest.header.generation;
         let mut old_manifests = Vec::new();
+        let mut stale_marks = Vec::new();
         let mut orphan_runs = Vec::new();
         let mut orphan_tmps = Vec::new();
         let mut zero_names = Vec::new();
@@ -484,6 +524,10 @@ impl RunBack {
                 && g != current_gen
             {
                 old_manifests.push(g);
+            } else if let Some(g) = parse_manifest_unsynced_name(&name)
+                && g != current_gen
+            {
+                stale_marks.push(g);
             } else if let Some(r) = parse_run_name(&name)
                 && !keep.contains(&r)
             {
@@ -495,6 +539,7 @@ impl RunBack {
             }
         }
         old_manifests.sort_unstable();
+        stale_marks.sort_unstable();
         orphan_runs.sort_unstable();
         orphan_tmps.sort_unstable();
         zero_names.sort();
@@ -506,6 +551,10 @@ impl RunBack {
         }
         for g in old_manifests.into_iter().rev() {
             self.remove_or_stop(&manifest_file_name(g))?;
+            removed = true;
+        }
+        for g in stale_marks.into_iter().rev() {
+            self.remove_or_stop(&manifest_unsynced_name(g))?;
             removed = true;
         }
         for r in orphan_runs.into_iter().rev() {
@@ -955,6 +1004,7 @@ impl Back for RunBack {
         // O1: list directory.
         let names = dir.list()?;
         let mut manifests = Vec::new();
+        let mut unsynced_manifests = BTreeSet::new();
         let mut zero_manifest = false;
         let mut has_manifest_tmp = false;
         let mut runs = BTreeSet::new();
@@ -971,6 +1021,8 @@ impl Back for RunBack {
                 zero_names.push(name.clone());
             } else if let Some(g) = parse_manifest_name(name) {
                 manifests.push(g);
+            } else if let Some(g) = parse_manifest_unsynced_name(name) {
+                unsynced_manifests.insert(g);
             } else if is_zero_run_name(name) {
                 zero_run = true;
                 zero_names.push(name.clone());
@@ -986,7 +1038,12 @@ impl Back for RunBack {
         // O2: read the highest-generation manifest only; never fall back to an older one.
         manifests.sort_unstable();
         let Some(&highest) = manifests.last() else {
-            if has_map_view && runs.is_empty() && run_tmps.is_empty() && !zero_manifest && !zero_run
+            if has_map_view
+                && runs.is_empty()
+                && run_tmps.is_empty()
+                && !zero_manifest
+                && !zero_run
+                && unsynced_manifests.is_empty()
             {
                 return Err(StoreError::Invalid(
                     "directory holds a map view (FileViewStore), not a disk-backed view".into(),
@@ -1024,15 +1081,14 @@ impl Back for RunBack {
                 dir.sync()?;
                 remove_if_present(&*dir, MANIFEST_TMP)?;
             }
-            let mut file = dir.create(MANIFEST_TMP)?;
-            if let Err(e) = file.write_at(0, &encoded).and_then(|()| file.sync()) {
-                drop(file);
-                let _ = remove_if_present(&*dir, MANIFEST_TMP);
-                return Err(BackError::Store(StoreError::Io(e)));
+            write_manifest_durable(&*dir, 1, &encoded)?;
+            unsynced_manifests.remove(&1);
+            if !unsynced_manifests.is_empty() {
+                for g in unsynced_manifests.into_iter().rev() {
+                    remove_if_present(&*dir, &manifest_unsynced_name(g))?;
+                }
+                dir.sync()?;
             }
-            drop(file);
-            dir.rename(MANIFEST_TMP, &manifest_file_name(1))?;
-            dir.sync()?;
             let caches = Arc::new(RunCaches::new(
                 settings.cache_bytes,
                 settings.cache_meta_share,
@@ -1127,9 +1183,20 @@ impl Back for RunBack {
             named_runs.insert(num);
         }
 
-        // O4: sync the directory BEFORE removing anything so an unsynced rename
-        // of the newest manifest becomes durable before any older manifest goes.
-        dir.sync()?;
+        // O4: make the newest manifest's name durable BEFORE removing anything.
+        // If its `.unsynced` doubt mark is still present, an earlier directory
+        // sync may have failed and left the entry only in cache, where a plain
+        // `dir.sync()` would not persist it: re-write and rename from a fresh
+        // temporary file, sync the directory, and clear the mark first.
+        if unsynced_manifests.contains(&highest) {
+            let mut reseal = manifest.clone();
+            let encoded = reseal.encode()?;
+            write_manifest_durable(&*dir, highest, &encoded)?;
+            unsynced_manifests.remove(&highest);
+            has_manifest_tmp = false;
+        } else {
+            dir.sync()?;
+        }
         let mut next_run = manifest.header.next_run.max(1);
         for num in runs.iter().copied().chain(run_tmps.iter().copied()) {
             let after = num
@@ -1158,6 +1225,10 @@ impl Back for RunBack {
                 remove_if_present(&*dir, &manifest_file_name(g))?;
                 removed = true;
             }
+        }
+        for g in unsynced_manifests.into_iter().rev() {
+            remove_if_present(&*dir, &manifest_unsynced_name(g))?;
+            removed = true;
         }
         for r in orphan_runs.into_iter().rev() {
             remove_if_present(&*dir, &run_file_name(r))?;

@@ -53,7 +53,7 @@ use zr_io::Dir;
 use super::back::{BackError, Damage, FoundBy, Identity, JournalMark};
 use super::block::{MAX_BLOCK_BYTES, is_valid_unit, le_u16, units_for_bytes};
 use super::run::{RUN_HEADER_SEALED_BYTES, RUN_MAGIC, RUN_VERSION, RunHeader, RunMeta};
-use crate::util::{le_u32, le_u64, parse_number, read_full, zeroed};
+use crate::util::{le_u32, le_u64, parse_number, read_full, remove_if_present, zeroed};
 
 /// Four-byte magic at the start of every manifest header (`ZRVM`).
 pub const MANIFEST_MAGIC: [u8; 4] = *b"ZRVM";
@@ -91,14 +91,75 @@ pub const MANIFEST_TMP: &str = "MANIFEST.tmp";
 /// Zero-generation manifest name (always invalid).
 pub const MANIFEST_ZERO: &str = "MANIFEST-00000000000000000000";
 
+/// Suffix of the empty doubt-mark file held beside a manifest from before its
+/// rename until a directory sync succeeds with the manifest in place.
+pub(crate) const MANIFEST_UNSYNCED_SUFFIX: &str = ".unsynced";
+
 /// Formats the finalized file name for manifest `generation`.
 pub fn manifest_file_name(generation: u64) -> String {
     format!("{MANIFEST_PREFIX}{generation:020}")
 }
 
+/// Formats the doubt-mark file name for manifest `generation`.
+pub(crate) fn manifest_unsynced_name(generation: u64) -> String {
+    format!("{MANIFEST_PREFIX}{generation:020}{MANIFEST_UNSYNCED_SUFFIX}")
+}
+
 /// Parses a finalized `MANIFEST-<20 digits>` file name into its nonzero generation.
 pub fn parse_manifest_name(name: &str) -> Option<u64> {
     parse_number(name.strip_prefix(MANIFEST_PREFIX)?).filter(|&g| g > 0)
+}
+
+/// Parses a `MANIFEST-<20 digits>.unsynced` doubt-mark file name into its nonzero generation.
+pub(crate) fn parse_manifest_unsynced_name(name: &str) -> Option<u64> {
+    parse_manifest_name(name.strip_suffix(MANIFEST_UNSYNCED_SUFFIX)?)
+}
+
+/// Writes `encoded` to `MANIFEST.tmp`, syncs it, places the per-generation
+/// `.unsynced` doubt mark before renaming to `MANIFEST-<generation>`, syncs
+/// `dir`, then removes the mark and syncs `dir` again so a crash cannot bring
+/// the mark back.
+///
+/// Leaving the mark in place whenever the post-rename directory sync fails
+/// ensures a later open after a process-only restart (with the page cache kept)
+/// knows the manifest's directory entry is in doubt and re-writes it under a
+/// fresh directory operation before removing any older manifest.
+pub(crate) fn write_manifest_durable(
+    dir: &dyn Dir,
+    generation: u64,
+    encoded: &[u8],
+) -> io::Result<()> {
+    if dir.exists(MANIFEST_TMP)? {
+        remove_if_present(dir, MANIFEST_TMP)?;
+    }
+    let mut file = dir.create(MANIFEST_TMP)?;
+    if let Err(e) = file.write_at(0, encoded).and_then(|()| file.sync()) {
+        drop(file);
+        let _ = remove_if_present(dir, MANIFEST_TMP);
+        return Err(e);
+    }
+    drop(file);
+    let mark = manifest_unsynced_name(generation);
+    let mark_exists = match dir.exists(&mark) {
+        Ok(exists) => exists,
+        Err(e) => {
+            let _ = remove_if_present(dir, MANIFEST_TMP);
+            return Err(e);
+        }
+    };
+    if !mark_exists {
+        match dir.create(&mark) {
+            Ok(mark_file) => drop(mark_file),
+            Err(e) => {
+                let _ = remove_if_present(dir, MANIFEST_TMP);
+                return Err(e);
+            }
+        }
+    }
+    dir.rename(MANIFEST_TMP, &manifest_file_name(generation))?;
+    dir.sync()?;
+    remove_if_present(dir, &mark)?;
+    dir.sync()
 }
 
 /// Returns `true` if `name` is the invalid zero-generation manifest name.

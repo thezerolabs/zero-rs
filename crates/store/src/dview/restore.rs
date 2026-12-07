@@ -51,7 +51,7 @@ use super::journal::{self, JournalSettings};
 use super::manifest::{
     MANIFEST_HEADER_BYTES, MANIFEST_TMP, MAX_MANIFEST_BYTES, Manifest, ManifestIdentity,
     is_zero_manifest_name, journal_secret_bytes, manifest_file_name, parse_manifest_name,
-    read_manifest_header,
+    parse_manifest_unsynced_name, read_manifest_header, write_manifest_durable,
 };
 use super::mark::{self, MARKS_CLEARED_TMP};
 use super::run::{
@@ -586,18 +586,7 @@ fn apply_five_step_restore(
     new_manifest.canonical_sort_runs();
     let encoded = new_manifest.encode()?;
 
-    if view_dir.exists(MANIFEST_TMP)? {
-        remove_if_present(view_dir, MANIFEST_TMP)?;
-    }
-    let mut mf = view_dir.create(MANIFEST_TMP)?;
-    if let Err(e) = mf.write_at(0, &encoded).and_then(|()| mf.sync()) {
-        drop(mf);
-        let _ = remove_if_present(view_dir, MANIFEST_TMP);
-        return Err(StoreError::Io(e));
-    }
-    drop(mf);
-    view_dir.rename(MANIFEST_TMP, &manifest_file_name(new_gen))?;
-    view_dir.sync()?;
+    write_manifest_durable(view_dir, new_gen, &encoded)?;
 
     sweep_restored_dir(view_dir, new_gen, &keep_runs)?;
 
@@ -657,7 +646,11 @@ fn sweep_restored_dir(
     let mut stray_tmps = Vec::new();
 
     for name in view_dir.list()? {
-        if name == MANIFEST_TMP || name == BACKUP_INDEX_TMP || name == MARKS_CLEARED_TMP {
+        if name == MANIFEST_TMP
+            || name == BACKUP_INDEX_TMP
+            || name == MARKS_CLEARED_TMP
+            || parse_manifest_unsynced_name(&name).is_some()
+        {
             stray_tmps.push(name);
         } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
             zero_names.push(name);
