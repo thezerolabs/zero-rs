@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zr_base::Rng;
 use zr_core::{App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
-use zr_io::{Clock, Dir, SimClock, SimDisk, SimStats};
+use zr_io::{Clock, SimClock, SimDisk, SimStats};
 use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::follow::{Followers, Held, Slot, SlotCheck};

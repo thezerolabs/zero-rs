@@ -8,7 +8,7 @@
 
 use std::io;
 
-use zero_rs_io::{Faults, MAX_WRITES_IN_FLIGHT, SimClock, SimDisk};
+use zero_rs_io::{Clock, Faults, MAX_WRITES_IN_FLIGHT, SimClock, SimDisk};
 
 fn clean_faults() -> Faults {
     Faults {
@@ -124,6 +124,7 @@ fn sync_covers_only_writes_landed_before_it_and_synchronous_writes_at_call_time(
     let mut f = dir.create("seg").unwrap();
     f.set_len(3 * 4096).unwrap();
     f.sync().unwrap();
+    dir.sync().unwrap();
 
     // Op 1 lands at 10 and syncs at 50; op 2 lands at 30 and syncs at 100.
     disk.push_next_op_times(10, 50);
@@ -166,6 +167,7 @@ fn per_slot_error_cursor_prevents_lost_write_exposed_by_shared_cursor_switch() {
         let mut f = dir.create("seg").unwrap();
         f.set_len(2 * 4096).unwrap();
         f.sync().unwrap();
+        dir.sync().unwrap();
 
         // Op 1 writes at 10, syncs at 100 (own sync ok).
         // Op 2 writes at 20, syncs at 50 (own sync fails, gambling both op 1 and op 2).
@@ -211,6 +213,7 @@ fn failed_middle_write_leaves_later_write_ok_and_failed_sync_gambles_only_covere
         let mut f = dir.create("seg").unwrap();
         f.set_len(2 * 4096).unwrap();
         f.sync().unwrap();
+        dir.sync().unwrap();
 
         disk.push_next_op_times(10, 30);
         disk.push_next_op_times(20, 60);
@@ -239,6 +242,7 @@ fn failed_middle_write_leaves_later_write_ok_and_failed_sync_gambles_only_covere
         let mut f = dir.create("seg").unwrap();
         f.set_len(2 * 4096).unwrap();
         f.sync().unwrap();
+        dir.sync().unwrap();
 
         disk.push_next_op_times(10, 20);
         disk.push_next_op_times(30, 60);
@@ -297,6 +301,7 @@ fn drop_settles_due_multi_slot_ops_and_k1_matches_default_dir() {
         let mut f = dir.create("seg").unwrap();
         f.set_len(2 * 4096).unwrap();
         f.sync().unwrap();
+        dir.sync().unwrap();
         disk.push_next_op_times(10, 40);
         disk.push_next_op_times(20, 100);
         f.begin_write_sync(0, vec![0x91; 4096]).unwrap();

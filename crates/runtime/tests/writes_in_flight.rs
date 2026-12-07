@@ -3,11 +3,50 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use zero_rs_runtime::{DirStorage, Outcome, Profile, Runtime, RuntimeConfig, RuntimeError};
+use zero_rs_runtime::{
+    DirLock, DirStorage, Outcome, Profile, RunBook, RunEntry, Runtime, RuntimeConfig, RuntimeError,
+    Storage,
+};
+use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
 use zr_io::{Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_testkit::ledger::{Command, Ledger};
+
+struct PlainStorage(DirStorage);
+
+impl Storage for PlainStorage {
+    fn check_partitions(&mut self, partitions: u32) -> Result<(), StoreError> {
+        self.0.check_partitions(partitions)
+    }
+    fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        self.0.log(partition)
+    }
+    fn snapshots(
+        &mut self,
+        partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        self.0.snapshots(partition)
+    }
+    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
+        self.0.lock()
+    }
+    fn runs(
+        &mut self,
+        build: &mut dyn FnMut(&RunBook) -> RunEntry,
+    ) -> Result<Option<RunBook>, StoreError> {
+        self.0.runs(build)
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -53,22 +92,22 @@ fn defaults_are_one_in_both_profiles_and_bounds_are_checked() {
 
 #[test]
 fn unsupported_backends_record_refusal_and_start_at_one() {
-    // 1. Default Storage::log_writes_in_flight (in-memory storage) refuses.
-    let mem_rt = Runtime::builder(Ledger)
-        .memory()
+    // 1. Default Storage::log_writes_in_flight refuses when not overridden.
+    let plain_rt = Runtime::builder(Ledger)
+        .storage(PlainStorage(DirStorage::memory()))
         .configure(|cfg| cfg.log_writes_in_flight = 4)
         .start()
         .unwrap();
-    let why = has_refusal(&mem_rt, "log_writes_in_flight").expect("memory must refuse");
+    let why = has_refusal(&plain_rt, "log_writes_in_flight").expect("default Storage must refuse");
     assert!(!why.is_empty());
     assert!(matches!(
-        mem_rt
+        plain_rt
             .handle()
             .command("k1", Command::Deposit(1))
             .wait_timeout(WAIT),
         Ok(Outcome::Accepted { .. })
     ));
-    mem_rt.shutdown();
+    plain_rt.shutdown();
 
     // 2. SimDisk with shared full flushes refuses K > 1.
     let disk = SimDisk::new(7, SimClock::new(0));
@@ -90,10 +129,11 @@ fn unsupported_backends_record_refusal_and_start_at_one() {
     shared_rt.shutdown();
 
     // 3. StdDir without io_uring refuses K > 1.
-    let root = std::env::temp_dir().join(format!("zr-rt-k-nouring-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root =
+        TempDirGuard(std::env::temp_dir().join(format!("zr-rt-k-nouring-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
     let dir = StdDir::open(
-        &root,
+        &root.0,
         StdOptions {
             uring: false,
             ..StdOptions::default()
@@ -110,7 +150,6 @@ fn unsupported_backends_record_refusal_and_start_at_one() {
         "StdDir without io_uring must refuse log_writes_in_flight"
     );
     std_rt.shutdown();
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

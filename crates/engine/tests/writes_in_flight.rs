@@ -217,8 +217,8 @@ fn open(cap: usize) -> (MultiLog, E) {
 fn drain_accepted(e: &mut E) -> Vec<(u64, Lsn)> {
     let mut out = Vec::new();
     while let Some((tok, outcome)) = e.next_outcome() {
-        if let Outcome::Accepted { lsn, .. } = outcome {
-            out.push((tok, lsn));
+        if let Outcome::Accepted { position, .. } = outcome {
+            out.push((tok, position.lsn));
         }
     }
     out
@@ -353,6 +353,10 @@ fn group_change_drains_in_flight_batches_and_flies_alone() {
 
     log.complete_at(0);
     e.tick();
+    assert_eq!(
+        drain_accepted(&mut e),
+        vec![(1, Lsn(1)), (2, Lsn(2)), (3, Lsn(3)), (4, Lsn(5))]
+    );
     assert!(e.is_idle());
     assert_eq!(
         log.history(),

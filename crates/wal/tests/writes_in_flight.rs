@@ -295,8 +295,8 @@ fn rule3_failed_middle_write_and_sync_halt_without_retry() {
             // so op 1 itself returns the writeback error or completes depending on
             // landing order; either way nothing at or after bad2 is ever answered.
             let first = wal.poll_append().unwrap();
-            if first.is_ok() {
-                assert_eq!(first.unwrap(), Lsn(2));
+            if let Ok(lsn) = first {
+                assert_eq!(lsn, Lsn(2));
                 assert!(wal.poll_append().unwrap().is_err());
                 assert_eq!(wal.durable(), Lsn(2));
             } else {
@@ -355,7 +355,9 @@ fn rule4_recovery_after_hole_fresh_and_reused_and_no_resurrection() {
             }
             wal.release_before(Lsn(17)).unwrap();
             model.drain(..16);
-            for _ in 0..8 {
+            // Fill seg 3 (7 more) and pre-prepared fresh seg 4 (8), whose roll
+            // pulls a pooled file for reused seg 5, then write seg 5's first batch.
+            for _ in 0..16 {
                 let p = make_payload(next_id);
                 next_id += 1;
                 append_sync(&mut wal, &clock, &p).unwrap();
@@ -517,7 +519,7 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
 
         assert!(matches!(
             open_k(&disk, 64 * 1024, 0, 4),
-            Err(LogError::Corrupt(_))
+            Err(LogError::Corrupt { .. })
         ));
     }
 
@@ -552,7 +554,7 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
 
         assert!(matches!(
             open_k(&disk, 64 * 1024, 0, 4),
-            Err(LogError::Corrupt(_))
+            Err(LogError::Corrupt { .. })
         ));
     }
 
@@ -581,7 +583,7 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
 
         assert!(matches!(
             open_k(&disk, 64 * 1024, 0, 4),
-            Err(LogError::Corrupt(_))
+            Err(LogError::Corrupt { .. })
         ));
     }
 }
@@ -624,7 +626,7 @@ fn rule4_padding_in_window_zeroed_and_before_window_refused() {
     assert!(disk.corrupt(DIR, "0000000001.seg", 4095, 0x55));
     assert!(matches!(
         open_k(&disk, 64 * 1024, 0, 4),
-        Err(LogError::Corrupt(_))
+        Err(LogError::Corrupt { .. })
     ));
 }
 
@@ -695,7 +697,7 @@ fn rule4_lost_first_sector_on_k4_fresh_segment_is_refused() {
 
     assert!(matches!(
         open_k(&disk, 64 * 1024, 0, 4),
-        Err(LogError::Corrupt(_))
+        Err(LogError::Corrupt { .. })
     ));
 }
 
@@ -1081,7 +1083,8 @@ fn scan_copied_segment_checks_hole_is_damage_starting_at_offset() {
             append_sync(&mut wal, &clock, &i.to_le_bytes()).unwrap();
         }
         wal.release_before(Lsn(17)).unwrap();
-        for i in 17..25u32 {
+        // Fill seg 3 and pre-prepared fresh seg 4, rolling into reused seg 5 (Lsn 33).
+        for i in 17..33u32 {
             append_sync(&mut wal, &clock, &i.to_le_bytes()).unwrap();
         }
         let seg_name = latest_seg_name(&disk);
@@ -1089,16 +1092,16 @@ fn scan_copied_segment_checks_hole_is_damage_starting_at_offset() {
         assert_eq!(disk.read_file(DIR, &seg_name).unwrap()[56], 1);
 
         if overlap {
-            // b1 (c=0, Lsn 26) and b2 (c=1, Lsn 27) overlap in flight.
+            // b1 (c=0, Lsn 34) and b2 (c=1, Lsn 35) overlap in flight.
             wal.begin_append(&recs(&[b"b1"])).unwrap();
             wal.begin_append(&recs(&[b"b2"])).unwrap();
             clock.advance(500_000);
-            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(26));
-            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(27));
+            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(34));
+            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(35));
         } else {
-            // Sequential: b2 has c=0, proving Lsn 26 was durable before b2 began.
-            assert_eq!(append_sync(&mut wal, &clock, b"b1").unwrap(), Lsn(26));
-            assert_eq!(append_sync(&mut wal, &clock, b"b2").unwrap(), Lsn(27));
+            // Sequential: b2 has c=0, proving Lsn 34 was durable before b2 began.
+            assert_eq!(append_sync(&mut wal, &clock, b"b1").unwrap(), Lsn(34));
+            assert_eq!(append_sync(&mut wal, &clock, b"b2").unwrap(), Lsn(35));
         }
         wal.close().unwrap();
 

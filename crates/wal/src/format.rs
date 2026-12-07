@@ -4406,7 +4406,9 @@ mod tests {
                         assert_eq!(ph.max_in_flight, k);
                         assert_eq!(ph.pad, 32);
                     }
-                    other => panic!("expected Header for ({c}, {k}), got {other:?}"),
+                    Peek::End => panic!("expected Header for ({c}, {k}), got End"),
+                    Peek::Wrong(why) => panic!("expected Header for ({c}, {k}), got Wrong({why})"),
+                    Peek::Bad(why) => panic!("expected Header for ({c}, {k}), got Bad({why})"),
                 }
             }
 
