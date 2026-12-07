@@ -189,6 +189,18 @@ pub trait Log: Send + 'static {
     /// open) returns [`LogError::Busy`].
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError>;
 
+    /// Starts appending `records` with `promise` ([`Promise::Replicated`] when
+    /// any command in the batch asked for replicated-memory acknowledgement,
+    /// otherwise [`Promise::Durable`]).
+    ///
+    /// Logs with a single commit point ignore `promise` and delegate to
+    /// [`Log::begin_append`]. A replicated log passes `promise` through so a
+    /// batch containing a [`Promise::Replicated`] command can request early
+    /// replicated-memory acknowledgements while purely durable batches do not.
+    fn begin_append_with(&mut self, records: &Records, _promise: Promise) -> Result<(), LogError> {
+        self.begin_append(records)
+    }
+
     /// Starts appending one group record, as
     /// [`put_group_record`](crate::record::put_group_record) writes it, alone
     /// in a batch of its own, at the position `last() + 1`. It is an append as

@@ -1257,6 +1257,10 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// hooks run, once it is durable.
     durable: Lsn,
     building: Records,
+    /// Batch promise carried by `building` ([`Promise::Replicated`] when any
+    /// command in the batch asked for replicated-memory acknowledgement,
+    /// otherwise [`Promise::Durable`]).
+    building_promise: Promise,
     /// The last positions of the batches currently in flight, oldest first.
     flying: Flying,
     /// Cleared as each append ends ([`Engine::append_stamp`]).
@@ -1517,6 +1521,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             settled: last,
             durable,
             building: Records::new(),
+            building_promise: Promise::Durable,
             flying,
             stamp: Arc::default(),
             change: None,
@@ -2170,6 +2175,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             // Nothing to record. The reply may still rest on facts that are
             // not durable yet, so it waits for them like any other.
             self.stats.accepted += 1;
+            if promise == Promise::Replicated && !self.building.is_empty() {
+                self.building_promise = Promise::Replicated;
+            }
             let position = self.position();
             self.hold_at(
                 at,
@@ -2224,6 +2232,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
         };
         self.stats.accepted += 1;
+        if promise == Promise::Replicated {
+            self.building_promise = Promise::Replicated;
+        }
         let position = Position {
             partition: self.cfg.partition,
             lsn,
@@ -3463,6 +3474,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             });
         }
         self.buf_trim.reset_batch();
+        self.building_promise = Promise::Durable;
         self.change = Some(Change {
             before: std::mem::take(&mut self.building),
             record,
@@ -3757,7 +3769,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             && !self.building.is_empty()
             && !self.hold_back()
         {
-            match self.log.begin_append(&self.building) {
+            match self
+                .log
+                .begin_append_with(&self.building, self.building_promise)
+            {
                 Ok(()) => {
                     self.flying.push(self.assigned);
                     let records = self.building.len();
@@ -4022,6 +4037,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     fn finish_batch(&mut self, records: usize, batch_bytes: usize) {
         self.building.clear();
+        self.building_promise = Promise::Durable;
         let total = self.buffer_bytes();
         if let Some((tb, te, tr, ty)) = self.buf_trim.on_flush(
             records,
@@ -5414,6 +5430,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.starting.clear();
         self.sub_ends.clear();
         self.building.clear();
+        self.building_promise = Promise::Durable;
         self.buf_trim.reset_batch();
         self.buf_trim.reset_window();
         self.flying.clear();

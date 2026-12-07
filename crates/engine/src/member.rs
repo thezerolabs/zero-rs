@@ -281,7 +281,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         self.hand_outs(replica, out);
         let mut appended = false;
         if let Some(seat) = self.seat.as_mut() {
-            seat.feed.settle(replica);
+            seat.feed.settle_at(replica, replica.commit_mem());
             seat.engine.tick();
             let before = out.len();
             seat.feed.submit(replica, out, written);
@@ -389,9 +389,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         let Some(mut seat) = self.seat.take() else {
             return;
         };
-        // What the group committed while this replica was the primary is
-        // durable, and what rests on it is released.
-        seat.feed.settle(replica);
+        // What the group committed while this replica was the primary settles
+        // at its respective point: Replicated items up to `commit_mem`, Durable
+        // items up to `commit` only.
+        seat.feed.settle_at(replica, replica.commit_mem());
         let stopped = replica.role() == Role::Stopped;
         if stopped {
             seat.feed.stop();

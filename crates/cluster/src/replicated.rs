@@ -28,7 +28,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogReader, Lsn, Records, RefusalCode};
+use zr_core::{Log, LogError, LogReader, Lsn, Promise, Records, RefusalCode};
 use zr_wal::batch::BATCH_HEADER;
 
 use crate::replica::{Output, Replica};
@@ -248,6 +248,9 @@ struct Cell {
     /// The batch the engine asked to append, not yet given to the replica.
     pending: Records,
     has_pending: bool,
+    /// Promise carried by `pending` (`Promise::Replicated` when any command in
+    /// the batch asked for replicated-memory acknowledgement).
+    pending_promise: Promise,
     /// A single group-change record asked via [`Log::begin_change`], kept
     /// separate from `pending` so it is never batched with other records.
     pending_change: Option<Vec<u8>>,
@@ -300,6 +303,7 @@ pub fn replicated(
         end: None,
         pending: Records::new(),
         has_pending: false,
+        pending_promise: Promise::Durable,
         pending_change: None,
         flying: None,
         flying_change: false,
@@ -339,6 +343,10 @@ impl Log for ReplicatedLog {
     }
 
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        self.begin_append_with(records, Promise::Durable)
+    }
+
+    fn begin_append_with(&mut self, records: &Records, promise: Promise) -> Result<(), LogError> {
         let mut cell = lock(&self.cell);
         if let Some(end) = cell.end {
             return Err(end.error());
@@ -365,6 +373,7 @@ impl Log for ReplicatedLog {
             cell.pending.push(record);
         }
         cell.has_pending = true;
+        cell.pending_promise = promise;
         Ok(())
     }
 
@@ -522,11 +531,12 @@ impl Feed {
             return false;
         }
         let first = replica.head().next();
-        match replica.submit(&cell.pending, out) {
+        match replica.submit_with_promise(&cell.pending, cell.pending_promise, out) {
             Ok(last) => {
                 written(first, &cell.pending);
                 let hash = replica.hash_at(last).unwrap_or(0);
                 cell.has_pending = false;
+                cell.pending_promise = Promise::Durable;
                 cell.flying = Some((last, hash));
                 cell.flying_change = false;
                 true

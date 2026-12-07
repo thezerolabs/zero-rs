@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, Scrub};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Promise, Records, Scrub};
 
 /// Every record the engine has handed to the log, in order. Record `n` is at
 /// index `n - 1`. Shared between the tap and the history.
@@ -74,6 +74,19 @@ impl Log for Tap {
             written.extend(records.iter().map(<[u8]>::to_vec));
         }
         let result = self.inner.begin_append(records);
+        if result.is_ok() {
+            self.end += records.len() as u64;
+        }
+        result
+    }
+
+    fn begin_append_with(&mut self, records: &Records, promise: Promise) -> Result<(), LogError> {
+        {
+            let mut written = lock(&self.written);
+            written.truncate(self.end as usize);
+            written.extend(records.iter().map(<[u8]>::to_vec));
+        }
+        let result = self.inner.begin_append_with(records, promise);
         if result.is_ok() {
             self.end += records.len() as u64;
         }
