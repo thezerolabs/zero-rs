@@ -165,7 +165,7 @@ impl Seal for BoxedSeal {
         number: u64,
         aad: &[u8; AAD_LEN],
         payload: &mut [u8],
-        tag: &mut [u8; TAG_LEN],
+        tag: &[u8; TAG_LEN],
     ) -> Result<(), SealRefused> {
         self.0.open(number, aad, payload, tag)
     }
@@ -2436,8 +2436,7 @@ impl<V: Verbs> PeerSender<V> {
         let current_closed = self
             .shared
             .current_session()
-            .filter(|s| s.state.is_closed_or_later())
-            .cloned();
+            .filter(|s| s.state.is_closed_or_later());
         if let Some(session) = current_closed {
             self.fall_back_session(&session, now);
         }

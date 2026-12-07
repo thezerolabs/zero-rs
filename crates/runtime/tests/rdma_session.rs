@@ -282,7 +282,7 @@ impl Seal for TrackedSeal {
         number: u64,
         aad: &[u8; AAD_LEN],
         payload: &mut [u8],
-        tag: &mut [u8; TAG_LEN],
+        tag: &[u8; TAG_LEN],
     ) -> Result<(), Refused> {
         self.inner.open(number, aad, payload, tag)?;
         self.ledger.lock().unwrap().opened += 1;
