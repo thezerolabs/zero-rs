@@ -56,11 +56,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
 use zr_core::record::RecordView;
-use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
+use zr_core::{Lsn, Nanos, Promise, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_len, decode_batch_header, encode_batch};
 
-use crate::config::{Config, MAX_REPLICAS, QueryMode};
+use crate::config::{Config, MAX_REPLICAS, MemoryAcks, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
 use crate::members::{
@@ -263,6 +263,47 @@ pub struct Counters {
     pub head_holds: u64,
     /// Total nanoseconds spent holding client appends for a learner.
     pub head_hold_ns: u64,
+    /// `PrepareOk` messages sent carrying a memory point strictly above the
+    /// durable head (`memory > head`).
+    pub memory_acks_sent: u64,
+    /// Distinct times a memory head or memory commit point was capped by
+    /// `max_unsynced_bytes` or `max_unsynced_age`.
+    pub memory_fallback_bound: u64,
+    /// Times a wanted batch fell back to durable commit on the primary because
+    /// a required voting member's memory head was behind (for example down or
+    /// lagging under [`crate::MemoryQuorum::All`]).
+    pub memory_fallback_member_behind: u64,
+    /// Times a replica fell back to durable-only behaviour because at least one
+    /// peer link negotiated protocol version 1.
+    pub memory_fallback_peer_version: u64,
+    /// Times the primary refused `submit` or `submit_with_promise` with
+    /// `Overloaded` because the memory-vs-durable backlog reached
+    /// `max_unsynced_bytes` or `max_unsynced_age`.
+    pub memory_backlog_refused: u64,
+}
+
+/// Live snapshot of a replica's unsynced replicated-memory state.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Volatile replicated-memory commit point (`>= commit`).
+    pub commit_mem: Lsn,
+    /// Durable commit point.
+    pub commit: Lsn,
+    /// Whether replicated-memory acknowledgements are currently active
+    /// ([`MemoryAcks::On`], voting member, at least two voting members, and no
+    /// peer link below protocol version 2).
+    pub active: bool,
+    /// Number of batches above `held` whose disk writes have not yet completed.
+    pub unsynced_batches: usize,
+    /// Total encoded bytes of batches in the log above `held`.
+    pub unsynced_bytes: u64,
+    /// Age in nanoseconds of the oldest unsynced batch above `held`, or `0`
+    /// when `unsynced_batches == 0`.
+    pub oldest_unsynced_age: Nanos,
+    /// On a primary whose `commit_mem` lags its latest wanted batch, the node
+    /// number of a voting member with the lowest memory head below the target,
+    /// if any.
+    pub slowest_member: Option<u16>,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -1053,6 +1094,9 @@ pub struct Replica {
     writes: usize,
     log: Log,
     commit: u64,
+    /// Volatile replicated-memory commit point (`>= commit`). Never written to
+    /// the superblock and never moves backward within an incarnation.
+    commit_mem: u64,
     /// How far the log may be read from the store (D339).
     readable: u64,
     /// How far the store is known to hold the log: the end of the longest
@@ -1067,6 +1111,9 @@ pub struct Replica {
     base_after: u64,
     // As primary.
     acks: Vec<u64>,
+    /// Per-voting-member highest memory head acknowledged in the current view
+    /// (always at least `acks[j]`). Learners are excluded by construction.
+    acks_mem: Vec<u64>,
     /// For each backup heard recovering in this view, the heartbeat round
     /// after the one this replica had reached then: an acknowledgement that
     /// carries an earlier round was sent before the backup started again,
@@ -1099,6 +1146,11 @@ pub struct Replica {
     /// nothing frees it of that (D382).
     kept_until: Nanos,
     primary_commit: u64,
+    /// Highest `commit_mem` heard from the primary of the current view.
+    primary_commit_mem: u64,
+    /// Highest position in the current view for which an early memory
+    /// acknowledgement was requested (as primary or as backup).
+    wanted_mem: u64,
     /// No later than the head of the log its view started with, as far as
     /// it knows: the head a primary started its view with, and for a
     /// backup the least head the primary of its view has shown it, which
@@ -1107,6 +1159,8 @@ pub struct Replica {
     view_head: u64,
     seen_round: u64,
     sent_ack: u64,
+    /// Highest `memory` head sent in a `PrepareOk` during the current view.
+    sent_mem_ack: u64,
     echo: bool,
     /// When it last heard from the primary of its view, or, in a view
     /// change, when it took the view up.
@@ -1116,7 +1170,17 @@ pub struct Replica {
     asking: Option<Asking>,
     sync: Option<Sync>,
     probe: Option<Probe>,
-    early: BTreeMap<u64, (MarkedHeader, Bytes)>,
+    early: BTreeMap<u64, (MarkedHeader, Bytes, u8)>,
+    /// Enqueue timestamps `(first, last, at, seq)` for batches appended or
+    /// replaced while [`MemoryAcks::On`] is configured, ordered by `first`
+    /// and pruned once `last <= min(held, commit)`.
+    queued_at: VecDeque<(u64, u64, Nanos, u64)>,
+    /// Peer nodes whose negotiated link version is below 2. While non-empty,
+    /// memory acknowledgements behave as [`MemoryAcks::Off`].
+    v1_peers: BTreeSet<u16>,
+    /// Deduplication token `(target, held, age_capped)` for
+    /// `Counters::memory_fallback_bound`.
+    bound_noted: Option<(u64, u64, bool)>,
     // In a view change.
     /// It started, in a group of more than one, from a superblock that
     /// says it voted in the last view, whose primary it is: it may have led
@@ -1241,6 +1305,11 @@ impl Replica {
         let members = record.members.clone();
         let me_pos = match member_role {
             MemberRole::Member => {
+                if config.memory_acks.is_on() && members.len() < 2 {
+                    return Err(BootError(
+                        "memory acknowledgements require at least two voting members",
+                    ));
+                }
                 let pos = members.position_of(config.replica, stint);
                 if pos.is_none() {
                     return Err(BootError("this node and stint are not in the member list"));
@@ -1350,10 +1419,12 @@ impl Replica {
             writes: 0,
             log,
             commit: base,
+            commit_mem: base,
             readable: base,
             held: base,
             base_after: 0,
             acks: vec![0; n],
+            acks_mem: vec![0; n],
             recovered: vec![0; n],
             rounds: vec![0; n],
             round: 0,
@@ -1366,9 +1437,12 @@ impl Replica {
             promised_until: 0,
             kept_until: 0,
             primary_commit: 0,
+            primary_commit_mem: 0,
+            wanted_mem: 0,
             view_head: u64::MAX,
             seen_round: 0,
             sent_ack: 0,
+            sent_mem_ack: 0,
             echo: false,
             last_heard: now,
             patience: config.election_timeout,
@@ -1376,6 +1450,9 @@ impl Replica {
             sync: None,
             probe: None,
             early: BTreeMap::new(),
+            queued_at: VecDeque::new(),
+            v1_peers: BTreeSet::new(),
+            bound_noted: None,
             barred: false,
             deadline: now,
             svc: 0,
@@ -1472,6 +1549,7 @@ impl Replica {
                 r.view = sb.voted_view;
                 r.log_view = sb.view;
                 r.commit = c;
+                r.commit_mem = c;
                 r.sb = sb;
                 r.sb_durable = sb;
                 // It may have followed a later view than its superblock
@@ -2037,17 +2115,31 @@ impl Replica {
             Body::StartView { commit, head, .. } => {
                 self.on_start_view(now, from, view, commit, head, out)
             }
-            Body::Prepare { commit, frame, .. } => {
-                self.on_prepare(now, from, view, commit, frame, out)
-            }
+            Body::Prepare {
+                commit,
+                commit_mem,
+                want,
+                frame,
+            } => self.on_prepare(now, from, view, commit, commit_mem, want, frame, out),
             Body::PrepareOk {
                 head,
                 hash,
                 round,
                 lease,
+                memory,
+                memory_hash,
                 ..
             } => {
-                if self.on_prepare_ok(from_pos, view, head, hash, round, lease) {
+                if self.on_prepare_ok(
+                    from_pos,
+                    view,
+                    head,
+                    hash,
+                    memory,
+                    memory_hash,
+                    round,
+                    lease,
+                ) {
                     self.heard[from_pos] = now;
                     self.peer_heard[from_pos] = Some(now);
                 }
@@ -3440,6 +3532,7 @@ impl Replica {
             // Strict R4 order: cut everything above `commit_at` FIRST and wait for
             // `DiskDone::Done` before issuing the adopting superblock pair.
             let _ = self.log.truncate_after(commit_at);
+            self.truncate_queued_at(commit_at);
             let _ = self.past.split_off(&(commit_at.saturating_add(1)));
             self.held = self.held.min(commit_at);
             self.cache.retain(|&first, _| first <= commit_at);
@@ -3512,6 +3605,7 @@ impl Replica {
     fn reset_tables_for_members(&mut self, now: Nanos) {
         let n = self.members.len();
         self.acks = vec![0; n];
+        self.acks_mem = vec![0; n];
         self.recovered = vec![0; n];
         self.rounds = vec![0; n];
         self.round = 0;
@@ -3529,9 +3623,15 @@ impl Replica {
         self.blocked_since = None;
         self.promised_until = 0;
         self.kept_until = 0;
+        self.primary_commit_mem = 0;
+        self.wanted_mem = 0;
         self.seen_round = 0;
         self.sent_ack = 0;
+        self.sent_mem_ack = 0;
         self.echo = false;
+        self.bound_noted = None;
+        self.v1_peers
+            .retain(|&node| self.members.position_of_node(node).is_some());
         self.asking = None;
         self.sync = None;
         self.probe = None;
@@ -3596,7 +3696,9 @@ impl Replica {
         self.view = self.record.first_view;
         self.log_view = self.record.first_view;
         self.commit = self.commit.max(ad.commit_at);
+        self.commit_mem = self.commit_mem.max(self.commit);
         self.primary_commit = self.commit;
+        self.primary_commit_mem = self.commit_mem;
         self.view_head = self.commit;
         self.advance_held();
         if let Some(lsn) = ad.install_lsn {
@@ -4062,11 +4164,32 @@ impl Replica {
         }
     }
 
-    /// Appends `records` as one batch, if this replica is the primary.
+    /// Appends `records` as one batch asking for [`Promise::Durable`] (no early
+    /// memory acknowledgement requested), if this replica is the primary.
     /// Returns the position of the last record. The batch is committed
     /// once [`Output::Committed`] reaches that position and the chain hash
     /// there is still the one [`Replica::hash_at`] gives now.
     pub fn submit(&mut self, records: &Records, out: &mut Vec<Output>) -> Result<Lsn, Refusal> {
+        self.submit_with_promise(records, Promise::Durable, out)
+    }
+
+    /// Appends `records` as one batch under `promise`, if this replica is the
+    /// primary. When `promise` is [`Promise::Replicated`] and
+    /// [`Replica::memory_acks_active`] is `true`, the outgoing `Prepare` asks
+    /// voting backups for an immediate memory acknowledgement (`want = Q`).
+    /// Otherwise `want` is `0`.
+    ///
+    /// While `commit_mem` leads the durable `commit` point, appends that would
+    /// exceed `max_unsynced_bytes` or arrive after `max_unsynced_age` from the
+    /// oldest uncommitted batch are refused immediately with
+    /// [`RefusalCode::Overloaded`]. `pipeline` always counts from the durable
+    /// `commit` point.
+    pub fn submit_with_promise(
+        &mut self,
+        records: &Records,
+        promise: Promise,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(Refusal::overloaded(1));
         }
@@ -4099,6 +4222,18 @@ impl Replica {
         {
             return Err(Refusal::overloaded(1));
         }
+        if let MemoryAcks::On {
+            max_unsynced_bytes,
+            max_unsynced_age,
+            ..
+        } = self.cfg.memory_acks
+            && self.memory_acks_active()
+            && self.commit_mem > self.commit
+            && self.memory_backlog_exceeded(len as u64, max_unsynced_bytes, max_unsynced_age)
+        {
+            self.counters.memory_backlog_refused += 1;
+            return Err(Refusal::overloaded(1));
+        }
         let head = self.log.head();
         let Some(parent) = self.log.hash_at(head) else {
             self.counters.anomalies += 1;
@@ -4114,11 +4249,23 @@ impl Replica {
             .map_err(|_| Refusal::new(RefusalCode::Internal, "a new batch failed its checks"))?;
         self.append(h, frame.clone(), out);
         self.batches_appended = self.batches_appended.saturating_add(1);
+        let want = if promise != Promise::Replicated {
+            0
+        } else if let Some(q) = self.active_memory_quorum() {
+            self.wanted_mem = self.wanted_mem.max(h.last().0);
+            q
+        } else {
+            if self.cfg.memory_acks.is_on() && !self.v1_peers.is_empty() {
+                self.counters.memory_fallback_peer_version += 1;
+            }
+            0
+        };
         let commit = self.commit;
+        let commit_mem = self.wire_commit_mem();
         let body = Body::Prepare {
             commit,
-            commit_mem: commit,
-            want: 0,
+            commit_mem,
+            want,
             frame,
         };
         self.send_all_with_learner(body, out);
@@ -4235,7 +4382,7 @@ impl Replica {
                 node,
                 Body::Commit {
                     commit: self.commit,
-                    commit_mem: self.commit,
+                    commit_mem: self.wire_commit_mem(),
                     head: self.log.head(),
                     round: self.round,
                 },
@@ -4432,9 +4579,10 @@ impl Replica {
             extra,
         });
         let commit = self.commit;
+        let commit_mem = self.wire_commit_mem();
         let body = Body::Prepare {
             commit,
-            commit_mem: commit,
+            commit_mem,
             want: 0,
             frame,
         };
@@ -4723,9 +4871,97 @@ impl Replica {
         }
     }
 
-    /// Its commit point.
+    /// Its durable commit point.
     pub fn commit(&self) -> Lsn {
         Lsn(self.commit)
+    }
+
+    /// Its volatile replicated-memory commit point (`>= commit`). Never moves
+    /// backward within an incarnation, and always equals [`Replica::commit`]
+    /// while [`MemoryAcks::Off`] is in force.
+    pub fn commit_mem(&self) -> Lsn {
+        Lsn(self.commit_mem)
+    }
+
+    /// Returns whether replicated-memory acknowledgements are currently active
+    /// on this replica: [`MemoryAcks::On`], voting member role, at least two
+    /// voting members, and no peer link below protocol version 2.
+    pub fn memory_acks_active(&self) -> bool {
+        self.cfg.memory_acks.is_on()
+            && self.member_role == MemberRole::Member
+            && self.members.len() >= 2
+            && self.v1_peers.is_empty()
+    }
+
+    /// Records the negotiated peer protocol `version` on the link to `peer`.
+    ///
+    /// Replicated-memory acknowledgements stay off while any known peer link
+    /// speaks a version below 2. Entering version-1 fallback keeps
+    /// [`Replica::commit_mem`] monotonic, clears pending speculative memory
+    /// tracking (`acks_mem` clamped to durable `acks`, `wanted_mem` cleared),
+    /// and emits only version-1-compatible field values on the wire until
+    /// every peer link reports version 2 or later.
+    pub fn set_peer_version(&mut self, peer: u16, version: u16) {
+        if peer == self.cfg.replica || peer == NO_NODE {
+            return;
+        }
+        if version >= 2 {
+            self.v1_peers.remove(&peer);
+        } else {
+            let was_empty = self.v1_peers.is_empty();
+            self.v1_peers.insert(peer);
+            if was_empty {
+                for (mem, &dur) in self.acks_mem.iter_mut().zip(self.acks.iter()) {
+                    *mem = dur;
+                }
+                self.wanted_mem = 0;
+                self.bound_noted = None;
+            }
+        }
+    }
+
+    /// Clears any recorded peer protocol version entry for `peer` (for example
+    /// once `peer` has been removed from the group and its link closed).
+    pub fn clear_peer_version(&mut self, peer: u16) {
+        self.v1_peers.remove(&peer);
+    }
+
+    /// Returns a live snapshot of this replica's unsynced replicated-memory
+    /// state at monotonic time `now`.
+    pub fn memory_stats(&self, now: Nanos) -> MemoryStats {
+        let active = self.memory_acks_active();
+        let unsynced_batches = if self.writes == 0 {
+            0
+        } else if self.cfg.memory_acks.is_on() {
+            let start = self.queued_at.partition_point(|e| e.1 <= self.held);
+            self.queued_at
+                .range(start..)
+                .filter(|e| e.3 > self.done_seq)
+                .count()
+        } else {
+            let i0 = self.log.index_after(self.held);
+            self.log
+                .entries()
+                .range(i0..)
+                .filter(|e| e.written > self.done_seq)
+                .count()
+        };
+        let unsynced_bytes = self.log.bytes_after(self.held);
+        let oldest_unsynced_age = if unsynced_batches == 0 {
+            0
+        } else {
+            self.oldest_unsynced_age(now)
+        };
+        let slowest_member = self.slowest_memory_member(now);
+        MemoryStats {
+            commit_mem: Lsn(self.commit_mem),
+            commit: Lsn(self.commit),
+            active,
+            unsynced_batches,
+            unsynced_bytes,
+            oldest_unsynced_age,
+            slowest_member,
+        }
     }
 
     /// The last position of its log.
@@ -5361,6 +5597,9 @@ impl Replica {
             written: seq,
             total: 0,
         });
+        if self.cfg.memory_acks.is_on() {
+            self.record_queued_at(first, h.last().0, seq);
+        }
         self.note_learner_mark(first, marked, &frame);
         self.remember(first, hash, frame);
     }
@@ -5382,6 +5621,9 @@ impl Replica {
         };
         let seq = self.issue(op, Pending::Write, out);
         self.log.rewritten_marked(i, h, marked, seq);
+        if self.cfg.memory_acks.is_on() {
+            self.record_queued_at(first, h.last().0, seq);
+        }
         self.held = self.held.min(first - 1);
         if i > 0 && self.log.get(i - 1).hash.is_none() {
             self.log.learn(i - 1, h.parent, None);
@@ -5526,6 +5768,7 @@ impl Replica {
             })
             .collect();
         let _ = self.log.truncate_after(after);
+        self.truncate_queued_at(after);
         self.held = self.held.min(self.log.head());
         for (first, entry) in moved {
             self.past.insert(first, entry);
@@ -5551,6 +5794,15 @@ impl Replica {
         }
         if after < self.commit {
             self.counters.anomalies += 1;
+            return;
+        }
+        if after < self.commit_mem {
+            self.counters.anomalies += 1;
+            debug_assert!(
+                after >= self.commit_mem,
+                "cut after {after} falls below memory commit point {}",
+                self.commit_mem
+            );
             return;
         }
         if self.log.head() <= after {
@@ -5584,6 +5836,7 @@ impl Replica {
             self.move_tail_to_past(cut_last);
         }
         let removed = self.log.truncate_after(after);
+        self.truncate_queued_at(after);
         self.held = self.held.min(self.log.head());
         self.counters.truncated += removed as u64;
         if self.past.is_empty() {
@@ -5604,17 +5857,27 @@ impl Replica {
         self.learner_named_marks.retain(|&first, _| first <= after);
     }
 
-    /// Removes the batches after `after`. Never at or below the commit
-    /// point (D316).
+    /// Removes the batches after `after`. Never at or below the durable commit
+    /// point (D316) or the volatile memory commit point within an incarnation.
     fn truncate(&mut self, after: u64, out: &mut Vec<Output>) {
         if after < self.commit || (!self.anchored && after < self.recorded_commit()) {
             self.counters.anomalies += 1;
+            return;
+        }
+        if after < self.commit_mem {
+            self.counters.anomalies += 1;
+            debug_assert!(
+                after >= self.commit_mem,
+                "truncation after {after} cuts below memory commit point {}",
+                self.commit_mem
+            );
             return;
         }
         if self.log.head() <= after {
             return;
         }
         let removed = self.log.truncate_after(after);
+        self.truncate_queued_at(after);
         self.held = self.held.min(self.log.head());
         self.counters.truncated += removed as u64;
         self.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
@@ -5644,6 +5907,8 @@ impl Replica {
             return;
         }
         self.commit = c;
+        self.commit_mem = self.commit_mem.max(c);
+        self.prune_queued_at();
         self.blocked_since = None;
         out.push(Output::Committed { lsn: Lsn(c) });
         let since = self
@@ -5702,6 +5967,7 @@ impl Replica {
             self.held = e.last;
             i += 1;
         }
+        self.prune_queued_at();
     }
 
     /// Whether the log is whole, so that a view may start from it (D315):
@@ -5743,6 +6009,7 @@ impl Replica {
             });
         }
         self.acks.fill(0);
+        self.acks_mem.fill(0);
         self.recovered.fill(0);
         self.rounds.fill(0);
         self.round = 0;
@@ -5750,10 +6017,14 @@ impl Replica {
         self.sent.clear();
         self.blocked_since = None;
         self.primary_commit = 0;
+        self.primary_commit_mem = 0;
+        self.wanted_mem = 0;
         self.view_head = u64::MAX;
         self.seen_round = 0;
         self.sent_ack = 0;
+        self.sent_mem_ack = 0;
         self.echo = false;
+        self.bound_noted = None;
         self.asking = None;
         self.sync = None;
         self.probe = None;
@@ -5855,7 +6126,7 @@ impl Replica {
         }
         let body = Body::Commit {
             commit: self.commit,
-            commit_mem: self.commit,
+            commit_mem: self.wire_commit_mem(),
             head: self.log.head(),
             round: self.round,
         };
@@ -5865,6 +6136,259 @@ impl Replica {
             pending.retry_at_heartbeat = false;
         }
         self.sample_learner_and_eval(now, out);
+    }
+
+    fn active_memory_quorum(&self) -> Option<u8> {
+        if !self.memory_acks_active() {
+            return None;
+        }
+        let quorum = self.cfg.memory_acks.quorum()?;
+        u8::try_from(quorum.count(self.members.len())).ok()
+    }
+
+    fn wire_commit_mem(&self) -> u64 {
+        if self.memory_acks_active() {
+            self.commit_mem
+        } else {
+            self.commit
+        }
+    }
+
+    /// Stops `pos` strictly before the first unadopted control entry above
+    /// `max(commit, record.q)`.
+    fn control_cap(&self, pos: u64) -> u64 {
+        match self.log.first_marked_after(self.commit.max(self.record.q)) {
+            Some(q) => pos.min(q.saturating_sub(1)),
+            None => pos,
+        }
+    }
+
+    /// Whether the durable superblock has anchored this replica and recorded
+    /// the current view as both view and log view (plus active epoch).
+    fn mem_ready(&self) -> bool {
+        self.epoch_durable()
+            && self.anchored
+            && !self.sb_durable.recovering
+            && self.sb_durable.view == self.view
+            && self.sb_durable.voted_view == self.view
+    }
+
+    fn record_queued_at(&mut self, first: u64, last: u64, seq: u64) {
+        let entry = (first, last, self.last_now, seq);
+        if self.queued_at.back().is_none_or(|e| e.0 < first) {
+            self.queued_at.push_back(entry);
+            return;
+        }
+        let i = self.queued_at.partition_point(|e| e.0 < first);
+        if let Some(slot) = self.queued_at.get_mut(i)
+            && slot.0 == first
+        {
+            *slot = entry;
+        } else {
+            self.queued_at.insert(i, entry);
+        }
+    }
+
+    fn prune_queued_at(&mut self) {
+        if self.queued_at.is_empty() {
+            return;
+        }
+        let durable = self.held.min(self.commit);
+        let floor = durable.max(self.log.base());
+        while self.queued_at.front().is_some_and(|e| e.1 <= floor) {
+            self.queued_at.pop_front();
+        }
+    }
+
+    fn truncate_queued_at(&mut self, after: u64) {
+        while self.queued_at.back().is_some_and(|e| e.0 > after) {
+            self.queued_at.pop_back();
+        }
+    }
+
+    fn oldest_unsynced_age(&self, now: Nanos) -> Nanos {
+        if self.queued_at.is_empty() || self.writes == 0 {
+            return 0;
+        }
+        let start = self.queued_at.partition_point(|e| e.1 <= self.held);
+        self.queued_at
+            .range(start..)
+            .filter(|e| e.3 > self.done_seq)
+            .map(|e| e.2)
+            .min()
+            .map_or(0, |at| now.saturating_sub(at))
+    }
+
+    fn oldest_uncommitted_age(&self, now: Nanos) -> Nanos {
+        if self.queued_at.is_empty() {
+            return 0;
+        }
+        let start = self.queued_at.partition_point(|e| e.1 <= self.commit);
+        self.queued_at
+            .range(start..)
+            .map(|e| e.2)
+            .min()
+            .map_or(0, |at| now.saturating_sub(at))
+    }
+
+    fn memory_backlog_exceeded(
+        &self,
+        next_len: u64,
+        max_unsynced_bytes: u64,
+        max_unsynced_age: Nanos,
+    ) -> bool {
+        let gap_bytes = self.log.bytes_after(self.commit);
+        if gap_bytes.saturating_add(next_len) > max_unsynced_bytes {
+            return true;
+        }
+        self.oldest_uncommitted_age(self.last_now) > max_unsynced_age
+    }
+
+    fn note_bound(&mut self, target: u64, bounded: bool, age_capped: bool) {
+        if !bounded {
+            self.bound_noted = None;
+            return;
+        }
+        let tag = (target, self.held, age_capped);
+        if self.bound_noted != Some(tag) {
+            self.bound_noted = Some(tag);
+            self.counters.memory_fallback_bound += 1;
+        }
+    }
+
+    /// Highest intact, known-hash position at or below `ceiling` that this
+    /// replica may report from memory at `now`, capped by `max_unsynced_bytes`
+    /// and `max_unsynced_age`, stopping strictly before any unsynced marked
+    /// control entry. Returns `(point, bounded, age_capped)`.
+    fn capped_memory_head(&self, now: Nanos, ceiling: u64) -> (u64, bool, bool) {
+        let floor = self.held.min(ceiling);
+        let MemoryAcks::On {
+            max_unsynced_bytes,
+            max_unsynced_age,
+            ..
+        } = self.cfg.memory_acks
+        else {
+            return (floor, false, false);
+        };
+        if !self.memory_acks_active() || ceiling <= self.held || self.held < self.log.base() {
+            return (floor, false, false);
+        }
+        let i0 = self.log.index_after(self.held);
+        let Some(first_unsynced) = self.log.entries().get(i0) else {
+            return (floor, false, false);
+        };
+        if !first_unsynced.intact
+            || first_unsynced.hash.is_none()
+            || first_unsynced.marked
+            || first_unsynced.last > ceiling
+            || self.log.faulty().contains(&first_unsynced.first)
+        {
+            return (floor, false, false);
+        }
+        if self.oldest_unsynced_age(now) > max_unsynced_age {
+            return (floor, true, true);
+        }
+        let mut acc: u64 = 0;
+        let mut point = floor;
+        let mut bounded = false;
+        let mut i = i0;
+        while i < self.log.len() {
+            let e = self.log.get(i);
+            if e.last > ceiling
+                || !e.intact
+                || e.hash.is_none()
+                || e.marked
+                || self.log.faulty().contains(&e.first)
+            {
+                break;
+            }
+            let bytes = e
+                .header
+                .map_or(self.cfg.max_batch_bytes as u64, |h| h.len() as u64);
+            let next = acc.saturating_add(bytes);
+            if next > max_unsynced_bytes {
+                bounded = true;
+                break;
+            }
+            acc = next;
+            point = e.last;
+            i += 1;
+        }
+        (point, bounded, false)
+    }
+
+    fn slowest_memory_member(&self, now: Nanos) -> Option<u16> {
+        if !self.is_primary() || !self.memory_acks_active() || self.commit_mem >= self.wanted_mem {
+            return None;
+        }
+        let target = self.control_cap(self.log.head().min(self.wanted_mem));
+        if self.commit_mem >= target {
+            return None;
+        }
+        let own_mem = if self.mem_ready() && target > self.held {
+            self.capped_memory_head(now, target).0
+        } else {
+            self.held.min(target)
+        };
+        let me = self.me_pos;
+        let mut best: Option<(u64, u16)> = None;
+        for j in 0..self.members.len() {
+            let h = if Some(j) == me {
+                own_mem
+            } else {
+                self.acks_mem[j].max(self.acks[j])
+            };
+            if h < target {
+                let node = self.members.node(j);
+                if best.is_none_or(|(bh, bn)| (h, node) < (bh, bn)) {
+                    best = Some((h, node));
+                }
+            }
+        }
+        best.map(|(_, node)| node)
+    }
+
+    fn try_commit_mem(&mut self, now: Nanos) -> bool {
+        self.commit_mem = self.commit_mem.max(self.commit);
+        let MemoryAcks::On { quorum, .. } = self.cfg.memory_acks else {
+            return false;
+        };
+        if !self.memory_acks_active() || self.wanted_mem <= self.commit_mem {
+            self.bound_noted = None;
+            return false;
+        }
+        let target = self.log.head().min(self.wanted_mem);
+        let (own_mem, bounded, age_capped) = if self.mem_ready() && target > self.held {
+            self.capped_memory_head(now, target)
+        } else {
+            (self.held.min(target), false, false)
+        };
+        self.note_bound(target, bounded, age_capped);
+        let me = self.me_pos;
+        let n = self.members.len();
+        let mut buf = [0u64; MAX_REPLICAS as usize];
+        let points = &mut buf[..n];
+        for (j, slot) in points.iter_mut().enumerate() {
+            *slot = if Some(j) == me {
+                own_mem
+            } else {
+                self.acks_mem[j].max(self.acks[j])
+            };
+        }
+        points.sort_unstable_by(|a, b| b.cmp(a));
+        let q = quorum.count(n);
+        let raw = points[q - 1].min(self.wanted_mem);
+        let capped = self.control_cap(raw);
+        if capped > self.commit_mem && self.log.hash_at(capped).is_some() {
+            self.commit_mem = capped;
+        }
+        bounded
+    }
+
+    fn note_wanted(&mut self, mh: &MarkedHeader, want: u8) {
+        if want > 0 && !mh.marked && self.memory_acks_active() {
+            self.wanted_mem = self.wanted_mem.max(mh.header.last().0);
+        }
     }
 
     fn try_commit(&mut self, now: Nanos, out: &mut Vec<Output>) {
@@ -5879,7 +6403,12 @@ impl Replica {
         points.sort_unstable_by(|a, b| b.cmp(a));
         let q = self.members.quorum();
         let c = points[q - 1].max(self.snapshot_commit().unwrap_or(0));
+        let own_bounded = self.try_commit_mem(now);
         if c > self.commit {
+            let wanted_target = self.control_cap(c.min(self.wanted_mem));
+            if self.memory_acks_active() && wanted_target > self.commit_mem && !own_bounded {
+                self.counters.memory_fallback_member_behind += 1;
+            }
             self.set_commit(c, out);
         }
         self.try_commit_open_entry(now, out);
@@ -5969,12 +6498,15 @@ impl Replica {
     /// Takes a backup's acknowledgement. Returns whether it is one of this
     /// primary's view: then the backup has been heard from, whatever it
     /// holds.
+    #[allow(clippy::too_many_arguments)]
     fn on_prepare_ok(
         &mut self,
         j: usize,
         view: u64,
         head: u64,
         hash: u64,
+        memory: u64,
+        memory_hash: u64,
         round: u64,
         lease: u64,
     ) -> bool {
@@ -5990,6 +6522,17 @@ impl Replica {
             if let Some(Slot::Live { need, .. }) = self.slots.get_mut(j) {
                 *need = (*need).max(head);
             }
+        }
+        // A memory head below the durable head counts as the durable head.
+        if self.acks_mem[j] < self.acks[j] {
+            self.acks_mem[j] = self.acks[j];
+        }
+        if self.memory_acks_active()
+            && memory > self.acks_mem[j]
+            && round >= self.recovered[j]
+            && self.log.hash_at(memory) == Some(memory_hash)
+        {
+            self.acks_mem[j] = memory;
         }
         // The backup promised after it saw `round`, so after the round was
         // sent; counting from when it was sent, by this clock, and giving
@@ -6079,12 +6622,15 @@ impl Replica {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_prepare(
         &mut self,
         now: Nanos,
         from: u16,
         view: u64,
         commit: u64,
+        commit_mem: u64,
+        want: u8,
         frame: Bytes,
         out: &mut Vec<Output>,
     ) {
@@ -6106,20 +6652,48 @@ impl Replica {
             self.counters.anomalies += 1;
             return;
         }
+        let effective_want = if want == 0 {
+            0
+        } else if marked
+            || usize::from(want) < self.members.quorum()
+            || usize::from(want) > self.members.len()
+        {
+            self.counters.anomalies += 1;
+            0
+        } else if self.memory_acks_active() {
+            want
+        } else {
+            if self.member_role == MemberRole::Member
+                && self.cfg.memory_acks.is_on()
+                && !self.v1_peers.is_empty()
+            {
+                self.counters.memory_fallback_peer_version += 1;
+            }
+            0
+        };
         self.primary_commit = self.primary_commit.max(commit);
+        if self.memory_acks_active() {
+            self.primary_commit_mem = self.primary_commit_mem.max(commit_mem.max(commit));
+        }
         let Some(s) = self.sync.as_mut() else {
             return;
         };
         s.goal = s.goal.max(h.last().0);
-        self.offer(now, MarkedHeader { header: h, marked }, frame, out);
+        self.offer(
+            now,
+            MarkedHeader { header: h, marked },
+            frame,
+            effective_want,
+            out,
+        );
     }
 
     fn on_commit(&mut self, now: Nanos, from: u16, view: u64, body: Body, out: &mut Vec<Output>) {
         let Body::Commit {
             commit,
+            commit_mem,
             head,
             round,
-            ..
         } = body
         else {
             return;
@@ -6128,6 +6702,9 @@ impl Replica {
             return;
         }
         self.primary_commit = self.primary_commit.max(commit);
+        if self.memory_acks_active() {
+            self.primary_commit_mem = self.primary_commit_mem.max(commit_mem.max(commit));
+        }
         self.view_head = self.view_head.min(head);
         self.seen_round = self.seen_round.max(round);
         self.echo = true;
@@ -6169,9 +6746,16 @@ impl Replica {
         let Some(s) = &self.sync else {
             return;
         };
-        let c = self.r9_cap(self.primary_commit.min(s.matched));
+        let matched = s.matched;
+        let c = self.r9_cap(self.primary_commit.min(matched));
         if c > self.commit && self.log.hash_at(c).is_some() {
             self.set_commit(c, out);
+        }
+        if self.memory_acks_active() {
+            let cm = self.control_cap(self.primary_commit_mem.min(matched));
+            if cm > self.commit_mem && self.log.hash_at(cm).is_some() {
+                self.commit_mem = cm;
+            }
         }
     }
 
@@ -6261,10 +6845,31 @@ impl Replica {
         let Some(s) = &self.sync else {
             return;
         };
+        let matched = s.matched;
         let ready = self.sb_durable.view == self.view && self.sb_durable.voted_view == self.view;
-        let point = if ready { self.held.min(s.matched) } else { 0 };
-        if point > self.sent_ack || self.echo {
+        let mem_ready = self.mem_ready();
+        let point = if ready { self.held.min(matched) } else { 0 };
+        let mem_target = if mem_ready && self.memory_acks_active() {
+            matched.min(self.wanted_mem)
+        } else {
+            point
+        };
+        let (mem_point, bounded, age_capped) = if mem_target > point {
+            self.capped_memory_head(now, mem_target)
+        } else {
+            (point, false, false)
+        };
+        self.note_bound(mem_target, bounded, age_capped);
+        if point > self.sent_ack || mem_point > self.sent_mem_ack || self.echo {
             let hash = self.log.hash_at(point).unwrap_or(0);
+            let (memory, memory_hash) = if mem_point > point {
+                match self.log.hash_at(mem_point) {
+                    Some(h) => (mem_point, h),
+                    None => (point, hash),
+                }
+            } else {
+                (point, hash)
+            };
             let lease = match self.cfg.query_mode {
                 QueryMode::Lease => {
                     self.promise(now);
@@ -6277,13 +6882,17 @@ impl Replica {
                 hash,
                 round: self.seen_round,
                 lease,
-                memory: point,
-                memory_hash: hash,
+                memory,
+                memory_hash,
                 low_water: 0,
                 store: StorePosition::NONE,
             };
             self.send(self.primary_of(self.view), body, out);
             self.sent_ack = self.sent_ack.max(point);
+            self.sent_mem_ack = self.sent_mem_ack.max(memory);
+            if memory > point {
+                self.counters.memory_acks_sent += 1;
+            }
             self.echo = false;
         }
     }
@@ -6776,6 +7385,9 @@ impl Replica {
         self.install = None;
         self.status = Status::Normal;
         self.acks.fill(0);
+        self.acks_mem.fill(0);
+        self.wanted_mem = 0;
+        self.bound_noted = None;
         self.recovered.fill(0);
         self.rounds.fill(0);
         self.leases.fill(0);
@@ -6843,6 +7455,7 @@ impl Replica {
             && let Some(pos) = self.members.position_of_node(from)
         {
             self.acks[pos] = 0;
+            self.acks_mem[pos] = 0;
             self.recovered[pos] = self.round + 1;
         }
         let head = self.log.head();
@@ -7567,7 +8180,14 @@ impl Replica {
 
     /// A Prepare from the primary: its header extends what the primary has
     /// shown, and its batch is kept for when its turn to be appended comes.
-    fn offer(&mut self, now: Nanos, mh: MarkedHeader, frame: Bytes, out: &mut Vec<Output>) {
+    fn offer(
+        &mut self,
+        now: Nanos,
+        mh: MarkedHeader,
+        frame: Bytes,
+        want: u8,
+        out: &mut Vec<Output>,
+    ) {
         let h = mh.header;
         let first = h.first.0;
         let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash)) else {
@@ -7581,16 +8201,28 @@ impl Replica {
             if !self.take_header(now, mh, out) {
                 return;
             }
+            self.note_wanted(&mh, want);
             if self.wanted(&mh) {
                 self.arrived.insert(first, frame);
             }
             self.drain_early(now, out);
         } else if first > shown + 1 {
-            if self.early.len() < self.cfg.pipeline {
-                self.early.insert(first, (mh, frame));
+            if let Some(existing) = self.early.get_mut(&first) {
+                if want > 0 && existing.0 == mh {
+                    existing.2 = want;
+                }
+            } else if self.early.len() < self.cfg.pipeline {
+                self.early.insert(first, (mh, frame, want));
             }
         } else if self.wanted(&mh) {
+            self.note_wanted(&mh, want);
             self.arrived.insert(first, frame);
+        } else if want > 0
+            && !mh.marked
+            && self.sync.as_ref().is_some_and(|s| h.last().0 <= s.matched)
+            && self.log.hash_at(h.last().0) == Some(mh.hash())
+        {
+            self.note_wanted(&mh, want);
         }
     }
 
@@ -7604,12 +8236,22 @@ impl Replica {
             if first > shown + 1 {
                 return;
             }
-            let Some((mh, frame)) = self.early.remove(&first) else {
+            let Some((mh, frame, want)) = self.early.remove(&first) else {
                 return;
             };
             if first <= shown {
                 if self.wanted(&mh) {
+                    self.note_wanted(&mh, want);
                     self.arrived.insert(first, frame);
+                } else if want > 0
+                    && !mh.marked
+                    && self
+                        .sync
+                        .as_ref()
+                        .is_some_and(|s| mh.header.last().0 <= s.matched)
+                    && self.log.hash_at(mh.header.last().0) == Some(mh.hash())
+                {
+                    self.note_wanted(&mh, want);
                 }
                 continue;
             }
@@ -7619,6 +8261,7 @@ impl Replica {
             if !self.take_header(now, mh, out) {
                 return;
             }
+            self.note_wanted(&mh, want);
             if self.wanted(&mh) {
                 self.arrived.insert(first, frame);
             }
@@ -8571,6 +9214,7 @@ impl Replica {
         self.repairs.retain(|&first, _| first > base);
         self.early.retain(|&first, _| first > base);
         self.learner_named_marks.retain(|&first, _| first > base);
+        self.prune_queued_at();
         self.scrub_after = self.scrub_after.max(base);
         if self.checking.is_some_and(|first| first <= base) {
             self.checking = None;
@@ -9082,6 +9726,7 @@ impl Replica {
         let gone = self.log.rebase(id.base, id.base_hash);
         if !follows {
             self.held = self.held.min(id.base);
+            self.queued_at.clear();
         }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
@@ -9179,6 +9824,9 @@ impl Replica {
         }
         let gone = self.log.rebase(id.base, id.base_hash);
         self.held = self.held.min(id.base);
+        if !follows {
+            self.queued_at.clear();
+        }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
@@ -9194,6 +9842,7 @@ impl Replica {
             // Re-expose any suffix above `id.base` for strict R4 cut-then-pair order.
             if head > id.base {
                 let _ = self.log.truncate_after(id.base);
+                self.truncate_queued_at(id.base);
                 let _ = self.past.split_off(&(id.base.saturating_add(1)));
                 let cut_seq =
                     self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
@@ -9241,6 +9890,7 @@ impl Replica {
         // and any active mark/healing flag.
         if !follows && head > id.base {
             let _ = self.log.truncate_after(id.base);
+            self.truncate_queued_at(id.base);
             let _ = self.past.split_off(&(id.base.saturating_add(1)));
             self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
         }
@@ -9263,6 +9913,8 @@ impl Replica {
         self.view = 0;
         self.log_view = 0;
         self.commit = self.commit.max(id.base);
+        self.commit_mem = self.commit_mem.max(self.commit);
+        self.prune_queued_at();
         self.readable = self.readable.max(id.base);
         let state = SuperblockState {
             cluster_id: self.cfg.cluster_id,
@@ -9873,10 +10525,11 @@ impl Replica {
             );
         }
         let commit = self.commit;
+        let commit_mem = self.wire_commit_mem();
         self.send_all_with_learner(
             Body::Prepare {
                 commit,
-                commit_mem: commit,
+                commit_mem,
                 want: 0,
                 frame,
             },

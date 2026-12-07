@@ -74,7 +74,10 @@ pub use blob::{
     BlobBody, BlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobMessage, BlobName,
     BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat,
 };
-pub use config::{Config, MAX_REPLICAS, QueryMode};
+pub use config::{
+    Config, DEFAULT_MAX_UNSYNCED_AGE, DEFAULT_MAX_UNSYNCED_BYTES, MAX_REPLICAS, MemoryAcks,
+    MemoryQuorum, QueryMode,
+};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use members::{
     AREA_FLAG_HEALING, AREA_FLAG_MARK, AddressUse, AreaMark, BATCH_FLAG_GROUP,
@@ -88,5 +91,5 @@ pub use members::{
     header_hash, parse_marked_batch_body, quorum, recovery_quorum, retired_notice, valid_address,
 };
 pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
-pub use replica::{BatchState, Counters, LAST_VIEW, Output, Replica, Role};
+pub use replica::{BatchState, Counters, LAST_VIEW, MemoryStats, Output, Replica, Role};
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};

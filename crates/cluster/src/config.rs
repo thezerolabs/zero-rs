@@ -17,6 +17,85 @@ const GROUP_BATCH: usize = BATCH_HEADER + GROUP_RECORD_MAX + 4;
 /// this gains nothing: every write waits for a majority.
 pub const MAX_REPLICAS: u16 = 15;
 
+/// Default maximum unsynced bytes a replica may acknowledge from replicated
+/// memory past its durable held point (8 MiB).
+pub const DEFAULT_MAX_UNSYNCED_BYTES: u64 = 8 << 20;
+
+/// Default maximum age in nanoseconds of the oldest unsynced batch before a
+/// replica caps memory acknowledgements at its durable held point (10 ms).
+pub const DEFAULT_MAX_UNSYNCED_AGE: Nanos = 10_000_000;
+
+/// Which voting members must hold a batch in memory before the volatile memory
+/// commit point covers it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MemoryQuorum {
+    /// Every voting member of the active epoch (`Q = n`). The default.
+    #[default]
+    All,
+    /// A strict majority of voting members (`Q = n / 2 + 1`).
+    Majority,
+}
+
+impl MemoryQuorum {
+    /// Returns the required voting-member count `Q` for a group of `n` voting
+    /// members.
+    pub const fn count(self, n: usize) -> usize {
+        match self {
+            MemoryQuorum::All => n,
+            MemoryQuorum::Majority => n / 2 + 1,
+        }
+    }
+}
+
+/// Settings for opt-in replicated-memory acknowledgements on a replica.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MemoryAcks {
+    /// Disabled (the default). The memory commit point always equals the
+    /// durable commit point, no early memory acknowledgements are requested or
+    /// sent, and outgoing peer messages carry version-1-compatible values.
+    #[default]
+    Off,
+    /// Enabled with the chosen voting-member quorum and unsynced backlog
+    /// bounds.
+    On {
+        /// Voting-member quorum `Q` required in memory.
+        quorum: MemoryQuorum,
+        /// Maximum encoded bytes past the durable held point a replica reports
+        /// in memory, and maximum memory-vs-durable backlog bytes on a primary.
+        max_unsynced_bytes: u64,
+        /// Maximum age in nanoseconds of the oldest unsynced batch before a
+        /// replica caps its reported memory head at its durable held point and
+        /// a primary refuses further appends ahead of durable commit.
+        max_unsynced_age: Nanos,
+    },
+}
+
+impl MemoryAcks {
+    /// Returns [`MemoryAcks::On`] with `quorum` and the default byte and age
+    /// bounds ([`DEFAULT_MAX_UNSYNCED_BYTES`] and [`DEFAULT_MAX_UNSYNCED_AGE`]).
+    pub const fn with_defaults(quorum: MemoryQuorum) -> MemoryAcks {
+        MemoryAcks::On {
+            quorum,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: DEFAULT_MAX_UNSYNCED_AGE,
+        }
+    }
+
+    /// Returns whether replicated-memory acknowledgements are configured on.
+    pub const fn is_on(self) -> bool {
+        matches!(self, MemoryAcks::On { .. })
+    }
+
+    /// Returns the configured [`MemoryQuorum`] when enabled, or `None` when
+    /// [`MemoryAcks::Off`].
+    pub const fn quorum(self) -> Option<MemoryQuorum> {
+        match self {
+            MemoryAcks::Off => None,
+            MemoryAcks::On { quorum, .. } => Some(quorum),
+        }
+    }
+}
+
 /// How the primary makes sure it still leads before it answers a read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QueryMode {
@@ -147,6 +226,13 @@ pub struct Config {
     /// membership coordination is absent, the primary refuses every membership
     /// change on a group with this flag set.
     pub replicates_blobs: bool,
+    /// Opt-in replicated-memory acknowledgement mode. Defaults to
+    /// [`MemoryAcks::Off`].
+    pub memory_acks: MemoryAcks,
+    /// Whether the partition's engine runs with relaxed durability (releasing
+    /// answers at execution before the log commits). Combining this with
+    /// [`MemoryAcks::On`] is refused by [`Config::check`].
+    pub relaxed_durability: bool,
 }
 
 impl Config {
@@ -180,6 +266,8 @@ impl Config {
             lease_duration: 100_000_000,
             max_clock_drift: 10_000_000,
             replicates_blobs: false,
+            memory_acks: MemoryAcks::Off,
+            relaxed_durability: false,
         }
     }
 
@@ -254,6 +342,19 @@ impl Config {
             // The lease is renewed by the backups' answers to heartbeats.
             return Err("the lease runs out between two heartbeats");
         }
+        if let MemoryAcks::On {
+            max_unsynced_bytes,
+            max_unsynced_age,
+            ..
+        } = self.memory_acks
+        {
+            if self.relaxed_durability {
+                return Err("memory acknowledgements cannot be enabled with relaxed durability");
+            }
+            if max_unsynced_bytes == 0 || max_unsynced_age == 0 {
+                return Err("a memory acknowledgement bound is zero");
+            }
+        }
         Ok(())
     }
 
@@ -289,7 +390,10 @@ impl Config {
     /// Says what is wrong with the configuration, if anything.
     pub fn check(&self) -> Result<(), &'static str> {
         self.check_common()?;
-        let _ = self.formation_members()?;
+        let members = self.formation_members()?;
+        if self.memory_acks.is_on() && members.len() < 2 {
+            return Err("memory acknowledgements require at least two voting members");
+        }
         Ok(())
     }
 }
