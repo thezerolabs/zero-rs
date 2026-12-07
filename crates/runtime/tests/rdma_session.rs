@@ -945,85 +945,75 @@ fn messages_cross_a_switch_once_and_in_order() {
 
     let per_producer = 60u64;
     let producers_per_lane = 4u64;
-    let done_producers = Arc::new(AtomicBool::new(false));
+    let total_producers = producers_per_lane * 3;
+    let expected_total = (per_producer * total_producers) as usize;
+    let producers_done = Arc::new(AtomicU64::new(0));
+    let stop_senders = Arc::new(AtomicBool::new(false));
     let wire_0_to_1: Arc<Mutex<VecDeque<WireItem>>> = Arc::new(Mutex::new(VecDeque::new()));
     let wire_1_to_0: Arc<Mutex<VecDeque<WireItem>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mut switched_once = false;
+    let mut closed_once = false;
 
     thread::scope(|scope| {
         let mut p_handles = Vec::new();
         for lane in Lane::ALL {
             for pid in 0..producers_per_lane {
                 let q = Arc::clone(shared0.queues());
+                let pd = Arc::clone(&producers_done);
                 p_handles.push(scope.spawn(move || {
                     for seq in 0..per_producer {
                         let tagged_seq = (pid << 32) | seq;
                         let part = if lane == Lane::Bulk { pid as u32 } else { 0 };
                         let msg = make_msg(lane, part, 0, tagged_seq, 64);
                         while !q.try_send(1, msg.clone(), Instant::now()) {
-                            thread::yield_now();
+                            thread::sleep(Duration::from_micros(25));
                         }
                         if seq.is_multiple_of(15) {
                             thread::yield_now();
                         }
                     }
+                    pd.fetch_add(1, Ordering::Release);
                 }));
             }
         }
 
         let w01 = Arc::clone(&wire_0_to_1);
-        let dp = Arc::clone(&done_producers);
+        let stop0 = Arc::clone(&stop_senders);
         let s0_handle = scope.spawn(move || {
             let mut batch = TcpWriteBatch::default();
-            let mut idle = 0u32;
-            loop {
+            while !stop0.load(Ordering::Acquire) {
                 sender0.step(Instant::now(), &mut batch);
                 if !batch.is_empty() {
                     let items = parse_tcp_wire(&batch.bytes, DEFAULT_MAX_MESSAGE, true).unwrap();
                     w01.lock().unwrap().extend(items);
-                    idle = 0;
-                } else if dp.load(Ordering::Acquire) {
-                    idle += 1;
-                    if idle > 400
-                        && Lane::ALL
-                            .iter()
-                            .all(|&l| !matches!(sender0.transport(l), Transport::Holding(_)))
-                    {
-                        break;
-                    }
+                } else {
+                    thread::sleep(Duration::from_micros(25));
                 }
-                thread::yield_now();
             }
             sender0
         });
 
         let w10 = Arc::clone(&wire_1_to_0);
-        let dp1 = Arc::clone(&done_producers);
+        let stop1 = Arc::clone(&stop_senders);
         let s1_handle = scope.spawn(move || {
             let mut batch = TcpWriteBatch::default();
-            let mut idle = 0u32;
-            loop {
+            while !stop1.load(Ordering::Acquire) {
                 sender1.step(Instant::now(), &mut batch);
                 if !batch.is_empty() {
                     let items = parse_tcp_wire(&batch.bytes, DEFAULT_MAX_MESSAGE, true).unwrap();
                     w10.lock().unwrap().extend(items);
-                    idle = 0;
-                } else if dp1.load(Ordering::Acquire) {
-                    idle += 1;
-                    if idle > 400 {
-                        break;
-                    }
+                } else {
+                    thread::sleep(Duration::from_micros(25));
                 }
-                thread::yield_now();
             }
             sender1
         });
 
         let _ = node0.try_offer(1, Instant::now());
-        let expected_total = (per_producer * producers_per_lane * 3) as usize;
-        let mut switched_once = false;
-        let mut closed_once = false;
-        for round in 0..8000usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let drain01: Vec<WireItem> = wire_0_to_1.lock().unwrap().drain(..).collect();
+            let moved01 = !drain01.is_empty();
             for item in drain01 {
                 match item {
                     WireItem::Message(b) => wrap1.deliver(1, b),
@@ -1032,6 +1022,7 @@ fn messages_cross_a_switch_once_and_in_order() {
                 }
             }
             let drain10: Vec<WireItem> = wire_1_to_0.lock().unwrap().drain(..).collect();
+            let moved10 = !drain10.is_empty();
             for item in drain10 {
                 match item {
                     WireItem::Message(b) => wrap0.deliver(1, b),
@@ -1039,8 +1030,8 @@ fn messages_cross_a_switch_once_and_in_order() {
                     _ => {}
                 }
             }
-            node0.poll_batch(Instant::now());
-            node1.poll_batch(Instant::now());
+            let p0 = node0.poll_batch(Instant::now());
+            let p1 = node1.poll_batch(Instant::now());
             if !switched_once
                 && node0
                     .active_session(1)
@@ -1048,51 +1039,39 @@ fn messages_cross_a_switch_once_and_in_order() {
             {
                 switched_once = true;
             }
-            if switched_once && !closed_once && round > 20 && in1.len() > 40 {
+            if switched_once && !closed_once && in1.len() > 40 {
                 let _ = node0.close_active(1, Cause::PeerDown, Instant::now());
                 closed_once = true;
             }
-            if in1.len() >= expected_total {
+            if producers_done.load(Ordering::Acquire) == total_producers
+                && in1.len() >= expected_total
+            {
                 break;
             }
-            thread::yield_now();
+            if !moved01 && !moved10 && p0 == 0 && p1 == 0 {
+                thread::sleep(Duration::from_micros(50));
+            }
         }
 
         for ph in p_handles {
             ph.join().unwrap();
         }
-        // Keep pumping until every produced message arrives.
-        let mut spins = 0u32;
-        while in1.len() < expected_total && spins < 20_000 {
-            let drain01: Vec<WireItem> = wire_0_to_1.lock().unwrap().drain(..).collect();
-            for item in drain01 {
-                match item {
-                    WireItem::Message(b) => wrap1.deliver(1, b),
-                    WireItem::Control(f) => node1.on_control_frame(0, f, Instant::now()),
-                    _ => {}
-                }
-            }
-            let drain10: Vec<WireItem> = wire_1_to_0.lock().unwrap().drain(..).collect();
-            for item in drain10 {
-                match item {
-                    WireItem::Message(b) => wrap0.deliver(1, b),
-                    WireItem::Control(f) => node0.on_control_frame(1, f, Instant::now()),
-                    _ => {}
-                }
-            }
-            node0.poll_batch(Instant::now());
-            node1.poll_batch(Instant::now());
-            spins += 1;
-            thread::yield_now();
-        }
-        done_producers.store(true, Ordering::Release);
+        stop_senders.store(true, Ordering::Release);
         let sender0 = s0_handle.join().unwrap();
         let sender1 = s1_handle.join().unwrap();
         drop(sender0);
         drop(sender1);
     });
 
-    assert_eq!(in1.len(), (per_producer * producers_per_lane * 3) as usize);
+    assert_eq!(
+        in1.len(),
+        expected_total,
+        "switched_once={switched_once} closed_once={closed_once} w01_left={} w10_left={} n0={:?} n1={:?}",
+        wire_0_to_1.lock().unwrap().len(),
+        wire_1_to_0.lock().unwrap().len(),
+        node0.active_session(1).map(|s| s.state.load()),
+        node1.active_session(0).map(|s| s.state.load()),
+    );
     let mut seen: BTreeMap<(u8, u64), Vec<u64>> = BTreeMap::new();
     for rec in in1.snapshot() {
         let pid = rec.seq >> 32;
@@ -1157,8 +1136,9 @@ fn one_thread_posts_on_each_pair() {
                 if !batch.is_empty() {
                     let items = parse_tcp_wire(&batch.bytes, DEFAULT_MAX_MESSAGE, true).unwrap();
                     q01.lock().unwrap().extend(items);
+                } else {
+                    thread::sleep(Duration::from_micros(25));
                 }
-                thread::yield_now();
             }
             let audits = Lane::ALL.map(|l| sender0.poster_audit(l));
             drop(sender0);
@@ -1175,8 +1155,9 @@ fn one_thread_posts_on_each_pair() {
                 if !batch.is_empty() {
                     let items = parse_tcp_wire(&batch.bytes, DEFAULT_MAX_MESSAGE, true).unwrap();
                     q10.lock().unwrap().extend(items);
+                } else {
+                    thread::sleep(Duration::from_micros(25));
                 }
-                thread::yield_now();
             }
             let audits = Lane::ALL.map(|l| sender1.poster_audit(l));
             drop(sender1);
@@ -1186,30 +1167,37 @@ fn one_thread_posts_on_each_pair() {
         let _ = node0.try_offer(1, Instant::now());
         let mut sent = false;
         let per_lane = 24u64;
-        for _ in 0..10_000 {
-            for item in w01.lock().unwrap().drain(..) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let drain01: Vec<WireItem> = w01.lock().unwrap().drain(..).collect();
+            let moved01 = !drain01.is_empty();
+            for item in drain01 {
                 match item {
                     WireItem::Message(b) => wrap1.deliver(1, b),
                     WireItem::Control(f) => node1.on_control_frame(0, f, Instant::now()),
                     _ => {}
                 }
             }
-            for item in w10.lock().unwrap().drain(..) {
+            let drain10: Vec<WireItem> = w10.lock().unwrap().drain(..).collect();
+            let moved10 = !drain10.is_empty();
+            for item in drain10 {
                 match item {
                     WireItem::Message(b) => wrap0.deliver(1, b),
                     WireItem::Control(f) => node0.on_control_frame(1, f, Instant::now()),
                     _ => {}
                 }
             }
-            node0.poll_batch(Instant::now());
-            node1.poll_batch(Instant::now());
+            let p0 = node0.poll_batch(Instant::now());
+            let p1 = node1.poll_batch(Instant::now());
             if !sent
-                && node0
-                    .active_session(1)
-                    .is_some_and(|s| s.state.load() == HandoverState::Up)
-                && node1
-                    .active_session(0)
-                    .is_some_and(|s| s.state.load() == HandoverState::Up)
+                && node0.active_session(1).is_some_and(|s| {
+                    s.state.load() == HandoverState::Up
+                        && Lane::ALL.iter().all(|&l| s.is_gate_open(l))
+                })
+                && node1.active_session(0).is_some_and(|s| {
+                    s.state.load() == HandoverState::Up
+                        && Lane::ALL.iter().all(|&l| s.is_gate_open(l))
+                })
             {
                 for lane in Lane::ALL {
                     for seq in 0..per_lane {
@@ -1231,12 +1219,21 @@ fn one_thread_posts_on_each_pair() {
             {
                 break;
             }
-            thread::yield_now();
+            if !moved01 && !moved10 && p0 == 0 && p1 == 0 {
+                thread::sleep(Duration::from_micros(50));
+            }
         }
         done.store(true, Ordering::Release);
         let (t0, a0) = h0.join().unwrap();
         let (t1, a1) = h1.join().unwrap();
-        assert!(sent, "both nodes must reach Up and exchange RDMA data");
+        assert!(
+            sent,
+            "both nodes must reach Up and exchange RDMA data (n0={:?}, n1={:?}, w01={}, w10={})",
+            node0.active_session(1).map(|s| s.state.load()),
+            node1.active_session(0).map(|s| s.state.load()),
+            w01.lock().unwrap().len(),
+            w10.lock().unwrap().len(),
+        );
         assert_eq!(in0.len(), (per_lane as usize) * 3);
         assert_eq!(in1.len(), (per_lane as usize) * 3);
         (t0, t1, a0, a1)
@@ -1653,9 +1650,13 @@ fn a_protocol_frame_is_not_held_behind_bulk() {
     }
 
     // Flood 32 exact full bulk fragments (1 MiB) before sending 1 protocol message.
+    // Poll only node 0's local signaled SEND completions so setup probe/answer
+    // send buffers return to its free list while node 1 still holds back credits.
     for seq in 0..32u64 {
         assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
+    h.step_sender0();
+    h.node0.poll_batch(h.now);
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), 32);
 
@@ -3100,6 +3101,10 @@ fn a_message_posted_in_part_is_resent_once() {
     for seq in 0..fill {
         assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
+    // Poll only node 0's local signaled SEND completions so setup probe/answer
+    // send buffers return to its free list while node 1 still holds back credits.
+    h.step_sender0();
+    h.node0.poll_batch(h.now);
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), b - 2);
 
@@ -3109,6 +3114,8 @@ fn a_message_posted_in_part_is_resent_once() {
     let big_extra = 100 * 1024;
     let big_expected = make_msg(Lane::Bulk, 0, 0, big_seq, big_extra);
     assert!(h.send_from_0(Lane::Bulk, 0, big_seq, big_extra));
+    h.step_sender0();
+    h.node0.poll_batch(h.now);
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), b);
     assert!(h.sender0.has_partial(Lane::Bulk));
