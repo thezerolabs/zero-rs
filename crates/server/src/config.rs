@@ -9,14 +9,16 @@ use zr_gateway::Limits;
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_h3::H3Config;
+use zr_io::shm::{DEFAULT_MAX_FRAME, DEFAULT_RING_CAP};
 use zr_mqtt::MqttConfig;
 use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use zr_transport::shm::ShmConfig;
 use zr_transport::{
     BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, LinkLimits,
-    MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, QuicConfig,
+    MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, PeerUidRule, QuicConfig, ShmWakeMode,
 };
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
@@ -1139,6 +1141,40 @@ pub struct ServerConfig {
     /// at least one strictly valid canonical DER non-wildcard DNS SAN (and no
     /// wildcard DNS SAN) is accepted.
     pub admin_operators: Vec<String>,
+    /// Optional Unix-domain socket path for local shared-memory native (`zr1`)
+    /// connections. `None` by default.
+    ///
+    /// When set, the server binds a Unix stream socket at this path with
+    /// permissions [`ServerConfig::shm_socket_mode`] (default `0o600`), refuses
+    /// symlinks or non-socket files at the path, removes only stale sockets
+    /// with no live listener, authenticates peers with
+    /// [`ServerConfig::shm_peer_uid`], and serves the unchanged native (`zr1`)
+    /// protocol over per-connection shared-memory ring pairs.
+    pub shm_path: Option<PathBuf>,
+    /// Per-ring byte capacity (`c2s` and `s2c`) for shared-memory connections
+    /// accepted on [`ServerConfig::shm_path`]. Must be a power of two in
+    /// `4 KiB..=64 MiB`. Defaults to [`ServerConfig::DEFAULT_SHM_RING_BYTES`]
+    /// (256 KiB).
+    pub shm_ring_bytes: usize,
+    /// Maximum single-frame payload bytes for shared-memory rings accepted on
+    /// [`ServerConfig::shm_path`]. Must be in `1..=shm_ring_bytes - 4`.
+    /// Defaults to [`ServerConfig::DEFAULT_SHM_MAX_FRAME`] (64 KiB).
+    pub shm_max_frame: usize,
+    /// Wakeup mode offered to shared-memory clients on
+    /// [`ServerConfig::shm_path`]. When `None` (the default), selects
+    /// [`ShmWakeMode::None`] (busy-poll) under [`Profile::Latency`] and
+    /// [`ShmWakeMode::Enabled`] (unidirectional split pipes) under
+    /// [`Profile::Frugal`].
+    pub shm_wake: Option<ShmWakeMode>,
+    /// Kernel-verified Unix peer UID authorization rule for shared-memory
+    /// clients on [`ServerConfig::shm_path`]. Defaults to
+    /// [`PeerUidRule::SameAsOwner`].
+    pub shm_peer_uid: PeerUidRule,
+    /// POSIX permission mode applied to the Unix-domain socket at
+    /// [`ServerConfig::shm_path`] before listening. Defaults to
+    /// [`ServerConfig::DEFAULT_SHM_SOCKET_MODE`] (`0o600`, owner read/write
+    /// only). Must be in `1..=0o777`.
+    pub shm_socket_mode: u32,
 }
 
 impl ServerConfig {
@@ -1151,6 +1187,29 @@ impl ServerConfig {
     pub const MAX_TCP_USER_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
     /// The fixed size of one block in [`ServerConfig::buffer_pool`]: 16 KiB.
     pub const BUFFER_BLOCK_SIZE: usize = BLOCK_SIZE;
+    /// Default per-ring byte capacity for shared-memory connections (256 KiB).
+    pub const DEFAULT_SHM_RING_BYTES: usize = DEFAULT_RING_CAP;
+    /// Default maximum single-frame payload bytes for shared-memory connections (64 KiB).
+    pub const DEFAULT_SHM_MAX_FRAME: usize = DEFAULT_MAX_FRAME;
+    /// Default POSIX permission mode for the shared-memory Unix socket (`0o600`).
+    pub const DEFAULT_SHM_SOCKET_MODE: u32 = 0o600;
+
+    /// Shared-memory ring configuration derived from [`ServerConfig::shm_ring_bytes`]
+    /// and [`ServerConfig::shm_max_frame`].
+    pub(crate) fn shm_config(&self) -> ShmConfig {
+        ShmConfig {
+            ring_cap: self.shm_ring_bytes,
+            max_frame: self.shm_max_frame,
+        }
+    }
+
+    /// Effective shared-memory wakeup mode offered for `profile`.
+    pub(crate) fn effective_shm_wake(&self, profile: Profile) -> ShmWakeMode {
+        self.shm_wake.unwrap_or(match profile {
+            Profile::Latency => ShmWakeMode::None,
+            Profile::Frugal => ShmWakeMode::Enabled,
+        })
+    }
 
     /// Exact byte capacity allocated for one edge's buffer pool after rounding
     /// [`ServerConfig::buffer_pool`] down to whole blocks.
@@ -1278,10 +1337,25 @@ impl ServerConfig {
                 u32::MAX
             )));
         }
+        if let Some(path) = &self.shm_path {
+            if path.as_os_str().is_empty() {
+                return Err(ServerError::Config("shm_path must not be empty".into()));
+            }
+            self.shm_config()
+                .validate()
+                .map_err(|e| ServerError::Config(format!("shm ring settings: {e}")))?;
+            if !(1..=0o777).contains(&self.shm_socket_mode) {
+                return Err(ServerError::Config(format!(
+                    "shm_socket_mode ({:#o}) must be between 0o1 and 0o777",
+                    self.shm_socket_mode
+                )));
+            }
+        }
         let native = self
             .listeners
             .iter()
-            .any(|l| matches!(l.protocol, Protocol::Native | Protocol::Https));
+            .any(|l| matches!(l.protocol, Protocol::Native | Protocol::Https))
+            || self.shm_path.is_some();
         if !native {
             return Ok(());
         }
@@ -1563,6 +1637,12 @@ impl Default for ServerConfig {
             clock_skew: Duration::from_secs(1),
             admin_cluster_suffix: None,
             admin_operators: Vec::new(),
+            shm_path: None,
+            shm_ring_bytes: Self::DEFAULT_SHM_RING_BYTES,
+            shm_max_frame: Self::DEFAULT_SHM_MAX_FRAME,
+            shm_wake: None,
+            shm_peer_uid: PeerUidRule::SameAsOwner,
+            shm_socket_mode: Self::DEFAULT_SHM_SOCKET_MODE,
         }
     }
 }
@@ -2092,5 +2172,84 @@ mod tests {
                 "{remote} HTTP/3: {err}"
             );
         }
+    }
+
+    #[test]
+    fn shm_config_defaults_validation_and_profile_wake_selection() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.shm_path, None);
+        assert_eq!(config.shm_ring_bytes, ServerConfig::DEFAULT_SHM_RING_BYTES);
+        assert_eq!(config.shm_max_frame, ServerConfig::DEFAULT_SHM_MAX_FRAME);
+        assert_eq!(config.shm_wake, None);
+        assert_eq!(config.shm_peer_uid, PeerUidRule::SameAsOwner);
+        assert_eq!(
+            config.shm_socket_mode,
+            ServerConfig::DEFAULT_SHM_SOCKET_MODE
+        );
+        assert_eq!(
+            config.effective_shm_wake(Profile::Frugal),
+            ShmWakeMode::Enabled
+        );
+        assert_eq!(
+            config.effective_shm_wake(Profile::Latency),
+            ShmWakeMode::None
+        );
+
+        config.shm_wake = Some(ShmWakeMode::EventFd);
+        assert_eq!(
+            config.effective_shm_wake(Profile::Frugal),
+            ShmWakeMode::EventFd
+        );
+        assert_eq!(
+            config.effective_shm_wake(Profile::Latency),
+            ShmWakeMode::EventFd
+        );
+        config.shm_wake = None;
+
+        // Empty shm_path rejected.
+        config.shm_path = Some(PathBuf::new());
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("shm_path")
+        );
+
+        // Non-power-of-two ring bytes rejected when shm_path is set.
+        config.shm_path = Some(PathBuf::from("test-shm.sock"));
+        config.shm_ring_bytes = 5000;
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("shm")
+        );
+        config.shm_ring_bytes = ServerConfig::DEFAULT_SHM_RING_BYTES;
+
+        // Invalid socket permission modes rejected.
+        for bad_mode in [0, 0o1600, 0o4777] {
+            config.shm_socket_mode = bad_mode;
+            assert!(
+                config
+                    .check_limits()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("shm_socket_mode")
+            );
+        }
+        config.shm_socket_mode = 0o600;
+        config.check_limits().unwrap();
+
+        // Native wire limits are validated when only shm_path is set.
+        config.wire.max_frame = 16;
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("wire.max_frame")
+        );
     }
 }

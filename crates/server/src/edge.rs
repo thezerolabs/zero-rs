@@ -17,12 +17,15 @@ use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use mio::net::{TcpListener, UdpSocket};
+use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token, Waker};
 use quinn_udp::{EcnCodepoint, RecvMeta, UdpSockRef, UdpSocketState};
 use zr_base::Slab;
@@ -41,6 +44,7 @@ use zr_mqtt::MqttCarrier;
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::pki_types::CertificateDer;
+use zr_transport::shm::{ShmHandshake, ShmLink, ShmRawServerConfig, ShmServerHandshake};
 use zr_transport::{BlockPool, ByteLink, ClientCerts, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
 use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
@@ -95,9 +99,18 @@ const RX_SLOTS: usize = if quinn_udp::BATCH_SIZE < 8 {
 /// waker's and the listeners' tokens at the top.
 const MOST_SLOTS: usize = (1 << 31) - 1;
 
+/// How long a wake-mode shared-memory connection waits before retrying an
+/// outbound flush when the peer's `s2c` ring is full (1 ms).
+const SHM_TX_RETRY_NS: Nanos = 1_000_000;
+
 /// The poll token of listener `i`.
 pub(crate) fn listener_token(i: usize) -> Token {
     Token(usize::MAX - 1 - i)
+}
+
+/// The poll token of the optional Unix-domain shared-memory listener.
+pub(crate) fn shm_listener_token(listeners: usize) -> Token {
+    Token(usize::MAX - 1 - listeners)
 }
 
 /// The poll token of the TCP connection `id`: its slot in the edge's table.
@@ -125,6 +138,9 @@ pub(crate) struct EdgeParts<A: App> {
     /// The TCP listeners, by their place in the configuration. The places
     /// of UDP listeners are empty.
     pub(crate) listeners: Vec<Option<(Protocol, TcpListener)>>,
+    /// Optional Unix-domain socket listener for local shared-memory native
+    /// (`zr1`) connections.
+    pub(crate) shm_listener: Option<UnixListener>,
     /// The HTTP/3 listeners this edge serves.
     pub(crate) quic: Vec<QuicSide>,
     /// How datagrams are passed between edges, where every edge serves
@@ -267,6 +283,72 @@ impl QuicSide {
 enum Entry {
     Tcp(Conn),
     Quic(QConn),
+    Shm(Box<ShmConn>),
+}
+
+/// Lifecycle phase of a shared-memory native (`zr1`) connection.
+enum ShmPhase {
+    /// Non-blocking Unix-socket `ZRSHMHS1` handshake in progress.
+    Handshake {
+        handshake: ShmServerHandshake,
+        registered: bool,
+        wants_write: bool,
+    },
+    /// Established shared-memory link running the unchanged native `WireCarrier`.
+    Running {
+        link: Box<ShmLink>,
+        carrier: Box<WireCarrier>,
+        /// Whether `link.rx_wake_fd()` is registered in the edge's `Poll`.
+        wake_registered: bool,
+        /// Whether this connection is polled every turn (no-wake busy-poll mode).
+        spinning: bool,
+    },
+}
+
+/// One shared-memory native (`zr1`) connection in the edge's table.
+struct ShmConn {
+    phase: ShmPhase,
+    state: ConnState,
+    share: Budget,
+    /// Whether `counts.opened(Label::Zr1)` was recorded.
+    counted: bool,
+    closing: bool,
+    /// Handshake deadline before promotion, or linger/shutdown hard deadline.
+    hard_deadline: Option<Nanos>,
+    /// Next carrier timeout (`WireCarrier::next_timeout()`).
+    carrier_due: Option<Nanos>,
+    /// Retry deadline when the outbound `s2c` ring is full in wake mode.
+    tx_retry: Option<Nanos>,
+    /// Deadline currently filed in `Edge::timers`.
+    filed: Option<Nanos>,
+    queued: bool,
+    write_queued: bool,
+    /// Whether the inbound wake pipe reported peer hangup (`EPOLLHUP`/`EV_EOF`).
+    wake_peer_closed: bool,
+}
+
+impl ShmConn {
+    fn is_over(&self, now: Nanos) -> bool {
+        if self.hard_deadline.is_some_and(|at| now >= at) {
+            return true;
+        }
+        match &self.phase {
+            ShmPhase::Handshake { .. } => false,
+            ShmPhase::Running { link, carrier, .. } => {
+                link.is_faulted()
+                    || (link.wants_shutdown() && (carrier.is_done() || self.closing))
+                    || (self.closing && !link.has_output() && link.tx_ring_closed())
+            }
+        }
+    }
+
+    fn due(&self) -> Option<Nanos> {
+        self.carrier_due
+            .into_iter()
+            .chain(self.hard_deadline)
+            .chain(self.tx_retry)
+            .min()
+    }
 }
 
 /// One HTTP/3 connection: its carrier and what the gateway keeps for it.
@@ -489,6 +571,10 @@ fn take_sniff_started(list: &mut Vec<(u64, Nanos)>, id: u64) -> Option<Nanos> {
 struct Edge<A: App> {
     poll: Poll,
     listeners: Vec<Option<(Protocol, TcpListener)>>,
+    shm_listener: Option<UnixListener>,
+    shm_accepting: bool,
+    /// Shared-memory connections running in no-wake busy-poll mode.
+    shm_spin: Vec<u64>,
     gateway: Gateway<EdgeBackend<A>>,
     app: Arc<A>,
     /// Every connection the edge holds, TCP and HTTP/3. A connection's key
@@ -800,6 +886,7 @@ impl<A: App> Edge<A> {
             port,
             checks,
             listeners,
+            shm_listener,
             quic,
             steer,
             shared,
@@ -823,6 +910,9 @@ impl<A: App> Edge<A> {
         let edge = Edge {
             poll,
             listeners,
+            shm_listener,
+            shm_accepting: false,
+            shm_spin: Vec::new(),
             gateway,
             app,
             conns,
@@ -891,6 +981,8 @@ impl<A: App> Edge<A> {
             || !self.qready.is_empty()
             || self.quic_more
             || self.accepting.contains(&true)
+            || self.shm_accepting
+            || !self.shm_spin.is_empty()
     }
 
     fn has_more_at(&self, now: Nanos) -> bool {
@@ -916,40 +1008,64 @@ impl<A: App> Edge<A> {
                 self.accepting[i] = true;
                 continue;
             }
+            if self.is_shm_listener(token) {
+                self.shm_accepting = true;
+                continue;
+            }
             // A token carries only a slot number. The slot's present
             // connection is the one the event is for: a connection's
             // socket leaves the poll before its slot is emptied.
             let Some(id) = token_conn(&self.conns, token) else {
                 continue;
             };
-            if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
-                if event.is_readable() || event.is_read_closed() || event.is_error() {
-                    conn.readable = true;
-                }
-                if event.is_read_closed() || event.is_error() {
-                    conn.mark_read_closed();
-                }
-                if event.is_writable() || event.is_write_closed() || event.is_error() {
-                    conn.writable = true;
-                    if track_write_ready
-                        && (!conn.flushed() || conn.budget_writable())
-                        && !conn.write_queued()
-                    {
-                        conn.set_write_queued(true);
-                        self.write_ready.push_back(id);
+            match self.conns.get_mut(id) {
+                Some(Entry::Tcp(conn)) => {
+                    if event.is_readable() || event.is_read_closed() || event.is_error() {
+                        conn.readable = true;
+                    }
+                    if event.is_read_closed() || event.is_error() {
+                        conn.mark_read_closed();
+                    }
+                    if event.is_writable() || event.is_write_closed() || event.is_error() {
+                        conn.writable = true;
+                        if track_write_ready
+                            && (!conn.flushed() || conn.budget_writable())
+                            && !conn.write_queued()
+                        {
+                            conn.set_write_queued(true);
+                            self.write_ready.push_back(id);
+                        }
+                    }
+                    let deferred_read_only = conn.read_waiting()
+                        && !event.is_writable()
+                        && !event.is_write_closed()
+                        && !event.is_error()
+                        && self.pool.is_enabled()
+                        && !self.pool.has_free()
+                        && conn.link.recv_tail_room(&self.pool) == 0;
+                    if !conn.queued && !deferred_read_only {
+                        conn.queued = true;
+                        self.ready.push_back(id);
                     }
                 }
-                let deferred_read_only = conn.read_waiting()
-                    && !event.is_writable()
-                    && !event.is_write_closed()
-                    && !event.is_error()
-                    && self.pool.is_enabled()
-                    && !self.pool.has_free()
-                    && conn.link.recv_tail_room(&self.pool) == 0;
-                if !conn.queued && !deferred_read_only {
-                    conn.queued = true;
-                    self.ready.push_back(id);
+                Some(Entry::Shm(shm)) => {
+                    if (event.is_read_closed() || event.is_error())
+                        && matches!(shm.phase, ShmPhase::Running { .. })
+                    {
+                        shm.wake_peer_closed = true;
+                    }
+                    if (event.is_readable()
+                        || event.is_writable()
+                        || event.is_read_closed()
+                        || event.is_write_closed()
+                        || event.is_error())
+                        && !shm.queued
+                    {
+                        shm.queued = true;
+                        self.ready.push_back(id);
+                    }
                 }
+                Some(Entry::Quic(_)) | None => {}
             }
         }
     }
@@ -958,6 +1074,9 @@ impl<A: App> Edge<A> {
         if self.accept_again.is_some_and(|at| at <= now) {
             self.accept_again = None;
             self.accepting.fill(true);
+            if self.shm_listener.is_some() {
+                self.shm_accepting = true;
+            }
         }
         if burst == 0 {
             return;
@@ -968,6 +1087,20 @@ impl<A: App> Edge<A> {
         for i in 0..self.accepting.len() {
             if self.accepting[i] {
                 self.accepting[i] = self.accept(i, now, burst);
+            }
+        }
+        if self.shm_accepting {
+            self.shm_accepting = self.accept_shm_listener(now, burst);
+        }
+    }
+
+    fn queue_shm_spin(&mut self) {
+        for &id in &self.shm_spin {
+            if let Some(Entry::Shm(shm)) = self.conns.get_mut(id)
+                && !shm.queued
+            {
+                shm.queued = true;
+                self.ready.push_back(id);
             }
         }
     }
@@ -1011,6 +1144,7 @@ impl<A: App> Edge<A> {
         self.deliver_outcomes(now, None, &mut no_write_budget, &mut report);
         self.fire_timers(now, None, &mut report);
         self.recheck_trust(now);
+        self.queue_shm_spin();
         self.serve_ready(now, None, &mut report);
         self.serve_quic(now);
         self.publish(now);
@@ -1049,6 +1183,7 @@ impl<A: App> Edge<A> {
         self.accept_ready(now, accept_burst);
         self.fire_timers(now, budget.map(|b| b.max_timers), &mut report);
         self.recheck_trust(now);
+        self.queue_shm_spin();
         self.serve_ready(now, budget, &mut report);
         self.gateway.backend_mut().port.flush();
         report.gateway_closed = self.gateway_closed_total - before_closed;
@@ -1097,7 +1232,12 @@ impl<A: App> Edge<A> {
         // Each HTTP/3 peer is told once that its connection is closed.
         for id in self.conns.keys() {
             self.drop_conn(id, now);
+            self.drop_shm_conn(id, now);
             self.remove_quic(id);
+        }
+        if let Some(listener) = self.shm_listener.take() {
+            let raw_fd = listener.as_raw_fd();
+            let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
         }
         debug_assert_eq!(self.pool.in_use(), 0, "pool blocks leaked on edge shutdown");
         self.send_quic(now);
@@ -1288,6 +1428,92 @@ impl<A: App> Edge<A> {
     fn listener_index(&self, token: Token) -> Option<usize> {
         let i = usize::MAX - 1 - token.0;
         (token.0 < usize::MAX && i < self.listeners.len()).then_some(i)
+    }
+
+    fn is_shm_listener(&self, token: Token) -> bool {
+        self.shm_listener.is_some() && token == shm_listener_token(self.listeners.len())
+    }
+
+    fn accept_shm_listener(&mut self, now: Nanos, most: usize) -> bool {
+        for _ in 0..most {
+            let Some(listener) = &self.shm_listener else {
+                return false;
+            };
+            let (stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+                Err(_) => {
+                    self.counts.accept_errors += 1;
+                    self.accept_again = Some(now + 10_000_000);
+                    return false;
+                }
+            };
+            self.admit_shm_socket(stream, now);
+        }
+        true
+    }
+
+    fn admit_shm_socket(&mut self, stream: UnixStream, now: Nanos) {
+        let room = if self.held() < self.shared.config.max_connections {
+            self.conns.vacant_key()
+        } else {
+            None
+        };
+        let Some(id) = room else {
+            self.counts.closed_at_limit += 1;
+            return;
+        };
+        let profile = self.shared.config.profile.unwrap_or(Profile::Frugal);
+        let raw_cfg = ShmRawServerConfig {
+            shm: self.shared.config.shm_config(),
+            wake: self.shared.config.effective_shm_wake(profile),
+            peer_uid: self.shared.config.shm_peer_uid,
+            dir: None,
+        };
+        let Ok(handshake) = ShmServerHandshake::new(stream, raw_cfg) else {
+            self.counts.accept_errors += 1;
+            return;
+        };
+        let raw_fd = handshake.stream_fd().as_raw_fd();
+        if self
+            .poll
+            .registry()
+            .register(&mut SourceFd(&raw_fd), conn_token(id), Interest::READABLE)
+            .is_err()
+        {
+            self.counts.accept_errors += 1;
+            return;
+        }
+        let deadline = now.saturating_add(nanos(self.shared.config.handshake_timeout));
+        let share = self.shared.budget.share(self.shared.share);
+        let shm = ShmConn {
+            phase: ShmPhase::Handshake {
+                handshake,
+                registered: true,
+                wants_write: false,
+            },
+            state: ConnState::new(ConnInfo::memory(id)),
+            share,
+            counted: false,
+            closing: false,
+            hard_deadline: Some(deadline),
+            carrier_due: None,
+            tx_retry: None,
+            filed: None,
+            queued: true,
+            write_queued: false,
+            wake_peer_closed: false,
+        };
+        let taken = self.conns.insert(Entry::Shm(Box::new(shm))).ok();
+        debug_assert_eq!(taken, Some(id));
+        if taken.is_none() {
+            let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+            self.counts.accept_errors += 1;
+            return;
+        }
+        self.ready.push_back(id);
     }
 
     /// Takes up to `most` connections from listener `i`. Returns whether
@@ -1665,6 +1891,45 @@ impl<A: App> Edge<A> {
                 }
                 return;
             }
+            Some(Entry::Shm(shm)) => {
+                let Some(out) = give(&mut self.gateway, &mut shm.state) else {
+                    return;
+                };
+                if let ShmPhase::Running { link, carrier, .. } = &mut shm.phase {
+                    link.uncharge_buffers();
+                    let before = mark(&self.gateway, &self.web);
+                    carrier.deliver(
+                        link.as_mut(),
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut shm.state,
+                            &shm.share,
+                            &mut self.finished,
+                        ),
+                        out,
+                        now,
+                    );
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(Some(Label::Zr1), before, after);
+                    if link.is_faulted() {
+                        self.finished.clear();
+                        self.pending_writes.drop_conn(id);
+                    } else {
+                        self.pending_writes.push_in_link(id, &mut self.finished);
+                    }
+                    link.charge_buffers();
+                    if ctl.to_write_ready {
+                        if !shm.write_queued {
+                            shm.write_queued = true;
+                            self.write_ready.push_back(id);
+                        }
+                    } else if !shm.queued {
+                        shm.queued = true;
+                        self.ready.push_back(id);
+                    }
+                }
+                return;
+            }
             None => return,
         };
         let Some(out) = give(&mut self.gateway, &mut conn.state) else {
@@ -1781,6 +2046,13 @@ impl<A: App> Edge<A> {
                         self.qready.push(id);
                     }
                 }
+                Some(Entry::Shm(shm)) => {
+                    shm.filed = None;
+                    if !shm.queued {
+                        shm.queued = true;
+                        self.ready.push_back(id);
+                    }
+                }
                 None => {}
             }
         }
@@ -1807,8 +2079,14 @@ impl<A: App> Edge<A> {
                     break;
                 };
                 scanned += 1;
-                let Some(Entry::Tcp(conn)) = self.conns.get(id) else {
-                    continue;
+                let conn = match self.conns.get(id) {
+                    Some(Entry::Tcp(conn)) => conn,
+                    Some(Entry::Shm(_)) => {
+                        self.serve_shm(id, now, true);
+                        served += 1;
+                        continue;
+                    }
+                    Some(Entry::Quic(_)) | None => continue,
                 };
                 if read_rem == 0 {
                     let can_write_more = conn.budget_writable() && write_rem.is_some_and(|r| r > 0);
@@ -1882,8 +2160,14 @@ impl<A: App> Edge<A> {
                 break;
             };
             scanned += 1;
-            let Some(Entry::Tcp(conn)) = self.conns.get(id) else {
-                continue;
+            let conn = match self.conns.get(id) {
+                Some(Entry::Tcp(conn)) => conn,
+                Some(Entry::Shm(_)) => {
+                    self.flush_shm(id, now);
+                    served += 1;
+                    continue;
+                }
+                Some(Entry::Quic(_)) | None => continue,
             };
             let w_rem = write_remaining.unwrap_or(usize::MAX);
             let can_drive_write = conn.budget_writable() && w_rem > 0;
@@ -2148,6 +2432,10 @@ impl<A: App> Edge<A> {
         let draining = self.draining.is_some();
         let budgeted = allowance.is_some();
         let rounds = if budgeted { 1 } else { ROUNDS };
+        if matches!(self.conns.get(id), Some(Entry::Shm(_))) {
+            self.serve_shm(id, now, budgeted);
+            return;
+        }
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
@@ -2585,6 +2873,387 @@ impl<A: App> Edge<A> {
         let _ = self.poll.registry().deregister(&mut conn.socket);
     }
 
+    /// Drives one shared-memory connection: completes the non-blocking
+    /// `ZRSHMHS1` Unix-socket handshake or polls its inbound ring, drives the
+    /// unchanged `WireCarrier`, flushes outbound frames into shared memory,
+    /// and updates timers and backpressure retry scheduling.
+    fn serve_shm(&mut self, id: u64, now: Nanos, budgeted: bool) {
+        enum HandshakeOutcome {
+            None,
+            Pending,
+            Drop,
+            Done(zr_transport::shm::ShmRawHandshake),
+        }
+
+        let close_at = self.close_deadline(now);
+        let draining = self.draining.is_some();
+        let rounds = if budgeted { 1 } else { ROUNDS };
+
+        let handshake_outcome = {
+            let Some(Entry::Shm(shm)) = self.conns.get_mut(id) else {
+                return;
+            };
+            shm.queued = false;
+            if shm.is_over(now) {
+                HandshakeOutcome::Drop
+            } else if let ShmPhase::Handshake {
+                handshake,
+                registered,
+                wants_write,
+            } = &mut shm.phase
+            {
+                match handshake.step() {
+                    Ok(None) => {
+                        let want_w = handshake.wants_write();
+                        if want_w != *wants_write && *registered {
+                            let raw_fd = handshake.stream_fd().as_raw_fd();
+                            let interest = if want_w {
+                                Interest::READABLE | Interest::WRITABLE
+                            } else {
+                                Interest::READABLE
+                            };
+                            if self
+                                .poll
+                                .registry()
+                                .reregister(&mut SourceFd(&raw_fd), conn_token(id), interest)
+                                .is_err()
+                            {
+                                HandshakeOutcome::Drop
+                            } else {
+                                *wants_write = want_w;
+                                HandshakeOutcome::Pending
+                            }
+                        } else {
+                            HandshakeOutcome::Pending
+                        }
+                    }
+                    Err(_) => HandshakeOutcome::Drop,
+                    Ok(Some(raw)) => {
+                        if *registered {
+                            let raw_fd = handshake.stream_fd().as_raw_fd();
+                            let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+                            *registered = false;
+                        }
+                        HandshakeOutcome::Done(raw)
+                    }
+                }
+            } else {
+                HandshakeOutcome::None
+            }
+        };
+
+        match handshake_outcome {
+            HandshakeOutcome::Drop => {
+                self.drop_shm_conn(id, now);
+                return;
+            }
+            HandshakeOutcome::Pending => {
+                if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
+                    let due = shm.due();
+                    if due != shm.filed {
+                        if let Some(old) = shm.filed.take() {
+                            self.timers.remove(&(old, id));
+                        }
+                        if let Some(at) = due {
+                            self.timers.insert((at, id));
+                            shm.filed = Some(at);
+                        }
+                    }
+                }
+                return;
+            }
+            HandshakeOutcome::Done(raw) => {
+                if draining {
+                    self.drop_shm_conn(id, now);
+                    return;
+                }
+                let share = match self.conns.get(id) {
+                    Some(Entry::Shm(shm)) => shm.share.clone(),
+                    _ => return,
+                };
+                let link = ShmHandshake::from_raw(
+                    ConnInfo::memory(id),
+                    raw,
+                    self.shared.config.link,
+                    share,
+                )
+                .into_link();
+                let (wake_registered, spinning) = if let Some(rx_fd) = link.rx_wake_fd() {
+                    let raw_fd = rx_fd.as_raw_fd();
+                    if self
+                        .poll
+                        .registry()
+                        .register(&mut SourceFd(&raw_fd), conn_token(id), Interest::READABLE)
+                        .is_err()
+                    {
+                        drop(link);
+                        self.drop_shm_conn(id, now);
+                        return;
+                    }
+                    (true, false)
+                } else {
+                    (false, true)
+                };
+                let carrier = Box::new(
+                    WireCarrier::new(self.shared.config.wire.clone())
+                        .with_partitions(self.shared.partitions),
+                );
+                if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
+                    shm.phase = ShmPhase::Running {
+                        link: Box::new(link),
+                        carrier,
+                        wake_registered,
+                        spinning,
+                    };
+                    shm.counted = true;
+                    shm.hard_deadline = None;
+                    self.counts.opened(Label::Zr1);
+                    if spinning {
+                        self.shm_spin.push(id);
+                    }
+                }
+            }
+            HandshakeOutcome::None => {}
+        }
+
+        let mut drop_now = false;
+        if let Some(Entry::Shm(shm)) = self.conns.get_mut(id)
+            && let ShmPhase::Running {
+                link,
+                carrier,
+                spinning,
+                ..
+            } = &mut shm.phase
+        {
+            let spinning = *spinning;
+            let mut again = false;
+            for round in 0..rounds {
+                // Drain edge-triggered wakeup notifications strictly BEFORE
+                // polling the ring so concurrent peer writes never lose a wake.
+                if round == 0 {
+                    let _ = link.drain_wake();
+                }
+                let paused = link.read_paused();
+                let polled_rx = link.poll_rx();
+                if shm.wake_peer_closed
+                    && !polled_rx
+                    && !link.read_paused()
+                    && !link.is_recv_eof()
+                    && !link.is_closed()
+                {
+                    link.fail("shared-memory peer closed wakeup channel");
+                }
+                if link.budget_write_blocked() {
+                    link.notify_budget_writable();
+                }
+                link.uncharge_buffers();
+                let before = mark(&self.gateway, &self.web);
+                carrier.drive(
+                    link.as_mut(),
+                    &mut gate(
+                        &mut self.gateway,
+                        &mut shm.state,
+                        &shm.share,
+                        &mut self.finished,
+                    ),
+                    now,
+                );
+                let after = mark(&self.gateway, &self.web);
+                self.counts.routed(Some(Label::Zr1), before, after);
+                if carrier.is_done() && !shm.closing {
+                    shm.closing = true;
+                    link.close(0, b"");
+                    shm.hard_deadline = Some(close_at);
+                }
+                shm.carrier_due = carrier.next_timeout();
+                let flushed_tx = link.flush_tx();
+                if link.is_faulted() {
+                    self.finished.clear();
+                    self.pending_writes.drop_conn(id);
+                } else if !link.has_output() {
+                    if !self.finished.is_empty() || self.pending_writes.has(id) {
+                        let done = self.shared.clock.now();
+                        let block = &self.shared.edge_stats[self.index];
+                        self.pending_writes.record_all(id, done, block);
+                        for started in self.finished.drain(..) {
+                            block.record_latency(done.saturating_sub(started));
+                        }
+                    }
+                } else {
+                    self.pending_writes.push_in_link(id, &mut self.finished);
+                }
+                let unpaused = paused && !link.read_paused();
+                if link.is_faulted() || shm.is_over(now) {
+                    break;
+                }
+                if !(polled_rx || flushed_tx || unpaused) {
+                    break;
+                }
+                if round + 1 == rounds {
+                    again = true;
+                }
+            }
+
+            if shm.is_over(now) {
+                drop_now = true;
+            } else {
+                if !again && !link.has_output() && link.buffered() == 0 {
+                    link.reclaim_idle();
+                }
+                link.charge_buffers();
+                shm.tx_retry = if !spinning
+                    && (link.has_output() || (link.budget_write_blocked() && shm.share.room() > 0))
+                {
+                    Some(now.saturating_add(SHM_TX_RETRY_NS))
+                } else {
+                    None
+                };
+                let due = shm.due();
+                let should_queue = due.is_some_and(|at| at <= now) || again;
+                if due != shm.filed {
+                    if let Some(old) = shm.filed.take() {
+                        self.timers.remove(&(old, id));
+                    }
+                    if let Some(at) = due {
+                        self.timers.insert((at, id));
+                        shm.filed = Some(at);
+                    }
+                }
+                if should_queue && !shm.queued {
+                    shm.queued = true;
+                    self.ready.push_back(id);
+                }
+            }
+        }
+        if drop_now {
+            self.drop_shm_conn(id, now);
+        }
+    }
+
+    /// Flushes queued outbound frames on a shared-memory connection during a
+    /// budgeted hand-out turn without reading new inbound frames.
+    fn flush_shm(&mut self, id: u64, now: Nanos) {
+        let close_at = self.close_deadline(now);
+        let mut drop_now = false;
+        if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
+            shm.write_queued = false;
+            if let ShmPhase::Running {
+                link,
+                carrier,
+                spinning,
+                ..
+            } = &mut shm.phase
+            {
+                let spinning = *spinning;
+                let _ = link.flush_tx();
+                if carrier.is_done() && !shm.closing {
+                    shm.closing = true;
+                    link.close(0, b"");
+                    shm.hard_deadline = Some(close_at);
+                    let _ = link.flush_tx();
+                }
+                if link.is_faulted() {
+                    self.finished.clear();
+                    self.pending_writes.drop_conn(id);
+                } else if !link.has_output() {
+                    if !self.finished.is_empty() || self.pending_writes.has(id) {
+                        let done = self.shared.clock.now();
+                        let block = &self.shared.edge_stats[self.index];
+                        self.pending_writes.record_all(id, done, block);
+                        for started in self.finished.drain(..) {
+                            block.record_latency(done.saturating_sub(started));
+                        }
+                    }
+                } else {
+                    self.pending_writes.push_in_link(id, &mut self.finished);
+                }
+                if shm.is_over(now) {
+                    drop_now = true;
+                } else {
+                    if !link.has_output() && link.buffered() == 0 {
+                        link.reclaim_idle();
+                    }
+                    link.charge_buffers();
+                    shm.tx_retry = if !spinning && link.has_output() {
+                        Some(now.saturating_add(SHM_TX_RETRY_NS))
+                    } else {
+                        None
+                    };
+                    let due = shm.due();
+                    if due != shm.filed {
+                        if let Some(old) = shm.filed.take() {
+                            self.timers.remove(&(old, id));
+                        }
+                        if let Some(at) = due {
+                            self.timers.insert((at, id));
+                            shm.filed = Some(at);
+                        }
+                    }
+                }
+            }
+        }
+        if drop_now {
+            self.drop_shm_conn(id, now);
+        }
+    }
+
+    fn drop_shm_conn(&mut self, id: u64, _now: Nanos) {
+        if !matches!(self.conns.get(id), Some(Entry::Shm(_))) {
+            return;
+        }
+        let Some(Entry::Shm(mut shm)) = self.conns.remove(id) else {
+            return;
+        };
+        // Deregister poll descriptors strictly before dropping the underlying
+        // socket or wake pipe descriptors.
+        match &mut shm.phase {
+            ShmPhase::Handshake {
+                handshake,
+                registered,
+                ..
+            } => {
+                if *registered {
+                    let raw_fd = handshake.stream_fd().as_raw_fd();
+                    let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+                    *registered = false;
+                }
+            }
+            ShmPhase::Running {
+                link,
+                wake_registered,
+                spinning,
+                ..
+            } => {
+                if *wake_registered && let Some(rx_fd) = link.rx_wake_fd() {
+                    let raw_fd = rx_fd.as_raw_fd();
+                    let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+                    *wake_registered = false;
+                }
+                if *spinning {
+                    if let Some(pos) = self.shm_spin.iter().position(|&k| k == id) {
+                        self.shm_spin.swap_remove(pos);
+                    }
+                    *spinning = false;
+                }
+            }
+        }
+        if shm.counted {
+            self.counts.closed(Label::Zr1);
+        }
+        if let Some(at) = shm.filed.take() {
+            self.timers.remove(&(at, id));
+        }
+        if self
+            .deferred_outcome
+            .as_ref()
+            .is_some_and(|&(saved, _, _)| saved == id)
+        {
+            self.deferred_outcome = None;
+        }
+        self.pending_writes.drop_conn(id);
+        self.close_gateway_state(&mut shm.state);
+    }
+
     /// Stops taking connections and lists every open connection to drain.
     fn begin_drain(&mut self, now: Nanos) {
         let grace = nanos(self.shared.config.shutdown_grace);
@@ -2597,7 +3266,11 @@ impl<A: App> Edge<A> {
         for i in 0..self.listeners.len() {
             self.accept(i, now, DRAIN_BURST);
         }
+        if self.shm_listener.is_some() {
+            self.accept_shm_listener(now, DRAIN_BURST);
+        }
         self.accepting.fill(false);
+        self.shm_accepting = false;
         self.draining = Some(now.saturating_add(grace));
         // The listeners stop here and new HTTP/3 clients are turned away,
         // so these are all the connections there will be.
@@ -2606,6 +3279,10 @@ impl<A: App> Edge<A> {
             if let Some((_, mut listener)) = slot.take() {
                 let _ = self.poll.registry().deregister(&mut listener);
             }
+        }
+        if let Some(listener) = self.shm_listener.take() {
+            let raw_fd = listener.as_raw_fd();
+            let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
         }
     }
 
@@ -2697,7 +3374,7 @@ impl<A: App> Edge<A> {
                     self.shared.certificates.note_untrusted(line);
                     gone.push(id);
                 }
-                None => {}
+                Some(Entry::Shm(_)) | None => {}
             }
         }
         // Removing one tells its client once, with the code it was closed
@@ -2843,6 +3520,63 @@ impl<A: App> Edge<A> {
                     self.qready.push(id);
                 }
                 true
+            }
+            Some(Entry::Shm(shm)) => {
+                if shm.closing {
+                    return true;
+                }
+                match &mut shm.phase {
+                    ShmPhase::Handshake { .. } => {
+                        shm.closing = true;
+                        shm.hard_deadline = Some(now);
+                        if !shm.queued {
+                            shm.queued = true;
+                            self.ready.push_back(id);
+                        }
+                        true
+                    }
+                    ShmPhase::Running { link, carrier, .. } => {
+                        link.uncharge_buffers();
+                        let before = mark(&self.gateway, &self.web);
+                        let told = carrier.shutdown(
+                            link.as_mut(),
+                            &mut gate(
+                                &mut self.gateway,
+                                &mut shm.state,
+                                &shm.share,
+                                &mut self.finished,
+                            ),
+                            now,
+                        );
+                        let after = mark(&self.gateway, &self.web);
+                        self.counts.routed(Some(Label::Zr1), before, after);
+                        if link.is_faulted() {
+                            self.finished.clear();
+                            self.pending_writes.drop_conn(id);
+                        } else {
+                            self.pending_writes.push_in_link(id, &mut self.finished);
+                        }
+                        if told && carrier.is_done() {
+                            shm.closing = true;
+                            link.close(0, b"");
+                            shm.hard_deadline = Some(close_at);
+                        } else if !told {
+                            if shm.state.in_flight() != 0 || link.has_output() {
+                                link.charge_buffers();
+                                return false;
+                            }
+                            shm.closing = true;
+                            link.close(0, b"the server is shutting down");
+                            shm.hard_deadline = Some(close_at);
+                        }
+                        link.charge_buffers();
+                        if !shm.queued {
+                            shm.queued = true;
+                            self.ready.push_back(id);
+                        }
+                        true
+                    }
+                }
             }
         }
     }
@@ -3685,6 +4419,7 @@ pub mod edge_turn {
                 port,
                 checks: Checks::new(),
                 listeners: vec![Some((protocol, listener))],
+                shm_listener: None,
                 quic: Vec::new(),
                 steer: None,
                 shared,

@@ -105,4 +105,4 @@ pub use zr_base::{Histogram, Latency};
 pub use zr_gateway::{
     ChangeRefusal, Changed, Check, CheckCtx, Checks, Ends, Limits, Lineup, Refused, Slot, Verdict,
 };
-pub use zr_transport::{ClientAuth, Crls};
+pub use zr_transport::{ClientAuth, Crls, PeerUidRule, ShmWakeMode};

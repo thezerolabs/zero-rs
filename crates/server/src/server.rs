@@ -3,11 +3,14 @@
 use std::any::Any;
 use std::fmt;
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use mio::unix::SourceFd;
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::{CachePadded, Histogram};
@@ -30,7 +33,9 @@ use crate::admin::{
     FnAdminRuntime, NO_NODE, NodeSnapshot, PartitionRole,
 };
 use crate::config::{AdminToken, Listener, Protocol, ServerConfig, TlsSettings};
-use crate::edge::{self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token};
+use crate::edge::{
+    self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token, shm_listener_token,
+};
 use crate::error::ServerError;
 use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
@@ -725,6 +730,13 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Configures a Unix-domain socket path for local shared-memory native
+    /// (`zr1`) connections. See [`ServerConfig::shm_path`].
+    pub fn listen_shm(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.shm_path = Some(path.into());
+        self
+    }
+
     /// Adds a listener that also answers `GET /metrics`. It must speak
     /// HTTP: [`Protocol::Http`], [`Protocol::Https`] or [`Protocol::Http3`].
     /// See [`ServerConfig::metrics_listeners`].
@@ -916,7 +928,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             )?;
         }
         config.profile = Some(profile);
-        if config.listeners.is_empty() {
+        if config.listeners.is_empty() && config.shm_path.is_none() {
             return Err(ServerError::Config("no listener was given".into()));
         }
         if config.edges == 0 {
@@ -1048,6 +1060,29 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             addrs.push((listener.protocol, addr));
             bound.push((i, listener.protocol, sockets));
         }
+
+        let (shm_bound, mut shm_guard) = match &config.shm_path {
+            Some(path) => {
+                let (listener, id) =
+                    listen::unix(path, config.listen_backlog as i32, config.shm_socket_mode)
+                        .map_err(|e| {
+                            ServerError::io(
+                                format!(
+                                    "could not listen on shared-memory socket {}",
+                                    path.display()
+                                ),
+                                e,
+                            )
+                        })?;
+                (
+                    Some(listener),
+                    ShmSocketGuard {
+                        socket: Some((path.clone(), id)),
+                    },
+                )
+            }
+            None => (None, ShmSocketGuard { socket: None }),
+        };
 
         // Every TLS configuration below chooses its certificate from one
         // table, read once for each handshake, which a reload replaces
@@ -1398,6 +1433,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             wakers: Vec::new(),
             threads: Vec::new(),
             addrs,
+            shm_socket: shm_guard.disarm(),
             certificates,
             admin: None,
             tokens: Arc::new(TokenOps::new(shared.clone(), wakers.clone(), None, None)),
@@ -1489,6 +1525,25 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .map_err(|e| ServerError::io("could not watch a listener", e))?;
                 listeners[*i] = Some((*protocol, listener));
             }
+            let shm_listener = match &shm_bound {
+                Some(listener) => {
+                    let clone = listener.try_clone().map_err(|e| {
+                        ServerError::io("could not share shared-memory listener", e)
+                    })?;
+                    let raw_fd = clone.as_raw_fd();
+                    poll.registry()
+                        .register(
+                            &mut SourceFd(&raw_fd),
+                            shm_listener_token(shared.config.listeners.len()),
+                            Interest::READABLE,
+                        )
+                        .map_err(|e| {
+                            ServerError::io("could not watch shared-memory listener", e)
+                        })?;
+                    Some(clone)
+                }
+                None => None,
+            };
             let mut quic = Vec::new();
             for (i, sockets, addr) in &mut udp {
                 let (i, addr) = (*i, *addr);
@@ -1537,6 +1592,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 port,
                 checks: std::mem::take(&mut edge_checks[index]),
                 listeners,
+                shm_listener,
                 quic,
                 steer: steers[index].take(),
                 shared: shared.clone(),
@@ -1617,12 +1673,34 @@ fn origin_policies(config: &ServerConfig) -> Result<Vec<Arc<zr_web::OriginPolicy
     Ok(policies)
 }
 
+/// Removes a bound Unix-domain shared-memory socket if `ServerBuilder::start`
+/// fails before handing ownership to [`Server`].
+struct ShmSocketGuard {
+    socket: Option<(PathBuf, listen::UnixSocketId)>,
+}
+
+impl ShmSocketGuard {
+    fn disarm(&mut self) -> Option<(PathBuf, listen::UnixSocketId)> {
+        self.socket.take()
+    }
+}
+
+impl Drop for ShmSocketGuard {
+    fn drop(&mut self) {
+        if let Some((path, id)) = self.socket.take() {
+            listen::remove_unix(&path, id);
+        }
+    }
+}
+
 /// A running server. Dropping it stops it.
 pub struct Server {
     shared: Arc<Shared>,
     wakers: Vec<Arc<Waker>>,
     threads: Vec<JoinHandle<()>>,
     addrs: Vec<(Protocol, SocketAddr)>,
+    /// Bound Unix-domain shared-memory socket path and inode identity, if any.
+    shm_socket: Option<(PathBuf, listen::UnixSocketId)>,
     /// What the reloads change.
     certificates: Arc<Certificates>,
     /// The operator's jobs and the thread that does them, where a listener
@@ -1661,6 +1739,12 @@ impl Server {
             .iter()
             .find(|(p, _)| *p == protocol)
             .map(|(_, addr)| *addr)
+    }
+
+    /// The Unix-domain socket path the server listens on for shared-memory
+    /// native (`zr1`) connections, if configured.
+    pub fn shm_path(&self) -> Option<&Path> {
+        self.shm_socket.as_ref().map(|(path, _)| path.as_path())
     }
 
     /// The configuration the server runs with.
@@ -1996,6 +2080,9 @@ impl Server {
                     health.dead = Some("the edge's thread panicked as it ended".to_string());
                 }
             }
+        }
+        if let Some((path, id)) = self.shm_socket.take() {
+            listen::remove_unix(&path, id);
         }
         if let Some(thread) = self.feed.take() {
             let _ = thread.join();
