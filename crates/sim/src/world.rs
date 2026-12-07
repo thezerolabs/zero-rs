@@ -1336,9 +1336,9 @@ where
     /// records no violation for it (DX16017).
     ///
     /// Likewise, when the disk has flipped a bit in, lost, or misdirected a
-    /// synced write and a view refuses to scan as corrupt with no other rule
-    /// broken, the check ends with [`SimError::Follower`] carrying that
-    /// corruption error.
+    /// synced write in a view's directory (or its `journal` subdirectory) and
+    /// that view refuses to scan as corrupt with no other rule broken, the
+    /// check ends with [`SimError::Follower`] carrying that corruption error.
     pub fn check(&mut self) -> Result<Checked, SimError> {
         let disk = self.disk.clone();
         disk.undisturbed(|| self.check_what_is_there())
@@ -1400,10 +1400,6 @@ where
         }
         let last = reader.last();
         let mut checked = self.history.check(reader.as_mut(), first, core, &snapshots);
-        let disk_stats = self.disk.stats();
-        let media_damage = disk_stats.rotted_bits > 0
-            || disk_stats.lost_writes > 0
-            || disk_stats.misdirected_writes > 0;
         let mut bad = Vec::new();
         let mut damaged_view: Option<(String, String)> = None;
         {
@@ -1415,8 +1411,15 @@ where
                 last,
             };
             let partition = self.cfg.engine.partition;
+            let disk = &self.disk;
+            let dir_media_damage = |path: &str| {
+                let stats = disk.stats_in(path);
+                stats.rotted_bits > 0 || stats.lost_writes > 0 || stats.misdirected_writes > 0
+            };
             for slot in &mut self.slots {
-                let dir = self.disk.dir(&slot.dir);
+                let dir = disk.dir(&slot.dir);
+                let media_damage = dir_media_damage(&slot.dir)
+                    || dir_media_damage(&format!("{}/journal", slot.dir));
                 match slot.check(&self.app, partition, dir, &log, media_damage, &mut bad) {
                     SlotCheck::Skipped => {}
                     SlotCheck::Checked => match slot.store() {
@@ -1432,19 +1435,6 @@ where
         }
         for (rule, detail) in bad {
             self.history.violate(rule, detail);
-        }
-        if let Some((name, msg)) = damaged_view
-            && self.history.violations().is_empty()
-        {
-            let line = format!(
-                "{:>12} check: {name} reports damage where it is read: {msg}",
-                self.clock.now()
-            );
-            self.transcript.push(line);
-            return Err(SimError::Follower {
-                name,
-                error: EngineError::Store(StoreError::Corrupt(msg)),
-            });
         }
         if let (true, Some(oracle)) = (quiet, self.oracle.as_mut()) {
             oracle.advance(engine.durable());
@@ -1548,6 +1538,17 @@ where
             checked.duplicates,
             broken.len()
         ));
+        if let Some((name, msg)) = damaged_view
+            && broken.is_empty()
+        {
+            self.note(format!(
+                "check: {name} reports damage where it is read: {msg}"
+            ));
+            return Err(SimError::Follower {
+                name,
+                error: EngineError::Store(StoreError::Corrupt(msg)),
+            });
+        }
         if broken.is_empty() {
             Ok(checked)
         } else {

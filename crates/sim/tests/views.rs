@@ -1151,6 +1151,8 @@ fn a_disk_view_under_corrupting_faults_reports_damage_and_never_serves_wrong_val
                         let calm = sound_faults(world.disk().faults());
                         world.disk().set_faults(calm);
                         world.disk().set_room(None);
+                        world.fail_next_syncs(0);
+                        world.fail_next_writes(0);
                         if world.is_up() && world.reopen_view(0).is_ok() {
                             let view = world.view(0).expect("marked view reopens refusing");
                             let err = view_get(view, b"last/alice")
@@ -1201,6 +1203,8 @@ fn the_same_seed_gives_the_same_run_view_and_directory_bytes_on_disk() {
             world.disk().set_faults(faults);
             let mut load = DiskViewLoad::new(1, (1, 20), (1, 25), (1, 35));
             let report = passed(drive(&mut world, &plan(), &mut load));
+            world.fail_next_syncs(0);
+            world.fail_next_writes(0);
             for dir in world.follower_dirs() {
                 world.fail_next_syncs_in(&dir, 0);
                 world.fail_next_writes_in(&dir, 0);
@@ -1567,10 +1571,12 @@ impl File for TracingReadFile {
     }
 }
 
+type ScanEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReadResult {
     Get(Result<Option<Vec<u8>>, io::ErrorKind>),
-    Scan(Result<Vec<(Vec<u8>, Vec<u8>)>, io::ErrorKind>),
+    Scan(Result<ScanEntries, io::ErrorKind>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

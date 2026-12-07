@@ -35,9 +35,10 @@ use zr_store::dview::block::{
     FilterBlock, IndexBlock, IndexBlockBuilder, TopEntry, TopIndexBlock,
 };
 use zr_store::dview::filter::BloomFilter;
+use zr_store::dview::manifest::{Manifest, parse_manifest_name};
 use zr_store::dview::run::{
     RUN_HEADER_BYTES, RUN_HEADER_SEALED_BYTES, RUN_MAGIC, RUN_VERSION, RunConfig, RunError,
-    RunHeader, RunReader, RunWriter, parse_run_name, run_file_name,
+    RunHeader, RunReader, RunWriter, run_file_name,
 };
 use zr_store::dview::{DEFAULT_PACE, DiskViewConfig, DiskViewStore};
 
@@ -116,7 +117,7 @@ fn write_synced(dir: &dyn Dir, name: &str, bytes: &[u8]) {
     dir.sync().expect("dir syncs");
 }
 
-fn make_bound<'a>(kind: u8, key: &'a [u8]) -> Bound<&'a [u8]> {
+fn make_bound(kind: u8, key: &[u8]) -> Bound<&[u8]> {
     match kind % 3 {
         0 => Bound::Unbounded,
         1 => Bound::Included(key),
@@ -446,7 +447,9 @@ fn mutate_bytes(bytes: &mut Vec<u8>, input: &mut Input<'_>) -> (bool, bool) {
                 (false, false)
             }
         }
-        // Zero-fill a range of bytes.
+        // Zero-fill a range of bytes. Only a single-byte change is strictly
+        // non-forging because a block header's CRC-32C sits inside the header
+        // and splits the covered bytes into two disjoint spans.
         3 if len > 0 => {
             let at = input.below(len);
             let end = (at + 1 + input.below(512)).min(len);
@@ -457,7 +460,7 @@ fn mutate_bytes(bytes: &mut Vec<u8>, input: &mut Input<'_>) -> (bool, bool) {
                     changed = true;
                 }
             }
-            (changed, changed && (end - at) > 4)
+            (changed, changed && (end - at) > 1)
         }
         // Overwrite with input bytes (optionally repairing CRCs).
         4 => {
@@ -502,6 +505,7 @@ fn mutate_bytes(bytes: &mut Vec<u8>, input: &mut Input<'_>) -> (bool, bool) {
 /// verify lookups, scans, and full checks.
 fn built_and_damaged_run(input: &mut Input<'_>, given: usize) {
     let filter_bits = if input.bool() { 10 } else { 0 };
+    let large_run = input.bool();
     let count = 1 + input.below(32);
     let mut model: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
     for i in 0..count {
@@ -519,7 +523,10 @@ fn built_and_damaged_run(input: &mut Input<'_>, given: usize) {
 
     let disk = SimDisk::new(u64::from(input.byte()), SimClock::new(WALL_BASE));
     let dir = disk.dir("run");
-    let cfg = small_run_config(filter_bits);
+    let mut cfg = small_run_config(filter_bits);
+    if large_run {
+        cfg.run_bytes = 32 << 10;
+    }
     let mut writer = RunWriter::create(Arc::clone(&dir), 1, Lsn(1), Lsn(count as u64), cfg)
         .expect("run writer creates");
     let mut written: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
@@ -676,13 +683,26 @@ fn store_run_damage(input: &mut Input<'_>, given: usize) {
     }
     drop(store);
 
-    let mut runs: Vec<String> = dir
+    let highest_manifest = dir
         .list()
         .expect("list")
         .into_iter()
-        .filter(|n| parse_run_name(n).is_some())
-        .collect();
+        .filter_map(|n| parse_manifest_name(&n).map(|g| (g, n)))
+        .filter(|(g, _)| *g > 0)
+        .max_by_key(|(g, _)| *g);
+    let mut runs: Vec<String> = if let Some((generation, mname)) = highest_manifest {
+        let mbytes = disk.read_file("view", &mname).expect("read manifest");
+        let manifest = Manifest::decode(&mbytes, Some(generation)).expect("valid manifest");
+        manifest
+            .runs
+            .into_iter()
+            .map(|r| run_file_name(r.meta.header.run))
+            .collect()
+    } else {
+        Vec::new()
+    };
     runs.sort();
+    runs.dedup();
     let mut changed = false;
     let mut forged = false;
     if !runs.is_empty() {
@@ -983,18 +1003,19 @@ pub fn seeds() -> Vec<Vec<u8>> {
     );
 
     // Built-and-damaged scripts (mode 2): clean, flip, truncate, extend, zero, overwrite.
-    for (filt, mut_count, mut_kind) in [
-        (0u8, 0u8, 0u8),
-        (1, 1, 0),
-        (1, 1, 1),
-        (0, 1, 2),
-        (1, 1, 3),
-        (1, 1, 4),
+    for (filt, large, mut_count, mut_kind) in [
+        (0u8, 0u8, 0u8, 0u8),
+        (1, 0, 1, 0),
+        (1, 1, 1, 1),
+        (0, 1, 1, 2),
+        (1, 0, 1, 3),
+        (1, 1, 1, 4),
     ] {
         out.push(
             Script::new()
                 .byte(2)
                 .byte(filt)
+                .byte(large)
                 .byte(3)
                 .piece(b"alpha")
                 .byte(1)

@@ -25,7 +25,7 @@ use crate::SimError;
 use crate::history::Rule;
 
 /// The directory of the simulated disk under which the views keep their
-/// files: the first view in `view/0`, the next in `view/1`, and on.
+/// files: the first view in `view/0`, the next in `view/1`, and so on.
 pub const VIEW_DIR: &str = "view";
 
 /// The directory under which the sinks keep their files, numbered as the
@@ -165,6 +165,7 @@ impl<A: App> Followers<A> {
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
+                closed_at: Lsn::ZERO,
             });
         let sinks = self
             .sinks
@@ -178,6 +179,7 @@ impl<A: App> Followers<A> {
                 busy: false,
                 failed: false,
                 settled: Lsn::ZERO,
+                closed_at: Lsn::ZERO,
             });
         views.chain(sinks).collect()
     }
@@ -225,6 +227,10 @@ pub(crate) struct Slot<A: App> {
     /// checkpoint it committed, for a sink the last position it was
     /// delivered up to or said it held.
     settled: Lsn,
+    /// The follower's actual `settled()` captured when it was last closed,
+    /// preserved across repeated failed reopens so log release never advances
+    /// past a checkpoint lowered by a tail cut under media damage.
+    closed_at: Lsn,
 }
 
 impl<A: App> Slot<A> {
@@ -266,7 +272,9 @@ impl<A: App> Slot<A> {
 
     /// Stops the follower, as a crash or a restart does.
     pub(crate) fn close(&mut self) {
-        self.follower = None;
+        if let Some(follower) = self.follower.take() {
+            self.closed_at = follower.settled();
+        }
         if let Make::View { store, .. } = &mut self.make {
             *store = None;
         }
@@ -289,9 +297,14 @@ impl<A: App> Slot<A> {
 
     /// Where the follower has settled now: the log must hold everything after
     /// it. A view temporarily closed by a failed reopen still holds the log at
-    /// its last settled position so records it needs are never released.
+    /// the position captured when it closed so records it needs are never
+    /// released.
     pub(crate) fn position(&self) -> Option<Lsn> {
-        Some(self.follower.as_ref().map_or(self.settled, |f| f.settled()))
+        Some(
+            self.follower
+                .as_ref()
+                .map_or(self.closed_at, |f| f.settled()),
+        )
     }
 
     /// One step of the follower, if it runs. Returns the error it failed
@@ -352,23 +365,23 @@ impl<A: App> Slot<A> {
                     got.insert(key.to_vec(), value.to_vec());
                     true
                 });
-                if media_damage && let Err(StoreError::Corrupt(msg)) = scanned {
-                    return SlotCheck::Damaged(msg);
-                }
                 let checkpoint = view_checkpoint(store);
-                if checkpoint < settled {
-                    bad.push((
-                        Rule::View,
-                        format!(
-                            "{name} had committed up to position {settled}, and its checkpoint is {checkpoint}"
-                        ),
-                    ));
-                }
                 if checkpoint > last {
                     bad.push((
                         Rule::View,
                         format!(
                             "{name} has its checkpoint at {checkpoint}, past the end of the log at {last}"
+                        ),
+                    ));
+                }
+                if media_damage && let Err(StoreError::Corrupt(msg)) = scanned {
+                    return SlotCheck::Damaged(msg);
+                }
+                if checkpoint < settled {
+                    bad.push((
+                        Rule::View,
+                        format!(
+                            "{name} had committed up to position {settled}, and its checkpoint is {checkpoint}"
                         ),
                     ));
                 }
