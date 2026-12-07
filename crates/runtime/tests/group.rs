@@ -2992,3 +2992,605 @@ fn an_idle_group_sweeps_an_unnamed_staged_blob_on_every_replica() {
         node.shutdown();
     }
 }
+
+/// Captures outbound peer frames and lets a test inject inbound frames
+/// directly into the runtime's [`Inbound`] handler.
+struct CapturingLinks {
+    inbound: Mutex<Option<Arc<dyn Inbound>>>,
+    sent: Mutex<Vec<(u16, u16, Bytes)>>,
+}
+
+impl CapturingLinks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inbound: Mutex::new(None),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn deliver(&self, message: &Message) {
+        let version = Versions::RELEASED.highest();
+        let mut bytes = Vec::new();
+        message.encode_at(version, &mut bytes).unwrap();
+        let inbound = lock(&self.inbound)
+            .clone()
+            .expect("links started before delivering");
+        inbound.deliver(version, Bytes::from(bytes));
+    }
+
+    fn take_sent(&self) -> Vec<(u16, Message)> {
+        let raw = std::mem::take(&mut *lock(&self.sent));
+        raw.into_iter()
+            .map(|(to, version, bytes)| (to, Message::decode_at(version, &bytes).unwrap()))
+            .collect()
+    }
+}
+
+impl PeerLinks for CapturingLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        *lock(&self.inbound) = Some(inbound);
+        Ok(())
+    }
+
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        lock(&self.sent).push((to, version, message));
+        true
+    }
+
+    fn stop(&self) {
+        *lock(&self.inbound) = None;
+    }
+}
+
+/// Builds a valid retired [`zr_cluster::GroupArea`] for `node` at `epoch`
+/// listing `survivor` as the sole member of the new epoch.
+fn retired_area(node: u16, stint: u64, epoch: u32, survivor: u16) -> zr_cluster::GroupArea {
+    assert_ne!(node, survivor);
+    assert!(epoch > 0);
+    let members = zr_cluster::Members::from_vec(vec![zr_cluster::Member::formation(survivor)])
+        .expect("single survivor member list");
+    let record = zr_cluster::GroupRecord {
+        epoch,
+        q: u64::from(epoch),
+        hash: 0x51a7_u64.wrapping_add(u64::from(epoch)),
+        first_view: u64::from(epoch) * 2,
+        members,
+    };
+    let area = zr_cluster::GroupArea {
+        role: zr_cluster::MemberRole::Retired,
+        mark: zr_cluster::AreaMark::None,
+        node,
+        stint,
+        record,
+    };
+    area.check().expect("retired area validates");
+    area
+}
+
+fn key_for_partition(partitions: u32, seed: RoutingSeed, target: PartitionId) -> String {
+    let placement = Partitioner::new(partitions, seed);
+    for i in 0..10_000u32 {
+        let candidate = format!("k-{i}");
+        if placement.partition_of(candidate.as_bytes()) == target {
+            return candidate;
+        }
+    }
+    panic!("could not find a key routing to partition {target}");
+}
+
+fn assert_not_leader_no_hint(outcome: Outcome<Ledger>) {
+    match outcome {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::NotLeader, "{refusal:?}");
+            assert_eq!(refusal.leader, None, "{refusal:?}");
+        }
+        other => panic!("expected NotLeader with no leader, got {other:?}"),
+    }
+}
+
+fn proc_status_value(field: &str) -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn assert_replica_dirs_empty(d: &SimDisk, partition: PartitionId) {
+    use zero_rs_runtime::Storage as _;
+    let mut storage = DirStorage::new(d.dir("node"));
+    let dirs = storage.replica(partition).unwrap();
+    assert!(dirs.log.list().unwrap().is_empty(), "log dir not empty");
+    assert!(dirs.meta.list().unwrap().is_empty(), "meta dir not empty");
+    if let Some(snap) = dirs.snapshots {
+        assert!(snap.list().unwrap().is_empty(), "snap dir not empty");
+    }
+}
+
+#[test]
+fn live_solo_join_after_empty_start_unparks_idle_follower_thread() {
+    let d = disk();
+    let net = Net::new(1);
+    let mut cfg = GroupConfig::new(7, 0, 1, GROUP_SEED).with_initial_partitions([]);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let mut node = start(&d, cfg, net.links(0), |c| {
+        c.snapshot_every = 4;
+        c.follower_idle = Duration::from_millis(5);
+    })
+    .unwrap();
+    assert!(!node.replica_running(0));
+    assert!(!node.replica_retired(0));
+    assert!(node.health().stopped.is_empty());
+
+    // Never-started slot keeps its queue closed and `closed` returns NotLeader with no leader.
+    assert_not_leader_no_hint(answered(node.handle().command("a", Command::Deposit(1))));
+    assert_not_leader_no_hint(answered(node.handle().query("a", Query::Balance)));
+
+    // Edge port hitting the closed queue also receives NotLeader with no leader.
+    let mut port = node.edge(|| {}).unwrap();
+    let edge_err = port
+        .command(
+            1,
+            1,
+            zero_rs_runtime::Origin::key("a"),
+            None,
+            Command::Deposit(1),
+        )
+        .unwrap_err();
+    assert_eq!(edge_err.code, RefusalCode::NotLeader);
+    assert_eq!(edge_err.leader, None);
+
+    // Join partition 0 live after startup; unparks the follower thread that was parked idle.
+    node.start_replica(0, true).unwrap();
+    assert!(node.replica_running(0));
+
+    let nodes = [Some(node)];
+    assert_eq!(deposit(&nodes, "a", 1, 7).1, 7);
+    assert_eq!(balance(&nodes, "a").1, 7);
+
+    // The same edge port works once the queue is reopened.
+    port.command(
+        1,
+        2,
+        zero_rs_runtime::Origin::key("a"),
+        Some(IdemKey(2)),
+        Command::Deposit(3),
+    )
+    .unwrap();
+    port.flush();
+    let mut got = None;
+    wait_for(|| {
+        if let Some(zero_rs_runtime::EdgeEvent::Outcome { outcome, .. }) = port.poll() {
+            got = Some(outcome);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(
+        matches!(
+            got,
+            Some(Outcome::Accepted {
+                reply: Balance(10),
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    drop(port);
+    for n in nodes {
+        n.unwrap().shutdown();
+    }
+}
+
+#[test]
+fn live_join_after_start_opens_closed_slot_and_joins_quorum() {
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let k0 = key_for_partition(2, GROUP_SEED, 0);
+    let k1 = key_for_partition(2, GROUP_SEED, 1);
+
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(17, me, 3, GROUP_SEED);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            if me == 2 {
+                cfg = cfg.with_initial_partitions([0]);
+            }
+            Some(
+                Runtime::builder(Ledger)
+                    .partitions(2)
+                    .configure(|c| {
+                        c.follower_threads = 2;
+                        c.follower_idle = Duration::from_millis(5);
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(cfg, net.links(me))
+                    .start()
+                    .unwrap(),
+            )
+        })
+        .collect();
+
+    // Node 2 holds partition 0, not partition 1.
+    let node2 = nodes[2].as_ref().unwrap();
+    assert!(node2.replica_running(0));
+    assert!(!node2.replica_running(1));
+    assert_not_leader_no_hint(answered(node2.handle().command(&k1, Command::Deposit(1))));
+    assert_not_leader_no_hint(answered(node2.handle().query(&k1, Query::Balance)));
+
+    // Commit on both partitions (partition 1 reaches quorum via nodes 0 and 1).
+    assert_eq!(deposit(&nodes, &k0, 1, 5).1, 5);
+    assert_eq!(deposit(&nodes, &k1, 2, 10).1, 10);
+    assert_eq!(deposit(&nodes, &k1, 3, 15).1, 25);
+
+    // Join partition 1 on node 2 while the node is running (unformatted: recovers from peers).
+    nodes[2].as_mut().unwrap().start_replica(1, false).unwrap();
+    assert!(nodes[2].as_ref().unwrap().replica_running(1));
+
+    // Wait until node 2 completes recovery and reports the live primary as a
+    // backup (recovery needs answers from both remaining peers in a group of 3).
+    wait_for(|| {
+        matches!(
+            answered(nodes[2].as_ref().unwrap().handle().query(&k1, Query::Balance)),
+            Outcome::Refused(r) if r.code == RefusalCode::NotLeader && r.leader.is_some()
+        )
+    });
+
+    // Shut down node 0 so partition 1 now requires node 2 in its quorum of 2/3.
+    nodes[0].take().unwrap().shutdown();
+    assert_eq!(
+        deposit_until(&nodes, &k1, 4, 5, Instant::now() + SETTLE).1,
+        30
+    );
+    assert_eq!(balance_until(&nodes, &k1, Instant::now() + SETTLE).1, 30);
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn retire_forget_and_join_again_in_one_process() {
+    let d = disk();
+    let links = CapturingLinks::new();
+    let mut cfg = GroupConfig::new(21, 0, 1, GROUP_SEED);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let mut node = start(&d, cfg, links.clone(), |c| {
+        c.snapshot_every = 4;
+        c.follower_idle = Duration::from_millis(5);
+    })
+    .unwrap();
+
+    // Commit initial state before retirement.
+    let mut nodes = vec![Some(node)];
+    assert_eq!(deposit(&nodes, "acct", 1, 12).1, 12);
+    node = nodes.pop().unwrap().unwrap();
+
+    // Forgetting a running slot is refused.
+    assert!(matches!(
+        node.forget_replica(0),
+        Err(RuntimeError::Config(_))
+    ));
+
+    // Retire partition 0 and keep its epoch-2 record for stateless notices.
+    let area = retired_area(0, 9, 2, 1);
+    assert!(node.retire_replica(0, area).unwrap());
+    assert!(!node.replica_running(0));
+    assert!(node.replica_retired(0));
+    assert!(node.health().stopped.is_empty());
+
+    // Empty-slot second loop refuses client requests with NotLeader and no leader.
+    assert_not_leader_no_hint(answered(node.handle().command("acct", Command::Deposit(1))));
+    assert_not_leader_no_hint(answered(node.handle().query("acct", Query::Balance)));
+
+    // Lower-epoch peer message gets an Epoch notice back; equal-epoch gets none.
+    let _ = links.take_sent();
+    links.deliver(&Message {
+        cluster_id: 21,
+        partition: 0,
+        from: 1,
+        epoch: 0,
+        stint: 0,
+        view: 0,
+        body: Body::StartViewChange,
+    });
+    let mut notices = Vec::new();
+    wait_for(|| {
+        notices.extend(links.take_sent());
+        !notices.is_empty()
+    });
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].0, 1);
+    assert_eq!(notices[0].1.epoch, 2);
+    assert!(matches!(notices[0].1.body, Body::Epoch { .. }));
+
+    links.deliver(&Message {
+        cluster_id: 21,
+        partition: 0,
+        from: 1,
+        epoch: 2,
+        stint: 0,
+        view: 4,
+        body: Body::StartViewChange,
+    });
+    // Round-trip a client request so we know the empty-slot loop processed the peer inbox.
+    assert_not_leader_no_hint(answered(node.handle().query("acct", Query::Balance)));
+    assert!(links.take_sent().is_empty());
+
+    // Forget removes the retired record and clears all partition directories.
+    node.forget_replica(0).unwrap();
+    assert!(!node.replica_retired(0));
+    assert_replica_dirs_empty(&d, 0);
+    // Safe to call twice.
+    node.forget_replica(0).unwrap();
+
+    // Lower-epoch message is now dropped silently.
+    links.deliver(&Message {
+        cluster_id: 21,
+        partition: 0,
+        from: 1,
+        epoch: 0,
+        stint: 0,
+        view: 0,
+        body: Body::StartViewChange,
+    });
+    assert_not_leader_no_hint(answered(node.handle().query("acct", Query::Balance)));
+    assert!(links.take_sent().is_empty());
+
+    // Rejoin in the same process and same slot with a freshly formatted store.
+    node.start_replica(0, true).unwrap();
+    assert!(node.replica_running(0));
+    assert!(!node.replica_retired(0));
+    let nodes = [Some(node)];
+    assert_eq!(deposit(&nodes, "acct", 2, 3).1, 3);
+    assert_eq!(balance(&nodes, "acct").1, 3);
+    for n in nodes {
+        n.unwrap().shutdown();
+    }
+}
+
+#[test]
+fn boot_with_retired_superblock_starts_no_replica_and_answers_lower_epoch_notices() {
+    use zero_rs_runtime::Storage as _;
+
+    let d = disk();
+    let area = retired_area(0, 5, 3, 1);
+    {
+        let mut storage = DirStorage::new(d.dir("node"));
+        let dirs = storage.replica(0).unwrap();
+        let initial = zr_wal::SuperblockState {
+            cluster_id: 29,
+            partition: 0,
+            ..zr_wal::SuperblockState::default()
+        };
+        let mut sb =
+            zr_wal::Superblock::format(dirs.meta.clone(), &initial, zr_wal::StoreKind::BatchFiles)
+                .unwrap();
+        let retired_state = zr_wal::SuperblockState {
+            cluster_id: 29,
+            partition: 0,
+            view: area.record.first_view,
+            voted_view: area.record.first_view,
+            commit_lsn: Lsn(area.record.q),
+            ..zr_wal::SuperblockState::default()
+        };
+        let encoded = area.to_arc();
+        sb.begin_write(&retired_state, Some(&encoded)).unwrap();
+        while sb.write_step().unwrap().is_none() {}
+    }
+
+    let links = CapturingLinks::new();
+    let mut cfg = GroupConfig::new(29, 0, 1, GROUP_SEED);
+    cfg.new_group = false;
+    cfg.tune = quick;
+    let mut node = start(&d, cfg, links.clone(), |_| {}).unwrap();
+    assert!(!node.replica_running(0));
+    assert!(node.replica_retired(0));
+    assert!(node.health().stopped.is_empty());
+
+    // Closed queue answers NotLeader with no leader.
+    assert_not_leader_no_hint(answered(node.handle().command("x", Command::Deposit(1))));
+
+    // Lower-epoch peer message answered statelessly by GroupInbound with zero partition threads.
+    links.deliver(&Message {
+        cluster_id: 29,
+        partition: 0,
+        from: 1,
+        epoch: 1,
+        stint: 0,
+        view: 0,
+        body: Body::StartViewChange,
+    });
+    let sent = links.take_sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 1);
+    assert_eq!(sent[0].1.epoch, 3);
+    assert!(matches!(sent[0].1.body, Body::Epoch { .. }));
+
+    // Rejoining before forgetting a retired superblock on disk is refused.
+    assert!(matches!(
+        node.start_replica(0, false),
+        Err(RuntimeError::Config(_))
+    ));
+
+    // Forget removes the retired superblock and lets the slot join live.
+    node.forget_replica(0).unwrap();
+    assert!(!node.replica_retired(0));
+    assert_replica_dirs_empty(&d, 0);
+    node.start_replica(0, true).unwrap();
+    assert!(node.replica_running(0));
+
+    let nodes = [Some(node)];
+    assert_eq!(deposit(&nodes, "x", 1, 9).1, 9);
+    for n in nodes {
+        n.unwrap().shutdown();
+    }
+}
+
+#[test]
+fn stop_while_batch_is_in_flight_gives_engine_clients_not_leader() {
+    fn long_read(c: &mut ReplicaConfig) {
+        quick(c);
+        c.request_timeout = 5_000 * MS;
+    }
+    let (net, mut nodes) = group(3, long_read, |_| {});
+    let (leader, bal) = deposit(&nodes, "k", 1, 10);
+    assert_eq!(bal, 10);
+
+    // Cut both backups so the primary appends a batch that cannot reach quorum.
+    for idx in 0..3 {
+        if idx != leader {
+            net.cut(idx, true);
+        }
+    }
+
+    let handle = nodes[leader].as_ref().unwrap().handle();
+    let cmd_calls: Vec<_> = (0..4u128)
+        .map(|i| handle.command_once("k", IdemKey(100 + i), Command::Deposit(1)))
+        .collect();
+    let query_call = handle.query("k", Query::Balance);
+
+    // Wait until the engine has taken the commands into an uncommitted in-flight batch.
+    wait_for(|| {
+        handle
+            .stats_snapshot(0)
+            .is_some_and(|s| s.queued == 0 && s.engine.waiting >= 4)
+    });
+
+    // Stop the primary's replica while the batch and quorum read barrier are in flight.
+    assert!(nodes[leader].as_mut().unwrap().stop_replica(0).unwrap());
+    assert!(!nodes[leader].as_ref().unwrap().replica_running(0));
+    assert!(nodes[leader].as_ref().unwrap().health().stopped.is_empty());
+
+    for call in cmd_calls {
+        assert_not_leader_no_hint(answered(call));
+    }
+    assert_not_leader_no_hint(answered(query_call));
+
+    // Subsequent requests hit the empty-slot second loop and also get NotLeader with no leader.
+    assert_not_leader_no_hint(answered(handle.command("k", Command::Deposit(1))));
+
+    // Stopping an already-empty slot is idempotent and returns false.
+    assert!(!nodes[leader].as_mut().unwrap().stop_replica(0).unwrap());
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn start_request_for_running_slot_is_refused() {
+    let d = disk();
+    let net = Net::new(1);
+    let mut cfg = GroupConfig::new(33, 0, 1, GROUP_SEED);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let mut node = start(&d, cfg, net.links(0), |_| {}).unwrap();
+    let mut nodes = vec![Some(node)];
+    assert_eq!(deposit(&nodes, "k", 1, 5).1, 5);
+    node = nodes.pop().unwrap().unwrap();
+
+    assert!(matches!(
+        node.start_replica(0, false),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        node.start_replica(0, true),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(node.replica_running(0));
+    assert!(node.health().stopped.is_empty());
+
+    // The running replica stays healthy and keeps serving commands.
+    let nodes = [Some(node)];
+    assert_eq!(deposit(&nodes, "k", 2, 6).1, 11);
+    for n in nodes {
+        n.unwrap().shutdown();
+    }
+}
+
+#[test]
+fn hundred_joins_and_retirements_keep_threads_and_memory_flat() {
+    let d = disk();
+    let net = Net::new(1);
+    let mut cfg = GroupConfig::new(41, 0, 1, GROUP_SEED).with_initial_partitions([]);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let mut node = start(&d, cfg, net.links(0), |c| {
+        c.snapshot_every = 4;
+        c.follower_idle = Duration::from_millis(5);
+    })
+    .unwrap();
+    let area = retired_area(0, 1, 1, 1);
+
+    let run_cycle = |node: &mut Runtime<Ledger>, cycle: u128| {
+        node.start_replica(0, true).unwrap();
+        let handle = node.handle();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "cycle {cycle}: deposit timed out"
+            );
+            match answered(handle.command_once("k", IdemKey(cycle + 1), Command::Deposit(1))) {
+                Outcome::Accepted {
+                    reply: Balance(1), ..
+                } => break,
+                Outcome::Refused(r)
+                    if matches!(r.code, RefusalCode::Overloaded | RefusalCode::NotLeader) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("cycle {cycle}: unexpected outcome {other:?}"),
+            }
+        }
+        assert!(node.retire_replica(0, area.clone()).unwrap());
+        node.forget_replica(0).unwrap();
+    };
+
+    // Warm up so the slot's permanent disk and partition threads exist and
+    // allocator caches settle before sampling.
+    for warm in 0..2u128 {
+        run_cycle(&mut node, warm);
+    }
+
+    let threads_before = proc_status_value("Threads:");
+    let rss_before_kib = proc_status_value("VmRSS:");
+
+    for cycle in 2..102u128 {
+        run_cycle(&mut node, cycle);
+    }
+
+    let threads_after = proc_status_value("Threads:");
+    let rss_after_kib = proc_status_value("VmRSS:");
+
+    if let (Some(before), Some(after)) = (threads_before, threads_after) {
+        assert_eq!(
+            after, before,
+            "thread count changed across 100 joins and retirements: {before} -> {after}"
+        );
+    }
+    if let (Some(before), Some(after)) = (rss_before_kib, rss_after_kib) {
+        let growth = after.saturating_sub(before);
+        assert!(
+            growth <= 16 * 1024,
+            "resident memory grew by {growth} KiB across 100 joins and retirements \
+             ({before} -> {after} KiB)"
+        );
+    }
+    assert_replica_dirs_empty(&d, 0);
+    assert!(!node.replica_running(0));
+    assert!(!node.replica_retired(0));
+    assert!(node.health().stopped.is_empty());
+    node.shutdown();
+}
