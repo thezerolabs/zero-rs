@@ -73,6 +73,16 @@ pub trait Backend {
     /// message's request id.
     fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal>;
 
+    /// Queues an authenticated subscribe whose [`Message::principal`] was set
+    /// by the check slots, checked against [`App::admit`](zr_core::App::admit)
+    /// on the partition thread.
+    ///
+    /// The default forwards `message` to [`Backend::route`] so existing
+    /// backends continue to compile unchanged.
+    fn subscribe_as(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+        self.route(conn, message)
+    }
+
     /// Ends a subscription without an answer, because its connection is gone.
     fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes);
 
@@ -1123,7 +1133,12 @@ impl<B: Backend> Gateway<B> {
             refusal.detail = "the server has no room to keep another subscription".into();
             return Err(refusal);
         }
-        if let Err(refusal) = self.backend.route(state.info.id, message) {
+        let routed = if kind == Kind::Subscribe && !message.principal.is_empty() {
+            self.backend.subscribe_as(state.info.id, message)
+        } else {
+            self.backend.route(state.info.id, message)
+        };
+        if let Err(refusal) = routed {
             state.held.shrink(state.held.bytes() - held);
             self.stats.backend += 1;
             return Err(refusal);
@@ -1389,5 +1404,178 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
 
     fn supports_attach(&self) -> bool {
         self.gateway.backend.supports_attach()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::{Check, Slot};
+
+    #[derive(Default)]
+    struct SpyBackend {
+        routed: Vec<(u64, Message)>,
+        subscribed_as: Vec<(u64, Message)>,
+        refuse_subscribe: Option<Refusal>,
+    }
+
+    impl Backend for SpyBackend {
+        fn partition_of(&self, _key: &[u8]) -> PartitionId {
+            0
+        }
+
+        fn derive_idem(&self, _domain: IdemDomain, _input: &[u8]) -> IdemKey {
+            IdemKey(0)
+        }
+
+        fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+            self.routed.push((conn, message));
+            Ok(())
+        }
+
+        fn subscribe_as(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+            if let Some(refusal) = self.refuse_subscribe.take() {
+                return Err(refusal);
+            }
+            self.subscribed_as.push((conn, message));
+            Ok(())
+        }
+
+        fn drop_subscription(&mut self, _conn: u64, _request: RequestId, _key: Bytes) {}
+
+        fn store_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _data: Bytes,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn load_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _blob: BlobRef,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct DefaultBackend {
+        routed: Vec<(u64, Message)>,
+    }
+
+    impl Backend for DefaultBackend {
+        fn partition_of(&self, _key: &[u8]) -> PartitionId {
+            0
+        }
+
+        fn derive_idem(&self, _domain: IdemDomain, _input: &[u8]) -> IdemKey {
+            IdemKey(0)
+        }
+
+        fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+            self.routed.push((conn, message));
+            Ok(())
+        }
+
+        fn drop_subscription(&mut self, _conn: u64, _request: RequestId, _key: Bytes) {}
+
+        fn store_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _data: Bytes,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn load_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _blob: BlobRef,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+
+    struct CredAsPrincipal;
+
+    impl Check for CredAsPrincipal {
+        fn name(&self) -> &'static str {
+            "cred-as-principal"
+        }
+
+        fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+            if !message.credential.is_empty() {
+                message.principal = message.credential.clone();
+            }
+            Verdict::Pass
+        }
+    }
+
+    #[test]
+    fn authenticated_subscribe_dispatches_to_backend_subscribe_as() {
+        let mut checks = Checks::new();
+        checks.add(Slot::Authenticate, Box::new(CredAsPrincipal));
+        let mut gate = Gateway::new(SpyBackend::default(), checks, Limits::default());
+        let mut conn = ConnState::new(ConnInfo::memory(7));
+
+        {
+            let mut d = gate.conn(&mut conn);
+            d.submit(Message::subscribe(1, "room:1").with_credential("alice"))
+                .expect("authenticated subscribe accepted");
+            d.submit(Message::subscribe(2, "room:1"))
+                .expect("anonymous subscribe accepted");
+        }
+
+        assert_eq!(gate.backend().subscribed_as.len(), 1);
+        assert_eq!(gate.backend().subscribed_as[0].0, 7);
+        assert_eq!(&gate.backend().subscribed_as[0].1.principal[..], b"alice");
+        assert_eq!(gate.backend().routed.len(), 1);
+        assert!(gate.backend().routed[0].1.principal.is_empty());
+    }
+
+    #[test]
+    fn default_subscribe_as_forwards_to_route() {
+        let mut checks = Checks::new();
+        checks.add(Slot::Authenticate, Box::new(CredAsPrincipal));
+        let mut gate = Gateway::new(DefaultBackend::default(), checks, Limits::default());
+        let mut conn = ConnState::new(ConnInfo::memory(3));
+
+        gate.conn(&mut conn)
+            .submit(Message::subscribe(1, "room:1").with_credential("bob"))
+            .expect("default subscribe_as forwards to route");
+
+        assert_eq!(gate.backend().routed.len(), 1);
+        assert_eq!(&gate.backend().routed[0].1.principal[..], b"bob");
+    }
+
+    #[test]
+    fn refused_subscribe_as_releases_subscription_budget() {
+        let mut checks = Checks::new();
+        checks.add(Slot::Authenticate, Box::new(CredAsPrincipal));
+        let backend = SpyBackend {
+            refuse_subscribe: Some(Refusal::moved(Some(2), "key moved")),
+            ..SpyBackend::default()
+        };
+        let mut gate = Gateway::new(backend, checks, Limits::default());
+        let mut conn = ConnState::new(ConnInfo::memory(9));
+
+        let err = gate
+            .conn(&mut conn)
+            .submit(Message::subscribe(1, "room:1").with_credential("alice"))
+            .expect_err("moved refusal propagated");
+        assert_eq!(err.code, RefusalCode::Moved);
+        assert_eq!(err.partition, Some(2));
+        assert_eq!(gate.stats().backend, 1);
+        assert_eq!(gate.budget.used(), 0);
     }
 }
