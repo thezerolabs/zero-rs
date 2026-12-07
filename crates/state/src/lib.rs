@@ -45,6 +45,7 @@ pub mod reader;
 pub mod rule;
 pub mod run;
 pub mod scrub;
+pub mod transfer;
 
 mod ledger;
 mod mem;

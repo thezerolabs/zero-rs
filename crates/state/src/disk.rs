@@ -54,6 +54,10 @@ use crate::merge::{
 use crate::parity::Layout;
 use crate::run::{FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
 use crate::scrub::Scrubber;
+use crate::transfer::{
+    SenderConfig, SenderError, StorePositionReport, TransferPinRegistry, TransferSender,
+    load_incoming_pins,
+};
 
 /// Re-exported multi-range read limit (`20` ranges per call).
 pub const MAX_READ_RANGES: usize = DAMAGE_MAX_READ_RANGES;
@@ -1753,6 +1757,8 @@ pub struct DiskStore {
     sweep_hold: SweepHold,
     extra_pinned: BTreeSet<FileId>,
     reader_pinned: BTreeSet<FileId>,
+    incoming_pinned: BTreeSet<FileId>,
+    transfer_pins: Arc<TransferPinRegistry>,
     views_made_exports: u64,
     views_revoked_for_budget: u64,
     cache: Arc<BlockCache>,
@@ -2002,6 +2008,8 @@ impl DiskStore {
             meta_cache: meta_cache.clone(),
         });
 
+        let incoming_pinned = load_incoming_pins(&*dir, reads);
+        let transfer_pins = Arc::new(TransferPinRegistry::new());
         let admission = AdmissionController::new(config.l0_max, settings_arc.table_bytes, start_ns);
         let write_totals = DeviceWriteTotals {
             store_device_bytes_written: 0,
@@ -2036,6 +2044,8 @@ impl DiskStore {
             sweep_hold: SweepHold::none(),
             extra_pinned: BTreeSet::new(),
             reader_pinned: BTreeSet::new(),
+            incoming_pinned,
+            transfer_pins,
             views_made_exports: 0,
             views_revoked_for_budget: 0,
             cache: block_cache,
@@ -2911,6 +2921,78 @@ impl DiskStore {
         self.reader_pinned = pinned;
     }
 
+    /// Shared checkpoint transfer pin registry protecting files pinned by active
+    /// [`TransferSender`] streams and [`TransferReceiver`](crate::transfer::TransferReceiver)
+    /// held-file leases against checkpoint reclamation.
+    pub fn transfer_pins(&self) -> &Arc<TransferPinRegistry> {
+        &self.transfer_pins
+    }
+
+    /// Reloads the held live-file pins recorded in `incoming/progress.note` on disk
+    /// (call after completing or cancelling an incoming transfer if no live receiver
+    /// lease replaced them).
+    pub fn refresh_incoming_pins(&mut self) {
+        self.incoming_pinned = load_incoming_pins(&*self.dir, self.config.reads());
+    }
+
+    /// Opens a pinned, resumable [`TransferSender`] over the sealed checkpoint at
+    /// `boundary`, using this store's directory, read mode, clock, and pin registry.
+    pub fn open_transfer_sender(
+        &self,
+        boundary: u64,
+        cfg: SenderConfig,
+    ) -> Result<TransferSender, SenderError> {
+        TransferSender::open(
+            self.dir.clone(),
+            boundary,
+            self.config.reads(),
+            cfg,
+            self.transfer_pins.clone(),
+            self.clock.now(),
+        )
+    }
+
+    /// Builds a 49-byte CL5 [`StorePositionReport`] snapshot for peer acknowledgements.
+    pub fn store_position_report(&self, receiving: bool) -> StorePositionReport {
+        let mut flags = StorePositionReport::FLAG_HAS_TABLES;
+        if receiving {
+            flags |= StorePositionReport::FLAG_RECEIVING;
+        }
+        let (sealed_boundary, sealed_position, seal_hash) = match self.levels.kept_seals().last() {
+            Some(seal) => {
+                let hash = self
+                    .checkpoints
+                    .ring()
+                    .get(seal.boundary)
+                    .unwrap_or([0u8; SEAL_HASH_LEN]);
+                (seal.boundary, seal.position, hash)
+            }
+            None => (0, 0, [0u8; SEAL_HASH_LEN]),
+        };
+        StorePositionReport {
+            applied: self.position.0,
+            runs_owed: self.levels.runs_owed(),
+            sealed_boundary,
+            sealed_position,
+            seal_hash,
+            flags,
+        }
+    }
+
+    /// Position of the oldest sealed checkpoint currently kept on disk (`0` when no
+    /// sealed checkpoint exists yet; never an unsealed intent's position).
+    pub fn oldest_kept_seal_position(&self) -> u64 {
+        self.levels
+            .kept_seals()
+            .first()
+            .map_or(0, |seal| seal.position)
+    }
+
+    /// Current effective device rate `min(B, L)` in bytes per second.
+    pub fn effective_device_rate_bps(&self) -> u64 {
+        self.rate_monitor.effective_rate_bps()
+    }
+
     /// Updates the reader view-pool counters exported in [`DiskStoreHealth`].
     pub fn set_reader_health_counts(
         &mut self,
@@ -2946,11 +3028,10 @@ impl DiskStore {
     }
 
     fn all_pinned(&self) -> BTreeSet<FileId> {
-        if self.reader_pinned.is_empty() {
-            return self.extra_pinned.clone();
-        }
         let mut combined = self.extra_pinned.clone();
         combined.extend(self.reader_pinned.iter().copied());
+        combined.extend(self.incoming_pinned.iter().copied());
+        self.transfer_pins.extend_pinned(&mut combined);
         combined
     }
 
