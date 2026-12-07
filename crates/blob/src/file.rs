@@ -2690,13 +2690,18 @@ impl BlobStore for FileBlobStore {
         blobs: &[BlobRef],
         out: &mut Vec<BlobPin>,
     ) -> Result<(), StoreError> {
+        // Hold `pin_keys` across both blob promotion/confirmation (`self.pin`)
+        // and the pin-table update so a concurrent `release_placement_key` on
+        // another partition cannot unlink a blob between `self.pin` confirming
+        // it and `table.insert` recording the new pin (lock order:
+        // `pin_keys` -> `staged` / `names` / `synced`).
+        let shared = self.shared.clone();
+        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
         let start = out.len();
         self.pin(blobs, out)?;
-        let shared = &*self.shared;
         if shared.failed() {
             return Err(stopped());
         }
-        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         for (blob, found) in blobs.iter().zip(&out[start..]) {
             if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
@@ -2727,26 +2732,32 @@ impl BlobStore for FileBlobStore {
         if shared.failed() {
             return Err(stopped());
         }
-        let (removed, orphans) = {
-            let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
-            let (removed, orphans) = table.release_placement_key(partition, placement_key);
-            if removed > 0 {
-                let encoded = table.encode_partition(partition);
-                if let Err(e) = write_atomic_bytes(
-                    &*shared.root,
-                    &pin_keys_tmp(partition),
-                    &pin_keys_name(partition),
-                    &encoded,
-                ) {
-                    shared.stop();
-                    return Err(e.into());
-                }
+        // Hold `pin_keys` across the pin-table release, metadata persist, and
+        // orphan unlink + shard sync so no concurrent `pin_for_key` can observe
+        // an orphan as `Kept` and then have it deleted underneath it.
+        let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let (removed, orphans) = table.release_placement_key(partition, placement_key);
+        if removed > 0 {
+            let encoded = table.encode_partition(partition);
+            if let Err(e) = write_atomic_bytes(
+                &*shared.root,
+                &pin_keys_tmp(partition),
+                &pin_keys_name(partition),
+                &encoded,
+            ) {
+                shared.stop();
+                return Err(e.into());
             }
-            (removed, orphans)
-        };
+        }
         if !orphans.is_empty() {
             let mut touched = BTreeSet::new();
             for blob in &orphans {
+                if table.pin_count(blob) != 0 {
+                    continue;
+                }
                 let shard = blob.hash[0] as usize;
                 if let Err(e) = remove_if_present(&*shared.shards[shard], &blob_name(blob)) {
                     shared.stop();
@@ -6871,5 +6882,65 @@ mod tests {
                 .unwrap()
                 .is_clean()
         );
+    }
+
+    #[test]
+    fn pin_for_key_and_release_placement_key_serialize_cleanly_across_threads() {
+        for round in 0..16u64 {
+            let disk = SimDisk::new(500 + round, SimClock::new(0));
+            let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+            let id = store.begin().unwrap();
+            let payload = format!("shared-payload-{round}");
+            store.write(id, payload.as_bytes()).unwrap();
+            let blob = store.finish_staged(id, Timestamp(10_000)).unwrap();
+
+            let mut pinned = Vec::new();
+            store.pin_for_key(0, b"t1", &[blob], &mut pinned).unwrap();
+            assert_eq!(pinned, vec![BlobPin::Pinned]);
+
+            let mut h_pin = store.handle().unwrap();
+            let mut h_rel = store.handle().unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+
+            let t_pin = std::thread::spawn(move || {
+                b1.wait();
+                let mut out = Vec::new();
+                h_pin.pin_for_key(1, b"t2", &[blob], &mut out).unwrap();
+                out[0]
+            });
+            let t_rel = std::thread::spawn(move || {
+                b2.wait();
+                h_rel.release_placement_key(0, b"t1").unwrap()
+            });
+
+            let pin_res = t_pin.join().unwrap();
+            let released = t_rel.join().unwrap();
+            assert_eq!(released, 1);
+
+            match pin_res {
+                BlobPin::Kept | BlobPin::Pinned => {
+                    assert!(
+                        store.contains(&blob).unwrap(),
+                        "blob reported Kept must remain present (round {round})"
+                    );
+                    let mut got = vec![0u8; payload.len()];
+                    assert_eq!(store.read(&blob, 0, &mut got).unwrap(), payload.len());
+                    assert_eq!(got, payload.as_bytes());
+                }
+                BlobPin::Missing => {
+                    assert!(
+                        !store.contains(&blob).unwrap(),
+                        "blob reported Missing must have been removed (round {round})"
+                    );
+                }
+            }
+            assert!(
+                verify_blobs(disk.dir("b").as_ref(), false)
+                    .unwrap()
+                    .is_clean()
+            );
+        }
     }
 }

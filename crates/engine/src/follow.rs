@@ -433,31 +433,57 @@ impl<A: App> Replica<A> {
             return Ok(false);
         }
         let taken = self.core.snapshot(&mut self.buf);
-        if taken && let Some((dir, _)) = &self.pending_dir {
-            self.core.save_pending_erasures(dir)?;
+        if !taken {
+            if self.buf.capacity() > KEEP_BUF {
+                self.buf = Vec::new();
+            }
+            self.unsupported = true;
+            return Ok(false);
         }
-        // The check comes before the save: a snapshot that fails it no
-        // longer counts in its store, which would otherwise remove the one
-        // before it to make room for the new one.
-        let saved = if taken {
-            self.newest_is_whole().and_then(|whole| {
-                let saved = self.store.save(self.core.applied(), &self.buf);
-                saved.map(|()| whole)
-            })
-        } else {
-            Ok(false)
+        // The check comes before staging pending erasures or saving the
+        // snapshot: a snapshot that fails it no longer counts in its store,
+        // which would otherwise remove the one before it to make room for the
+        // new one, and an error here must leave any prior pending-erasures
+        // companion file untouched.
+        let whole = match self.newest_is_whole() {
+            Ok(whole) => whole,
+            Err(err) => {
+                if self.buf.capacity() > KEEP_BUF {
+                    self.buf = Vec::new();
+                }
+                return Err(err.into());
+            }
         };
+        let staged_count = if let Some((dir, _)) = &self.pending_dir {
+            match self.core.stage_pending_erasures(dir) {
+                Ok(count) => Some(count),
+                Err(err) => {
+                    if self.buf.capacity() > KEEP_BUF {
+                        self.buf = Vec::new();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let saved = self.store.save(self.core.applied(), &self.buf);
         if self.buf.capacity() > KEEP_BUF {
             self.buf = Vec::new();
         }
-        if !taken {
-            self.unsupported = true;
-            return Ok(false);
+        if let Err(err) = saved {
+            if let Some((dir, _)) = &self.pending_dir {
+                crate::erasure::PendingErasures::discard_staged_companion(dir);
+            }
+            return Err(err.into());
+        }
+        if let (Some((dir, _)), Some(count)) = (&self.pending_dir, staged_count) {
+            self.core.commit_pending_erasures(dir, count)?;
         }
         // Only now, with the new snapshot durable, does the log's start
         // move: until then the one at `older` is still the one to fall back
         // on.
-        if saved? {
+        if whole {
             self.older = self.newest;
         }
         self.newest = self.core.applied();

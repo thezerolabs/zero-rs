@@ -721,9 +721,9 @@ impl App for SimEraseApp {
                 }
             }
             SimFact::Erased { placement_key } => {
-                state
-                    .values
-                    .retain(|k, _| self.rule.placement_key(k) != placement_key.as_slice());
+                state.values.retain(|k, _| {
+                    self.rule.placement_key(k).ok() != Some(placement_key.as_slice())
+                });
             }
         }
     }
@@ -793,8 +793,9 @@ impl App for SimEraseApp {
         match tag {
             1 => {
                 // Scope-local fact: if its placement key is tombstoned, return Erased.
-                let pk = self.rule.placement_key(ctx.key);
-                if let Some(&by) = self.tombstones.get(pk) {
+                if let Ok(pk) = self.rule.placement_key(ctx.key)
+                    && let Some(&by) = self.tombstones.get(pk)
+                {
                     return Ok(DecodeOutcome::Erased { by });
                 }
                 if rest.len() < 12 {
@@ -845,8 +846,9 @@ impl App for SimEraseApp {
         bytes: &[u8],
         ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<u64>, CodecError> {
-        let pk = self.rule.placement_key(ctx.key);
-        if let Some(&by) = self.tombstones.get(pk) {
+        if let Ok(pk) = self.rule.placement_key(ctx.key)
+            && let Some(&by) = self.tombstones.get(pk)
+        {
             return Ok(DecodeOutcome::Erased { by });
         }
         let arr: [u8; 8] = bytes

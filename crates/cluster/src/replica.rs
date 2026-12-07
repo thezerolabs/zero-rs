@@ -1298,9 +1298,6 @@ pub struct Replica {
     /// Oldest log position this replica could still need to replay from its
     /// own retained checkpoints, reported to the primary in `PrepareOk`.
     local_replay_floor: Lsn,
-    /// Highest replay low-water mark already sent to the current view's
-    /// primary in `PrepareOk`.
-    sent_low_water: u64,
     /// Highest replay low-water mark reported by each voting member to this
     /// primary in the current view (`0` until the member reports to this
     /// primary).
@@ -1864,7 +1861,6 @@ impl Replica {
             adopting: None,
             peer_heard: vec![None; n],
             local_replay_floor: Lsn::ZERO,
-            sent_low_water: 0,
             peer_low_water: vec![0; n],
             learner_low_water: BTreeMap::new(),
             batches_appended: 0,
@@ -4538,7 +4534,6 @@ impl Replica {
         self.leases = vec![0; n];
         self.heard = vec![now; n];
         self.peer_heard = vec![None; n];
-        self.sent_low_water = 0;
         self.peer_low_water = vec![0; n];
         self.learner_low_water.clear();
         self.pending_change = None;
@@ -8175,7 +8170,6 @@ impl Replica {
             self.clear_proposed(out);
         }
         self.peer_heard.fill(None);
-        self.sent_low_water = 0;
         self.peer_low_water.fill(0);
         self.learner_low_water.clear();
         self.continued_from = None;
@@ -8981,7 +8975,9 @@ impl Replica {
             return false;
         }
         self.rounds[j] = self.rounds[j].max(round);
-        self.peer_low_water[j] = self.peer_low_water[j].max(low_water);
+        if round >= self.recovered[j] {
+            self.peer_low_water[j] = self.peer_low_water[j].max(low_water);
+        }
         if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
         {
             self.acks[j] = head;
@@ -9351,7 +9347,7 @@ impl Replica {
                 self.local_replay_floor.0
             };
             let point = self.held.min(s.matched);
-            if point > self.sent_ack || low_water > self.sent_low_water || self.echo {
+            if point > self.sent_ack || self.echo {
                 let Some(hash) = self.log.hash_at(point) else {
                     return;
                 };
@@ -9369,7 +9365,6 @@ impl Replica {
                 };
                 self.send(primary, body, out);
                 self.sent_ack = self.sent_ack.max(point);
-                self.sent_low_water = self.sent_low_water.max(low_water);
                 self.echo = false;
             }
             return;
@@ -9414,11 +9409,7 @@ impl Replica {
         } else {
             self.local_replay_floor.0
         };
-        if point > self.sent_ack
-            || mem_point > self.sent_mem_ack
-            || (ready && low_water > self.sent_low_water)
-            || self.echo
-        {
+        if point > self.sent_ack || mem_point > self.sent_mem_ack || self.echo {
             let hash = self.log.hash_at(point).unwrap_or(0);
             let (memory, memory_hash) = if mem_point > point {
                 match self.log.hash_at(mem_point) {
@@ -9448,7 +9439,6 @@ impl Replica {
             self.send(primary, body, out);
             self.sent_ack = self.sent_ack.max(point);
             self.sent_mem_ack = self.sent_mem_ack.max(memory);
-            self.sent_low_water = self.sent_low_water.max(low_water);
             if memory > point {
                 self.counters.memory_acks_sent += 1;
                 self.max_sent_mem_ack = self.max_sent_mem_ack.max(memory);
@@ -10236,7 +10226,6 @@ impl Replica {
         self.leases.fill(0);
         self.heard.fill(now);
         self.peer_heard.fill(None);
-        self.sent_low_water = 0;
         self.peer_low_water.fill(0);
         self.learner_low_water.clear();
         self.sent.clear();
@@ -10332,6 +10321,7 @@ impl Replica {
         {
             self.acks[pos] = 0;
             self.acks_mem[pos] = 0;
+            self.peer_low_water[pos] = 0;
             self.recovered[pos] = self.round + 1;
             let member_stint = self.members.as_slice()[pos].stint;
             if let Some(bw) = self
@@ -13757,6 +13747,7 @@ impl Replica {
             } else {
                 l.held = 0;
                 l.recovered_round = next_round;
+                self.learner_low_water.remove(&from);
                 if let Some(bw) = p.blob_whole.as_mut() {
                     bw.reported.remove(&(from, stint));
                 }
@@ -13773,6 +13764,7 @@ impl Replica {
             } else {
                 ex.held = 0;
                 ex.recovered_round = next_round;
+                self.learner_low_water.remove(&from);
             }
         }
         if mismatch {
@@ -13811,8 +13803,10 @@ impl Replica {
                 return;
             }
             l.heard = Some(now);
-            let slot = self.learner_low_water.entry(from).or_insert(0);
-            *slot = (*slot).max(low_water);
+            if round >= l.recovered_round {
+                let slot = self.learner_low_water.entry(from).or_insert(0);
+                *slot = (*slot).max(low_water);
+            }
             if round >= l.recovered_round && head > l.held && hash_matches {
                 let new_idx = self.log.index_after(head) as u64;
                 let delta = if l.held < base {
@@ -13832,8 +13826,10 @@ impl Replica {
                 self.counters.stint_mismatches += 1;
                 return;
             }
-            let slot = self.learner_low_water.entry(from).or_insert(0);
-            *slot = (*slot).max(low_water);
+            if round >= ex.recovered_round {
+                let slot = self.learner_low_water.entry(from).or_insert(0);
+                *slot = (*slot).max(low_water);
+            }
             if round >= ex.recovered_round && head > ex.held && hash_matches {
                 ex.held = head;
             }

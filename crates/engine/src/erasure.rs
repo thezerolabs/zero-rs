@@ -30,6 +30,14 @@ pub const PENDING_ERASURES_FILE: &str = "pending_erasures.bin";
 /// Atomic staging filename replaced over [`PENDING_ERASURES_FILE`].
 pub const PENDING_ERASURES_TMP: &str = "pending_erasures.bin.tmp";
 
+/// Two-phase staged companion filename written and synced before the snapshot
+/// store commits a new checkpoint, then renamed over [`PENDING_ERASURES_FILE`].
+pub const PENDING_ERASURES_STAGED: &str = "pending_erasures.bin.staged";
+
+/// Maximum concurrent open sorted run cursors before ephemeral runs are
+/// compacted via streaming k-way merge so OS file descriptors stay bounded.
+const MAX_OPEN_RUNS: usize = 16;
+
 /// Header magic (`8` bytes).
 pub const PENDING_HEADER_MAGIC: [u8; 8] = *b"ZRPE0001";
 
@@ -328,6 +336,21 @@ impl RunCursor {
         }
         Ok(item)
     }
+
+    /// Opens an independent read-only cursor positioned at the exact same entry
+    /// as `self`, without mutating `self` or taking ownership of `self.path`.
+    fn reopen_from_current(&self) -> Result<RunCursor, EngineError> {
+        let mut file = File::open(&self.path).map_err(io_err)?;
+        file.seek(SeekFrom::Start(self.pos)).map_err(io_err)?;
+        Ok(RunCursor {
+            path: self.path.clone(),
+            reader: BufReader::with_capacity(IO_BUF_BYTES, file),
+            entries_end: self.entries_end,
+            pos: self.pos,
+            head: self.head.clone(),
+            ephemeral: false,
+        })
+    }
 }
 
 impl Drop for RunCursor {
@@ -389,6 +412,12 @@ impl PendingErasures {
     /// `checkpoint_lsn`, removing any leftover temporary or spill files and
     /// validating every header, entry, ordering rule, and CRC-32C checksum.
     ///
+    /// If a two-phase staged companion (`pending_erasures.bin.staged`) exists
+    /// and validates cleanly for `checkpoint_lsn` (a crash occurred after the
+    /// checkpoint saved and before the rename completed), it is atomically
+    /// promoted over `pending_erasures.bin`. Otherwise any stale staged file
+    /// from an uncommitted checkpoint save is removed.
+    ///
     /// If `pending_erasures.bin` does not exist in `dir`, returns an empty
     /// tracker attached to `dir`.
     pub fn open_companion(
@@ -397,12 +426,21 @@ impl PendingErasures {
         spill_threshold_bytes: usize,
     ) -> Result<PendingErasures, EngineError> {
         cleanup_leftovers(dir)?;
+        let staged_path = dir.join(PENDING_ERASURES_STAGED);
+        let final_path = dir.join(PENDING_ERASURES_FILE);
+        if staged_path.exists() {
+            if validate_pending_erasures_file(&staged_path, checkpoint_lsn).is_ok() {
+                fs::rename(&staged_path, &final_path).map_err(io_err)?;
+                sync_dir(dir).map_err(io_err)?;
+            } else {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
         let mut pending = PendingErasures::with_spill_dir(dir.to_path_buf(), spill_threshold_bytes);
-        let path = dir.join(PENDING_ERASURES_FILE);
-        if path.exists() {
-            let count = validate_pending_erasures_file(&path, checkpoint_lsn)?;
+        if final_path.exists() {
+            let count = validate_pending_erasures_file(&final_path, checkpoint_lsn)?;
             if count > 0 {
-                let cursor = RunCursor::open_validated(path, false)?;
+                let cursor = RunCursor::open_validated(final_path, false)?;
                 pending.runs.push(cursor);
             }
         }
@@ -443,18 +481,33 @@ impl PendingErasures {
         self.mem_bytes
     }
 
-    /// Clones in-memory state when no disk runs are active; fails if disk runs
-    /// exist (disk-backed restores must be loaded via `open_companion`).
-    pub(crate) fn clone_in_memory(&self) -> PendingErasures {
-        PendingErasures {
+    /// Clones this pending-erasure tracker for `Core::duplicate`, reopening
+    /// read-only cursors over any durable companion file. Returns a named error
+    /// if ephemeral disk spill runs are active so pending erasures are never
+    /// silently dropped.
+    pub(crate) fn try_clone(&self) -> Result<PendingErasures, EngineError> {
+        let mut runs = Vec::new();
+        for run in &self.runs {
+            if run.head.is_none() {
+                continue;
+            }
+            if run.ephemeral {
+                return Err(EngineError::Store(StoreError::Invalid(
+                    "cannot duplicate partition with active ephemeral pending-erasure spill runs"
+                        .into(),
+                )));
+            }
+            runs.push(run.reopen_from_current()?);
+        }
+        Ok(PendingErasures {
             mem: self.mem.clone(),
             mem_bytes: self.mem_bytes,
             spill_dir: self.spill_dir.clone(),
             spill_threshold_bytes: self.spill_threshold_bytes,
             next_spill_id: 0,
-            runs: Vec::new(),
+            runs,
             spills: 0,
-        }
+        })
     }
 
     /// Records that a fact under `placement_key` was skipped because an erasure
@@ -551,10 +604,15 @@ impl PendingErasures {
     }
 
     /// Streams all remaining pending erasures (merged and deduplicated across
-    /// memory and any spill runs) atomically into `dir/pending_erasures.bin`
-    /// for `checkpoint_lsn`, syncs the file and parent directory, and compacts
-    /// active spill runs onto the new companion file.
-    pub fn write_companion(&mut self, dir: &Path, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
+    /// memory and any active runs) into a durable staged file
+    /// `dir/pending_erasures.bin.staged` for `checkpoint_lsn`, without mutating
+    /// `self` or touching an existing `pending_erasures.bin`.
+    ///
+    /// Call [`PendingErasures::commit_staged_companion`] once the companion
+    /// checkpoint itself is durably saved, or
+    /// [`PendingErasures::discard_staged_companion`] if the checkpoint save
+    /// fails.
+    pub fn stage_companion(&self, dir: &Path, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
         if let Some(first) = self.next_due()
             && first <= checkpoint_lsn
         {
@@ -564,85 +622,134 @@ impl PendingErasures {
             )));
         }
         let tmp_path = dir.join(PENDING_ERASURES_TMP);
-        let final_path = dir.join(PENDING_ERASURES_FILE);
+        let staged_path = dir.join(PENDING_ERASURES_STAGED);
         let _ = fs::remove_file(&tmp_path);
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(io_err)?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
-        let hdr = encode_header(checkpoint_lsn);
-        writer.write_all(&hdr).map_err(io_err)?;
+        let write_result = (|| -> Result<u64, EngineError> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(io_err)?;
+            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            writer
+                .write_all(&encode_header(checkpoint_lsn))
+                .map_err(io_err)?;
 
-        // K-way merge across `mem` (source 0) and `runs` (sources 1..=runs.len()).
-        // Each heap entry is Reverse<(lsn, key, source_index)>.
-        let mut heap: BinaryHeap<Reverse<(Lsn, Vec<u8>, usize)>> = BinaryHeap::new();
-        let mem_taken = std::mem::take(&mut self.mem);
-        self.mem_bytes = 0;
-        let mut mem_iter = mem_taken.into_iter();
-        if let Some((lsn, key)) = mem_iter.next() {
-            heap.push(Reverse((lsn, key.into_vec(), 0)));
-        }
-        let mut old_runs = std::mem::take(&mut self.runs);
-        for (idx, run) in old_runs.iter_mut().enumerate() {
-            if let Some((lsn, key)) = run.take_head()? {
-                heap.push(Reverse((lsn, key, idx + 1)));
+            // K-way merge across `&self.mem` (source 0) and fresh read-only
+            // cursors over `&self.runs` (sources 1..=snap_runs.len()) so any
+            // I/O or validation failure leaves `self` completely intact.
+            let mut heap: BinaryHeap<Reverse<(Lsn, Vec<u8>, usize)>> = BinaryHeap::new();
+            let mut mem_iter = self.mem.iter();
+            if let Some((lsn, key)) = mem_iter.next() {
+                heap.push(Reverse((*lsn, key.to_vec(), 0)));
             }
-        }
-
-        let mut count = 0u64;
-        let mut rolling_crc = 0u32;
-        let mut prev: Option<(Lsn, Vec<u8>)> = None;
-        let mut scratch = Vec::new();
-
-        while let Some(Reverse((lsn, key, src))) = heap.pop() {
-            // Refill from the source we popped.
-            if src == 0 {
-                if let Some((next_lsn, next_key)) = mem_iter.next() {
-                    heap.push(Reverse((next_lsn, next_key.into_vec(), 0)));
+            let mut snap_runs: Vec<RunCursor> = Vec::with_capacity(self.runs.len());
+            for run in &self.runs {
+                if run.head.is_some() {
+                    snap_runs.push(run.reopen_from_current()?);
                 }
-            } else if let Some((next_lsn, next_key)) = old_runs[src - 1].take_head()? {
-                heap.push(Reverse((next_lsn, next_key, src)));
+            }
+            for (idx, run) in snap_runs.iter_mut().enumerate() {
+                if let Some((lsn, key)) = run.take_head()? {
+                    heap.push(Reverse((lsn, key, idx + 1)));
+                }
             }
 
-            // Deduplicate identical `(lsn, key)` across runs/memory.
-            if let Some((last_lsn, last_key)) = &prev
-                && *last_lsn == lsn
-                && *last_key == key
-            {
-                continue;
+            let mut count = 0u64;
+            let mut rolling_crc = 0u32;
+            let mut prev: Option<(Lsn, Vec<u8>)> = None;
+            let mut scratch = Vec::new();
+
+            while let Some(Reverse((lsn, key, src))) = heap.pop() {
+                if src == 0 {
+                    if let Some((next_lsn, next_key)) = mem_iter.next() {
+                        heap.push(Reverse((*next_lsn, next_key.to_vec(), 0)));
+                    }
+                } else if let Some((next_lsn, next_key)) = snap_runs[src - 1].take_head()? {
+                    heap.push(Reverse((next_lsn, next_key, src)));
+                }
+
+                if let Some((last_lsn, last_key)) = &prev
+                    && *last_lsn == lsn
+                    && *last_key == key
+                {
+                    continue;
+                }
+                if lsn <= checkpoint_lsn {
+                    return Err(corrupt(format!(
+                        "cannot persist pending erasure at lsn {} <= checkpoint_lsn {}",
+                        lsn.0, checkpoint_lsn.0
+                    )));
+                }
+                write_entry(&mut writer, lsn, &key, &mut scratch, &mut rolling_crc)?;
+                count += 1;
+                prev = Some((lsn, key));
             }
-            if lsn <= checkpoint_lsn {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(corrupt(format!(
-                    "cannot persist pending erasure at lsn {} <= checkpoint_lsn {}",
-                    lsn.0, checkpoint_lsn.0
-                )));
-            }
-            write_entry(&mut writer, lsn, &key, &mut scratch, &mut rolling_crc)?;
-            count += 1;
-            prev = Some((lsn, key));
+
+            writer
+                .write_all(&encode_trailer(count, rolling_crc))
+                .map_err(io_err)?;
+            writer.flush().map_err(io_err)?;
+            let file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
+            file.sync_all().map_err(io_err)?;
+            drop(file);
+            drop(snap_runs);
+
+            fs::rename(&tmp_path, &staged_path).map_err(io_err)?;
+            sync_dir(dir).map_err(io_err)?;
+            Ok(count)
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
+        write_result
+    }
 
-        let trl = encode_trailer(count, rolling_crc);
-        writer.write_all(&trl).map_err(io_err)?;
-        writer.flush().map_err(io_err)?;
-        let file = writer.into_inner().map_err(|e| io_err(e.into_error()))?;
-        file.sync_all().map_err(io_err)?;
-        drop(file);
-
-        fs::rename(&tmp_path, &final_path).map_err(io_err)?;
+    /// Atomically promotes a staged companion file written by
+    /// [`PendingErasures::stage_companion`] over `dir/pending_erasures.bin`,
+    /// syncs `dir`, opens the new companion cursor, and only then clears
+    /// in-memory state and unlinks superseded ephemeral spill runs.
+    pub fn commit_staged_companion(&mut self, dir: &Path, count: u64) -> Result<(), EngineError> {
+        let staged_path = dir.join(PENDING_ERASURES_STAGED);
+        let final_path = dir.join(PENDING_ERASURES_FILE);
+        fs::rename(&staged_path, &final_path).map_err(io_err)?;
         sync_dir(dir).map_err(io_err)?;
 
-        // Drop old runs (closing old descriptors and deleting temporary spill files).
-        drop(old_runs);
+        let new_cursor = if count > 0 {
+            Some(RunCursor::open_validated(final_path, false)?)
+        } else {
+            None
+        };
 
-        if count > 0 {
-            let cursor = RunCursor::open_validated(final_path, false)?;
+        // Only mutate in-memory state and drop/unlink old ephemeral runs after
+        // the new companion file is durable and open.
+        self.mem.clear();
+        self.mem_bytes = 0;
+        self.runs.clear();
+        if let Some(cursor) = new_cursor {
             self.runs.push(cursor);
+        }
+        Ok(())
+    }
+
+    /// Removes an uncommitted two-phase staged companion file after a failed
+    /// checkpoint save, leaving any prior `pending_erasures.bin` untouched.
+    pub fn discard_staged_companion(dir: &Path) {
+        let _ = fs::remove_file(dir.join(PENDING_ERASURES_STAGED));
+    }
+
+    /// Streams all remaining pending erasures (merged and deduplicated across
+    /// memory and any spill runs) atomically into `dir/pending_erasures.bin`
+    /// for `checkpoint_lsn`, syncs the file and parent directory, and compacts
+    /// active spill runs onto the new companion file.
+    pub fn write_companion(&mut self, dir: &Path, checkpoint_lsn: Lsn) -> Result<u64, EngineError> {
+        let count = self.stage_companion(dir, checkpoint_lsn)?;
+        if let Err(err) = self.commit_staged_companion(dir, count) {
+            Self::discard_staged_companion(dir);
+            return Err(err);
         }
         Ok(count)
     }
@@ -660,36 +767,139 @@ impl PendingErasures {
         let run_path = dir.join(format!("pending_erasures.spill-{id:010}.bin"));
         let _ = fs::remove_file(&tmp_path);
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)
-            .map_err(io_err)?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
-        // Spill runs use checkpoint_lsn = 0 in their header since they hold
-        // strictly positive LSNs discovered during replay.
-        writer
-            .write_all(&encode_header(Lsn::ZERO))
-            .map_err(io_err)?;
-        let mut count = 0u64;
-        let mut rolling_crc = 0u32;
-        let mut scratch = Vec::new();
-        for (lsn, key) in std::mem::take(&mut self.mem) {
-            write_entry(&mut writer, lsn, &key, &mut scratch, &mut rolling_crc)?;
-            count += 1;
-        }
+        // Write from `&self.mem` so any I/O failure leaves `self.mem` and
+        // `self.mem_bytes` completely intact.
+        let cursor_result = (|| -> Result<RunCursor, EngineError> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(io_err)?;
+            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            // Spill runs use checkpoint_lsn = 0 in their header since they hold
+            // strictly positive LSNs discovered during replay.
+            writer
+                .write_all(&encode_header(Lsn::ZERO))
+                .map_err(io_err)?;
+            let mut count = 0u64;
+            let mut rolling_crc = 0u32;
+            let mut scratch = Vec::new();
+            for (lsn, key) in &self.mem {
+                write_entry(&mut writer, *lsn, key, &mut scratch, &mut rolling_crc)?;
+                count += 1;
+            }
+            writer
+                .write_all(&encode_trailer(count, rolling_crc))
+                .map_err(io_err)?;
+            writer.flush().map_err(io_err)?;
+            drop(writer);
+            fs::rename(&tmp_path, &run_path).map_err(io_err)?;
+            RunCursor::open_validated(run_path.clone(), true)
+        })();
+
+        let cursor = match cursor_result {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&run_path);
+                return Err(err);
+            }
+        };
+
+        self.mem.clear();
         self.mem_bytes = 0;
-        writer
-            .write_all(&encode_trailer(count, rolling_crc))
-            .map_err(io_err)?;
-        writer.flush().map_err(io_err)?;
-        drop(writer);
-        fs::rename(&tmp_path, &run_path).map_err(io_err)?;
-        let cursor = RunCursor::open_validated(run_path, true)?;
         self.runs.push(cursor);
         self.spills = self.spills.saturating_add(1);
+        if self.runs.len() > MAX_OPEN_RUNS {
+            self.compact_runs(&dir)?;
+        }
         Ok(())
+    }
+
+    /// Compacts all active sorted runs into a single ephemeral sorted run via
+    /// streaming k-way merge so open file descriptors remain bounded at
+    /// `<= MAX_OPEN_RUNS`. Leaves `self.runs` untouched on any I/O error.
+    fn compact_runs(&mut self, dir: &Path) -> Result<(), EngineError> {
+        let id = self.next_spill_id;
+        self.next_spill_id = self.next_spill_id.saturating_add(1);
+        let tmp_path = dir.join(format!("pending_erasures.spill-{id:010}.tmp"));
+        let run_path = dir.join(format!("pending_erasures.spill-{id:010}.bin"));
+        let _ = fs::remove_file(&tmp_path);
+
+        let compacted_result = (|| -> Result<Option<RunCursor>, EngineError> {
+            let mut snap_runs: Vec<RunCursor> = Vec::with_capacity(self.runs.len());
+            for run in &self.runs {
+                if run.head.is_some() {
+                    snap_runs.push(run.reopen_from_current()?);
+                }
+            }
+            if snap_runs.is_empty() {
+                return Ok(None);
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(io_err)?;
+            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            writer
+                .write_all(&encode_header(Lsn::ZERO))
+                .map_err(io_err)?;
+
+            let mut heap: BinaryHeap<Reverse<(Lsn, Vec<u8>, usize)>> = BinaryHeap::new();
+            for (idx, run) in snap_runs.iter_mut().enumerate() {
+                if let Some((lsn, key)) = run.take_head()? {
+                    heap.push(Reverse((lsn, key, idx)));
+                }
+            }
+            let mut count = 0u64;
+            let mut rolling_crc = 0u32;
+            let mut prev: Option<(Lsn, Vec<u8>)> = None;
+            let mut scratch = Vec::new();
+            while let Some(Reverse((lsn, key, src))) = heap.pop() {
+                if let Some((next_lsn, next_key)) = snap_runs[src].take_head()? {
+                    heap.push(Reverse((next_lsn, next_key, src)));
+                }
+                if let Some((last_lsn, last_key)) = &prev
+                    && *last_lsn == lsn
+                    && *last_key == key
+                {
+                    continue;
+                }
+                write_entry(&mut writer, lsn, &key, &mut scratch, &mut rolling_crc)?;
+                count += 1;
+                prev = Some((lsn, key));
+            }
+            writer
+                .write_all(&encode_trailer(count, rolling_crc))
+                .map_err(io_err)?;
+            writer.flush().map_err(io_err)?;
+            drop(writer);
+            drop(snap_runs);
+            fs::rename(&tmp_path, &run_path).map_err(io_err)?;
+            if count == 0 {
+                let _ = fs::remove_file(&run_path);
+                return Ok(None);
+            }
+            Ok(Some(RunCursor::open_validated(run_path.clone(), true)?))
+        })();
+
+        match compacted_result {
+            Ok(compacted) => {
+                self.runs.clear();
+                if let Some(cursor) = compacted {
+                    self.runs.push(cursor);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&run_path);
+                Err(err)
+            }
+        }
     }
 }
 

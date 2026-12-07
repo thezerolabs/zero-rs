@@ -921,15 +921,7 @@ impl<A: App> BlobPinFollower<A> {
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
             let start = blobs.len();
-            let rec_pk = if view.system.is_some() || view.incarnation.is_some() {
-                b"".as_slice()
-            } else {
-                rule.placement_key(view.key)
-                    .map_err(|e| EngineError::Record {
-                        lsn,
-                        error: CodecError::new(e.to_string()),
-                    })?
-            };
+            let mut rec_pk: Option<&[u8]> = None;
             let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
             for bytes in view.facts() {
                 let fact = match app
@@ -961,10 +953,28 @@ impl<A: App> BlobPinFollower<A> {
                 }
                 named.clear();
                 app.blob_refs(&fact, named);
-                for blob in named.drain(..) {
-                    blobs.push(blob);
-                    blob_keys.push(rec_pk.to_vec());
-                    lsns.push(lsn);
+                if !named.is_empty() {
+                    let pk = match rec_pk {
+                        Some(pk) => pk,
+                        None => {
+                            let computed = if view.system.is_some() || view.incarnation.is_some() {
+                                b"".as_slice()
+                            } else {
+                                rule.placement_key(view.key)
+                                    .map_err(|e| EngineError::Record {
+                                        lsn,
+                                        error: CodecError::new(e.to_string()),
+                                    })?
+                            };
+                            rec_pk = Some(computed);
+                            computed
+                        }
+                    };
+                    for blob in named.drain(..) {
+                        blobs.push(blob);
+                        blob_keys.push(pk.to_vec());
+                        lsns.push(lsn);
+                    }
                 }
             }
             if let Some(recs) = records.as_deref_mut() {
@@ -1111,7 +1121,8 @@ impl<A: App> BlobPinFollower<A> {
             }
         }
         if let Some((last_lsn, last_stamp)) = advanced_to {
-            if !self.erased_keys.is_empty() && Some(last_lsn) == gathered {
+            let erased_here = !self.erased_keys.is_empty() && Some(last_lsn) == gathered;
+            if erased_here {
                 let mut store = lock(&self.store);
                 for pk in &self.erased_keys {
                     store.release_placement_key(self.partition, pk)?;
@@ -1127,7 +1138,7 @@ impl<A: App> BlobPinFollower<A> {
             if let Some(group) = &self.group {
                 group.wanted.set_pin(self.partition, self.at);
             }
-            if self.at.0 - self.saved.0 >= self.slack.max(1) {
+            if erased_here || self.at.0 - self.saved.0 >= self.slack.max(1) {
                 lock(&self.store).save_pinned(self.partition, self.at)?;
                 self.saved = self.at;
             }
@@ -1189,8 +1200,12 @@ impl<A: App> Follower for BlobPinFollower<A> {
         }
         // Pins are durable when `pin` returns, so the checkpoint is only
         // what a restart starts from and how far the log may be released.
-        // It is saved once it has fallen far enough behind.
-        if self.at.0 - self.saved.0 >= self.slack.max(1) {
+        // It is saved immediately after an erasure release (so a restart does
+        // not re-pin pre-erasure blobs after releasing) or once it has fallen
+        // far enough behind.
+        if (last.is_some() && !self.erased_keys.is_empty())
+            || self.at.0 - self.saved.0 >= self.slack.max(1)
+        {
             lock(&self.store).save_pinned(self.partition, self.at)?;
             self.saved = self.at;
         }

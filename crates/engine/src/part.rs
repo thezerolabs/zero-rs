@@ -333,6 +333,22 @@ impl<A: App> Core<A> {
         self.pending_erasures.write_companion(dir, self.applied)
     }
 
+    /// Two-phase stage of pending erasures for [`Core::applied`] without
+    /// overwriting an existing companion file until the checkpoint commits.
+    pub(crate) fn stage_pending_erasures(&self, dir: &Path) -> Result<u64, EngineError> {
+        self.pending_erasures.stage_companion(dir, self.applied)
+    }
+
+    /// Promotes a staged pending-erasures companion file after checkpoint
+    /// durability succeeds.
+    pub(crate) fn commit_pending_erasures(
+        &mut self,
+        dir: &Path,
+        count: u64,
+    ) -> Result<(), EngineError> {
+        self.pending_erasures.commit_staged_companion(dir, count)
+    }
+
     /// Opens and validates `pending_erasures.bin` in `dir` for a partition
     /// restored at [`Core::applied`].
     pub fn load_pending_erasures(
@@ -345,18 +361,19 @@ impl<A: App> Core<A> {
         Ok(())
     }
 
-    /// Returns whether a repeated command under routing `key` originally
-    /// decided at `lsn` had its placement key erased at a later position.
+    /// Returns the erasure position `q > lsn` if a repeated command under
+    /// routing `key` originally decided at `lsn` had its placement key erased
+    /// at a later position.
     #[inline]
-    pub(crate) fn is_reply_erased(&self, key: &[u8], lsn: Lsn) -> bool {
+    pub(crate) fn reply_erased_at(&self, key: &[u8], lsn: Lsn) -> Option<Lsn> {
         if self.erased_replies.is_empty() {
-            return false;
+            return None;
         }
         self.partition_rule
             .placement_key(key)
             .ok()
-            .and_then(|pk| self.erased_replies.get(pk))
-            .is_some_and(|&erased_at| lsn < erased_at)
+            .and_then(|pk| self.erased_replies.get(pk).copied())
+            .filter(|&erased_at| lsn < erased_at)
     }
 
     /// Cancels every durable timer whose routing key maps to `placement_key`
@@ -388,6 +405,7 @@ impl<A: App> Core<A> {
     /// byte eviction.
     pub fn set_idem_legacy_max_records(&mut self, max_records: Option<u64>) {
         self.idem.set_legacy_max_records(max_records, self.applied);
+        self.prune_erased_replies();
     }
 
     /// Returns this partition with [`Core::set_idem_legacy_max_records`]
@@ -1105,7 +1123,20 @@ impl<A: App> Core<A> {
         }
         let skipped_pk = if !skipped_by.is_empty() {
             match self.partition_rule.placement_key(view.key) {
-                Ok(pk) => Some(pk),
+                Ok(pk) => {
+                    if u16::try_from(pk.len()).is_err() {
+                        facts.clear();
+                        self.scratch = facts;
+                        return Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new(format!(
+                                "placement key length {} exceeds u16::MAX",
+                                pk.len()
+                            )),
+                        });
+                    }
+                    Some(pk)
+                }
                 Err(error) => {
                     facts.clear();
                     self.scratch = facts;
@@ -1188,7 +1219,10 @@ impl<A: App> Core<A> {
             None => {
                 if let Some(pk) = skipped_pk {
                     for q_lsn in skipped_by {
-                        self.pending_erasures.insert(q_lsn, pk)?;
+                        if let Err(err) = self.pending_erasures.insert(q_lsn, pk) {
+                            self.poisoned = true;
+                            return Err(err);
+                        }
                     }
                 }
                 Ok(())
@@ -1670,7 +1704,7 @@ impl<A: App> Core<A> {
         )?;
         copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
-        copy.pending_erasures = self.pending_erasures.clone_in_memory();
+        copy.pending_erasures = self.pending_erasures.try_clone()?;
         copy.version = version;
         Ok(Some(copy))
     }

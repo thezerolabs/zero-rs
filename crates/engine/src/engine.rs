@@ -2055,49 +2055,62 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             lsn,
         };
         let codec_ctx = CodecCtx::new(self.cfg.partition, key, position);
-        let outcome = if self.core.is_reply_erased(key, lsn) {
-            Outcome::ReplyErased { position }
+        let (outcome, wait_lsn) = if let Some(erased_at) = self.core.reply_erased_at(key, lsn) {
+            (Outcome::ReplyErased { position }, lsn.max(erased_at))
         } else {
             match self.core.app.decode_reply(&entry.reply, &codec_ctx) {
-                Ok(DecodeOutcome::Value(reply)) => Outcome::Accepted {
-                    position,
-                    reply,
-                    duplicate: true,
-                },
+                Ok(DecodeOutcome::Value(reply)) => (
+                    Outcome::Accepted {
+                        position,
+                        reply,
+                        duplicate: true,
+                    },
+                    lsn,
+                ),
                 Ok(DecodeOutcome::Erased { by }) => {
                     if by.partition == self.cfg.partition && by.lsn > lsn {
-                        Outcome::ReplyErased { position }
+                        (Outcome::ReplyErased { position }, lsn.max(by.lsn))
                     } else {
-                        Outcome::Refused(Refusal::new(
-                            RefusalCode::Internal,
-                            format!(
-                                "invalid erasure position: reply at partition {} lsn {} cannot be erased by partition {} lsn {}",
-                                self.cfg.partition, lsn.0, by.partition, by.lsn.0
-                            ),
-                        ))
+                        (
+                            Outcome::Refused(Refusal::new(
+                                RefusalCode::Internal,
+                                format!(
+                                    "invalid erasure position: reply at partition {} lsn {} cannot be erased by partition {} lsn {}",
+                                    self.cfg.partition, lsn.0, by.partition, by.lsn.0
+                                ),
+                            )),
+                            lsn,
+                        )
                     }
                 }
-                Ok(_) => Outcome::Refused(Refusal::new(
-                    RefusalCode::Internal,
-                    "the stored reply returned an unsupported decode outcome",
-                )),
-                Err(e) => Outcome::Refused(Refusal::new(
-                    RefusalCode::Internal,
-                    format!("the stored reply cannot be decoded: {e}"),
-                )),
+                Ok(_) => (
+                    Outcome::Refused(Refusal::new(
+                        RefusalCode::Internal,
+                        "the stored reply returned an unsupported decode outcome",
+                    )),
+                    lsn,
+                ),
+                Err(e) => (
+                    Outcome::Refused(Refusal::new(
+                        RefusalCode::Internal,
+                        format!("the stored reply cannot be decoded: {e}"),
+                    )),
+                    lsn,
+                ),
             }
         };
         self.stats.duplicates += 1;
-        // The reply rests on the first command alone. Once that has reached
-        // the point this request waits for, the reply reveals nothing that
-        // has not, so it waits for nothing (D161); before, it waits for it
-        // (DX28221). A reply that cannot be decoded is a refusal, and waits
-        // for the durable point.
+        // The reply rests on the first command alone (and, when erased, on the
+        // erasure record at `wait_lsn >= lsn`). Once `wait_lsn` has reached the
+        // point this request waits for, the reply reveals nothing that has not,
+        // so it waits for nothing (D161); before, it waits for it (DX28221). A
+        // reply that cannot be decoded is a refusal, and waits for the durable
+        // point.
         let (at, gate) = match &outcome {
             Outcome::Refused(_) => (Point::Durable, Lsn::ZERO),
-            _ => (at, self.gate_at(lsn)),
+            _ => (at, self.gate_at(wait_lsn)),
         };
-        if lsn <= self.point(at) {
+        if wait_lsn <= self.point(at) {
             self.ready_at(gate, token, outcome);
         } else {
             self.hold_at(at, token, outcome);

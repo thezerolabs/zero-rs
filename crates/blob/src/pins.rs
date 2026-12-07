@@ -128,6 +128,15 @@ impl PinKeyTable {
         false
     }
 
+    /// Returns the total number of placement-key pins across all partitions
+    /// currently holding `blob`.
+    pub(crate) fn pin_count(&self, blob: &BlobRef) -> usize {
+        self.refcounts
+            .get(&(blob.hash, blob.len))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Encodes all pin entries for `partition` in canonical deterministic
     /// `ZRPK` v1 format. An empty partition always produces the exact same
     /// 20-byte encoding.

@@ -162,10 +162,9 @@ impl ScopeEraseApp {
     }
 
     fn scope_key_for(&self, routing_key: &[u8]) -> Option<u32> {
-        let pk = self.rule.placement_key(routing_key);
-        match pk {
-            b"t1" => Some(SCOPE_KEY_T1),
-            b"t2" => Some(SCOPE_KEY_T2),
+        match self.rule.placement_key(routing_key) {
+            Ok(b"t1") => Some(SCOPE_KEY_T1),
+            Ok(b"t2") => Some(SCOPE_KEY_T2),
             _ => None,
         }
     }
@@ -380,9 +379,9 @@ impl App for ScopeEraseApp {
                 }
             }
             ScopeFact::Erased { placement_key } => {
-                state
-                    .values
-                    .retain(|k, _| self.rule.placement_key(k) != placement_key.as_slice());
+                state.values.retain(|k, _| {
+                    self.rule.placement_key(k).ok() != Some(placement_key.as_slice())
+                });
             }
         }
     }
@@ -448,8 +447,15 @@ impl App for ScopeEraseApp {
 
     fn encode_reply(&self, reply: &u64, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         let scope_key = self.scope_key_for(ctx.key);
-        let choice = choose_fact_key(self.mode, scope_key, FactRole::ScopeLocal)
-            .expect("valid reply key selection");
+        let role = if ctx.key.ends_with(b":erase") {
+            FactRole::Erasure {
+                erased_scope_key: scope_key,
+            }
+        } else {
+            FactRole::ScopeLocal
+        };
+        let choice =
+            choose_fact_key(self.mode, scope_key, role).expect("valid reply key selection");
         self.seal_or_plain(choice, AadContext::Reply(*ctx), &reply.to_le_bytes(), out);
     }
 
@@ -1385,13 +1391,17 @@ fn unbounded_pending_erasures_handles_one_million_entries_in_bounded_ram_and_fai
         let k0 = (offset * 2).to_be_bytes();
         let k1 = (offset * 2 + 1).to_be_bytes();
         let expected: [&[u8]; 2] = [&k0, &k1];
-        reopened.verify_and_consume(lsn, &expected).unwrap();
+        reopened.verify_and_consume(PART, lsn, &expected).unwrap();
     }
     assert_eq!(reopened.next_due(), Some(Lsn(16)));
 
     // Missing one of the two expected keys at LSN 16 fails closed.
     let only_one = (5u64 * 2).to_be_bytes();
-    assert!(reopened.verify_and_consume(Lsn(16), &[&only_one]).is_err());
+    assert!(
+        reopened
+            .verify_and_consume(PART, Lsn(16), &[&only_one])
+            .is_err()
+    );
 
     // Fail-closed validation checks on a smaller valid companion file.
     let corrupt_dir = TempDir::new("corrupt-pending");
