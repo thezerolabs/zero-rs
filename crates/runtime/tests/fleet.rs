@@ -841,7 +841,7 @@ fn config_and_routing_mismatch_refused_naming_both_expected_and_stored() {
         ),
         "{msg}"
     );
-    assert!(msg.contains("7") && msg.contains("3"), "{msg}");
+    assert!(msg.contains('7') && msg.contains('3'), "{msg}");
 
     // Cluster ID mismatch names both 9999 and 4242.
     let err = block.validate_config(3, Some(9999), Some(12)).unwrap_err();
@@ -950,7 +950,7 @@ fn hints_save_load_corrupt_ignored_and_seed_placement_table_rank_order() {
     let p4_own_stale = make_entry(4, 0, 1, Some(0), Some(0), &[0, 1, 2]);
     let seeded = seed_placement_table(
         &fleet,
-        vec![
+        [
             p2_own.clone(),
             p3_own.clone(),
             p4_own_stale,
@@ -1090,7 +1090,7 @@ fn bounds_and_dos_rejection_on_malformed_fleet_and_hint_files() {
     ));
 
     // Crafted valid-CRC hint file claiming huge entry_count / node_count on tiny buffer -> no OOM.
-    let mut hint_bomb = vec![0u8; 36];
+    let mut hint_bomb = [0u8; 36];
     hint_bomb[..8].copy_from_slice(&FLEET_HINTS_MAGIC);
     hint_bomb[8..12].copy_from_slice(&1u32.to_le_bytes());
     hint_bomb[16..24].copy_from_slice(&12u64.to_le_bytes()); // cluster_id
@@ -1101,6 +1101,33 @@ fn bounds_and_dos_rejection_on_malformed_fleet_and_hint_files() {
     assert!(matches!(
         decode_fleet_hints(&hint_bomb),
         Err(FleetError::Corrupt { .. })
+    ));
+
+    // A 36-byte valid-CRC hint file claiming `MAX_FLEET_PARTITIONS` with 0 entries is
+    // rejected as `ignored_mismatch` before `Table::new(MAX_FLEET_PARTITIONS)` allocates.
+    let mut mismatch_bomb = [0u8; 36];
+    mismatch_bomb[..8].copy_from_slice(&FLEET_HINTS_MAGIC);
+    mismatch_bomb[8..12].copy_from_slice(&1u32.to_le_bytes());
+    mismatch_bomb[16..24].copy_from_slice(&12u64.to_le_bytes());
+    mismatch_bomb[24..28].copy_from_slice(&MAX_FLEET_PARTITIONS.to_le_bytes());
+    seal_crc(&mut mismatch_bomb);
+    let bomb_sim = SimDisk::new(88, SimClock::new(1_000_000_000));
+    let bomb_dir = bomb_sim.dir("bomb");
+    write_raw(&*bomb_dir, FLEET_HINTS_NAME, &mismatch_bomb);
+    let bomb_stats = FleetHintStats::new();
+    assert!(load_fleet_hints(&*bomb_dir, 12, 2, Some(&bomb_stats)).is_none());
+    assert_eq!(bomb_stats.ignored_mismatch(), 1);
+    assert_eq!(bomb_stats.ignored_corrupt(), 0);
+
+    // A short 24-byte checksum-valid future v2 fleet block (shorter than v1's minimum)
+    // is still recognized as `UnsupportedVersion` rather than truncated v1 corruption.
+    let mut short_v2 = [0u8; 24];
+    short_v2[..8].copy_from_slice(&FLEET_BLOCK_MAGIC);
+    short_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    seal_crc(&mut short_v2);
+    assert!(matches!(
+        FleetBlock::decode(&short_v2),
+        Err(FleetError::UnsupportedVersion { version: 2, .. })
     ));
 
     // Crafted valid-CRC hint file with duplicate partition entry is rejected.
@@ -1155,7 +1182,7 @@ fn bounds_and_dos_rejection_on_malformed_fleet_and_hint_files() {
         FleetBlock::decode(&bad_magic),
         Err(FleetError::Corrupt { .. })
     ));
-    assert!(FLEET_BLOCK_MAGIC != FLEET_HINTS_MAGIC);
+    assert_ne!(FLEET_BLOCK_MAGIC, FLEET_HINTS_MAGIC);
 }
 
 // ---------------------------------------------------------------------------

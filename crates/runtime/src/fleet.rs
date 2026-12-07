@@ -926,6 +926,13 @@ pub fn encode_fleet_hints(cluster_id: u64, table: &Table) -> Result<Vec<u8>, Fle
 /// Decodes and validates a binary placement hint snapshot, returning
 /// `(cluster_id, table)` with all loaded entries tagged [`Source::Hint`].
 pub fn decode_fleet_hints(bytes: &[u8]) -> Result<(u64, Table), FleetError> {
+    decode_fleet_hints_inner(bytes, None)
+}
+
+fn decode_fleet_hints_inner(
+    bytes: &[u8],
+    expected: Option<(u64, u32)>,
+) -> Result<(u64, Table), FleetError> {
     let corrupt = |detail: String| FleetError::Corrupt {
         file: FLEET_HINTS_NAME.to_owned(),
         detail,
@@ -936,9 +943,9 @@ pub fn decode_fleet_hints(bytes: &[u8]) -> Result<(u64, Table), FleetError> {
             bytes.len()
         )));
     }
-    if bytes.len() < HINTS_HEADER_LEN {
+    if bytes.len() < 16 {
         return Err(corrupt(format!(
-            "truncated header ({} bytes, need at least {HINTS_HEADER_LEN})",
+            "truncated header ({} bytes, need at least 16)",
             bytes.len()
         )));
     }
@@ -962,6 +969,12 @@ pub fn decode_fleet_hints(bytes: &[u8]) -> Result<(u64, Table), FleetError> {
     if version != FLEET_HINTS_VERSION {
         return Err(corrupt(format!("invalid hint format version {version}")));
     }
+    if bytes.len() < HINTS_HEADER_LEN {
+        return Err(corrupt(format!(
+            "truncated v1 header ({} bytes, need at least {HINTS_HEADER_LEN})",
+            bytes.len()
+        )));
+    }
 
     let cluster_id = read_u64_le(bytes, 16);
     let partitions = read_u32_le(bytes, 24);
@@ -982,6 +995,24 @@ pub fn decode_fleet_hints(bytes: &[u8]) -> Result<(u64, Table), FleetError> {
         return Err(corrupt(format!(
             "node_count {node_count} exceeds limit {MAX_HINT_NODES}"
         )));
+    }
+
+    // Verify expected cluster and partition count BEFORE allocating `Table::new(partitions)`.
+    if let Some((expected_cluster, expected_partitions)) = expected {
+        if cluster_id != expected_cluster {
+            return Err(FleetError::ConfigMismatch {
+                field: "cluster_id",
+                expected: expected_cluster.to_string(),
+                stored: cluster_id.to_string(),
+            });
+        }
+        if partitions != expected_partitions {
+            return Err(FleetError::ConfigMismatch {
+                field: "partitions",
+                expected: expected_partitions.to_string(),
+                stored: partitions.to_string(),
+            });
+        }
     }
 
     let mut cursor = ByteCursor::new(bytes, HINTS_HEADER_LEN);
@@ -1072,17 +1103,6 @@ pub fn load_fleet_hints(
     expected_partitions: u32,
     stats: Option<&FleetHintStats>,
 ) -> Option<Table> {
-    match dir.exists(FLEET_HINTS_NAME) {
-        Ok(false) => return None,
-        Ok(true) => {}
-        Err(_) => {
-            if let Some(s) = stats {
-                s.ignored_io.fetch_add(1, Ordering::Relaxed);
-            }
-            return None;
-        }
-    }
-
     let file = match dir.open(FLEET_HINTS_NAME) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
@@ -1127,15 +1147,13 @@ pub fn load_fleet_hints(
         }
     }
 
-    match decode_fleet_hints(&buf) {
-        Ok((cluster_id, table)) => {
-            if cluster_id != expected_cluster_id || table.partitions() != expected_partitions {
-                if let Some(s) = stats {
-                    s.ignored_mismatch.fetch_add(1, Ordering::Relaxed);
-                }
-                return None;
+    match decode_fleet_hints_inner(&buf, Some((expected_cluster_id, expected_partitions))) {
+        Ok((_, table)) => Some(table),
+        Err(FleetError::ConfigMismatch { .. }) => {
+            if let Some(s) = stats {
+                s.ignored_mismatch.fetch_add(1, Ordering::Relaxed);
             }
-            Some(table)
+            None
         }
         Err(_) => {
             if let Some(s) = stats {
@@ -1293,9 +1311,6 @@ fn read_exact_all(file: &dyn File, buf: &mut [u8]) -> io::Result<ReadAll> {
 }
 
 fn read_copy(dir: &dyn Dir, name: &str) -> Result<CopyState, FleetError> {
-    if !dir.exists(name).map_err(|e| io_err("exists", name, e))? {
-        return Ok(CopyState::Missing);
-    }
     let file = match dir.open(name) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CopyState::Missing),
@@ -1330,9 +1345,9 @@ fn decode_fleet_copy(bytes: &[u8]) -> CopyParse {
             bytes.len()
         ));
     }
-    if bytes.len() < MIN_FLEET_BLOCK_BYTES {
+    if bytes.len() < 16 {
         return CopyParse::Corrupt(format!(
-            "truncated fleet block ({} bytes, need at least {MIN_FLEET_BLOCK_BYTES})",
+            "truncated fleet block ({} bytes, need at least 16)",
             bytes.len()
         ));
     }
@@ -1352,6 +1367,12 @@ fn decode_fleet_copy(bytes: &[u8]) -> CopyParse {
     }
     if version != FLEET_BLOCK_VERSION {
         return CopyParse::Corrupt(format!("invalid fleet block version {version}"));
+    }
+    if bytes.len() < MIN_FLEET_BLOCK_BYTES {
+        return CopyParse::Corrupt(format!(
+            "truncated v1 fleet block ({} bytes, need at least {MIN_FLEET_BLOCK_BYTES})",
+            bytes.len()
+        ));
     }
 
     let generation = read_u64_le(bytes, 16);
@@ -1580,7 +1601,7 @@ mod tests {
     use super::*;
 
     fn sample_block() -> FleetBlock {
-        let nodes = vec![
+        let nodes = [
             FleetMember::new(
                 0,
                 "127.0.0.1:7100",
