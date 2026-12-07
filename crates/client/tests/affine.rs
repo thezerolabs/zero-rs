@@ -350,31 +350,22 @@ fn decode_seen(frame: frame::Frame) -> SeenFrame {
                 payload_len: msg.payload.len(),
             }
         }
-        frame::MESSAGE_BATCH => {
-            // Decode batch entries with promised decoder so both promised and
-            // unpromised batches parse identically.
-            let body = &frame.body;
-            let count = u16::from_le_bytes([body[0], body[1]]) as usize;
-            let cred_len = u16::from_le_bytes([body[2], body[3]]) as usize;
-            let mut at = 4 + cred_len;
-            let mut keys = Vec::with_capacity(count);
-            let mut max_payload_len = 0usize;
-            for _ in 0..count {
-                let len = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
-                    as usize;
-                at += 4;
-                let slice = body.slice(at..at + len);
-                at += len;
-                let msg =
-                    zr_gateway::codec::decode_message_promised(&slice).expect("valid batch entry");
-                max_payload_len = max_payload_len.max(msg.payload.len());
-                keys.push(String::from_utf8_lossy(&msg.key).into_owned());
+        frame::MESSAGE_BATCH => match ClientFrame::parse(frame).expect("valid MESSAGE_BATCH frame")
+        {
+            ClientFrame::MessageBatch { messages, .. } => {
+                let mut keys = Vec::with_capacity(messages.len());
+                let mut max_payload_len = 0usize;
+                for msg in messages {
+                    max_payload_len = max_payload_len.max(msg.payload.len());
+                    keys.push(String::from_utf8_lossy(&msg.key).into_owned());
+                }
+                SeenFrame::MessageBatch {
+                    keys,
+                    max_payload_len,
+                }
             }
-            SeenFrame::MessageBatch {
-                keys,
-                max_payload_len,
-            }
-        }
+            other => panic!("unexpected parsed message batch frame: {other:?}"),
+        },
         frame::STORE_BLOB => match ClientFrame::parse(frame).expect("valid STORE_BLOB frame") {
             ClientFrame::StoreBlob { data, .. } => SeenFrame::StoreBlob { len: data.len() },
             other => panic!("unexpected store blob: {other:?}"),
