@@ -85,7 +85,7 @@ pub use members::{
     MemberAddress, MemberChange, MemberRole, Members, MembersInfo, NO_NODE, NotConverging,
     OpenEntryInfo, PendingChangeInfo, check_join, check_replica_batch, compute_first_view,
     decode_replica_batch_header, draw_stint, encode_group_entry_batch, encode_marked_batch,
-    header_hash, parse_marked_batch_body, quorum, recovery_quorum, valid_address,
+    header_hash, parse_marked_batch_body, quorum, recovery_quorum, retired_notice, valid_address,
 };
 pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
 pub use replica::{BatchState, Counters, LAST_VIEW, Output, Replica, Role};

@@ -377,7 +377,10 @@ impl Net {
                 Output::ReadFailed { id: rid, refusal } => {
                     node.read_failed.push((rid, refusal.code))
                 }
-                Output::Committed { .. } | Output::Role { .. } | Output::Installed { .. } => {}
+                Output::Committed { .. }
+                | Output::Role { .. }
+                | Output::Installed { .. }
+                | Output::Retired { .. } => {}
             }
         }
         for body in auto_bodies {

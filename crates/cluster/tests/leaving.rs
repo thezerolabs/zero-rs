@@ -1,0 +1,1287 @@
+//! Directed tests for leaving, retirement, stateless `retired_notice`,
+//! `Output::Retired`, old-disk stint fencing and B4 learner rejection, a full
+//! walk off all original members passing through groups of 1 and 2, primary
+//! self-removal of 4 and 2-to-1 handover, release capping around an open entry,
+//! and fail-closed S5 `can_drop_partition` / `drop_change` refusals.
+
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use support::{CLUSTER, MS, Store};
+use zero_rs_cluster::{
+    AddressUse, AreaMark, Body, Boot, ChangeAccepted, ChangeError, ChangeKind, Config,
+    DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, EntryBody, Found, GroupArea, GroupRecord, Member,
+    MemberAddress, MemberChange, MemberRole, Members, Message, NO_NODE, Output, Replica, Role,
+    StorePosition, compute_first_view, decode_replica_batch_header, encode_group_entry_batch,
+    retired_notice,
+};
+use zr_core::record::put_group_record;
+use zr_core::{Lsn, Records, Timestamp};
+use zr_wal::SuperblockState;
+
+fn quick(c: &mut Config) {
+    c.heartbeat = 10 * MS;
+    c.election_timeout = 80 * MS;
+    c.request_timeout = 20 * MS;
+    c.scrub_interval = 0;
+}
+
+fn member(node: u16, stint: u64) -> Member {
+    Member {
+        node,
+        stint,
+        addresses: vec![
+            MemberAddress::new(AddressUse::Peer, format!("127.0.0.1:{}", 7600 + node))
+                .expect("valid peer address"),
+        ],
+    }
+}
+
+fn members(pairs: &[(u16, u64)]) -> Members {
+    Members::from_vec(pairs.iter().map(|&(n, s)| member(n, s)).collect()).expect("valid members")
+}
+
+fn group_record_bytes(at: u64, body: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::new();
+    put_group_record(&mut rec, Timestamp(at), body).expect("valid group record");
+    rec
+}
+
+fn payload_records(data: &[u8]) -> Records {
+    let mut r = Records::new();
+    r.push(data);
+    r
+}
+
+fn scan_batches(store: &Store) -> Vec<Found> {
+    store
+        .batches
+        .iter()
+        .map(|(&first, frame)| {
+            let (header, marked) = match decode_replica_batch_header(frame) {
+                Ok((h, m)) => (Some(h), m),
+                Err(_) => (None, false),
+            };
+            Found {
+                first,
+                header,
+                intact: header.is_some(),
+                marked,
+            }
+        })
+        .collect()
+}
+
+struct Node {
+    replica: Replica,
+    store: Store,
+    hold_disk: bool,
+    pending_disk: VecDeque<DiskOp>,
+    hand_outs: Vec<(u32, Bytes)>,
+    retired_out: Vec<(u32, Bytes)>,
+}
+
+struct Net {
+    now: u64,
+    nodes: BTreeMap<u16, Node>,
+    wire: VecDeque<(u16, Message)>,
+    down: BTreeSet<u16>,
+    cut: BTreeSet<(u16, u16)>,
+    auto_submit: bool,
+    seed: u64,
+}
+
+impl Net {
+    fn formation(ids: &[u16]) -> Self {
+        let pairs: Vec<(u16, u64)> = ids.iter().map(|&n| (n, 0)).collect();
+        let list = members(&pairs);
+        let mut net = Self {
+            now: 100 * MS,
+            nodes: BTreeMap::new(),
+            wire: VecDeque::new(),
+            down: BTreeSet::new(),
+            cut: BTreeSet::new(),
+            auto_submit: true,
+            seed: 1,
+        };
+        for &id in ids {
+            let mut cfg = Config::new(CLUSTER, 0, id, ids.len() as u16, 10 + u64::from(id));
+            cfg.members = Some(list.as_slice().to_vec());
+            quick(&mut cfg);
+            let sb = SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            };
+            let mut out = Vec::new();
+            let replica = Replica::new(
+                cfg,
+                Boot {
+                    superblock: Some(sb),
+                    area: None,
+                    batches: Vec::new(),
+                    repairs: true,
+                },
+                net.now,
+                &mut out,
+            )
+            .expect("boot");
+            let mut store = Store::default();
+            store.superblock = Some(sb);
+            net.nodes.insert(
+                id,
+                Node {
+                    replica,
+                    store,
+                    hold_disk: false,
+                    pending_disk: VecDeque::new(),
+                    hand_outs: Vec::new(),
+                    retired_out: Vec::new(),
+                },
+            );
+            net.ingest(id, out);
+        }
+        net.settle(200);
+        net
+    }
+
+    fn from_record(rec: &GroupRecord) -> Self {
+        let mut net = Self {
+            now: 100 * MS,
+            nodes: BTreeMap::new(),
+            wire: VecDeque::new(),
+            down: BTreeSet::new(),
+            cut: BTreeSet::new(),
+            auto_submit: true,
+            seed: 5,
+        };
+        for m in rec.members.iter() {
+            let mut cfg = Config::new(CLUSTER, 0, m.node, 1, 30 + u64::from(m.node));
+            quick(&mut cfg);
+            let area = GroupArea {
+                role: MemberRole::Member,
+                mark: AreaMark::None,
+                node: m.node,
+                stint: m.stint,
+                record: rec.clone(),
+            }
+            .to_arc();
+            let sb = SuperblockState {
+                cluster_id: CLUSTER,
+                view: rec.first_view,
+                voted_view: rec.first_view,
+                commit_lsn: Lsn(rec.q),
+                commit_chain_hash: rec.hash,
+                base: Lsn(rec.q),
+                base_chain_hash: rec.hash,
+                recovering: false,
+                ..SuperblockState::default()
+            };
+            let mut out = Vec::new();
+            let replica = Replica::new(
+                cfg,
+                Boot {
+                    superblock: Some(sb),
+                    area: Some(Arc::clone(&area)),
+                    batches: Vec::new(),
+                    repairs: true,
+                },
+                net.now,
+                &mut out,
+            )
+            .expect("boot from record");
+            let mut store = Store::default();
+            store.superblock = Some(sb);
+            store.area = Some(area);
+            net.nodes.insert(
+                m.node,
+                Node {
+                    replica,
+                    store,
+                    hold_disk: false,
+                    pending_disk: VecDeque::new(),
+                    hand_outs: Vec::new(),
+                    retired_out: Vec::new(),
+                },
+            );
+            net.ingest(m.node, out);
+        }
+        net.settle(200);
+        net
+    }
+
+    fn join_learner(&mut self, id: u16, stint: u64, rec: GroupRecord) {
+        let mut cfg = Config::new(CLUSTER, 0, id, 1, 100 + self.seed + u64::from(id));
+        self.seed += 1;
+        quick(&mut cfg);
+        let area = GroupArea::new_learner(id, stint, rec).unwrap().to_arc();
+        let sb = SuperblockState {
+            cluster_id: CLUSTER,
+            recovering: true,
+            ..SuperblockState::default()
+        };
+        let mut out = Vec::new();
+        let replica = Replica::new(
+            cfg,
+            Boot {
+                superblock: Some(sb),
+                area: Some(Arc::clone(&area)),
+                batches: Vec::new(),
+                repairs: true,
+            },
+            self.now,
+            &mut out,
+        )
+        .expect("boot learner");
+        let mut store = Store::default();
+        store.superblock = Some(sb);
+        store.area = Some(area);
+        self.nodes.insert(
+            id,
+            Node {
+                replica,
+                store,
+                hold_disk: false,
+                pending_disk: VecDeque::new(),
+                hand_outs: Vec::new(),
+                retired_out: Vec::new(),
+            },
+        );
+        self.ingest(id, out);
+    }
+
+    fn restart(&mut self, id: u16) -> Vec<(u32, Bytes)> {
+        let old = self.nodes.get(&id).expect("node");
+        let store = Store {
+            superblock: old.store.superblock,
+            area: old.store.area.clone(),
+            batches: old.store.batches.clone(),
+            pending: VecDeque::new(),
+            truncated: Vec::new(),
+        };
+        let mut cfg = Config::new(CLUSTER, 0, id, 1, 500 + self.seed + u64::from(id));
+        self.seed += 1;
+        quick(&mut cfg);
+        let mut out = Vec::new();
+        let replica = Replica::new(
+            cfg,
+            Boot {
+                superblock: store.superblock,
+                area: store.area.clone(),
+                batches: scan_batches(&store),
+                repairs: true,
+            },
+            self.now,
+            &mut out,
+        )
+        .expect("restart");
+        self.nodes.insert(
+            id,
+            Node {
+                replica,
+                store,
+                hold_disk: false,
+                pending_disk: VecDeque::new(),
+                hand_outs: Vec::new(),
+                retired_out: Vec::new(),
+            },
+        );
+        self.ingest(id, out);
+        self.nodes[&id].retired_out.clone()
+    }
+
+    fn ingest(&mut self, id: u16, out: Vec<Output>) {
+        let mut auto = Vec::new();
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        for o in out {
+            match o {
+                Output::Disk(op) => node.pending_disk.push_back(op),
+                Output::Send { to, message } => {
+                    if !self.down.contains(&id)
+                        && !self.down.contains(&to)
+                        && !self.cut.contains(&(id, to))
+                    {
+                        self.wire.push_back((to, message));
+                    }
+                }
+                Output::HandOut { epoch, body } => {
+                    node.hand_outs.push((epoch, body.clone()));
+                    if self.auto_submit {
+                        auto.push(body);
+                    }
+                }
+                Output::Retired { epoch, record } => node.retired_out.push((epoch, record)),
+                _ => {}
+            }
+        }
+        for body in auto {
+            let rec = group_record_bytes(self.now, &body);
+            let mut sub = Vec::new();
+            self.nodes
+                .get_mut(&id)
+                .unwrap()
+                .replica
+                .submit_change(&rec, &mut sub)
+                .expect("submit_change");
+            self.ingest(id, sub);
+        }
+    }
+
+    fn flush_disk_one(&mut self, id: u16) -> bool {
+        if self.down.contains(&id) {
+            return false;
+        }
+        let op = {
+            let Some(n) = self.nodes.get_mut(&id) else {
+                return false;
+            };
+            if n.hold_disk {
+                return false;
+            }
+            let Some(op) = n.pending_disk.pop_front() else {
+                return false;
+            };
+            op
+        };
+        let done = {
+            let n = self.nodes.get_mut(&id).unwrap();
+            match op {
+                DiskOp::Append { first, frame }
+                | DiskOp::Replace { first, frame }
+                | DiskOp::Overwrite { first, frame } => {
+                    n.store.batches.insert(first, frame);
+                    DiskDone::Done
+                }
+                DiskOp::Truncate { after } => {
+                    n.store.batches.split_off(&(after + 1));
+                    DiskDone::Done
+                }
+                DiskOp::Remove { first, last } => {
+                    n.store.batches.retain(|at, _| !(first..=last).contains(at));
+                    DiskDone::Done
+                }
+                DiskOp::Read { first } => DiskDone::Read(n.store.batches.get(&first).cloned()),
+                DiskOp::Superblock(sb) => {
+                    n.store.superblock = Some(sb);
+                    DiskDone::Done
+                }
+                DiskOp::SuperblockWithArea(sb, area) => {
+                    n.store.superblock = Some(sb);
+                    n.store.area = Some(area);
+                    DiskDone::Done
+                }
+                DiskOp::Release { upto } => {
+                    n.store.batches = n.store.batches.split_off(&(upto + 1));
+                    DiskDone::Done
+                }
+                DiskOp::SnapRead { .. } => DiskDone::Chunk {
+                    total: 0,
+                    bytes: Bytes::new(),
+                },
+                DiskOp::SnapWrite { .. } | DiskOp::SnapInstall { .. } => DiskDone::Done,
+            }
+        };
+        let mut out = Vec::new();
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .replica
+            .disk_done(self.now, done, &mut out);
+        self.ingest(id, out);
+        true
+    }
+
+    fn drain(&mut self, max_steps: usize) {
+        let mut steps = 0;
+        while steps < max_steps {
+            let mut moved = false;
+            let ids: Vec<u16> = self.nodes.keys().copied().collect();
+            for id in ids {
+                while self.flush_disk_one(id) {
+                    moved = true;
+                    steps += 1;
+                    if steps >= max_steps {
+                        return;
+                    }
+                }
+            }
+            if let Some((to, msg)) = self.wire.pop_front() {
+                if !self.down.contains(&to)
+                    && !self.cut.contains(&(msg.from, to))
+                    && self.nodes.contains_key(&to)
+                {
+                    let mut out = Vec::new();
+                    self.nodes
+                        .get_mut(&to)
+                        .unwrap()
+                        .replica
+                        .receive(self.now, msg, &mut out);
+                    self.ingest(to, out);
+                }
+                moved = true;
+                steps += 1;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    fn step_ms(&mut self, ms: u64) {
+        self.now += ms * MS;
+        let ids: Vec<u16> = self.nodes.keys().copied().collect();
+        for id in ids {
+            if self.down.contains(&id) {
+                continue;
+            }
+            let mut out = Vec::new();
+            self.nodes
+                .get_mut(&id)
+                .unwrap()
+                .replica
+                .tick(self.now, &mut out);
+            self.ingest(id, out);
+        }
+        self.drain(2_000);
+    }
+
+    fn settle(&mut self, ticks: usize) {
+        self.drain(2_000);
+        for _ in 0..ticks {
+            self.step_ms(5);
+        }
+    }
+
+    fn primary(&self) -> Option<u16> {
+        let mut best: Option<(u32, u64, u16)> = None;
+        for (&id, n) in &self.nodes {
+            if self.down.contains(&id) {
+                continue;
+            }
+            if n.replica.role() == Role::Primary {
+                let k = (n.replica.epoch(), n.replica.view(), id);
+                if best.is_none_or(|b| k > b) {
+                    best = Some(k);
+                }
+            }
+        }
+        best.map(|(_, _, id)| id)
+    }
+
+    fn submit(&mut self, id: u16, data: &[u8]) -> Lsn {
+        let mut out = Vec::new();
+        let r = payload_records(data);
+        let lsn = self
+            .nodes
+            .get_mut(&id)
+            .unwrap()
+            .replica
+            .submit(&r, &mut out)
+            .expect("submit");
+        self.ingest(id, out);
+        lsn
+    }
+
+    fn change(&mut self, id: u16, change: MemberChange) -> Result<ChangeAccepted, ChangeError> {
+        let mut out = Vec::new();
+        let now = self.now;
+        let res = self.nodes.get_mut(&id).unwrap().replica.change(
+            now,
+            change,
+            DEFAULT_CHANGE_HOLD,
+            &mut out,
+        );
+        self.ingest(id, out);
+        res
+    }
+
+    fn isolate(&mut self, a: &[u16], b: &[u16]) {
+        for &x in a {
+            for &y in b {
+                self.cut.insert((x, y));
+                self.cut.insert((y, x));
+            }
+        }
+    }
+
+    fn r(&self, id: u16) -> &Replica {
+        &self.nodes[&id].replica
+    }
+}
+
+/// Test 9: Removed replica returns, retires with `Output::Retired`, stateless
+/// `retired_notice` answers older epochs only, rejoined node takes a new stint
+/// with an empty log, its old disk (stint 0) is rejected with `stint_mismatches`
+/// and retired, and a hand-crafted B4 learner under a present member's node
+/// number is rejected and commits nothing.
+#[test]
+fn test9_removed_replica_retires_rejoin_new_stint_old_disk_and_b4_learner_rejected() {
+    let mut net = Net::formation(&[0, 1, 2]);
+    let p = net.primary().unwrap();
+    let victim = [0, 1, 2].into_iter().find(|&n| n != p).unwrap();
+    let stay = [0, 1, 2]
+        .into_iter()
+        .find(|&n| n != p && n != victim)
+        .unwrap();
+    net.submit(p, b"before-remove");
+    net.settle(30);
+
+    // Snapshot victim's old disk before removing it while offline.
+    net.down.insert(victim);
+    let old_sb = net.nodes[&victim].store.superblock;
+    let old_batches = net.nodes[&victim].store.batches.clone();
+    let form_list = net.r(p).member_list().as_slice().to_vec();
+
+    // Remove victim -> epoch 1 = {p, stay}.
+    assert_eq!(
+        net.change(
+            p,
+            MemberChange::Remove {
+                node: victim,
+                stint: 0,
+            }
+        ),
+        Ok(ChangeAccepted::UnderWay)
+    );
+    net.settle(60);
+    assert_eq!(net.r(p).epoch(), 1);
+    assert_eq!(net.r(stay).epoch(), 1);
+
+    // Removed replica returns: receives Epoch notice, emits Output::Retired, counts nowhere.
+    net.down.remove(&victim);
+    net.settle(60);
+    assert_eq!(net.r(victim).epoch(), 1);
+    assert_eq!(net.r(victim).member_role(), MemberRole::Retired);
+    assert_eq!(net.r(victim).can_drop_partition(), Ok(()));
+    assert!(
+        net.nodes[&victim]
+            .retired_out
+            .iter()
+            .any(|(ep, _)| *ep == 1),
+        "must emit Output::Retired on retirement"
+    );
+
+    // Stateless `retired_notice` checks.
+    let retired_area = GroupArea::decode(net.nodes[&victim].store.area.as_deref().unwrap())
+        .expect("decode retired area");
+    assert_eq!(retired_area.role, MemberRole::Retired);
+    let probe = |cluster_id, partition, from, epoch| Message {
+        cluster_id,
+        partition,
+        from,
+        epoch,
+        stint: 0,
+        view: 1,
+        body: Body::StartViewChange,
+    };
+    let ans = retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, stay, 0))
+        .expect("lower epoch gets notice");
+    assert_eq!(ans.epoch, 1);
+    assert_eq!(ans.from, victim);
+    assert!(matches!(ans.body, Body::Epoch { .. }));
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, stay, 1)).is_none());
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, stay, 2)).is_none());
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER + 1, 0, stay, 0)).is_none());
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 9, stay, 0)).is_none());
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, victim, 0)).is_none());
+    assert!(retired_notice(CLUSTER, 0, &retired_area, &probe(CLUSTER, 0, NO_NODE, 0)).is_none());
+    let mut non_retired = retired_area.clone();
+    non_retired.role = MemberRole::Learner;
+    assert!(retired_notice(CLUSTER, 0, &non_retired, &probe(CLUSTER, 0, stay, 0)).is_none());
+
+    // Rejoin `victim` with a brand-new stint 777 and an empty directory -> epoch 2.
+    let rec1 = net.r(p).group_record().clone();
+    net.join_learner(victim, 777, rec1);
+    assert_eq!(
+        net.change(p, MemberChange::Add(member(victim, 777))),
+        Ok(ChangeAccepted::UnderWay)
+    );
+    net.settle(80);
+    assert_eq!(net.r(p).epoch(), 2);
+    assert_eq!(net.r(victim).epoch(), 2);
+    assert_eq!(net.r(victim).stint(), 777);
+    assert_eq!(net.r(victim).member_role(), MemberRole::Member);
+
+    // Boot `victim`'s OLD disk (stint 0, epoch 0) beside the live group.
+    let mut old_cfg = Config::new(CLUSTER, 0, victim, 3, 999);
+    old_cfg.members = Some(form_list);
+    quick(&mut old_cfg);
+    let mut old_store = Store::default();
+    old_store.superblock = old_sb;
+    old_store.batches = old_batches;
+    let mut old_out = Vec::new();
+    let mut old_rep = Replica::new(
+        old_cfg,
+        Boot {
+            superblock: old_sb,
+            area: None,
+            batches: scan_batches(&old_store),
+            repairs: true,
+        },
+        net.now,
+        &mut old_out,
+    )
+    .unwrap();
+    assert_eq!(old_rep.stint(), 0);
+    // An epoch-2 forged frame with old stint 0 hits stint mismatch on primary `p`.
+    let before_mm = net.r(p).counters().stint_mismatches;
+    let mut pout = Vec::new();
+    net.nodes.get_mut(&p).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: victim,
+            epoch: 2,
+            stint: 0,
+            view: net.r(p).view(),
+            body: Body::PrepareOk {
+                head: 1,
+                hash: net.r(p).hash_at(Lsn(1)).unwrap(),
+                round: 1,
+                lease: 0,
+                memory: 1,
+                memory_hash: net.r(p).hash_at(Lsn(1)).unwrap(),
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        },
+        &mut pout,
+    );
+    assert_eq!(net.r(p).counters().stint_mismatches, before_mm + 1);
+    // Feed the epoch-2 notice back to old_rep and pump its read-only crossing
+    // requests against primary `p` -> verifies epoch 2, retires, and NEVER takes stint 777!
+    let notice = pout
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Send { to, message } if to == victim => Some(message),
+            _ => None,
+        })
+        .expect("primary replies with epoch-2 notice");
+    let mut to_old: VecDeque<Message> = VecDeque::from([notice]);
+    let mut to_primary: VecDeque<Message> = VecDeque::new();
+    let mut old_disk: VecDeque<DiskOp> = VecDeque::new();
+    let mut saw_retired = false;
+    for _ in 0..200 {
+        let mut progressed = false;
+        while let Some(op) = old_disk.pop_front() {
+            let done = match op {
+                DiskOp::Append { first, frame }
+                | DiskOp::Replace { first, frame }
+                | DiskOp::Overwrite { first, frame } => {
+                    old_store.batches.insert(first, frame);
+                    DiskDone::Done
+                }
+                DiskOp::Truncate { after } => {
+                    old_store.batches.split_off(&(after + 1));
+                    DiskDone::Done
+                }
+                DiskOp::Read { first } => DiskDone::Read(old_store.batches.get(&first).cloned()),
+                _ => DiskDone::Done,
+            };
+            let mut d_out = Vec::new();
+            old_rep.disk_done(net.now, done, &mut d_out);
+            for o in d_out {
+                match o {
+                    Output::Disk(next) => old_disk.push_back(next),
+                    Output::Send { to, message } if to == p => to_primary.push_back(message),
+                    Output::Retired { epoch: 2, .. } => saw_retired = true,
+                    _ => {}
+                }
+            }
+            progressed = true;
+        }
+        while let Some(msg) = to_old.pop_front() {
+            let mut o = Vec::new();
+            old_rep.receive(net.now, msg, &mut o);
+            for item in o {
+                match item {
+                    Output::Disk(next) => old_disk.push_back(next),
+                    Output::Send { to, message } if to == p => to_primary.push_back(message),
+                    Output::Retired { epoch: 2, .. } => saw_retired = true,
+                    _ => {}
+                }
+            }
+            progressed = true;
+        }
+        while let Some(msg) = to_primary.pop_front() {
+            let mut o = Vec::new();
+            net.nodes
+                .get_mut(&p)
+                .unwrap()
+                .replica
+                .receive(net.now, msg, &mut o);
+            for item in o {
+                match item {
+                    Output::Disk(op) => {
+                        let done = match op {
+                            DiskOp::Read { first } => {
+                                DiskDone::Read(net.nodes[&p].store.batches.get(&first).cloned())
+                            }
+                            _ => DiskDone::Done,
+                        };
+                        let mut pd = Vec::new();
+                        net.nodes
+                            .get_mut(&p)
+                            .unwrap()
+                            .replica
+                            .disk_done(net.now, done, &mut pd);
+                        for pi in pd {
+                            if let Output::Send { to, message } = pi
+                                && to == victim
+                            {
+                                to_old.push_back(message);
+                            }
+                        }
+                    }
+                    Output::Send { to, message } if to == victim => to_old.push_back(message),
+                    _ => {}
+                }
+            }
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    assert!(saw_retired);
+    assert_eq!(old_rep.member_role(), MemberRole::Retired);
+    assert_eq!(
+        old_rep.stint(),
+        0,
+        "old disk must never adopt the new stint"
+    );
+
+    // B4 schedule: hand-crafted PrepareOk under present member `stay`'s node number with bogus stint.
+    let p2 = net.primary().unwrap();
+    net.down.insert(stay);
+    net.down.insert(victim);
+    let lsn = net.submit(p2, b"b4-uncommitted");
+    net.flush_disk_one(p2);
+    let h = net.r(p2).hash_at(lsn).unwrap();
+    let mm_before = net.r(p2).counters().stint_mismatches;
+    let commit_before = net.r(p2).commit();
+    let mut b4_out = Vec::new();
+    net.nodes.get_mut(&p2).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: stay,
+            epoch: 2,
+            stint: 12_345,
+            view: net.r(p2).view(),
+            body: Body::PrepareOk {
+                head: lsn.0,
+                hash: h,
+                round: 1,
+                lease: 0,
+                memory: lsn.0,
+                memory_hash: h,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        },
+        &mut b4_out,
+    );
+    assert_eq!(net.r(p2).counters().stint_mismatches, mm_before + 1);
+    assert_eq!(
+        net.r(p2).commit(),
+        commit_before,
+        "hand-crafted learner under member node number must commit nothing"
+    );
+}
+
+/// Test 20: Full membership walk `{0, 1, 2} -> {1, 2} -> {2} -> {2, 10} ->
+/// {2, 10, 11} -> {2, 10, 11, 12} -> {10, 11, 12}` leaving ZERO original
+/// members, including negative n/2 tests at n = 2 and n = 4 and byte-identical
+/// logs across the final group.
+#[test]
+fn test20_full_walk_off_original_members_through_one_and_two() {
+    let mut net = Net::formation(&[0, 1, 2]);
+    let p0 = net.primary().unwrap();
+    net.submit(p0, b"w0");
+    net.settle(30);
+    assert_eq!(net.r(p0).commit(), Lsn(1));
+
+    // Step 1: {0, 1, 2} -> {1, 2} (remove node 0).
+    let p = net.primary().unwrap();
+    net.change(p, MemberChange::Remove { node: 0, stint: 0 })
+        .unwrap();
+    net.settle(80);
+    assert_eq!(net.r(1).epoch(), 1);
+    assert_eq!(net.r(2).epoch(), 1);
+    assert_eq!(net.r(0).member_role(), MemberRole::Retired);
+
+    // Ensure node 2 leads before removing node 1 (2 -> 1 must be asked of the staying member!).
+    if net.primary() == Some(1) {
+        net.restart(1);
+        net.settle(120);
+    }
+    assert_eq!(net.primary(), Some(2));
+    net.submit(2, b"w1");
+    net.settle(30);
+
+    // Step 2: {1, 2} -> {2} (group of 1 reached by removal!).
+    net.change(2, MemberChange::Remove { node: 1, stint: 0 })
+        .unwrap();
+    net.settle(60);
+    assert_eq!(net.r(2).epoch(), 2);
+    assert_eq!(net.r(2).member_list().len(), 1);
+    assert_eq!(net.r(1).member_role(), MemberRole::Retired);
+    let solo_lsn = net.submit(2, b"solo-epoch2");
+    net.settle(20);
+    assert_eq!(net.r(2).commit(), solo_lsn);
+
+    // Step 3: {2} -> {2, 10} (group of 2 reached from 1 by add!).
+    let rec2 = net.r(2).group_record().clone();
+    net.join_learner(10, 1001, rec2);
+    net.change(2, MemberChange::Add(member(10, 1001))).unwrap();
+    net.settle(80);
+    assert_eq!(net.r(2).epoch(), 3);
+    assert_eq!(net.r(10).epoch(), 3);
+    assert_eq!(net.r(2).quorum(), 2);
+
+    // Negative n = 2 check: 1 of 2 reachable commits nothing!
+    let c_before_2 = net.r(2).commit();
+    net.down.insert(10);
+    let lsn_pair = net.submit(2, b"pair-write");
+    net.settle(20);
+    assert_eq!(net.r(2).commit(), c_before_2, "1 of 2 must not commit");
+    net.down.remove(&10);
+    net.settle(60);
+    assert_eq!(net.r(2).commit(), lsn_pair);
+
+    // Step 4: {2, 10} -> {2, 10, 11}.
+    let p3 = net.primary().unwrap();
+    let rec3 = net.r(p3).group_record().clone();
+    net.join_learner(11, 1002, rec3);
+    net.change(p3, MemberChange::Add(member(11, 1002))).unwrap();
+    net.settle(80);
+    assert_eq!(net.r(11).epoch(), 4);
+
+    // Step 5: {2, 10, 11} -> {2, 10, 11, 12}.
+    let p4 = net.primary().unwrap();
+    let rec4 = net.r(p4).group_record().clone();
+    net.join_learner(12, 1003, rec4);
+    net.change(p4, MemberChange::Add(member(12, 1003))).unwrap();
+    net.settle(80);
+    assert_eq!(net.r(12).epoch(), 5);
+    assert_eq!(net.r(12).quorum(), 3);
+
+    // Negative n = 4 check: 2 of 4 reachable commits nothing!
+    let p5 = net.primary().unwrap();
+    let others: Vec<u16> = [2, 10, 11, 12].into_iter().filter(|&n| n != p5).collect();
+    let c_before_4 = net.r(p5).commit();
+    net.isolate(&[p5, others[0]], &[others[1], others[2]]);
+    let lsn_four = net.submit(p5, b"four-write");
+    net.settle(20);
+    assert_eq!(net.r(p5).commit(), c_before_4, "2 of 4 must not commit");
+    net.cut.clear();
+    net.settle(60);
+    assert_eq!(net.r(p5).commit(), lsn_four);
+
+    // Step 6: {2, 10, 11, 12} -> {10, 11, 12} (remove last original member 2!).
+    let p5 = net.primary().unwrap();
+    net.change(p5, MemberChange::Remove { node: 2, stint: 0 })
+        .unwrap();
+    net.settle(100);
+    assert_eq!(net.r(2).member_role(), MemberRole::Retired);
+    for id in [10, 11, 12] {
+        assert_eq!(net.r(id).epoch(), 6);
+        assert_eq!(net.r(id).member_list().len(), 3);
+        assert!(!net.r(id).member_list().contains_node(0));
+        assert!(!net.r(id).member_list().contains_node(1));
+        assert!(!net.r(id).member_list().contains_node(2));
+    }
+    let p6 = net.primary().unwrap();
+    let final_lsn = net.submit(p6, b"all-new-members");
+    net.settle(40);
+    assert_eq!(net.r(p6).commit(), final_lsn);
+    for pos in 1..=final_lsn.0 {
+        let h10 = net.r(10).hash_at(Lsn(pos)).expect("hash on 10");
+        assert_eq!(net.r(11).hash_at(Lsn(pos)), Some(h10));
+        assert_eq!(net.r(12).hash_at(Lsn(pos)), Some(h10));
+        assert_eq!(
+            net.nodes[&10].store.batches.get(&pos),
+            net.nodes[&11].store.batches.get(&pos)
+        );
+        assert_eq!(
+            net.nodes[&10].store.batches.get(&pos),
+            net.nodes[&12].store.batches.get(&pos)
+        );
+    }
+}
+
+/// Test 21: Primary of 4 removes itself, adopts as retired and restarts before
+/// notifying anyone:
+/// (A) others hear its notice from both `retired_notice` and the restarted replica;
+/// (B) retired node stays silent -> remaining 3 elect and re-commit the entry alone;
+/// (C) 2-to-1 refused on leaving member, succeeds on staying member.
+#[test]
+fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
+    let rec4 = GroupRecord {
+        epoch: 1,
+        q: 0,
+        hash: 0,
+        first_view: 4,
+        members: members(&[(0, 1), (1, 2), (2, 3), (3, 4)]),
+    };
+
+    // (A) Self-removing primary restarts before notifying peers; others hear its notice and adopt.
+    let mut na = Net::from_record(&rec4);
+    let pa = na.primary().unwrap();
+    let pa_stint = na.r(pa).stint();
+    let stay_a: Vec<u16> = [0, 1, 2, 3].into_iter().filter(|&n| n != pa).collect();
+    na.auto_submit = false;
+    na.change(
+        pa,
+        MemberChange::Remove {
+            node: pa,
+            stint: pa_stint,
+        },
+    )
+    .unwrap();
+    na.settle(15);
+    let (_, body_a) = na.nodes[&pa].hand_outs.pop().expect("hand-out");
+    let rec_a = group_record_bytes(na.now, &body_a);
+    let mut out = Vec::new();
+    na.nodes
+        .get_mut(&pa)
+        .unwrap()
+        .replica
+        .submit_change(&rec_a, &mut out)
+        .unwrap();
+    na.ingest(pa, out);
+    // Flush primary's append, then hold its adopting SuperblockWithArea so we cut links before notices go out.
+    na.flush_disk_one(pa);
+    na.nodes.get_mut(&pa).unwrap().hold_disk = true;
+    na.drain(600);
+    na.isolate(&[pa], &stay_a);
+    na.nodes.get_mut(&pa).unwrap().hold_disk = false;
+    na.drain(200);
+    assert_eq!(na.r(pa).epoch(), 2);
+    assert_eq!(na.r(pa).member_role(), MemberRole::Retired);
+    assert!(!na.nodes[&pa].retired_out.is_empty());
+
+    // Restart retired primary before anyone in stay_a learned epoch 2 -> emits Output::Retired again!
+    let reboot_retired = na.restart(pa);
+    assert_eq!(reboot_retired.len(), 1);
+    assert_eq!(reboot_retired[0].0, 2);
+    for &id in &stay_a {
+        assert_eq!(na.r(id).epoch(), 1);
+    }
+    // Check stateless `retired_notice` works on its persisted area too.
+    let area = GroupArea::decode(na.nodes[&pa].store.area.as_deref().unwrap()).unwrap();
+    assert!(
+        retired_notice(
+            CLUSTER,
+            0,
+            &area,
+            &Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: stay_a[0],
+                epoch: 1,
+                stint: na.r(stay_a[0]).stint(),
+                view: 5,
+                body: Body::StartViewChange,
+            },
+        )
+        .is_some()
+    );
+    // Reconnect restarted retired primary: peers hear its notice on their first message and adopt epoch 2.
+    na.cut.clear();
+    na.settle(120);
+    for &id in &stay_a {
+        assert_eq!(na.r(id).epoch(), 2, "node {id} adopted epoch 2");
+        assert_eq!(na.r(id).member_list().len(), 3);
+    }
+
+    // (B) Retired node stays completely silent -> remaining 3 elect and re-commit entry alone!
+    let mut nb = Net::from_record(&rec4);
+    let pb = nb.primary().unwrap();
+    let pb_stint = nb.r(pb).stint();
+    let stay_b: Vec<u16> = [0, 1, 2, 3].into_iter().filter(|&n| n != pb).collect();
+    nb.auto_submit = false;
+    nb.change(
+        pb,
+        MemberChange::Remove {
+            node: pb,
+            stint: pb_stint,
+        },
+    )
+    .unwrap();
+    nb.settle(15);
+    let (_, body_b) = nb.nodes[&pb].hand_outs.pop().expect("hand-out");
+    let rec_b = group_record_bytes(nb.now, &body_b);
+    let mut out_b = Vec::new();
+    nb.nodes
+        .get_mut(&pb)
+        .unwrap()
+        .replica
+        .submit_change(&rec_b, &mut out_b)
+        .unwrap();
+    nb.ingest(pb, out_b);
+    nb.flush_disk_one(pb);
+    nb.nodes.get_mut(&pb).unwrap().hold_disk = true;
+    nb.drain(600);
+    nb.isolate(&[pb], &stay_b);
+    nb.nodes.get_mut(&pb).unwrap().hold_disk = false;
+    nb.drain(200);
+    assert_eq!(nb.r(pb).epoch(), 2);
+    // Keep pb down forever!
+    nb.down.insert(pb);
+    nb.settle(160);
+    for &id in &stay_b {
+        assert_eq!(
+            nb.r(id).epoch(),
+            2,
+            "node {id} re-committed epoch 2 without pb"
+        );
+        assert_eq!(nb.r(id).commit(), Lsn(1));
+    }
+
+    // (C) 2-to-1: refused on leaving member, succeeds on staying member.
+    let rec2 = GroupRecord {
+        epoch: 1,
+        q: 0,
+        hash: 0,
+        first_view: 2,
+        members: members(&[(0, 1), (1, 2)]),
+    };
+    let mut nc = Net::from_record(&rec2);
+    let p2 = nc.primary().unwrap();
+    let other = if p2 == 0 { 1 } else { 0 };
+    assert_eq!(
+        nc.change(
+            p2,
+            MemberChange::Remove {
+                node: p2,
+                stint: nc.r(p2).stint(),
+            },
+        ),
+        Err(ChangeError::LeavingToOne)
+    );
+    // Hand view on by restarting p2 so `other` leads.
+    nc.restart(p2);
+    nc.settle(120);
+    assert_eq!(nc.primary(), Some(other));
+    assert_eq!(
+        nc.change(
+            other,
+            MemberChange::Remove {
+                node: p2,
+                stint: nc.r(p2).stint(),
+            },
+        ),
+        Ok(ChangeAccepted::UnderWay)
+    );
+    nc.settle(80);
+    assert_eq!(nc.r(other).epoch(), 2);
+    assert_eq!(nc.r(other).member_list().len(), 1);
+    assert_eq!(nc.r(p2).member_role(), MemberRole::Retired);
+}
+
+/// Test 30 (S5) + release cap around an open entry:
+/// - Member refuses `can_drop_partition` with `DropRefusedMember`.
+/// - Learner holding an open marked entry naming itself refuses with `DropRefusedCounted`.
+/// - Primary refuses `drop_change` once handed out (`HandedOut`) and once open (`EntryOpen`).
+/// - After a view change cuts the entry, learner returns `Ok(())`.
+/// - Unrelated marked entry (not naming learner) returns `Ok(())`.
+/// - Uncached marked entry after learner restart fails closed (`DropRefusedCounted`).
+/// - Headerless faulty batch above `record.q` on learner fails closed (`DropRefusedCounted`).
+/// - In-flight adoption refuses with `EntryOpen`; retired replica returns `Ok(())`.
+#[test]
+fn test30_s5_can_drop_partition_drop_change_and_release_cap() {
+    let mut net = Net::formation(&[0, 1, 2]);
+    let p = net.primary().unwrap();
+    let rest: Vec<u16> = [0, 1, 2].into_iter().filter(|&n| n != p).collect();
+
+    assert_eq!(
+        net.r(p).can_drop_partition(),
+        Err(ChangeError::DropRefusedMember)
+    );
+
+    let rec0 = net.r(p).group_record().clone();
+    net.join_learner(3, 300, rec0.clone());
+    net.settle(30);
+    assert_eq!(net.r(3).can_drop_partition(), Ok(()));
+
+    // Append batch 1 committed so we can also test release cap at q = 2.
+    net.submit(p, b"first");
+    net.settle(30);
+    assert_eq!(net.r(p).commit(), Lsn(1));
+
+    // Hand out Add(3): drop_change refused with HandedOut.
+    net.auto_submit = false;
+    net.change(p, MemberChange::Add(member(3, 300))).unwrap();
+    net.settle(15);
+    let mut dout = Vec::new();
+    assert_eq!(
+        net.nodes
+            .get_mut(&p)
+            .unwrap()
+            .replica
+            .drop_change(&mut dout),
+        Err(ChangeError::HandedOut)
+    );
+    let (_, body) = net.nodes[&p].hand_outs.pop().expect("hand-out");
+
+    // Isolate both backups so ONLY {p, learner 3} receive the marked entry at q = 2.
+    net.isolate(&rest, &[p, 3]);
+    let rec = group_record_bytes(net.now, &body);
+    let mut sout = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .unwrap()
+        .replica
+        .submit_change(&rec, &mut sout)
+        .unwrap();
+    net.ingest(p, sout);
+    net.settle(20);
+
+    // Release on p is capped below open entry q = 2.
+    let mut rout = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .unwrap()
+        .replica
+        .release(net.now, Lsn(2), &mut rout);
+    net.ingest(p, rout);
+    net.drain(200);
+    assert!(
+        net.r(p).base() < Lsn(2),
+        "release must stop below open entry q"
+    );
+
+    // Primary refuses drop_change with EntryOpen; learner refuses can_drop_partition with DropRefusedCounted!
+    assert_eq!(
+        net.nodes
+            .get_mut(&p)
+            .unwrap()
+            .replica
+            .drop_change(&mut dout),
+        Err(ChangeError::EntryOpen)
+    );
+    assert_eq!(
+        net.r(3).can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 2 })
+    );
+
+    // Restart learner 3 while marked entry 2 is still on disk: fails closed!
+    net.restart(3);
+    assert_eq!(
+        net.r(3).can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 2 })
+    );
+
+    // Cut entry via view change on `rest` replacing LSN 2 with an ordinary batch.
+    net.down.insert(p);
+    net.cut.clear();
+    net.settle(120);
+    let np = net.primary().unwrap();
+    net.submit(np, b"replaces-entry");
+    net.settle(60);
+    assert_eq!(net.r(3).epoch(), 0);
+    assert_eq!(net.r(3).held(), Lsn(2));
+    assert_eq!(
+        net.r(3).can_drop_partition(),
+        Ok(()),
+        "learner may drop once view change cuts the entry"
+    );
+
+    // Unrelated marked entry (removing rest[1], NOT naming learner 4) allows drop while cached,
+    // and fails closed after restart!
+    net.down.remove(&p);
+    net.settle(60);
+    let p_now = net.primary().unwrap();
+    let leave = [0, 1, 2].into_iter().find(|&n| n != p_now).unwrap();
+    net.join_learner(4, 400, net.r(p_now).group_record().clone());
+    net.settle(30);
+    let v = net.r(p_now).view();
+    let h2 = net.r(p_now).hash_at(Lsn(2)).unwrap();
+    let m_rem: Vec<Member> = net
+        .r(p_now)
+        .member_list()
+        .iter()
+        .filter(|m| m.node != leave)
+        .cloned()
+        .collect();
+    let m_rem = Members::from_vec(m_rem).unwrap();
+    let ubody = EntryBody {
+        kind: ChangeKind::Remove,
+        epoch: 1,
+        first_view: compute_first_view(net.r(p_now).member_list(), &m_rem, p_now, v).unwrap(),
+        members: m_rem,
+    };
+    let mut ubuf = Vec::new();
+    encode_group_entry_batch(&mut ubuf, 3, v, h2, Timestamp(77), &ubody).unwrap();
+    let mut uout = Vec::new();
+    net.nodes.get_mut(&4).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p_now,
+            epoch: 0,
+            stint: 0,
+            view: v,
+            body: Body::Prepare {
+                commit: 2,
+                commit_mem: 2,
+                want: 0,
+                frame: Bytes::from(ubuf),
+            },
+        },
+        &mut uout,
+    );
+    net.ingest(4, uout);
+    net.flush_disk_one(4);
+    assert_eq!(
+        net.r(4).can_drop_partition(),
+        Ok(()),
+        "unrelated marked entry in memory does not block learner drop"
+    );
+    net.restart(4);
+    assert_eq!(
+        net.r(4).can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 3 }),
+        "uncached marked entry after restart fails closed"
+    );
+
+    // Headerless faulty batch above record.q on learner fails closed!
+    let mut hcfg = Config::new(CLUSTER, 0, 5, 1, 555);
+    quick(&mut hcfg);
+    let harea = GroupArea::new_learner(5, 500, rec0).unwrap().to_arc();
+    let mut hout = Vec::new();
+    let hrep = Replica::new(
+        hcfg,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                recovering: true,
+                ..SuperblockState::default()
+            }),
+            area: Some(harea),
+            batches: vec![Found {
+                first: 1,
+                header: None,
+                intact: false,
+                marked: false,
+            }],
+            repairs: true,
+        },
+        net.now,
+        &mut hout,
+    )
+    .unwrap();
+    assert_eq!(
+        hrep.can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 1 })
+    );
+}

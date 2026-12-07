@@ -2086,7 +2086,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 | Output::ReadFailed { .. }
                 | Output::Members { .. }
                 | Output::Proposed { .. }
-                | Output::HandOut { .. } => {}
+                | Output::HandOut { .. }
+                | Output::Retired { .. } => {}
             }
         }
         self.flush_sends();

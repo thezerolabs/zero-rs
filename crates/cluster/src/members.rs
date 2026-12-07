@@ -1768,6 +1768,43 @@ pub fn check_join(
     }
 }
 
+/// Stateless epoch-notice responder for a retired partition directory.
+///
+/// Once a replica emits [`crate::Output::Retired`], the runtime may stop and
+/// drop the [`crate::Replica`], its log, and its timers, keeping only the
+/// durable [`GroupArea`]. Returns a [`crate::Body::Epoch`] notice carrying the
+/// retired record when `area.role == MemberRole::Retired`, the cluster and
+/// partition match, the sender is neither `area.node` nor [`NO_NODE`], and
+/// `message.epoch < area.record.epoch`; returns `None` otherwise.
+pub fn retired_notice(
+    cluster_id: u64,
+    partition: u32,
+    area: &GroupArea,
+    message: &crate::message::Message,
+) -> Option<crate::message::Message> {
+    if area.role != MemberRole::Retired
+        || area.node == NO_NODE
+        || message.cluster_id != cluster_id
+        || message.partition != partition
+        || message.from == area.node
+        || message.from == NO_NODE
+        || message.epoch >= area.record.epoch
+    {
+        return None;
+    }
+    Some(crate::message::Message {
+        cluster_id,
+        partition,
+        from: area.node,
+        epoch: area.record.epoch,
+        stint: area.stint,
+        view: area.record.first_view,
+        body: crate::message::Body::Epoch {
+            record: area.record.to_bytes(),
+        },
+    })
+}
+
 /// Validates and applies `change` to `current` as a single step for primary
 /// `me`, returning either `Ok(None)` when `current` already satisfies `change`
 /// or `Ok(Some(next_members))` when a new epoch entry is needed.

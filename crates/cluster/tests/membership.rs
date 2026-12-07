@@ -145,7 +145,8 @@ impl Pool {
                 | Output::Installed { .. }
                 | Output::Members { .. }
                 | Output::Proposed { .. }
-                | Output::HandOut { .. } => {}
+                | Output::HandOut { .. }
+                | Output::Retired { .. } => {}
                 Output::ReadReady { id: rid, lsn } => self
                     .nodes
                     .get_mut(&id)

@@ -163,6 +163,16 @@ pub enum Output {
         /// Canonical encoded [`EntryBody`] bytes.
         body: Bytes,
     },
+    /// Emitted once this node is durably retired at `epoch` (either after the
+    /// adopting superblock pair finishes or on restart from a retired
+    /// superblock area). The runtime may stop and drop the [`Replica`] and
+    /// answer older-epoch messages statelessly via [`crate::retired_notice`].
+    Retired {
+        /// Retiring epoch number.
+        epoch: u32,
+        /// Canonical encoded [`GroupRecord`] bytes of the retiring epoch.
+        record: Bytes,
+    },
     /// A snapshot taken at `lsn` was received from a peer and installed in
     /// the store, and the log now starts at or before the position after
     /// it. Whatever applies this replica's log, its standby, must start
@@ -1002,6 +1012,10 @@ pub struct Replica {
     continued_from: Option<(u32, u64)>,
     /// Latest monotonic clock value observed from the caller.
     last_now: Nanos,
+    /// For a [`MemberRole::Learner`], whether each validated marked batch
+    /// position `first` currently in the log names `(self.node, self.stint)`.
+    /// Absent entries fail closed in [`Replica::can_drop_partition`].
+    learner_named_marks: BTreeMap<u64, bool>,
     rng: Rng,
     status: Status,
     view: u64,
@@ -1308,6 +1322,7 @@ impl Replica {
             proposed_emitted: false,
             continued_from: None,
             last_now: now,
+            learner_named_marks: BTreeMap::new(),
             rng: Rng::new(config.seed ^ now.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             status: Status::ViewChange,
             view: 0,
@@ -1468,6 +1483,10 @@ impl Replica {
                 } else if r.member_role == MemberRole::Retired {
                     r.anchored = false;
                     r.status = Status::Normal;
+                    out.push(Output::Retired {
+                        epoch: r.record.epoch,
+                        record: r.notice_bytes.clone(),
+                    });
                     out.push(Output::Role {
                         epoch: r.record.epoch,
                         view: r.view,
@@ -1581,6 +1600,10 @@ impl Replica {
                 });
                 if r.member_role == MemberRole::Retired {
                     r.status = Status::Normal;
+                    out.push(Output::Retired {
+                        epoch: r.record.epoch,
+                        record: r.notice_bytes.clone(),
+                    });
                     out.push(Output::Role {
                         epoch: r.record.epoch,
                         view: r.view,
@@ -3455,6 +3478,7 @@ impl Replica {
         self.loading_open_entry = None;
         self.proposed_emitted = false;
         self.continued_from = None;
+        self.learner_named_marks.clear();
         self.sent.clear();
         self.blocked_since = None;
         self.promised_until = 0;
@@ -3548,6 +3572,10 @@ impl Replica {
         match self.member_role {
             MemberRole::Retired => {
                 self.status = Status::Normal;
+                out.push(Output::Retired {
+                    epoch: self.record.epoch,
+                    record: self.notice_bytes.clone(),
+                });
                 out.push(Output::Role {
                     epoch: self.record.epoch,
                     view: self.view,
@@ -4462,6 +4490,70 @@ impl Replica {
             .is_some_and(|p| p.holding_since.is_some())
     }
 
+    /// Whether this node may safely drop this partition's local directory and
+    /// stop holding its log.
+    ///
+    /// * Refuses with [`ChangeError::EntryOpen`] while an adoption superblock
+    ///   write is in flight or the current epoch record is not yet durable.
+    /// * Allows [`MemberRole::Retired`].
+    /// * Refuses [`MemberRole::Member`] with [`ChangeError::DropRefusedMember`].
+    /// * For [`MemberRole::Learner`], fails closed with
+    ///   [`ChangeError::DropRefusedCounted`] whenever any marked batch above
+    ///   `record.q` (in the active log or unjudged `past` tail) names
+    ///   `(self.node, self.stint)` or lacks an in-memory negative verification
+    ///   (for example after a restart), or whenever any headerless batch sits
+    ///   above `record.q`.
+    pub fn can_drop_partition(&self) -> Result<(), ChangeError> {
+        if self.adopting.is_some() || !self.epoch_durable() {
+            return Err(ChangeError::EntryOpen);
+        }
+        match self.member_role {
+            MemberRole::Retired => Ok(()),
+            MemberRole::Member => Err(ChangeError::DropRefusedMember),
+            MemberRole::Learner => {
+                let floor = self.record.q;
+                for e in self.log.entries() {
+                    if e.first <= floor {
+                        continue;
+                    }
+                    if e.header.is_none() {
+                        return Err(ChangeError::DropRefusedCounted { position: e.first });
+                    }
+                    if e.marked && self.learner_named_marks.get(&e.first) != Some(&false) {
+                        return Err(ChangeError::DropRefusedCounted { position: e.first });
+                    }
+                }
+                for (&first, p) in self.past.range(floor.saturating_add(1)..) {
+                    if p.found.header.is_none() {
+                        return Err(ChangeError::DropRefusedCounted { position: first });
+                    }
+                    if p.found.marked && self.learner_named_marks.get(&first) != Some(&false) {
+                        return Err(ChangeError::DropRefusedCounted { position: first });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn note_learner_mark(&mut self, first: u64, marked: bool, frame: &[u8]) {
+        if self.member_role != MemberRole::Learner {
+            return;
+        }
+        if marked {
+            let names_me = match parse_marked_batch_body(frame) {
+                Ok((_, _, body)) => body
+                    .members
+                    .position_of(self.cfg.replica, self.stint)
+                    .is_some(),
+                Err(_) => true,
+            };
+            self.learner_named_marks.insert(first, names_me);
+        } else {
+            self.learner_named_marks.remove(&first);
+        }
+    }
+
     /// Takes read `id`, if this replica is the primary. The read is
     /// answered by [`Output::ReadReady`] once it is safe (D318), or
     /// refused by [`Output::ReadFailed`] if the replica leaves the view.
@@ -5190,6 +5282,7 @@ impl Replica {
             written: seq,
             total: 0,
         });
+        self.note_learner_mark(first, marked, &frame);
         self.remember(first, hash, frame);
     }
 
@@ -5220,6 +5313,7 @@ impl Replica {
             self.log.learn_base(h.parent);
         }
         self.counters.repaired += 1;
+        self.note_learner_mark(first, marked, &frame);
         self.remember(first, hash, frame);
     }
 
@@ -5360,6 +5454,7 @@ impl Replica {
         self.fetch
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
         self.repairs.retain(|&first, _| first <= after);
+        self.learner_named_marks.retain(|&first, _| first <= after);
     }
 
     /// Cuts the log after `after`. On an anchored replica this is
@@ -5427,6 +5522,7 @@ impl Replica {
         self.fetch
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
         self.repairs.retain(|&first, _| first <= after);
+        self.learner_named_marks.retain(|&first, _| first <= after);
     }
 
     /// Removes the batches after `after`. Never at or below the commit
@@ -5446,6 +5542,7 @@ impl Replica {
         self.fetch
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
         self.repairs.retain(|&first, _| first <= after);
+        self.learner_named_marks.retain(|&first, _| first <= after);
     }
 
     /// Keeps a recent batch for peers that ask for it.
@@ -7321,6 +7418,7 @@ impl Replica {
             self.log.learn(i, hash, Some(h));
         }
         self.log.rewritten_marked(i, h, marked, self.done_seq);
+        self.learner_named_marks.remove(&h.first.0);
         self.counters.repaired += 1;
         if self.sync.as_ref().is_some_and(|s| s.exact) {
             self.wait_on(now);
@@ -8392,6 +8490,7 @@ impl Replica {
         self.arrived.retain(|&first, _| first > base);
         self.repairs.retain(|&first, _| first > base);
         self.early.retain(|&first, _| first > base);
+        self.learner_named_marks.retain(|&first, _| first > base);
         self.scrub_after = self.scrub_after.max(base);
         if self.checking.is_some_and(|first| first <= base) {
             self.checking = None;

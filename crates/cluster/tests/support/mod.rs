@@ -511,7 +511,10 @@ impl Group {
                     view,
                     role,
                 } => self.nodes[i].roles.push((view, role)),
-                Output::Members { .. } | Output::Proposed { .. } | Output::HandOut { .. } => {}
+                Output::Members { .. }
+                | Output::Proposed { .. }
+                | Output::HandOut { .. }
+                | Output::Retired { .. } => {}
                 Output::Installed { lsn } => self.nodes[i].installed.push(lsn),
             }
         }

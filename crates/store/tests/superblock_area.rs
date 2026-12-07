@@ -7,9 +7,10 @@ use bytes::Bytes;
 use zero_rs_store::batches::{BatchReader, BatchStore, verify_batches};
 use zero_rs_store::segments::{SegmentStore, Shape};
 use zr_cluster::{
-    AddressUse, AreaMark, ChangeKind, Config, DiskDone, DiskOp, EntryBody, GroupArea, GroupRecord,
-    HealingMark, Member, MemberAddress, MemberRole, Members, Output, Replica,
-    encode_group_entry_batch, header_hash, parse_marked_batch_body,
+    AddressUse, AreaMark, Body, ChangeKind, Config, DiskDone, DiskOp, EntryBody, GroupArea,
+    GroupRecord, HealingMark, MarkedHeader, Member, MemberAddress, MemberRole, Members, Message,
+    Output, Replica, decode_replica_batch_header, encode_group_entry_batch, header_hash,
+    parse_marked_batch_body,
 };
 use zr_core::{LogReader, Lsn, Records, Timestamp};
 use zr_io::{SimClock, SimDisk};
@@ -620,4 +621,175 @@ fn marked_group_entry_batch_round_trips_batch_and_segment_stores() {
         header_hash(&dmg_boot.batches[1].header.expect("copied hdr"), true),
         h2
     );
+}
+
+/// Test 9 (format-4 half): an old disk for node 2 (stint 10, epoch 1) started
+/// with one superblock copy damaged takes a trusted start with its old stint
+/// (never adopting the rejoined stint 777), gets retired by an epoch-2 notice
+/// with `Output::Retired`, and heals the damaged copy before sending anything.
+#[test]
+fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires() {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(909, clock);
+    let m1 = addressed(&[(0, 1), (1, 2), (2, 10)]);
+    let rec1 = GroupRecord {
+        epoch: 1,
+        q: 0,
+        hash: 0,
+        first_view: 3,
+        members: m1,
+    };
+    let a1 = area_bytes(2, 10, MemberRole::Member, AreaMark::None, rec1);
+    BatchStore::format(&*disk.dir(LOG), disk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut store, _, _) = BatchStore::boot(disk.dir(LOG), disk.dir(META)).expect("boot");
+    assert!(matches!(
+        store.run(DiskOp::SuperblockWithArea(
+            state(3, 0, 0, 0, 0),
+            Arc::clone(&a1)
+        )),
+        DiskDone::Done
+    ));
+    drop(store);
+
+    // Damage one of the two superblock copies completely.
+    assert!(disk.corrupt(META, SUPERBLOCK_NAME, 0, 0xff));
+    assert!(disk.corrupt(META, SUPERBLOCK_NAME, AREA_OFFSET, 0xff));
+
+    // Trusted start from the surviving copy keeps old stint 10 and epoch 1,
+    // and heals the damaged copy via rule 3.
+    let (mut store2, boot, _) = BatchStore::boot(disk.dir(LOG), disk.dir(META)).expect("reboot");
+    assert!(boot.superblock.is_some());
+    let decoded = GroupArea::decode(boot.area.as_deref().expect("trusted area")).expect("decode");
+    assert_eq!(decoded.stint, 10);
+    assert_eq!(decoded.record.epoch, 1);
+    assert_eq!(decoded.role, MemberRole::Member);
+
+    let cfg = Config::new(CLUSTER, PARTITION, 2, 1, 909);
+    let mut out = Vec::new();
+    let mut rep = Replica::new(cfg, boot, 0, &mut out).expect("replica boots");
+    assert_eq!(rep.stint(), 10);
+    assert_eq!(rep.epoch(), 1);
+
+    // Build real marked entries: epoch 2 removes node 2 (stint 10) at q = 1,
+    // and epoch 3 rejoins node 2 with new stint 777 at q = 2.
+    let e2_body = EntryBody {
+        kind: ChangeKind::Remove,
+        epoch: 2,
+        first_view: 6,
+        members: addressed(&[(0, 1), (1, 2)]),
+    };
+    let mut e2_buf = Vec::new();
+    let h1 = encode_group_entry_batch(&mut e2_buf, 1, 3, 0, Timestamp(10), &e2_body).unwrap();
+    let e2_frame = Bytes::from(e2_buf);
+    let (hdr1, m1_flag) = decode_replica_batch_header(&e2_frame).unwrap();
+
+    let e3_body = EntryBody {
+        kind: ChangeKind::Add,
+        epoch: 3,
+        first_view: 9,
+        members: addressed(&[(0, 1), (1, 2), (2, 777)]),
+    };
+    let mut e3_buf = Vec::new();
+    let h2 = encode_group_entry_batch(&mut e3_buf, 2, 6, h1, Timestamp(20), &e3_body).unwrap();
+    let e3_frame = Bytes::from(e3_buf);
+    let (hdr2, m2_flag) = decode_replica_batch_header(&e3_frame).unwrap();
+    let rec3 = e3_body.into_record(2, h2);
+
+    out.clear();
+    rep.receive(
+        1_000_000,
+        Message {
+            cluster_id: CLUSTER,
+            partition: PARTITION,
+            from: 0,
+            epoch: 3,
+            stint: 1,
+            view: 9,
+            body: Body::Epoch {
+                record: rec3.to_bytes(),
+            },
+        },
+        &mut out,
+    );
+    let mut saw_retired = false;
+    let mut i = 0;
+    while i < out.len() {
+        match out[i].clone() {
+            Output::Disk(op) => {
+                let done = store2.run(op);
+                let mut next = Vec::new();
+                rep.disk_done(1_000_000, done, &mut next);
+                out.extend(next);
+            }
+            Output::Send { to: 0, message } => {
+                let reply = match message.body {
+                    Body::HeadersRequest { after: 0 } => Some(Body::Headers {
+                        normal: true,
+                        log_view: 9,
+                        head: 2,
+                        head_hash: h2,
+                        after: 0,
+                        after_hash: 0,
+                        base: 0,
+                        base_hash: 0,
+                        headers: vec![
+                            MarkedHeader {
+                                header: hdr1,
+                                marked: m1_flag,
+                            },
+                            MarkedHeader {
+                                header: hdr2,
+                                marked: m2_flag,
+                            },
+                        ],
+                    }),
+                    Body::RepairRequest { first: 1, hash } if hash == h1 => Some(Body::Repair {
+                        first: 1,
+                        hash: h1,
+                        base: 0,
+                        frame: Some(e2_frame.clone()),
+                    }),
+                    Body::RepairRequest { first: 2, hash } if hash == h2 => Some(Body::Repair {
+                        first: 2,
+                        hash: h2,
+                        base: 0,
+                        frame: Some(e3_frame.clone()),
+                    }),
+                    _ => None,
+                };
+                if let Some(body) = reply {
+                    let mut next = Vec::new();
+                    rep.receive(
+                        2_000_000,
+                        Message {
+                            cluster_id: CLUSTER,
+                            partition: PARTITION,
+                            from: 0,
+                            epoch: 3,
+                            stint: 1,
+                            view: 9,
+                            body,
+                        },
+                        &mut next,
+                    );
+                    out.extend(next);
+                }
+            }
+            Output::Retired { epoch: 3, .. } => saw_retired = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    assert!(saw_retired, "old disk must emit Output::Retired");
+    assert_eq!(rep.member_role(), MemberRole::Retired);
+    assert_eq!(rep.epoch(), 3);
+    assert_eq!(rep.stint(), 10, "old disk must never take rejoined stint");
+    drop(store2);
+
+    // Reopening confirms both copies now hold Retired with old stint 10 at epoch 3.
+    let (_, boot3, _) = BatchStore::boot(disk.dir(LOG), disk.dir(META)).expect("reboot 3");
+    let area3 = GroupArea::decode(boot3.area.as_deref().expect("area 3")).expect("decode 3");
+    assert_eq!(area3.role, MemberRole::Retired);
+    assert_eq!(area3.stint, 10);
+    assert_eq!(area3.record.epoch, 3);
 }

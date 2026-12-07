@@ -516,7 +516,8 @@ impl Cluster {
                     | Output::Role { .. }
                     | Output::Members { .. }
                     | Output::Proposed { .. }
-                    | Output::HandOut { .. } => {}
+                    | Output::HandOut { .. }
+                    | Output::Retired { .. } => {}
                 }
             }
             if had && node.member.engine().is_none() {
