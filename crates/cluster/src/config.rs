@@ -21,11 +21,11 @@ pub const MAX_REPLICAS: u16 = 15;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QueryMode {
     /// The primary sends a round of heartbeats after the read arrives and
-    /// answers once f backups have answered it (D318). Safe however the
+    /// answers once `quorum - 1` backups have answered it (D318). Safe however the
     /// clocks drift, at the cost of a round trip per read.
     #[default]
     Quorum,
-    /// The primary answers from what it holds while f backups' leases last:
+    /// The primary answers from what it holds while `quorum - 1` backups' leases last:
     /// each backup promises, in every `PrepareOk`, to take no part in a
     /// view change for `lease_duration`, and the primary counts on that
     /// only until the time it sent the heartbeat round the backup answered,

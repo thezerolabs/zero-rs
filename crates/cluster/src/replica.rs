@@ -1362,6 +1362,10 @@ impl Replica {
             }
             None => {
                 r.anchored = false;
+                // Keep `r.sb.recovering` false on a damaged-log reboot so
+                // `write_superblock` sees `state != self.sb` and persists
+                // `recovering: true` even when `area` is clean and `base == 0`.
+                r.sb_durable.recovering = true;
                 if r.member_role == MemberRole::Member && r.members.len() == 1 {
                     // A single member anchors ONLY from a trusted whole copy
                     // listing it alone; without one it stays idle, writing and
@@ -2196,10 +2200,14 @@ impl Replica {
             }
             if from_crossing {
                 self.exit_crossing(now, out);
-            } else if self
-                .log
-                .starting(record.q)
-                .is_some_and(|e| !e.intact && e.hash == Some(record.hash))
+            } else if !self
+                .crossing
+                .as_ref()
+                .is_some_and(|c| c.record.epoch > record.epoch)
+                && self
+                    .log
+                    .starting(record.q)
+                    .is_some_and(|e| !e.intact && e.hash == Some(record.hash))
             {
                 self.begin_crossing(now, from, stint, record, record_bytes, false, out);
             }
@@ -2687,20 +2695,24 @@ impl Replica {
                 self.retire_to(rec, raw, out);
                 return;
             }
-            let base_ok = (base < rec.q && self.log.hash_at(base) == Some(base_hash))
-                || (base == rec.q
-                    && base_hash == rec.hash
-                    && self
-                        .log
-                        .starting(rec.q)
-                        .is_some_and(|e| e.marked && e.hash == Some(rec.hash)));
+            let no_faulty_below = self.log.faulty().iter().next().is_none_or(|&f| f > base);
+            let base_ok = no_faulty_below
+                && ((base < rec.q && self.log.hash_at(base) == Some(base_hash))
+                    || (base == rec.q
+                        && base_hash == rec.hash
+                        && self
+                            .log
+                            .starting(rec.q)
+                            .is_some_and(|e| e.marked && e.hash == Some(rec.hash))));
             if base_ok {
-                c.anchor_pos = base;
-                c.anchor_hash = base_hash;
-                c.shown = base;
-                c.shown_hash = base_hash;
-                c.headers.clear();
-                c.asked = Some((base, now));
+                if let Some(c) = self.crossing.as_mut() {
+                    c.anchor_pos = base;
+                    c.anchor_hash = base_hash;
+                    c.shown = base;
+                    c.shown_hash = base_hash;
+                    c.headers.clear();
+                    c.asked = Some((base, now));
+                }
                 self.send(src, Body::HeadersRequest { after: base }, out);
                 return;
             }
@@ -3099,8 +3111,11 @@ impl Replica {
         let base_at = self.log.base();
         let (state, commit_at, commit_hash, base_hash) = match self.log.base_hash() {
             Some(bh) => {
-                let ca = self.commit.max(base_at);
-                let ch = self.log.hash_at(ca).unwrap_or(bh);
+                let cand = self.commit.max(base_at);
+                let (ca, ch) = match self.log.hash_at(cand) {
+                    Some(h) => (cand, h),
+                    None => (base_at, bh),
+                };
                 (
                     SuperblockState {
                         cluster_id: self.cfg.cluster_id,
