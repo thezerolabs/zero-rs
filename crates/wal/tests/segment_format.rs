@@ -3,11 +3,14 @@
 
 use zr_core::{Lsn, Records};
 
-use zero_rs_wal::batch::decode_batch_header;
+use zero_rs_wal::batch::{
+    BatchMark, batch_header_hash_for, decode_batch_header, encode_incarnation_batch,
+};
 use zero_rs_wal::segments::{
     HeaderCopy, Item, ItemKind, Layout, MAX_UNIT, MIN_SEGMENT_UNITS, MIN_UNIT, Mark,
-    ReplicaSegment, Scanned, Step, check_replica_frame, class_log, encode_replica_frame,
-    frame_fits, replica_frame_batch, scan_segment,
+    ReplicaSegment, Scanned, Step, check_replica_frame, check_replica_frame_with_mark, class_log,
+    encode_replica_frame, encode_replica_frame_with_mark, frame_fits, replica_frame_batch,
+    scan_segment,
 };
 use zero_rs_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -94,7 +97,7 @@ fn two_frames() -> (Vec<u8>, BatchHeader, BatchHeader) {
     alone.copies.push(HeaderCopy {
         unit: 2,
         header: a,
-        marked: false,
+        mark: BatchMark::Plain,
     });
     alone.encode(layout(), &mut bytes);
     mark(1, a.hash(), 4, 7).encode(layout(), &mut bytes);
@@ -103,7 +106,7 @@ fn two_frames() -> (Vec<u8>, BatchHeader, BatchHeader) {
     alone.copies.push(HeaderCopy {
         unit: 5,
         header: b,
-        marked: false,
+        mark: BatchMark::Plain,
     });
     alone.encode(layout(), &mut bytes);
     bytes.resize(SEGMENT_UNITS as usize * UNIT, 0);
@@ -253,12 +256,12 @@ fn a_mark_reads_back_with_its_copies() {
         HeaderCopy {
             unit: 2,
             header: a,
-            marked: false,
+            mark: BatchMark::Plain,
         },
         HeaderCopy {
             unit: 4,
             header: b,
-            marked: false,
+            mark: BatchMark::Plain,
         },
     ];
     let mut unit = Vec::new();
@@ -287,7 +290,7 @@ fn a_mark_is_a_mark_only_where_it_was_written_and_only_whole() {
     written.copies.push(HeaderCopy {
         unit: 2,
         header: a,
-        marked: false,
+        mark: BatchMark::Plain,
     });
     let mut unit = Vec::new();
     written.encode(layout(), &mut unit);
@@ -363,7 +366,7 @@ fn a_mark_that_seals_and_says_what_no_mark_says_is_refused() {
     let copy = |unit: u32, header: BatchHeader| HeaderCopy {
         unit,
         header,
-        marked: false,
+        mark: BatchMark::Plain,
     };
     let with = |copies: Vec<HeaderCopy>| Mark {
         copies,
@@ -597,4 +600,106 @@ fn files_no_crash_leaves_are_not_guessed_at() {
     third.seq = 3;
     assert!(class_log(layout(), SEGMENT_UNITS, &[first.clone(), third]).is_err());
     assert!(class_log(layout(), SEGMENT_UNITS - 1, &[first]).is_err());
+}
+
+#[test]
+fn incarnation_frame_and_mark_copy_survive_scan_and_class_log() {
+    let raw1 = batch(1, 0, 24);
+    let mut bytes = Vec::new();
+    ReplicaSegment {
+        cluster_id: 7,
+        partition: 0,
+        seq: 1,
+        first: Lsn(1),
+        prev_chain_hash: 0,
+    }
+    .encode(layout(), &mut bytes);
+
+    // Head mark for frame 1 (Plain) and frame 2 (Incarnation).
+    let mut f1 = Vec::new();
+    let (h1, m1) = encode_replica_frame_with_mark(&mut f1, layout(), &raw1).unwrap();
+    assert_eq!(m1, BatchMark::Plain);
+    let hash1 = batch_header_hash_for(&h1, m1);
+
+    let mut raw2 = Vec::new();
+    let inc_record = [0xABu8; 40];
+    let hash2 = encode_incarnation_batch(&mut raw2, Lsn(2), 2, hash1, &inc_record);
+    let mut f2 = Vec::new();
+    let (h2, m2) = encode_replica_frame_with_mark(&mut f2, layout(), &raw2).unwrap();
+    assert_eq!(m2, BatchMark::Incarnation);
+    assert_eq!(batch_header_hash_for(&h2, m2), hash2);
+    assert_eq!(check_replica_frame_with_mark(&f2, layout()), Some((h2, m2)));
+    assert_eq!(
+        replica_frame_batch(&f2, layout()).as_deref(),
+        Some(raw2.as_slice())
+    );
+
+    let raw3 = batch(3, hash2, 16);
+    let mut f3 = Vec::new();
+    let (h3, m3) = encode_replica_frame_with_mark(&mut f3, layout(), &raw3).unwrap();
+    assert_eq!(m3, BatchMark::Plain);
+    let hash3 = batch_header_hash_for(&h3, m3);
+
+    // Layout: unit 0 seg header, unit 1 mark(0), unit 2 f1, unit 3 f2 (Inc), unit 4 f3, unit 5 mark(3).
+    Mark {
+        through: 0,
+        hash: 0,
+        open: false,
+        seq: 1,
+        at: UNIT as u64,
+        end: (5 * UNIT) as u64,
+        copies: Vec::new(),
+    }
+    .encode(layout(), &mut bytes);
+    bytes.extend_from_slice(&f1);
+    bytes.extend_from_slice(&f2);
+    bytes.extend_from_slice(&f3);
+    Mark {
+        through: 3,
+        hash: hash3,
+        open: false,
+        seq: 1,
+        at: (5 * UNIT) as u64,
+        end: (6 * UNIT) as u64,
+        copies: vec![
+            HeaderCopy {
+                unit: 2,
+                header: h1,
+                mark: m1,
+            },
+            HeaderCopy {
+                unit: 3,
+                header: h2,
+                mark: m2,
+            },
+            HeaderCopy {
+                unit: 4,
+                header: h3,
+                mark: m3,
+            },
+        ],
+    }
+    .encode(layout(), &mut bytes);
+    bytes.resize(SEGMENT_UNITS as usize * UNIT, 0);
+
+    let scanned = scan(&bytes, 0);
+    let classed = class_log(layout(), SEGMENT_UNITS, &[scanned]).unwrap();
+    assert_eq!(classed.batches.len(), 3);
+    assert_eq!(classed.batches[0].mark, BatchMark::Plain);
+    assert_eq!(classed.batches[1].mark, BatchMark::Incarnation);
+    assert!(classed.batches[1].intact);
+    assert_eq!(classed.batches[2].mark, BatchMark::Plain);
+    assert_eq!(classed.hash, Some(hash3));
+
+    // Damage the incarnation frame's unit completely: the trailing mark's HeaderCopy
+    // restores `mark == BatchMark::Incarnation` and `intact == false` with hash preserved.
+    let mut damaged = bytes;
+    damaged[3 * UNIT..4 * UNIT].fill(0xEE);
+    let scanned_dmg = scan(&damaged, 0);
+    let classed_dmg = class_log(layout(), SEGMENT_UNITS, &[scanned_dmg]).unwrap();
+    assert_eq!(classed_dmg.batches.len(), 3);
+    assert_eq!(classed_dmg.batches[1].header, Some(h2));
+    assert_eq!(classed_dmg.batches[1].mark, BatchMark::Incarnation);
+    assert!(!classed_dmg.batches[1].intact);
+    assert_eq!(classed_dmg.hash, Some(hash3));
 }

@@ -15,7 +15,8 @@
 //! - subscriptions catching up are ended as lagged, and every unsubscribe
 //!   that waited on them is answered.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
@@ -318,35 +319,225 @@ pub(crate) struct GroupPinCap {
 }
 
 impl GroupPinCap {
-    /// Counts replica batch files holding records at or after `from`.
+    /// Counts replica batches holding records at or after `from`, supporting
+    /// both per-batch `.frame` directories and segmented `.rseg` + `park/`
+    /// directories.
     fn held_batches(&self, from: Lsn) -> Option<u64> {
         let names = self.log_dir.list().ok()?;
-        let mut after: u64 = 0;
-        let mut straddle: Option<u64> = None;
+        let mut segs: Vec<(u64, &str)> = Vec::new();
+        let mut frames: Vec<u64> = Vec::new();
         for name in &names {
-            let Some(first) = parse_batch_frame(name) else {
-                continue;
-            };
-            if first >= from.0 {
-                after = after.saturating_add(1);
-            } else {
-                straddle = Some(straddle.map_or(first, |prev| prev.max(first)));
+            if let Some(seq) = zr_store::segments::segment_of(name) {
+                segs.push((seq, name.as_str()));
+            } else if let Some(first) = parse_batch_frame(name) {
+                frames.push(first);
             }
         }
-        if let Some(first) = straddle {
-            let fname = format!("{first:020}.frame");
-            if let Ok(file) = self.log_dir.open(&fname) {
-                let mut head = [0u8; zr_wal::batch::BATCH_HEADER];
-                if read_exact_at(&*file, zr_store::batches::BATCH_AT, &mut head)
-                    && let Ok((header, _)) = zr_wal::batch::decode_replica_batch_header(&head)
-                    && header.last() >= from
-                {
-                    after = after.saturating_add(1);
+        let park_dir = match self.log_dir.open_subdir(zr_store::segments::PARK_DIR) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+            Err(_) => return None,
+        };
+        if segs.is_empty() && park_dir.is_none() {
+            return Some(count_frame_dir(&*self.log_dir, &frames, from));
+        }
+
+        let mut batches: BTreeMap<u64, u64> = BTreeMap::new();
+        if !segs.is_empty() {
+            segs.sort_unstable_by_key(|&(seq, _)| seq);
+            if let Some((layout, seg_units, seg_bytes)) =
+                discover_segment_layout(&*self.log_dir, &segs)?
+            {
+                let mut scans = Vec::with_capacity(segs.len());
+                for &(seq, name) in &segs {
+                    let file = match self.log_dir.open(name) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(_) => return None,
+                    };
+                    let len = match file.len() {
+                        Ok(n) => n.min(seg_bytes),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(_) => return None,
+                    };
+                    let scan = zr_wal::segments::scan_segment(
+                        layout,
+                        seg_units,
+                        seq,
+                        len,
+                        u64::MAX,
+                        |at, dst| {
+                            if !read_exact_at(&*file, at, dst) {
+                                return Err(());
+                            }
+                            Ok(())
+                        },
+                    )
+                    .ok()?;
+                    scans.push(scan);
+                }
+                let empty = scans.iter().take_while(|s| s.units == 0).count();
+                scans.drain(..empty);
+                if !scans.is_empty() {
+                    if let Ok(classed) = zr_wal::segments::class_log_with(
+                        layout,
+                        seg_units,
+                        &scans,
+                        &zr_wal::segments::Anchor::default(),
+                    ) {
+                        for kept in classed.batches {
+                            let last = kept.header.map_or(u64::MAX, |h| h.last().0);
+                            batches.insert(kept.first, last);
+                        }
+                    } else {
+                        for scan in &scans {
+                            for item in &scan.items {
+                                match &item.kind {
+                                    zr_wal::segments::ItemKind::Frame { header, .. } => {
+                                        batches.insert(header.first.0, header.last().0);
+                                    }
+                                    zr_wal::segments::ItemKind::Mark(mark) => {
+                                        for copy in &mark.copies {
+                                            batches
+                                                .entry(copy.header.first.0)
+                                                .or_insert(copy.header.last().0);
+                                        }
+                                    }
+                                    zr_wal::segments::ItemKind::Zero
+                                    | zr_wal::segments::ItemKind::Other => {}
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        Some(after)
+
+        if let Some(park) = park_dir {
+            let park_names = match park.list() {
+                Ok(list) => list,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return None,
+            };
+            let park_frames: Vec<u64> = park_names
+                .iter()
+                .filter_map(|name| parse_batch_frame(name))
+                .collect();
+            merge_frame_dir(&*park, &park_frames, from, &mut batches);
+        }
+        if !frames.is_empty() {
+            merge_frame_dir(&*self.log_dir, &frames, from, &mut batches);
+        }
+        Some(
+            batches
+                .iter()
+                .filter(|&(&first, &last)| first >= from.0 || last >= from.0)
+                .count() as u64,
+        )
     }
+}
+
+/// Counts `.frame` batch files in `dir` holding records at or after `from`.
+fn count_frame_dir(dir: &dyn Dir, frames: &[u64], from: Lsn) -> u64 {
+    let mut after: u64 = 0;
+    let mut straddle: Option<u64> = None;
+    for &first in frames {
+        if first >= from.0 {
+            after = after.saturating_add(1);
+        } else {
+            straddle = Some(straddle.map_or(first, |prev| prev.max(first)));
+        }
+    }
+    if let Some(first) = straddle
+        && frame_last_lsn(dir, first).is_some_and(|last| last >= from.0)
+    {
+        after = after.saturating_add(1);
+    }
+    after
+}
+
+/// Merges `.frame` batch files from `dir` into `batches` (`first -> last`),
+/// skipping frames whose exact span is already known from segments.
+fn merge_frame_dir(dir: &dyn Dir, frames: &[u64], from: Lsn, batches: &mut BTreeMap<u64, u64>) {
+    let mut straddle: Option<u64> = None;
+    for &first in frames {
+        if first >= from.0 {
+            batches.entry(first).or_insert(first);
+        } else if !batches.get(&first).is_some_and(|&last| last != u64::MAX) {
+            straddle = Some(straddle.map_or(first, |prev| prev.max(first)));
+        }
+    }
+    if let Some(first) = straddle
+        && let Some(last) = frame_last_lsn(dir, first)
+    {
+        batches.insert(first, last);
+    }
+}
+
+/// Reads the header of `<first:020>.frame` in `dir` and returns its last LSN.
+fn frame_last_lsn(dir: &dyn Dir, first: u64) -> Option<u64> {
+    let fname = format!("{first:020}.frame");
+    let file = dir.open(&fname).ok()?;
+    let mut head = [0u8; zr_wal::batch::BATCH_HEADER];
+    if !read_exact_at(&*file, zr_store::batches::BATCH_AT, &mut head) {
+        return None;
+    }
+    let (header, _) = zr_wal::batch::decode_replica_batch_header_mark(&head).ok()?;
+    Some(header.last().0)
+}
+
+/// Discovers `(layout, segment_units, segment_bytes)` read-only from the first
+/// headed `.rseg` file in `segs`. Returns `Some(None)` if all files are blank
+/// or removed, and `None` on transient I/O errors.
+fn discover_segment_layout(
+    dir: &dyn Dir,
+    segs: &[(u64, &str)],
+) -> Option<Option<(zr_wal::segments::Layout, u32, u64)>> {
+    const SEG_HEADER_BYTES: usize = 64;
+    for &(seq, name) in segs {
+        let file = match dir.open(name) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let len = match file.len() {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if len < SEG_HEADER_BYTES as u64 {
+            continue;
+        }
+        let mut head = [0u8; SEG_HEADER_BYTES];
+        if !read_exact_at(&*file, 0, &mut head) || head.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let Some((hdr, unit, secret)) = zr_wal::segments::ReplicaSegment::inspect(&head) else {
+            continue;
+        };
+        if hdr.seq != seq || len < u64::from(unit) || !hdr.size.is_multiple_of(u64::from(unit)) {
+            continue;
+        }
+        let Some(layout) = zr_wal::segments::Layout::new(unit, secret) else {
+            continue;
+        };
+        let Ok(seg_units) = u32::try_from(hdr.size / u64::from(unit)) else {
+            continue;
+        };
+        if seg_units < zr_wal::segments::MIN_SEGMENT_UNITS {
+            continue;
+        }
+        let mut first_unit = vec![0u8; unit as usize];
+        if !read_exact_at(&*file, 0, &mut first_unit) {
+            continue;
+        }
+        if zr_wal::segments::ReplicaSegment::decode(&first_unit, layout)
+            .is_some_and(|decoded| decoded.seq == seq)
+        {
+            return Some(Some((layout, seg_units, hdr.size)));
+        }
+    }
+    Some(None)
 }
 
 /// Runs `work`, and returns what a panic in it said.
@@ -2921,5 +3112,152 @@ mod tests {
         }
         inbox.close();
         assert!(waiter.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn group_pin_cap_counts_batch_store_straddling_and_incarnation_frames() {
+        use bytes::Bytes;
+        use zr_cluster::{DiskDone, DiskOp, encode_incarnation_entry_batch};
+        use zr_core::record::IncarnationBody;
+        use zr_core::{Records, Timestamp};
+        use zr_io::{SimClock, SimDisk};
+        use zr_store::batches::BatchStore;
+        use zr_wal::encode_batch;
+
+        let disk = SimDisk::new(71, SimClock::new(0));
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).expect("format");
+        let (mut store, _, _) = BatchStore::boot(disk.dir("log"), disk.dir("meta")).expect("boot");
+
+        let mut r1 = Records::new();
+        r1.push(b"a1");
+        r1.push(b"a2");
+        let mut f1 = Vec::new();
+        let h1 = encode_batch(&mut f1, Lsn(1), 1, 0, &r1);
+
+        let mut f2 = Vec::new();
+        let h2 = encode_incarnation_entry_batch(
+            &mut f2,
+            3,
+            2,
+            h1,
+            Timestamp(10),
+            IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn(2),
+                hash: h1,
+                decided_at: 100,
+            },
+        )
+        .expect("encode incarnation");
+
+        let mut r3 = Records::new();
+        r3.push(b"b4");
+        r3.push(b"b5");
+        let mut f3 = Vec::new();
+        let _h3 = encode_batch(&mut f3, Lsn(4), 2, h2, &r3);
+
+        for (first, frame) in [(1, f1), (3, f2), (4, f3)] {
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first,
+                    frame: Bytes::from(frame),
+                }),
+                DiskDone::Done
+            );
+        }
+
+        let cap = GroupPinCap {
+            limit: 10,
+            log_dir: disk.dir("log"),
+        };
+        assert_eq!(cap.held_batches(Lsn(1)), Some(3));
+        assert_eq!(cap.held_batches(Lsn(2)), Some(3)); // straddles batch 1..=2
+        assert_eq!(cap.held_batches(Lsn(3)), Some(2)); // starts at incarnation batch 3
+        assert_eq!(cap.held_batches(Lsn(4)), Some(1)); // past incarnation batch 3
+        assert_eq!(cap.held_batches(Lsn(5)), Some(1)); // straddles batch 4..=5
+        assert_eq!(cap.held_batches(Lsn(6)), Some(0));
+    }
+
+    #[test]
+    fn group_pin_cap_counts_segment_store_across_segments_and_park() {
+        use bytes::Bytes;
+        use zr_cluster::{DiskDone, DiskOp};
+        use zr_core::Records;
+        use zr_io::{SimClock, SimDisk};
+        use zr_store::batches::BatchStore;
+        use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
+        use zr_wal::{LogSecret, encode_batch};
+
+        let disk = SimDisk::new(72, SimClock::new(0));
+        let shape = Shape::new(4096, 16, LogSecret::new(0x5ec2_e700_0000_0048), 9).expect("shape");
+        SegmentStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).expect("format");
+        let (mut store, _, _) =
+            SegmentStore::boot(disk.dir("log"), disk.dir("meta"), shape).expect("boot");
+
+        let mut parent = 0u64;
+        let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+        // 9 two-record batches (LSNs 1..=18) force rotation across at least 2 segments.
+        for i in 0u64..9 {
+            let first = 1 + i * 2;
+            let mut recs = Records::new();
+            recs.push(b"rec-a");
+            recs.push(b"rec-b");
+            let mut frame = Vec::new();
+            parent = encode_batch(&mut frame, Lsn(first), 1, parent, &recs);
+            assert_eq!(
+                store.run(DiskOp::Append {
+                    first,
+                    frame: Bytes::from(frame.clone()),
+                }),
+                DiskDone::Done
+            );
+            frames.push((first, frame));
+        }
+
+        let seg_count = disk
+            .dir("log")
+            .list()
+            .expect("list log")
+            .iter()
+            .filter(|name| zr_store::segments::segment_of(name).is_some())
+            .count();
+        assert!(
+            seg_count >= 2,
+            "expected multi-segment rotation, got {seg_count}"
+        );
+
+        // Write a duplicate of batch 17..=18 AND a park-only tail batch 19..=20
+        // into `park/` so we verify both deduplication and park-only straddling.
+        let mut tail_recs = Records::new();
+        tail_recs.push(b"park-a");
+        tail_recs.push(b"park-b");
+        let mut tail_frame = Vec::new();
+        let _ = encode_batch(&mut tail_frame, Lsn(19), 1, parent, &tail_recs);
+        let park_dir = disk.dir("log").subdir(PARK_DIR).expect("park subdir");
+        let park_meta = disk.dir("park-meta");
+        BatchStore::format(&*park_dir, park_meta.clone(), 9, 0).expect("format park");
+        let (mut park_store, _, _) = BatchStore::boot(park_dir, park_meta).expect("boot park");
+        for (first, frame) in [(17u64, frames[8].1.clone()), (19u64, tail_frame)] {
+            assert_eq!(
+                park_store.run(DiskOp::Append {
+                    first,
+                    frame: Bytes::from(frame),
+                }),
+                DiskDone::Done
+            );
+        }
+
+        let cap = GroupPinCap {
+            limit: 4,
+            log_dir: disk.dir("log"),
+        };
+        assert_eq!(cap.held_batches(Lsn(1)), Some(10)); // 9 in segments + 1 unique in park
+        assert_eq!(cap.held_batches(Lsn(2)), Some(10)); // straddles batch 1..=2
+        assert_eq!(cap.held_batches(Lsn(3)), Some(9)); // batch 1..=2 below from
+        assert_eq!(cap.held_batches(Lsn(16)), Some(3)); // straddles 15..=16, plus 17..=18, 19..=20
+        assert_eq!(cap.held_batches(Lsn(17)), Some(2)); // 17..=18 (deduped) + 19..=20
+        assert_eq!(cap.held_batches(Lsn(19)), Some(1)); // park-only 19..=20
+        assert_eq!(cap.held_batches(Lsn(20)), Some(1)); // straddles park-only 19..=20
+        assert_eq!(cap.held_batches(Lsn(21)), Some(0));
     }
 }

@@ -8,16 +8,17 @@
 //! here, over the one directory they are given; the superblock and the
 //! snapshots stay the store's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_cluster::{DiskDone, Found};
+use zr_cluster::{DiskDone, Found, FoundIncarnation, parse_incarnation_batch_body};
+use zr_core::record::IncarnationBody;
 use zr_io::{Dir, File};
 use zr_wal::batch::{
-    BATCH_HEADER, BatchHeader, batch_header_hash, check_replica_batch, decode_replica_batch_header,
-    encode_marked_batch_header,
+    BATCH_HEADER, BatchHeader, BatchMark, batch_header_hash_for, check_replica_batch_mark,
+    decode_replica_batch_header_mark, encode_batch_header_with_mark,
 };
 
 use crate::util::{no_room, remove_if_present};
@@ -36,9 +37,8 @@ const SPARE_CHUNK: usize = 64 * 1024;
 pub(crate) enum Record {
     /// Zeros: no header copy was written or it was lost.
     Zero,
-    /// The header of the batch the file is for, and whether it carries the
-    /// group-entry batch mark (bit 0).
-    Whole(BatchHeader, bool),
+    /// The header of the batch the file is for, and its [`BatchMark`].
+    Whole(BatchHeader, BatchMark),
     /// Something else: written and damaged since.
     Damaged,
 }
@@ -52,10 +52,10 @@ pub(crate) fn record_of(bytes: &[u8], first: u64) -> Record {
     }
     if sector.len() == SECTOR
         && sector[BATCH_HEADER..].iter().all(|b| *b == 0)
-        && let Ok((h, marked)) = decode_replica_batch_header(&sector[..BATCH_HEADER])
+        && let Ok((h, mark)) = decode_replica_batch_header_mark(&sector[..BATCH_HEADER])
         && h.first.0 == first
     {
-        return Record::Whole(h, marked);
+        return Record::Whole(h, mark);
     }
     Record::Damaged
 }
@@ -68,37 +68,36 @@ pub(crate) fn record_for(frame: &[u8]) -> [u8; SECTOR] {
     sector
 }
 
-/// The sector that holds the encoded `header` (and group mark when `marked`),
-/// followed by zeros.
-pub(crate) fn sector_of(header: &BatchHeader, marked: bool) -> [u8; SECTOR] {
+/// The sector that holds the encoded `header` and `mark`, followed by zeros.
+pub(crate) fn sector_of(header: &BatchHeader, mark: BatchMark) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
-    sector[..BATCH_HEADER].copy_from_slice(&encode_marked_batch_header(header, marked));
+    sector[..BATCH_HEADER].copy_from_slice(&encode_batch_header_with_mark(header, mark));
     sector
 }
 
 /// Classifies the non-empty bytes of a `.frame` file for `first` into
-/// `(header, intact, marked)` under the agreement rule. A first sector equal to
+/// `(header, intact, mark)` under the agreement rule. A first sector equal to
 /// [`SPARE_MARK`] always reads as faulty with an unknown header.
-pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, bool, bool) {
+pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, bool, BatchMark) {
     if bytes.get(..SECTOR) == Some(&SPARE_MARK[..]) {
-        return (None, false, false);
+        return (None, false, BatchMark::Plain);
     }
     let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
     let record = record_of(bytes, first);
-    match check_replica_batch(frame) {
-        Ok((h, marked)) if h.first.0 == first => match record {
-            Record::Whole(r, rm) if r != h || rm != marked => (Some(r), false, rm),
-            _ => (Some(h), true, marked),
+    match check_replica_batch_mark(frame) {
+        Ok((h, mark)) if h.first.0 == first => match record {
+            Record::Whole(r, rm) if r != h || rm != mark => (Some(r), false, rm),
+            _ => (Some(h), true, mark),
         },
         _ => {
-            let (header, marked) = match record {
+            let (header, mark) = match record {
                 Record::Whole(h, rm) => (Some(h), rm),
-                Record::Zero | Record::Damaged => decode_replica_batch_header(frame)
+                Record::Zero | Record::Damaged => decode_replica_batch_header_mark(frame)
                     .ok()
                     .filter(|(h, _)| h.first.0 == first)
-                    .map_or((None, false), |(h, m)| (Some(h), m)),
+                    .map_or((None, BatchMark::Plain), |(h, m)| (Some(h), m)),
             };
-            (header, false, marked)
+            (header, false, mark)
         }
     }
 }
@@ -126,12 +125,12 @@ pub(crate) fn write_part(
 pub(crate) fn copy_frame(
     file: &mut dyn File,
     header: Option<&BatchHeader>,
-    marked: bool,
+    mark: BatchMark,
     bytes: &[u8],
 ) -> io::Result<u64> {
     let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
     let len = (SECTOR + frame.len()) as u64;
-    let sector0 = header.map_or(SPARE_MARK, |h| sector_of(h, marked));
+    let sector0 = header.map_or(SPARE_MARK, |h| sector_of(h, mark));
     file.set_len(len)?;
     file.write_at(0, &sector0)?;
     if !frame.is_empty() {
@@ -149,12 +148,12 @@ pub(crate) fn copy_into_part(
     dir: &dyn Dir,
     first: u64,
     header: Option<&BatchHeader>,
-    marked: bool,
+    mark: BatchMark,
     bytes: &[u8],
 ) -> io::Result<u64> {
     let part_name = part_file(first);
     let mut part = dir.create(&part_name)?;
-    match copy_frame(&mut *part, header, marked, bytes) {
+    match copy_frame(&mut *part, header, mark, bytes) {
         Ok(len) => {
             drop(part);
             Ok(len)
@@ -169,9 +168,9 @@ pub(crate) fn copy_into_part(
 
 /// The chain hash of the batch in `frame`, if it has a header.
 fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
-    decode_replica_batch_header(frame)
+    decode_replica_batch_header_mark(frame)
         .ok()
-        .map(|(h, marked)| (h.first.0, batch_header_hash(&h, marked)))
+        .map(|(h, mark)| (h.first.0, batch_header_hash_for(&h, mark)))
 }
 
 /// Writes a copy of `bytes` into the spare file and returns `(previous_len,
@@ -179,7 +178,7 @@ fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
 fn copy_into_spare(
     log: &dyn Dir,
     header: Option<&BatchHeader>,
-    marked: bool,
+    mark: BatchMark,
     bytes: &[u8],
 ) -> io::Result<(u64, u64)> {
     let existed = log.exists(SPARE)?;
@@ -189,7 +188,7 @@ fn copy_into_spare(
         log.create(SPARE)?
     };
     let had = spare.len()?;
-    match copy_frame(&mut *spare, header, marked, bytes) {
+    match copy_frame(&mut *spare, header, mark, bytes) {
         Ok(len) => Ok((had, len)),
         Err(e) => {
             drop(spare);
@@ -324,7 +323,7 @@ impl BatchFiles {
         listed: Vec<String>,
         base: u64,
         stats: &mut BootStats,
-    ) -> io::Result<(Vec<Found>, Vec<Held>)> {
+    ) -> io::Result<(Vec<Found>, Vec<Held>, Vec<FoundIncarnation>)> {
         let log = &*self.dir;
         let mut parts: Vec<(u64, String)> = Vec::new();
         let mut names: Vec<(u64, String)> = Vec::new();
@@ -370,6 +369,8 @@ impl BatchFiles {
             stats.marks_unread += 1;
         }
         let mut entries = Vec::with_capacity(non_empty.len());
+        let mut marks = Vec::with_capacity(non_empty.len());
+        let mut inc_bodies: BTreeMap<u64, Option<IncarnationBody>> = BTreeMap::new();
         let mut present = BTreeSet::new();
         let mut longest = 0u64;
         let mut last_bytes: Option<Vec<u8>> = None;
@@ -384,14 +385,23 @@ impl BatchFiles {
                 continue;
             }
             longest = longest.max(bytes.len() as u64);
-            let (header, intact, marked) = classify_frame(first, &bytes);
+            let (header, intact, mark) = classify_frame(first, &bytes);
+            if mark.is_incarnation() {
+                let body = intact
+                    .then(|| bytes.get(BATCH_AT as usize..))
+                    .flatten()
+                    .and_then(|frame| parse_incarnation_batch_body(frame).ok())
+                    .map(|(_, _, body)| body);
+                inc_bodies.insert(first, body);
+            }
             present.insert(first);
             entries.push(Found {
                 first,
                 header,
                 intact,
-                marked,
+                marked: mark.is_group(),
             });
+            marks.push(mark);
             if i + 1 == total {
                 last_bytes = Some(bytes);
             }
@@ -407,23 +417,28 @@ impl BatchFiles {
         // fresh parts so a failed directory sync cannot swap another batch
         // into place through the spare.
         let last_first = entries.last().map(|e| e.first);
-        for entry in &mut entries {
+        for (entry, entry_mark) in entries.iter_mut().zip(marks.iter_mut()) {
             if Some(entry.first) == last_first || !remaining.contains(&entry.first) {
                 continue;
             }
             let name = batch_file(entry.first);
             let bytes = read_all(&*log.open(&name)?)?;
-            let (header, intact, marked) = classify_frame(entry.first, &bytes);
+            let (header, intact, mark) = classify_frame(entry.first, &bytes);
             entry.header = header;
             entry.intact = intact;
-            entry.marked = marked;
-            match copy_into_part(
-                log,
-                entry.first,
-                entry.header.as_ref(),
-                entry.marked,
-                &bytes,
-            ) {
+            entry.marked = mark.is_group();
+            *entry_mark = mark;
+            if mark.is_incarnation() {
+                let body = intact
+                    .then(|| bytes.get(BATCH_AT as usize..))
+                    .flatten()
+                    .and_then(|frame| parse_incarnation_batch_body(frame).ok())
+                    .map(|(_, _, body)| body);
+                inc_bodies.insert(entry.first, body);
+            } else {
+                inc_bodies.remove(&entry.first);
+            }
+            match copy_into_part(log, entry.first, entry.header.as_ref(), *entry_mark, &bytes) {
                 Ok(copied_len) => {
                     log.rename(&part_file(entry.first), &name)?;
                     longest = longest.max(copied_len);
@@ -437,14 +452,14 @@ impl BatchFiles {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(last) = entries.last_mut() {
+        if let (Some(last), Some(&last_mark)) = (entries.last_mut(), marks.last()) {
             let name = batch_file(last.first);
             let last_marked = remaining.contains(&last.first);
             let bytes = match last_bytes {
                 Some(bytes) => bytes,
                 None => read_all(&*log.open(&name)?)?,
             };
-            match copy_into_spare(log, last.header.as_ref(), last.marked, &bytes) {
+            match copy_into_spare(log, last.header.as_ref(), last_mark, &bytes) {
                 Ok((had, copied_len)) => {
                     log.rename(SPARE, &name)?;
                     longest = longest.max(copied_len);
@@ -482,19 +497,68 @@ impl BatchFiles {
         self.mark = DoubtMark::finish_boot(log, mark_read, remaining)?;
         self.highest = entries.last().map(|e| e.first);
         let mut held = Vec::new();
-        for found in &entries {
+        let mut incarnations = Vec::new();
+        for (found, &mark) in entries.iter().zip(&marks) {
             if found.intact {
                 if let Some(h) = found.header {
                     held.push(Held::Durable {
                         first: found.first,
-                        hash: batch_header_hash(&h, found.marked),
+                        hash: batch_header_hash_for(&h, mark),
                     });
                 }
             } else {
                 stats.faulty += 1;
             }
+            if mark.is_incarnation() {
+                incarnations.push(FoundIncarnation {
+                    first: found.first,
+                    body: if found.intact {
+                        inc_bodies.get(&found.first).copied().flatten()
+                    } else {
+                        None
+                    },
+                });
+            }
         }
-        Ok((entries, held))
+        Ok((entries, held, incarnations))
+    }
+
+    /// Scans the directory read-only for every incarnation-marked `.frame`
+    /// starting above `base` and parses each intact incarnation entry body.
+    pub(crate) fn scan_incarnations(&self, base: u64) -> io::Result<Vec<FoundIncarnation>> {
+        let mut names: Vec<(u64, String)> = self
+            .dir
+            .list()?
+            .into_iter()
+            .filter_map(|name| {
+                batch_of(&name)
+                    .filter(|&first| first > base)
+                    .map(|f| (f, name))
+            })
+            .collect();
+        names.sort_unstable();
+        let mut out = Vec::new();
+        for (first, name) in names {
+            let file = match self.dir.open(&name) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let bytes = read_all(&*file)?;
+            if bytes.is_empty() {
+                continue;
+            }
+            let (_, intact, mark) = classify_frame(first, &bytes);
+            if mark.is_incarnation() {
+                let body = intact
+                    .then(|| bytes.get(BATCH_AT as usize..))
+                    .flatten()
+                    .and_then(|frame| parse_incarnation_batch_body(frame).ok())
+                    .map(|(_, _, body)| body);
+                out.push(FoundIncarnation { first, body });
+            }
+        }
+        Ok(out)
     }
 
     /// Starts an append of `frame` at `first`, in a new `.part` file.
@@ -645,7 +709,7 @@ impl BatchFiles {
     /// no file is named by `first` or the batch does not start there:
     /// nothing then shows what the batch there is.
     fn takes_the_place(&self, first: u64, frame: &[u8]) -> io::Result<bool> {
-        let (header, _) = decode_replica_batch_header(frame).map_err(refuse)?;
+        let (header, _) = decode_replica_batch_header_mark(frame).map_err(refuse)?;
         if header.first.0 != first {
             return Err(refuse(
                 "a batch that does not start where it is to be written",

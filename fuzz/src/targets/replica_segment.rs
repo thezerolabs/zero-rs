@@ -37,8 +37,8 @@ use std::convert::Infallible;
 use zr_base::chain::siphash24;
 use zr_core::{Lsn, Records};
 use zr_wal::segments::{
-    HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, Scanned, Step,
-    check_replica_frame, class_log, encode_replica_frame, replica_frame_batch, scan_segment,
+    BatchMark, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, Scanned,
+    Step, check_replica_frame, class_log, encode_replica_frame, replica_frame_batch, scan_segment,
 };
 use zr_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -324,7 +324,7 @@ fn any_mark(input: &mut Input<'_>, layout: Layout) -> (Mark, u64, u64, bool) {
         copies.push(HeaderCopy {
             unit: place,
             header,
-            marked: false,
+            mark: BatchMark::Plain,
         });
     }
     let mark = Mark {
@@ -567,7 +567,7 @@ fn build_file(
                 frames.push(HeaderCopy {
                     unit: at,
                     header,
-                    marked: false,
+                    mark: BatchMark::Plain,
                 });
                 bytes.extend_from_slice(&frame);
                 end.pos = header.last().0;

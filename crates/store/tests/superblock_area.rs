@@ -5,15 +5,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zero_rs_store::batches::{BatchReader, BatchStore, verify_batches};
-use zero_rs_store::segments::{SegmentStore, Shape};
+use zero_rs_store::block::{BlockConfig, BlockStore, SimBlockDevice};
+use zero_rs_store::segments::{SegmentStore, Shape, verify_segments};
 use zr_cluster::{
-    AddressUse, AreaMark, Body, ChangeKind, Config, DiskDone, DiskOp, EntryBody, GroupArea,
-    GroupRecord, HealingMark, MarkedHeader, Member, MemberAddress, MemberRole, Members, Message,
-    Output, Replica, decode_replica_batch_header, encode_group_entry_batch, header_hash,
+    AddressUse, AreaMark, Body, ChangeKind, Config, DiskDone, DiskOp, EntryBody, FoundIncarnation,
+    GroupArea, GroupRecord, HealingMark, MarkedHeader, Member, MemberAddress, MemberRole, Members,
+    Message, Output, Replica, decode_replica_batch_header, encode_group_entry_batch,
+    encode_incarnation_entry_batch, header_hash, parse_incarnation_batch_body,
     parse_marked_batch_body,
 };
+use zr_core::record::IncarnationBody;
 use zr_core::{LogReader, Lsn, Records, Timestamp};
 use zr_io::{SimClock, SimDisk};
+use zr_wal::batch::{BatchMark, batch_header_hash_for};
 use zr_wal::{
     LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, encode_batch,
 };
@@ -784,4 +788,265 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
     assert_eq!(area3.role, MemberRole::Retired);
     assert_eq!(area3.stint, 10);
     assert_eq!(area3.record.epoch, 3);
+}
+
+/// Real `BatchStore`, `SegmentStore` (standalone and grouped), and `BlockStore`
+/// round-trip for incarnation-marked batches: persist plain + incarnation + plain
+/// chained onto the bit-30 incarnation hash, read through `LogReader` and `anchor`,
+/// verify `boot_incarnations()` / `scan_incarnations()`, verify `Replica::new_with_incarnations`,
+/// verify mark `HeaderCopy` recovery on damaged segment header, and verify truncation.
+#[test]
+fn incarnation_entry_batch_round_trips_batch_segment_and_block_stores() {
+    let m0 = addressed(&[(10, 0), (20, 0), (30, 0)]);
+    let mut r1 = Records::new();
+    r1.push(b"inc-plain-one");
+    let mut f1 = Vec::new();
+    let h1 = encode_batch(&mut f1, Lsn(1), 1, 0, &r1);
+
+    let inc_body = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1,
+        decided_at: 900_000,
+    };
+    let mut f2 = Vec::new();
+    let h2 = encode_incarnation_entry_batch(&mut f2, 2, 2, h1, Timestamp(42), inc_body)
+        .expect("encode incarnation batch");
+
+    let mut r3 = Records::new();
+    r3.push(b"inc-plain-three");
+    let mut f3 = Vec::new();
+    let h3 = encode_batch(&mut f3, Lsn(3), 2, h2, &r3);
+
+    let sb3 = SuperblockState {
+        incarnation: 1,
+        incarnation_at: 900_000,
+        ..state(2, 3, h3, 0, 0)
+    };
+
+    // 1. BatchStore round-trip, reader + anchor, verify_batches, Replica boot, and truncate.
+    let bdisk = SimDisk::new(601, SimClock::new(0));
+    BatchStore::format(&*bdisk.dir(LOG), bdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut bstore, _, _) = BatchStore::boot(bdisk.dir(LOG), bdisk.dir(META)).expect("boot 0");
+    for (first, frame) in [(1, &f1), (2, &f2), (3, &f3)] {
+        assert_eq!(
+            bstore.run(DiskOp::Append {
+                first,
+                frame: Bytes::from(frame.clone()),
+            }),
+            DiskDone::Done
+        );
+    }
+    assert_eq!(bstore.run(DiskOp::Superblock(sb3)), DiskDone::Done);
+    let mut reader = BatchReader::new(bdisk.dir(LOG));
+    let mut seen = Vec::new();
+    let next = reader
+        .read(Lsn(1), 10, &mut |lsn, bytes| {
+            seen.push((lsn, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("batch read");
+    assert_eq!(next, Lsn(4));
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].1, b"inc-plain-one");
+    assert_eq!(seen[2].1, b"inc-plain-three");
+    let anchor2 = reader.anchor(Lsn(2)).expect("anchor 2").expect("some");
+    assert_eq!(anchor2.chain_hash, h2);
+    drop(reader);
+    drop(bstore);
+
+    let (mut bstore2, bboot, _) =
+        BatchStore::boot(bdisk.dir(LOG), bdisk.dir(META)).expect("boot 1");
+    assert_eq!(bboot.batches.len(), 3);
+    assert!(!bboot.batches[0].marked && bboot.batches[0].intact);
+    assert!(!bboot.batches[1].marked && bboot.batches[1].intact);
+    assert_eq!(
+        batch_header_hash_for(
+            &bboot.batches[1].header.expect("hdr 2"),
+            BatchMark::Incarnation
+        ),
+        h2
+    );
+    let expected_incs = vec![FoundIncarnation {
+        first: 2,
+        body: Some(inc_body),
+    }];
+    assert_eq!(bstore2.boot_incarnations(), expected_incs.as_slice());
+    assert_eq!(
+        bstore2.scan_incarnations().expect("scan_incarnations"),
+        expected_incs
+    );
+    match bstore2.run(DiskOp::Read { first: 2 }) {
+        DiskDone::Read(Some(raw)) => {
+            let (_, ts, parsed) = parse_incarnation_batch_body(&raw).expect("parse inc");
+            assert_eq!(ts, Timestamp(42));
+            assert_eq!(parsed, inc_body);
+        }
+        other => panic!("unexpected read: {other:?}"),
+    }
+    let vrep = verify_batches(&*bdisk.dir(LOG), Some(&sb3)).expect("verify_batches");
+    assert!(vrep.findings.is_empty(), "findings: {:?}", vrep.findings);
+    let mut cfg = Config::new(CLUSTER, PARTITION, 10, 3, 601);
+    cfg.members = Some(m0.as_slice().to_vec());
+    let mut out = Vec::new();
+    let rep = Replica::new_with_incarnations(
+        cfg.clone(),
+        bboot,
+        bstore2.boot_incarnations(),
+        0,
+        &mut out,
+    )
+    .expect("replica boots with incarnation");
+    assert_eq!(rep.incarnation(), 1);
+    assert_eq!(rep.incarnation_at_ms(), 900_000);
+    assert_eq!(rep.hash_at(Lsn(2)), Some(h2));
+    assert_eq!(rep.hash_at(Lsn(3)), Some(h3));
+
+    // Truncating past LSN 1 removes the incarnation entry cleanly.
+    let sb1 = state(2, 1, h1, 0, 0);
+    assert_eq!(bstore2.run(DiskOp::Truncate { after: 1 }), DiskDone::Done);
+    assert_eq!(bstore2.run(DiskOp::Superblock(sb1)), DiskDone::Done);
+    drop(bstore2);
+    let (bstore3, bboot3, _) = BatchStore::boot(bdisk.dir(LOG), bdisk.dir(META)).expect("boot 2");
+    assert_eq!(bboot3.batches.len(), 1);
+    assert!(bstore3.boot_incarnations().is_empty());
+
+    // 2. SegmentStore standalone round-trip, reader + anchor, verify_segments, and damaged copy.
+    let sdisk = SimDisk::new(602, SimClock::new(0));
+    SegmentStore::format(&*sdisk.dir(LOG), sdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut sstore, _, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot 0");
+    for (first, frame) in [(1, &f1), (2, &f2), (3, &f3)] {
+        assert_eq!(
+            sstore.run(DiskOp::Append {
+                first,
+                frame: Bytes::from(frame.clone()),
+            }),
+            DiskDone::Done
+        );
+    }
+    assert_eq!(sstore.run(DiskOp::Superblock(sb3)), DiskDone::Done);
+    let mut sreader = sstore.reader();
+    let mut sseen = Vec::new();
+    let snext = sreader
+        .read(Lsn(1), 10, &mut |lsn, bytes| {
+            sseen.push((lsn, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("seg read");
+    assert_eq!(snext, Lsn(4));
+    assert_eq!(sseen, seen);
+    assert_eq!(
+        sreader
+            .anchor(Lsn(2))
+            .expect("seg anchor 2")
+            .expect("some")
+            .chain_hash,
+        h2
+    );
+    drop(sreader);
+    drop(sstore);
+
+    let (mut sstore2, sboot, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot 1");
+    assert_eq!(sboot.batches.len(), 3);
+    assert!(!sboot.batches[1].marked && sboot.batches[1].intact);
+    assert_eq!(sstore2.boot_incarnations(), expected_incs.as_slice());
+    assert_eq!(
+        sstore2.scan_incarnations().expect("seg scan_incarnations"),
+        expected_incs
+    );
+    match sstore2.run(DiskOp::Read { first: 2 }) {
+        DiskDone::Read(Some(raw)) => assert_eq!(&raw[..], &f2[..]),
+        other => panic!("unexpected seg read: {other:?}"),
+    }
+    let svrep = verify_segments(&*sdisk.dir(LOG), Some(&sb3)).expect("verify_segments");
+    assert!(svrep.findings.is_empty(), "findings: {:?}", svrep.findings);
+    out.clear();
+    let srep = Replica::new_with_incarnations(cfg, sboot, sstore2.boot_incarnations(), 0, &mut out)
+        .expect("replica boots on segments with incarnation");
+    assert_eq!(srep.incarnation(), 1);
+    assert_eq!(srep.incarnation_at_ms(), 900_000);
+    assert_eq!(srep.hash_at(Lsn(2)), Some(h2));
+    assert_eq!(srep.hash_at(Lsn(3)), Some(h3));
+    drop(sstore2);
+
+    // Corrupt frame 2's header unit (unit 5: hdr=0, m0=1, f1=2, c1=3, m1=4, f2=5) and verify
+    // the covering mark's HeaderCopy restores the incarnation mark with `body: None` & `!intact`.
+    let seg_name = sdisk
+        .dir(LOG)
+        .list()
+        .expect("list")
+        .into_iter()
+        .find(|n| n.ends_with(".rseg"))
+        .expect("segment file");
+    assert!(sdisk.corrupt(LOG, &seg_name, 5 * 4096, 0xff));
+    let (dmg_store, dmg_boot, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot damaged");
+    assert_eq!(dmg_boot.batches.len(), 3);
+    assert_eq!(dmg_boot.batches[1].first, 2);
+    assert!(!dmg_boot.batches[1].marked);
+    assert!(!dmg_boot.batches[1].intact);
+    assert_eq!(
+        batch_header_hash_for(
+            &dmg_boot.batches[1].header.expect("copied hdr"),
+            BatchMark::Incarnation
+        ),
+        h2
+    );
+    assert_eq!(
+        dmg_store.boot_incarnations(),
+        &[FoundIncarnation {
+            first: 2,
+            body: None
+        }]
+    );
+
+    // 3. SegmentStore grouped append wave carrying an incarnation entry.
+    let gdisk = SimDisk::new(603, SimClock::new(0));
+    SegmentStore::format(&*gdisk.dir(LOG), gdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut gstore, _, _) =
+        SegmentStore::boot(gdisk.dir(LOG), gdisk.dir(META), shape()).expect("g boot 0");
+    let outcomes = gstore
+        .append_group(vec![
+            (1, Bytes::from(f1.clone())),
+            (2, Bytes::from(f2.clone())),
+            (3, Bytes::from(f3.clone())),
+        ])
+        .expect("append_group");
+    assert_eq!(
+        outcomes,
+        vec![
+            (1, DiskDone::Done),
+            (2, DiskDone::Done),
+            (3, DiskDone::Done)
+        ]
+    );
+    assert_eq!(gstore.run(DiskOp::Superblock(sb3)), DiskDone::Done);
+    drop(gstore);
+    let (gstore2, gboot, _) =
+        SegmentStore::boot(gdisk.dir(LOG), gdisk.dir(META), shape()).expect("g boot 1");
+    assert_eq!(gboot.batches.len(), 3);
+    assert_eq!(gstore2.boot_incarnations(), expected_incs.as_slice());
+
+    // 4. BlockStore round-trip and reopen with incarnation batch.
+    let bcfg = BlockConfig::new(4096, 16, 3, CLUSTER, PARTITION, 0x2525_0001);
+    let req = bcfg.required_units().expect("req units");
+    let bdev = SimBlockDevice::new(4096, req + 4).expect("sim block dev");
+    let mut blk = BlockStore::format(bdev, bcfg, SECRET).expect("block format");
+    let i1 = blk.append(&f1).expect("blk append 1");
+    let i2 = blk.append(&f2).expect("blk append 2");
+    let i3 = blk.append(&f3).expect("blk append 3");
+    assert_eq!(i1.mark, BatchMark::Plain);
+    assert_eq!(i2.mark, BatchMark::Incarnation);
+    assert_eq!(i2.chain_hash(), h2);
+    assert_eq!(i3.mark, BatchMark::Plain);
+    assert_eq!(i3.chain_hash(), h3);
+    assert_eq!(blk.read_batch(Lsn(2)).expect("blk read 2"), f2);
+    let reopened = BlockStore::open(blk.into_device(), SECRET).expect("blk reopen");
+    let infos = reopened.batch_infos();
+    assert_eq!(infos.len(), 3);
+    assert_eq!(infos[1].mark, BatchMark::Incarnation);
+    assert_eq!(infos[1].chain_hash(), h2);
+    assert_eq!(reopened.read_batch(Lsn(2)).expect("blk reopen read 2"), f2);
 }

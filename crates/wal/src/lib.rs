@@ -275,6 +275,7 @@ mod wal;
 /// such a log at a start, as functions over bytes. See the crate's
 /// documentation, "A replica's log in segments".
 pub mod segments {
+    pub use crate::batch::BatchMark;
     pub use crate::format::{
         Anchor, Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS,
         MIN_UNIT, Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame,
@@ -284,7 +285,7 @@ pub mod segments {
     };
 }
 
-pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
+pub use batch::{BatchError, BatchHeader, BatchMark, check_batch, encode_batch};
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{

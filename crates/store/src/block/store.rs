@@ -8,10 +8,10 @@ use std::io;
 
 use zr_core::{Lsn, StoreError};
 use zr_wal::LogSecret;
-use zr_wal::batch::{BatchHeader, check_batch};
+use zr_wal::batch::{BatchHeader, BatchMark, batch_header_hash_for, check_replica_batch_mark};
 use zr_wal::segments::{
     Anchor, HeaderCopy, ItemKind, Layout, Mark, ReplicaSegment, Scanned, Step, class_log_with,
-    encode_replica_frame, frame_fits, replica_frame_batch, scan_segment,
+    encode_replica_frame_with_mark, frame_fits, replica_frame_batch, scan_segment,
 };
 
 use crate::block::device::{BlockDevice, check_unit_size};
@@ -40,6 +40,15 @@ pub struct BlockBatchInfo {
     pub lba: u64,
     /// Decoded format-2 batch header.
     pub header: BatchHeader,
+    /// Control mark carried by the batch (`Plain`, `Group`, or `Incarnation`).
+    pub mark: BatchMark,
+}
+
+impl BlockBatchInfo {
+    /// Chain hash of this batch, incorporating its [`BatchMark`].
+    pub fn chain_hash(&self) -> u64 {
+        batch_header_hash_for(&self.header, self.mark)
+    }
 }
 
 /// Summary returned by [`BlockStore::release`].
@@ -780,7 +789,7 @@ impl<D: BlockDevice> BlockStore<D> {
                     slot.base_lsn = first_b.header.first.0;
                     slot.base_chain_hash = first_b.header.parent;
                     slot.last_lsn = last_b.header.last().0;
-                    slot.last_chain_hash = last_b.header.hash();
+                    slot.last_chain_hash = last_b.chain_hash();
                     commit_table_raw(&mut device, &geom, &mut table, next_table, &mut fua_writes)?;
                     recovery.steps_executed = recovery.steps_executed.saturating_add(1);
                 }
@@ -907,7 +916,7 @@ impl<D: BlockDevice> BlockStore<D> {
                         at,
                         geom.segment_units,
                         last_b.header.last().0,
-                        last_b.header.hash(),
+                        last_b.chain_hash(),
                         Vec::new(),
                     )?;
                     let mut buf = Vec::new();
@@ -952,7 +961,7 @@ impl<D: BlockDevice> BlockStore<D> {
                 let expected_base = first_b.header.first.0;
                 let expected_base_hash = first_b.header.parent;
                 let expected_last = last_b.header.last().0;
-                let expected_last_hash = last_b.header.hash();
+                let expected_last_hash = last_b.chain_hash();
                 if slot.state != expected_state
                     || slot.valid_units != geom.segment_units
                     || slot.base_lsn != expected_base
@@ -994,7 +1003,7 @@ impl<D: BlockDevice> BlockStore<D> {
                 .first()
                 .map_or(slot.base_lsn, |b| b.header.first.0);
             for b in &seg_batches {
-                last = Some((b.header.last().0, b.header.hash()));
+                last = Some((b.header.last().0, b.chain_hash()));
                 if b.header.last().0 > table.base_lsn {
                     index.insert(b.header.first.0, *b);
                 }
@@ -1057,7 +1066,9 @@ impl<D: BlockDevice> BlockStore<D> {
         if self.stopped {
             return Err(stopped("block"));
         }
-        let header = check_batch(batch).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let (header, mark) =
+            check_replica_batch_mark(batch).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let batch_hash = batch_header_hash_for(&header, mark);
         let geom = self.superblock.geometry;
         let units = self.layout.frame_units(batch.len());
         if units == 0 || !frame_fits(1, units, geom.segment_units) {
@@ -1157,7 +1168,7 @@ impl<D: BlockDevice> BlockStore<D> {
                     close_at,
                     geom.segment_units,
                     prev_last_b.header.last().0,
-                    prev_last_b.header.hash(),
+                    prev_last_b.chain_hash(),
                     Vec::new(),
                 )?;
                 let close_lba = prev_seg
@@ -1172,7 +1183,7 @@ impl<D: BlockDevice> BlockStore<D> {
                 sealing_active = Some((
                     prev_seg.slot_index,
                     prev_last_b.header.last().0,
-                    prev_last_b.header.hash(),
+                    prev_last_b.chain_hash(),
                 ));
             }
 
@@ -1277,7 +1288,7 @@ impl<D: BlockDevice> BlockStore<D> {
             Vec::new(),
         )?;
         head_mark.encode(self.layout, &mut w1);
-        encode_replica_frame(&mut w1, self.layout, batch)
+        encode_replica_frame_with_mark(&mut w1, self.layout, batch)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
 
         let cover_mark = make_mark(
@@ -1286,11 +1297,11 @@ impl<D: BlockDevice> BlockStore<D> {
             cover_at,
             next_tail,
             header.last().0,
-            header.hash(),
+            batch_hash,
             vec![HeaderCopy {
                 unit: frame_at,
                 header,
-                marked: false,
+                mark,
             }],
         )?;
         let mut w2 = Vec::new();
@@ -1329,6 +1340,7 @@ impl<D: BlockDevice> BlockStore<D> {
             units,
             lba: frame_lba,
             header,
+            mark,
         };
         if fresh {
             self.segments.push(LiveSegment {
@@ -1346,7 +1358,7 @@ impl<D: BlockDevice> BlockStore<D> {
         }
         self.index.insert(header.first.0, info);
         self.tail = (next_tail < geom.segment_units).then_some(next_tail);
-        self.last = Some((header.last().0, header.hash()));
+        self.last = Some((header.last().0, batch_hash));
         self.stats.appends = self.stats.appends.saturating_add(1);
         Ok(info)
     }
@@ -1443,7 +1455,7 @@ impl<D: BlockDevice> BlockStore<D> {
                 close_at,
                 geom.segment_units,
                 last_b.header.last().0,
-                last_b.header.hash(),
+                last_b.chain_hash(),
                 Vec::new(),
             )?;
             let mut buf = Vec::new();
@@ -1460,7 +1472,7 @@ impl<D: BlockDevice> BlockStore<D> {
         slot.state = SlotState::Sealed;
         slot.valid_units = geom.segment_units;
         slot.last_lsn = last_b.header.last().0;
-        slot.last_chain_hash = last_b.header.hash();
+        slot.last_chain_hash = last_b.chain_hash();
         self.commit_table(next_table)?;
         self.tail = None;
         self.stats.seals = self.stats.seals.saturating_add(1);
@@ -1502,7 +1514,7 @@ impl<D: BlockDevice> BlockStore<D> {
                 target.header.last().0
             )));
         }
-        let new_base_hash = target.header.hash();
+        let new_base_hash = target.chain_hash();
         let drop_segs = self
             .segments
             .iter()
@@ -1528,7 +1540,7 @@ impl<D: BlockDevice> BlockStore<D> {
             let slot = &mut next_table.slots[last_seg.slot_index];
             if slot.last_lsn < last_b.header.last().0 {
                 slot.last_lsn = last_b.header.last().0;
-                slot.last_chain_hash = last_b.header.hash();
+                slot.last_chain_hash = last_b.chain_hash();
             }
         }
         self.commit_table(next_table)?;
@@ -1634,7 +1646,7 @@ impl<D: BlockDevice> BlockStore<D> {
 
         let kept_info = self.segments[si].batches[bi];
         let kept_last = kept_info.header.last().0;
-        let kept_hash = kept_info.header.hash();
+        let kept_hash = kept_info.chain_hash();
         let keep_segs = si + 1;
         let drop_trailing: Vec<(usize, u64)> = self.segments[keep_segs..]
             .iter()
@@ -1901,9 +1913,9 @@ impl<D: BlockDevice> BlockStore<D> {
                 info.header.first.0, info.lba
             )));
         };
-        let decoded = check_batch(&batch)
+        let (decoded, decoded_mark) = check_replica_batch_mark(&batch)
             .map_err(|e| StoreError::Corrupt(format!("decoded batch invalid: {e}")))?;
-        if decoded != info.header {
+        if decoded != info.header || decoded_mark != info.mark {
             return Err(StoreError::Corrupt(format!(
                 "batch header at LBA {} disagrees with store index",
                 info.lba
@@ -2363,7 +2375,9 @@ pub fn dump_device_summary_with<D: BlockDevice + ?Sized>(
                     }
                 }
                 ItemKind::Frame {
-                    header: fh, whole, ..
+                    header: fh,
+                    mark,
+                    whole,
                 } => {
                     total_frames = total_frames.saturating_add(1);
                     total_records = total_records.saturating_add(u64::from(fh.count));
@@ -2386,7 +2400,7 @@ pub fn dump_device_summary_with<D: BlockDevice + ?Sized>(
                         last: fh.last(),
                         count: fh.count,
                         view: fh.view,
-                        hash: fh.hash(),
+                        hash: batch_header_hash_for(fh, *mark),
                         intact: *whole,
                     });
                 }
@@ -2717,8 +2731,9 @@ fn validate_recovered_batches(
                 )));
             }
         }
+        let k_hash = batch_header_hash_for(&header, k.mark);
         if table.base_lsn > 0 && header.last().0 == table.base_lsn {
-            base_match = Some(header.hash());
+            base_match = Some(k_hash);
         }
         let Some(&slot_idx) = live_indices.get(k.seg) else {
             return Err(StoreError::Corrupt(format!(
@@ -2738,8 +2753,9 @@ fn validate_recovered_batches(
             units: k.units,
             lba,
             header,
+            mark: k.mark,
         });
-        prev = Some((header.last().0, header.hash()));
+        prev = Some((header.last().0, k_hash));
     }
 
     if table.base_lsn > 0
@@ -2834,7 +2850,7 @@ fn validate_recovered_batches(
             let matched = seg_batches
                 .iter()
                 .find(|b| b.header.last().0 == slot.last_lsn)
-                .is_some_and(|b| b.header.hash() == slot.last_chain_hash);
+                .is_some_and(|b| b.chain_hash() == slot.last_chain_hash);
             if !matched {
                 return Err(StoreError::Corrupt(format!(
                     "slot {} (seq {}) table last_chain_hash disagrees with recovered batch at LSN {}",

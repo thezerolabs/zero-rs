@@ -34,7 +34,7 @@ use zr_store::dview::run::{
     RunError, RunReader, parse_run_name, parse_run_tmp_name, run_file_name, unit_for_dir,
 };
 use zr_store::segments::{PARK_DIR, segment_of};
-use zr_wal::batch::batch_header_hash;
+use zr_wal::batch::batch_header_hash_for;
 use zr_wal::segments::{
     Anchor, ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, class_log_with, scan_segment,
 };
@@ -4014,7 +4014,7 @@ fn open_replica_segment_log(
                 kept.first
             )));
         }
-        let hash = batch_header_hash(&hdr, kept.marked);
+        let hash = batch_header_hash_for(&hdr, kept.mark);
         if reported.insert(kept.first, (hdr, hash)).is_some() {
             return Err(ViewToolError::Corrupt(format!(
                 "duplicate kept replica segment batch at position {}",

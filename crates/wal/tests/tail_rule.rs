@@ -43,8 +43,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use zr_core::{Lsn, Records};
 
 use zero_rs_wal::segments::{
-    Classed, HeaderCopy, Item, ItemKind, Layout, Mark, ReplicaSegment, Scanned, Step, class_log,
-    encode_replica_frame, frame_fits, scan_segment,
+    BatchMark, Classed, HeaderCopy, Item, ItemKind, Layout, Mark, ReplicaSegment, Scanned, Step,
+    class_log, encode_replica_frame, frame_fits, scan_segment,
 };
 use zero_rs_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -545,7 +545,7 @@ fn seen(file: &File, book: &Book) -> Scanned {
                     frame.units,
                     ItemKind::Frame {
                         header: frame.header,
-                        marked: false,
+                        mark: BatchMark::Plain,
                         whole,
                     },
                 )
@@ -808,7 +808,7 @@ impl Run {
         alone.copies.push(HeaderCopy {
             unit: frame_at,
             header,
-            marked: false,
+            mark: BatchMark::Plain,
         });
         let alone = self.book.mark(alone);
         if self.fault == Fault::OneWrite {
