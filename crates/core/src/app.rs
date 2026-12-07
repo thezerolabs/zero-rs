@@ -225,7 +225,7 @@ pub trait App: Send + Sync + Sized + 'static {
 
     /// Names the placement key cryptographically erased by `fact`, if `fact`
     /// is an erasure record committed at `q`. The default returns `None`.
-    fn erases(&self, _fact: &Self::Fact) -> Option<&[u8]> {
+    fn erases<'a>(&self, _fact: &'a Self::Fact) -> Option<&'a [u8]> {
         None
     }
 

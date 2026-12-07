@@ -450,7 +450,7 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         self.inner.restore(&plain, ctx)
     }
 
-    fn erases(&self, fact: &Self::Fact) -> Option<&[u8]> {
+    fn erases<'a>(&self, fact: &'a Self::Fact) -> Option<&'a [u8]> {
         self.inner.erases(fact)
     }
 

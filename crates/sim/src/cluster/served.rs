@@ -198,7 +198,7 @@ impl App for ServedLedger {
         self.0.restore(bytes, ctx)
     }
 
-    fn erases(&self, fact: &LedgerFact) -> Option<&[u8]> {
+    fn erases<'a>(&self, fact: &'a LedgerFact) -> Option<&'a [u8]> {
         self.0.erases(fact)
     }
 }

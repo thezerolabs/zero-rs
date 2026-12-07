@@ -559,7 +559,7 @@ fn open_v2_checked(
     });
     let long_key = match ctx {
         AadContext::Fact(c) | AadContext::Reply(c) => c.key.len() > 256,
-        AadContext::Snapshot(_) => false,
+        _ => false,
     };
     let bound = if long_key {
         OPEN_LONG_KEY_ALLOCATIONS

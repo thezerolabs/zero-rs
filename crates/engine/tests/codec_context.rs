@@ -246,9 +246,11 @@ impl<A: App<Fact = Entry>> Projection<A> for LatestAmount {
     }
 }
 
+type SinkRecord = (PartitionId, Lsn, Vec<u8>, Vec<Vec<u8>>);
+
 #[derive(Clone, Default)]
 struct RecordingSink {
-    records: Arc<Mutex<Vec<(PartitionId, Lsn, Vec<u8>, Vec<Vec<u8>>)>>>,
+    records: Arc<Mutex<Vec<SinkRecord>>>,
 }
 
 impl Sink for RecordingSink {
@@ -625,10 +627,25 @@ fn every_decode_site_supplies_exact_partition_key_and_position() {
 
     // 7. CatchUpFollower decode_fact site.
     let mut cf: CatchUpFollower<u64> = CatchUpFollower::new(vec![e.reader().unwrap()]);
-    e.subscribe_after(900, b"bob", Lsn::ZERO);
+    e.subscribe_after(
+        900,
+        b"bob",
+        Position {
+            partition: PART,
+            lsn: Lsn::ZERO,
+        },
+    );
+    let sub_out = settle(&mut e);
+    assert!(
+        sub_out
+            .iter()
+            .any(|(tok, o)| *tok == 900 && matches!(o, Outcome::Subscribed { .. })),
+        "expected Subscribed outcome, got {sub_out:?}"
+    );
     let mut pushed = Vec::new();
     for _ in 0..100 {
         e.tick();
+        while e.next_outcome().is_some() {}
         while let Some(part) = e.take_catch_up() {
             cf.add(part);
         }
@@ -640,7 +657,6 @@ fn every_decode_site_supplies_exact_partition_key_and_position() {
             assert_eq!(how, CaughtUp::Done);
             e.caught_up(id, through, how);
         }
-        while e.next_outcome().is_some() {}
         if e.is_idle() && cf.is_empty() {
             break;
         }
@@ -925,10 +941,25 @@ fn sealed_app_end_to_end_across_engine_followers_and_snapshot_copy_refusal() {
 
     // CatchUpFollower succeeds over version-2 sealed log records.
     let mut cf: CatchUpFollower<u64> = CatchUpFollower::new(vec![e.reader().unwrap()]);
-    e.subscribe_after(500, b"alice", Lsn::ZERO);
+    e.subscribe_after(
+        500,
+        b"alice",
+        Position {
+            partition: PART,
+            lsn: Lsn::ZERO,
+        },
+    );
+    let sub_out = settle(&mut e);
+    assert!(
+        sub_out
+            .iter()
+            .any(|(tok, o)| *tok == 500 && matches!(o, Outcome::Subscribed { .. })),
+        "expected Subscribed outcome, got {sub_out:?}"
+    );
     let mut got = Vec::new();
     for _ in 0..100 {
         e.tick();
+        while e.next_outcome().is_some() {}
         while let Some(part) = e.take_catch_up() {
             cf.add(part);
         }
@@ -943,7 +974,6 @@ fn sealed_app_end_to_end_across_engine_followers_and_snapshot_copy_refusal() {
             assert_eq!(how, CaughtUp::Done);
             e.caught_up(id, through, how);
         }
-        while e.next_outcome().is_some() {}
         if e.is_idle() && cf.is_empty() {
             break;
         }
@@ -1135,8 +1165,21 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
 
     // 5. CatchUpFollower reports CaughtUp::Damaged(Lsn(1)) and names the erasure in take_damage().
     let mut cf: CatchUpFollower<u64> = CatchUpFollower::new(vec![e2.reader().unwrap()]);
-    e2.subscribe_after(800, b"alice", Lsn::ZERO);
-    e2.tick();
+    e2.subscribe_after(
+        800,
+        b"alice",
+        Position {
+            partition: PART,
+            lsn: Lsn::ZERO,
+        },
+    );
+    let sub_out = settle(&mut e2);
+    assert!(
+        sub_out
+            .iter()
+            .any(|(tok, o)| *tok == 800 && matches!(o, Outcome::Subscribed { .. })),
+        "expected Subscribed outcome, got {sub_out:?}"
+    );
     while let Some(part) = e2.take_catch_up() {
         cf.add(part);
     }
