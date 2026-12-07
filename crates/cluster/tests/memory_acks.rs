@@ -2305,7 +2305,7 @@ fn disk_failure_with_unsynced_memory_commit_stops_replica() {
 fn membership_add_remove_replace_recalculates_memory_quorum() {
     fn adopt_change(
         net: &mut Net,
-        target_epoch: u64,
+        target_epoch: u32,
         members: &[u16],
         change: MemberChange,
     ) -> u16 {
@@ -2365,7 +2365,7 @@ fn membership_add_remove_replace_recalculates_memory_quorum() {
     }
 
     for quorum in [MemoryQuorum::All, MemoryQuorum::Majority] {
-        let mut net = Net::new(&[0, 1, 2], |c| {
+        let mut net = Net::new(&[0, 1, 2], move |c| {
             c.memory_acks = MemoryAcks::On {
                 quorum,
                 max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
@@ -2558,7 +2558,7 @@ fn truncation_and_view_declare_refuse_cutting_below_commit_mem() {
         net.nodes[&b1]
             .pending_disk
             .iter()
-            .all(|op| !matches!(op, DiskOp::Superblock(sb) if sb.log_view == v_short)),
+            .all(|op| !matches!(op, DiskOp::Superblock(sb) if sb.view == v_short)),
         "declare must not write superblock stamping log_view when cut below commit_mem is refused"
     );
 
