@@ -606,14 +606,7 @@ fn files_no_crash_leaves_are_not_guessed_at() {
 fn incarnation_frame_and_mark_copy_survive_scan_and_class_log() {
     let raw1 = batch(1, 0, 24);
     let mut bytes = Vec::new();
-    ReplicaSegment {
-        cluster_id: 7,
-        partition: 0,
-        seq: 1,
-        first: Lsn(1),
-        prev_chain_hash: 0,
-    }
-    .encode(layout(), &mut bytes);
+    segment_header(1, 1, 0).encode(layout(), &mut bytes);
 
     // Head mark for frame 1 (Plain) and frame 2 (Incarnation).
     let mut f1 = Vec::new();
