@@ -24,7 +24,7 @@ use zero_rs_transport::shm::{
     ShmClientConfig, ShmConfig, ShmError, ShmLink, ShmLinkWake, ShmMapping, ShmServerConfig,
     ShmWakeMode, accept_shm, connect_shm,
 };
-use zr_core::{Fact, Lsn, Mark, Nanos, PartitionId, Place, Position, RefusalCode};
+use zr_core::{Fact, Lsn, Mark, Nanos, Place, Position, RefusalCode};
 use zr_gateway::testing::Recorder;
 use zr_gateway::{
     Budget, Carrier, Charge, CloseReason, ConnEvent, ConnInfo, Connection, Message, Outbound, Read,
@@ -708,7 +708,50 @@ fn unix_socket_handshake_wake_busy_poll_and_policy_checks() {
         assert!(matches!(res, Err(ShmError::Protocol(_))));
     }
 
-    // 9. Portable in-process `ShmLinkWake::pair()` helper sanity check.
+    // 9. Hostile server claiming `ring_cap = 4096` while passing a larger
+    // `8192`-byte-ring mapping is rejected before `mmap`.
+    {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let big_shm = ShmConfig {
+            ring_cap: 8192,
+            max_frame: 1024,
+        };
+        let (_m, big_fd) = ShmMapping::create(big_shm).unwrap();
+        let res = thread::scope(|scope| {
+            let cli = scope.spawn(|| {
+                connect_shm(
+                    &client_sock,
+                    ConnInfo::memory(101),
+                    &ShmClientConfig {
+                        wake: ShmWakeMode::None,
+                        max_ring_cap: 4096,
+                        ..ShmClientConfig::default()
+                    },
+                    Budget::unlimited(),
+                )
+            });
+            let mut req = [0u8; HANDSHAKE_REQ_LEN];
+            server_sock.read_exact(&mut req).unwrap();
+            let mut resp = [0u8; HANDSHAKE_RESP_LEN];
+            resp[0..8].copy_from_slice(&HANDSHAKE_MAGIC);
+            resp[8..12].copy_from_slice(&HANDSHAKE_VERSION.to_le_bytes());
+            resp[12] = 0;
+            resp[13] = 0;
+            resp[16..20].copy_from_slice(&4096u32.to_le_bytes());
+            resp[20..24].copy_from_slice(&1024u32.to_le_bytes());
+            send_fds(&server_sock, &resp, &[big_fd.as_fd()]).unwrap();
+            drop(server_sock);
+            cli.join().unwrap()
+        });
+        assert!(matches!(
+            res,
+            Err(ShmError::Protocol(
+                "mapping file size disagrees with handshake response"
+            ))
+        ));
+    }
+
+    // 10. Portable in-process `ShmLinkWake::pair()` helper sanity check.
     let (w_srv, w_cli) = ShmLinkWake::pair().unwrap();
     w_cli.notify().unwrap();
     assert!(w_srv.wait(Duration::from_millis(200)).unwrap());
@@ -965,20 +1008,33 @@ fn budget_share_enforcement_wakes_and_zero_leak_on_drop() {
     assert_eq!(server_budget.used(), 0);
 
     // 4. Inbound frame larger than remaining share room does not drop bytes or
-    // exceed the share ceiling; drains cleanly to 0.
+    // exceed the share ceiling, does not spuriously wake writers while
+    // uncharged debt exceeds available room, and drains cleanly to 0.
+    assert!(sibling_charge.hold(&share_b, 90));
     let huge_frame = pattern(180, 55);
     assert_eq!(client_a.write(S, &huge_frame), Ok(180));
     assert!(client_a.flush_tx());
     assert!(link_a.read_ring());
-    assert_eq!(share_a.used(), 100);
+    assert_eq!(share_a.used(), 60);
+    assert_eq!(server_budget.used(), 150);
     assert!(link_a.read_paused());
-    // While uncharged debt exists, outbound write refuses new bytes.
+    assert_eq!(events(&mut link_a), vec![READABLE]);
+    // While uncharged debt (120) exists, outbound write refuses new bytes.
     assert_eq!(link_a.write(S, b"x"), Ok(0));
+    assert!(link_a.budget_write_blocked());
+    // Releasing only 30 bytes (room = 30 <= uncharged debt = 120) must not
+    // emit a spurious `Writable` event.
+    sibling_charge.shrink(60);
+    link_a.notify_budget_writable();
+    assert!(events(&mut link_a).is_empty());
+    assert!(link_a.budget_write_blocked());
+    sibling_charge.shrink(0);
     let (got, end) = read_available(&mut link_a, S);
     assert_eq!(end, Ok(Read::Blocked));
     assert_eq!(got, huge_frame);
     assert_eq!(share_a.used(), 0);
-    let _ = events(&mut link_a);
+    assert!(!link_a.budget_write_blocked());
+    assert_eq!(events(&mut link_a), vec![WRITABLE]);
 
     // 5. `set_budget` migrates charge with zero leak on the old budget.
     let other_budget = Budget::new(200);
@@ -1138,7 +1194,7 @@ fn unchanged_wire_carrier_runs_over_shm_link_with_hostile_isolation() {
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].payload, large_req_body);
     let pos = Position {
-        partition: PartitionId(0),
+        partition: 0,
         lsn: Lsn(7),
     };
     server_link.uncharge_buffers();
@@ -1205,7 +1261,7 @@ fn unchanged_wire_carrier_runs_over_shm_link_with_hostile_isolation() {
                 msg.request,
                 Reply::Accepted {
                     position: Position {
-                        partition: PartitionId(0),
+                        partition: 0,
                         lsn: Lsn(10 + idx as u64),
                     },
                     body: Bytes::from(format!("ok-{idx}")),
@@ -1216,7 +1272,7 @@ fn unchanged_wire_carrier_runs_over_shm_link_with_hostile_isolation() {
     }
     let sub_req = arrived[16].request;
     let sub_pos = Position {
-        partition: PartitionId(0),
+        partition: 0,
         lsn: Lsn(50),
     };
     carrier.deliver(

@@ -47,8 +47,10 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -61,7 +63,7 @@ pub use zr_io::shm::{
     MAX_RING_CAP, MIN_RING_CAP, PeerCred, ReadStatus, Role, ShmConfig, ShmError, ShmHeader,
     ShmMapping, ShmReceiver, ShmSender, ShmWake,
 };
-use zr_io::shm::{peer_credentials, recv_fds, send_fds};
+use zr_io::shm::{mapping_size, peer_credentials, recv_fds, send_fds};
 
 use crate::link::{LinkLimits, Signals};
 
@@ -112,8 +114,17 @@ pub enum ShmWakeMode {
     /// Directional wakeup descriptors (`eventfd` pair on Linux, unidirectional
     /// split pipes created via [`ShmWake::pipe_pair`] on non-Linux Unix).
     ///
-    /// Note that on Linux, `eventfd` descriptors shared via `SCM_RIGHTS` share
-    /// one kernel open file description (`O_NONBLOCK` flag); see [`ShmWake`].
+    /// # Linux untrusted-peer caveat
+    ///
+    /// On Linux, `eventfd` descriptors transferred via `SCM_RIGHTS` share the
+    /// same kernel open file description (`struct file`), including its
+    /// `O_NONBLOCK` flag. A hostile peer holding its end can clear `O_NONBLOCK`
+    /// via `fcntl(F_SETFL, 0)` and cause subsequent `notify` / `drain` calls
+    /// (including inside [`ShmLink::flush_tx`] and [`ShmLink::drain_wake`]) to
+    /// block the calling thread (denial of service). Deployments exposing
+    /// shared-memory links to untrusted peers on Linux should select
+    /// [`ShmWakeMode::None`] (busy-poll) until unidirectional split-pipe
+    /// wakeups are wired for Linux; see [`ShmWake`].
     #[default]
     Enabled,
 }
@@ -147,6 +158,11 @@ pub struct ShmServerConfig {
     pub limits: LinkLimits,
     /// Maximum wake mode offered by the server. If either side selects
     /// [`ShmWakeMode::None`], the handshake negotiates [`ShmWakeMode::None`].
+    ///
+    /// On Linux, [`ShmWakeMode::Enabled`] shares `eventfd` open file
+    /// descriptions with the peer, so a hostile client can clear `O_NONBLOCK`
+    /// and block wake reads/writes; set [`ShmWakeMode::None`] when serving
+    /// untrusted Linux peers until Linux split-pipe wakeups are wired.
     pub wake: ShmWakeMode,
     /// Peer UID authorization rule checked before transmitting the mapping fd.
     pub peer_uid: PeerUidRule,
@@ -647,6 +663,11 @@ impl ShmLink {
 
     /// Drains pending inbound peer wakeups without blocking, returning `0`
     /// when no wake handle is attached.
+    ///
+    /// On Linux with an `eventfd` wake shared via `SCM_RIGHTS`, an untrusted
+    /// peer can clear the shared open file description's `O_NONBLOCK` flag and
+    /// cause `drain_wake` to block; use [`ShmWakeMode::None`] for untrusted
+    /// Linux peers until Linux split-pipe wakeups are wired.
     pub fn drain_wake(&self) -> io::Result<u64> {
         match &self.wake {
             Some(wake) => wake.drain(),
@@ -787,6 +808,10 @@ impl ShmLink {
 
     /// Whether the connection is over and every outbound byte and close marker
     /// has been flushed to shared memory, so the link can be dropped.
+    ///
+    /// Callers should drain any remaining inbound bytes with
+    /// [`Connection::read`] (until [`Read::End`], [`Read::Blocked`], or
+    /// [`StreamError::Closed`]) before dropping the link when this turns true.
     pub fn wants_shutdown(&self) -> bool {
         self.faulted || (self.send.is_empty() && self.tx_closed && (self.closed || self.recv_eof))
     }
@@ -889,6 +914,11 @@ impl ShmLink {
     /// warm). If the local stream finished or closed cleanly and the send
     /// queue empties, publishes [`ShmSender::close`]. Notifies the optional
     /// peer wake handle strictly *after* publishing frames or closing.
+    ///
+    /// On Linux with an `eventfd` wake shared via `SCM_RIGHTS`, an untrusted
+    /// peer can clear the shared open file description's `O_NONBLOCK` flag and
+    /// cause the post-publish wake write to block; use [`ShmWakeMode::None`]
+    /// for untrusted Linux peers until Linux split-pipe wakeups are wired.
     ///
     /// Returns `true` if bytes were published, the outbound ring was closed,
     /// a protocol fault occurred, or a waiting writer was woken.
@@ -1046,11 +1076,12 @@ impl ShmLink {
     }
 
     fn maybe_wake_budget_writer(&mut self) -> bool {
+        let uncharged_debt = self.buffered_bytes().saturating_sub(self.charge.bytes());
         if self.budget_write_blocked
             && !self.closed
             && !self.send_fin
             && self.send.len() < self.limits.send
-            && (self.charging_paused || self.budget.room() > 0)
+            && (self.charging_paused || self.budget.room() > uncharged_debt)
         {
             self.budget_write_blocked = false;
             if self.sig.writer_waiting() {
@@ -1257,7 +1288,11 @@ impl Connection for ShmLink {
 /// mapping descriptor once transferred.
 ///
 /// Callers should configure socket read/write timeouts on `stream` before
-/// calling when facing untrusted peers.
+/// calling when facing untrusted peers. On Linux, configure
+/// [`ShmWakeMode::None`] in [`ShmServerConfig::wake`] when serving untrusted
+/// peers: shared `eventfd` descriptors share one kernel `O_NONBLOCK` flag that
+/// a hostile peer can clear to block `flush_tx` or `drain_wake` until Linux
+/// split-pipe wakeups are wired.
 pub fn accept_shm(
     stream: &UnixStream,
     info: ConnInfo,
@@ -1352,13 +1387,14 @@ pub fn accept_shm(
 /// Checks the server's kernel
 /// [`peer_credentials`](zr_io::shm::peer_credentials), sends the 16-byte client
 /// request, receives the 24-byte server response and `SCM_RIGHTS` descriptors,
-/// checks `ring_cap` against [`ShmClientConfig::max_ring_cap`] before calling
-/// `mmap`, attaches via [`ShmMapping::attach`] (requiring `memfd` size seals
-/// on Linux unless [`ShmClientConfig::allow_unsealed`] is `true`; non-Linux
-/// platforms always attach unsealed regular files), checks the header matches
-/// the response, verifies [`ShmClientConfig::peer_uid`] against both
-/// `peer_cred.uid` and `mapping.owner_uid()`, and drops the received mapping
-/// descriptor after `mmap`.
+/// checks `ring_cap` against [`ShmClientConfig::max_ring_cap`] and validates
+/// the received descriptor's regular-file type, owner UID, and exact byte
+/// length via `fstat` strictly before calling `mmap`, attaches via
+/// [`ShmMapping::attach`] (requiring `memfd` size seals on Linux unless
+/// [`ShmClientConfig::allow_unsealed`] is `true`; non-Linux platforms always
+/// attach unsealed regular files), verifies the post-attach header and
+/// authoritative `mapping.owner_uid()` against [`ShmClientConfig::peer_uid`],
+/// and drops the received mapping descriptor after `mmap`.
 ///
 /// Callers should configure socket read/write timeouts on `stream` before
 /// calling when facing untrusted servers.
@@ -1395,6 +1431,10 @@ pub fn connect_shm(
             "server ring capacity outside client bounds",
         ));
     }
+    let expected_len =
+        mapping_size(parsed.ring_cap).ok_or(ShmError::Protocol("invalid server ring capacity"))?;
+    let expected_len_u64 =
+        u64::try_from(expected_len).map_err(|_| ShmError::Protocol("mapping size exceeds u64"))?;
 
     let expected_fds = match parsed.wake_wire {
         WAKE_WIRE_NONE => 1,
@@ -1436,8 +1476,25 @@ pub fn connect_shm(
         .next()
         .ok_or(ShmError::Protocol("missing mapping descriptor"))?;
 
-    let mapping = attach_client_mapping(map_fd.as_fd(), config.allow_unsealed)?;
-    drop(map_fd);
+    // Pre-validate descriptor type, owner UID, and exact byte length via
+    // `fstat` strictly before calling `mmap` so a hostile server cannot coax
+    // the client into mapping an oversized or foreign-owned file. Post-attach
+    // header and owner UID checks below remain authoritative (after Linux
+    // `F_GET_SEALS` verification inside `ShmMapping::attach`).
+    let map_file = File::from(map_fd);
+    let meta = map_file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ShmError::Permissions("mapping fd is not a regular file"));
+    }
+    check_client_owner_uid(config.peer_uid, peer_cred.uid, meta.uid())?;
+    if meta.len() != expected_len_u64 {
+        return Err(ShmError::Protocol(
+            "mapping file size disagrees with handshake response",
+        ));
+    }
+
+    let mapping = attach_client_mapping(map_file.as_fd(), config.allow_unsealed)?;
+    drop(map_file);
 
     let header = mapping.header();
     if header.cap != parsed.ring_cap || header.max_frame != parsed.max_frame {
@@ -1447,23 +1504,7 @@ pub fn connect_shm(
     }
 
     let owner_uid = mapping.owner_uid();
-    match config.peer_uid {
-        PeerUidRule::SameAsOwner => {
-            if owner_uid != peer_cred.uid {
-                return Err(ShmError::Permissions(
-                    "mapping owner uid does not match server socket uid",
-                ));
-            }
-        }
-        PeerUidRule::Exact(expected) => {
-            if owner_uid != expected {
-                return Err(ShmError::Permissions(
-                    "mapping owner uid does not match expected server uid",
-                ));
-            }
-        }
-        PeerUidRule::Any => {}
-    }
+    check_client_owner_uid(config.peer_uid, peer_cred.uid, owner_uid)?;
 
     let (wake_mode, client_wake) = match parsed.wake_wire {
         WAKE_WIRE_NONE => (ShmWakeMode::None, None),
@@ -1508,6 +1549,22 @@ pub fn connect_shm(
         owner_uid,
         wake_mode,
     })
+}
+
+fn check_client_owner_uid(
+    rule: PeerUidRule,
+    peer_uid: u32,
+    owner_uid: u32,
+) -> Result<(), ShmError> {
+    match rule {
+        PeerUidRule::SameAsOwner if owner_uid != peer_uid => Err(ShmError::Permissions(
+            "mapping owner uid does not match server socket uid",
+        )),
+        PeerUidRule::Exact(expected) if owner_uid != expected => Err(ShmError::Permissions(
+            "mapping owner uid does not match expected server uid",
+        )),
+        PeerUidRule::SameAsOwner | PeerUidRule::Exact(_) | PeerUidRule::Any => Ok(()),
+    }
 }
 
 fn attach_client_mapping(fd: BorrowedFd<'_>, allow_unsealed: bool) -> Result<ShmMapping, ShmError> {
