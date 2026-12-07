@@ -1222,7 +1222,7 @@ fn replica_dir(disk: &SimDisk, name: &str) -> Arc<dyn zr_io::Dir> {
 
 /// What the superblock of a node that has stopped says.
 fn superblock(disk: &SimDisk) -> zr_wal::SuperblockState {
-    *zr_wal::Superblock::open(replica_dir(disk, "meta"))
+    *zr_wal::Superblock::open_with_area(replica_dir(disk, "meta"))
         .unwrap()
         .state()
 }

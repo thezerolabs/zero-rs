@@ -312,7 +312,7 @@ fn replica_snapshots(disk: &SimDisk) -> Vec<String> {
 }
 
 fn superblock_base(disk: &SimDisk) -> Lsn {
-    zr_wal::Superblock::open(replica_dir(disk, "meta"))
+    zr_wal::Superblock::open_with_area(replica_dir(disk, "meta"))
         .unwrap()
         .state()
         .base
