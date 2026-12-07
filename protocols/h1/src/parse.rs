@@ -250,7 +250,7 @@ fn split_target(target: &Bytes, method: &[u8]) -> Result<(Option<Bytes>, Bytes, 
             .position(|&b| b == b'/' || b == b'?')
             .map_or(target.len(), |i| after + i);
         let authority = target.slice(after..end);
-        if authority.is_empty() || !valid_authority(&authority) {
+        if authority.is_empty() || authority.starts_with(b":") || !valid_authority(&authority) {
             return Err(bad);
         }
         (Some(authority), target.slice(end..))
@@ -259,12 +259,76 @@ fn split_target(target: &Bytes, method: &[u8]) -> Result<(Option<Bytes>, Bytes, 
         Some(mark) => (rest.slice(..mark), rest.slice(mark + 1..)),
         None => (rest, Bytes::new()),
     };
+    if authority.is_some() && !valid_path_abempty(&path) {
+        return Err(bad);
+    }
     let path = if path.is_empty() {
         Bytes::from_static(b"/")
     } else {
         path
     };
     Ok((authority, path, query))
+}
+
+/// Bytes allowed directly in an RFC 3986 `path-abempty` (`pchar` other than
+/// `pct-encoded`, plus `/`).
+const PATH_ABEMPTY_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            );
+        b += 1;
+    }
+    table
+};
+
+/// Whether `path` matches RFC 3986 `path-abempty = *( "/" segment )`.
+fn valid_path_abempty(path: &[u8]) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    if path[0] != b'/' {
+        return false;
+    }
+    let mut i = 1;
+    while i < path.len() {
+        let b = path[i];
+        if b == b'%' {
+            let [hi, lo, ..] = &path[i + 1..] else {
+                return false;
+            };
+            if !hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else if PATH_ABEMPTY_BYTE[usize::from(b)] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// The position of `needle` in `haystack`.
@@ -607,6 +671,56 @@ mod tests {
         assert_eq!(
             status("CONNECT example.org:443 HTTP/1.1\r\nHost: example.org\r\n\r\n"),
             501
+        );
+    }
+
+    #[test]
+    fn absolute_form_target_validation() {
+        assert!(valid_path_abempty(b""));
+        assert!(valid_path_abempty(b"/"));
+        assert!(valid_path_abempty(b"/a%2Fb:1@c!$&'()*+,;=-._~%aF"));
+        assert!(!valid_path_abempty(b"relative"));
+        assert!(!valid_path_abempty(b"/%"));
+        assert!(!valid_path_abempty(b"/%2"));
+        assert!(!valid_path_abempty(b"/%2g"));
+        assert!(!valid_path_abempty(b"/|"));
+        assert!(!valid_path_abempty(b"/["));
+
+        let h =
+            ok("GET http://[::1]:80/a%2Fb:1@c!$&'()*+,;=-._~%aF?y HTTP/1.1\r\nHost: other\r\n\r\n");
+        assert_eq!(&h.request.authority[..], b"[::1]:80");
+        assert_eq!(h.request.path_str(), "/a%2Fb:1@c!$&'()*+,;=-._~%aF");
+        assert_eq!(&h.request.query[..], b"y");
+        let h = ok("GET http://example.org//a//b HTTP/1.1\r\nHost: other\r\n\r\n");
+        assert_eq!(h.request.path_str(), "//a//b");
+
+        for bad in [
+            "GET http://:80/x HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://:80/xPOST?y HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://:/x HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET https://:443 HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/x%?y HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/x%2 HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/x%2g HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/x%%20 HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/|?y HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::1]:80/|POST?y HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://[::2]:80/xPO[T?y HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://example.org/a]b HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://example.org/a#b HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://example.org/a{b} HTTP/1.1\r\nHost: other\r\n\r\n",
+            "GET http://example.org/a^b HTTP/1.1\r\nHost: other\r\n\r\n",
+        ] {
+            assert_eq!(status(bad), 400, "{bad}");
+        }
+
+        // Valid origin-form paths stay untouched, and malformed origin-form
+        // percent-escapes stay accepted while tracked as an open finding.
+        let h = ok("GET /%41b%2f HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert_eq!(h.request.path_str(), "/%41b%2f");
+        assert_eq!(
+            ok("GET /% HTTP/1.1\r\nHost: h\r\n\r\n").request.path_str(),
+            "/%"
         );
     }
 
