@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -179,6 +179,8 @@ fn assert_acked_prefix_intact(
     }
 }
 
+type ReadHook = Box<dyn FnOnce() + Send>;
+
 /// Recorded observations from [`SpyDir`] and [`SpyFile`].
 #[derive(Default)]
 struct SpyState {
@@ -188,8 +190,11 @@ struct SpyState {
     sync_writes: AtomicU64,
     async_writes: AtomicU64,
     set_len_zeros: Mutex<Vec<String>>,
+    file_syncs: Mutex<Vec<String>>,
     async_calls: Mutex<Vec<AsyncCall>>,
     buf_addrs: Mutex<Vec<usize>>,
+    before_read: Mutex<Option<(String, ReadHook)>>,
+    after_read: Mutex<Option<(String, ReadHook)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -367,7 +372,36 @@ impl File for SpyFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.read_at(offset, buf)
+        let before = {
+            let mut slot = self.state.before_read.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|(target, _)| target == &self.name)
+            {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = before {
+            hook();
+        }
+        let res = self.inner.read_at(offset, buf);
+        let after = {
+            let mut slot = self.state.after_read.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|(target, _)| target == &self.name)
+            {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = after {
+            hook();
+        }
+        res
     }
 
     fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -384,6 +418,11 @@ impl File for SpyFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        self.state
+            .file_syncs
+            .lock()
+            .unwrap()
+            .push(self.name.clone());
         self.inner.sync()
     }
 
@@ -1663,5 +1702,576 @@ fn write_unit_portability_across_page_sizes() {
         let report =
             verify_segments(&*ReadOnlyDir::wrap(log), Some(reopened.superblock_state())).unwrap();
         assert!(report.is_clean(), "unit {unit}: {:?}", report.findings);
+    }
+}
+
+#[test]
+fn segment_reader_mid_batch_release_and_pool_zero_returns_out_of_range_or_none_never_corrupt() {
+    let cfg = SegmentConfig {
+        reuse_segments: 2,
+        data_sync_writes: true,
+        max_in_flight: 16,
+        max_group_batches: 4,
+        max_in_flight_bytes: 2 * 1024 * 1024,
+    };
+
+    // Case 1: reader resolves `1.rseg` (holding 1..=3) while probing LSN 4;
+    // before `read_at` runs, `Release { upto: 3 }` moves `1.rseg` into `.rpool`
+    // and zeroes it in place (`start = 4`). Must return `Ok(Lsn(4))`, never `Corrupt`.
+    {
+        let (disk, _) = formatted_disk(1201);
+        let spy = SpyDir::new(disk.dir(LOG), 4096, 4096);
+        let shape = shape_for(&*spy, 12);
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(spy.clone(), disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 3, 64);
+        assert_eq!(
+            store.run_append_group(frames.clone()).unwrap(),
+            vec![
+                (1, DiskDone::Done),
+                (2, DiskDone::Done),
+                (3, DiskDone::Done)
+            ]
+        );
+        let enter = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let enter_r = enter.clone();
+        let done_r = done.clone();
+        *spy.state.before_read.lock().unwrap() = Some((
+            segment_file(1),
+            Box::new(move || {
+                enter_r.wait();
+                done_r.wait();
+            }),
+        ));
+        let mut reader = store.reader();
+        let res = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                let mut rows = Vec::new();
+                let next = reader.read(Lsn(4), 10, &mut |lsn, rec| {
+                    rows.push((lsn.0, rec.to_vec()));
+                    Ok(())
+                })?;
+                Ok::<_, LogError>((next, rows))
+            });
+            enter.wait();
+            release_through(&mut store, &frames[2].1);
+            assert_eq!(store.pooled_segments(), 1);
+            done.wait();
+            handle.join().unwrap()
+        });
+        assert_eq!(res.unwrap(), (Lsn(4), Vec::new()));
+    }
+
+    // Cases 2 and 3: reader passes `read()`'s loop-top `start` check for LSN 1;
+    // release + in-place pool zero runs either before `read_at` (`Bad`) or
+    // after `read_at` (`Hit`). Both must report `OutOfRange(Lsn(1))`.
+    for after in [false, true] {
+        let (disk, _) = formatted_disk(if after { 1203 } else { 1202 });
+        let spy = SpyDir::new(disk.dir(LOG), 4096, 4096);
+        let shape = shape_for(&*spy, 12);
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(spy.clone(), disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 3, 64);
+        let out = store.run_append_group(frames.clone()).unwrap();
+        assert!(out.iter().all(|(_, d)| *d == DiskDone::Done));
+
+        let enter = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let enter_r = enter.clone();
+        let done_r = done.clone();
+        let hook: ReadHook = Box::new(move || {
+            enter_r.wait();
+            done_r.wait();
+        });
+        if after {
+            *spy.state.after_read.lock().unwrap() = Some((segment_file(1), hook));
+        } else {
+            *spy.state.before_read.lock().unwrap() = Some((segment_file(1), hook));
+        }
+        let mut reader = store.reader();
+        let err = std::thread::scope(|s| {
+            let handle = s.spawn(move || reader.read(Lsn(1), 10, &mut |_, _| Ok(())));
+            enter.wait();
+            release_through(&mut store, &frames[2].1);
+            assert_eq!(store.pooled_segments(), 1);
+            done.wait();
+            handle.join().unwrap()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, LogError::OutOfRange(Lsn(1))),
+            "after={after}: got {err:?}"
+        );
+    }
+
+    // Case 4: reader probes LSN 2 when only batch 1 exists (`Got::Nothing`),
+    // while `Release { upto: 3 }` advances `start` to 4 mid-`batch()`.
+    {
+        let (disk, _) = formatted_disk(1204);
+        let spy = SpyDir::new(disk.dir(LOG), 4096, 4096);
+        let shape = shape_for(&*spy, 12);
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(spy.clone(), disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 1, 64);
+        assert_eq!(
+            store.run_append_group(frames).unwrap(),
+            vec![(1, DiskDone::Done)]
+        );
+        let enter = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        let enter_r = enter.clone();
+        let done_r = done.clone();
+        *spy.state.after_read.lock().unwrap() = Some((
+            segment_file(1),
+            Box::new(move || {
+                enter_r.wait();
+                done_r.wait();
+            }),
+        ));
+        let mut reader = store.reader();
+        let err = std::thread::scope(|s| {
+            let handle = s.spawn(move || reader.read(Lsn(2), 10, &mut |_, _| Ok(())));
+            enter.wait();
+            assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Done);
+            done.wait();
+            handle.join().unwrap()
+        })
+        .unwrap_err();
+        assert!(matches!(err, LogError::OutOfRange(Lsn(2))), "got {err:?}");
+    }
+
+    // Case 5: cached reader holds `cur = seg 1` across release, in-place zero,
+    // and pool reuse into a later segment.
+    {
+        let (disk, _) = formatted_disk(1205);
+        let log = disk.dir(LOG);
+        let shape = shape_for(&*log, 8);
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log, disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 12, 64);
+        let res = store.run_append_group(frames[..4].to_vec()).unwrap();
+        assert!(res.iter().all(|(_, d)| *d == DiskDone::Done));
+        let mut cached = store.reader();
+        let mut got = Vec::new();
+        assert_eq!(
+            cached
+                .read(Lsn(1), 1, &mut |lsn, _| {
+                    got.push(lsn.0);
+                    Ok(())
+                })
+                .unwrap(),
+            Lsn(2)
+        );
+        assert_eq!(got, vec![1]);
+
+        release_through(&mut store, &frames[3].1);
+        assert_eq!(store.pooled_segments(), 1);
+        assert_eq!(cached.read(Lsn(5), 4, &mut |_, _| Ok(())).unwrap(), Lsn(5));
+        let res = store.run_append_group(frames[4..].to_vec()).unwrap();
+        assert!(res.iter().all(|(_, d)| *d == DiskDone::Done));
+        assert!(store.counters().segments_reused >= 1);
+        assert!(matches!(
+            cached.read(Lsn(1), 1, &mut |_, _| Ok(())),
+            Err(LogError::OutOfRange(Lsn(1)))
+        ));
+        let mut tail = Vec::new();
+        let next = cached
+            .read(Lsn(5), 20, &mut |lsn, _| {
+                tail.push(lsn.0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next, Lsn(13));
+        assert_eq!(tail, (5..=12).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn sync_mode_issue_write_error_fails_all_pending_and_mid_sync_enable_does_not_livelock() {
+    // Part A: wave-1 synchronous `issue_write` error fails carried + queued batches in FIFO order.
+    {
+        let (disk, _) = formatted_disk(1210);
+        let log = disk.dir(LOG);
+        let shape = shape_for(&*log, 16);
+        let cfg = SegmentConfig {
+            reuse_segments: 0,
+            data_sync_writes: false,
+            max_in_flight: 8,
+            max_group_batches: 2,
+            max_in_flight_bytes: 1024 * 1024,
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log.clone(), disk.dir(META), shape, cfg).unwrap();
+        store.warm_spare();
+        assert!(store.poll_spare());
+        let frames = make_frames(1, 0, 3, 64);
+        for (first, frame) in &frames {
+            store.enqueue_append(*first, frame.clone()).unwrap();
+        }
+        disk.fail_next_writes_in(LOG, 1);
+        let step = store.step_appends();
+        assert!(store.stopped());
+        assert!(!step.active && !step.waiting);
+        assert_eq!(
+            step.done,
+            vec![
+                (1, DiskDone::Failed),
+                (2, DiskDone::Failed),
+                (3, DiskDone::Failed),
+            ]
+        );
+        let frozen = disk.stats_in(LOG);
+        assert!(store.step_appends().done.is_empty());
+        assert_eq!(disk.stats_in(LOG), frozen);
+        drop(store);
+        disk.crash();
+        let (_, boot, _) = SegmentStore::boot(log, disk.dir(META), shape).unwrap();
+        assert!(boot.batches.is_empty());
+    }
+
+    // Part B: wave-2 shared-mark synchronous `issue_write` error fails covered + carried + queued.
+    {
+        let (disk, _) = formatted_disk(1211);
+        let log = disk.dir(LOG);
+        let shape = shape_for(&*log, 20);
+        let cfg = SegmentConfig {
+            reuse_segments: 0,
+            data_sync_writes: false,
+            max_in_flight: 16,
+            max_group_batches: 2,
+            max_in_flight_bytes: 1024 * 1024,
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log.clone(), disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 6, 64);
+        assert_eq!(
+            store.run_append_group(vec![frames[0].clone()]).unwrap(),
+            vec![(1, DiskDone::Done)]
+        );
+        for (first, frame) in &frames[1..] {
+            store.enqueue_append(*first, frame.clone()).unwrap();
+        }
+        // Step 1 writes wave 1 ([2, 3]) synchronously (`write_at`).
+        let s1 = store.step_appends();
+        assert!(s1.done.is_empty() && s1.active && !s1.waiting);
+        // Step 2 syncs wave 1 (`awaiting_mark = [2, 3]`) and immediately calls
+        // synchronous `write_at` for wave 2 (covering [2, 3], carrying [4, 5], leaving [6] queued).
+        disk.fail_next_writes_in(LOG, 1);
+        let s2 = store.step_appends();
+        assert!(store.stopped());
+        assert!(!s2.active && !s2.waiting);
+        assert_eq!(
+            s2.done,
+            vec![
+                (2, DiskDone::Failed),
+                (3, DiskDone::Failed),
+                (4, DiskDone::Failed),
+                (5, DiskDone::Failed),
+                (6, DiskDone::Failed),
+            ]
+        );
+        let frozen = disk.stats_in(LOG);
+        assert!(store.step_appends().done.is_empty());
+        assert_eq!(disk.stats_in(LOG), frozen);
+        drop(store);
+        disk.crash();
+        let (mut reopened, boot, _) = SegmentStore::boot(log, disk.dir(META), shape).unwrap();
+        assert_acked_prefix_intact(&boot, &mut reopened, &frames, 1, "sync wave2 write fail");
+    }
+
+    // Part C: calling `enable_data_sync_writes()` while a synchronous write is
+    // unsettled settles via `sync()` without livelock and switches later writes to async.
+    {
+        let (disk, _) = formatted_disk(1212);
+        let spy = SpyDir::new(disk.dir(LOG), 4096, 4096);
+        let shape = shape_for(&*spy, 16);
+        let cfg = SegmentConfig {
+            data_sync_writes: false,
+            ..SegmentConfig::default()
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(spy.clone(), disk.dir(META), shape, cfg).unwrap();
+        store.warm_spare();
+        assert!(store.poll_spare());
+        let frames = make_frames(1, 0, 2, 64);
+        let mut pending = store.begin(DiskOp::Append {
+            first: 1,
+            frame: frames[0].1.clone(),
+        });
+        assert!(spy.state.sync_writes.load(Ordering::Relaxed) >= 1);
+        assert_eq!(spy.state.async_writes.load(Ordering::Relaxed), 0);
+
+        store.enable_data_sync_writes();
+        let mut finished = None;
+        for _ in 0..32 {
+            if let Some(done) = store.step(&mut pending) {
+                finished = Some(done);
+                break;
+            }
+            assert!(
+                !pending.waiting() || spy.state.async_writes.load(Ordering::Relaxed) >= 1,
+                "synchronous first write must settle via sync() instead of polling an absent async write"
+            );
+        }
+        assert_eq!(finished, Some(DiskDone::Done));
+        assert!(spy.state.async_writes.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 2,
+                frame: frames[1].1.clone(),
+            }),
+            DiskDone::Done
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 1 }),
+            DiskDone::Read(Some(frames[0].1.clone()))
+        );
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(frames[1].1.clone()))
+        );
+    }
+}
+
+#[test]
+fn post_full_release_empty_log_enforces_base_and_parent_hash() {
+    let (disk, _) = formatted_disk(1220);
+    let log = disk.dir(LOG);
+    let shape = shape_for(&*log, 12);
+    let cfg = SegmentConfig {
+        reuse_segments: 1,
+        data_sync_writes: true,
+        ..SegmentConfig::default()
+    };
+    let (mut store, _, _) =
+        SegmentStore::boot_with_config(log, disk.dir(META), shape, cfg).unwrap();
+    let frames = make_frames(1, 0, 5, 64);
+    let h4 = header_of(&frames[3].1);
+    let bad_parent = make_frames(5, h4.hash() ^ 1, 1, 64).pop().unwrap();
+    let gap = make_frames(6, h4.hash(), 1, 64).pop().unwrap();
+
+    // Brand-new empty log also rejects starting at 2 or wrong parent hash.
+    assert_eq!(
+        store
+            .enqueue_append(2, frames[1].1.clone())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let bad_genesis = make_frames(1, 99, 1, 64).pop().unwrap();
+    assert_eq!(
+        store
+            .run_append_group(vec![bad_genesis])
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!store.stopped());
+
+    // Append 1..=4, then release all four so the segment list is empty (`base = 4`).
+    let res = store.run_append_group(frames[..4].to_vec()).unwrap();
+    assert!(res.iter().all(|(_, d)| *d == DiskDone::Done));
+    release_through(&mut store, &frames[3].1);
+
+    for (label, candidate) in [
+        ("below base (1)", frames[0].clone()),
+        ("at base (4)", frames[3].clone()),
+        ("gap above base (6)", gap),
+        ("wrong parent at base+1 (5)", bad_parent),
+    ] {
+        assert_eq!(
+            store
+                .enqueue_append(candidate.0, candidate.1.clone())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput,
+            "enqueue_append: {label}"
+        );
+        assert_eq!(
+            store.run_append_group(vec![candidate]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "run_append_group: {label}"
+        );
+        assert!(!store.stopped(), "{label}");
+        assert!(!store.has_pending_appends(), "{label}");
+    }
+
+    // Valid continuation at `base + 1 = 5` chaining onto `h4.hash()` succeeds.
+    assert_eq!(
+        store.run_append_group(vec![frames[4].clone()]).unwrap(),
+        vec![(5, DiskDone::Done)]
+    );
+    assert_eq!(
+        store.run(DiskOp::Read { first: 5 }),
+        DiskDone::Read(Some(frames[4].1.clone()))
+    );
+}
+
+#[test]
+fn standalone_and_grouped_operations_reject_interleaving_both_ways() {
+    // Direction 1: active standalone `Read` and synchronous `Append` (both with
+    // `disk.in_flight == None`) reject grouped appends without stopping the store
+    // and suppress `warm_spare()` until `step()` finishes the standalone op.
+    {
+        let (disk, _) = formatted_disk(1230);
+        let log = disk.dir(LOG);
+        let shape = shape_for(&*log, 16);
+        let cfg = SegmentConfig {
+            data_sync_writes: false,
+            ..SegmentConfig::default()
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log, disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 4, 64);
+
+        let mut read_pending = store.begin(DiskOp::Read { first: 1 });
+        assert_eq!(
+            store
+                .enqueue_append(1, frames[0].1.clone())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store
+                .run_append_group(vec![frames[0].clone()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        store.warm_spare();
+        assert!(!store.poll_spare());
+        assert!(!store.stopped());
+        assert_eq!(store.step(&mut read_pending), Some(DiskDone::Read(None)));
+
+        // Re-enabled after `Read` completes; now hold an unsettled synchronous `Append`.
+        store.warm_spare();
+        assert!(store.poll_spare());
+        let mut append_pending = store.begin(DiskOp::Append {
+            first: 1,
+            frame: frames[0].1.clone(),
+        });
+        assert_eq!(
+            store
+                .enqueue_append(2, frames[1].1.clone())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store
+                .run_append_group(vec![frames[1].clone()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!store.stopped());
+        loop {
+            if let Some(done) = store.step(&mut append_pending) {
+                assert_eq!(done, DiskDone::Done);
+                break;
+            }
+        }
+        assert_eq!(
+            store.run_append_group(frames[1..3].to_vec()).unwrap(),
+            vec![(2, DiskDone::Done), (3, DiskDone::Done)]
+        );
+    }
+
+    // Direction 2: pending grouped appends reject `begin_tidy()` and fail a
+    // standalone `begin()`/`step()`, and `run_append_group()` on the stopped
+    // store drains the earlier queued batch before the newly supplied ones.
+    {
+        let (disk, _) = formatted_disk(1231);
+        let log = disk.dir(LOG);
+        let shape = shape_for(&*log, 16);
+        let cfg = SegmentConfig {
+            data_sync_writes: true,
+            ..SegmentConfig::default()
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log, disk.dir(META), shape, cfg).unwrap();
+        let frames = make_frames(1, 0, 3, 64);
+        store.enqueue_append(1, frames[0].1.clone()).unwrap();
+        assert!(store.begin_tidy().is_none());
+
+        let mut bad = store.begin(DiskOp::Read { first: 1 });
+        assert_eq!(store.step(&mut bad), Some(DiskDone::Failed));
+        assert!(store.stopped());
+        assert!(store.has_pending_appends());
+
+        let outcomes = store.run_append_group(frames[1..3].to_vec()).unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                (1, DiskDone::Failed),
+                (2, DiskDone::Failed),
+                (3, DiskDone::Failed),
+            ]
+        );
+        assert!(!store.has_pending_appends());
+    }
+
+    // Duplicate `.rpool` alongside a live `.rseg` with the same sequence number
+    // is unlinked on boot without calling `set_len(0)` or `sync()`, while an
+    // unrelated non-empty excess `.rpool` is still emptied before unlinking.
+    {
+        let (disk, _) = formatted_disk(1232);
+        let raw_log = disk.dir(LOG);
+        let shape = shape_for(&*raw_log, 8);
+        let frames = make_frames(1, 0, 1, 64);
+        let (mut store, _, _) = SegmentStore::boot(raw_log.clone(), disk.dir(META), shape).unwrap();
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: frames[0].1.clone(),
+            }),
+            DiskDone::Done
+        );
+        drop(store);
+
+        let mut dup = raw_log.create(&pool_file(1)).unwrap();
+        dup.write_at(0, &vec![0x5a; shape.segment_bytes() as usize])
+            .unwrap();
+        dup.sync().unwrap();
+        drop(dup);
+
+        let mut excess = raw_log.create(&pool_file(99)).unwrap();
+        excess
+            .write_at(0, &vec![0x3c; shape.segment_bytes() as usize])
+            .unwrap();
+        excess.sync().unwrap();
+        drop(excess);
+        raw_log.sync().unwrap();
+
+        let spy = SpyDir::new(raw_log.clone(), 4096, 4096);
+        let cfg = SegmentConfig {
+            reuse_segments: 1,
+            ..SegmentConfig::default()
+        };
+        let (mut reopened, boot, _) =
+            SegmentStore::boot_with_config(spy.clone(), disk.dir(META), shape, cfg).unwrap();
+        assert_eq!(boot.batches.len(), 1);
+        assert_eq!(
+            reopened.run(DiskOp::Read { first: 1 }),
+            DiskDone::Read(Some(frames[0].1.clone()))
+        );
+        assert!(!raw_log.exists(&pool_file(1)).unwrap());
+        assert!(!raw_log.exists(&pool_file(99)).unwrap());
+        let zeros = spy.state.set_len_zeros.lock().unwrap();
+        assert!(
+            !zeros.contains(&pool_file(1)),
+            "duplicate .rpool must never be truncated to zero: {zeros:?}"
+        );
+        assert!(
+            zeros.contains(&pool_file(99)),
+            "non-duplicate non-empty excess .rpool should still be emptied: {zeros:?}"
+        );
+        let syncs = spy.state.file_syncs.lock().unwrap();
+        assert!(
+            !syncs.contains(&pool_file(1)),
+            "duplicate .rpool must not be synced during boot eligibility scan: {syncs:?}"
+        );
     }
 }

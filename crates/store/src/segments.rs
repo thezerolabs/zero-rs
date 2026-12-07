@@ -753,6 +753,8 @@ impl Disk {
             let mem_align = file.direct_mem_align();
             let direct_align = file.direct_align();
             let direct = direct_align > 1
+                && !bytes.is_empty()
+                && bytes.len() <= (1 << 30)
                 && offset.is_multiple_of(direct_align as u64)
                 && bytes.len().is_multiple_of(direct_align);
             let from = lead(&mut buf, mem_align, bytes.len());
@@ -768,7 +770,7 @@ impl Disk {
 
     /// Settles a segment write previously started by [`Disk::issue_write`].
     fn settle_write(&mut self, seq: u64) -> io::Result<bool> {
-        if self.polled {
+        if self.in_flight == Some(seq) {
             match self.file(seq)?.poll_write_sync() {
                 None => Ok(false),
                 Some((mut buf, result)) => {
@@ -1134,6 +1136,8 @@ enum Piece {
     SyncSeg {
         seq: u64,
         spare: bool,
+        durable_write: bool,
+        fill_bytes: u64,
     },
     SetLen {
         seq: u64,
@@ -1192,15 +1196,31 @@ fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
                     });
                     offset += chunk.len() as u64;
                 }
-                out.push_back(Piece::SyncSeg { seq, spare: false });
+                out.push_back(Piece::SyncSeg {
+                    seq,
+                    spare: false,
+                    durable_write: true,
+                    fill_bytes: 0,
+                });
             }
             Io::SetLen { seq, units, spare } => {
                 out.push_back(Piece::SetLen { seq, units, spare });
-                out.push_back(Piece::SyncSeg { seq, spare });
+                out.push_back(Piece::SyncSeg {
+                    seq,
+                    spare,
+                    durable_write: false,
+                    fill_bytes: 0,
+                });
             }
             Io::Fill { seq, from } => {
+                let fill_bytes = shape.segment_bytes().saturating_sub(shape.at(from));
                 out.push_back(Piece::Fill { seq, from });
-                out.push_back(Piece::SyncSeg { seq, spare: false });
+                out.push_back(Piece::SyncSeg {
+                    seq,
+                    spare: false,
+                    durable_write: false,
+                    fill_bytes,
+                });
             }
             Io::Unlink { seq, spare } => {
                 out.push_back(Piece::UnlinkSeg { seq, spare });
@@ -1535,6 +1555,10 @@ pub struct SegmentStore {
     config: SegmentConfig,
     /// Bounded queue and pipeline for grouped appends.
     group: AppendGroup,
+    /// Whether a standalone [`Pending`] operation returned by
+    /// [`SegmentStore::begin`] or [`SegmentStore::begin_tidy`] has not yet
+    /// completed through [`SegmentStore::step`].
+    standalone_active: bool,
     /// The directory of the replica's snapshots, if it keeps any.
     snapshots: Option<Arc<dyn Dir>>,
     /// The file of the snapshot last read for a peer, checked whole when
@@ -1768,19 +1792,22 @@ impl SegmentStore {
         let mut kept_pool: VecDeque<u64> = VecDeque::new();
         let mut drop_pool: Vec<(u64, bool)> = Vec::new();
         for &pseq in &pool_seqs {
-            let mut file = log.open(&pool_file(pseq))?;
-            file.sync()?;
-            let len = file.len()?;
             let duplicate = seqs.binary_search(&pseq).is_ok();
-            let reusable = !duplicate
+            let mut file = log.open(&pool_file(pseq))?;
+            let len = file.len()?;
+            let eligible = !duplicate
                 && kept_pool.len() < config.reuse_segments
-                && len == shape.segment_bytes()
-                && file_is_zero(&*file, len)?;
-            if reusable {
-                kept_pool.push_back(pseq);
-            } else {
-                drop_pool.push((pseq, len > 0));
+                && len == shape.segment_bytes();
+            if eligible {
+                file.sync()?;
+                if file_is_zero(&*file, len)? {
+                    kept_pool.push_back(pseq);
+                    continue;
+                }
             }
+            // Never truncate a `.rpool` sharing a sequence number with a live
+            // `.rseg` in case both names refer to the same inode.
+            drop_pool.push((pseq, len > 0 && !duplicate));
         }
         let mut scans = Vec::with_capacity(seqs.len());
         for &seq in &seqs {
@@ -2092,6 +2119,7 @@ impl SegmentStore {
             shared,
             config,
             group: AppendGroup::default(),
+            standalone_active: false,
             snapshots: None,
             sending: None,
             superblock,
@@ -2254,6 +2282,9 @@ impl SegmentStore {
         } else {
             self.job(op).unwrap_or(Job::Failed)
         };
+        if !matches!(job, Job::Failed) {
+            self.standalone_active = true;
+        }
         Pending {
             job,
             waiting: false,
@@ -2264,7 +2295,7 @@ impl SegmentStore {
     /// sync, or one file removal), or returns `None` when nothing parked
     /// can move back to the segments.
     pub fn begin_tidy(&mut self) -> Option<Pending> {
-        if self.stopped || !self.group.is_idle() {
+        if self.stopped || !self.group.is_idle() || self.standalone_active {
             return None;
         }
         if self.tidy.is_none() {
@@ -2282,6 +2313,7 @@ impl SegmentStore {
                 }
             }
         }
+        self.standalone_active = true;
         Some(Pending {
             job: Job::Tidy,
             waiting: false,
@@ -2294,7 +2326,7 @@ impl SegmentStore {
     /// stopped.
     pub fn step(&mut self, pending: &mut Pending) -> Option<DiskDone> {
         pending.waiting = false;
-        let done = if self.stopped {
+        let done = if self.stopped || !self.group.is_idle() {
             DiskDone::Failed
         } else {
             match self.advance(pending) {
@@ -2303,6 +2335,7 @@ impl SegmentStore {
                 Err(_) => DiskDone::Failed,
             }
         };
+        self.standalone_active = false;
         if done == DiskDone::Failed {
             // Nothing of it is tried again.
             pending.job = Job::Failed;
@@ -2394,7 +2427,11 @@ impl SegmentStore {
     /// Begins preparing the next segment file ahead of the append path when no
     /// spare is currently prepared or being prepared.
     pub fn warm_spare(&mut self) {
-        if !self.stopped && self.disk.spare == Spare::None && self.group.is_idle() {
+        if !self.stopped
+            && !self.standalone_active
+            && self.disk.spare == Spare::None
+            && self.group.is_idle()
+        {
             let next = self.next_seq();
             self.fresh_from = self.fresh_from.max(next.saturating_add(1));
             self.disk.prepare(next);
@@ -2456,20 +2493,19 @@ impl SegmentStore {
     /// without stopping the store when the batch is malformed, breaks position
     /// or chain order, exceeds a segment or `max_in_flight_bytes`, or cannot
     /// join the fast segment tail (open end, non-empty park, active un-park,
-    /// or standalone in-flight write).
+    /// or standalone operation).
     pub fn enqueue_append(&mut self, first: u64, frame: Bytes) -> io::Result<()> {
         if self.stopped {
             return Err(io::Error::other("the store has stopped"));
         }
-        if self.disk.in_flight.is_some() && self.group.in_flight.is_none() {
+        if self.standalone_active
+            || (self.disk.in_flight.is_some() && self.group.in_flight.is_none())
+        {
             return Err(refuse(
-                "cannot enqueue a grouped append while a standalone write is in flight",
+                "cannot enqueue a grouped append while a standalone operation is active",
             ));
         }
-        let (prev_last, prev_hash) = match self.group.enqueued_tip {
-            Some((last, hash)) => (Some(last), Some(hash)),
-            None => (self.last, self.hash),
-        };
+        let (prev_last, prev_hash) = self.expected_group_tip();
         let (header, units, padded_bytes) =
             self.validate_group_append(first, &frame, prev_last, prev_hash)?;
         if padded_bytes > self.config.max_in_flight_bytes {
@@ -2691,7 +2727,10 @@ impl SegmentStore {
 
     /// Validates and appends all batches in `appends` using bounded coalesced
     /// writes and shared completion marks, returning each batch's outcome in
-    /// strict input order.
+    /// strict input order. Any batches already pending from earlier
+    /// [`SegmentStore::enqueue_append`] calls are drained ahead of `appends`
+    /// and appear first in the returned list (including failure reports on a
+    /// stopped store).
     ///
     /// Invalid inputs are rejected before changing store state or issuing disk
     /// writes. When `appends` exceeds `max_in_flight` or
@@ -2702,24 +2741,30 @@ impl SegmentStore {
         &mut self,
         appends: Vec<(u64, Bytes)>,
     ) -> io::Result<Vec<(u64, DiskDone)>> {
+        if self.stopped {
+            let mut out = if self.group.is_idle() {
+                Vec::with_capacity(appends.len())
+            } else {
+                self.fail_group()
+            };
+            out.extend(
+                appends
+                    .into_iter()
+                    .map(|(first, _)| (first, DiskDone::Failed)),
+            );
+            return Ok(out);
+        }
         if appends.is_empty() {
             return Ok(Vec::new());
         }
-        if self.stopped {
-            return Ok(appends
-                .into_iter()
-                .map(|(first, _)| (first, DiskDone::Failed))
-                .collect());
-        }
-        if self.disk.in_flight.is_some() && self.group.in_flight.is_none() {
+        if self.standalone_active
+            || (self.disk.in_flight.is_some() && self.group.in_flight.is_none())
+        {
             return Err(refuse(
-                "cannot run a grouped append while a standalone write is in flight",
+                "cannot run a grouped append while a standalone operation is active",
             ));
         }
-        let (mut prev_last, mut prev_hash) = match self.group.enqueued_tip {
-            Some((last, hash)) => (Some(last), Some(hash)),
-            None => (self.last, self.hash),
-        };
+        let (mut prev_last, mut prev_hash) = self.expected_group_tip();
         for (first, frame) in &appends {
             let (header, _, padded_bytes) =
                 self.validate_group_append(*first, frame, prev_last, prev_hash)?;
@@ -2766,6 +2811,19 @@ impl SegmentStore {
             if step.waiting {
                 self.disk.wait();
             }
+        }
+    }
+
+    /// Returns `(prev_last, prev_hash)` that the next grouped append must
+    /// continue from, mirroring [`SegmentStore::can_unpark_front`] so an empty
+    /// or fully released log enforces `base + 1` and `base_hash`.
+    fn expected_group_tip(&self) -> (Option<u64>, Option<u64>) {
+        match self.group.enqueued_tip {
+            Some((last, hash)) => (Some(last), Some(hash)),
+            None => match self.last {
+                Some(last) => (Some(last), self.hash),
+                None => (Some(self.base), self.base_hash),
+            },
         }
     }
 
@@ -2856,7 +2914,11 @@ impl SegmentStore {
             .try_fold(0u32, |acc, q| acc.checked_add(q.units))
             .ok_or_else(|| refuse("grouped append wave overflows segment units"))?;
         let extra = if fresh { 2usize } else { 1usize };
-        let mut bytes = Vec::with_capacity((total_units as usize + extra) * shape.unit());
+        let cap_bytes = (total_units as usize)
+            .checked_add(extra)
+            .and_then(|u| u.checked_mul(shape.unit()))
+            .ok_or_else(|| refuse("grouped append write buffer overflows memory"))?;
+        let mut bytes = Vec::with_capacity(cap_bytes);
         let Some(first_item) = taken.first() else {
             return Err(io::Error::other("cannot encode an empty append wave"));
         };
@@ -3574,10 +3636,25 @@ impl SegmentStore {
                         Piece::Write { seq, offset, bytes } => {
                             self.disk.file(seq)?.write_at(offset, &bytes)?;
                         }
-                        Piece::SyncSeg { seq, spare } => match self.disk.file(seq) {
+                        Piece::SyncSeg {
+                            seq,
+                            spare,
+                            durable_write,
+                            fill_bytes,
+                        } => match self.disk.file(seq) {
                             Ok(file) => {
                                 file.sync()?;
                                 self.disk.counters.data_syncs += 1;
+                                if durable_write {
+                                    self.disk.counters.durable_writes += 1;
+                                }
+                                if fill_bytes > 0 {
+                                    self.disk.counters.write_through_bytes = self
+                                        .disk
+                                        .counters
+                                        .write_through_bytes
+                                        .saturating_add(fill_bytes);
+                                }
                             }
                             Err(e) if spare && e.kind() == io::ErrorKind::NotFound => {}
                             Err(e) => return Err(e),
@@ -6151,15 +6228,26 @@ impl SegmentReader {
                 }
             }
         }
+        let start = self.shared.start.load(Ordering::SeqCst);
         match got {
-            Got::Hit(_) if lsn < self.shared.start.load(Ordering::SeqCst) => {
+            // A reader that raced with release past `lsn` says so regardless
+            // of whether its probe hit, missed, or read recycled bytes.
+            Got::Hit(_) | Got::Nothing | Got::Bad(..) if lsn < start => {
                 Err(LogError::OutOfRange(Lsn(lsn)))
             }
             Got::Hit(header) => Ok(Some(header)),
             Got::Nothing => Ok(None),
-            // A reader that was inside a released or recycled segment says so.
-            Got::Bad(..) if lsn < self.shared.start.load(Ordering::SeqCst) => {
-                Err(LogError::OutOfRange(Lsn(lsn)))
+            // Probing past the released prefix against a cached, now-recycled
+            // segment leaves `Bad(first, _)` for a released slot whose segment
+            // has since been dropped from `cur` on refresh.
+            Got::Bad(first, _)
+                if first < start
+                    && self
+                        .cur
+                        .as_ref()
+                        .is_none_or(|(idx, _)| idx.find(lsn).is_none_or(|s| s.first != first)) =>
+            {
+                Ok(None)
             }
             Got::Bad(first, detail) => Err(LogError::Corrupt {
                 lsn: Lsn(first),
