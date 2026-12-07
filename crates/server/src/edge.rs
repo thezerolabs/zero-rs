@@ -3310,6 +3310,10 @@ impl<A: App> Edge<A> {
                     backend.can_attach_conn = allow_attach;
                     backend.draining = draining;
                 }
+                let (write_budget, frame_budget) = match allowance.as_mut() {
+                    Some(a) => (a.write.as_mut(), a.frames.as_deref_mut()),
+                    None => (None, None),
+                };
                 let mut held = Held {
                     socket: &mut conn.socket,
                     writable: &mut conn.writable,
@@ -3319,7 +3323,7 @@ impl<A: App> Edge<A> {
                     upgrade: &mut conn.upgrade,
                     pool: &mut self.pool,
                     allow_read: true,
-                    write_budget: allowance.as_mut().and_then(|a| a.write.as_mut()),
+                    write_budget,
                     plaintext_written: 0,
                     budget_write_blocked: false,
                     budget_read_blocked: false,
@@ -3333,7 +3337,7 @@ impl<A: App> Edge<A> {
                         &mut conn.state,
                         &conn.share,
                         &mut self.finished,
-                        allowance.as_mut().and_then(|a| a.frames.as_deref_mut()),
+                        frame_budget,
                     ),
                     now,
                 );
@@ -3621,7 +3625,8 @@ impl<A: App> Edge<A> {
                     slot.store(self.lent, Ordering::Relaxed);
                 }
             }
-            Err((mut docked, code)) => {
+            Err(rejected) => {
+                let (mut docked, code) = *rejected;
                 let ticket = docked.guard.cancel_ticket();
                 drop(docked.guard);
                 let mut conn = docked.conn;

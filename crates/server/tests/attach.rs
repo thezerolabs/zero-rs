@@ -405,7 +405,7 @@ fn a_command_on_an_attached_connection_crosses_no_thread_and_wakes_none() {
     assert!(rstats[0].take_in_turns > 0);
     assert!(rstats[0].hand_out_turns > 0);
     assert!(!rstats[0].dead);
-    assert!(rstats[0].latency.samples >= 21);
+    assert!(rstats[0].latency.count >= 21);
 
     drop(attached);
     drop(ordinary);
@@ -709,7 +709,7 @@ fn a_client_that_does_not_read_holds_up_no_other_connection_and_no_commit() {
     let payload = bytes::Bytes::from(vec![b'x'; 8 * 1024]);
     let producer = thread::spawn(move || {
         while !flood_flag.load(Ordering::Relaxed) {
-            let _ = handle.signal("firehose", payload.clone());
+            drop(handle.signal("firehose", payload.clone()));
             thread::sleep(Duration::from_micros(200));
         }
     });
@@ -1117,7 +1117,9 @@ fn a_second_server_on_the_same_runtime_attaches_again() {
 
     // Emit signals for the old subscription before and during Server 2 start.
     for _ in 0..8 {
-        let _ = handle.signal(&key0, bytes::Bytes::from_static(b"stale-push"));
+        let _ = handle
+            .signal(key0.as_str(), bytes::Bytes::from_static(b"stale-push"))
+            .wait();
     }
 
     // Server 2 reuses the lent resident ports with bumped lending generation.
@@ -1134,7 +1136,9 @@ fn a_second_server_on_the_same_runtime_attaches_again() {
 
     // Emit more signals for key0 while c2 holds the reused slab slot 0.
     for _ in 0..4 {
-        let _ = handle.signal(&key0, bytes::Bytes::from_static(b"stale-push-2"));
+        let _ = handle
+            .signal(key0.as_str(), bytes::Bytes::from_static(b"stale-push-2"))
+            .wait();
     }
 
     // c2 must receive ONLY its own query and command replies, never a stale push
@@ -1272,7 +1276,7 @@ fn attached_reads_do_not_starve_while_pushes_saturate_hand_out_budget() {
     let producer = thread::spawn(move || {
         while !flood_flag.load(Ordering::Relaxed) {
             for _ in 0..16 {
-                let _ = handle.signal("hot-topic", payload.clone());
+                drop(handle.signal("hot-topic", payload.clone()));
             }
             thread::sleep(Duration::from_micros(100));
         }
@@ -1440,6 +1444,12 @@ fn commit_latency_remains_bounded_while_attached_connections_saturate_budgets() 
         let p99 = samples_us[(samples_us.len() * 99) / 100];
         let max = *samples_us.last().unwrap();
         let rs = server.resident_stats();
+        eprintln!(
+            "saturated_budget_latency use_tls={use_tls} samples={} p50={p50}us p99={p99}us max={max}us take_in_max={}ns hand_out_max={}ns",
+            samples_us.len(),
+            rs[0].take_in_max_nanos,
+            rs[0].hand_out_max_nanos
+        );
         assert!(rs[0].take_in_turns > 0 && rs[0].take_in_max_nanos > 0);
         assert!(rs[0].hand_out_turns > 0 && rs[0].hand_out_max_nanos > 0);
         assert!(

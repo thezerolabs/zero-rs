@@ -172,6 +172,15 @@ pub(crate) struct DockedConn {
     pub(crate) trusted_at: u64,
 }
 
+impl std::fmt::Debug for DockedConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DockedConn")
+            .field("id", &self.conn.state.id())
+            .field("trusted_at", &self.trusted_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Outcome of a non-blocking [`Dock::try_take`] call on a partition thread.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TryTake {
@@ -231,7 +240,7 @@ impl Dock {
         }
         let reserved = self
             .taken
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.max_attached).then_some(n + 1)
             });
         if reserved.is_err() {
@@ -261,7 +270,7 @@ impl Dock {
     /// If the dock closed after [`Dock::reserve`], returns the connection back
     /// to the caller along with the refusal code (`ShuttingDown` or `Stopped`)
     /// so the edge can re-register it and reply `ATTACHED` with that code.
-    pub(crate) fn push(&self, docked: DockedConn) -> Result<(), (DockedConn, RefusalCode)> {
+    pub(crate) fn push(&self, docked: DockedConn) -> Result<(), Box<(DockedConn, RefusalCode)>> {
         let mut inner = match self.inner.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -271,7 +280,7 @@ impl Dock {
                 } else {
                     RefusalCode::Stopped
                 };
-                return Err((docked, code));
+                return Err(Box::new((docked, code)));
             }
         };
         if !inner.open {
@@ -280,7 +289,7 @@ impl Dock {
             } else {
                 RefusalCode::Stopped
             };
-            return Err((docked, code));
+            return Err(Box::new((docked, code)));
         }
         inner.waiting.push_back(docked);
         self.has_waiting.store(true, Ordering::SeqCst);

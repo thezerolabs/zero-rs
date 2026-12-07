@@ -478,10 +478,12 @@ mod tests {
         let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
         let all_wakers: Arc<[Arc<Waker>]> = Arc::from([waker.clone()]);
 
-        let mut config = ServerConfig::default();
-        config.edges = 1;
-        config.attach_to_partitions = true;
-        config.max_attached = 4;
+        let config = ServerConfig {
+            edges: 1,
+            attach_to_partitions: true,
+            max_attached: 4,
+            ..ServerConfig::default()
+        };
         let h1 = config.h1.clone();
         let h2 = config.h2.clone();
         let budget = Budget::new(config.memory_budget);
@@ -598,10 +600,12 @@ mod tests {
         let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
         let all_wakers: Arc<[Arc<Waker>]> = Arc::from([waker.clone()]);
 
-        let mut config = ServerConfig::default();
-        config.edges = 1;
-        config.attach_to_partitions = true;
-        config.max_attached = 4;
+        let config = ServerConfig {
+            edges: 1,
+            attach_to_partitions: true,
+            max_attached: 4,
+            ..ServerConfig::default()
+        };
         let h1 = config.h1.clone();
         let h2 = config.h2.clone();
         let budget = Budget::new(config.memory_budget);
