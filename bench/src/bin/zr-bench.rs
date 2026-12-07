@@ -9,7 +9,7 @@
 //!          [--ring deferred|single|coop|plain] [--direct-io on|off]
 //!          [--shared-flush on|off] [--bell on|off]
 //!          [--profile frugal|latency] [--pin-from N] [--edge-pin-from N]
-//!          [--prefault on|off] [--tls on|off]
+//!          [--prefault on|off] [--tls on|off] [--link tcp|shm]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -292,8 +292,8 @@ use zero_rs_bench::drive::{
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
-    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, ROUTING_SEED,
-    Wire, closed_loop, group_loop, h3, network, open_loop,
+    Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, Options, Placement, REPLICAS,
+    ROUTING_SEED, Wire, closed_loop, group_loop, h3, network, network_shm, open_loop,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
@@ -491,23 +491,57 @@ fn main() {
         let clients = options.clients;
         let depth = options.network_depth();
         let batch = options.batch;
-        let server = Server::builder(&runtime)
-            .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
-            .configure(|c| {
-                c.edges = options.edges;
-                c.pin_from = placement.edge_pin_from;
-            })
-            .start()
-            .expect("the server did not start");
-        let addr = server.addr(Protocol::Native).expect("a native listener");
-        let _ = network(addr, 1, &load, Duration::from_millis(300), depth, batch);
-        let began = so_far(Counted::of(&handle), listeners);
-        println!("{}", network(addr, 1, &load, duration, depth, batch));
-        load_in_loop(&load, listeners, began, Counted::of(&handle));
-        let began = so_far(Counted::of(&handle), listeners);
-        println!("{}", network(addr, clients, &load, duration, depth, batch));
-        load_in_loop(&load, listeners, began, Counted::of(&handle));
-        server.shutdown();
+        match options.link {
+            NetworkLink::Tcp => {
+                let server = Server::builder(&runtime)
+                    .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+                    .configure(|c| {
+                        c.edges = options.edges;
+                        c.pin_from = placement.edge_pin_from;
+                    })
+                    .start()
+                    .expect("the server did not start");
+                let addr = server.addr(Protocol::Native).expect("a native listener");
+                let _ = network(addr, 1, &load, Duration::from_millis(300), depth, batch);
+                let began = so_far(Counted::of(&handle), listeners);
+                println!("{}", network(addr, 1, &load, duration, depth, batch));
+                load_in_loop(&load, listeners, began, Counted::of(&handle));
+                let began = so_far(Counted::of(&handle), listeners);
+                println!("{}", network(addr, clients, &load, duration, depth, batch));
+                load_in_loop(&load, listeners, began, Counted::of(&handle));
+                server.shutdown();
+            }
+            NetworkLink::Shm => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos());
+                let shm_path = std::env::temp_dir()
+                    .join(format!("zr-bench-{}-{stamp}.sock", std::process::id()));
+                let server = Server::builder(&runtime)
+                    .listen_shm(&shm_path)
+                    .configure(|c| {
+                        c.edges = options.edges;
+                        c.pin_from = placement.edge_pin_from;
+                    })
+                    .start()
+                    .expect("the server did not start");
+                let path = server
+                    .shm_path()
+                    .expect("a shared-memory listener")
+                    .to_path_buf();
+                let _ = network_shm(&path, 1, &load, Duration::from_millis(300), depth, batch);
+                let began = so_far(Counted::of(&handle), listeners);
+                println!("{}", network_shm(&path, 1, &load, duration, depth, batch));
+                load_in_loop(&load, listeners, began, Counted::of(&handle));
+                let began = so_far(Counted::of(&handle), listeners);
+                println!(
+                    "{}",
+                    network_shm(&path, clients, &load, duration, depth, batch)
+                );
+                load_in_loop(&load, listeners, began, Counted::of(&handle));
+                server.shutdown();
+            }
+        }
     }
     if what == "h3" {
         let clients = options.clients;

@@ -42,7 +42,18 @@ const KNOWN: &[&str] = &[
     "direct-io",
     "shared-flush",
     "tls",
+    "link",
 ];
+
+/// Transport link used by `zr-bench network`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkLink {
+    /// Plain TCP over loopback (default).
+    #[default]
+    Tcp,
+    /// Local Unix-socket shared-memory ring pair.
+    Shm,
+}
 
 /// How many commands each caller of the closed loop and of `cluster` keeps
 /// on their way, unless `--depth` says.
@@ -93,6 +104,8 @@ pub struct Options {
     /// `--bell`: whether a partition whose write is on its way sleeps in
     /// its log until a sender rings its bell.
     pub bell: bool,
+    /// `--link tcp|shm`: transport link used by `network` (default `tcp`).
+    pub link: NetworkLink,
 }
 
 impl Options {
@@ -117,6 +130,11 @@ impl Options {
             Some(_) => args.num("duration", 5.0),
             None => args.num("seconds", 5.0),
         };
+        let link = match args.get("link") {
+            None | Some("tcp") => NetworkLink::Tcp,
+            Some("shm") => NetworkLink::Shm,
+            Some(other) => panic!("--link {other}: tcp or shm"),
+        };
         Options {
             what: what.to_string(),
             partitions: args.num("partitions", 4),
@@ -135,6 +153,7 @@ impl Options {
             edges: args.num("edges", 1),
             batch: args.num("batch", 0),
             bell: args.switch("bell", true),
+            link,
         }
     }
 
@@ -269,6 +288,7 @@ mod tests {
                 edges: 1,
                 batch: 0,
                 bell: true,
+                link: NetworkLink::Tcp,
             }
         );
         assert_eq!(defaults.duration(), Duration::from_secs(5));
@@ -327,6 +347,25 @@ mod tests {
             options(&["open", "--duration", "0.25"]).duration(),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn link_option_defaults_to_tcp_and_accepts_shm() {
+        assert_eq!(options(&["network"]).link, NetworkLink::Tcp);
+        assert_eq!(
+            options(&["network", "--link", "tcp"]).link,
+            NetworkLink::Tcp
+        );
+        assert_eq!(
+            options(&["network", "--link", "shm"]).link,
+            NetworkLink::Shm
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "--link rdma: tcp or shm")]
+    fn unknown_link_option_is_refused() {
+        let _ = options(&["network", "--link", "rdma"]);
     }
 
     fn placement(words: &[&str]) -> Placement {

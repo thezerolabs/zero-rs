@@ -64,6 +64,7 @@ pub mod view;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ use load::IdemKeys;
 
 pub use cluster::{ClusterStore, LocalGroup, REPLICAS, Wire, group_loop};
 pub use load::{Counted, Listeners, Load};
-pub use options::{Options, Placement};
+pub use options::{NetworkLink, Options, Placement};
 
 /// The routing seed of the bench's runtimes and groups. Fixed, so that every
 /// node, each in a process of its own, places keys alike, and a process that
@@ -605,6 +606,30 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 /// duration above zero sends from each client as many commands as `depth`
 /// holds, in whole batches when it sends batches. The report's time runs
 /// from the call to the last answer.
+#[derive(Clone)]
+enum NetworkTarget {
+    Tcp(SocketAddr),
+    Shm(PathBuf),
+}
+
+impl NetworkTarget {
+    fn label(&self) -> &'static str {
+        match self {
+            NetworkTarget::Tcp(_) => "network",
+            NetworkTarget::Shm(_) => "network (shm)",
+        }
+    }
+
+    fn connect(&self) -> Client {
+        match self {
+            NetworkTarget::Tcp(addr) => Client::connect(addr).expect("could not connect"),
+            NetworkTarget::Shm(path) => {
+                Client::connect_shm(path).expect("could not connect over shared memory")
+            }
+        }
+    }
+}
+
 pub fn network(
     addr: SocketAddr,
     clients: usize,
@@ -613,6 +638,45 @@ pub fn network(
     depth: usize,
     batch: usize,
 ) -> Report {
+    network_over(
+        NetworkTarget::Tcp(addr),
+        clients,
+        load,
+        duration,
+        depth,
+        batch,
+    )
+}
+
+/// Runs `clients` native clients over a local Unix-socket shared-memory ring
+/// pair at `path`, matching [`network`] in load shape and reporting.
+pub fn network_shm(
+    path: &Path,
+    clients: usize,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    network_over(
+        NetworkTarget::Shm(path.to_path_buf()),
+        clients,
+        load,
+        duration,
+        depth,
+        batch,
+    )
+}
+
+fn network_over(
+    target: NetworkTarget,
+    clients: usize,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    let label = target.label();
     let load = *load;
     let depth = depth.max(1);
     let batch = batch.min(depth);
@@ -621,23 +685,24 @@ pub fn network(
     let workers: Vec<_> = (0..clients.max(1))
         .map(|c| {
             let stop = stop.clone();
+            let target = target.clone();
             let first = c as u64 * 1_000_003;
             std::thread::spawn(move || {
                 if depth == 1 && batch == 0 {
-                    one_at_a_time(addr, first, load, duration, &stop)
+                    one_at_a_time(&target, first, load, duration, &stop)
                 } else {
-                    pipelined(addr, first, load, duration, &stop, depth, batch)
+                    pipelined(&target, first, load, duration, &stop, depth, batch)
                 }
             })
         })
         .collect();
     let name = if depth == 1 && batch == 0 {
-        format!("network: {clients} native clients, one command each on its way, {load}")
+        format!("{label}: {clients} native clients, one command each on its way, {load}")
     } else if batch == 0 {
-        format!("network: {clients} native clients, {depth} commands each on their way, {load}")
+        format!("{label}: {clients} native clients, {depth} commands each on their way, {load}")
     } else {
         format!(
-            "network: {clients} native clients, {depth} commands each on their way \
+            "{label}: {clients} native clients, {depth} commands each on their way \
              in batches of {batch}, {load}"
         )
     };
@@ -664,10 +729,10 @@ pub fn network(
     report
 }
 
-/// One client of [`network`] with one command at a time on its way, for
-/// `duration` from when its thread first runs.
+/// One client of [`network`] or [`network_shm`] with one command at a time on
+/// its way, for `duration` from when its thread first runs.
 fn one_at_a_time(
-    addr: SocketAddr,
+    target: &NetworkTarget,
     mut next: u64,
     load: Load,
     duration: Duration,
@@ -680,7 +745,7 @@ fn one_at_a_time(
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut idem = load.idem_keys();
-    let mut client = Client::connect(addr).expect("could not connect");
+    let mut client = target.connect();
     client
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("timeout");
@@ -704,11 +769,11 @@ fn one_at_a_time(
     (ops, failed, latency, BTreeMap::new())
 }
 
-/// One client of [`network`] that keeps `depth` commands on its way, in
-/// batches of `batch` unless that is 0, for `duration` from when its thread
-/// first runs.
+/// One client of [`network`] or [`network_shm`] that keeps `depth` commands on
+/// their way, in batches of `batch` unless that is 0, for `duration` from when
+/// its thread first runs.
 fn pipelined(
-    addr: SocketAddr,
+    target: &NetworkTarget,
     mut next: u64,
     load: Load,
     duration: Duration,
@@ -724,7 +789,7 @@ fn pipelined(
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
-    let mut client = Client::connect(addr).expect("could not connect");
+    let mut client = target.connect();
     client
         .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("timeout");

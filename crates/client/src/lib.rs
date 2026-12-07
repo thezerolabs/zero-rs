@@ -214,11 +214,19 @@ use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+#[cfg(unix)]
+use zr_io::shm::{
+    ReadStatus, ShmError, ShmLinkWake, ShmRawClientConfig, ShmReceiver, ShmSender, connect_shm_raw,
+};
 use zr_wire::{ClientCodec, ClientError as WireError, ClientEvent as WireEvent};
 
 use crate::inbox::Inbox;
@@ -244,6 +252,8 @@ pub use zr_core::{
 };
 pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
+#[cfg(unix)]
+pub use zr_io::shm::{PeerUidRule, ShmWakeMode};
 pub use zr_wire::{ClientConfig, FrameLimits};
 
 /// How many replies and pushes may wait to be received, unless
@@ -347,6 +357,376 @@ enum ReadEnd {
     Failed(Failure),
 }
 
+/// Underlying transport stream used by [`Client`]: TCP (plain or TLS) or, on
+/// Unix, a local shared-memory ring pair.
+enum ClientStream {
+    Tcp(Stream),
+    #[cfg(unix)]
+    Shm(Box<ShmStream>),
+}
+
+impl ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ClientStream::Tcp(stream) => stream.read(buf),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => shm.read(buf),
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            ClientStream::Tcp(stream) => stream.write(data),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => shm.write(data),
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.finish(),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => shm.finish(),
+        }
+    }
+
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => {
+                shm.nonblocking = nonblocking;
+                Ok(())
+            }
+        }
+    }
+
+    fn set_nodelay(&self, nodelay: bool) -> io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.socket().set_nodelay(nodelay),
+            #[cfg(unix)]
+            ClientStream::Shm(_) => Ok(()),
+        }
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.socket().set_read_timeout(timeout),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => {
+                shm.read_timeout = timeout;
+                Ok(())
+            }
+        }
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.socket().set_write_timeout(timeout),
+            #[cfg(unix)]
+            ClientStream::Shm(shm) => {
+                shm.write_timeout = timeout;
+                Ok(())
+            }
+        }
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            ClientStream::Tcp(stream) => stream.socket().peer_addr(),
+            #[cfg(unix)]
+            ClientStream::Shm(_) => Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "shared-memory connection has no IP peer address",
+            )),
+        }
+    }
+}
+
+/// Blocking byte-stream wrapper over a client-side shared-memory ring pair.
+#[cfg(unix)]
+struct ShmStream {
+    tx: ShmSender,
+    rx: ShmReceiver,
+    wake: Option<ShmLinkWake>,
+    /// Staging buffer for one inbound ring frame; unread slice is `rx_buf[rx_pos..]`.
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    /// Cumulative inbound bytes drained since the last outbound write; once it
+    /// reaches a quarter of `rx.capacity()`, notify the server wake pipe so
+    /// large multi-ring replies resume immediately.
+    rx_credit_bytes: usize,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    nonblocking: bool,
+    tx_closed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ShmStream {
+    fn drop(&mut self) {
+        if !self.tx_closed {
+            self.tx.close();
+            self.tx_closed = true;
+            if let Some(wake) = &self.wake {
+                let _ = wake.notify();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl ShmStream {
+    /// Maximum consecutive zero-byte frames skipped per `read` call before
+    /// treating the peer as misbehaving.
+    const MAX_EMPTY_FRAMES: usize = 64;
+
+    fn new(tx: ShmSender, rx: ShmReceiver, wake: Option<ShmLinkWake>) -> ShmStream {
+        ShmStream {
+            tx,
+            rx,
+            wake,
+            rx_buf: Vec::new(),
+            rx_pos: 0,
+            rx_credit_bytes: 0,
+            read_timeout: None,
+            write_timeout: None,
+            nonblocking: false,
+            tx_closed: false,
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.tx_closed {
+            self.tx.close();
+            self.tx_closed = true;
+            if let Some(wake) = &self.wake {
+                let _ = wake.notify();
+            }
+        }
+        Ok(())
+    }
+
+    fn take_staged(&mut self, dst: &mut [u8]) -> usize {
+        let avail = self.rx_buf.len() - self.rx_pos;
+        let take = dst.len().min(avail);
+        dst[..take].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + take]);
+        self.rx_pos += take;
+        if self.rx_pos == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+        }
+        take
+    }
+
+    fn note_drained(&mut self, n: usize) {
+        if self.wake.is_none() {
+            return;
+        }
+        self.rx_credit_bytes = self.rx_credit_bytes.saturating_add(n);
+        let threshold = (self.rx.capacity() / 4).max(1);
+        if self.rx_credit_bytes >= threshold {
+            self.rx_credit_bytes = 0;
+            if let Some(wake) = &self.wake {
+                let _ = wake.notify();
+            }
+        }
+    }
+
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.rx_pos < self.rx_buf.len() {
+            return Ok(self.take_staged(dst));
+        }
+        let deadline = if self.nonblocking {
+            None
+        } else {
+            self.read_timeout
+                .and_then(|limit| Instant::now().checked_add(limit))
+        };
+        let mut empty_frames = 0usize;
+        let mut spins = 0u32;
+        loop {
+            self.rx_pos = 0;
+            match self.rx.try_read(&mut self.rx_buf) {
+                Ok(ReadStatus::Frame) => {
+                    let len = self.rx_buf.len();
+                    if len == 0 {
+                        empty_frames += 1;
+                        if empty_frames >= Self::MAX_EMPTY_FRAMES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "peer sent too many consecutive empty shared-memory frames",
+                            ));
+                        }
+                        continue;
+                    }
+                    self.note_drained(len);
+                    return Ok(self.take_staged(dst));
+                }
+                Ok(ReadStatus::Closed) => return Ok(0),
+                Err(err) => return Err(shm_to_io(err)),
+                Ok(ReadStatus::Empty) => {}
+            }
+            if self.nonblocking {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "shared-memory ring is empty",
+                ));
+            }
+            if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(timed_out("timed out waiting for the server"));
+            }
+            if let Some(wake) = &self.wake {
+                // Drain before re-checking the ring to avoid missing a wake
+                // published concurrently with the initial empty check above.
+                let _ = wake.drain();
+                self.rx_pos = 0;
+                match self.rx.try_read(&mut self.rx_buf) {
+                    Ok(ReadStatus::Frame) => {
+                        let len = self.rx_buf.len();
+                        if len == 0 {
+                            empty_frames += 1;
+                            if empty_frames >= Self::MAX_EMPTY_FRAMES {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "peer sent too many consecutive empty shared-memory frames",
+                                ));
+                            }
+                            continue;
+                        }
+                        self.note_drained(len);
+                        return Ok(self.take_staged(dst));
+                    }
+                    Ok(ReadStatus::Closed) => return Ok(0),
+                    Err(err) => return Err(shm_to_io(err)),
+                    Ok(ReadStatus::Empty) => {}
+                }
+                let wait = match deadline {
+                    Some(dl) => dl.saturating_duration_since(Instant::now()),
+                    None => SOCKET_WAIT_MOST,
+                };
+                if wait.is_zero() {
+                    return Err(timed_out("timed out waiting for the server"));
+                }
+                match wake.wait(wait) {
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                        // Peer closed its wake write end; drain any final frame
+                        // already published before reporting clean EOF.
+                        self.rx_pos = 0;
+                        return match self.rx.try_read(&mut self.rx_buf) {
+                            Ok(ReadStatus::Frame) if !self.rx_buf.is_empty() => {
+                                Ok(self.take_staged(dst))
+                            }
+                            Ok(ReadStatus::Frame | ReadStatus::Closed | ReadStatus::Empty) => Ok(0),
+                            Err(e) => Err(shm_to_io(e)),
+                        };
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                spins = spins.saturating_add(1);
+                if spins <= 1024 {
+                    std::hint::spin_loop();
+                } else {
+                    thread::yield_now();
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.tx_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "shared-memory ring is closed",
+            ));
+        }
+        let max_frame = self.tx.max_frame();
+        let deadline = if self.nonblocking {
+            None
+        } else {
+            self.write_timeout
+                .and_then(|limit| Instant::now().checked_add(limit))
+        };
+        let mut written = 0usize;
+        let mut spins = 0u32;
+        while written < data.len() {
+            let chunk = (data.len() - written).min(max_frame);
+            match self.tx.try_write(&data[written..written + chunk]) {
+                Ok(true) => {
+                    written += chunk;
+                    self.rx_credit_bytes = 0;
+                    spins = 0;
+                }
+                Ok(false) => {
+                    if written > 0 {
+                        break;
+                    }
+                    if let Some(wake) = &self.wake {
+                        let _ = wake.notify();
+                    }
+                    if self.nonblocking {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "shared-memory outbound ring is full",
+                        ));
+                    }
+                    let wait_cap = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return Err(timed_out("timed out sending to the server"));
+                            }
+                            rem.min(Duration::from_micros(50))
+                        }
+                        None => Duration::from_micros(50),
+                    };
+                    spins = spins.saturating_add(1);
+                    if spins <= 64 {
+                        std::hint::spin_loop();
+                    } else {
+                        thread::sleep(wait_cap);
+                    }
+                }
+                Err(err) => {
+                    if written > 0 {
+                        break;
+                    }
+                    return Err(shm_to_io(err));
+                }
+            }
+        }
+        if written > 0
+            && let Some(wake) = &self.wake
+        {
+            let _ = wake.notify();
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(unix)]
+fn shm_to_io(err: ShmError) -> io::Error {
+    match err {
+        ShmError::Io(io_err) => io_err,
+        ShmError::Permissions(why) => io::Error::new(io::ErrorKind::PermissionDenied, why),
+        ShmError::Protocol(why) => io::Error::new(io::ErrorKind::InvalidData, why),
+        ShmError::FrameTooLarge { .. } => {
+            io::Error::new(io::ErrorKind::InvalidInput, err.to_string())
+        }
+        ShmError::Closed => io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()),
+    }
+}
+
 /// Where the connection was made, to make it again.
 enum Dial {
     /// A plain connection to this address.
@@ -358,6 +738,13 @@ enum Dial {
         addr: SocketAddr,
         name: rustls::pki_types::ServerName<'static>,
         settings: Arc<rustls::ClientConfig>,
+    },
+    /// A local Unix-socket shared-memory connection.
+    #[cfg(unix)]
+    Shm {
+        path: PathBuf,
+        wake: ShmWakeMode,
+        peer_uid: PeerUidRule,
     },
 }
 
@@ -535,7 +922,7 @@ impl Again {
 /// See the [crate documentation](crate) for how the calls fit together and
 /// what the errors mean.
 pub struct Client {
-    stream: Stream,
+    stream: ClientStream,
     codec: ClientCodec,
     /// What arrived while a call was waiting for something else.
     inbox: Inbox,
@@ -601,7 +988,7 @@ impl fmt::Debug for Client {
     /// themselves.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("peer", &self.stream.socket().peer_addr().ok())
+            .field("peer", &self.stream.peer_addr().ok())
             .field("last_request", &self.last_request)
             .field("unsent", &self.codec.output().len())
             .field("waiting", &self.inbox.len())
@@ -656,7 +1043,89 @@ impl Client {
         hello_wait: Duration,
     ) -> io::Result<Client> {
         let dial = stream.peer_addr().ok().map(Dial::Plain);
-        Client::over(Stream::Plain(stream), config, hello_wait, dial)
+        Client::over(
+            ClientStream::Tcp(Stream::Plain(stream)),
+            config,
+            hello_wait,
+            dial,
+        )
+    }
+
+    /// Connects to a local server over a Unix-domain shared-memory socket
+    /// (`ZRSHMHS1`) and completes the native protocol hello handshake.
+    ///
+    /// Uses default [`ClientConfig`], hardened split-pipe wakeups
+    /// ([`ShmWakeMode::Enabled`]), and [`PeerUidRule::SameAsOwner`].
+    #[cfg(unix)]
+    pub fn connect_shm(path: impl AsRef<Path>) -> io::Result<Client> {
+        Client::connect_shm_configured(
+            path,
+            ClientConfig::default(),
+            ShmWakeMode::Enabled,
+            PeerUidRule::SameAsOwner,
+            HELLO_WAIT,
+        )
+    }
+
+    /// Connects to a local server over shared memory with explicit native
+    /// protocol [`ClientConfig`].
+    #[cfg(unix)]
+    pub fn connect_shm_with(path: impl AsRef<Path>, config: ClientConfig) -> io::Result<Client> {
+        Client::connect_shm_configured(
+            path,
+            config,
+            ShmWakeMode::Enabled,
+            PeerUidRule::SameAsOwner,
+            HELLO_WAIT,
+        )
+    }
+
+    /// Connects to a local server over shared memory, giving up with
+    /// [`io::ErrorKind::TimedOut`] if the handshake and protocol hello
+    /// together take longer than `timeout`.
+    #[cfg(unix)]
+    pub fn connect_shm_timeout(path: impl AsRef<Path>, timeout: Duration) -> io::Result<Client> {
+        Client::connect_shm_configured(
+            path,
+            ClientConfig::default(),
+            ShmWakeMode::Enabled,
+            PeerUidRule::SameAsOwner,
+            timeout,
+        )
+    }
+
+    /// Connects to a local server over shared memory with explicit protocol
+    /// settings, wakeup mode, peer UID policy, and handshake/hello timeout.
+    #[cfg(unix)]
+    pub fn connect_shm_configured(
+        path: impl AsRef<Path>,
+        config: ClientConfig,
+        wake: ShmWakeMode,
+        peer_uid: PeerUidRule,
+        timeout: Duration,
+    ) -> io::Result<Client> {
+        let path = path.as_ref();
+        let deadline = Instant::now().checked_add(timeout);
+        let sock = UnixStream::connect(path)?;
+        let hs_wait = deadline.map(|dl| left_until(dl).min(SOCKET_WAIT_MOST));
+        sock.set_read_timeout(hs_wait)?;
+        sock.set_write_timeout(hs_wait)?;
+        let raw_cfg = ShmRawClientConfig {
+            wake,
+            peer_uid,
+            ..ShmRawClientConfig::default()
+        };
+        let raw = connect_shm_raw(&sock, &raw_cfg).map_err(shm_to_io)?;
+        drop(sock);
+        let (tx, rx) = raw.mapping.split();
+        let stream = ClientStream::Shm(Box::new(ShmStream::new(tx, rx, raw.wake)));
+        let hello_wait = deadline.map_or(timeout, left_until);
+        let dial = Some(Dial::Shm {
+            path: path.to_path_buf(),
+            wake,
+            peer_uid,
+        });
+        Client::over(stream, config, hello_wait, dial)
     }
 
     /// Connects to a server over TLS and sends the protocol's opening bytes.
@@ -763,22 +1232,27 @@ impl Client {
         let stream = tls::TlsStream::connect(stream, name, settings, deadline)?;
         // What is left of the time the handshake had is what the hello has.
         let hello_wait = deadline.map_or(HELLO_WAIT, left_until);
-        Client::over(Stream::Tls(Box::new(stream)), config, hello_wait, dial)
+        Client::over(
+            ClientStream::Tcp(Stream::Tls(Box::new(stream))),
+            config,
+            hello_wait,
+            dial,
+        )
     }
 
     /// Makes a client of a stream, sends the protocol's opening bytes and
     /// waits, for `hello_wait` at the most, for the server's answer to the
     /// hello. `dial` says how to make the connection again.
     fn over(
-        mut stream: Stream,
+        mut stream: ClientStream,
         config: ClientConfig,
         hello_wait: Duration,
         dial: Option<Dial>,
     ) -> io::Result<Client> {
         stream.set_nonblocking(false)?;
-        stream.socket().set_nodelay(true)?;
-        stream.socket().set_read_timeout(None)?;
-        stream.socket().set_write_timeout(Some(STALL_TICK))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(STALL_TICK))?;
         let mut client = Client {
             stream,
             codec: ClientCodec::asking(config.clone(), zr_wire::frame::CAP_PROMISE),
@@ -929,7 +1403,7 @@ impl Client {
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let timeout = nonzero(timeout)?;
         let tick = timeout.map_or(STALL_TICK, |limit| limit.min(STALL_TICK));
-        self.stream.socket().set_write_timeout(Some(tick))?;
+        self.stream.set_write_timeout(Some(tick))?;
         self.write_timeout = timeout;
         Ok(())
     }
@@ -1872,7 +2346,7 @@ impl Client {
 
     /// The address of the server.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.socket().peer_addr()
+        self.stream.peer_addr()
     }
 
     /// Checks that requests can still be sent, and sends what is queued if
@@ -2394,6 +2868,14 @@ impl Client {
                 let (name, settings) = (name.clone(), Arc::clone(settings));
                 Client::over_tls(stream, name, settings, config, Some(deadline))
             }
+            #[cfg(unix)]
+            Some(Dial::Shm {
+                path,
+                wake,
+                peer_uid,
+            }) => {
+                Client::connect_shm_configured(path, config, *wake, *peer_uid, left_until(deadline))
+            }
         }
     }
 
@@ -2430,7 +2912,7 @@ impl Client {
             .map_or(STALL_TICK, |limit| limit.min(STALL_TICK));
         // Should the socket not take it, writes wait the tick the new
         // client set, which is never shorter.
-        let _ = self.stream.socket().set_write_timeout(Some(tick));
+        let _ = self.stream.set_write_timeout(Some(tick));
         while let Some(outbound) = inbox.pop() {
             self.promises.observe(&outbound);
             self.replay.push_event(WireEvent::Outbound(outbound));
@@ -2876,7 +3358,7 @@ impl Client {
     fn set_socket_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let timeout = timeout.map(|timeout| timeout.min(SOCKET_WAIT_MOST));
         if self.socket_read_timeout != timeout {
-            self.stream.socket().set_read_timeout(timeout)?;
+            self.stream.set_read_timeout(timeout)?;
             self.socket_read_timeout = timeout;
         }
         Ok(())
