@@ -1805,7 +1805,7 @@ impl GroupClient {
         };
         let addr_str = addr.to_string();
         self.partition_targets
-            .retain(|_, v| self.addr_of(*v) != Some(addr));
+            .retain(|_, v| target_addr(&self.nodes, *v) != Some(addr));
         let mut partitions: Vec<PartitionId> = self.route_partitions.iter().copied().collect();
         if let Some(p) = known_partition
             && !self.route_partitions.contains(&p)
