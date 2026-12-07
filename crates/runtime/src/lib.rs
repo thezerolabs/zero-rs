@@ -152,6 +152,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod archive;
 mod blob;
 mod catchup;
 mod config;
@@ -181,6 +182,12 @@ mod trip;
 pub mod view_tools;
 mod watch;
 
+pub use archive::{
+    ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
+    ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, DEFAULT_ARCHIVE_CHUNK_BYTES,
+    DEFAULT_ARCHIVE_SCRUB_INTERVAL, MAX_ARCHIVE_CHUNK_BYTES, MAX_REPAIR_SEGMENT_BYTES,
+    PartitionArchive, PeerFetchOutcome, PeerFetchTarget, archive_overloaded_refusal,
+};
 pub use config::{
     DEFAULT_VIEW_PIN_BYTES, LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile,
     RuntimeConfig,
