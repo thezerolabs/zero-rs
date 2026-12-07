@@ -733,11 +733,11 @@ struct FlushState {
 }
 
 #[cfg(feature = "latency-breakdown")]
-fn breakdown_target<'a>(
+fn breakdown_target(
     resident_partition: Option<PartitionId>,
     index: usize,
-    shared: &'a Shared,
-) -> &'a AtomicLatencyBreakdown {
+    shared: &Shared,
+) -> &AtomicLatencyBreakdown {
     match resident_partition {
         Some(partition) => &shared.resident_breakdown[partition as usize],
         None => &shared.edge_breakdown[index],

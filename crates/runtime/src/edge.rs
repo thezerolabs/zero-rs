@@ -5069,6 +5069,8 @@ mod tests {
             item_limit: 4,
             resident_partition: None,
             path_counts: super::AtomicPathCounts::default(),
+            #[cfg(feature = "latency-breakdown")]
+            stamps: crate::breakdown::InFlightStamps::new(),
         };
         let event = |req| EdgeEvent::Outcome {
             conn: 1,

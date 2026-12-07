@@ -177,13 +177,12 @@ mod enabled {
             0,
             "all nine per-request stamps must advance monotonically"
         );
-        for step in 0..STEP_COUNT {
+        assert_eq!(STEP_NAMES.len(), STEP_COUNT);
+        for (step, name) in STEP_NAMES.iter().enumerate() {
             assert_eq!(
                 bd.step_summary(step).count,
                 expected,
-                "step {} ({}) must record every request",
-                step,
-                STEP_NAMES[step]
+                "step {step} ({name}) must record every request"
             );
         }
         assert_eq!(
@@ -222,14 +221,14 @@ mod enabled {
         for i in 0..50u64 {
             let key = format!("acct-{}", i % 8);
             assert!(matches!(
-                client.command("deposit", &key, "1").unwrap(),
+                client.command("deposit", key, "1").unwrap(),
                 Reply::Accepted { .. }
             ));
         }
         for i in 0..10u64 {
             let key = format!("acct-{}", i % 8);
             assert!(matches!(
-                client.query("balance", &key, "").unwrap(),
+                client.query("balance", key, "").unwrap(),
                 Reply::Answer { .. }
             ));
         }
@@ -250,7 +249,7 @@ mod enabled {
                     for i in 0..25u64 {
                         let key = format!("c{cid}-k{}", i % 4);
                         assert!(matches!(
-                            c.command("deposit", &key, "1").unwrap(),
+                            c.command("deposit", key, "1").unwrap(),
                             Reply::Accepted { .. }
                         ));
                     }
@@ -302,14 +301,14 @@ mod enabled {
         for i in 0..40u64 {
             let key = format!("shm-{}", i % 8);
             assert!(matches!(
-                client.command("deposit", &key, "1").unwrap(),
+                client.command("deposit", key, "1").unwrap(),
                 Reply::Accepted { .. }
             ));
         }
         for i in 0..10u64 {
             let key = format!("shm-{}", i % 8);
             assert!(matches!(
-                client.query("balance", &key, "").unwrap(),
+                client.query("balance", key, "").unwrap(),
                 Reply::Answer { .. }
             ));
         }

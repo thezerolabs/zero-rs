@@ -970,7 +970,9 @@ mod tests {
         table.stamp_dequeue_partition(1, 7, 42, 40);
         table.stamp_dequeue_partition(1, 7, 42, 99);
         table.stamp_engine_and_reply_enqueue(1, 7, 42, 50, 60);
-        let taken = table.take_dequeue_edge(1, 7, 42, 70).unwrap();
+        let mut taken = table.take_dequeue_edge(1, 7, 42, 70).unwrap();
+        taken.encode = 80;
+        taken.write = 90;
         assert_eq!(taken.dequeue_partition, 40);
         assert!(taken.is_monotonic());
     }
