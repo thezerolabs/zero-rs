@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
-use zr_core::record::{RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var};
+use zr_core::record::{
+    IncarnationBody, RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var,
+};
 use zr_core::{
     App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
     StateStore, StateVersion, StateWrite, SubscriptionEnd, TableId, TableSpec, Timer, TimerOps,
@@ -481,6 +483,57 @@ impl<A: App> Core<A> {
         Ok(())
     }
 
+    /// Checks a reader, subscriber, sink cursor, or backup position
+    /// `(incarnation, lsn)` against the applied incarnation boundary list.
+    ///
+    /// Returns [`RefusalCode::PositionLost`] (carrying `incarnation` and the
+    /// last kept position of that incarnation) when `incarnation` is closed
+    /// and `lsn` lies past its boundary, or [`RefusalCode::NotCaughtUp`] when
+    /// `incarnation` is above [`Core::incarnation`].
+    pub fn check_reader_position(
+        &self,
+        incarnation: u32,
+        lsn: Lsn,
+        retry_after_ms: u32,
+    ) -> Result<(), Refusal> {
+        self.check_position(Some(incarnation), lsn, retry_after_ms)
+    }
+
+    /// Checks this partition core's applied `(incarnation, applied)` position
+    /// and closed boundary prefix against a cluster's chosen incarnation
+    /// boundary list `(j, H_j, T)`.
+    ///
+    /// Returns [`RefusalCode::PositionLost`] naming the stale incarnation and
+    /// its kept boundary if a closed incarnation in `chosen_boundaries` ended
+    /// strictly below [`Core::applied`], or if any local closed boundary
+    /// differs from or extends beyond `chosen_boundaries` (for example a
+    /// snapshot or checkpoint taken after an abandoned incarnation change).
+    pub fn check_snapshot_against(
+        &self,
+        chosen_boundaries: &[(u32, Lsn, u64)],
+    ) -> Result<(), Refusal> {
+        for &(ended, local_boundary, local_at) in &self.incarnations {
+            match chosen_boundaries.iter().find(|&&(j, _, _)| j == ended) {
+                Some(&(_, chosen_boundary, chosen_at))
+                    if chosen_boundary == local_boundary && chosen_at == local_at => {}
+                Some(&(_, chosen_boundary, _)) => {
+                    return Err(Refusal::position_lost(ended, chosen_boundary));
+                }
+                None => {
+                    return Err(Refusal::position_lost(ended, local_boundary));
+                }
+            }
+        }
+        let my_inc = self.incarnation();
+        if let Some(&(_, kept_boundary, _)) =
+            chosen_boundaries.iter().find(|&&(j, _, _)| j == my_inc)
+            && self.applied > kept_boundary
+        {
+            return Err(Refusal::position_lost(my_inc, kept_boundary));
+        }
+        Ok(())
+    }
+
     /// The time on the last record applied.
     pub fn at(&self) -> Timestamp {
         self.at
@@ -516,6 +569,38 @@ impl<A: App> Core<A> {
             watched.push(SystemTable::applied(lsn, at, body));
         }
         self.commit(lsn, at, b"", None, None, b"", &[], replay, None, None, None);
+    }
+
+    /// Applies an incarnation-change record at `lsn`, verifying that its
+    /// boundary equals the last applied position and its number is strictly
+    /// one above the current incarnation. Any violation poisons the core so a
+    /// standby halts as damaged rather than continuing with a divergent list.
+    fn commit_incarnation(
+        &mut self,
+        lsn: Lsn,
+        at: Timestamp,
+        inc: IncarnationBody,
+    ) -> Result<(), EngineError> {
+        let Some(ended) = inc.incarnation.checked_sub(1) else {
+            self.poisoned = true;
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("incarnation number must be at least 1"),
+            });
+        };
+        if inc.boundary != self.applied {
+            self.poisoned = true;
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("incarnation boundary must equal the preceding position"),
+            });
+        }
+        if let Err(err) = self.record_incarnation(ended, inc.boundary, inc.decided_at) {
+            self.poisoned = true;
+            return Err(err);
+        }
+        self.commit(lsn, at, b"", None, None, b"", &[], true, None, None);
+        Ok(())
     }
 
     /// The one place a record changes the partition. A command with an
@@ -828,6 +913,9 @@ impl<A: App> Core<A> {
         if let Some(body) = &view.system {
             self.commit_system(lsn, view.at, body, true);
             return Ok(());
+        }
+        if let Some(inc) = view.incarnation {
+            return self.commit_incarnation(lsn, view.at, inc);
         }
         let mut facts = std::mem::take(&mut self.scratch);
         facts.clear();

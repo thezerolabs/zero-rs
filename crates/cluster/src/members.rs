@@ -14,12 +14,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_core::record::{GROUP_BODY_MAX, RecordView, put_group_record};
+use zr_core::record::{
+    GROUP_BODY_MAX, INCARNATION_RECORD_LEN, IncarnationBody, RecordView, put_group_record,
+    put_incarnation_record,
+};
 use zr_core::{Lsn, Nanos, Timestamp};
 use zr_wal::GROUP_AREA_MAX;
 pub use zr_wal::batch::{
-    BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION_RESERVED, check_replica_batch,
-    decode_replica_batch_header,
+    BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION, BATCH_FLAG_INCARNATION_RESERVED, BatchMark,
+    batch_header_hash_for, check_replica_batch, check_replica_batch_mark,
+    decode_replica_batch_header, decode_replica_batch_header_mark, encode_incarnation_batch,
 };
 use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_header_hash};
 
@@ -706,6 +710,64 @@ pub fn parse_marked_batch_body(
     };
     let entry = EntryBody::decode(group_body)?;
     Ok((header, view.at, entry))
+}
+
+/// Encodes a complete standalone incarnation-entry batch wrapping `body` in a
+/// version-1 incarnation record (flag bit 4) stamped with `at`, returning its
+/// incarnation chain hash (computed with bit 30 of `count` set).
+pub fn encode_incarnation_entry_batch(
+    out: &mut Vec<u8>,
+    first: u64,
+    view: u64,
+    parent: u64,
+    at: Timestamp,
+    body: IncarnationBody,
+) -> Result<u64, &'static str> {
+    let mut rec = Vec::with_capacity(INCARNATION_RECORD_LEN);
+    put_incarnation_record(&mut rec, at, body)
+        .map_err(|_| "incarnation body could not be encoded as a record")?;
+    Ok(encode_incarnation_batch(
+        out,
+        Lsn(first),
+        view,
+        parent,
+        &rec,
+    ))
+}
+
+/// Parses and structurally validates a standalone incarnation-entry batch
+/// frame: header mark [`BatchMark::Incarnation`], `count == 1`, CRC-32C, exact
+/// single-record framing, version-1 record with flag bit 4 alone, fixed
+/// 28-byte body, `boundary == first - 1`, and `hash == header.parent`.
+pub fn parse_incarnation_batch_body(
+    frame: &[u8],
+) -> Result<(BatchHeader, Timestamp, IncarnationBody), &'static str> {
+    let (header, mark) = check_replica_batch_mark(frame).map_err(|e| e.0)?;
+    if mark != BatchMark::Incarnation || header.count != 1 {
+        return Err("batch is not a single-record incarnation entry");
+    }
+    let body_slice = &frame[BATCH_HEADER..];
+    if body_slice.len() < 4 {
+        return Err("incarnation batch body is truncated");
+    }
+    let rec_len =
+        u32::from_le_bytes([body_slice[0], body_slice[1], body_slice[2], body_slice[3]]) as usize;
+    if 4 + rec_len != body_slice.len() {
+        return Err("incarnation batch record framing length mismatch");
+    }
+    let payload = &body_slice[4..4 + rec_len];
+    let view =
+        RecordView::parse(payload).map_err(|_| "incarnation batch record failed validation")?;
+    let Some(inc) = view.incarnation else {
+        return Err("incarnation batch does not hold an incarnation record");
+    };
+    if inc.boundary.0 != header.first.0 - 1 {
+        return Err("incarnation entry boundary does not match position before batch");
+    }
+    if inc.hash != header.parent {
+        return Err("incarnation entry hash does not match batch parent");
+    }
+    Ok((header, view.at, inc))
 }
 
 /// Healing mark `(view, position)` stored in a superblock group area once a

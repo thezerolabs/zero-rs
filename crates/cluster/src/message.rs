@@ -27,9 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use zr_core::Lsn;
-use zr_wal::batch::BatchHeader;
+use zr_wal::batch::{BatchHeader, BatchMark, batch_header_hash_for};
 
-use crate::members::{GroupRecord, header_hash};
+use crate::members::GroupRecord;
 
 /// One message between two replicas of a group.
 ///
@@ -76,13 +76,13 @@ pub struct Message {
 }
 
 /// One batch header carried inside [`Body::Headers`], paired with its
-/// group-entry mark (flag bit 0 of the standalone batch frame).
+/// control-entry mark (`Plain`, `Group` bit 0, or `Incarnation` bit 1).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MarkedHeader {
     /// The batch header fields.
     pub header: BatchHeader,
-    /// Whether this batch carries the membership-change group-entry mark.
-    pub marked: bool,
+    /// Control-entry mark carried by the standalone batch frame.
+    pub mark: BatchMark,
 }
 
 impl MarkedHeader {
@@ -91,23 +91,73 @@ impl MarkedHeader {
     pub const fn plain(header: BatchHeader) -> Self {
         Self {
             header,
-            marked: false,
+            mark: BatchMark::Plain,
         }
     }
 
-    /// Wraps a marked membership-change entry batch header.
+    /// Wraps a marked membership-change entry batch header (`BATCH_FLAG_GROUP`).
     #[inline]
     pub const fn marked(header: BatchHeader) -> Self {
         Self {
             header,
-            marked: true,
+            mark: BatchMark::Group,
         }
     }
 
-    /// Chain hash of this header, including bit 31 of `count` when marked.
+    /// Wraps a marked incarnation-change entry batch header
+    /// (`BATCH_FLAG_INCARNATION`).
+    #[inline]
+    pub const fn incarnation(header: BatchHeader) -> Self {
+        Self {
+            header,
+            mark: BatchMark::Incarnation,
+        }
+    }
+
+    /// Wraps `header` with explicit [`BatchMark`].
+    #[inline]
+    pub const fn with_mark(header: BatchHeader, mark: BatchMark) -> Self {
+        Self { header, mark }
+    }
+
+    /// Wraps `header` with [`BatchMark::Group`] when `marked` is `true`, else
+    /// [`BatchMark::Plain`].
+    #[inline]
+    pub const fn from_group_flag(header: BatchHeader, marked: bool) -> Self {
+        Self {
+            header,
+            mark: if marked {
+                BatchMark::Group
+            } else {
+                BatchMark::Plain
+            },
+        }
+    }
+
+    /// Whether this header carries the membership-change group-entry mark.
+    #[inline]
+    pub const fn is_group(&self) -> bool {
+        self.mark.is_group()
+    }
+
+    /// Whether this header carries the incarnation-change entry mark.
+    #[inline]
+    pub const fn is_incarnation(&self) -> bool {
+        self.mark.is_incarnation()
+    }
+
+    /// Whether this header carries any control-entry mark (`Group` or
+    /// `Incarnation`).
+    #[inline]
+    pub const fn is_control(&self) -> bool {
+        self.mark.is_control()
+    }
+
+    /// Chain hash of this header, including bit 31 of `count` for group entries
+    /// and bit 30 of `count` for incarnation entries.
     #[inline]
     pub fn hash(&self) -> u64 {
-        header_hash(&self.header, self.marked)
+        batch_header_hash_for(&self.header, self.mark)
     }
 }
 
@@ -870,7 +920,7 @@ impl Message {
                 } if *incarnation != 0 || *incarnation_at != 0 => {
                     return no_form("a StartView with an incarnation");
                 }
-                Body::Headers { headers, .. } if headers.iter().any(|h| h.marked) => {
+                Body::Headers { headers, .. } if headers.iter().any(MarkedHeader::is_control) => {
                     return no_form("a Headers with a marked batch header");
                 }
                 Body::RecoveryResponse {
@@ -1071,7 +1121,7 @@ impl Message {
                     put_u32(out, h.body_len);
                     put_u32(out, h.body_crc);
                     if version >= 2 {
-                        out.push(u8::from(mh.marked));
+                        out.push(mh.mark.as_byte());
                     }
                 }
             }
@@ -1347,14 +1397,11 @@ impl Message {
                         body_len: r.u32()?,
                         body_crc: r.u32()?,
                     };
-                    let marked = if version >= 2 {
-                        match r.u8()? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
-                        }
+                    let mark = if version >= 2 {
+                        BatchMark::from_byte(r.u8()?)
+                            .ok_or(DecodeError::Malformed("a header mark is unknown"))?
                     } else {
-                        false
+                        BatchMark::Plain
                     };
                     if h.first.0 == 0
                         || h.count == 0
@@ -1362,12 +1409,12 @@ impl Message {
                     {
                         return Err(DecodeError::Malformed("a header names no positions"));
                     }
-                    if marked && h.count != 1 {
+                    if mark.is_control() && h.count != 1 {
                         return Err(DecodeError::Malformed(
                             "a marked header must hold one record",
                         ));
                     }
-                    headers.push(MarkedHeader { header: h, marked });
+                    headers.push(MarkedHeader { header: h, mark });
                 }
                 Body::Headers {
                     normal,
@@ -1602,7 +1649,7 @@ mod tests {
     fn v1_no_form_reason(body: &Body) -> Option<&'static str> {
         match body {
             Body::DoViewChange { whole: false, .. } => Some("a DoViewChange that is not whole"),
-            Body::Headers { headers, .. } if headers.iter().any(|h| h.marked) => {
+            Body::Headers { headers, .. } if headers.iter().any(MarkedHeader::is_control) => {
                 Some("a Headers with a marked batch header")
             }
             Body::RecoveryResponse { normal: false, .. } => {
@@ -3577,10 +3624,20 @@ mod tests {
         let mut hdr_wire = Vec::new();
         hdr_msg.encode_at(2, &mut hdr_wire).unwrap();
         let last = hdr_wire.len() - 1;
+        // Mark byte 2 is valid (Incarnation) on a count == 1 header at v2, rejected at v1.
         hdr_wire[last] = 2;
+        let decoded_inc = Message::decode_at(2, &Bytes::from(hdr_wire.clone())).unwrap();
+        assert!(matches!(
+            decoded_inc.body,
+            Body::Headers { ref headers, .. } if headers.len() == 1 && headers[0].is_incarnation()
+        ));
+        let mut inc_v1 = Vec::new();
+        assert!(decoded_inc.encode_at(1, &mut inc_v1).is_err());
+        // Mark bytes outside 0..=2 fail at v2.
+        hdr_wire[last] = 3;
         assert_eq!(
             Message::decode_at(2, &Bytes::from(hdr_wire)),
-            Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
+            Err(DecodeError::Malformed("a header mark is unknown"))
         );
 
         let rec_msg = Message::new(

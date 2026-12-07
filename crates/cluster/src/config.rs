@@ -30,6 +30,24 @@ pub const DEFAULT_MAX_UNSYNCED_AGE: Nanos = 10_000_000;
 /// replica clears the superblock exposure bit (60 s).
 pub const DEFAULT_MEMORY_CLEAN_AFTER: Nanos = 60_000_000_000;
 
+/// Default minimum wall-clock interval in milliseconds between two automatic
+/// incarnation changes on the same partition (1 hour).
+pub const DEFAULT_INCARNATION_AUTO_WINDOW_MS: u64 = 3_600_000;
+
+/// How a view-change collector acts when `f + 1` clean `DoViewChange` messages
+/// arrive for its view but fewer than `k` come from replicas that kept memory.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum OnLoss {
+    /// Start a new incarnation automatically once all `n` voting members are
+    /// present, anchored, allow it, and the automatic window has elapsed since
+    /// the latest recorded incarnation decision time among those `n` senders.
+    #[default]
+    Automatic,
+    /// Wait until at least `restart_quorum` voting members carry the volatile
+    /// operator `accept_loss` flag in one view.
+    Operator,
+}
+
 /// Which voting members must hold a batch in memory before the volatile memory
 /// commit point covers it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -239,6 +257,23 @@ pub struct Config {
     /// before clearing the superblock `exposed` bit and `q_rec`. Defaults to
     /// [`DEFAULT_MEMORY_CLEAN_AFTER`] (60 s).
     pub memory_clean_after: Nanos,
+    /// Whether this replica allows the collector to waive `k` automatically
+    /// when every voting member of the epoch is present and anchored. Defaults
+    /// to [`OnLoss::Automatic`].
+    pub on_loss: OnLoss,
+    /// Minimum wall-clock time in milliseconds after the latest prior
+    /// incarnation's decision time before a collector may waive `k`
+    /// automatically. Defaults to [`DEFAULT_INCARNATION_AUTO_WINDOW_MS`] (1 h).
+    pub incarnation_auto_window_ms: u64,
+    /// Optional explicit quorum of voting members carrying the operator's
+    /// `accept_loss` flag required to waive `k` in one view. `None` uses a
+    /// strict majority (`f + 1`). When `Some(rq)`, [`Config::check`] refuses
+    /// values below `f + 1` or above `n`.
+    pub restart_quorum: Option<usize>,
+    /// Optional standby log-pin budget in bytes checked against
+    /// `max_unsynced_bytes` when [`Self::memory_acks`] is [`MemoryAcks::On`].
+    /// When `Some(pin)`, [`Config::check`] refuses `pin <= max_unsynced_bytes`.
+    pub pin_bytes: Option<u64>,
     /// Whether the partition's engine runs with relaxed durability (releasing
     /// answers at execution before the log commits). Combining this with
     /// [`MemoryAcks::On`] is refused by [`Config::check`].
@@ -278,6 +313,10 @@ impl Config {
             replicates_blobs: false,
             memory_acks: MemoryAcks::Off,
             memory_clean_after: DEFAULT_MEMORY_CLEAN_AFTER,
+            on_loss: OnLoss::Automatic,
+            incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
+            restart_quorum: None,
+            pin_bytes: None,
             relaxed_durability: false,
         }
     }
@@ -317,6 +356,7 @@ impl Config {
             || self.election_timeout == 0
             || self.request_timeout == 0
             || self.memory_clean_after == 0
+            || self.incarnation_auto_window_ms == 0
         {
             return Err("a timeout is zero");
         }
@@ -369,6 +409,9 @@ impl Config {
             if max_unsynced_bytes == 0 || max_unsynced_age == 0 {
                 return Err("a memory acknowledgement bound is zero");
             }
+            if self.pin_bytes.is_some_and(|pin| pin <= max_unsynced_bytes) {
+                return Err("pin_bytes must be above max_unsynced_bytes");
+            }
         }
         Ok(())
     }
@@ -408,6 +451,11 @@ impl Config {
         let members = self.formation_members()?;
         if self.memory_acks.is_on() && members.len() < 2 {
             return Err("memory acknowledgements require at least two voting members");
+        }
+        if let Some(rq) = self.restart_quorum
+            && (rq < members.quorum() || rq > members.len())
+        {
+            return Err("restart_quorum must be between a majority and the group size");
         }
         Ok(())
     }

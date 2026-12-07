@@ -185,7 +185,7 @@ fn recovery_nonce(out: &[Output]) -> Option<u64> {
 
 fn make_marked_header(frame: &[u8]) -> MarkedHeader {
     let (header, marked) = check_replica_batch(frame).expect("valid frame");
-    MarkedHeader { header, marked }
+    MarkedHeader::from_group_flag(header, marked)
 }
 
 fn area_for(

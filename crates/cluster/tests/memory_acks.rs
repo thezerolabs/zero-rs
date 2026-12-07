@@ -2621,10 +2621,7 @@ fn truncation_and_view_declare_refuse_cutting_below_commit_mem() {
     let _ = zr_wal::batch::encode_batch(&mut div_frame, l1, v_div, base_h, &make_records(b"evil"));
     let (div_hdr, div_marked) =
         decode_replica_batch_header(&div_frame).expect("decode divergent header");
-    let div_mh = MarkedHeader {
-        header: div_hdr,
-        marked: div_marked,
-    };
+    let div_mh = MarkedHeader::from_group_flag(div_hdr, div_marked);
     let div_hash = div_mh.hash();
     net.nodes.get_mut(&b1).expect("b1").pending_disk.clear();
     let anomalies_before = net.r(b1).counters().anomalies;

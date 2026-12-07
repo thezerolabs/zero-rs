@@ -1672,6 +1672,8 @@ fn a_replica_that_lost_memory_never_leads_the_view_it_restarted_in() {
             recovering: false,
             exposed: true,
             q_rec: 3,
+            incarnation: 0,
+            incarnation_at: 0,
         };
         let mut out = Vec::new();
         let now = 1_000 * MS;

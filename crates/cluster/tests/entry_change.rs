@@ -2534,18 +2534,9 @@ fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap
                 base: 0,
                 base_hash: 0,
                 headers: vec![
-                    MarkedHeader {
-                        header: h1_hdr,
-                        marked: false,
-                    },
-                    MarkedHeader {
-                        header: h2_hdr,
-                        marked: false,
-                    },
-                    MarkedHeader {
-                        header: h3_hdr,
-                        marked: true,
-                    },
+                    MarkedHeader::plain(h1_hdr),
+                    MarkedHeader::plain(h2_hdr),
+                    MarkedHeader::marked(h3_hdr),
                 ],
             },
         ),

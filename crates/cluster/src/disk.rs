@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use zr_core::record::IncarnationBody;
 use zr_wal::SuperblockState;
 use zr_wal::batch::BatchHeader;
 
@@ -210,6 +211,18 @@ pub struct Found {
     pub intact: bool,
     /// Whether the batch header carries flag bit 0 (membership-change group entry).
     pub marked: bool,
+}
+
+/// Startup scan record for an on-disk batch carrying flag bit 1
+/// (`BATCH_FLAG_INCARNATION`), passed alongside [`Boot`] to
+/// [`crate::Replica::new_with_incarnations`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FoundIncarnation {
+    /// First (and only) position of the incarnation-entry batch (`H_i + 1`).
+    pub first: u64,
+    /// Decoded 28-byte incarnation body when the batch on disk was intact and
+    /// passed record validation; `None` when faulty or unreadable.
+    pub body: Option<IncarnationBody>,
 }
 
 /// What the store found when it started.

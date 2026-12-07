@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, Committed, LogError, LogReader, Lsn, Nanos, PartitionId, Projection, Sink, SinkEvent,
-    SnapshotStore, StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
+    App, Committed, LogError, LogReader, Lsn, Nanos, PartitionId, Projection, Refusal, Sink,
+    SinkEvent, SnapshotStore, StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -231,6 +231,10 @@ pub struct Replica<A: App> {
     /// Whether the copy started afresh since the system records were last
     /// taken ([`Replica::take_system`]).
     rebuilt: bool,
+    /// Number of stale local snapshots or checkpoints discarded because their
+    /// `(incarnation, applied)` position fell past a closed incarnation
+    /// boundary.
+    discarded_snapshots: u64,
 }
 
 impl<A: App> Replica<A> {
@@ -264,6 +268,7 @@ impl<A: App> Replica<A> {
             unsupported: false,
             watching: false,
             rebuilt: false,
+            discarded_snapshots: 0,
         }
     }
 
@@ -298,6 +303,36 @@ impl<A: App> Replica<A> {
     /// replica does nothing useful and can be dropped.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported
+    }
+
+    /// The number of stale snapshots discarded by
+    /// [`Replica::discard_if_past_boundary`].
+    pub fn discarded_snapshots(&self) -> u64 {
+        self.discarded_snapshots
+    }
+
+    /// Checks this standby's applied state against `chosen_boundaries`
+    /// `(j, H_j, T)`. If this standby stands past a closed incarnation's kept
+    /// boundary or carries a divergent closed boundary, resets its in-memory
+    /// core to empty (ready to be seeded again from the current leader's
+    /// snapshot or log), increments [`Replica::discarded_snapshots`], and
+    /// returns the [`Refusal`] (`PositionLost`) describing the discarded
+    /// incarnation and kept boundary.
+    pub fn discard_if_past_boundary(
+        &mut self,
+        chosen_boundaries: &[(u32, Lsn, u64)],
+    ) -> Option<Refusal> {
+        let refusal = self.core.check_snapshot_against(chosen_boundaries).err()?;
+        self.core = self.core.emptied();
+        if self.watching {
+            self.core.watch_system();
+        }
+        self.rebuilt = true;
+        self.newest = Lsn::ZERO;
+        self.older = Lsn::ZERO;
+        self.whole = None;
+        self.discarded_snapshots = self.discarded_snapshots.saturating_add(1);
+        Some(refusal)
     }
 
     /// Whether the application panicked while it applied a record to the

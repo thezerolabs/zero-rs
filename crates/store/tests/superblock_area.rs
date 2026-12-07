@@ -76,6 +76,8 @@ fn state(view: u64, commit: u64, commit_hash: u64, base: u64, base_hash: u64) ->
         recovering: false,
         exposed: false,
         q_rec: 0,
+        incarnation: 0,
+        incarnation_at: 0,
     }
 }
 
@@ -737,14 +739,8 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
                         base: 1,
                         base_hash,
                         headers: vec![
-                            MarkedHeader {
-                                header: hdr2,
-                                marked: m2_flag,
-                            },
-                            MarkedHeader {
-                                header: hdr3,
-                                marked: m3_flag,
-                            },
+                            MarkedHeader::from_group_flag(hdr2, m2_flag),
+                            MarkedHeader::from_group_flag(hdr3, m3_flag),
                         ],
                     }),
                     Body::RepairRequest { first: 2, hash } if hash == h2 => Some(Body::Repair {

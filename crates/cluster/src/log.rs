@@ -3,9 +3,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use zr_core::Nanos;
-use zr_wal::batch::BatchHeader;
-
-use crate::members::header_hash;
+use zr_wal::batch::{BatchHeader, BatchMark, batch_header_hash_for};
 
 /// One batch of the log.
 #[derive(Clone, Debug)]
@@ -21,8 +19,8 @@ pub(crate) struct Entry {
     pub hash: Option<u64>,
     /// Its header, when known.
     pub header: Option<BatchHeader>,
-    /// Whether this batch carries flag bit 0 (membership-change group entry).
-    pub marked: bool,
+    /// Control-entry mark (`Plain`, `Group` bit 0, or `Incarnation` bit 1).
+    pub mark: BatchMark,
     /// Whether the batch on disk is whole. A batch that is not is faulty:
     /// never taken for absent (D315, D316).
     pub intact: bool,
@@ -80,7 +78,12 @@ pub(crate) struct Log {
     /// is written, or released through it.
     joined: BTreeSet<u64>,
     /// The first positions of batches carrying the group-entry mark (flag bit 0).
+    /// Membership rules (`first_marked_after`) intentionally exclude incarnation
+    /// entries.
     marked: BTreeSet<u64>,
+    /// The first positions of batches carrying the incarnation-entry mark
+    /// (flag bit 1).
+    incarnations: BTreeSet<u64>,
     /// Since when the log has held at most a quarter of its room, at every
     /// look [`Log::trim`] took: `None` while it holds more.
     low_since: Option<Nanos>,
@@ -116,6 +119,7 @@ impl Log {
             unknown: BTreeSet::new(),
             joined: BTreeSet::new(),
             marked: BTreeSet::new(),
+            incarnations: BTreeSet::new(),
             low_since: None,
             base_total: 0,
             headerless: 0,
@@ -208,6 +212,17 @@ impl Log {
     #[inline]
     pub fn has_marked_after(&self, pos: u64) -> bool {
         self.first_marked_after(pos).is_some()
+    }
+
+    /// The lowest position strictly above `pos` holding an incarnation-entry
+    /// batch (flag bit 1), if any.
+    #[inline]
+    pub fn first_incarnation_after(&self, pos: u64) -> Option<u64> {
+        if self.incarnations.is_empty() {
+            return None;
+        }
+        let next = pos.checked_add(1)?;
+        self.incarnations.range(next..).next().copied()
     }
 
     #[cfg(test)]
@@ -334,8 +349,14 @@ impl Log {
         if e.hash.is_none() {
             self.unknown.insert(e.first);
         }
-        if e.marked {
-            self.marked.insert(e.first);
+        match e.mark {
+            BatchMark::Plain => {}
+            BatchMark::Group => {
+                self.marked.insert(e.first);
+            }
+            BatchMark::Incarnation => {
+                self.incarnations.insert(e.first);
+            }
         }
         self.entries.push_back(e);
     }
@@ -350,14 +371,23 @@ impl Log {
         self.unknown.remove(&e.first);
     }
 
-    /// Records whether batch `i` carries the group-entry mark.
-    pub fn set_marked(&mut self, i: usize, marked: bool) {
+    /// Records the control-entry mark of batch `i`.
+    pub fn set_mark(&mut self, i: usize, mark: BatchMark) {
         let e = &mut self.entries[i];
-        e.marked = marked;
-        if marked {
-            self.marked.insert(e.first);
-        } else {
-            self.marked.remove(&e.first);
+        e.mark = mark;
+        match mark {
+            BatchMark::Plain => {
+                self.marked.remove(&e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Group => {
+                self.marked.insert(e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Incarnation => {
+                self.marked.remove(&e.first);
+                self.incarnations.insert(e.first);
+            }
         }
     }
 
@@ -390,12 +420,12 @@ impl Log {
     /// rest what remains.
     #[cfg(test)]
     pub fn split(&mut self, i: usize, header: BatchHeader) {
-        self.split_marked(i, header, false);
+        self.split_mark(i, header, BatchMark::Plain);
     }
 
-    /// Splits batch `i` like [`Log::split`], recording whether the first part
-    /// carries the group-entry mark and computing its hash accordingly.
-    pub fn split_marked(&mut self, i: usize, header: BatchHeader, marked: bool) {
+    /// Splits batch `i` like [`Log::split`], recording the first part's
+    /// control-entry mark and computing its hash accordingly.
+    pub fn split_mark(&mut self, i: usize, header: BatchHeader, mark: BatchMark) {
         let before = self.total_before(i);
         let e = &mut self.entries[i];
         let at = header.last().0;
@@ -406,20 +436,29 @@ impl Log {
             last: e.last,
             hash: e.hash,
             header: None,
-            marked: false,
+            mark: BatchMark::Plain,
             intact: false,
             written: e.written,
             total: e.total,
         };
         e.total = (before + header.len() as u64).min(e.total);
         e.last = at;
-        e.hash = Some(header_hash(&header, marked));
+        e.hash = Some(batch_header_hash_for(&header, mark));
         e.header = Some(header);
-        e.marked = marked;
-        if marked {
-            self.marked.insert(e.first);
-        } else {
-            self.marked.remove(&e.first);
+        e.mark = mark;
+        match mark {
+            BatchMark::Plain => {
+                self.marked.remove(&e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Group => {
+                self.marked.insert(e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Incarnation => {
+                self.marked.remove(&e.first);
+                self.incarnations.insert(e.first);
+            }
         }
         self.unknown.remove(&e.first);
         self.faulty.insert(rest.first);
@@ -448,7 +487,7 @@ impl Log {
             last: e.last,
             hash: e.hash,
             header: None,
-            marked: false,
+            mark: BatchMark::Plain,
             intact: false,
             written: e.written,
             total: e.total,
@@ -468,21 +507,30 @@ impl Log {
     /// Records that batch `i` was written whole again by operation `seq`.
     #[cfg(test)]
     pub fn rewritten(&mut self, i: usize, header: BatchHeader, seq: u64) {
-        self.rewritten_marked(i, header, false, seq);
+        self.rewritten_mark(i, header, BatchMark::Plain, seq);
     }
 
     /// Records that batch `i` was written whole again by operation `seq`,
-    /// recording whether it carries the group-entry mark.
-    pub fn rewritten_marked(&mut self, i: usize, header: BatchHeader, marked: bool, seq: u64) {
+    /// recording its control-entry mark.
+    pub fn rewritten_mark(&mut self, i: usize, header: BatchHeader, mark: BatchMark, seq: u64) {
         let e = &mut self.entries[i];
         e.intact = true;
         e.header = Some(header);
-        e.marked = marked;
+        e.mark = mark;
         e.written = seq;
-        if marked {
-            self.marked.insert(e.first);
-        } else {
-            self.marked.remove(&e.first);
+        match mark {
+            BatchMark::Plain => {
+                self.marked.remove(&e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Group => {
+                self.marked.insert(e.first);
+                self.incarnations.remove(&e.first);
+            }
+            BatchMark::Incarnation => {
+                self.marked.remove(&e.first);
+                self.incarnations.insert(e.first);
+            }
         }
         self.faulty.remove(&e.first);
         self.joined.remove(&e.first);
@@ -520,6 +568,7 @@ impl Log {
         self.unknown = self.unknown.split_off(&(upto + 1));
         self.joined = self.joined.split_off(&(upto + 1));
         self.marked = self.marked.split_off(&(upto + 1));
+        self.incarnations = self.incarnations.split_off(&(upto + 1));
         // A release through a headerless run relabels what remains to start
         // right after `upto`, so the store holds a batch there.
         self.joined.remove(&(upto + 1));
@@ -545,6 +594,7 @@ impl Log {
         self.unknown.clear();
         self.joined.clear();
         self.marked.clear();
+        self.incarnations.clear();
         self.base = base;
         self.base_hash = Some(hash);
         gone
@@ -563,6 +613,7 @@ impl Log {
         let _ = self.unknown.split_off(&(after + 1));
         let _ = self.joined.split_off(&(after + 1));
         let _ = self.marked.split_off(&(after + 1));
+        let _ = self.incarnations.split_off(&(after + 1));
         removed
     }
 
@@ -626,7 +677,7 @@ mod tests {
             last,
             hash,
             header: None,
-            marked: false,
+            mark: BatchMark::Plain,
             intact,
             written: 0,
             total: 0,
@@ -894,7 +945,7 @@ mod tests {
                 last: first,
                 hash: Some(parent),
                 header: Some(h),
-                marked: false,
+                mark: BatchMark::Plain,
                 intact: true,
                 written: first,
                 total: 0,
@@ -937,7 +988,7 @@ mod tests {
                     last: first,
                     hash: (first == step as u64).then_some(first),
                     header: None,
-                    marked: false,
+                    mark: BatchMark::Plain,
                     intact: false,
                     written: first,
                     total: 0,
@@ -1264,7 +1315,7 @@ mod tests {
                 last: e.last,
                 hash: e.hash,
                 header: None,
-                marked: false,
+                mark: BatchMark::Plain,
                 intact: false,
                 written: e.written,
                 total: 0,
@@ -1290,7 +1341,7 @@ mod tests {
                 last: e.last,
                 hash: e.hash,
                 header: None,
-                marked: false,
+                mark: BatchMark::Plain,
                 intact: false,
                 written: e.written,
                 total: 0,
@@ -1517,7 +1568,7 @@ mod tests {
                         last: first + count - 1,
                         hash,
                         header: h,
-                        marked: false,
+                        mark: BatchMark::Plain,
                         intact,
                         written: step,
                         total: 0,
@@ -1673,7 +1724,7 @@ mod tests {
                 last: first + 1,
                 hash: Some(parent),
                 header: Some(h),
-                marked: false,
+                mark: BatchMark::Plain,
                 intact: true,
                 written: i + 1,
                 total: 0,

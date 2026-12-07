@@ -2385,10 +2385,7 @@ fn crossing_discards_headers_above_q_rejects_bad_hash_and_steps_down_primary() {
                 after_hash: h1,
                 base: 0,
                 base_hash: 0,
-                headers: vec![MarkedHeader {
-                    header: bad_hdr,
-                    marked: true,
-                }],
+                headers: vec![MarkedHeader::marked(bad_hdr)],
             },
         ),
         &mut out,
@@ -2437,14 +2434,8 @@ fn crossing_discards_headers_above_q_rejects_bad_hash_and_steps_down_primary() {
                 base: 0,
                 base_hash: 0,
                 headers: vec![
-                    MarkedHeader {
-                        header: e_hdr,
-                        marked: true,
-                    },
-                    MarkedHeader {
-                        header: b3_hdr,
-                        marked: b3_marked,
-                    },
+                    MarkedHeader::marked(e_hdr),
+                    MarkedHeader::from_group_flag(b3_hdr, b3_marked),
                 ],
             },
         ),
