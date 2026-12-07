@@ -2355,6 +2355,12 @@ impl Replica {
 
     /// Takes a message from a peer.
     pub fn receive(&mut self, now: Nanos, message: Message, out: &mut Vec<Output>) {
+        if matches!(
+            message.body,
+            Body::ArchiveSegRequest { .. } | Body::ArchiveSegReply { .. }
+        ) {
+            return;
+        }
         self.last_now = self.last_now.max(now);
         let Message {
             cluster_id,

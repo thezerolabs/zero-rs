@@ -4103,6 +4103,24 @@ mod tests {
             assert!(out.is_empty());
         }
 
+        // Corrupted wire requests fail decode with explicit Malformed reasons.
+        let mut req_zero_lsn = req_bytes.to_vec();
+        req_zero_lsn[35..43].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(req_zero_lsn)),
+            Err(DecodeError::Malformed(
+                "an ArchiveSegRequest with zero first_lsn"
+            ))
+        );
+        let mut req_zero_max = req_bytes.to_vec();
+        req_zero_max[59..63].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(req_zero_max)),
+            Err(DecodeError::Malformed(
+                "an ArchiveSegRequest with zero max_bytes"
+            ))
+        );
+
         // Corrupted wire replies fail decode with explicit Malformed reasons.
         // Byte 99 is the `found` flag; setting it to 2 fails flag validation.
         let mut bad_flag = reply_wire.clone();
@@ -4121,10 +4139,19 @@ mod tests {
             ))
         );
         // Shrinking `total_len` below `offset + chunk.len()` fails.
-        let mut past_end = reply_wire;
+        let mut past_end = reply_wire.clone();
         past_end[51..59].copy_from_slice(&1030u64.to_le_bytes());
         assert_eq!(
             Message::decode_at(2, &Bytes::from(past_end)),
+            Err(DecodeError::Malformed(
+                "an ArchiveSegReply chunk past the end of its segment"
+            ))
+        );
+        // Overflowing `offset + chunk.len()` in u64 arithmetic fails cleanly.
+        let mut offset_overflow = reply_wire;
+        offset_overflow[59..67].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(offset_overflow)),
             Err(DecodeError::Malformed(
                 "an ArchiveSegReply chunk past the end of its segment"
             ))
