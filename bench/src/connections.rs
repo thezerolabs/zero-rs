@@ -215,7 +215,9 @@ impl App for Echo {
     fn decode_query(&self, name: &str, payload: &[u8]) -> Result<Vec<u8>, CodecError> {
         match name {
             "echo" => Ok(payload.to_vec()),
-            other => Err(CodecError::new(format!("no query named {other}"))),
+            // A protocol may ask for a query the application does not have,
+            // such as the JMAP Session for a caller: it is told so.
+            _ => Err(CodecError::unsupported()),
         }
     }
 
@@ -1726,6 +1728,18 @@ mod tests {
 
     fn role(words: &[&str]) -> Role {
         Role::from_args(&Args::from_words(words.iter().map(|w| w.to_string())))
+    }
+
+    #[test]
+    fn a_query_echo_does_not_know_is_answered_as_unsupported() {
+        for name in ["jmap.session", "nope", ""] {
+            assert_eq!(
+                Echo.decode_query(name, b"{}").err(),
+                Some(CodecError::unsupported()),
+                "{name}"
+            );
+        }
+        assert_eq!(Echo.decode_query("echo", b"hi"), Ok(b"hi".to_vec()));
     }
 
     #[test]
