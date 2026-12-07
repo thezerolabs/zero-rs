@@ -1766,8 +1766,9 @@ impl Tls {
             && !self.early_pending
             && self.wire.at_record_boundary()
             && self.conn.wants_read()
+            && let Err(err) = self.conn.read_tls(&mut WouldBlockReader)
+            && err.kind() == io::ErrorKind::WouldBlock
         {
-            let _ = self.conn.read_tls(&mut WouldBlockReader);
             self.wire.deframer_grown = false;
         }
     }
