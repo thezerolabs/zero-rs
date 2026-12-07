@@ -21,7 +21,9 @@
 //! - **`--matrix`**: preset running three paired A/B comparisons in one
 //!   invocation (`read_back` on vs off, `max_open_reads` 1 vs 4 over 4 blobs,
 //!   and `verify_on_read` off vs on over `max(blobs, 5)` blobs so every
-//!   interleaved read performs a fresh open).
+//!   interleaved read performs a fresh open). Each pair overrides the paired
+//!   knob (and read pairs fix `verify_on_read=off` during `max_open_reads` and
+//!   `max_open_reads=4` during `verify_on_read`) regardless of CLI flags.
 //!
 //! Any failed write or sync stops all workers immediately without retrying.
 
@@ -31,7 +33,7 @@ use std::hint::black_box;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,7 +84,7 @@ usage: zr-bench blob [OPTIONS]
   --verify-on-read [off|on]     recompute SHA-256 on first read after open (default off)
   --read-back [off|on]          read back and CRC-check written bytes on finish (default on)
   --max-open-reads N            open blob files cached per handle (default 4, 1..=1024)
-  --matrix [on|off]             run paired A/B matrix (read_back, max_open_reads, verify_on_read)
+  --matrix [on|off]             run paired A/B matrix (overrides per-pair read-back/cache/verify flags)
   --path DIR                    parent directory for benchmark store (default system temp dir)
   --help, -h                    show this message";
 
@@ -163,12 +165,13 @@ const fn default_warmup(count: u64) -> u64 {
     if tenth > 20 { 20 } else { tenth }
 }
 
-const fn max_distinct_blobs(size: usize) -> usize {
+const fn max_distinct_blobs(size: usize) -> u64 {
     match size {
         0 => 1,
         1 => 256,
         2 => 65_536,
-        _ => usize::MAX,
+        3 => 16_777_216,
+        _ => u64::MAX,
     }
 }
 
@@ -346,14 +349,25 @@ impl BlobOptions {
                 self.max_open_reads
             ));
         }
+        let cap = max_distinct_blobs(self.size);
+        let writes_enabled = matches!(self.mode, BlobMode::Write | BlobMode::All);
+        if writes_enabled {
+            let needed_writes = self.warmup.saturating_add(self.count);
+            if needed_writes > cap {
+                return Err(format!(
+                    "--size {} can form at most {cap} distinct blob(s), fewer than {needed_writes} \
+                     unique writes (warmup + count); increase --size or lower --count/--warmup",
+                    self.size
+                ));
+            }
+        }
         let reads_enabled = matches!(self.mode, BlobMode::Read | BlobMode::All);
         if reads_enabled {
             let needed = if self.matrix {
-                self.blobs.max(DEFAULT_MAX_OPEN_READS + 1)
+                self.blobs.max(DEFAULT_MAX_OPEN_READS + 1) as u64
             } else {
-                self.blobs
+                self.blobs as u64
             };
-            let cap = max_distinct_blobs(self.size);
             if needed > cap {
                 return Err(format!(
                     "--size {} can form at most {cap} distinct blob(s), fewer than {needed} required; \
@@ -396,6 +410,7 @@ struct RowSpec {
     size: usize,
     count: u64,
     warmup: u64,
+    min_warmup_per_thread: u64,
     threads: usize,
     config: BlobRowConfig,
 }
@@ -502,14 +517,14 @@ impl fmt::Display for MatrixPair {
             let bl = base.latency.summary();
             let cl = cand.latency.summary();
             let p50_ratio = if bl.p50 > 0 {
-                cl.p50 as f64 / bl.p50 as f64
+                format!("{:.2}x", cl.p50 as f64 / bl.p50 as f64)
             } else {
-                0.0
+                "n/a".to_owned()
             };
             let rate_ratio = if base.ops_per_sec() > 0.0 {
-                cand.ops_per_sec() / base.ops_per_sec()
+                format!("{:.2}x", cand.ops_per_sec() / base.ops_per_sec())
             } else {
-                0.0
+                "n/a".to_owned()
             };
             let sep = if idx + 1 < self.baseline.len() {
                 "\n"
@@ -518,7 +533,7 @@ impl fmt::Display for MatrixPair {
             };
             write!(
                 f,
-                "  compare {}: p50 {:.2}us -> {:.2}us ({p50_ratio:.2}x) rate {:.1} -> {:.1} ops/s ({rate_ratio:.2}x){sep}",
+                "  compare {}: p50 {:.2}us -> {:.2}us ({p50_ratio}) rate {:.1} -> {:.1} ops/s ({rate_ratio}){sep}",
                 base.workload,
                 bl.p50 as f64 / 1000.0,
                 cl.p50 as f64 / 1000.0,
@@ -648,36 +663,46 @@ fn share_work(total: u64, threads: usize, idx: usize) -> u64 {
     base + u64::from((idx as u64) < rem)
 }
 
-fn stamp_unique(buf: &mut [u8], run_tag: u64, worker: u64, seq: u64) {
+fn worker_seq_base(warmup: u64, count: u64, threads: usize, idx: usize) -> u64 {
+    let mut base = 0u64;
+    for k in 0..idx {
+        base = base
+            .saturating_add(share_work(warmup, threads, k))
+            .saturating_add(share_work(count, threads, k));
+    }
+    base
+}
+
+fn stamp_unique(buf: &mut [u8], run_tag: u64, global_seq: u64) {
     let len = buf.len();
     if len == 0 {
         return;
     }
-    if len >= 24 {
-        buf[0..8].copy_from_slice(&run_tag.to_le_bytes());
-        buf[8..16].copy_from_slice(&worker.to_le_bytes());
-        buf[16..24].copy_from_slice(&seq.to_le_bytes());
-        return;
+    let seq_bytes = global_seq.to_le_bytes();
+    let seq_take = len.min(seq_bytes.len());
+    buf[..seq_take].copy_from_slice(&seq_bytes[..seq_take]);
+    if len > 8 {
+        let tag_bytes = run_tag.to_le_bytes();
+        let tag_take = (len - 8).min(tag_bytes.len());
+        buf[8..8 + tag_take].copy_from_slice(&tag_bytes[..tag_take]);
     }
-    let mixed = if len <= 7 {
-        seq.wrapping_add(worker.wrapping_shl(32))
-    } else {
-        splitmix64(seq ^ worker.rotate_left(21) ^ run_tag.rotate_left(42))
-    };
-    let bytes = mixed.to_le_bytes();
-    let take = len.min(bytes.len());
-    buf[..take].copy_from_slice(&bytes[..take]);
 }
 
 fn write_one_blob(store: &mut FileBlobStore, data: &[u8]) -> Result<BlobRef, String> {
     let id = store.begin().map_err(|e| format!("blob begin: {e}"))?;
-    if let Err(e) = store.write(id, data) {
-        return Err(format!("blob write: {e}"));
-    }
+    store
+        .write(id, data)
+        .map_err(|e| format!("blob write: {e}"))?;
     store.finish(id).map_err(|e| format!("blob finish: {e}"))
 }
 
 fn read_one_blob(store: &FileBlobStore, blob: &BlobRef, buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        let _ = store
+            .read(blob, 0, &mut [])
+            .map_err(|e| format!("blob read at offset 0: {e}"))?;
+        return Ok(());
+    }
     let mut done = 0usize;
     while done < buf.len() {
         let n = store
@@ -695,6 +720,88 @@ fn read_one_blob(store: &FileBlobStore, blob: &BlobRef, buf: &mut [u8]) -> Resul
     Ok(())
 }
 
+struct BarrierState {
+    arrived: usize,
+    round: usize,
+    aborted: bool,
+}
+
+struct AbortBarrier {
+    parties: usize,
+    state: Mutex<BarrierState>,
+    cv: Condvar,
+}
+
+impl AbortBarrier {
+    fn new(parties: usize) -> Self {
+        Self {
+            parties,
+            state: Mutex::new(BarrierState {
+                arrived: 0,
+                round: 0,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn abort(&self) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !g.aborted {
+            g.aborted = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Option<bool> {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.aborted {
+            return None;
+        }
+        let round = g.round;
+        g.arrived += 1;
+        if g.arrived == self.parties {
+            g.arrived = 0;
+            g.round = round.wrapping_add(1);
+            self.cv.notify_all();
+            return Some(true);
+        }
+        while !g.aborted && g.round == round {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        if g.aborted { None } else { Some(false) }
+    }
+}
+
+struct WorkerGuard<'a> {
+    barrier: &'a AbortBarrier,
+    abort: &'a AtomicBool,
+    disarmed: bool,
+}
+
+impl<'a> WorkerGuard<'a> {
+    fn new(barrier: &'a AbortBarrier, abort: &'a AtomicBool) -> Self {
+        Self {
+            barrier,
+            abort,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.abort.store(true, Ordering::Release);
+            self.barrier.abort();
+        }
+    }
+}
+
 fn split_handles(root: FileBlobStore, threads: usize) -> Result<Vec<FileBlobStore>, String> {
     let mut handles = Vec::with_capacity(threads);
     for idx in 1..threads {
@@ -707,8 +814,14 @@ fn split_handles(root: FileBlobStore, threads: usize) -> Result<Vec<FileBlobStor
     Ok(handles)
 }
 
-fn record_error(slot: &Mutex<Option<String>>, abort: &AtomicBool, err: String) {
+fn record_error(
+    slot: &Mutex<Option<String>>,
+    abort: &AtomicBool,
+    barrier: &AbortBarrier,
+    err: String,
+) {
     abort.store(true, Ordering::Release);
+    barrier.abort();
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(err);
@@ -719,7 +832,7 @@ fn run_write_row(store_dir: &Path, spec: RowSpec) -> Result<BlobRowReport, Strin
     let root = open_blob_store(store_dir, spec.config, spec.threads, spec.size)?;
     let handles = split_handles(root, spec.threads)?;
     let run_tag = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let barrier = Barrier::new(spec.threads);
+    let barrier = AbortBarrier::new(spec.threads);
     let abort = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let started_slot: Mutex<Option<Instant>> = Mutex::new(None);
@@ -728,30 +841,33 @@ fn run_write_row(store_dir: &Path, spec: RowSpec) -> Result<BlobRowReport, Strin
     let mut per_thread: Vec<Histogram> = Vec::with_capacity(spec.threads);
     thread::scope(|scope| {
         let mut joins = Vec::with_capacity(spec.threads);
+        let mut spawn_guard = WorkerGuard::new(&barrier, &abort);
         for (idx, mut handle) in handles.into_iter().enumerate() {
             let my_warmup = share_work(spec.warmup, spec.threads, idx);
             let my_count = share_work(spec.count, spec.threads, idx);
+            let mut global_seq = worker_seq_base(spec.warmup, spec.count, spec.threads, idx);
             let b = &barrier;
             let ab = &abort;
             let fe = &first_err;
             let st = &started_slot;
             let el = &elapsed_slot;
-            joins.push(scope.spawn(move || {
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut guard = WorkerGuard::new(b, ab);
                 let mut buf = vec![0xA5u8; spec.size];
-                let mut seq = 0u64;
                 for _ in 0..my_warmup {
                     if ab.load(Ordering::Acquire) {
-                        break;
+                        return Histogram::new();
                     }
-                    stamp_unique(&mut buf, run_tag, idx as u64, seq);
+                    stamp_unique(&mut buf, run_tag, global_seq);
                     if let Err(err) = write_one_blob(&mut handle, &buf) {
-                        record_error(fe, ab, err);
-                        break;
+                        record_error(fe, ab, b, err);
+                        return Histogram::new();
                     }
-                    seq += 1;
+                    global_seq += 1;
                 }
-                // Always enter the barrier so no worker hangs if another failed warmup.
-                let leader = b.wait().is_leader();
+                let Some(leader) = b.wait() else {
+                    return Histogram::new();
+                };
                 if ab.load(Ordering::Acquire) {
                     return Histogram::new();
                 }
@@ -759,34 +875,58 @@ fn run_write_row(store_dir: &Path, spec: RowSpec) -> Result<BlobRowReport, Strin
                     let mut g = st.lock().unwrap_or_else(PoisonError::into_inner);
                     *g = Some(Instant::now());
                 }
-                b.wait();
+                if b.wait().is_none() {
+                    return Histogram::new();
+                }
 
                 let mut hist = Histogram::new();
                 for _ in 0..my_count {
                     if ab.load(Ordering::Acquire) {
-                        break;
+                        return hist;
                     }
-                    stamp_unique(&mut buf, run_tag, idx as u64, seq);
+                    stamp_unique(&mut buf, run_tag, global_seq);
                     let t0 = Instant::now();
                     if let Err(err) = write_one_blob(&mut handle, &buf) {
-                        record_error(fe, ab, err);
-                        break;
+                        record_error(fe, ab, b, err);
+                        return hist;
                     }
                     hist.record(elapsed_ns(t0.elapsed()));
-                    seq += 1;
+                    global_seq += 1;
                 }
-                if b.wait().is_leader()
+                if b.wait() == Some(true)
                     && let Some(t0) = *st.lock().unwrap_or_else(PoisonError::into_inner)
                 {
                     *el.lock().unwrap_or_else(PoisonError::into_inner) = t0.elapsed();
                 }
+                guard.disarm();
                 hist
-            }));
+            });
+            match spawned {
+                Ok(j) => joins.push(j),
+                Err(e) => {
+                    record_error(
+                        &first_err,
+                        &abort,
+                        &barrier,
+                        format!("spawn blob write worker {idx}: {e}"),
+                    );
+                    break;
+                }
+            }
         }
+        if joins.len() == spec.threads {
+            spawn_guard.disarm();
+        }
+        drop(spawn_guard);
         for j in joins {
             match j.join() {
                 Ok(h) => per_thread.push(h),
-                Err(_) => record_error(&first_err, &abort, "blob write worker panicked".to_owned()),
+                Err(_) => record_error(
+                    &first_err,
+                    &abort,
+                    &barrier,
+                    "blob write worker panicked".to_owned(),
+                ),
             }
         }
     });
@@ -829,7 +969,7 @@ fn seed_blobs(store_dir: &Path, size: usize, blobs: usize) -> Result<Vec<BlobRef
     let mut buf = vec![0x5Cu8; size];
     let mut refs = Vec::with_capacity(blobs);
     for seq in 0..blobs {
-        stamp_unique(&mut buf, run_tag, 0, seq as u64);
+        stamp_unique(&mut buf, run_tag, seq as u64);
         let blob_ref = write_one_blob(&mut store, &buf)?;
         refs.push(blob_ref);
     }
@@ -875,7 +1015,7 @@ fn run_read_row(
     }
     let root = open_blob_store(store_dir, spec.config, spec.threads, spec.size)?;
     let handles = split_handles(root, spec.threads)?;
-    let barrier = Barrier::new(spec.threads);
+    let barrier = AbortBarrier::new(spec.threads);
     let abort = AtomicBool::new(false);
     let first_err: Mutex<Option<String>> = Mutex::new(None);
     let started_slot: Mutex<Option<Instant>> = Mutex::new(None);
@@ -888,30 +1028,35 @@ fn run_read_row(
     let mut per_thread: Vec<Histogram> = Vec::with_capacity(spec.threads);
     thread::scope(|scope| {
         let mut joins = Vec::with_capacity(spec.threads);
+        let mut spawn_guard = WorkerGuard::new(&barrier, &abort);
         for (idx, handle) in handles.into_iter().enumerate() {
-            let my_warmup = share_work(spec.warmup, spec.threads, idx);
+            let my_warmup =
+                share_work(spec.warmup, spec.threads, idx).max(spec.min_warmup_per_thread);
             let my_count = share_work(spec.count, spec.threads, idx);
             let b = &barrier;
             let ab = &abort;
             let fe = &first_err;
             let st = &started_slot;
             let el = &elapsed_slot;
-            joins.push(scope.spawn(move || {
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut guard = WorkerGuard::new(b, ab);
                 let mut buf = vec![0u8; spec.size];
                 let mut rng = 0x5A52_424C_4F42_0001u64 ^ ((idx as u64).wrapping_mul(0x9E37_79B9));
                 let mut step = 0u64;
                 for _ in 0..my_warmup {
                     if ab.load(Ordering::Acquire) {
-                        break;
+                        return Histogram::new();
                     }
                     let slot = pattern.pick(refs.len(), step, &mut rng);
                     if let Err(err) = read_one_blob(&handle, &refs[slot], &mut buf) {
-                        record_error(fe, ab, err);
-                        break;
+                        record_error(fe, ab, b, err);
+                        return Histogram::new();
                     }
                     step += 1;
                 }
-                let leader = b.wait().is_leader();
+                let Some(leader) = b.wait() else {
+                    return Histogram::new();
+                };
                 if ab.load(Ordering::Acquire) {
                     return Histogram::new();
                 }
@@ -919,34 +1064,58 @@ fn run_read_row(
                     let mut g = st.lock().unwrap_or_else(PoisonError::into_inner);
                     *g = Some(Instant::now());
                 }
-                b.wait();
+                if b.wait().is_none() {
+                    return Histogram::new();
+                }
 
                 let mut hist = Histogram::new();
                 for _ in 0..my_count {
                     if ab.load(Ordering::Acquire) {
-                        break;
+                        return hist;
                     }
                     let slot = pattern.pick(refs.len(), step, &mut rng);
                     let t0 = Instant::now();
                     if let Err(err) = read_one_blob(&handle, &refs[slot], &mut buf) {
-                        record_error(fe, ab, err);
-                        break;
+                        record_error(fe, ab, b, err);
+                        return hist;
                     }
                     hist.record(elapsed_ns(t0.elapsed()));
                     step += 1;
                 }
-                if b.wait().is_leader()
+                if b.wait() == Some(true)
                     && let Some(t0) = *st.lock().unwrap_or_else(PoisonError::into_inner)
                 {
                     *el.lock().unwrap_or_else(PoisonError::into_inner) = t0.elapsed();
                 }
+                guard.disarm();
                 hist
-            }));
+            });
+            match spawned {
+                Ok(j) => joins.push(j),
+                Err(e) => {
+                    record_error(
+                        &first_err,
+                        &abort,
+                        &barrier,
+                        format!("spawn blob read worker {idx}: {e}"),
+                    );
+                    break;
+                }
+            }
         }
+        if joins.len() == spec.threads {
+            spawn_guard.disarm();
+        }
+        drop(spawn_guard);
         for j in joins {
             match j.join() {
                 Ok(h) => per_thread.push(h),
-                Err(_) => record_error(&first_err, &abort, "blob read worker panicked".to_owned()),
+                Err(_) => record_error(
+                    &first_err,
+                    &abort,
+                    &barrier,
+                    "blob read worker panicked".to_owned(),
+                ),
             }
         }
     });
@@ -996,6 +1165,7 @@ fn spec_for(opts: &BlobOptions, config: BlobRowConfig) -> RowSpec {
         size: opts.size,
         count: opts.count,
         warmup: opts.warmup,
+        min_warmup_per_thread: 0,
         threads: opts.threads,
         config,
     }
@@ -1039,7 +1209,9 @@ fn run_matrix(root_dir: &Path, opts: &BlobOptions) -> Result<Vec<MatrixPair>, St
         let refs = seed_blobs(&read_dir, opts.size, cold_blobs)?;
 
         // Exercise max_open_reads=1 vs 4 over a 4-blob working set (0% vs 100% cache hit
-        // on read-interleaved after priming, plus read-random).
+        // on read-interleaved after priming, plus read-random). Matrix read pairs fix the
+        // non-tested read knob (verify_on_read=off here, max_open_reads=4 below) regardless
+        // of CLI flags, and prime at least 4 reads per handle when warmup > 0.
         let cache_refs = &refs[..DEFAULT_MAX_OPEN_READS];
         let patterns = [ReadPattern::Interleaved, ReadPattern::Random];
         let mor_1 = BlobRowConfig {
@@ -1051,8 +1223,17 @@ fn run_matrix(root_dir: &Path, opts: &BlobOptions) -> Result<Vec<MatrixPair>, St
             max_open_reads: DEFAULT_MAX_OPEN_READS,
             ..mor_1
         };
-        let base_mor = run_read_suite(&read_dir, cache_refs, spec_for(opts, mor_1), &patterns)?;
-        let cand_mor = run_read_suite(&read_dir, cache_refs, spec_for(opts, mor_4), &patterns)?;
+        let min_prime = if opts.warmup > 0 {
+            DEFAULT_MAX_OPEN_READS as u64
+        } else {
+            0
+        };
+        let mut spec_mor_1 = spec_for(opts, mor_1);
+        spec_mor_1.min_warmup_per_thread = min_prime;
+        let mut spec_mor_4 = spec_for(opts, mor_4);
+        spec_mor_4.min_warmup_per_thread = min_prime;
+        let base_mor = run_read_suite(&read_dir, cache_refs, spec_mor_1, &patterns)?;
+        let cand_mor = run_read_suite(&read_dir, cache_refs, spec_mor_4, &patterns)?;
         pairs.push(MatrixPair {
             name: "max_open_reads (4-blob working set)",
             baseline_label: "max_open_reads=1",
@@ -1245,8 +1426,13 @@ mod tests {
         assert!(parsed.matrix);
         assert_eq!(parsed.path, Some(PathBuf::from("/tmp")));
 
-        // Zero-byte blob allowed for single-blob read and write-only mode.
-        assert!(BlobOptions::parse(["--mode", "write", "--size", "0"]).is_ok());
+        // Zero-byte blob allowed when at most one distinct blob is needed.
+        assert!(
+            BlobOptions::parse([
+                "--mode", "write", "--size", "0", "--count", "1", "--warmup", "0"
+            ])
+            .is_ok()
+        );
         assert!(BlobOptions::parse(["--mode", "read", "--size", "0", "--blobs", "1"]).is_ok());
     }
 
@@ -1265,7 +1451,14 @@ mod tests {
         assert!(BlobOptions::parse(["--max-open-reads", "0"]).is_err());
         assert!(BlobOptions::parse(["--verify-on-read=maybe"]).is_err());
         assert!(BlobOptions::parse(["--read-back", "nope"]).is_err());
-        // Cannot build 2 distinct 0-byte content-addressed blobs.
+        // Cannot build multiple distinct content-addressed blobs past 256^size.
+        assert!(BlobOptions::parse(["--mode", "write", "--size", "0", "--count", "2"]).is_err());
+        assert!(
+            BlobOptions::parse([
+                "--mode", "write", "--size", "1", "--count", "257", "--warmup", "0"
+            ])
+            .is_err()
+        );
         assert!(BlobOptions::parse(["--mode", "read", "--size", "0", "--blobs", "2"]).is_err());
         // Matrix read mode requires at least 5 distinct blobs.
         assert!(BlobOptions::parse(["--matrix", "--mode", "read", "--size", "0"]).is_err());
@@ -1366,5 +1559,93 @@ mod tests {
             assert!(run(&opts).is_err());
         }
         assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn zero_byte_read_calls_into_store_and_errors_when_missing() {
+        let dir = TempDir::new("zero-read");
+        let dir_str = dir.path.to_string_lossy().into_owned();
+        let opts = BlobOptions::parse([
+            "--mode",
+            "read",
+            "--size",
+            "0",
+            "--blobs",
+            "1",
+            "--count",
+            "3",
+            "--warmup",
+            "0",
+            "--verify-on-read",
+            "on",
+            "--path",
+            &dir_str,
+        ])
+        .unwrap();
+        let BlobOutcome::Rows(rows) = run(&opts).unwrap() else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].latency.count(), 3);
+
+        let store_path = dir.path.join("empty-store");
+        let store = open_blob_store(
+            &store_path,
+            BlobRowConfig {
+                read_back: true,
+                verify_on_read: true,
+                max_open_reads: 1,
+            },
+            1,
+            0,
+        )
+        .unwrap();
+        let missing = BlobRef {
+            hash: [0u8; 32],
+            len: 0,
+        };
+        assert!(read_one_blob(&store, &missing, &mut []).is_err());
+    }
+
+    #[test]
+    fn stamp_unique_is_distinct_across_workers_for_small_sizes() {
+        use std::collections::HashSet;
+
+        let threads = 4usize;
+        let warmup = 17u64;
+        let count = 300u64;
+        let total = (warmup + count) as usize;
+        for size in [3usize, 4, 8, 16, 24] {
+            let mut seen = HashSet::with_capacity(total);
+            let mut buf = vec![0xA5u8; size];
+            for idx in 0..threads {
+                let my_ops = share_work(warmup, threads, idx) + share_work(count, threads, idx);
+                let base = worker_seq_base(warmup, count, threads, idx);
+                for step in 0..my_ops {
+                    stamp_unique(&mut buf, 0x1234_5678, base + step);
+                    assert!(seen.insert(buf.clone()), "collision for size={size}");
+                }
+            }
+            assert_eq!(seen.len(), total);
+        }
+    }
+
+    #[test]
+    fn abort_barrier_unblocks_peer_when_worker_panics() {
+        let barrier = AbortBarrier::new(2);
+        let abort = AtomicBool::new(false);
+        let waited = thread::scope(|scope| {
+            let b0 = &barrier;
+            let a0 = &abort;
+            let panicker = scope.spawn(move || {
+                let _guard = WorkerGuard::new(b0, a0);
+                panic!("simulated worker failure");
+            });
+            let waiter = scope.spawn(|| barrier.wait());
+            assert!(panicker.join().is_err());
+            waiter.join().unwrap()
+        });
+        assert_eq!(waited, None);
+        assert!(abort.load(Ordering::Acquire));
     }
 }

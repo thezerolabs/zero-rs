@@ -130,17 +130,18 @@ fn cli_blob_matrix_runs_all_pairs_and_cleans_up() {
 
 #[test]
 fn cli_blob_rejects_invalid_options() {
-    for bad in [
-        vec!["blob", "--unknown"],
-        vec!["blob", "--mode", "invalid"],
-        vec!["blob", "--max-open-reads", "0"],
-        vec!["blob", "--threads", "0"],
-        vec!["blob", "--count", "0"],
-        vec!["blob", "--path", ""],
-        vec!["blob", "--verify-on-read", "maybe"],
-        vec!["blob", "--read-back", "nope"],
-    ] {
-        let out = Command::new(bench_bin()).args(&bad).output().unwrap();
+    let cases: &[&[&str]] = &[
+        &["blob", "--unknown"],
+        &["blob", "--mode", "invalid"],
+        &["blob", "--max-open-reads", "0"],
+        &["blob", "--threads", "0"],
+        &["blob", "--count", "0"],
+        &["blob", "--path", ""],
+        &["blob", "--verify-on-read", "maybe"],
+        &["blob", "--read-back", "nope"],
+    ];
+    for &bad in cases {
+        let out = Command::new(bench_bin()).args(bad).output().unwrap();
         assert_eq!(
             out.status.code(),
             Some(1),
