@@ -355,6 +355,14 @@ pub const HCODEC_HUFFMAN: Target = Target {
     time: millis(100, 20),
 };
 
+/// Shared-memory SPSC ring header and untrusted frame reader.
+pub const SHM_RING: Target = Target {
+    name: "fuzz_shm_ring",
+    run: targets::shm_ring::run,
+    seeds: targets::shm_ring::seeds,
+    time: millis(100, 20),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -392,4 +400,5 @@ pub const TARGETS: &[Target] = &[
     STATE_TRAILER,
     BLOB_MESSAGE,
     HCODEC_HUFFMAN,
+    SHM_RING,
 ];

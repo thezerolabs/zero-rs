@@ -18,6 +18,7 @@ pub mod rdma_ring;
 pub mod record_wal;
 pub mod replica_segment;
 pub mod seal_envelope;
+pub mod shm_ring;
 pub mod smtp;
 pub mod snapshot_blob;
 pub mod state_block;

@@ -298,3 +298,10 @@ path = "fuzz_targets/fuzz_hcodec_huffman.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_shm_ring"
+path = "fuzz_targets/fuzz_shm_ring.rs"
+test = false
+doc = false
+bench = false
