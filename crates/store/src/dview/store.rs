@@ -152,6 +152,7 @@ fn view_name(config: &DiskViewConfig) -> String {
 /// A size counts an entry as 8 bytes, its key and its value; a deleted key
 /// that the table still names counts as an entry with no value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DiskViewStats {
     /// The size of the table that takes commits.
     pub active_bytes: u64,

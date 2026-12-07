@@ -100,6 +100,7 @@ pub struct ArchivePeerContext {
 
 /// Configuration for a partition's runtime [`PartitionArchive`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ArchiveFollowerConfig {
     /// Underlying immutable archive configuration (partition, incarnation,
     /// deterministic cut policy, and `archive_local_max`).
@@ -247,6 +248,7 @@ impl ArchiveFollowerHealth {
 
 /// Monotonic operational counters for one [`PartitionArchive`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ArchiveFollowerStats {
     /// Committed records appended into the archive.
     pub records_archived: u64,

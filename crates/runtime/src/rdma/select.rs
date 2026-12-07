@@ -206,6 +206,7 @@ impl fmt::Display for Cause {
 
 /// Snapshot of RDMA layer counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RdmaCounters {
     /// Peers currently carrying traffic over RDMA.
     pub rdma_peers: u64,
@@ -329,6 +330,7 @@ impl RdmaCounters {
 
 /// Status snapshot for one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerStats {
     /// Peer replica number.
     pub peer: u16,
@@ -344,6 +346,7 @@ pub struct PeerStats {
 
 /// Node-wide RDMA status snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RdmaStats {
     /// Reason RDMA is unavailable across the node, if any.
     pub unavailable: Option<String>,

@@ -29,6 +29,7 @@ impl StoreFinding {
 
 /// Summary produced when verifying a replica's batch-file or segment log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReplicaLogReport {
     /// Number of batch files or segment files checked.
     pub files_checked: u64,

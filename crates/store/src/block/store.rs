@@ -53,6 +53,7 @@ impl BlockBatchInfo {
 
 /// Summary returned by [`BlockStore::release`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReleaseReport {
     /// Number of previously visible batches now hidden at or below `base_lsn`.
     pub batches_hidden: u64,
@@ -63,6 +64,7 @@ pub struct ReleaseReport {
 
 /// Diagnostics recorded when [`BlockStore::open`] recovers a device.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoveryReport {
     /// Superblock copy selected (`0` for copy A, `1` for copy B).
     pub superblock_source: u32,
@@ -85,6 +87,7 @@ pub struct RecoveryReport {
 
 /// Cumulative operation counters maintained by a live [`BlockStore`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlockStoreStats {
     /// Total batches durably appended since `format` or `open`.
     pub appends: u64,
@@ -127,6 +130,7 @@ pub enum CopyStatus {
 
 /// Summary of one sealed batch frame found in a segment slot during inspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FrameSummary {
     /// Starting unit index within the segment.
     pub unit_offset: u32,

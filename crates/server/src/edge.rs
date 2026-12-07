@@ -6019,6 +6019,7 @@ pub mod edge_turn {
 
     /// Summary of work performed during one `take_in`, `hand_out`, or `turn`.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    #[non_exhaustive]
     pub struct TurnReport {
         /// Due timers moved onto the ready list.
         pub timers_fired: usize,

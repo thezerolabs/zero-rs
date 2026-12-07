@@ -588,6 +588,7 @@ impl Shape {
 
 /// What only the store knows of its own work, for the report of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SegmentCounters {
     /// Writes that carried frames.
     pub frame_writes: u64,

@@ -3252,6 +3252,7 @@ impl ViewReader for FileViewReader {
 
 /// Summary produced by [`verify_view`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ViewReport {
     /// Number of base files (`view-<G>.base`) checked.
     pub bases_checked: u64,

@@ -45,6 +45,7 @@ impl WalFinding {
 
 /// Summary produced by [`verify_wal`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WalReport {
     /// Number of segments with a decoded header that were checked.
     pub segments_checked: u64,
@@ -87,6 +88,7 @@ impl WalReport {
 
 /// Decoded public fields of a segment header, without exposing the log secret.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SegmentSummary {
     /// Format version number (`1`, `2`, `3`, or `5`).
     pub format: u8,

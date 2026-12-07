@@ -1114,6 +1114,7 @@ pub enum ScrubItemOutcome {
 
 /// Summary of one full scrub pass across all partitions on a device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScrubStats {
     /// Complete passes finished across all registered targets.
     pub passes_completed: u64,

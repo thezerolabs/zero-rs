@@ -166,6 +166,7 @@ pub enum QueryMode {
 /// How one replica of a group is set up. Every replica of a group must be
 /// given the same values, apart from `replica` and `seed`.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The cluster the group belongs to. Never 0: a superblock that says 0
     /// was never written.

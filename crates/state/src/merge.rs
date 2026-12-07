@@ -377,6 +377,7 @@ pub enum BoundReason {
 
 /// Shared atomic device write and setup counters.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct DeviceCounters {
     /// `store_device_bytes_written`: bytes written to the store device (flushes, merges, repairs,
     /// and optionally shared-device log bytes).
@@ -403,6 +404,7 @@ impl DeviceCounters {
 
 /// Snapshot of a device [`MergePool`]'s statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct DeviceStats {
     /// Configured worker thread count on this device.
     pub threads: usize,

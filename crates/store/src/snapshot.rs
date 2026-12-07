@@ -888,6 +888,7 @@ impl FileSnapshotStore {
 
 /// Summary produced by [`verify_snapshots`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SnapshotReport {
     /// Number of `snap-<P>.snap` files checked.
     pub snapshots_checked: u64,

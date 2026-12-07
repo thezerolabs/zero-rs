@@ -419,6 +419,7 @@ impl Dock {
 /// Snapshot of one partition resident's counters and turn timing, returned by
 /// [`Server::resident_stats`](crate::Server::resident_stats).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ResidentStats {
     /// The partition this resident serves.
     pub partition: PartitionId,

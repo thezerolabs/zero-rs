@@ -300,6 +300,7 @@ impl fmt::Display for DeviceBudgetBusy {
 
 /// Point-in-time snapshot of a [`DiskTransferHub`]'s budgets and usage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeviceTransferStats {
     /// Current effective device rate `min(B, L)` in bytes per second.
     pub effective_device_rate_bps: u64,

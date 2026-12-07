@@ -211,6 +211,7 @@ impl LogKind {
 
 /// Read-only summary of a partition's log bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LogSummary {
     /// Format/kind of log directory inspected.
     pub kind: LogKind,
@@ -388,6 +389,7 @@ pub struct ViewStatusOptions {
 
 /// Read-only manifest summary included in [`ViewStatusReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ManifestSummary {
     /// Highest manifest generation present.
     pub generation: u64,
@@ -431,6 +433,7 @@ pub struct PathStatus {
 
 /// Complete read-only inspection report returned by [`view_status`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ViewStatusReport {
     /// Active damage mark text, if `DAMAGE` is present and readable.
     pub damage_mark: Option<String>,

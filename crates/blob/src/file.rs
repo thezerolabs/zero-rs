@@ -3618,6 +3618,7 @@ impl BlobFinding {
 
 /// Summary produced by [`verify_blobs`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlobReport {
     /// Number of committed blob files verified across shard subdirectories.
     pub blobs_checked: u64,

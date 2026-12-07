@@ -592,6 +592,7 @@ pub fn floor_round_bytes(
 
 /// Complete report produced by [`evaluate_conditions`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConditionReport {
     /// Input figures snapshot.
     pub figures: TransferFigures,
@@ -1072,6 +1073,7 @@ impl TransferPacer {
 
 /// Diagnostic snapshot emitted once a minute while a `WhenAble` move or catch-up waits.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TransferWaitReport {
     /// Whether this transfer is an operator move (subject to `move_wait`) or a member catch-up.
     pub is_move: bool,

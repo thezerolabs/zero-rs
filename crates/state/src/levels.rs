@@ -985,6 +985,7 @@ pub struct TableCancellation {
 
 /// Accounting returned when a piece completes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PieceStats {
     /// Input bytes read from disk.
     pub bytes_read: u64,
@@ -1026,6 +1027,7 @@ impl PieceOutput {
 
 /// Cumulative merge cancellation counters for one `appended`-marked table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AppendedStats {
     /// Total point entries read by merges for this table.
     pub entries_read: u64,

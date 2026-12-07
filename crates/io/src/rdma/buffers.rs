@@ -358,6 +358,7 @@ pub enum State {
 
 /// Counts of what the buffers refused and what failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Completions that named no current posting, dropped.
     pub stale_completions: u64,

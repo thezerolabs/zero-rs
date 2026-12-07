@@ -142,6 +142,7 @@ pub(crate) struct WholeCheckProof {
 /// Report returned by offline and online integrity checks, carrying exact read
 /// counts and the first finding (if any) for operator tools.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CheckReport {
     /// Highest manifest generation checked (`0` if none could be decoded).
     pub manifest_generation: u64,

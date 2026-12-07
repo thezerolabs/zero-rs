@@ -161,6 +161,7 @@ impl fmt::Display for RestorePath {
 /// Summary returned when an offline restore or single-run repair finishes clean
 /// and removes the damage mark.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RestoreReport {
     /// Repair path that ran.
     pub path: RestorePath,

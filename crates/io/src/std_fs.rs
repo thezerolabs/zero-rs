@@ -242,6 +242,7 @@ pub(crate) fn ring_workers_kept_on() -> Option<CoreSet> {
 /// What the files of a directory, and of the directories made from it, have
 /// done so far ([`StdDir::stats`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StdStats {
     /// Asynchronous writes that went past the page cache, each its own sync.
     pub direct_writes: u64,

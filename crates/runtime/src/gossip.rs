@@ -100,6 +100,7 @@ impl Default for GossipConfig {
 
 /// Cumulative counters exported by [`PlacementGossip::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GossipStats {
     /// Outbound [`Body::GossipPush`] messages emitted.
     pub pushes_sent: u64,

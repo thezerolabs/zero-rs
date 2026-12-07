@@ -175,6 +175,7 @@ pub struct DamageSpan {
 
 /// Result returned by [`Archive::verify_archive`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyReport {
     /// Chain head recorded in the archive's manifest.
     pub head: ArchiveHead,

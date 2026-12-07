@@ -192,6 +192,7 @@ pub enum Output {
 
 /// Counts of what a replica has done since it started.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Counters {
     /// Reads answered under the backups' leases, without waiting for a
     /// round of heartbeats.
@@ -398,6 +399,7 @@ pub struct IncarnationChange {
 
 /// Live snapshot of a replica's unsynced replicated-memory state.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemoryStats {
     /// Volatile replicated-memory commit point (`>= commit`).
     pub commit_mem: Lsn,

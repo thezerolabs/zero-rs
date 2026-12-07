@@ -219,6 +219,7 @@ fn log_io(e: LogError) -> io::Error {
 
 /// What a start found and did, for the report of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BootStats {
     /// Batches found faulty.
     pub faulty: u64,
@@ -250,6 +251,7 @@ pub struct BootStats {
 
 /// What a store did while it ran, for the report of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StoreStats {
     /// Batches appended.
     pub appended: u64,

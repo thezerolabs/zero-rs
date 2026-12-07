@@ -79,6 +79,7 @@ pub struct VerifyOptions {
 
 /// Verification summary for one replicated partition (`p<NNNN>/replica`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReplicaVerifyReport {
     /// Superblock verification report, if `replica/meta` existed.
     pub superblock: Option<SuperblockReport>,
@@ -92,6 +93,7 @@ pub struct ReplicaVerifyReport {
 
 /// Verification summary for one partition directory (`p<NNNN>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PartitionVerifyReport {
     /// Zero-based partition index.
     pub partition: u32,
@@ -105,6 +107,7 @@ pub struct PartitionVerifyReport {
 
 /// Verification summary for one view store directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NamedViewReport {
     /// Relative path or label of the view directory.
     pub label: String,
@@ -114,6 +117,7 @@ pub struct NamedViewReport {
 
 /// Complete read-only verification report returned by [`verify_dir`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifyReport {
     /// Declared partition count from `partitions`, if readable and valid.
     pub partitions: Option<u32>,
@@ -1133,6 +1137,7 @@ impl BackupManifest {
 
 /// Summary returned by [`restore_dir`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RestoreReport {
     /// Number of partitions described by the restored manifest.
     pub partitions: u32,
@@ -1198,6 +1203,7 @@ pub struct DropPreparedOptions {
 
 /// Summary returned by [`drop_prepared_above_gap`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DropPreparedReport {
     /// Partition index, when run against a node data directory.
     pub partition: Option<u32>,

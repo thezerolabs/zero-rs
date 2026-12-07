@@ -1338,6 +1338,7 @@ pub enum CopyStatus {
 
 /// Summary produced by [`verify_superblock`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SuperblockReport {
     /// Status of `[superblock, superblock.1]`.
     pub copies: [CopyStatus; 2],

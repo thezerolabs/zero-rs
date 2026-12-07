@@ -43,6 +43,7 @@ const TAKING_OVER_MS: u32 = 5;
 
 /// What a member has done since it was made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberStats {
     /// Engines built.
     pub promotions: u64,

@@ -386,6 +386,7 @@ impl Default for Faults {
 
 /// Counters of what the simulated disk was asked to do.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SimStats {
     /// File syncs asked for, including the sync half of asynchronous writes.
     pub syncs: u64,
