@@ -279,10 +279,38 @@ fn startup_enforces_loopback_or_client_certificate_on_every_admin_listener() {
         }
     }
 
-    // Non-loopback HTTPS mTLS (0.0.0.0:0) starts live; RFC 5737 / RFC 3849 pass config check.
+    // Non-loopback HTTPS mTLS without admin_cluster_suffix or admin_operators is refused.
+    for addr in ["0.0.0.0:0", "192.0.2.1:8443", "[2001:db8::1]:8443"] {
+        let err = match Server::builder(&rt)
+            .listen_with_admin(Protocol::Https, addr.parse().unwrap())
+            .tls(tls_mtls())
+            .start()
+        {
+            Err(ServerError::Config(msg)) => msg,
+            Err(other) => panic!("expected Config refusal for {addr} without policy, got {other}"),
+            Ok(server) => {
+                server.shutdown();
+                panic!("expected refusal for {addr} without identity policy");
+            }
+        };
+        assert!(
+            err.contains("admin_cluster_suffix") && err.contains("admin_operators"),
+            "{addr}: {err}"
+        );
+    }
+
+    // Non-loopback HTTPS mTLS (0.0.0.0:0) starts live with suffix or operator; RFC 5737 / RFC 3849 pass config check.
     let s = Server::builder(&rt)
         .listen_with_admin(Protocol::Https, "0.0.0.0:0".parse().unwrap())
         .tls(tls_mtls())
+        .admin_cluster_suffix("zr.example.test")
+        .start()
+        .unwrap();
+    s.shutdown();
+    let s = Server::builder(&rt)
+        .listen_with_admin(Protocol::Https, "0.0.0.0:0".parse().unwrap())
+        .tls(tls_mtls())
+        .admin_operator("ops.admin.test")
         .start()
         .unwrap();
     s.shutdown();
@@ -294,13 +322,27 @@ fn startup_enforces_loopback_or_client_certificate_on_every_admin_listener() {
             }],
             admin_listeners: vec![0],
             tls: Some(tls_mtls()),
+            admin_cluster_suffix: Some("zr.example.test".to_string()),
             ..ServerConfig::default()
         };
         assert!(cfg.check_admin_listeners().is_ok(), "{addr}");
     }
 
+    // Duplicate admin_listeners index is refused before binding.
+    let dup_cfg = ServerConfig {
+        listeners: vec![Listener {
+            protocol: Protocol::Http,
+            addr: local_v4(),
+        }],
+        admin_listeners: vec![0, 0],
+        admin_token: Some(token()),
+        ..ServerConfig::default()
+    };
+    let dup_err = dup_cfg.check_admin_listeners().unwrap_err().to_string();
+    assert!(dup_err.contains("twice"), "{dup_err}");
+
     // Non-loopback plain HTTP, non-loopback HTTPS without admin roots, and non-loopback HTTP/3
-    // are all refused BEFORE binding, even when admin_token is configured.
+    // are all refused BEFORE binding, even when admin_token and an identity policy are configured.
     for addr in [
         "0.0.0.0:0",
         "192.0.2.1:8080",
@@ -317,7 +359,9 @@ fn startup_enforces_loopback_or_client_certificate_on_every_admin_listener() {
             (Protocol::Https, Some(tls_plain()), true),
             (Protocol::Http3, Some(tls_mtls()), true),
         ] {
-            let mut b = Server::builder(&rt).listen_with_admin(proto, sock);
+            let mut b = Server::builder(&rt)
+                .listen_with_admin(proto, sock)
+                .admin_cluster_suffix("zr.example.test");
             if let Some(t) = tls {
                 b = b.tls(t);
             }
@@ -374,6 +418,8 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
 
     // Non-loopback (0.0.0.0:0) HTTPS admin listener WITH admin_token also set,
     // plus a loopback HTTPS admin listener and a public HTTP listener.
+    let snapshot_calls = Arc::new(AtomicU64::new(0));
+    let snapshot_counter = snapshot_calls.clone();
     let server = Server::builder(&rt)
         .listen(Protocol::Http, local_v4())
         .listen_with_admin(Protocol::Https, "0.0.0.0:0".parse().unwrap())
@@ -382,7 +428,8 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
         .admin_token(token())
         .admin_cluster_suffix("zr.example.test")
         .admin_operator("ops.admin.test")
-        .node_snapshot(|| {
+        .node_snapshot(move || {
+            snapshot_counter.fetch_add(1, Ordering::SeqCst);
             (
                 Some(7),
                 Some(42),
@@ -396,46 +443,19 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
     let remote_port = server.addrs()[1].1.port();
     let remote_connect: SocketAddr = format!("127.0.0.1:{remote_port}").parse().unwrap();
     let local_https = server.addrs()[2].1;
+    let bearer = format!("authorization: Bearer {TOKEN}\r\n");
 
-    // Public listener does not expose /admin/node.
-    assert_eq!(http_raw(public_addr, "GET", "/admin/node", "").0, 404);
-
-    // Authorized identities: canonical node cert (lower & upper) and configured operator cert.
-    let node_cert = admin_ca.issue(&["n7.zr.example.test"]);
-    let node_upper = admin_ca.issue(&["N42.ZR.EXAMPLE.TEST"]);
-    let op_cert = admin_ca.issue(&["ops.admin.test"]);
-    for target in [remote_connect, local_https] {
-        for cert in [&node_cert, &node_upper, &op_cert] {
-            let (status, head, body) = https_raw(
-                target,
-                &server_cert.der(),
-                Some(cert),
-                "GET",
-                "/admin/node",
-                "",
-            )
-            .expect("authorized client cert must succeed");
-            assert_eq!(status, 200, "{body}");
-            assert!(
-                head.to_ascii_lowercase()
-                    .contains("cache-control: no-store"),
-                "{head}"
-            );
-            assert_eq!(
-                body,
-                r#"{"node":7,"cluster":42,"partitions":[{"partition":0,"role":"primary"},{"partition":1,"role":"backup"}]}"#
-            );
-        }
-    }
-
-    // Unauthorized certificates signed by admin_ca or another CA are rejected at the TLS handshake.
+    // Unauthorized certificates signed by admin_ca or another CA are rejected at the TLS handshake
+    // before any HTTP request is read or counted.
     let cn_only = admin_ca.issue_with(&[], |params| {
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "n7.zr.example.test");
     });
     let uri_only = admin_ca.issue_with(&[], |params| {
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         params.subject_alt_names = vec![rcgen::SanType::URI(
             rcgen::Ia5String::try_from("https://n7.zr.example.test/").unwrap(),
         )];
@@ -469,7 +489,6 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
     }
 
     // Non-loopback HTTPS admin listener rejects missing client cert EVEN WITH a valid bearer token!
-    let bearer = format!("authorization: Bearer {TOKEN}\r\n");
     assert_eq!(
         https_raw(
             remote_connect,
@@ -481,6 +500,52 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
         ),
         None
     );
+
+    // Zero HTTP requests reached the handler or edge request accounting during rejected handshakes.
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
+    let edge_stats = server.edge_stats();
+    assert_eq!(edge_stats.iter().map(|e| e.latency.count).sum::<u64>(), 0);
+    assert_eq!(edge_stats.iter().map(|e| e.gateway.routed).sum::<u64>(), 0);
+    assert_eq!(
+        edge_stats
+            .iter()
+            .filter_map(|e| e.protocol("h1"))
+            .map(|p| p.requests)
+            .sum::<u64>(),
+        0
+    );
+
+    // Public listener does not expose /admin/node.
+    assert_eq!(http_raw(public_addr, "GET", "/admin/node", "").0, 404);
+
+    // Authorized identities: canonical node cert (lower & upper) and configured operator cert.
+    let node_cert = admin_ca.issue(&["n7.zr.example.test"]);
+    let node_upper = admin_ca.issue(&["N42.ZR.EXAMPLE.TEST"]);
+    let op_cert = admin_ca.issue(&["ops.admin.test"]);
+    for target in [remote_connect, local_https] {
+        for cert in [&node_cert, &node_upper, &op_cert] {
+            let (status, head, body) = https_raw(
+                target,
+                &server_cert.der(),
+                Some(cert),
+                "GET",
+                "/admin/node",
+                "",
+            )
+            .expect("authorized client cert must succeed");
+            assert_eq!(status, 200, "{body}");
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("cache-control: no-store"),
+                "{head}"
+            );
+            assert_eq!(
+                body,
+                r#"{"node":7,"cluster":42,"partitions":[{"partition":0,"role":"primary"},{"partition":1,"role":"backup"}]}"#
+            );
+        }
+    }
+    assert_eq!(snapshot_calls.load(Ordering::SeqCst), 6);
 
     // Loopback HTTPS admin listener rejects unauthenticated request at head BEFORE body is sent/read.
     let mut roots = rustls::RootCertStore::empty();
@@ -824,5 +889,135 @@ fn zr_ctl_node_supports_ca_client_cert_and_pre_join_node_number_check() {
     assert!(out.is_empty());
     assert!(err.contains("no node number"), "{err}");
     standalone.shutdown();
+    rt.shutdown();
+}
+
+#[test]
+fn admin_https_hot_reload_rotates_admin_roots_and_keeps_identity_policy() {
+    let server_cert = Issued::self_signed(&["localhost"]);
+    let ca1 = Ca::new();
+    let ca2 = Ca::new();
+    let ca1_node = ca1.issue(&["n7.zr.example.test"]);
+    let ca1_rogue = ca1.issue(&["rogue.zr.example.test"]);
+    let ca2_node = ca2.issue(&["n7.zr.example.test"]);
+    let ca2_rogue = ca2.issue(&["rogue.zr.example.test"]);
+    let bearer = format!("authorization: Bearer {TOKEN}\r\n");
+
+    let tls_ca1 = TlsSettings::new(vec![server_cert.der()], server_cert.key_der())
+        .with_admin_roots(vec![ca1.der()]);
+    let tls_ca2 = TlsSettings::new(vec![server_cert.der()], server_cert.key_der())
+        .with_admin_roots(vec![ca2.der()]);
+
+    let rt = runtime(1);
+    let server = Server::builder(&rt)
+        .listen_with_admin(Protocol::Https, "0.0.0.0:0".parse().unwrap())
+        .tls(tls_ca1)
+        .admin_token(token())
+        .admin_cluster_suffix("zr.example.test")
+        .node_snapshot(|| (Some(7), Some(11), vec![(0, "member".to_string())]))
+        .start()
+        .unwrap();
+    let target: SocketAddr = format!("127.0.0.1:{}", server.addrs()[0].1.port())
+        .parse()
+        .unwrap();
+
+    // Before reload: CA1 valid node passes; CA1 rogue, CA2 node, and missing cert are rejected.
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca1_node),
+            "GET",
+            "/admin/node",
+            ""
+        )
+        .map(|(s, _, _)| s),
+        Some(200)
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca1_rogue),
+            "GET",
+            "/admin/node",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca2_node),
+            "GET",
+            "/admin/node",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            None,
+            "GET",
+            "/admin/node",
+            &bearer
+        ),
+        None
+    );
+
+    // Hot-reload admin_roots from CA1 to CA2.
+    assert!(server.reload_tls(tls_ca2).unwrap());
+
+    // After reload: CA1 rejected, CA2 valid node passes, CA2 rogue rejected, missing cert rejected.
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca1_node),
+            "GET",
+            "/admin/node",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca2_node),
+            "GET",
+            "/admin/node",
+            ""
+        )
+        .map(|(s, _, _)| s),
+        Some(200)
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            Some(&ca2_rogue),
+            "GET",
+            "/admin/node",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        https_raw(
+            target,
+            &server_cert.der(),
+            None,
+            "GET",
+            "/admin/node",
+            &bearer
+        ),
+        None
+    );
+
+    server.shutdown();
     rt.shutdown();
 }

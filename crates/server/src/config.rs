@@ -895,18 +895,22 @@ pub struct ServerConfig {
     ///
     /// None does by default. Every admin listener must be bound to a loopback
     /// address (`127.0.0.0/8` or `::1`) or require a client certificate
-    /// (HTTPS with [`TlsSettings::with_admin_roots`]); a server refuses to
-    /// start with an admin listener that is neither. Non-loopback HTTPS admin
-    /// listeners enforce mandatory mutual TLS and do not accept a bearer token
-    /// alone. On loopback listeners, every request still needs a credential:
-    /// the token of [`ServerConfig::admin_token`], or, on an HTTPS listener,
-    /// an authorized client certificate chaining to the admin roots; without
-    /// one the answer is `401`. Presented client certificates are checked for
-    /// a strictly valid canonical DER DNS subject alternative name matching
+    /// (HTTPS with [`TlsSettings::with_admin_roots`]) and an explicit identity
+    /// policy ([`ServerConfig::admin_cluster_suffix`] or
+    /// [`ServerConfig::admin_operators`]); a server refuses to start with an
+    /// admin listener that is neither, or with duplicate indices in
+    /// `admin_listeners`. Non-loopback HTTPS admin listeners enforce mandatory
+    /// mutual TLS and do not accept a bearer token alone. On loopback
+    /// listeners, every request still needs a credential: the token of
+    /// [`ServerConfig::admin_token`], or, on an HTTPS listener, an authorized
+    /// client certificate chaining to the admin roots; without one the answer
+    /// is `401`. Presented client certificates are checked for a strictly valid
+    /// canonical DER DNS subject alternative name matching
     /// [`ServerConfig::admin_cluster_suffix`] or
-    /// [`ServerConfig::admin_operators`] when configured, or a non-wildcard
-    /// DNS SAN otherwise, and unauthorized certificates are refused during the
-    /// TLS handshake before any request bytes are read. A `POST` needs the
+    /// [`ServerConfig::admin_operators`] when configured, or a single
+    /// non-wildcard DNS SAN without a trailing dot on loopback when neither is
+    /// set; unauthorized certificates are refused during the TLS handshake
+    /// before any request bytes are read. A `POST` needs the
     /// header `x-zr-admin` as well, and a request with an `Origin` header is
     /// refused, so that a page in a browser cannot send one: both are answered
     /// `403`. A server with admin listeners and neither a token nor admin
@@ -1128,19 +1132,27 @@ impl ServerConfig {
     /// Checks [`ServerConfig::admin_listeners`], [`ServerConfig::admin_cluster_suffix`],
     /// and [`ServerConfig::admin_operators`].
     ///
-    /// Every admin listener must refer to a configured HTTP, HTTPS, or HTTP/3
-    /// listener, must not also appear in [`ServerConfig::client_auth`], must
-    /// be bound to a loopback address (`127.0.0.0/8` or `::1`) or require a
-    /// client certificate (HTTPS with [`TlsSettings::with_admin_roots`]), and
-    /// must have a credential to verify (`admin_token` on loopback, or HTTPS
-    /// admin roots).
+    /// Every admin listener must refer to a distinct configured HTTP, HTTPS, or
+    /// HTTP/3 listener, must not also appear in [`ServerConfig::client_auth`],
+    /// must be bound to a loopback address (`127.0.0.0/8` or `::1`) or require
+    /// a client certificate (HTTPS with [`TlsSettings::with_admin_roots`])
+    /// paired with [`ServerConfig::admin_cluster_suffix`] or
+    /// [`ServerConfig::admin_operators`], and must have a credential to verify
+    /// (`admin_token` on loopback, or HTTPS admin roots).
     pub fn check_admin_listeners(&self) -> Result<(), ServerError> {
         let _ = crate::admin::AdminCertPolicy::from_config(
             self.admin_cluster_suffix.as_deref(),
             &self.admin_operators,
         )?;
         let admin_roots = self.tls.as_ref().is_some_and(TlsSettings::has_admin_roots);
-        for &at in &self.admin_listeners {
+        let has_identity_policy =
+            self.admin_cluster_suffix.is_some() || !self.admin_operators.is_empty();
+        for (i, &at) in self.admin_listeners.iter().enumerate() {
+            if self.admin_listeners[..i].contains(&at) {
+                return Err(ServerError::Config(format!(
+                    "admin_listeners names listener {at} twice"
+                )));
+            }
             let Some(listener) = self.listeners.get(at) else {
                 return Err(ServerError::Config(format!(
                     "admin_listeners names listener {at}, but there are only {}",
@@ -1172,6 +1184,13 @@ impl ServerConfig {
                      to a loopback address (127.0.0.0/8 or ::1) or speak HTTPS with admin roots \
                      (with_admin_roots())",
                     listener.protocol, listener.addr
+                )));
+            }
+            if !is_loopback && !has_identity_policy {
+                return Err(ServerError::Config(format!(
+                    "non-loopback admin listener {at} (on {}) requires an explicit client \
+                     certificate identity policy: set admin_cluster_suffix or admin_operators",
+                    listener.addr
                 )));
             }
             if self.admin_token.is_none() && !has_mtls {
@@ -1595,7 +1614,12 @@ mod tests {
         let tls_mtls = cert.with_admin_roots(vec![root]);
         let token = AdminToken::new("admin-config-test-token-0123456789").unwrap();
 
-        let check = |addr: &str, protocol: Protocol, tls: Option<TlsSettings>, with_token: bool| {
+        let check_with_policy = |addr: &str,
+                                 protocol: Protocol,
+                                 tls: Option<TlsSettings>,
+                                 with_token: bool,
+                                 suffix: Option<&str>,
+                                 operators: &[&str]| {
             let mut config = ServerConfig {
                 listeners: vec![Listener {
                     protocol,
@@ -1604,15 +1628,20 @@ mod tests {
                 admin_listeners: vec![0],
                 tls,
                 admin_token: with_token.then(|| token.clone()),
+                admin_cluster_suffix: suffix.map(str::to_string),
+                admin_operators: operators.iter().map(|s| (*s).to_string()).collect(),
                 ..ServerConfig::default()
             };
             let res = config.check_admin_listeners();
-            // Ensure default new fields preserve clean defaults.
-            assert_eq!(config.admin_cluster_suffix, None);
-            assert!(config.admin_operators.is_empty());
             config.admin_listeners.clear();
             assert!(config.check_admin_listeners().is_ok());
             res
+        };
+        let check = |addr: &str, protocol: Protocol, tls: Option<TlsSettings>, with_token: bool| {
+            let defaults = ServerConfig::default();
+            assert_eq!(defaults.admin_cluster_suffix, None);
+            assert!(defaults.admin_operators.is_empty());
+            check_with_policy(addr, protocol, tls, with_token, None, &[])
         };
 
         // Allowed: IPv4 & IPv6 loopback plain HTTP with token, loopback HTTPS with mTLS or token.
@@ -1644,7 +1673,20 @@ mod tests {
             );
         }
 
-        // Allowed: non-loopback IPv4 & IPv6 HTTPS with admin roots (mTLS).
+        // Refused: duplicate listener indices in admin_listeners.
+        let dup = ServerConfig {
+            listeners: vec![Listener {
+                protocol: Protocol::Http,
+                addr: "127.0.0.1:8080".parse().unwrap(),
+            }],
+            admin_listeners: vec![0, 0],
+            admin_token: Some(token.clone()),
+            ..ServerConfig::default()
+        };
+        let dup_err = dup.check_admin_listeners().unwrap_err().to_string();
+        assert!(dup_err.contains("twice"), "{dup_err}");
+
+        // Non-loopback IPv4 & IPv6 HTTPS with admin roots requires an explicit identity policy.
         for remote in [
             "0.0.0.0:8443",
             "192.0.2.1:8443",
@@ -1652,41 +1694,90 @@ mod tests {
             "[2001:db8::1]:8443",
             "[::ffff:127.0.0.1]:8443",
         ] {
+            // Refused: non-loopback HTTPS with admin_roots alone (no suffix and no operators).
+            for tok in [false, true] {
+                let err = check(remote, Protocol::Https, Some(tls_mtls.clone()), tok)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("admin_cluster_suffix") && err.contains("admin_operators"),
+                    "{remote} missing policy: {err}"
+                );
+            }
+
+            // Allowed: non-loopback HTTPS with admin_roots plus suffix or explicit operator.
             assert!(
-                check(remote, Protocol::Https, Some(tls_mtls.clone()), false).is_ok(),
-                "{remote}"
+                check_with_policy(
+                    remote,
+                    Protocol::Https,
+                    Some(tls_mtls.clone()),
+                    false,
+                    Some("zr.example.test"),
+                    &[],
+                )
+                .is_ok(),
+                "{remote} suffix"
             );
             assert!(
-                check(remote, Protocol::Https, Some(tls_mtls.clone()), true).is_ok(),
-                "{remote}"
+                check_with_policy(
+                    remote,
+                    Protocol::Https,
+                    Some(tls_mtls.clone()),
+                    true,
+                    None,
+                    &["ops.admin.test"],
+                )
+                .is_ok(),
+                "{remote} operator"
             );
 
             // Refused: non-loopback plain HTTP (with or without token / admin roots).
             for (tls, tok) in [(None, false), (None, true), (Some(tls_mtls.clone()), true)] {
-                let err = check(remote, Protocol::Http, tls, tok)
-                    .unwrap_err()
-                    .to_string();
+                let err = check_with_policy(
+                    remote,
+                    Protocol::Http,
+                    tls,
+                    tok,
+                    Some("zr.example.test"),
+                    &[],
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     err.contains("loopback") && err.contains("client certificate"),
                     "{remote} HTTP: {err}"
                 );
             }
 
-            // Refused: non-loopback HTTPS without admin roots (even with admin_token).
+            // Refused: non-loopback HTTPS without admin roots (even with admin_token and policy).
             for tok in [false, true] {
-                let err = check(remote, Protocol::Https, Some(tls_no_admin.clone()), tok)
-                    .unwrap_err()
-                    .to_string();
+                let err = check_with_policy(
+                    remote,
+                    Protocol::Https,
+                    Some(tls_no_admin.clone()),
+                    tok,
+                    Some("zr.example.test"),
+                    &[],
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     err.contains("loopback") && err.contains("client certificate"),
                     "{remote} HTTPS no mTLS: {err}"
                 );
             }
 
-            // Refused: non-loopback HTTP/3 (even with admin roots and token).
-            let err = check(remote, Protocol::Http3, Some(tls_mtls.clone()), true)
-                .unwrap_err()
-                .to_string();
+            // Refused: non-loopback HTTP/3 (even with admin roots, token, and policy).
+            let err = check_with_policy(
+                remote,
+                Protocol::Http3,
+                Some(tls_mtls.clone()),
+                true,
+                Some("zr.example.test"),
+                &[],
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 err.contains("loopback") && err.contains("client certificate"),
                 "{remote} HTTP/3: {err}"

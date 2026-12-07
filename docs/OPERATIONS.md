@@ -408,13 +408,16 @@ wire):
 ## Operator HTTP endpoints and `zr-ctl`
 
 All six `/admin/*` endpoints are served **only** on listeners listed in
-`ServerConfig::admin_listeners` (other listeners return `404`). Every admin
-listener must be bound to a loopback address (`127.0.0.0/8` or `::1`) or
-require a client certificate (HTTPS with `admin_roots`); a server refuses to
-start otherwise. Non-loopback HTTPS admin listeners enforce mandatory mutual
-TLS and do not accept a bearer token alone. On loopback listeners, a server
-also refuses to start unless `admin_token` or HTTPS `admin_roots` is
-configured. An admin listener cannot also appear in `client_auth`.
+`ServerConfig::admin_listeners` (duplicate listener indices are refused at
+startup; other listeners return `404`). Every admin listener must be bound to a
+loopback address (`127.0.0.0/8` or `::1`; IPv4-mapped IPv6 such as
+`::ffff:127.0.0.1` is refused as non-loopback) or require a client certificate
+(HTTPS with `admin_roots`) paired with an explicit identity policy
+(`admin_cluster_suffix` or `admin_operators`); a server refuses to start
+otherwise. Non-loopback HTTPS admin listeners enforce mandatory mutual TLS and
+do not accept a bearer token alone. On loopback listeners, a server also
+refuses to start unless `admin_token` or HTTPS `admin_roots` is configured. An
+admin listener cannot also appear in `client_auth`.
 
 ### Security and status rules for `/admin/*`
 
@@ -423,16 +426,19 @@ configured. An admin listener cannot also appear in `client_auth`.
   `admin_roots` whose canonical DER DNS subject alternative name satisfies
   `admin_cluster_suffix` (exactly one `n<number>.<suffix>`, `0..=65,534`, no
   matching wildcard) or `admin_operators` (exactly one exact DNS name, no
-  wildcard), or a non-wildcard DNS SAN when neither is configured. Unauthorized
-  client certificates are refused during the TLS handshake before any request
-  bytes are read. Missing/invalid credentials on loopback return `401` with
-  `www-authenticate: Bearer` before the request body is read.
+  wildcard), or on loopback a single non-wildcard DNS SAN without a trailing
+  dot when neither is configured. Unauthorized client certificates are refused
+  during the TLS handshake before any request bytes are read. Missing/invalid
+  credentials on loopback return `401` with `www-authenticate: Bearer` before
+  the request body is read.
 - **Browser protection**: any request carrying an `Origin` header is rejected
   with `403`. Every `POST` must carry `x-zr-admin` (e.g., `x-zr-admin: 1`),
   otherwise `403`.
 - **Early data**: `POST` arriving as TLS 0-RTT early data is rejected with `425`.
-- **Methods & caching**: `GET`, `HEAD`, and `POST` only (others return `405`
-  with `allow: GET, HEAD, POST`). Every response sets `cache-control: no-store`.
+- **Methods & caching**: `/admin/node` allows `GET` and `HEAD` only (others
+  return `405` with `allow: GET, HEAD`); the mutating routes allow `GET`,
+  `HEAD`, and `POST` only (others return `405` with `allow: GET, HEAD, POST`).
+  Every response sets `cache-control: no-store`.
 - **No secrets over HTTP**: `/admin/reload-tls` and `/admin/rotate-token-keys`
   enforce a `0`-byte `POST` body limit (`413` on non-empty bodies). Private keys
   and token signing secrets are always read locally on the `zr-admin` thread.

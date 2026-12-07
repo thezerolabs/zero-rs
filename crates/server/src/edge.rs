@@ -1437,6 +1437,12 @@ impl<A: App> Edge<A> {
                                         });
                                     info.client_certificate = allowed;
                                     admin_cert_denied = !allowed;
+                                } else if !self.shared.config.listeners[conn.listener]
+                                    .addr
+                                    .ip()
+                                    .is_loopback()
+                                {
+                                    admin_cert_denied = true;
                                 }
                             }
                             info.verified_name = if app_cert {

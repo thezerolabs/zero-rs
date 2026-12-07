@@ -499,6 +499,7 @@ impl Options {
         let mut tls = false;
         let mut roots = None;
         let mut roots_flag: Option<&'static str> = None;
+        let mut both_roots_flags = false;
         let mut server_name = None;
         let mut token_file = None;
         let mut cert = None;
@@ -551,14 +552,14 @@ impl Options {
                 }
                 "--roots" => {
                     if roots_flag == Some("--ca") {
-                        return Err("give either --roots or --ca, not both".to_string());
+                        both_roots_flags = true;
                     }
                     roots = Some(value(name, inline, &mut args)?);
                     roots_flag = Some("--roots");
                 }
                 "--ca" => {
                     if roots_flag == Some("--roots") {
-                        return Err("give either --roots or --ca, not both".to_string());
+                        both_roots_flags = true;
                     }
                     roots = Some(value(name, inline, &mut args)?);
                     roots_flag = Some("--ca");
@@ -781,6 +782,9 @@ impl Options {
                 "this zr-ctl was built without TLS, so it cannot ask a listener that speaks it"
                     .to_string(),
             );
+        }
+        if both_roots_flags {
+            return Err("give either --roots or --ca, not both".to_string());
         }
         if tls && scheme == Some(Scheme::Http) {
             return Err(format!(
@@ -1372,9 +1376,11 @@ pub fn parse_node_info(body: &[u8]) -> Result<NodeInfo, String> {
                                         "partition entry field 'role' must be a string".to_string()
                                     );
                                 };
-                                if text.is_empty() {
-                                    return Err("partition entry field 'role' must not be empty"
-                                        .to_string());
+                                if text.trim().is_empty() {
+                                    return Err(
+                                        "partition entry field 'role' must not be empty or blank"
+                                            .to_string(),
+                                    );
                                 }
                                 role = Some(text);
                             }
@@ -3494,6 +3500,8 @@ mod tests {
         {
             let why = options(&["--ca", "ca.pem", "node"]).unwrap_err();
             assert!(why.contains("built without TLS"), "{why}");
+            let why = options(&["--roots", "a.pem", "--ca", "b.pem", "node"]).unwrap_err();
+            assert!(why.contains("built without TLS"), "{why}");
         }
     }
 
@@ -3553,6 +3561,12 @@ mod tests {
             br#"{"node":"1","cluster":1,"partitions":[]}"#,
             br#"{"node":1,"cluster":01,"partitions":[]}"#,
             br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":""}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":"   "}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":"\t\n"}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":"member","role":"backup"}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":4294967296,"role":"member"}]}"#,
+            br#"{"node":1,"cluster":18446744073709551616,"partitions":[]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[]} trailing"#,
             br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":"member"},{"partition":0,"role":"backup"}]}"#,
             br#"{"node":1,"cluster":1,"partitions":[{"partition":0}]}"#,
             br#"{"node":1,"cluster":1,"partitions":[{"role":"member"}]}"#,

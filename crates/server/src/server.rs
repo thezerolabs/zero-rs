@@ -1140,7 +1140,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .zip(admin_auth(at))
                 .zip(admin_cert_policy.as_ref())
             {
-                Some(((admin_certs, mode), policy)) => Some(AdminCertVerifier::new(
+                Some(((admin_certs, mode), policy)) => Some(AdminCertVerifier::wrap(
                     admin_certs.verifier(mode),
                     policy.clone(),
                 )),

@@ -235,21 +235,18 @@ impl AdminCertPolicy {
         let has_any_wildcard = dns_names.iter().any(|dns| dns.contains('*'));
 
         if self.cluster_suffix.is_none() && self.operators.is_empty() {
-            if dns_names.is_empty() || has_any_wildcard {
+            if dns_names.len() != 1 || has_any_wildcard {
                 return false;
             }
-            let mut verified_any = false;
-            for dns in &dns_names {
-                let trimmed = dns.strip_suffix('.').unwrap_or(dns);
-                let Ok(name) = DnsName::try_from(trimmed) else {
-                    return false;
-                };
-                let lower = name.to_lowercase_owned();
-                if verify_server_name(&parsed, &ServerName::DnsName(lower)).is_ok() {
-                    verified_any = true;
-                }
+            let dns = &dns_names[0];
+            if dns.ends_with('.') {
+                return false;
             }
-            return verified_any;
+            let Ok(name) = DnsName::try_from(dns.as_str()) else {
+                return false;
+            };
+            let lower = name.to_lowercase_owned();
+            return verify_server_name(&parsed, &ServerName::DnsName(lower)).is_ok();
         }
 
         let mut node_found: Option<u16> = None;
@@ -326,7 +323,7 @@ pub(crate) struct AdminCertVerifier {
 }
 
 impl AdminCertVerifier {
-    pub(crate) fn new(
+    pub(crate) fn wrap(
         inner: Arc<dyn ClientCertVerifier>,
         policy: Arc<AdminCertPolicy>,
     ) -> Arc<dyn ClientCertVerifier> {
@@ -335,6 +332,10 @@ impl AdminCertVerifier {
 }
 
 impl ClientCertVerifier for AdminCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
     fn client_auth_mandatory(&self) -> bool {
         self.inner.client_auth_mandatory()
     }
@@ -1819,7 +1820,14 @@ impl HttpBinding for AdminBinding {
                 Err(refused) => refused,
                 Ok(id) => self.admin.report_token(kind, id),
             },
-            _ => error_response(405, "methodnotallowed", "method not allowed"),
+            _ => {
+                let allow = if route == Route::Node {
+                    "GET, HEAD"
+                } else {
+                    "GET, HEAD, POST"
+                };
+                error_response(405, "methodnotallowed", "method not allowed").header("allow", allow)
+            }
         };
         Step::Respond(answer.header("cache-control", "no-store"))
     }
@@ -2298,9 +2306,18 @@ mod tests {
         assert!(!combined.allows(&cert_for(&["n3.zr.example.test", "*.admin.test"])));
         assert!(!combined.allows(&cert_for(&["ops.admin.test", "*.zr.example.test"])));
 
-        // Default policy (neither suffix nor operators): requires valid non-wildcard DNS SAN.
+        // Loopback default policy (neither suffix nor operators): requires exactly one
+        // valid non-wildcard DNS SAN without a trailing dot.
         let default = AdminCertPolicy::from_config(None, &[]).unwrap();
         assert!(default.allows(&cert_for(&["ops.clients.test"])));
+        assert!(!default.allows(&cert_for(&["a.clients.test", "b.clients.test"])));
+        assert!(!default.allows(&cert_for(&["ops.clients.test", "ops.clients.test"])));
+        let trailing_dot = issue_with(&ca, &[], |params| {
+            params.subject_alt_names = vec![SanType::DnsName(ia5("ops.clients.test."))];
+        })
+        .0
+        .remove(0);
+        assert!(!default.allows(&trailing_dot));
         assert!(!default.allows(&cert_for(&["*.clients.test"])));
         assert!(!default.allows(&cn_only));
         assert!(!default.allows(&non_dns_sans));
