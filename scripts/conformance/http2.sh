@@ -2,17 +2,21 @@
 # HTTP/2: h2spec, so that the run recorded in the decisions (h2spec 2.6.0, 145 of 146 cases over
 # TLS) can be made again. The flags below are this script's own; the record does not give them.
 #
-# Two runs of h2spec against the sample server:
-#   over TLS     the HTTPS listener (CONF_HTTPS_PORT), `h2spec -t -k`: TLS with ALPN h2, the
-#                self-signed certificate not checked. Recorded: 146 cases, 145 passed, 1 skipped
-#                (6.9.2/2 needs an answer longer than the window it sets), none failed.
-#   cleartext    the plain HTTP listener (CONF_HTTP_PORT), HTTP/2 with prior knowledge. Recorded:
-#                144 passed, 1 skipped and 1 failed, the case 3.5/2.
+# Two runs of h2spec against the sample server, targeting /healthz (`-P /healthz`):
+#   over TLS     the HTTPS listener (CONF_HTTPS_PORT), `h2spec -t -k -P /healthz`: TLS with ALPN h2,
+#                the self-signed certificate not checked.
+#   cleartext    the plain HTTP listener (CONF_HTTP_PORT), HTTP/2 with prior knowledge (`-P /healthz`).
 #
-# FIRST RUN, to check (from the second review): which attributes of the JUnit report h2spec 2.6.0 puts the
-# group and the description in (`package` of the suite or case, `classname`, `name`): junit_report.py takes
-# the group from `package` when there is one, else `classname`, and the description from `name`. If the
-# expected failure never shows up under http2/3.5 the run fails by name, which is how a wrong guess shows.
+# Why `-P /healthz` instead of the default `/`: the web handler answers an unrouted path like `/` at
+# its HEADERS frame with 404 and RST_STREAM(NO_ERROR) (RFC 9113 section 8.1) before reading the body.
+# h2spec cases that send HEADERS without END_STREAM expecting the stream to remain open (5.1, 6.9,
+# 6.9.1, 8.1, 8.1.2.1, 8.1.2.6) then observe the early 404 DATA or RST_STREAM(NO_ERROR) rather than
+# exercising the carrier's validation of the subsequent frame. `/healthz` matches the plain binding,
+# whose handler waits for END_STREAM, so all 146 cases exercise the HTTP/2 carrier directly.
+#
+# Verified with h2spec 2.6.0: the JUnit report (`-j`) writes the suite/section in `package` (e.g.
+# `http2/3.5`, `generic/3.5`, `hpack/...`), the case description in `classname` with no `name`
+# attribute, and failures as `<error>` elements; junit_report.py handles this layout.
 #
 # The failure of 3.5/2 over cleartext is known and stays. The plain listener tells HTTP/2 from
 # HTTP/1.1 by the first four bytes, `PRI `; what does not begin with them is HTTP/1.1, so the
@@ -23,10 +27,7 @@
 # other case that fails, and 3.5/2 failing over TLS, is a failure of the run. The case is told apart
 # by its suite: the one expected is http2/3.5, "Sends invalid connection preface".
 #
-# The result is read from h2spec's JUnit report (`-j`), whose cases are named by their suite and
-# section (http2/3.5, generic/3.5, hpack/...), see junit_report.py. The report and h2spec's own
-# output are kept in the folder the runner prints. The `-j` flag and the names in the report are
-# written from memory and are on the list for the first run with the tool.
+# The report and h2spec's own output are kept in the folder the runner prints.
 #
 # Needs h2spec (github.com/summerwind/h2spec) and python3. Without them the script is skipped.
 . "$(dirname "$0")/lib.sh"
@@ -57,7 +58,7 @@ run_h2spec() {
   conf_append "$conf_work/h2spec-$tag.cases"
 }
 
-run_h2spec "over TLS" "" "" -p "$CONF_HTTPS_PORT" -t -k
-run_h2spec "over cleartext" http2/3.5 "invalid connection preface" -p "$CONF_HTTP_PORT"
-conf_end "h2spec $version" "run over TLS: h2spec -t -k against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge against the plain HTTP listener" \
+run_h2spec "over TLS" "" "" -p "$CONF_HTTPS_PORT" -t -k -P /healthz
+run_h2spec "over cleartext" http2/3.5 "invalid connection preface" -p "$CONF_HTTP_PORT" -P /healthz
+conf_end "h2spec $version" "run over TLS: h2spec -t -k -P /healthz against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge (-P /healthz) against the plain HTTP listener" \
   "the failure of http2/3.5 over cleartext is expected and counts as neither passed nor failed"

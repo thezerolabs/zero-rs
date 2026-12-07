@@ -11,24 +11,17 @@
 #   CONFORMANCE_WS_CASES   the comma-separated patterns of the suite's own `cases` (`*` is all of them)
 #   CONFORMANCE_WS_PATH    the path of the endpoint (default /echo)
 #
-# The suite compares what it gets back message by message, not frame by frame, as far as the case
-# descriptions say (from memory, not checked): the echo gives a message back whole, as the carrier
-# puts fragments together before the session sees them, and the cases that send a message in
-# fragments expect the same. If the first run shows a case that compares frames, it is listed in
-# websocket-expected-failures.txt with that reason; protocols/web is not changed for it.
+# The suite compares what it gets back message by message, not frame by frame: the echo gives a
+# message back whole, as the carrier puts fragments together before the session sees them, and the
+# cases that send a message in fragments (group 5 and group 9 <= 1 MiB) accept the single-frame echo.
 #
-# Which cases are expected to fail, and why, is in websocket-expected-failures.txt (group 9's messages
-# over the 1 MiB limit of the server, and the close codes 1012 to 1014 that ws.rs accepts). A case on
-# that list that fails is counted as expected, and one that passes fails the run, by name, as in
-# mqtt.sh. THE LIST AND THE DEFAULT CASES WERE WRITTEN FROM THE CODE OF THE CARRIER AND FROM MEMORY OF
-# THE SUITE, WITHOUT THE TOOL: wstest is not installed where they were written.
-#
-# FIRST RUN, to check: how the suite reports a handshake that failed (a case where the connection was
-# never made: it must show as a failed case, not be dropped); that each pattern of the list matches a
-# case of the run (a pattern that matches none fails the run by name, since the suite drops it without
-# a word); that the numbers in websocket-expected-failures.txt name the cases meant; and how long the
-# run takes (group 9 sends messages of up to 16 MiB). With the first run, compare the outcomes with the
-# list and correct it.
+# Which cases are expected to fail, and why, is in websocket-expected-failures.txt (group 9's
+# messages over the 1 MiB limit of the server). A case on that list that fails with an allowed close
+# code is counted as expected; one that passes or fails with another close code fails the run by
+# name, as in mqtt.sh. Verified against Autobahn|Testsuite 25.10.1 (Autobahn 0.10.9): every pattern
+# matches at least one case, 7.9.1..7.9.9 all pass (the suite tests 1016, 1100, 2000, 2999 rather
+# than 1012..1014), 9.5.* and 9.6.* send 1 MiB in chops and pass, and the 24 cases in 9.1.4..9.1.6,
+# 9.2.4..9.2.6, 9.3.1..9.3.9 and 9.4.1..9.4.9 exceed 1 MiB and are rejected with 1009.
 #
 # A case passes when the suite gives it OK, NON-STRICT or INFORMATIONAL, for its behaviour and for its
 # close. FAILED is a failure. UNIMPLEMENTED counts as neither passed nor failed. A report that cannot
@@ -42,9 +35,10 @@
 conf_begin websocket
 command -v wstest > /dev/null 2>&1 || conf_skip wstest
 command -v python3 > /dev/null 2>&1 || conf_skip python3
-# `-a` (`--autobahnversion`) is Autobahn's own version flag, from memory; `--version` of a program built
-# on Twisted's option parser is Twisted's. If `-a` says nothing the version is unknown.
-version="$(conf_probe wstest -a | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+# `-a` prints `Autobahn <lib>` and `AutobahnTestSuite <suite>`; `--version` prints Twisted's version.
+probe="$(conf_probe wstest -a)"
+version="$(printf '%s\n' "$probe" | awk '/^AutobahnTestSuite / { print $2; exit }')"
+[ -n "$version" ] || version="$(printf '%s\n' "$probe" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 host="${CONF_HOST:-127.0.0.1}"
 path="${CONFORMANCE_WS_PATH:-/echo}"
 cases="${CONFORMANCE_WS_CASES:-1.*,2.*,3.*,4.*,5.*,6.*,7.*,9.*,10.*}"
@@ -74,4 +68,4 @@ else
   conf_append "$out/cases.txt"
 fi
 conf_end "wstest ${version:-unknown} (Autobahn|Testsuite)" "cases run: $cases" \
-  "the endpoint is $path of the sample server's echo mode; the list of expected failures was written without the tool"
+  "the endpoint is $path of the sample server's echo mode"

@@ -34,9 +34,9 @@ passed = skipped = 0
 failed = []
 seen_passed = seen_failed = False
 # The group of a case is the `package` of the case or of its suite when the report has one, else its
-# `classname`; the description is `name`, else the `classname`. WHICH OF THESE h2spec 2.6.0 WRITES IS NOT
-# CHECKED HERE (from memory it may put the description in `classname` and write no `name`): it is on the
-# list for the first run with the tool.
+# `classname`; the description is `name`, else `classname`. Verified with h2spec 2.6.0: each testcase
+# carries `package` (e.g. `http2/3.5`) and puts the description in `classname` with no `name`, and
+# failures appear inside `<error>` elements.
 for suite in root.iter("testsuite"):
     for case in suite.iter("testcase"):
         group = case.get("package") or suite.get("package") or case.get("classname") or "?"

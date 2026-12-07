@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="1. Starting HTTP/2" package="generic/1" id="1" tests="1" skipped="0" failures="0" errors="0">
+    <testcase package="generic/1" classname="Sends a client connection preface" time="0.0004"></testcase>
+  </testsuite>
+  <testsuite name="3.5. HTTP/2 Connection Preface" package="http2/3.5" id="3.5" tests="2" skipped="0" failures="0" errors="1">
+    <testcase package="http2/3.5" classname="Sends client connection preface" time="0.0005"></testcase>
+    <testcase package="http2/3.5" classname="Sends invalid connection preface" time="0.0015">
+      <error>GOAWAY Frame (Error Code: PROTOCOL_ERROR)
+Connection closed
+Error: unexpected EOF</error>
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -1,0 +1,5 @@
+{"zero-rs": {
+  "9.3.1": {"behavior": "FAILED", "behaviorClose": "FAILED", "remoteCloseCode": 1009},
+  "9.3.2": {"behavior": "FAILED", "behaviorClose": "FAILED", "remoteCloseCode": null},
+  "9.3.3": {"behavior": "FAILED", "behaviorClose": "FAILED", "remoteCloseCode": 1002}
+}}

@@ -1,28 +1,26 @@
 # The cases of the Paho suite's MQTT 3.1.1 tests (interoperability/client_test.py) that are expected to
 # fail against the sample server, one on each line: `<test name>|<reason>`. mqtt.sh counts such a case
-# that fails as expected; one on this list that passes, and one off it that fails, fail the run, by name.
+# that fails as expected; one on this list that passes, one off it that fails, and one on it that no
+# case of the run has, fail the run, by name.
 #
-# THIS LIST WAS WRITTEN FROM THE CODE OF THE CARRIER (protocols/mqtt/src/lib.rs) AND FROM MEMORY OF
-# THE SUITE, WITHOUT THE TOOL. The names of the tests and what each does are not checked. Correct it
-# on the first real run: remove what passes, add what fails for a reason the carrier documents.
+# Verified against paho.mqtt.testing fdab9d2 (10 unittest cases discovered; test_subscribe_failure and
+# test_zero_length_clientid pass, and the 8 cases below fail for plain-binding design reasons). Upstream
+# defines `will_message_test` without a `test` prefix, so unittest does not discover or run it;
+# `test_keepalive` exercises CONNECT with a will flag and receives CONNACK return code 5.
 #
-# DOUBT: `test_retained_message` below may be `test_retained_messages` in the suite. A name here that
-# matches no case of the run fails the run by name, so a wrong one shows on the first run.
-#
-# What the carrier does with what the suite sends (plain binding):
+# What the carrier does with what the suite sends (plain binding, protocols/mqtt/src/lib.rs):
 #   - PUBLISH to a topic that is not c/<name>/<key> or s/<name>/<key> closes the connection; the
-#     suite publishes to topics such as TopicA and TopicA/B.
-#   - SUBSCRIBE to anything but t/<key>, wildcards included, gets the failure return code.
-#   - A will in CONNECT is refused with return code 5.
+#     suite publishes to topics such as TopicA, TopicA/B, Topic/C, TopicA/C and $TopicA/B.
+#   - SUBSCRIBE to anything but t/<key>, wildcards included, gets the failure return code (0x80).
+#   - A will in CONNECT is refused with CONNACK return code 5.
 #   - Sessions are kept for a client that connects with the clean-session flag off (session present says so), and a
 #     subscription for QoS 1 or 2 is granted QoS 1 and its pushes are sent at QoS 1. QoS 2 is not supported, and
 #     will and retained messages are not.
-test_basic|publishes to TopicA, which is not a bound topic: the carrier closes the connection
-test_retained_message|publishes to topics that are not bound, and subscribes to wildcard filters, which get the failure code
-test_will_message|CONNECT with a will is refused with return code 5
-test_offline_message_queueing|subscribes to a filter that is not t/<key>, which gets the failure code
-test_overlapping_subscriptions|subscribes to wildcard filters, which get the failure code
-test_keepalive|CONNECT with a will, which is refused with return code 5
-test_redelivery_on_reconnect|publishes to a topic that is not bound, which the carrier closes the connection for (sessions are kept, but the case cannot get that far)
-test_dollar_topics|subscribes to wildcard filters, which get the failure code
-test_unsubscribe|subscribes to a topic that is not t/<key>, which gets the failure code
+testBasic|subscribes to and publishes to TopicA, which is not a bound topic: the carrier closes the connection
+test_retained_messages|publishes retained messages to unbound topics (TopicA/B, Topic/C, TopicA/C) and subscribes to wildcard +/+, closing the connection
+test_offline_message_queueing|subscribes to wildcard +/+ (0x80) and publishes to unbound topics (TopicA/B, Topic/C, TopicA/C), closing the connection
+test_overlapping_subscriptions|subscribes to wildcard filters (TopicA/#, TopicA/+), which get 0x80, and publishes to unbound TopicA/C
+test_keepalive|CONNECT with a will flag is refused with CONNACK return code 5
+test_redelivery_on_reconnect|subscribes to wildcard TopicA/# and publishes to unbound topics (TopicA/B, TopicA/C), closing the connection (sessions are kept, but the case cannot get that far)
+test_dollar_topics|subscribes to wildcard +/+ and publishes QoS 1 to unbound $TopicA/B, closing the connection before PUBACK
+test_unsubscribe|subscribes and publishes QoS 1 to unbound topics (TopicA, TopicA/B, Topic/C), closing the connection

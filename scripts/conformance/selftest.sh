@@ -42,6 +42,10 @@ check "Autobahn index with a list of expected failures" autobahn-expected.expect
   $py "$here/autobahn_report.py" "$s/autobahn-index.json" "*" "$s/autobahn-list.txt"
 check "Autobahn expected failure with another close code" autobahn-wrongcode.expected \
   $py "$here/autobahn_report.py" "$s/autobahn-index.json" "*" "$s/autobahn-list-wrongcode.txt"
+check "h2spec 2.6.0 JUnit shape (package, classname description, error element)" h2spec-real.expected \
+  $py "$here/junit_report.py" "$s/h2spec-real.junit.xml" 1 "over cleartext" http2/3.5 "invalid connection preface"
+check "Autobahn comma-separated allowed close codes" autobahn-multicode.expected \
+  $py "$here/autobahn_report.py" "$s/autobahn-multicode.json" "9.3.*" "$s/autobahn-multicode-list.txt"
 # A report in which nothing passed (h2spec-nopass.junit.xml: its one case is the expected failure) goes
 # through the reader and then conf_end, which must fail it by the name "no case passed".
 work="$(mktemp -d)"

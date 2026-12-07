@@ -7,7 +7,8 @@
 #   curl         built with HTTP/3 (`curl --version` lists HTTP3 among its features):
 #                curl --http3-only
 #   aioquic      the Python module and its example client, http3_client.py: the module must
-#                import under python3, and CONFORMANCE_AIOQUIC_CLIENT names the file
+#                import under CONFORMANCE_AIOQUIC_PYTHON (default python3), and
+#                CONFORMANCE_AIOQUIC_CLIENT names the file
 #   quiche       quiche-client, from the quiche project's apps
 #
 # Each client that is there runs the same three requests over QUIC and HTTP/3 (RFC 9000, 9114), each with
@@ -19,9 +20,9 @@
 # there and does not get the answer fails a case. With no client the script is skipped. With one it runs
 # that one and says so in its line: `(one client of two)`, the specification asking for two.
 #
-# The command lines of aioquic and quiche are written from memory and are on the list for the first run
-# (comments beside each; aioquic's has two forms to try). All three clients are given 127.0.0.1, the address the server listens on:
-# `localhost` may resolve to ::1 first. The certificate is self-signed and is not checked.
+# All three clients are given 127.0.0.1, the address the server listens on: `localhost` may resolve
+# to ::1 first. The certificate is self-signed and is not checked. Command lines for curl, aioquic
+# (http3_client.py 1.9.3), and quiche-client are verified against the sample server.
 . "$(dirname "$0")/lib.sh"
 conf_begin http3
 host="${CONF_HOST:-127.0.0.1}"
@@ -84,17 +85,14 @@ if command -v curl > /dev/null 2>&1 && conf_probe curl --version | grep -q 'HTTP
 fi
 
 # --- aioquic
-# From memory of its example: options -k/--insecure, -i/--include and --output-dir; with --output-dir
-# the response is written to a file in that folder named after the last part of the path (healthz,
-# deposit, balance), headers first when --include is given, a blank line, then the body; without
-# it the body goes to standard output (or the reviewer recalls it does not, so this reads the file).
-# A request with --data is a POST. The way the headers are printed (the status on a line with `status`
-# in it) is a guess: where the file is not there, or holds no status, the case fails with "could not
-# read". FIRST RUN: try both forms (this one, and standard output without --output-dir) and keep
-# the one that works.
-if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}" ] &&
-  [ -f "$CONFORMANCE_AIOQUIC_CLIENT" ] && python3 -I -c 'import aioquic' > /dev/null 2>&1; then
-  v="$(python3 -I -c 'import importlib.metadata as m; print(m.version("aioquic"))' 2> /dev/null)"
+# Verified with aioquic 1.9.3's examples/http3_client.py: `--insecure --include --output-dir <dir>`
+# writes each response into `<dir>/<basename of path>`, headers first, a blank line, then the body;
+# `--data` sends a POST request. Set CONFORMANCE_AIOQUIC_PYTHON when aioquic lives in a dedicated
+# Python environment or wrapper rather than the default python3 on PATH.
+aioquic_py="${CONFORMANCE_AIOQUIC_PYTHON:-python3}"
+if command -v "$aioquic_py" > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}" ] &&
+  [ -f "$CONFORMANCE_AIOQUIC_CLIENT" ] && "$aioquic_py" -I -c 'import aioquic' > /dev/null 2>&1; then
+  v="$("$aioquic_py" -I -c 'import importlib.metadata as m; print(m.version("aioquic"))' 2> /dev/null)"
   ran="$ran aioquic"
   versions="$versions aioquic ${v:-unknown}"
   key="conformance-aioquic-$$"
@@ -103,7 +101,7 @@ if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}"
     rm -rf "$w/aioquic-dir"
     mkdir -p "$w/aioquic-dir"
     : > "$w/aioquic.out"
-    conf_run python3 "$CONFORMANCE_AIOQUIC_CLIENT" --insecure --include --output-dir "$w/aioquic-dir" "$@" > "$w/aioquic.stdout" 2> "$w/aioquic.err"
+    conf_run "$aioquic_py" "$CONFORMANCE_AIOQUIC_CLIENT" --insecure --include --output-dir "$w/aioquic-dir" "$@" > "$w/aioquic.stdout" 2> "$w/aioquic.err"
     # The file is named after the path: the last argument is the URL.
     for url in "$@"; do :; done
     file="$w/aioquic-dir/$(basename "${url%%\?*}")"
@@ -131,10 +129,11 @@ if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}"
 fi
 
 # --- quiche
-# From memory: quiche-client takes the URL, `--no-verify` for a certificate that is not checked, and
-# prints the body of the response on standard output; `--method` and `--body <file>` make a POST (the
-# body is a file, not the data). It may have no `--version`, so the version may stay unknown. It does
-# not show the status, so the status is not checked for it.
+# Verified: quiche-client takes the URL, `--no-verify` for a self-signed certificate, and prints the
+# response body on standard output; `--method POST` and `--body <file>` send a POST (the body comes
+# from a file). It has no `--version` flag, so the version stays unknown, and it does not print the
+# HTTP status code. Note: when curl is also built with quiche, pair with aioquic for a second
+# independent QUIC implementation.
 if command -v quiche-client > /dev/null 2>&1; then
   v="$(conf_probe quiche-client --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
   ran="$ran quiche"

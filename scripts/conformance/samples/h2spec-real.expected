@@ -1,0 +1,2 @@
+pass|2|over cleartext: the cases that passed|
+expected|1|over cleartext: http2/3.5: Sends invalid connection preface|known and kept: bytes that do not begin PRI are HTTP/1.1 on the plain listener

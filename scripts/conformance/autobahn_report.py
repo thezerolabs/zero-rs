@@ -10,7 +10,10 @@ matches no case of the report (fnmatch, as the suite reads them) is one failed c
 the suite drops such a pattern without a word.
 
 The file of expected failures has one case on each line, `<case>|<close code>|<reason>`; blank lines and lines
-that begin with # are skipped. A case on the list that fails with that close code (the server's remoteCloseCode) is `expected`; one that fails with another code is `fail`. A case on the list that
+that begin with # are skipped. `<close code>` is either one value (e.g. `1009`) or a comma-separated list of
+allowed values (e.g. `1009,None` when a client continuing to write past a size limit can observe a TCP reset
+before reading the server's Close frame). A case on the list that fails with an allowed close code (the server's
+remoteCloseCode) is `expected`; one that fails with another code is `fail`. A case on the list that
 passes, a case off the list that fails, and a case on the list that the run was to include (one of
 its patterns matches it) and that is not in the report, are `fail`, by name. A case on the list that
 no pattern of the run asks for is not looked at, so that a run of a few cases is not failed by the
@@ -58,10 +61,12 @@ for case, result in sorted(rows, key=key):
             print("fail|1|%s|it is on the list of expected failures and passed" % case)
         else:
             print("pass|1|%s|" % case)
-    elif case in listed and str(result.get("remoteCloseCode")) != listed[case][0]:
-        print("fail|1|%s|it is on the list with close code %s and failed with another (%s)" % (case, listed[case][0], what))
     elif case in listed:
-        print("expected|1|%s|%s (%s)" % (case, listed[case][1], what))
+        allowed = {code.strip() for code in listed[case][0].split(",") if code.strip()}
+        if str(result.get("remoteCloseCode")) not in allowed:
+            print("fail|1|%s|it is on the list with close code %s and failed with another (%s)" % (case, listed[case][0], what))
+        else:
+            print("expected|1|%s|%s (%s)" % (case, listed[case][1], what))
     else:
         print("fail|1|%s|%s%s" % (case, what, ", and it is not on the list of expected failures" if len(sys.argv) > 3 else ""))
 ran = {case for case, _ in rows}
