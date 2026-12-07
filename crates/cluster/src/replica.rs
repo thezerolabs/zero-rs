@@ -2940,15 +2940,12 @@ impl Replica {
         if self.adopting.is_some() {
             return;
         }
-        loop {
-            let Some(mh) = self
-                .crossing
-                .as_ref()
-                .filter(|c| c.verified)
-                .and_then(|c| c.want.front().copied())
-            else {
-                break;
-            };
+        while let Some(mh) = self
+            .crossing
+            .as_ref()
+            .filter(|c| c.verified)
+            .and_then(|c| c.want.front().copied())
+        {
             let first = mh.header.first.0;
             if !self.arrived.contains_key(&first) || !self.room() {
                 break;

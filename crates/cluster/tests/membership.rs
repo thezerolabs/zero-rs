@@ -339,7 +339,7 @@ fn two_member_group_needs_both_for_quorum_and_stalls_with_one() {
         g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 1 && r == Ok(lsn1))
+            .any(|(id, r)| *id == 1 && *r == Ok(lsn1))
     }));
     assert!(g.replica(p).confirmed().is_some());
 
@@ -355,7 +355,7 @@ fn two_member_group_needs_both_for_quorum_and_stalls_with_one() {
         !g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 2 && r.is_ok()),
+            .any(|(id, r)| *id == 2 && r.is_ok()),
         "1 of 2 must not answer a read round"
     );
     // Backup alone must not win pre-vote or raise its view.
@@ -432,7 +432,7 @@ fn two_member_lease_requires_backup_promise_and_expires_when_isolated() {
         !g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 2 && r.is_ok())
+            .any(|(id, r)| *id == 2 && r.is_ok())
     );
 }
 
@@ -463,7 +463,7 @@ fn four_member_group_decides_on_three_and_stalls_on_two() {
         g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 1 && r == Ok(lsn1))
+            .any(|(id, r)| *id == 1 && *r == Ok(lsn1))
     }));
 
     // Negative: split the 4 nodes into two halves of 2 (`n / 2 = 2`).
@@ -489,7 +489,7 @@ fn four_member_group_decides_on_three_and_stalls_on_two() {
         !g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 2 && r.is_ok()),
+            .any(|(id, r)| *id == 2 && r.is_ok()),
         "2 of 4 must NEVER answer a read round"
     );
     // Right half (2 of 4) must not win pre-vote or elect a primary.
@@ -640,7 +640,7 @@ fn four_member_lease_needs_two_backups_and_refuses_one() {
         !g.nodes[&p]
             .reads
             .iter()
-            .any(|&(id, r)| id == 2 && r.is_ok())
+            .any(|(id, r)| *id == 2 && r.is_ok())
     );
 }
 
