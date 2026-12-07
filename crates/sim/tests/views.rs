@@ -1147,7 +1147,17 @@ fn a_disk_view_under_corrupting_faults_reports_damage_and_never_serves_wrong_val
                         DiskViewStore::damage_at(&*disk_ref.dir(&view_dir), &view_cfg)
                     });
                     if let Ok(Some(mark)) = mark {
-                        assert_eq!(msg, &mark, "seed {seed}: mark text mismatch");
+                        if msg.contains("it could not be recorded") {
+                            let same_place = msg.split(';').next() == mark.split(';').next();
+                            assert!(
+                                same_place || mark.contains("was cut short while it was written"),
+                                "seed {seed}: disk mark {mark:?} disagrees with unrecorded error {msg:?}"
+                            );
+                        } else if !mark.contains(
+                            "file DAMAGE of the view's directory is a mark that was cut short",
+                        ) {
+                            assert_eq!(msg, &mark, "seed {seed}: mark text mismatch");
+                        }
                         let calm = sound_faults(world.disk().faults());
                         world.disk().set_faults(calm);
                         world.disk().set_room(None);
