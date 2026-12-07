@@ -21,8 +21,8 @@ use zr_base::Rng;
 use zr_cluster::{Config, DiskOp, Message, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::record::RecordView;
 use zr_core::{
-    App, IdemKey, KeyRange, Log, LogReader, Lsn, Nanos, StateStore, StateVersion, StoreError,
-    TableId, Timestamp,
+    App, IdemKey, KeyRange, Log, LogReader, Lsn, Nanos, ReadSet, StateStore, StateVersion,
+    StoreError, TableId, Timestamp,
 };
 use zr_engine::{Caller, Core, Engine, EngineConfig, LoadJob, Member, Outcome, Residency};
 use zr_io::{Clock, Faults, SimClock, SimDisk};
@@ -367,11 +367,32 @@ fn apply_record_to_disk(
     payload: &[u8],
     small_buf: &mut Vec<u8>,
 ) -> Result<(), StoreError> {
+    // Stage any `apply_reads` keys from DiskStore before `apply_record_to`,
+    // matching the production follower contract so `StateWrite::named` observes
+    // records already flushed to on-disk `.run` files without I/O inside `apply`.
+    let mut reads = ReadSet::new();
+    let rv = RecordView::parse(payload).expect("parse record for apply_reads");
+    for fbytes in rv.facts() {
+        let fact = core.app().decode_fact(fbytes).expect("decode fact");
+        core.app().apply_reads(&fact, &mut reads);
+    }
+    if !reads.is_empty() {
+        let _ = store.publish();
+        let ver = store.disk_version();
+        let mut buf = Vec::new();
+        for (table, key) in reads.keys() {
+            buf.clear();
+            let val = ver.get(table, key, &mut buf)?.then(|| buf.clone());
+            store.stage_named(table, key, val);
+        }
+    }
     let Some(writer) = store.record(lsn) else {
+        store.clear_staged_named();
         return Ok(());
     };
     core.apply_record_to(lsn, payload, writer)
         .expect("standby apply_record_to succeeds");
+    store.clear_staged_named();
     store.record_log_write(payload.len() as u64);
     let small = if store.will_freeze_checkpoint() {
         assert!(core.snapshot_kernel(small_buf));
