@@ -1616,18 +1616,27 @@ impl StreamLayout {
 
         let mut last_level_count = 0usize;
         let mut last_level_known_count = 0usize;
-        let mut last_level_tail_count = 0usize;
         for sf in &ordered {
             if sf.level == last_level {
                 last_level_count += 1;
-                if let Some(&(_, lk)) = known_spans.get(&sf.id) {
+                if known_spans.contains_key(&sf.id) {
                     last_level_known_count += 1;
-                    if !cursor.is_empty() && lk >= cursor.as_slice() {
-                        last_level_tail_count += 1;
-                    }
                 }
             }
         }
+        let last_level_tail_count = if !cursor.is_empty() && last_level_known_count > 0 {
+            let mut sorted_known: Vec<(&[u8], &[u8], FileId)> = ordered[..last_level_known_count]
+                .iter()
+                .filter_map(|sf| known_spans.get(&sf.id).map(|&(fk, lk)| (fk, lk, sf.id)))
+                .collect();
+            sorted_known.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
+            sorted_known
+                .iter()
+                .position(|&(_, lk, _)| lk >= cursor.as_slice())
+                .map_or(0, |split| sorted_known.len() - split)
+        } else {
+            0
+        };
 
         let mut segments = Vec::with_capacity(2 + ordered.len());
         let mut off = 0u64;
@@ -1815,29 +1824,23 @@ impl StreamLayout {
             }
             SweepHold::wrapped(tail_lo.to_vec(), upper_from.to_vec())
         } else if first_unsent < self.last_level_known_count {
-            // Finished `[tail_lo, ∞)` and now sending `[0, tail_lo)`; `[from_key, tail_lo)` is unsent.
-            if self.last_level_known_count < self.last_level_count {
-                // Pending-piece files sit after the wrapped prefix; check if all spans fit.
-                let mut min_extra: Option<&[u8]> = None;
-                for seg in &last_segs[self.last_level_known_count..] {
-                    let Some(fk) = span_of(seg) else {
-                        return SweepHold::all();
-                    };
-                    min_extra = Some(match min_extra {
-                        Some(cur) => cur.min(fk),
-                        None => fk,
-                    });
+            // Finished `[tail_lo, ∞)` and now sending `[0, tail_lo)`; `[from_key, tail_lo)` is unsent,
+            // plus any newly realized pending-piece files trailing `last_level_known_count`.
+            let mut low = from_key;
+            let mut reaches_upper = false;
+            for seg in &last_segs[self.last_level_known_count..] {
+                let Some(fk) = span_of(seg) else {
+                    return SweepHold::all();
+                };
+                if fk >= tail_lo {
+                    reaches_upper = true;
                 }
-                if let Some(ex) = min_extra
-                    && ex >= tail_lo
-                {
-                    return SweepHold::from_key(from_key.min(ex).to_vec());
-                }
+                low = low.min(fk);
             }
-            if from_key < tail_lo {
-                SweepHold::interval(from_key.to_vec(), tail_lo.to_vec())
+            if reaches_upper || low >= tail_lo {
+                SweepHold::from_key(low.to_vec())
             } else {
-                SweepHold::from_key(from_key.to_vec())
+                SweepHold::interval(low.to_vec(), tail_lo.to_vec())
             }
         } else {
             SweepHold::all()
@@ -3406,10 +3409,15 @@ pub struct ReceiverConfig {
     pub reads: Reads,
     /// Optional expected 16-byte seal hash prefix when known ahead of byte 0.
     pub expected_seal_hash: Option<[u8; SEAL_HASH_LEN]>,
-    /// When `true`, reserve only up to the seal file size before byte 0 and reserve
-    /// the exact unheld run bytes once the seal arrives (allowing a stream whose
+    /// When `true`, reserve only `seal_probe_bytes` before byte 0 (expanding to
+    /// the declared seal length once the 32-byte header arrives) and reserve the
+    /// exact unheld run bytes once the seal verifies (allowing a stream whose
     /// full total exceeds free space when the receiver already holds most runs).
     pub allow_seal_probe_before_reserve: bool,
+    /// Initial reservation byte cap used before byte 0 when
+    /// `allow_seal_probe_before_reserve` is `true` (clamped to
+    /// `32..=MAX_CHECKPOINT_FILE_BYTES`; defaults to `MAX_CHECKPOINT_FILE_BYTES`).
+    pub seal_probe_bytes: u64,
     /// Optional shared pin registry (typically owned by [`DiskStore`](crate::DiskStore))
     /// updated automatically with every held live file and install-time moved file.
     pub pin_registry: Option<Arc<TransferPinRegistry>>,
@@ -3419,12 +3427,20 @@ pub struct ReceiverConfig {
     pub max_window: usize,
 }
 
+impl ReceiverConfig {
+    fn effective_seal_probe_bytes(&self) -> u64 {
+        self.seal_probe_bytes
+            .clamp(FILE_HEADER as u64, MAX_CHECKPOINT_FILE_BYTES)
+    }
+}
+
 impl Default for ReceiverConfig {
     fn default() -> ReceiverConfig {
         ReceiverConfig {
             reads: Reads::Direct,
             expected_seal_hash: None,
             allow_seal_probe_before_reserve: false,
+            seal_probe_bytes: MAX_CHECKPOINT_FILE_BYTES,
             pin_registry: None,
             rate_bps: MIN_TRANSFER_RATE_BPS,
             max_window: DEFAULT_TRANSFER_WINDOW,
@@ -3695,7 +3711,7 @@ impl TransferReceiver {
         }
 
         let initial_reserve = if cfg.allow_seal_probe_before_reserve {
-            MAX_CHECKPOINT_FILE_BYTES.min(announced_total)
+            cfg.effective_seal_probe_bytes().min(announced_total)
         } else {
             announced_total
         };
@@ -3964,7 +3980,12 @@ impl TransferReceiver {
 
         let need_bytes = compute_remaining_unheld_bytes(&progress, seal.as_ref());
         let reserve_bytes = if !progress.seal_verified && cfg.allow_seal_probe_before_reserve {
-            MAX_CHECKPOINT_FILE_BYTES
+            let target = if progress.seal_len > 0 {
+                progress.seal_len
+            } else {
+                cfg.effective_seal_probe_bytes()
+            };
+            target
                 .saturating_sub(progress.seal_received)
                 .min(need_bytes)
         } else {
@@ -4306,6 +4327,15 @@ impl TransferReceiver {
                 Ok((_, flen))
                     if flen.saturating_add(FILE_HEADER as u64) <= self.progress.announced_total =>
                 {
+                    if self.cfg.allow_seal_probe_before_reserve
+                        && let Some(ref mut lease) = self.room_lease
+                        && flen > lease.reserved
+                        && let Err(err) = lease.adjust(flen)
+                    {
+                        let _ = self.incoming.remove(SEAL_PART_NAME);
+                        let _ = self.incoming.sync();
+                        return Err(ReceiverError::InsufficientDiskRoom(err));
+                    }
                     seal_len = flen;
                 }
                 Ok((_, flen)) => {
@@ -4715,8 +4745,9 @@ impl TransferReceiver {
             let Some(sf) = seg.as_run() else {
                 continue;
             };
+            let in_live = self.live_dir.exists(&sf.id.file_name()).unwrap_or(false);
             let is_live_held = self.progress.held_files.contains(&sf.id)
-                && self.live_dir.exists(&sf.id.file_name()).unwrap_or(false);
+                && (in_live || !self.progress.staged_files.contains(&sf.id));
             if is_live_held {
                 match verify_sealed_run(&*self.live_dir, sf, &seal.settings, self.cfg.reads) {
                     Ok(read) => verified_bytes = verified_bytes.saturating_add(read),
@@ -5598,17 +5629,20 @@ mod tests {
 
         // Hold before any run sent: blocks all sweep pieces.
         assert_eq!(layout.unsent_sweep_hold(0, None), SweepHold::all());
-        // After sending `l2_b` (`k20..k30`): unsent is `[0, k20) U [k40, inf)`.
+        // After sending `l2_b` (`k20..k30`): without `l2_new`'s footer span the hold
+        // stays conservative (`SweepHold::all()`); with `l2_new` (`k11..k15`) supplied
+        // it narrows to `[0, k20) U [k40, inf)`.
         let after_b = layout.find_run(l2_b).unwrap().end();
+        let mut extra = BTreeMap::new();
+        extra.insert(l2_new, (b"\x00\x01k11".to_vec(), b"\x00\x01k15".to_vec()));
+        assert_eq!(layout.unsent_sweep_hold(after_b, None), SweepHold::all());
         assert_eq!(
-            layout.unsent_sweep_hold(after_b, None),
+            layout.unsent_sweep_hold(after_b, Some(&extra)),
             SweepHold::wrapped(b"\x00\x01k20".to_vec(), b"\x00\x01k40".to_vec())
         );
         // After sending `l2_b` and `l2_c` (`k20..k50`): with `l2_new` span known below `k20`,
         // unsent is `[k00, k20)`.
         let after_c = layout.find_run(l2_c).unwrap().end();
-        let mut extra = BTreeMap::new();
-        extra.insert(l2_new, (b"\x00\x01k11".to_vec(), b"\x00\x01k15".to_vec()));
         assert_eq!(
             layout.unsent_sweep_hold(after_c, Some(&extra)),
             SweepHold::interval(b"\x00\x01k00".to_vec(), b"\x00\x01k20".to_vec())
