@@ -75,6 +75,85 @@ impl std::fmt::Display for Wire {
     }
 }
 
+/// Which replica log store [`LocalGroup`] formats for newly created directories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClusterStore {
+    /// One file per batch (the default).
+    #[default]
+    Batches,
+    /// Pre-written, reusable format-4 segment files with grouped appends and
+    /// data-only durable writes.
+    Segments,
+}
+
+impl ClusterStore {
+    /// Selects the store named by `ZR_BENCH_STORE` (`batches` when unset or
+    /// `"batches"`, `segments` when `"segments"`).
+    pub fn from_env() -> io::Result<ClusterStore> {
+        let Some(value) = std::env::var_os("ZR_BENCH_STORE") else {
+            return Ok(ClusterStore::Batches);
+        };
+        match value.to_str() {
+            Some("batches") => Ok(ClusterStore::Batches),
+            Some("segments") => Ok(ClusterStore::Segments),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ZR_BENCH_STORE={value:?} is invalid; expected \"batches\" or \"segments\""
+                ),
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for ClusterStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ClusterStore::Batches => "batches",
+            ClusterStore::Segments => "segments",
+        })
+    }
+}
+
+fn parse_env_bool(name: &str) -> io::Result<Option<bool>> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Some("1" | "true" | "on") => Ok(Some(true)),
+        Some("0" | "false" | "off") => Ok(Some(false)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name}={value:?} is invalid; expected 1/true/on or 0/false/off"),
+        )),
+    }
+}
+
+fn apply_segment_env(mut cfg: GroupConfig) -> io::Result<GroupConfig> {
+    if let Some(value) = std::env::var_os("ZR_BENCH_SEG_REUSE") {
+        let count = value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("ZR_BENCH_SEG_REUSE={value:?} is not a non-negative integer"),
+                )
+            })?;
+        cfg = cfg.with_reuse_segments(count);
+    }
+    if let Some(direct) = parse_env_bool("ZR_BENCH_SEG_DIRECT")? {
+        cfg = cfg.with_segment_direct_io(direct);
+    }
+    if let Some(group) = parse_env_bool("ZR_BENCH_SEG_GROUP")? {
+        cfg = cfg.with_group_appends(group);
+    }
+    if let Some(dsync) = parse_env_bool("ZR_BENCH_SEG_DATA_SYNC")? {
+        cfg = cfg.with_data_sync_writes(dsync);
+    }
+    Ok(cfg)
+}
+
 /// The links of one node, by their kind, each kept for what it counts.
 enum Kind {
     Plain(Arc<TcpLinks>),
@@ -169,6 +248,10 @@ pub struct LocalGroup {
     links: Vec<Kind>,
     /// How the nodes are linked.
     wire: Wire,
+    /// Replica log store requested for newly formatted directories.
+    store: ClusterStore,
+    /// Whether the nodes were started on filesystem directories rather than in memory.
+    on_disk: bool,
     /// For each partition, the node its commands go to: the one that last
     /// answered for it, or that a refusal named.
     routes: Arc<[AtomicUsize]>,
@@ -223,12 +306,28 @@ impl LocalGroup {
     }
 
     /// Starts a group as [`LocalGroup::start_with`] does, whose nodes are
-    /// linked as `wire` says.
+    /// linked as `wire` says, selecting the replica log store from
+    /// `ZR_BENCH_STORE` (defaulting to per-batch files).
     pub fn start_over(
         wire: Wire,
         partitions: u32,
         dirs: &[Arc<StdDir>],
         configure: impl Fn(usize, &mut RuntimeConfig),
+    ) -> io::Result<LocalGroup> {
+        let store = ClusterStore::from_env()?;
+        LocalGroup::start_configured(wire, store, partitions, dirs, configure, |_, cfg| cfg)
+    }
+
+    /// Starts a group with explicit peer link transport (`wire`), replica log
+    /// store choice (`store`), per-node runtime tuning, and per-node group
+    /// configuration tuning.
+    pub fn start_configured(
+        wire: Wire,
+        store: ClusterStore,
+        partitions: u32,
+        dirs: &[Arc<StdDir>],
+        configure: impl Fn(usize, &mut RuntimeConfig),
+        configure_group: impl Fn(usize, GroupConfig) -> GroupConfig,
     ) -> io::Result<LocalGroup> {
         if !dirs.is_empty() && dirs.len() != REPLICAS {
             return Err(io::Error::new(
@@ -252,6 +351,8 @@ impl LocalGroup {
             handles: Vec::new(),
             links: Vec::new(),
             wire,
+            store,
+            on_disk: !dirs.is_empty(),
             routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
             journals: journals(dirs),
             loops: Mutex::new(Vec::new()),
@@ -278,6 +379,10 @@ impl LocalGroup {
             };
             let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16, crate::ROUTING_SEED);
             cfg.new_group = true;
+            if store == ClusterStore::Segments {
+                cfg = apply_segment_env(cfg.with_segments())?;
+            }
+            cfg = configure_group(usize::from(me), cfg);
             let builder = Runtime::builder(Ledger)
                 .partitions(partitions)
                 .configure(|cfg| configure(usize::from(me), cfg));
@@ -294,6 +399,11 @@ impl LocalGroup {
             group.links.push(links);
         }
         Ok(group)
+    }
+
+    /// Which replica log store this group was started with.
+    pub fn store_kind(&self) -> ClusterStore {
+        self.store
     }
 
     /// How each node is doing, by its number in the group, with the
@@ -479,7 +589,7 @@ impl LocalGroup {
         let loops = lock(&self.loops);
         let lines = loops.iter().enumerate().flat_map(|(at, looped)| {
             let name = format!("loop {} ({})", at + 1, looped.name);
-            let mut lines = counted_lines(&name, &looped.counted, looped.journal);
+            let mut lines = counted_lines(&name, &looped.counted, looped.journal, self.on_disk);
             lines.extend(handed_lines(&name, &looped.counted));
             lines
         });
@@ -505,7 +615,12 @@ impl LocalGroup {
 /// The lines that say what the replicas counted during one loop. The sum
 /// over the replicas is in `counted.group`; without one there is nothing to
 /// say.
-fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> Vec<String> {
+fn counted_lines(
+    name: &str,
+    counted: &PartitionStats,
+    journal: Option<u64>,
+    on_disk: bool,
+) -> Vec<String> {
     let Some(group) = counted.group.as_deref() else {
         return Vec::new();
     };
@@ -592,12 +707,67 @@ fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> 
         calls.lists + others.lists,
         disk.reader_lists,
     ));
-    if let Some(commits) = journal {
+    if disk.segments.is_active() {
+        let seg = &disk.segments;
+        let groups = seg.groups_submitted.max(1) as f64;
+        let per_group = |n: u64| n as f64 / groups;
         lines.push(format!(
+            "  segment store: {} groups ({} grouped batches, max group {}, {} shared marks); \
+             per group: {:.2} durable writes, {:.2} data syncs, {:.2} dir syncs, {:.2} waits; \
+             per batch: {:.2} durable writes, {:.2} data syncs, {:.2} append dir syncs, {:.2} waits",
+            seg.groups_submitted,
+            seg.grouped_batches,
+            seg.max_group_size,
+            seg.shared_marks,
+            per_group(seg.durable_writes),
+            per_group(seg.data_syncs),
+            per_group(seg.dir_syncs),
+            per_group(seg.step_waits),
+            each(seg.durable_writes),
+            each(seg.data_syncs),
+            each(seg.append_dir_syncs),
+            each(seg.step_waits),
+        ));
+        lines.push(format!(
+            "  segment counters: frame_writes={} frames={} marks_at_head={} marks_alone={} \
+             append_syncs={} durable_writes={} direct_writes={} data_syncs={} dir_syncs={} \
+             append_dir_syncs={} prepared={} waited_for_segment={} segments_zeroed={} \
+             segments_reused={} write_through_bytes={} start_steps={} park_entries={} \
+             park_bytes={} park_oldest_age={} step_waits={}",
+            seg.frame_writes,
+            seg.frames,
+            seg.marks_at_head,
+            seg.marks_alone,
+            seg.append_syncs,
+            seg.durable_writes,
+            seg.direct_writes,
+            seg.data_syncs,
+            seg.dir_syncs,
+            seg.append_dir_syncs,
+            seg.prepared,
+            seg.waited_for_segment,
+            seg.segments_zeroed,
+            seg.segments_reused,
+            seg.write_through_bytes,
+            seg.start_steps,
+            seg.park_entries,
+            seg.park_bytes,
+            seg.park_oldest_age,
+            seg.step_waits,
+        ));
+    }
+    match journal {
+        Some(commits) => lines.push(format!(
             "  the journals under the nodes' directories committed {commits} transactions, \
              {:.2} for each batch appended",
             each(commits)
-        ));
+        )),
+        None if on_disk => lines.push(
+            "  the journals under the nodes' directories: n/a (not ext4 or /proc/fs/jbd2 \
+             unreadable)"
+                .to_string(),
+        ),
+        None => {}
     }
     lines
 }

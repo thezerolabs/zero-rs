@@ -76,7 +76,7 @@ use zr_testkit::Ledger;
 
 use load::IdemKeys;
 
-pub use cluster::{LocalGroup, REPLICAS, Wire, group_loop};
+pub use cluster::{ClusterStore, LocalGroup, REPLICAS, Wire, group_loop};
 pub use load::{Counted, Listeners, Load};
 pub use options::{Options, Placement};
 

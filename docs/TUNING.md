@@ -309,3 +309,71 @@ or the capability); more than one memory node, so the placement of each
 partition's memory was not seen; any system but Linux, where nothing can be
 pinned, the latency profile refuses to start and every memory setting is
 refused.
+
+## Replica log and file systems
+
+A replicated partition can keep its log in one file per batch (the default in
+`GroupConfig::new`) or in pre-written, fixed-size format-4 segment files
+(`GroupConfig::with_segments`). Existing directories always auto-detect their
+store kind from the superblock when reopened.
+
+With the segment store enabled:
+
+- Each new segment file is written through with zeros and synced ahead of the
+  append path so appends land inside allocated, initialized space rather than
+  extending the file or converting unwritten extents.
+- Released segments can be zero-filled in place and held as pooled files
+  (`GroupConfig::with_reuse_segments`) so future segment rolls rename an
+  already-initialized file instead of creating a new one and discarding
+  extents.
+- Steady-state appends use data-only durable writes
+  (`GroupConfig::with_data_sync_writes`, enabled by default for segments) and
+  coalesce contiguous queued appends with shared completion marks
+  (`GroupConfig::with_group_appends`, enabled by default for segments),
+  acknowledging only the unbroken durable prefix and stopping without retry on
+  any write or sync error. A lone steady-state batch performs two durable
+  writes (frame write and covering mark) and zero directory syncs once the
+  next segment is ready. Readers use the store's in-memory segment index and
+  never list the log directory.
+
+### In-place vs copy-on-write file systems
+
+Correctness never depends on the file system's allocation strategy: segment
+recovery relies only on explicit segment headers, hash-chained frames,
+completion marks, and durable flushes. Latency and write amplification do
+depend on how the file system handles data-only overwrites of initialized
+space:
+
+- **ext4 and XFS (in-place update file systems).** Writing over pre-written,
+  zero-filled blocks inside a fixed-size segment file avoids file-size growth
+  and unwritten-extent conversion, so data-only durability avoids committing
+  a metadata journal transaction on steady-state appends once the next segment
+  is prepared. *Not yet measured on target NVMe or server hardware*; verify on
+  the deployment machine by running `zr-bench cluster` with
+  `ZR_BENCH_STORE=segments` and inspecting the reported segment counters and
+  `/proc/fs/jbd2` ext4 journal commit count delta (reported as `n/a` when not
+  running on ext4 or when `/proc/fs/jbd2` is unreadable).
+- **btrfs, ZFS, and APFS (copy-on-write file systems).** Copy-on-write file
+  systems never overwrite live blocks in place: every write allocates new
+  blocks and updates metadata trees (and intent logs where present). Pre-filling
+  and reusing segment files therefore does **not** eliminate metadata commit
+  work on btrfs, ZFS, or APFS, though segment indexing still removes per-batch
+  file creation and reader directory listings and correctness is unaffected.
+
+### Durability paths by platform and backend
+
+- **Linux with `io_uring` and direct I/O (`GroupConfig::with_segment_direct_io(true)`).**
+  Aligned asynchronous writes into a direct-opened file (`direct_align() > 1`)
+  issue a single `O_DIRECT` + `RWF_DSYNC` operation from aligned memory without
+  a separate sync barrier. Unaligned writes or unsupported filesystems fall
+  back cleanly to cached writes.
+- **Linux with `io_uring` through the page cache.** Asynchronous writes submit
+  a write linked with a data-only sync (`fdatasync` / `IORING_FSYNC_DATASYNC`).
+- **Linux without `io_uring` (standard filesystem backend).** Writes go through
+  the standard positional write path followed by `fdatasync` (or full device
+  sync when explicitly configured).
+- **macOS.** Data durability goes through full-flush semantics (`F_FULLFSYNC`),
+  never bare `fsync`, to flush volatile drive write caches; directory syncs
+  follow the same rule. Because macOS runs on APFS and issues full flushes,
+  per-append latency is governed by `F_FULLFSYNC` and APFS copy-on-write
+  metadata commits rather than in-place `RWF_DSYNC`.
