@@ -1,8 +1,12 @@
-//! Strictly read-only offline inspector for a block-addressed batch store file
-//! or raw block device backing file.
+//! Strictly read-only offline inspector for a block-addressed batch store
+//! regular backing file.
+//!
+//! Capacity is queried through `zr_io::File::len()`, which applies to regular
+//! files; raw block or NVMe character namespaces require a device-specific
+//! `BlockDevice` adapter.
 //!
 //! Usage:
-//! `store_dump --device <path> [--unit-bytes <n>] [--secret <u64|0xhex>] [--json]`
+//! `store_dump --device <path> [--unit-bytes <n>] [--secret <u64|0xhex>] [--check-free] [--json]`
 //!
 //! Exit codes:
 //! * `0` — device inspected and clean (no corruption or metadata discrepancies).
@@ -14,17 +18,17 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use zero_rs_store::block::{FileBlockDevice, dump_device_summary};
+use zero_rs_store::block::{FileBlockDevice, InspectOptions, dump_device_summary_with};
 use zr_io::ReadOnlyDir;
 use zr_wal::LogSecret;
 
-const USAGE: &str =
-    "usage: store_dump --device <path> [--unit-bytes <n>] [--secret <u64|0xhex>] [--json]";
+const USAGE: &str = "usage: store_dump --device <path> [--unit-bytes <n>] [--secret <u64|0xhex>] [--check-free] [--json]";
 
 struct Args {
     device: String,
     unit_bytes: Option<u32>,
     secret: Option<LogSecret>,
+    check_free: bool,
     json: bool,
 }
 
@@ -42,6 +46,7 @@ fn parse_args() -> Result<Args, String> {
     let mut device: Option<String> = None;
     let mut unit_bytes: Option<u32> = None;
     let mut secret: Option<LogSecret> = None;
+    let mut check_free = false;
     let mut json = false;
 
     while let Some(arg) = iter.next() {
@@ -68,6 +73,7 @@ fn parse_args() -> Result<Args, String> {
                 let bits = parse_u64_arg(&value)?;
                 secret = Some(LogSecret::new(bits));
             }
+            "--check-free" => check_free = true,
             "--json" => json = true,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unrecognized argument: {other}")),
@@ -79,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
         device,
         unit_bytes,
         secret,
+        check_free,
         json,
     })
 }
@@ -100,7 +107,10 @@ fn run(args: &Args) -> Result<bool, String> {
         None => FileBlockDevice::open_auto(&*ro_dir, file_name),
     }
     .map_err(|e| format!("failed to open block device {}: {e}", args.device))?;
-    let report = dump_device_summary(&device, args.secret)
+    let options = InspectOptions {
+        check_free_slots: args.check_free,
+    };
+    let report = dump_device_summary_with(&device, args.secret, options)
         .map_err(|e| format!("failed to inspect {}: {e}", args.device))?;
     if args.json {
         println!("{}", report.format_json());

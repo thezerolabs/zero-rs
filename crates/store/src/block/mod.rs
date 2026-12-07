@@ -44,5 +44,6 @@ pub use format::{
 };
 pub use store::{
     BlockBatchInfo, BlockStore, BlockStoreStats, CopyStatus, DeviceInspection, FrameSummary,
-    RecoveryReport, ReleaseReport, SlotInspection, dump_device_summary,
+    InspectOptions, RecoveryReport, ReleaseReport, SlotInspection, dump_device_summary,
+    dump_device_summary_with,
 };

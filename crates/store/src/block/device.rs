@@ -294,6 +294,10 @@ impl FileBlockDevice {
     }
 
     /// Wraps an open [`File`] whose length must be a positive multiple of `unit_bytes`.
+    ///
+    /// Uses [`File::len`], which reports byte size for regular backing files;
+    /// raw block or NVMe character devices should implement [`BlockDevice`]
+    /// directly using device-specific namespace capacity queries.
     pub fn open_file(file: Box<dyn File>, unit_bytes: u32) -> io::Result<Self> {
         check_unit_size(unit_bytes)?;
         let actual = file.len()?;
@@ -311,22 +315,41 @@ impl FileBlockDevice {
         })
     }
 
-    /// Probes superblock copy A (offset 0) and candidate copy B offsets for a
-    /// valid superblock header checksum, returning the encoded `unit_bytes`.
+    /// Probes superblock copy A (offset 0) and candidate copy B offsets to
+    /// discover `unit_bytes`.
+    ///
+    /// Prefers a full-unit [`Superblock::decode`] match (copy A first, then
+    /// copy B across valid power-of-two unit sizes) so a torn copy A whose
+    /// 160-byte header checksum passes cannot shadow a complete copy B. Falls
+    /// back to a header-only match only when neither full copy validates, so
+    /// offline inspection tools can still open and report damaged images.
     pub fn probe_unit_bytes(file: &dyn File) -> io::Result<u32> {
         let mut head = [0u8; SUPERBLOCK_HEADER_BYTES];
+        let mut header_fallback: Option<u32> = None;
+
         if read_full(file, 0, &mut head)?
             && let Some(unit) = Superblock::probe_header_unit_bytes(&head, 0)
         {
-            return Ok(unit);
-        }
-        for candidate in CANDIDATE_UNITS {
-            if read_full(file, u64::from(candidate), &mut head)?
-                && let Some(unit) = Superblock::probe_header_unit_bytes(&head, 1)
-                && unit == candidate
-            {
+            header_fallback = Some(unit);
+            let mut full = try_zero_vec(unit as usize)?;
+            if read_full(file, 0, &mut full)? && Superblock::decode(&full, 0).is_ok() {
                 return Ok(unit);
             }
+        }
+        for candidate in CANDIDATE_UNITS {
+            let off = u64::from(candidate);
+            if read_full(file, off, &mut head)?
+                && Superblock::probe_header_unit_bytes(&head, 1) == Some(candidate)
+            {
+                header_fallback.get_or_insert(candidate);
+                let mut full = try_zero_vec(candidate as usize)?;
+                if read_full(file, off, &mut full)? && Superblock::decode(&full, 1).is_ok() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        if let Some(unit) = header_fallback {
+            return Ok(unit);
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,

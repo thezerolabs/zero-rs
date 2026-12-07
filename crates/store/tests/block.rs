@@ -9,9 +9,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zero_rs_store::block::{
-    BlockConfig, BlockDevice, BlockStore, ClusterMeta, CopyStatus, FileBlockDevice, RecoveryReport,
-    SECTOR_BYTES, SUPERBLOCK_A_LBA, SUPERBLOCK_B_LBA, SegmentTable, SimBlockDevice, SlotState,
-    Superblock, check_block_range, dump_device_summary, table_units_for,
+    BlockConfig, BlockDevice, BlockStore, ClusterMeta, CopyStatus, FileBlockDevice, InspectOptions,
+    RecoveryReport, SECTOR_BYTES, SUPERBLOCK_A_LBA, SUPERBLOCK_B_LBA, SegmentTable, SimBlockDevice,
+    SlotState, Superblock, check_block_range, dump_device_summary, dump_device_summary_with,
+    table_units_for,
 };
 use zero_rs_store::segments::{Shape, segment_file, verify_segments};
 use zr_base::crc32c;
@@ -69,10 +70,11 @@ fn write_table_both(dev: &mut SimBlockDevice, sb: &Superblock, table: &SegmentTa
         .unwrap();
 }
 
-fn assert_corrupt<T: std::fmt::Debug>(res: Result<T, StoreError>, ctx: &str) {
+fn assert_corrupt<T>(res: Result<T, StoreError>, ctx: &str) {
     match res {
         Err(StoreError::Corrupt(_)) => {}
-        other => panic!("expected StoreError::Corrupt for {ctx}, got {other:?}"),
+        Err(e) => panic!("expected StoreError::Corrupt for {ctx}, got Err({e:?})"),
+        Ok(_) => panic!("expected StoreError::Corrupt for {ctx}, got Ok(..)"),
     }
 }
 
@@ -203,9 +205,13 @@ fn format_and_round_trip_append_read_rotate_seal_release_recycle_truncate() {
 
     // Batch 2: multi-unit (LSN 4), payload > 4096 so 2 units.
     // Tail after b1 is 4; frame_fits(4, 2, 10) -> 4 + 2 + 4 = 10 <= 10 (fits!).
-    let big2 = vec![0x22u8; 5000];
+    // Steady-state append in an active segment must issue exactly 2 FUA writes
+    // (head mark + frame, then covering mark) with zero segment table writes.
+    let big2 = [0x22u8; 5000];
     let (b2, h2) = make_batch(4, 1, h1, &[&big2]);
+    let writes_before_steady = store.device().write_count();
     let i2 = store.append(&b2).unwrap();
+    assert_eq!(store.device().write_count() - writes_before_steady, 2);
     assert_eq!(i2.seq, 1);
     assert_eq!(i2.units, 2);
 
@@ -461,7 +467,7 @@ fn crash_cut_at_every_write_and_torn_sectors() {
 
     let (b1, h1) = make_batch(1, 1, 0, &[b"b1"]);
     let (b2, h2) = make_batch(2, 1, h1, &[b"b2-a", b"b2-b"]);
-    let (b3, h3) = make_batch(4, 1, h2, &[&vec![0x33u8; 4500]]); // 2 units -> rotates to seg 2
+    let (b3, h3) = make_batch(4, 1, h2, &[&[0x33u8; 4500]]); // 2 units -> rotates to seg 2
     let (b4, h4) = make_batch(5, 2, h3, &[b"b4"]);
     let (b5, h5) = make_batch(6, 2, h4, &[b"b5"]);
     let (b6, _h6) = make_batch(7, 2, h5, &[b"b6-recycled"]);
@@ -1287,7 +1293,7 @@ fn file_backed_device_round_trip_dump_and_wal_segment_parity() {
     ));
     assert_eq!(store.read_batch(Lsn(5)).unwrap(), b4);
     // Bit-flip on the underlying file is caught immediately by read_batch.
-    let info5 = store.batch_infos().into_iter().last().unwrap();
+    let info5 = store.batch_infos().pop().unwrap();
     {
         let mut raw_file = std_dir.open("store.blk").unwrap();
         let off = info5.lba * u64::from(unit) + 50;
@@ -1315,4 +1321,259 @@ fn file_backed_device_round_trip_dump_and_wal_segment_parity() {
     let sdev = FileBlockDevice::open(&*sdir, "ns0.blk", 4096).unwrap();
     let sstore = BlockStore::open(sdev, SECRET).unwrap();
     assert_eq!(sstore.read_batch(Lsn(1)).unwrap(), b1);
+}
+
+#[test]
+fn rotation_errors_either_issue_zero_writes_or_latch_stopped() {
+    let unit = 4096u32;
+    let seg_units = 6u32;
+    let cfg = BlockConfig::new(unit, seg_units, 2, CLUSTER, PARTITION, FORMAT_ID);
+    let dev = SimBlockDevice::new(unit, cfg.required_units().unwrap()).unwrap();
+    let mut store = BlockStore::format(dev, cfg, SECRET).unwrap();
+    let (b1, h1) = make_batch(1, 1, 0, &[b"seg1-only"]);
+    store.append(&b1).unwrap();
+    let (b2, _h2) = make_batch(2, 1, h1, &[b"rotates-to-seg2"]);
+    let sb = *store.superblock();
+    // Reopen once so slot 0's table metadata is synced and clean.
+    let base_store = BlockStore::open(store.into_device(), SECRET).unwrap();
+    let base_table = base_store.table().clone();
+    let base_dev = base_store.into_device();
+
+    // 1. Pre-write overflow cases during rotation must return Invalid with ZERO
+    //    writes issued and must NOT stop the store.
+    let overflow_cases: [(&str, fn(&mut SegmentTable)); 2] = [
+        ("slot write_generation == u64::MAX", |t| {
+            t.slots[1].write_generation = u64::MAX;
+        }),
+        ("table generation == u64::MAX", |t| {
+            t.generation = u64::MAX;
+        }),
+    ];
+    for (label, mutate) in overflow_cases {
+        let mut d = base_dev.clone_image().unwrap();
+        let mut t = base_table.clone();
+        mutate(&mut t);
+        write_table_both(&mut d, &sb, &t);
+        let mut s = BlockStore::open(d, SECRET).unwrap();
+        let writes_before = s.device().write_count();
+        let res = s.append(&b2);
+        assert!(
+            matches!(res, Err(StoreError::Invalid(_))),
+            "{label}: expected Invalid, got {res:?}"
+        );
+        assert_eq!(
+            s.device().write_count(),
+            writes_before,
+            "{label}: must not issue any write before pre-flight failure"
+        );
+        assert!(
+            !s.stopped(),
+            "{label}: pre-flight failure must not stop store"
+        );
+        assert_eq!(s.read_batch(Lsn(1)).unwrap(), b1);
+    }
+
+    // Empty store with next_seq == u64::MAX also fails pre-flight with zero writes.
+    let edev = SimBlockDevice::new(unit, cfg.required_units().unwrap()).unwrap();
+    let estore = BlockStore::format(edev, cfg, SECRET).unwrap();
+    let mut etable = estore.table().clone();
+    etable.next_seq = u64::MAX;
+    let mut edev = estore.into_device();
+    write_table_both(&mut edev, &sb, &etable);
+    let mut estore = BlockStore::open(edev, SECRET).unwrap();
+    let ewrites = estore.device().write_count();
+    assert!(matches!(estore.append(&b1), Err(StoreError::Invalid(_))));
+    assert_eq!(estore.device().write_count(), ewrites);
+    assert!(!estore.stopped());
+
+    // 2. Injecting an I/O failure at EVERY write step during rotation (closing
+    //    mark, zero-fill, table A, table B, w1, w2) must latch stopped with
+    //    zero retries, keep prev_seg intact, and never yield two Active slots.
+    for fail_at in 0..6usize {
+        let mut d = base_dev.clone_image().unwrap();
+        let before = d.write_count();
+        d.fail_write_after(fail_at);
+        let mut s = BlockStore::open(&mut d, SECRET).unwrap();
+        let res = s.append(&b2);
+        assert!(
+            matches!(res, Err(StoreError::Io(_))),
+            "fail_at={fail_at}: expected Io error, got {res:?}"
+        );
+        assert!(s.stopped(), "fail_at={fail_at}: store must latch stopped");
+        assert_eq!(
+            s.device().write_count(),
+            before + fail_at as u64 + 1,
+            "fail_at={fail_at}: must not retry failed write"
+        );
+        drop(s);
+
+        let recovered = BlockStore::open(&mut d, SECRET)
+            .unwrap_or_else(|e| panic!("fail_at={fail_at}: reopen failed: {e}"));
+        let active_slots = recovered
+            .table()
+            .slots
+            .iter()
+            .filter(|slot| slot.state == SlotState::Active)
+            .count();
+        assert!(
+            active_slots <= 1,
+            "fail_at={fail_at}: found {active_slots} active slots"
+        );
+        assert_eq!(recovered.read_batch(Lsn(1)).unwrap(), b1);
+        if fail_at == 5 {
+            // Write 1 succeeded before Write 2 (covering mark) failed, so b2 is recovered whole.
+            assert_eq!(recovered.read_batch(Lsn(2)).unwrap(), b2);
+        } else {
+            assert!(matches!(
+                recovered.read_batch(Lsn(2)),
+                Err(StoreError::NotFound)
+            ));
+        }
+    }
+}
+
+#[test]
+fn probe_unit_bytes_prefers_full_valid_copy_over_torn_header() {
+    let sim = SimDisk::new(31, SimClock::new(0));
+    let dir = sim.dir("probe");
+    let unit = 4096u32;
+    let cfg = BlockConfig::new(unit, 6, 2, CLUSTER, PARTITION, FORMAT_ID);
+    let total = cfg.required_units().unwrap();
+    let fdev = FileBlockDevice::create(&*dir, "store.blk", unit, total).unwrap();
+    let store = BlockStore::format(fdev, cfg, SECRET).unwrap();
+    drop(store);
+
+    // Replace copy A's 160-byte header with a checksum-valid header claiming
+    // wrong unit_bytes (8192) and leave its trailer invalid (simulating a torn
+    // copy A); copy B at offset 4096 stays completely valid at 4096.
+    {
+        let mut file = dir.open("store.blk").unwrap();
+        let mut copy_a = vec![0u8; unit as usize];
+        assert_eq!(file.read_at(0, &mut copy_a).unwrap(), unit as usize);
+        copy_a[24..28].copy_from_slice(&8192u32.to_le_bytes());
+        let hdr_crc = crc32c(&copy_a[..156]);
+        copy_a[156..160].copy_from_slice(&hdr_crc.to_le_bytes());
+        // Flip trailer byte so full-unit decode fails.
+        copy_a[unit as usize - 1] ^= 0xff;
+        file.write_at(0, &copy_a).unwrap();
+        file.sync().unwrap();
+    }
+    let file = dir.open("store.blk").unwrap();
+    assert_eq!(FileBlockDevice::probe_unit_bytes(&*file).unwrap(), unit);
+    drop(file);
+    let opened = FileBlockDevice::open_auto(&*dir, "store.blk").unwrap();
+    assert_eq!(opened.unit_bytes(), unit);
+    let store = BlockStore::open(opened, SECRET).unwrap();
+    assert_eq!(store.recovery().superblock_source, 1);
+    assert!(store.recovery().superblock_repaired);
+    drop(store);
+
+    // If BOTH copies have torn trailers (valid 160-byte header on copy A),
+    // probe_unit_bytes falls back to the header so dump_device_summary can report it.
+    {
+        let mut file = dir.open("store.blk").unwrap();
+        let mut b = [0u8; 1];
+        for off in [u64::from(unit) - 1, u64::from(unit) * 2 - 1] {
+            assert_eq!(file.read_at(off, &mut b).unwrap(), 1);
+            b[0] ^= 0x80;
+            file.write_at(off, &b).unwrap();
+        }
+        file.sync().unwrap();
+    }
+    let opened = FileBlockDevice::open_auto(&*dir, "store.blk").unwrap();
+    assert_eq!(opened.unit_bytes(), unit);
+    let report = dump_device_summary(&opened, Some(SECRET)).unwrap();
+    assert!(!report.is_clean());
+    assert!(report.selected_superblock.is_none());
+}
+
+#[test]
+fn inspect_skips_free_slots_by_default_and_matches_open_chain_checks() {
+    let unit = 4096u32;
+    let cfg = BlockConfig::new(unit, 6, 64, CLUSTER, PARTITION, FORMAT_ID);
+    let dev = SimBlockDevice::new(unit, cfg.required_units().unwrap()).unwrap();
+    let store = BlockStore::format(dev, cfg, SECRET).unwrap();
+    let mut dev = store.into_device();
+
+    // Default inspection reads ONLY superblock A, superblock B, table A, table B (4 reads).
+    let reads_before = dev.read_count();
+    let fast = dump_device_summary(&dev, Some(SECRET)).unwrap();
+    assert_eq!(dev.read_count() - reads_before, 4);
+    assert!(fast.is_clean());
+    assert!(fast.slots.iter().all(|s| s.all_zero.is_none()));
+    assert!(fast.format_text().contains("all_zero=unchecked"));
+    assert!(fast.format_json().contains("\"all_zero\":null"));
+
+    // Plant residual non-zero bytes in Free slot 5 and opt into check_free_slots.
+    let slot5_lba = fast.slots[5].slot.start_lba;
+    dev.corrupt_bytes(slot5_lba * u64::from(unit), b"residual")
+        .unwrap();
+    let reads_before_full = dev.read_count();
+    let full = dump_device_summary_with(
+        &dev,
+        Some(SECRET),
+        InspectOptions {
+            check_free_slots: true,
+        },
+    )
+    .unwrap();
+    assert!(dev.read_count() - reads_before_full >= 68);
+    assert_eq!(full.slots[0].all_zero, Some(true));
+    assert_eq!(full.slots[5].all_zero, Some(false));
+
+    // Broken table.base_chain_hash is flagged by dump_device_summary just like BlockStore::open.
+    let mut s = BlockStore::open(dev, SECRET).unwrap();
+    let (b1, h1) = make_batch(1, 1, 0, &[b"one"]);
+    let (b2, h2) = make_batch(2, 1, h1, &[b"two"]);
+    let (b3, _h3) = make_batch(3, 1, h2, &[b"three"]);
+    s.append(&b1).unwrap();
+    s.seal_active().unwrap();
+    s.append(&b2).unwrap();
+    s.seal_active().unwrap();
+    s.release(Lsn(1)).unwrap();
+    s.append(&b3).unwrap();
+    let sb = *s.superblock();
+    let mut bad_base_table = s.table().clone();
+    let live_dev = s.into_device();
+
+    let mut d_base = live_dev.clone_image().unwrap();
+    bad_base_table.base_chain_hash ^= 0xdead;
+    write_table_both(&mut d_base, &sb, &bad_base_table);
+    assert!(
+        !dump_device_summary(&d_base, Some(SECRET))
+            .unwrap()
+            .is_clean()
+    );
+    assert_corrupt(
+        BlockStore::open(d_base, SECRET),
+        "bad table base_chain_hash",
+    );
+
+    // Auto-discovery skips a foreign header in the first live slot and finds the
+    // real secret matching secret_tag in the next live slot.
+    let mut d_disc = live_dev.clone_image().unwrap();
+    let live_slots = bad_base_table.live_slot_indices();
+    let first_live = bad_base_table.slots[live_slots[0]];
+    let foreign_layout = Layout::new(unit, OTHER_SECRET).unwrap();
+    let mut fhdr = Vec::new();
+    ReplicaSegment {
+        seq: first_live.seq,
+        first: Lsn(first_live.base_lsn),
+        size: 6 * u64::from(unit),
+        cluster_id: CLUSTER,
+        prev_chain_hash: first_live.base_chain_hash,
+    }
+    .encode(foreign_layout, &mut fhdr);
+    d_disc
+        .corrupt_bytes(first_live.start_lba * u64::from(unit), &fhdr)
+        .unwrap();
+    let disc = dump_device_summary(&d_disc, None).unwrap();
+    assert!(disc.secret_discovered);
+    assert_eq!(disc.secret_tag_matches, Some(true));
+    assert!(!disc.is_clean());
+    assert!(disc.slots[live_slots[0]].header_foreign);
+    assert_corrupt(
+        BlockStore::open(d_disc, SECRET),
+        "foreign first live header",
+    );
 }

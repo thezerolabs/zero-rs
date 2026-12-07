@@ -137,6 +137,17 @@ pub struct FrameSummary {
     pub intact: bool,
 }
 
+/// Options controlling read-only inspection via [`dump_device_summary_with`]
+/// and [`BlockStore::inspect_with`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct InspectOptions {
+    /// When `true`, scans every unit of every [`SlotState::Free`] slot to
+    /// report whether it is zero-filled and checks unit 0 for residual segment
+    /// headers. Defaults to `false` so empty or sparse multi-terabyte
+    /// namespaces inspect in `O(slots)` metadata reads.
+    pub check_free_slots: bool,
+}
+
 /// Read-only inspection snapshot of one segment slot in the data area.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotInspection {
@@ -148,8 +159,10 @@ pub struct SlotInspection {
     pub header_foreign: bool,
     /// `true` if unit 0's header agrees with `slot.seq`, `cluster_id`, `size`, and `base_lsn`.
     pub header_matches_slot: bool,
-    /// `true` if every scanned unit of the slot is zero.
-    pub all_zero: bool,
+    /// Whether every scanned unit of the slot is zero, or `None` when a
+    /// [`SlotState::Free`] slot was skipped because
+    /// [`InspectOptions::check_free_slots`] was `false`.
+    pub all_zero: Option<bool>,
     /// Number of valid `ZRM4` completion marks scanned.
     pub marks: u32,
     /// `true` if a valid mark closes the segment (`mark.end >= segment_bytes`).
@@ -287,7 +300,11 @@ impl DeviceInspection {
                 si.frames.len(),
                 si.other_units,
                 si.closed_by_mark,
-                si.all_zero,
+                match si.all_zero {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "unchecked",
+                },
             );
             for f in &si.frames {
                 let _ = writeln!(
@@ -403,7 +420,11 @@ impl DeviceInspection {
                 si.marks,
                 si.other_units,
                 si.closed_by_mark,
-                si.all_zero,
+                match si.all_zero {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "null",
+                },
                 si.header_foreign,
                 si.header_matches_slot,
             );
@@ -488,6 +509,13 @@ impl<D: BlockDevice> BlockStore<D> {
     /// copy B in that order with FUA semantics so that once either superblock
     /// copy becomes valid on a fresh device, both table copies are already
     /// durable.
+    ///
+    /// Formatting is destructive and is not atomic with respect to an earlier
+    /// store on the same device. When reformatting a previously used device or
+    /// namespace, callers must pass a fresh, non-repeating
+    /// [`BlockConfig::format_id`] (or zero the prior superblock copies at LBAs
+    /// `0` and `1` first) so stale metadata from the earlier format cannot
+    /// match the new store.
     pub fn format(
         mut device: D,
         config: BlockConfig,
@@ -862,9 +890,11 @@ impl<D: BlockDevice> BlockStore<D> {
                 classed_tail.and_then(|(s, u)| (s == last_seg).then_some(u))
             } else if has_closing_mark(&scans[last_seg], seg_bytes) {
                 None
+            } else if let Some(u) = classed_tail.and_then(|(s, u)| (s == last_seg).then_some(u)) {
+                Some(u)
             } else {
-                let scanned_end = last_nonzero_end(&scans[last_seg]);
-                let end = last_seg_mark_end.map_or(scanned_end, |m| m.max(scanned_end));
+                let sealed_end = last_sealed_end(&scans[last_seg]);
+                let end = last_seg_mark_end.map_or(sealed_end, |m| m.max(sealed_end));
                 (end < geom.segment_units).then_some(end)
             };
             if slot.state == SlotState::Sealed {
@@ -999,10 +1029,21 @@ impl<D: BlockDevice> BlockStore<D> {
         })
     }
 
-    /// Runs a strictly read-only inspection of `device`, delegating to
+    /// Runs a strictly read-only inspection of `device` with default options
+    /// (skipping full `Free`-slot zero scans), delegating to
     /// [`dump_device_summary`].
     pub fn inspect(device: &D, secret: Option<LogSecret>) -> Result<DeviceInspection, StoreError> {
         dump_device_summary(device, secret)
+    }
+
+    /// Runs a strictly read-only inspection of `device` using explicit
+    /// [`InspectOptions`], delegating to [`dump_device_summary_with`].
+    pub fn inspect_with(
+        device: &D,
+        secret: Option<LogSecret>,
+        options: InspectOptions,
+    ) -> Result<DeviceInspection, StoreError> {
+        dump_device_summary_with(device, secret, options)
     }
 
     /// Appends one standalone format-2 batch (as encoded by
@@ -1073,11 +1114,25 @@ impl<D: BlockDevice> BlockStore<D> {
             .segment_bytes()
             .ok_or_else(|| StoreError::Invalid("segment byte length overflow".into()))?;
 
-        let (fresh, slot_index, seq, start_lba, mark_at, rotated) = if let Some(at) = stay_at {
+        // Phase 1: validate every arithmetic check and pre-allocate/encode
+        // every write buffer BEFORE issuing any device write. Any failure here
+        // leaves the device untouched and the store running.
+        struct PreparedRotation {
+            closing: Option<(u64, Vec<u8>)>,
+            new_start_lba: u64,
+            zeros: Vec<u8>,
+            chunk_units: usize,
+            next_table: SegmentTable,
+            tb_a: Vec<u8>,
+            tb_b: Vec<u8>,
+            rotated: bool,
+        }
+
+        let (fresh, slot_index, seq, start_lba, mark_at, rotation) = if let Some(at) = stay_at {
             let Some(seg) = self.segments.last() else {
                 return Err(StoreError::Invalid("missing active segment".into()));
             };
-            (false, seg.slot_index, seg.seq, seg.start_lba, at, false)
+            (false, seg.slot_index, seg.seq, seg.start_lba, at, None)
         } else {
             let Some(free_idx) = self.table.select_free_slot() else {
                 return Err(StoreError::Full("no free segment slots available".into()));
@@ -1086,13 +1141,17 @@ impl<D: BlockDevice> BlockStore<D> {
             let next_seq_after = new_seq
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Invalid("segment sequence space exhausted".into()))?;
+            let next_table_gen =
+                self.table.generation.checked_add(1).ok_or_else(|| {
+                    StoreError::Invalid("segment table generation overflow".into())
+                })?;
 
-            // If an active unsealed segment exists, write its closing mark first.
+            let mut closing: Option<(u64, Vec<u8>)> = None;
             let mut sealing_active: Option<(usize, u64, u64)> = None;
             if let (Some(prev_seg), Some(close_at)) = (self.segments.last(), self.tail)
                 && let Some(prev_last_b) = prev_seg.batches.last()
             {
-                let closing = make_mark(
+                let close_mark = make_mark(
                     geom.unit_bytes,
                     prev_seg.seq,
                     close_at,
@@ -1101,15 +1160,15 @@ impl<D: BlockDevice> BlockStore<D> {
                     prev_last_b.header.hash(),
                     Vec::new(),
                 )?;
-                let mut cbuf = Vec::new();
-                cbuf.try_reserve_exact(unit_usize)
-                    .map_err(|_| crate::util::out_of_memory(unit_usize))?;
-                closing.encode(self.layout, &mut cbuf);
                 let close_lba = prev_seg
                     .start_lba
                     .checked_add(u64::from(close_at))
                     .ok_or_else(|| StoreError::Invalid("closing mark LBA overflow".into()))?;
-                self.write_fua(close_lba, &cbuf)?;
+                let mut cbuf = Vec::new();
+                cbuf.try_reserve_exact(unit_usize)
+                    .map_err(|_| crate::util::out_of_memory(unit_usize))?;
+                close_mark.encode(self.layout, &mut cbuf);
+                closing = Some((close_lba, cbuf));
                 sealing_active = Some((
                     prev_seg.slot_index,
                     prev_last_b.header.last().0,
@@ -1117,11 +1176,17 @@ impl<D: BlockDevice> BlockStore<D> {
                 ));
             }
 
-            // Durably zero the entire target Free slot before exposing it in the table.
             let new_start_lba = self.table.slots[free_idx].start_lba;
-            self.zero_units(new_start_lba, geom.segment_units)?;
+            new_start_lba
+                .checked_add(u64::from(geom.segment_units))
+                .ok_or_else(|| StoreError::Invalid("zero-fill LBA overflow".into()))?;
+            let max_chunk_units = (ZERO_CHUNK_BYTES / unit_usize).max(1);
+            let chunk_units = max_chunk_units.min(geom.segment_units as usize);
+            let zero_bytes = chunk_units
+                .checked_mul(unit_usize)
+                .ok_or_else(|| StoreError::Invalid("zero chunk byte length overflow".into()))?;
+            let zeros = zeroed(zero_bytes)?;
 
-            // Commit the table sealing any prior active slot and activating `free_idx`.
             let mut next_table = self.table.clone();
             if let Some((prev_slot_idx, prev_end, prev_hash)) = sealing_active {
                 let prev_slot = &mut next_table.slots[prev_slot_idx];
@@ -1132,7 +1197,10 @@ impl<D: BlockDevice> BlockStore<D> {
             }
             next_table.slots[free_idx].mark_active(new_seq, header.first.0, header.parent)?;
             next_table.next_seq = next_seq_after;
-            self.commit_table(next_table)?;
+            next_table.generation = next_table_gen;
+            next_table.copy_index = 0;
+            let tb_a = next_table.encode(&geom, 0)?;
+            let tb_b = next_table.encode(&geom, 1)?;
 
             (
                 true,
@@ -1140,11 +1208,21 @@ impl<D: BlockDevice> BlockStore<D> {
                 new_seq,
                 new_start_lba,
                 1u32,
-                sealing_active.is_some(),
+                Some(PreparedRotation {
+                    closing,
+                    new_start_lba,
+                    zeros,
+                    chunk_units,
+                    next_table,
+                    tb_a,
+                    tb_b,
+                    rotated: sealing_active.is_some(),
+                }),
             )
         };
 
-        // Write 1: [segment header if fresh] + head mark + padded sealed replica frame.
+        // Pre-compute and encode Write 1 ([header?] + head mark + sealed frame)
+        // and Write 2 (covering mark) before issuing any device write.
         let frame_at = mark_at
             .checked_add(1)
             .ok_or_else(|| StoreError::Invalid("frame unit offset overflow".into()))?;
@@ -1159,6 +1237,16 @@ impl<D: BlockDevice> BlockStore<D> {
                 "append exceeds segment unit capacity".into(),
             ));
         }
+        let w1_rel = if fresh { 0u32 } else { mark_at };
+        let w1_lba = start_lba
+            .checked_add(u64::from(w1_rel))
+            .ok_or_else(|| StoreError::Invalid("frame write LBA overflow".into()))?;
+        let w2_lba = start_lba
+            .checked_add(u64::from(cover_at))
+            .ok_or_else(|| StoreError::Invalid("covering mark write LBA overflow".into()))?;
+        let frame_lba = start_lba
+            .checked_add(u64::from(frame_at))
+            .ok_or_else(|| StoreError::Invalid("frame LBA overflow".into()))?;
 
         let write1_units = (units as usize)
             .checked_add(if fresh { 2 } else { 1 })
@@ -1192,7 +1280,6 @@ impl<D: BlockDevice> BlockStore<D> {
         encode_replica_frame(&mut w1, self.layout, batch)
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
 
-        // Prepare Write 2 buffer before issuing Write 1 so OOM cannot leave a partial op.
         let cover_mark = make_mark(
             geom.unit_bytes,
             seq,
@@ -1210,16 +1297,26 @@ impl<D: BlockDevice> BlockStore<D> {
             .map_err(|_| crate::util::out_of_memory(unit_usize))?;
         cover_mark.encode(self.layout, &mut w2);
 
-        let w1_rel = if fresh { 0u32 } else { mark_at };
-        let w1_lba = start_lba
-            .checked_add(u64::from(w1_rel))
-            .ok_or_else(|| StoreError::Invalid("frame write LBA overflow".into()))?;
-        let w2_lba = start_lba
-            .checked_add(u64::from(cover_at))
-            .ok_or_else(|| StoreError::Invalid("covering mark write LBA overflow".into()))?;
-        let frame_lba = start_lba
-            .checked_add(u64::from(frame_at))
-            .ok_or_else(|| StoreError::Invalid("frame LBA overflow".into()))?;
+        // Phase 2: execute pre-encoded FUA writes only; every failure latches
+        // `self.stopped = true` inside `write_fua` with zero retries.
+        let mut rotated = false;
+        if let Some(rot) = rotation {
+            if let Some((close_lba, cbuf)) = rot.closing {
+                self.write_fua(close_lba, &cbuf)?;
+            }
+            let mut done = 0u32;
+            while done < geom.segment_units {
+                let take = ((geom.segment_units - done) as usize).min(rot.chunk_units);
+                let lba = rot.new_start_lba + u64::from(done);
+                self.write_fua(lba, &rot.zeros[..take * unit_usize])?;
+                self.stats.zeroed_units = self.stats.zeroed_units.saturating_add(take as u64);
+                done += take as u32;
+            }
+            self.write_fua(geom.table_a_lba, &rot.tb_a)?;
+            self.write_fua(geom.table_b_lba, &rot.tb_b)?;
+            self.table = rot.next_table;
+            rotated = rot.rotated;
+        }
 
         self.write_fua(w1_lba, &w1)?;
         self.write_fua(w2_lba, &w2)?;
@@ -1870,16 +1967,28 @@ impl<D: BlockDevice> BlockStore<D> {
     }
 }
 
-/// Inspects a block-store device strictly read-only, reporting both superblock
-/// copies, both segment table copies, every slot's state and frames, and any
-/// integrity or consistency findings.
+/// Inspects a block-store device strictly read-only with default options
+/// ([`InspectOptions::default`], skipping full `Free`-slot data reads),
+/// reporting both superblock copies, both segment table copies, every slot's
+/// state and frames, and any integrity or consistency findings matching
+/// [`BlockStore::open`].
 ///
-/// When `secret` is `None`, attempts to discover the log secret from the first
-/// decodable format-4 segment header on the device (or [`LogSecret::PUBLIC`] if
-/// its keyed tag matches `superblock.secret_tag`).
+/// When `secret` is `None`, attempts to discover the log secret from a live
+/// format-4 segment header whose keyed tag matches `superblock.secret_tag` (or
+/// [`LogSecret::PUBLIC`] if its keyed tag matches).
 pub fn dump_device_summary<D: BlockDevice + ?Sized>(
     device: &D,
     secret: Option<LogSecret>,
+) -> Result<DeviceInspection, StoreError> {
+    dump_device_summary_with(device, secret, InspectOptions::default())
+}
+
+/// Inspects a block-store device strictly read-only using explicit
+/// [`InspectOptions`].
+pub fn dump_device_summary_with<D: BlockDevice + ?Sized>(
+    device: &D,
+    secret: Option<LogSecret>,
+    options: InspectOptions,
 ) -> Result<DeviceInspection, StoreError> {
     let unit_bytes = device.unit_bytes();
     let total_units = device.total_units();
@@ -2076,24 +2185,29 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
         });
     };
 
-    // Determine layout/secret (explicit, discovered from a live segment header,
-    // or public if its tag matches).
+    // Determine layout/secret (explicit, discovered from a live segment header
+    // matching `superblock.secret_tag`, or public if its tag matches).
+    let live_indices = table.live_slot_indices();
     let mut unit_buf = zeroed(unit_usize)?;
     let mut secret_discovered = false;
     let resolved_layout = if let Some(s) = secret {
         Layout::new(unit_bytes, s)
     } else {
         let mut found = None;
-        for &slot_idx in &table.live_slot_indices() {
+        let mut first_unmatched = None;
+        for &slot_idx in &live_indices {
             let slot = table.slots[slot_idx];
             device.read_units(slot.start_lba, &mut unit_buf)?;
             if let Some((_, u, s)) = ReplicaSegment::inspect(&unit_buf)
                 && u == unit_bytes
                 && let Some(l) = Layout::new(u, s)
             {
-                secret_discovered = true;
-                found = Some(l);
-                break;
+                if compute_secret_tag(l, sb.format_id, sb.cluster_id) == sb.secret_tag {
+                    secret_discovered = true;
+                    found = Some(l);
+                    break;
+                }
+                first_unmatched.get_or_insert(l);
             }
         }
         if found.is_none()
@@ -2102,13 +2216,22 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
         {
             found = Some(pub_layout);
         }
+        if found.is_none()
+            && let Some(unmatched) = first_unmatched
+        {
+            secret_discovered = true;
+            found = Some(unmatched);
+        }
         found
     };
 
     let secret_tag_matches = resolved_layout.map(|l| {
         let ok = compute_secret_tag(l, sb.format_id, sb.cluster_id) == sb.secret_tag;
         if !ok {
-            findings.push("log secret does not match superblock secret tag".into());
+            push_unique_finding(
+                &mut findings,
+                "log secret does not match superblock secret tag".into(),
+            );
         }
         ok
     });
@@ -2117,19 +2240,25 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
         .segment_bytes()
         .ok_or_else(|| StoreError::Corrupt("segment byte length overflow".into()))?;
     let mut slots = Vec::with_capacity(table.slots.len());
+    let mut scanned_by_slot: BTreeMap<usize, Scanned> = BTreeMap::new();
     let mut total_frames = 0u64;
     let mut total_records = 0u64;
     let mut intact_frames = 0u64;
     let mut damaged_frames = 0u64;
 
-    for slot in &table.slots {
+    for (slot_idx, slot) in table.slots.iter().enumerate() {
         if slot.state == SlotState::Free {
-            let all_zero = range_is_zero(device, unit_bytes, slot.start_lba, slot.unit_count)?;
-            let header = if all_zero {
-                None
+            let (all_zero, header) = if options.check_free_slots {
+                let zero = range_is_zero(device, unit_bytes, slot.start_lba, slot.unit_count)?;
+                let hdr = if zero {
+                    None
+                } else {
+                    device.read_units(slot.start_lba, &mut unit_buf)?;
+                    ReplicaSegment::inspect(&unit_buf).map(|(h, _, _)| h)
+                };
+                (Some(zero), hdr)
             } else {
-                device.read_units(slot.start_lba, &mut unit_buf)?;
-                ReplicaSegment::inspect(&unit_buf).map(|(h, _, _)| h)
+                (None, None)
             };
             slots.push(SlotInspection {
                 slot: *slot,
@@ -2148,18 +2277,29 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
         device.read_units(slot.start_lba, &mut unit_buf)?;
         let Some(layout) = resolved_layout else {
             let all_zero = range_is_zero(device, unit_bytes, slot.start_lba, slot.valid_units)?;
-            if slot.last_lsn > 0 {
-                findings.push(format!(
-                    "slot {} (seq {}) cannot be frame-checked without log secret",
-                    slot.slot_index, slot.seq
-                ));
+            if slot.last_lsn > 0 || !all_zero {
+                push_unique_finding(
+                    &mut findings,
+                    format!(
+                        "slot {} (seq {}) cannot be frame-checked without log secret",
+                        slot.slot_index, slot.seq
+                    ),
+                );
+            } else {
+                push_unique_finding(
+                    &mut findings,
+                    format!(
+                        "slot {} (seq {}) is an empty live slot awaiting reclamation",
+                        slot.slot_index, slot.seq
+                    ),
+                );
             }
             slots.push(SlotInspection {
                 slot: *slot,
                 header: None,
                 header_foreign: false,
                 header_matches_slot: false,
-                all_zero,
+                all_zero: Some(all_zero),
                 marks: 0,
                 closed_by_mark: false,
                 other_units: 0,
@@ -2170,10 +2310,13 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
 
         let header_foreign = ReplicaSegment::foreign(&unit_buf, layout);
         if header_foreign {
-            findings.push(format!(
-                "slot {} (seq {}) holds a foreign segment header",
-                slot.slot_index, slot.seq
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "slot {} (seq {}) holds a foreign segment header",
+                    slot.slot_index, slot.seq
+                ),
+            );
         }
         let header = ReplicaSegment::decode(&unit_buf, layout);
         let header_matches_slot = match header {
@@ -2181,7 +2324,7 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
                 match validate_header_against_slot(hdr, slot, sb.cluster_id, seg_bytes) {
                     Ok(()) => true,
                     Err(StoreError::Corrupt(msg)) => {
-                        findings.push(msg);
+                        push_unique_finding(&mut findings, msg);
                         false
                     }
                     Err(e) => return Err(e),
@@ -2189,10 +2332,13 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
             }
             None => {
                 if !header_foreign && (slot.state == SlotState::Sealed || slot.last_lsn > 0) {
-                    findings.push(format!(
-                        "slot {} (seq {}) is missing a valid segment header",
-                        slot.slot_index, slot.seq
-                    ));
+                    push_unique_finding(
+                        &mut findings,
+                        format!(
+                            "slot {} (seq {}) is missing a valid segment header",
+                            slot.slot_index, slot.seq
+                        ),
+                    );
                 }
                 false
             }
@@ -2222,10 +2368,13 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
                         intact_frames = intact_frames.saturating_add(1);
                     } else {
                         damaged_frames = damaged_frames.saturating_add(1);
-                        findings.push(format!(
-                            "slot {} (seq {}) frame at unit {} (LSN {}) failed integrity check",
-                            slot.slot_index, slot.seq, item.at, fh.first.0
-                        ));
+                        push_unique_finding(
+                            &mut findings,
+                            format!(
+                                "slot {} (seq {}) frame at unit {} (LSN {}) failed integrity check",
+                                slot.slot_index, slot.seq, item.at, fh.first.0
+                            ),
+                        );
                     }
                     frames.push(FrameSummary {
                         unit_offset: item.at,
@@ -2244,28 +2393,40 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
             }
         }
         if other_units > 0 {
-            findings.push(format!(
-                "slot {} (seq {}) contains {other_units} unsealed non-zero unit(s)",
-                slot.slot_index, slot.seq
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "slot {} (seq {}) contains {other_units} unsealed non-zero unit(s)",
+                    slot.slot_index, slot.seq
+                ),
+            );
         }
         if slot.valid_units < slot.unit_count {
-            findings.push(format!(
-                "slot {} (seq {}) has shortened valid_units {} < {}",
-                slot.slot_index, slot.seq, slot.valid_units, slot.unit_count
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "slot {} (seq {}) has shortened valid_units {} < {}",
+                    slot.slot_index, slot.seq, slot.valid_units, slot.unit_count
+                ),
+            );
         }
         let max_lsn = frames.last().map_or(0, |f| f.last.0);
         if slot.last_lsn > max_lsn {
-            findings.push(format!(
-                "slot {} (seq {}) table last_lsn {} exceeds data last_lsn {max_lsn}",
-                slot.slot_index, slot.seq, slot.last_lsn
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "slot {} (seq {}) table last_lsn {} exceeds data last_lsn {max_lsn}",
+                    slot.slot_index, slot.seq, slot.last_lsn
+                ),
+            );
         } else if slot.state == SlotState::Sealed && slot.last_lsn != max_lsn {
-            findings.push(format!(
-                "sealed slot {} (seq {}) table last_lsn {} disagrees with data last_lsn {max_lsn}",
-                slot.slot_index, slot.seq, slot.last_lsn
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "sealed slot {} (seq {}) table last_lsn {} disagrees with data last_lsn {max_lsn}",
+                    slot.slot_index, slot.seq, slot.last_lsn
+                ),
+            );
         }
         if slot.last_lsn > 0 && slot.last_lsn <= max_lsn {
             let hash_ok = frames
@@ -2273,29 +2434,96 @@ pub fn dump_device_summary<D: BlockDevice + ?Sized>(
                 .find(|f| f.last.0 == slot.last_lsn)
                 .is_some_and(|f| f.hash == slot.last_chain_hash);
             if !hash_ok {
-                findings.push(format!(
-                    "slot {} (seq {}) table last_chain_hash disagrees with frame at LSN {}",
-                    slot.slot_index, slot.seq, slot.last_lsn
-                ));
+                push_unique_finding(
+                    &mut findings,
+                    format!(
+                        "slot {} (seq {}) table last_chain_hash disagrees with frame at LSN {}",
+                        slot.slot_index, slot.seq, slot.last_lsn
+                    ),
+                );
             }
         }
         if slot.state == SlotState::Sealed && !closed_by_mark {
-            findings.push(format!(
-                "sealed slot {} (seq {}) lacks a closing completion mark",
-                slot.slot_index, slot.seq
-            ));
+            push_unique_finding(
+                &mut findings,
+                format!(
+                    "sealed slot {} (seq {}) lacks a closing completion mark",
+                    slot.slot_index, slot.seq
+                ),
+            );
         }
+        let is_zero = scanned.is_zero();
+        scanned_by_slot.insert(slot_idx, scanned);
         slots.push(SlotInspection {
             slot: *slot,
             header,
             header_foreign,
             header_matches_slot,
-            all_zero: scanned.is_zero(),
+            all_zero: Some(is_zero),
             marks,
             closed_by_mark,
             other_units,
             frames,
         });
+    }
+
+    // Run full log classification, LSN/parent-hash continuity, slot base/last
+    // anchor, and floor-hash verification so `is_clean() == true` matches
+    // `BlockStore::open`.
+    if let Some(layout) = resolved_layout
+        && !live_indices.is_empty()
+    {
+        let mut ordered_scans = Vec::with_capacity(live_indices.len());
+        for &slot_idx in &live_indices {
+            if let Some(sc) = scanned_by_slot.remove(&slot_idx) {
+                ordered_scans.push(sc);
+            }
+        }
+        if ordered_scans.len() == live_indices.len() {
+            let anchor = Anchor {
+                base: table.base_lsn,
+                base_hash: Some(table.base_chain_hash),
+                commit: None,
+            };
+            match class_log_with(layout, geom.segment_units, &ordered_scans, &anchor) {
+                Err(unsound) => push_unique_finding(&mut findings, unsound.to_string()),
+                Ok(classed) => {
+                    if classed.open || !classed.shown || !classed.beyond.is_empty() {
+                        push_unique_finding(
+                            &mut findings,
+                            "replica log has an unclosed, stray, or damaged tail".into(),
+                        );
+                    }
+                    if !classed.steps.is_empty() {
+                        push_unique_finding(
+                            &mut findings,
+                            format!(
+                                "replica log tail requires {} recovery step(s)",
+                                classed.steps.len()
+                            ),
+                        );
+                    }
+                    match validate_recovered_batches(&classed.batches, &live_indices, table) {
+                        Ok(per_seg) => {
+                            for (seg_pos, seg_batches) in per_seg.iter().enumerate() {
+                                if seg_batches.is_empty() {
+                                    let s = &table.slots[live_indices[seg_pos]];
+                                    push_unique_finding(
+                                        &mut findings,
+                                        format!(
+                                            "slot {} (seq {}) is an empty live slot awaiting reclamation",
+                                            s.slot_index, s.seq
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Err(StoreError::Corrupt(msg)) => push_unique_finding(&mut findings, msg),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
     }
 
     Ok(DeviceInspection {
@@ -2737,13 +2965,19 @@ fn has_closing_mark(scan: &Scanned, seg_bytes: u64) -> bool {
         .any(|i| matches!(&i.kind, ItemKind::Mark(m) if m.end >= seg_bytes))
 }
 
-fn last_nonzero_end(scan: &Scanned) -> u32 {
+fn last_sealed_end(scan: &Scanned) -> u32 {
     scan.items
         .iter()
-        .filter(|i| i.kind != ItemKind::Zero)
+        .filter(|i| matches!(i.kind, ItemKind::Mark(_) | ItemKind::Frame { .. }))
         .map(|i| i.at.saturating_add(i.units))
         .max()
         .unwrap_or(1)
+}
+
+fn push_unique_finding(findings: &mut Vec<String>, msg: String) {
+    if !findings.contains(&msg) {
+        findings.push(msg);
+    }
 }
 
 fn result_to_status<T>(res: &Result<T, String>, gen_of: impl Fn(&T) -> u64) -> CopyStatus {

@@ -108,6 +108,11 @@ pub struct BlockConfig {
     pub partition: u32,
     /// Format identifier binding superblock copies and segment table copies
     /// from the same format operation.
+    ///
+    /// When reformatting a previously used device or namespace, callers must
+    /// supply a fresh, non-repeating `format_id` (or wipe the prior superblock
+    /// copies at LBAs 0 and 1 first) so stale metadata from an earlier format
+    /// cannot pass validation under the new store.
     pub format_id: u64,
     /// Last released position before the log begins (`Lsn(0)` for a new log
     /// whose first batch starts at `Lsn(1)`).
