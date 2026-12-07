@@ -33,6 +33,7 @@ zr-auth.workspace = true
 zr-blob.workspace = true
 zr-client.workspace = true
 zr-cluster.workspace = true
+zr-io = { workspace = true, features = ["rdma-stand-in"] }
 zr-jmap.workspace = true
 serde_json.workspace = true
 zr-seal = { workspace = true, features = ["testing"] }
