@@ -2109,7 +2109,8 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         if self.held >= rec.q {
-            self.begin_adoption(now, rec, raw, new_role, rec.q, rec.hash, true, None, out);
+            let (q, hash) = (rec.q, rec.hash);
+            self.begin_adoption(now, rec, raw, new_role, q, hash, true, None, out);
             return;
         }
         // If a faulty batch at or below `rec.q` holds `self.held` back, enter
@@ -8823,7 +8824,11 @@ mod tests {
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
-        r.take_run_headers(vec![h2, h4, h6]);
+        r.take_run_headers(vec![
+            MarkedHeader::plain(h2),
+            MarkedHeader::plain(h4),
+            MarkedHeader::plain(h6),
+        ]);
         assert!(!r.log.is_joined(2));
         assert!(r.log.is_joined(4));
         assert!(r.log.is_joined(6));
@@ -8907,10 +8912,15 @@ mod tests {
         };
         let mut out = Vec::new();
         let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
-        r.take_run_headers(vec![h2, h3, h4, h5]);
+        r.take_run_headers(vec![
+            MarkedHeader::plain(h2),
+            MarkedHeader::plain(h3),
+            MarkedHeader::plain(h4),
+            MarkedHeader::plain(h5),
+        ]);
         r.fetch.clear();
-        r.repairs.insert(3, (h3, f3));
-        r.repairs.insert(4, (h4, f4));
+        r.repairs.insert(3, (MarkedHeader::plain(h3), f3));
+        r.repairs.insert(4, (MarkedHeader::plain(h4), f4));
         out.clear();
         r.request_repairs(1, &mut out);
         assert!(r.fetch.contains_key(&2), "unjoined start is still asked");
