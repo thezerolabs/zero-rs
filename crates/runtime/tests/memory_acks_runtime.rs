@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,7 @@ impl Clock for StepWallClock {
 
 struct SyncGate {
     paused: Mutex<bool>,
+    cut: AtomicBool,
     cv: Condvar,
 }
 
@@ -79,6 +80,7 @@ impl SyncGate {
     fn new() -> Arc<SyncGate> {
         Arc::new(SyncGate {
             paused: Mutex::new(false),
+            cut: AtomicBool::new(false),
             cv: Condvar::new(),
         })
     }
@@ -92,10 +94,26 @@ impl SyncGate {
         self.cv.notify_all();
     }
 
+    fn cut(&self) {
+        self.cut.store(true, Ordering::Release);
+        self.resume();
+    }
+
+    fn check_cut(&self) -> io::Result<()> {
+        if self.cut.load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated power cut",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn wait(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut paused = lock(&self.paused);
-        while *paused {
+        while *paused && !self.cut.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -151,23 +169,29 @@ impl Dir for GateDir {
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.gate.check_cut()?;
         Ok(self.file(self.inner.create(name)?))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.remove(name)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.rename(from, to)
     }
 
     fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.link_into(name, subdir, to)
     }
 
     fn sync(&self) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.gate.wait();
+        self.gate.check_cut()?;
         self.inner.sync()
     }
 
@@ -214,20 +238,26 @@ impl File for GateFile {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.write_at(offset, data)
     }
 
     fn sync(&mut self) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.gate.wait();
+        self.gate.check_cut()?;
         self.inner.sync()
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.set_len(len)
     }
 
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.gate.wait();
+        self.gate.check_cut()?;
         self.inner.begin_write_sync(offset, buf)
     }
 
@@ -646,6 +676,24 @@ fn run_quorum_integration(quorum: MemoryQuorum, expected_q: u8, cluster_id: u64)
         Err(pending) => pending,
         Ok(outcome) => panic!("default query resolved before durable commit: {outcome:?}"),
     };
+    // A second opt-in query submitted behind the blocked durable query must still
+    // resolve immediately at the memory point (no head-of-line blocking).
+    match wait_call(
+        handle.query_with(
+            Origin::key("alice"),
+            Some(pos_mem.lsn),
+            Some(0),
+            Query::Balance,
+            Some(Promise::Replicated),
+        ),
+        "replicated query behind durable query",
+    ) {
+        Outcome::Answer {
+            answer: Answer(val),
+            ..
+        } => assert_eq!(val, bal_after),
+        other => panic!("expected Answer behind durable query, got {other:?}"),
+    }
     let wait_pending = match handle
         .wait_durable(0, 0, pos_mem.lsn)
         .wait_timeout(Duration::from_millis(30))
@@ -969,6 +1017,7 @@ fn standby_snapshot_past_incarnation_boundary_is_discarded_and_rebuilt_on_live_r
     let disks: Vec<SimDisk> = (0..3).map(|i| new_disk(500 + i)).collect();
 
     // Phase 1: start exposed group with snapshots enabled and commit 4 writes.
+    let cut_gate = SyncGate::new();
     let net1 = Net::new(3);
     let nodes1: Vec<Runtime<Ledger>> = (0..3u16)
         .map(|me| {
@@ -985,7 +1034,10 @@ fn standby_snapshot_past_incarnation_boundary_is_discarded_and_rebuilt_on_live_r
                     c.snapshot_every = 4;
                     c.shutdown_grace = Duration::from_millis(80);
                 })
-                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .storage(DirStorage::new(GateDir::over(
+                    disks[usize::from(me)].dir("node"),
+                    &cut_gate,
+                )))
                 .group(gcfg, net1.links(me))
                 .start()
                 .expect("start phase 1 replica")
@@ -1014,17 +1066,14 @@ fn standby_snapshot_past_incarnation_boundary_is_discarded_and_rebuilt_on_live_r
     );
     let commit_before_cut = nodes1[0].memory_stats(0).unwrap().commit;
 
-    // Simulate a whole-group power cut while exposed: prevent superblock syncs
-    // during shutdown so the clean-shutdown exposure clear never lands, then
-    // crash all three disks to drop unsynced writes.
-    for disk in &disks {
-        disk.fail_next_syncs_in("node/p0000/replica/meta", 16);
-    }
+    // Simulate a whole-group power cut while exposed: sever all disk mutations
+    // so clean-shutdown exposure clears cannot land on any disk, then shut
+    // down the processes and crash all three disks.
+    cut_gate.cut();
     for node in nodes1 {
         node.shutdown();
     }
     for (idx, disk) in disks.iter().enumerate() {
-        disk.fail_next_syncs_in("node/p0000/replica/meta", 0);
         disk.crash();
         let report = verify_superblock(&*disk.dir("node/p0000/replica/meta")).unwrap();
         let (_, _, state, _) = report.active.expect("active superblock after crash");

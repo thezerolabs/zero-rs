@@ -463,6 +463,17 @@ impl Feed {
         cell.has_pending || cell.pending_change.is_some() || cell.flying.is_some()
     }
 
+    /// The end position of the plain (non-membership-change) append currently
+    /// in flight on the replica, if any.
+    pub fn flying_lsn(&self) -> Option<Lsn> {
+        let cell = lock(&self.cell);
+        if cell.flying_change {
+            None
+        } else {
+            cell.flying.map(|(last, _)| last)
+        }
+    }
+
     /// Gives the replica the batch or standalone group-change record the engine
     /// asked to append, if there is one and the replica takes it now. `written`
     /// sees the batch first, with the position of its first record. Returns

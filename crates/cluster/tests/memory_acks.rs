@@ -2671,3 +2671,112 @@ fn truncation_and_view_declare_refuse_cutting_below_commit_mem() {
         "take_header must not issue Truncate below commit_mem"
     );
 }
+
+#[test]
+fn read_with_replicated_passes_at_memory_commit_without_blocking_behind_durable_read() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::All,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 1_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let base = net.prime_exposure();
+
+    net.hold_all_disks(true);
+    let lsn = net
+        .submit_with_promise(p, b"mem-only", Promise::Replicated)
+        .expect("submit replicated");
+    net.exchange_net();
+    assert_eq!(net.r(p).commit_mem(), lsn);
+    assert_eq!(net.r(p).commit(), base);
+
+    net.nodes.get_mut(&p).expect("p").read_ready.clear();
+
+    // Queue a Durable read first (must wait for durable commit), then a
+    // Replicated read behind it (must pass once commit_mem covers lsn and the
+    // heartbeat round / lease check succeeds, without head-of-line blocking).
+    let now = net.now;
+    let mut out = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .expect("p")
+        .replica
+        .read_with(now, 10, Promise::Durable, &mut out)
+        .expect("durable read");
+    net.nodes
+        .get_mut(&p)
+        .expect("p")
+        .replica
+        .read_with(now, 11, Promise::Replicated, &mut out)
+        .expect("replicated read");
+    net.ingest(p, out);
+    net.exchange_net();
+
+    assert_eq!(
+        net.nodes[&p].read_ready,
+        vec![(11, lsn)],
+        "replicated read must pass at commit_mem while durable read waits"
+    );
+
+    // Release disk syncs: durable commit reaches lsn and releases read 10.
+    net.hold_all_disks(false);
+    assert!(net.run_until(400, |g| g.r(p).commit() >= lsn));
+    assert_eq!(
+        net.nodes[&p].read_ready,
+        vec![(11, lsn), (10, lsn)],
+        "durable read must pass once durable commit covers lsn"
+    );
+}
+
+#[test]
+fn want_memory_promotes_in_flight_durable_batch_to_memory_commit() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::Majority,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 1_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let base = net.prime_exposure();
+
+    net.hold_all_disks(true);
+    let durable_lsn = net
+        .submit_with_promise(p, b"durable-first", Promise::Durable)
+        .expect("submit durable");
+    net.exchange_net();
+    assert_eq!(
+        net.r(p).commit_mem(),
+        base,
+        "durable batch alone sends want=0 and does not advance commit_mem"
+    );
+    assert_eq!(net.r(p).commit(), base);
+
+    // Promote the in-flight batch so a waiting Replicated batch can follow.
+    let mut out = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .expect("p")
+        .replica
+        .want_memory(durable_lsn, &mut out);
+    net.ingest(p, out);
+    net.exchange_net();
+
+    assert_eq!(
+        net.r(p).commit_mem(),
+        durable_lsn,
+        "want_memory must advance commit_mem without waiting for disks"
+    );
+    assert_eq!(net.r(p).commit(), base);
+
+    // Calling want_memory again for an already-wanted position is a no-op.
+    let mut again = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .expect("p")
+        .replica
+        .want_memory(durable_lsn, &mut again);
+    assert!(again.is_empty());
+}

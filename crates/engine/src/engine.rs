@@ -1648,6 +1648,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.settled
     }
 
+    /// Whether a waiting batch carries a [`Promise::Replicated`] command while
+    /// an earlier append is still in flight on the log.
+    pub fn wants_memory_settle(&self) -> bool {
+        self.stopped.is_none()
+            && !self.flying.is_empty()
+            && !self.building.is_empty()
+            && self.building_promise == Promise::Replicated
+    }
+
     /// The current incarnation of the partition's applied state
     /// ([`Core::incarnation`]).
     pub fn incarnation(&self) -> u32 {

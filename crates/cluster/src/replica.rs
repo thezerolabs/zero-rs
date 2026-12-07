@@ -1030,6 +1030,9 @@ struct ReadWait {
     /// under a lease names the round after the last one sent, which goes
     /// out only if the lease lapses first.
     round: u64,
+    /// Commit barrier this read waits for: durable (`commit`) or
+    /// replicated-memory (`commit_mem`).
+    promise: Promise,
 }
 
 /// How many of the times its heartbeat rounds were sent a primary keeps,
@@ -5325,6 +5328,83 @@ impl Replica {
         Ok(h.last())
     }
 
+    /// Requests replicated-memory acknowledgements through `upto` when an
+    /// already-submitted plain batch was sent with `want = 0` and a later
+    /// [`Promise::Replicated`] batch is now waiting behind it.
+    ///
+    /// Does nothing when this replica is not primary, when memory
+    /// acknowledgements are inactive, when a control or incarnation entry
+    /// blocks memory commitment, when the unsynced backlog bound is already
+    /// reached, or when `wanted_mem` already covers `upto`.
+    pub fn want_memory(&mut self, upto: Lsn, out: &mut Vec<Output>) {
+        if !self.is_primary() || !self.memory_acks_active() {
+            return;
+        }
+        if self.log.has_marked_after(self.commit.max(self.record.q))
+            || self.adopting.is_some()
+            || self.leadership_transfer.is_some()
+            || self.log.first_incarnation_after(self.commit).is_some()
+        {
+            return;
+        }
+        let target = self.control_cap(upto.0.min(self.log.head()));
+        if target <= self.commit_mem || target <= self.wanted_mem {
+            return;
+        }
+        if let MemoryAcks::On {
+            max_unsynced_bytes,
+            max_unsynced_age,
+            ..
+        } = self.cfg.memory_acks
+            && self.commit_mem > self.commit
+            && self.memory_backlog_exceeded(0, max_unsynced_bytes, max_unsynced_age)
+        {
+            return;
+        }
+        let Some(q) = self.active_memory_quorum() else {
+            return;
+        };
+        let Some(i) = self.log.index_holding(target) else {
+            return;
+        };
+        let e = self.log.get(i);
+        if e.mark.is_control() {
+            return;
+        }
+        let first = e.first;
+        let last = e.last;
+        let Some(hash) = e.hash else {
+            return;
+        };
+        let Some(frame) = self
+            .cache
+            .get(&first)
+            .and_then(|(ch, frame)| (*ch == hash).then(|| frame.clone()))
+        else {
+            return;
+        };
+        self.wanted_mem = self.wanted_mem.max(last);
+        self.wanted_q = if self.wanted_q == 0 {
+            q
+        } else {
+            self.wanted_q.min(q)
+        };
+        self.ensure_exposed(q, out);
+        if self.mem_ready() && !self.exposed_for(q) {
+            self.note_not_exposed(last);
+        }
+        let commit = self.commit;
+        let commit_mem = self.wire_commit_mem();
+        let body = Body::Prepare {
+            commit,
+            commit_mem,
+            want: q,
+            frame,
+        };
+        self.send_all_with_learner(body, out);
+        self.try_commit(self.last_now, out);
+    }
+
     /// Initiates a graceful leadership transfer to `target` without new peer
     /// wire tags: stops accepting new writes (`Overloaded`), probes and drains
     /// committed batches until `target` durably acknowledges up to the log
@@ -5975,6 +6055,24 @@ impl Replica {
     /// answered by [`Output::ReadReady`] once it is safe (D318), or
     /// refused by [`Output::ReadFailed`] if the replica leaves the view.
     pub fn read(&mut self, now: Nanos, id: u64, out: &mut Vec<Output>) -> Result<(), Refusal> {
+        self.read_with(now, id, Promise::Durable, out)
+    }
+
+    /// Takes read `id` at the commit barrier `promise` names, if this replica
+    /// is the primary.
+    ///
+    /// Under [`Promise::Durable`] the read waits for the durable commit point;
+    /// under [`Promise::Replicated`] it waits for the replicated-memory commit
+    /// point (which equals the durable commit point while memory
+    /// acknowledgements are not active). Both forms enforce the primary lease
+    /// or heartbeat-round barrier (D318, D381).
+    pub fn read_with(
+        &mut self,
+        now: Nanos,
+        id: u64,
+        promise: Promise,
+        out: &mut Vec<Output>,
+    ) -> Result<(), Refusal> {
         self.last_now = self.last_now.max(now);
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(Refusal::overloaded(1));
@@ -6004,6 +6102,7 @@ impl Replica {
             id,
             lsn: self.log.head(),
             round,
+            promise,
         });
         self.check_reads(now, out);
         Ok(())
@@ -8586,10 +8685,11 @@ impl Replica {
         e.hash.map(|_| e.last)
     }
 
-    /// Answers the reads whose barrier has passed, in the order they came:
-    /// the commit point covers the head as it was when the read came, and
-    /// either f backups' leases last at `now` or f backups have answered
-    /// the read's round (D318, D381).
+    /// Answers the reads whose barrier has passed, keeping FIFO order within
+    /// each promise level: the read's commit point (`commit` for
+    /// [`Promise::Durable`], `commit_mem` for [`Promise::Replicated`]) covers
+    /// the head as it was when the read came, and either f backups' leases
+    /// last at `now` or f backups have answered the read's round (D318, D381).
     fn check_reads(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let me = self.me_pos;
         let need = self.members.quorum() - 1;
@@ -8599,9 +8699,33 @@ impl Replica {
             // out now, after they came. Rounds only grow along the queue.
             self.heartbeat(now, out);
         }
-        while let Some(&r) = self.reads.front() {
-            if self.commit < r.lsn {
-                break;
+        let mut i = 0;
+        let mut blocked_durable = false;
+        let mut blocked_replicated = false;
+        while i < self.reads.len() {
+            let r = self.reads[i];
+            let promise_blocked = match r.promise {
+                Promise::Durable => blocked_durable,
+                Promise::Replicated => blocked_replicated,
+            };
+            if promise_blocked {
+                i += 1;
+                continue;
+            }
+            let target = match r.promise {
+                Promise::Durable => self.commit,
+                Promise::Replicated => self.commit_mem,
+            };
+            if target < r.lsn {
+                match r.promise {
+                    Promise::Durable => blocked_durable = true,
+                    Promise::Replicated => blocked_replicated = true,
+                }
+                if blocked_durable && blocked_replicated {
+                    break;
+                }
+                i += 1;
+                continue;
             }
             if leased {
                 self.counters.leased_reads += 1;
@@ -8610,6 +8734,8 @@ impl Replica {
                     .filter(|&j| Some(j) != me && self.rounds[j] >= r.round)
                     .count();
                 if answered < need {
+                    // Rounds grow monotonically along `self.reads`, so no later
+                    // read can pass the round check either.
                     break;
                 }
             }
@@ -8617,7 +8743,7 @@ impl Replica {
                 id: r.id,
                 lsn: Lsn(r.lsn),
             });
-            self.reads.pop_front();
+            self.reads.remove(i);
         }
     }
 

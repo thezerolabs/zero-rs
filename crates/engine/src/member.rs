@@ -287,6 +287,20 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             let before = out.len();
             seat.feed.submit(replica, out, written);
             appended = out.len() > before;
+            if seat.engine.wants_memory_settle()
+                && let Some(upto) = seat.feed.flying_lsn()
+            {
+                let before_mem = replica.commit_mem();
+                replica.want_memory(upto, out);
+                if replica.commit_mem() > before_mem
+                    && seat.feed.settle_at(replica, replica.commit_mem())
+                {
+                    seat.engine.tick();
+                    let before2 = out.len();
+                    seat.feed.submit(replica, out, written);
+                    appended |= out.len() > before2;
+                }
+            }
         }
         if appended {
             self.reads(out);
@@ -632,7 +646,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
         let id = self.next_read;
         self.next_read += 1;
-        match replica.read(now, id, out) {
+        match replica.read_with(now, id, promise, out) {
             Ok(()) => {
                 self.taken += 1;
                 self.queries.insert(
