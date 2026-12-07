@@ -19,8 +19,8 @@ mod state;
 mod store;
 
 pub use app::{
-    App, ApplyCtx, DecideCtx, Hooks, Publish, PublishBuf, PublishIter, PublishWriter, QueryCtx,
-    Timer, TimerChange, TimerOps, TimerPlan,
+    App, ApplyCtx, CodecCtx, DecideCtx, DecodeOutcome, Hooks, Publish, PublishBuf, PublishIter,
+    PublishWriter, QueryCtx, SnapshotCtx, Timer, TimerChange, TimerOps, TimerPlan,
 };
 pub use error::{CodecError, LogError, Refusal, RefusalCode, RefusalRow, SinkError, StoreError};
 #[allow(deprecated)]

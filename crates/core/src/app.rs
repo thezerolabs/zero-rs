@@ -7,7 +7,7 @@ use std::iter::FusedIterator;
 use crate::error::CodecError;
 #[cfg(doc)]
 use crate::ids::PartitionRule;
-use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::ids::{Lsn, PartitionId, Position, Timestamp};
 use crate::state::{ReadSet, StateRead, StateWrite, TableSpec, no_tables, no_tables_mut};
 
 #[cfg(doc)]
@@ -430,6 +430,221 @@ impl fmt::Debug for QueryCtx<'_> {
             .field("principal", &self.principal)
             .field("tenant", &self.tenant)
             .finish_non_exhaustive()
+    }
+}
+
+/// Record placement and log position context for fact and reply codecs and
+/// sealing wrappers.
+///
+/// Built outside this crate with [`CodecCtx::new`], so that a field added
+/// later is not a breaking change.
+///
+/// ```
+/// use zero_rs_core::{CodecCtx, Lsn, Position};
+///
+/// let pos = Position { partition: 2, lsn: Lsn(41) };
+/// let ctx = CodecCtx::new(2, b"acme/order/1", pos);
+/// assert_eq!(ctx.partition(), 2);
+/// assert_eq!(ctx.key(), b"acme/order/1");
+/// assert_eq!(ctx.position(), pos);
+/// assert_eq!(ctx.lsn(), Lsn(41));
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_core::{CodecCtx, Lsn, Position};
+///
+/// let _ = CodecCtx {
+///     partition: 0,
+///     key: b"k",
+///     position: Position { partition: 0, lsn: Lsn(1) },
+/// };
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CodecCtx<'a> {
+    /// The partition holding the record.
+    pub partition: PartitionId,
+    /// The routing key of the record.
+    pub key: &'a [u8],
+    /// The record's position in the log.
+    pub position: Position,
+}
+
+impl<'a> CodecCtx<'a> {
+    /// Creates a codec context for a record on `partition` under routing key
+    /// `key` at log `position`.
+    #[inline]
+    pub const fn new(partition: PartitionId, key: &'a [u8], position: Position) -> CodecCtx<'a> {
+        CodecCtx {
+            partition,
+            key,
+            position,
+        }
+    }
+
+    /// The partition holding the record.
+    #[inline]
+    pub const fn partition(&self) -> PartitionId {
+        self.partition
+    }
+
+    /// The routing key of the record.
+    #[inline]
+    pub const fn key(&self) -> &'a [u8] {
+        self.key
+    }
+
+    /// The record's position in the log.
+    #[inline]
+    pub const fn position(&self) -> Position {
+        self.position
+    }
+
+    /// The record's log sequence number (`self.position.lsn`).
+    #[inline]
+    pub const fn lsn(&self) -> Lsn {
+        self.position.lsn
+    }
+}
+
+/// Partition and log position context for snapshot codecs and sealing wrappers.
+///
+/// Built outside this crate with [`SnapshotCtx::new`], so that a field added
+/// later is not a breaking change.
+///
+/// ```
+/// use zero_rs_core::{Lsn, Position, SnapshotCtx};
+///
+/// let pos = Position { partition: 3, lsn: Lsn(500) };
+/// let ctx = SnapshotCtx::new(3, pos);
+/// assert_eq!(ctx.partition(), 3);
+/// assert_eq!(ctx.position(), pos);
+/// assert_eq!(ctx.lsn(), Lsn(500));
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_core::{Lsn, Position, SnapshotCtx};
+///
+/// let _ = SnapshotCtx {
+///     partition: 0,
+///     position: Position { partition: 0, lsn: Lsn(1) },
+/// };
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SnapshotCtx {
+    /// The partition that owns the snapshot.
+    pub partition: PartitionId,
+    /// The newest log position included in the snapshot.
+    pub position: Position,
+}
+
+impl SnapshotCtx {
+    /// Creates a snapshot context for `partition` covering through `position`.
+    #[inline]
+    pub const fn new(partition: PartitionId, position: Position) -> SnapshotCtx {
+        SnapshotCtx {
+            partition,
+            position,
+        }
+    }
+
+    /// The partition that owns the snapshot.
+    #[inline]
+    pub const fn partition(&self) -> PartitionId {
+        self.partition
+    }
+
+    /// The newest log position included in the snapshot.
+    #[inline]
+    pub const fn position(&self) -> Position {
+        self.position
+    }
+
+    /// The snapshot's log sequence number (`self.position.lsn`).
+    #[inline]
+    pub const fn lsn(&self) -> Lsn {
+        self.position.lsn
+    }
+}
+
+/// Outcome of decoding a stored fact or reply that may have been
+/// cryptographically erased by a later committed erasure record.
+///
+/// Marked `#[non_exhaustive]` so additional outcomes can be introduced without
+/// breaking downstream `match` expressions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodeOutcome<T> {
+    /// The stored item opened and decoded normally.
+    Value(T),
+    /// The stored item's encryption key was tombstoned by an erasure record
+    /// committed at `by` (strictly after the item's own position on the same
+    /// partition).
+    Erased {
+        /// Position of the committed erasure record.
+        by: Position,
+    },
+}
+
+impl<T> DecodeOutcome<T> {
+    /// Returns `true` when this outcome holds a decoded value.
+    #[inline]
+    pub const fn is_value(&self) -> bool {
+        matches!(self, DecodeOutcome::Value(_))
+    }
+
+    /// Returns `true` when this outcome indicates cryptographic erasure.
+    #[inline]
+    pub const fn is_erased(&self) -> bool {
+        matches!(self, DecodeOutcome::Erased { .. })
+    }
+
+    /// Returns the erasure record's position if erased, or `None` for a value.
+    #[inline]
+    pub const fn erased_by(&self) -> Option<Position> {
+        match self {
+            DecodeOutcome::Value(_) => None,
+            DecodeOutcome::Erased { by } => Some(*by),
+        }
+    }
+
+    /// Extracts the decoded value, discarding any erasure marker.
+    #[inline]
+    pub fn into_value(self) -> Option<T> {
+        match self {
+            DecodeOutcome::Value(value) => Some(value),
+            DecodeOutcome::Erased { .. } => None,
+        }
+    }
+
+    /// Borrows the inner value, preserving any erasure position.
+    #[inline]
+    pub const fn as_ref(&self) -> DecodeOutcome<&T> {
+        match self {
+            DecodeOutcome::Value(value) => DecodeOutcome::Value(value),
+            DecodeOutcome::Erased { by } => DecodeOutcome::Erased { by: *by },
+        }
+    }
+
+    /// Maps the contained value through `f`, passing [`DecodeOutcome::Erased`]
+    /// through unchanged.
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> DecodeOutcome<U> {
+        match self {
+            DecodeOutcome::Value(value) => DecodeOutcome::Value(f(value)),
+            DecodeOutcome::Erased { by } => DecodeOutcome::Erased { by },
+        }
+    }
+
+    /// Maps the contained value through a fallible decoder `f`, passing
+    /// [`DecodeOutcome::Erased`] through as `Ok(DecodeOutcome::Erased { by })`.
+    #[inline]
+    pub fn try_map<U, E>(self, f: impl FnOnce(T) -> Result<U, E>) -> Result<DecodeOutcome<U>, E> {
+        match self {
+            DecodeOutcome::Value(value) => Ok(DecodeOutcome::Value(f(value)?)),
+            DecodeOutcome::Erased { by } => Ok(DecodeOutcome::Erased { by }),
+        }
     }
 }
 
@@ -1004,7 +1219,57 @@ mod tests {
     use std::fmt::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{Publish, PublishBuf};
+    use super::{CodecCtx, DecodeOutcome, Lsn, Position, Publish, PublishBuf, SnapshotCtx};
+
+    #[test]
+    fn codec_and_snapshot_contexts_and_decode_outcome_helpers() {
+        let pos = Position {
+            partition: 4,
+            lsn: Lsn(99),
+        };
+        let cctx = CodecCtx::new(4, b"tenant/scope/k", pos);
+        assert_eq!(cctx.partition(), 4);
+        assert_eq!(cctx.key(), b"tenant/scope/k");
+        assert_eq!(cctx.position(), pos);
+        assert_eq!(cctx.lsn(), Lsn(99));
+
+        let sctx = SnapshotCtx::new(4, pos);
+        assert_eq!(sctx.partition(), 4);
+        assert_eq!(sctx.position(), pos);
+        assert_eq!(sctx.lsn(), Lsn(99));
+
+        let val: DecodeOutcome<u32> = DecodeOutcome::Value(7);
+        assert!(val.is_value());
+        assert!(!val.is_erased());
+        assert_eq!(val.erased_by(), None);
+        assert_eq!(val.as_ref(), DecodeOutcome::Value(&7));
+        assert_eq!(val.map(|v| v * 3), DecodeOutcome::Value(21));
+        assert_eq!(
+            val.try_map(|v| Ok::<_, &str>(v + 1)),
+            Ok(DecodeOutcome::Value(8))
+        );
+        assert_eq!(val.try_map(|_| Err::<u32, _>("bad")), Err("bad"));
+        assert_eq!(val.into_value(), Some(7));
+
+        let erased_at = Position {
+            partition: 4,
+            lsn: Lsn(120),
+        };
+        let erased: DecodeOutcome<u32> = DecodeOutcome::Erased { by: erased_at };
+        assert!(!erased.is_value());
+        assert!(erased.is_erased());
+        assert_eq!(erased.erased_by(), Some(erased_at));
+        assert_eq!(erased.as_ref(), DecodeOutcome::Erased { by: erased_at });
+        assert_eq!(
+            erased.map(|v| v * 3),
+            DecodeOutcome::Erased { by: erased_at }
+        );
+        assert_eq!(
+            erased.try_map(|_| Err::<u32, _>("never called")),
+            Ok(DecodeOutcome::Erased { by: erased_at })
+        );
+        assert_eq!(erased.into_value(), None);
+    }
 
     #[test]
     fn publish_push_and_write_preserve_order_and_reuse_capacity() {
