@@ -43,9 +43,9 @@ use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_cluster::{
     AddressUse, BlobCounters, BlobMessage, Body, Boot, ChangeAccepted, ChangeError, ChangeKind,
-    Config, Counters, DiskDone, DiskOp, EncodeError, GroupArea, GroupRecord, JoinDecision,
-    JoinError, Member, MemberAddress, MemberChange, MemberRole, Members, MembersInfo, Message,
-    NO_NODE, Output, Replica, Role, Versions, check_join, draw_stint, retired_notice,
+    Config, Counters, DecodeError, DiskDone, DiskOp, EncodeError, GroupArea, GroupRecord,
+    JoinDecision, JoinError, Member, MemberAddress, MemberChange, MemberRole, Members, MembersInfo,
+    Message, NO_NODE, Output, Replica, Role, Versions, check_join, draw_stint, retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
@@ -164,6 +164,14 @@ pub struct ClusterConfig {
     /// Optional explicit node numbers for the initial formation members (must
     /// match [`Self::replicas`] when set; defaults to `0..replicas`).
     pub formation_nodes: Option<Vec<u16>>,
+    /// Mixed-version mode for groups running more than one release at once.
+    ///
+    /// When `false` (the default), any peer-protocol frame that fails to
+    /// decode breaks [`ClusterRule::Anomaly`]. When `true`, a frame refused
+    /// with [`DecodeError::UnknownTag`] is dropped and counted in
+    /// [`ClusterReport::unknown_tags`] instead of recording an anomaly; all
+    /// other decode errors still break [`ClusterRule::Anomaly`].
+    pub mixed_versions: bool,
 }
 
 fn as_is(_: &mut Config) {}
@@ -206,6 +214,7 @@ impl ClusterConfig {
             addressed: false,
             spares: Vec::new(),
             formation_nodes: None,
+            mixed_versions: false,
         }
     }
 
@@ -637,6 +646,10 @@ pub struct ClusterReport {
     /// Messages withheld because the version their link speaks has no wire
     /// form for them, such as a `DoViewChange` that is not whole at version 1.
     pub withheld: u64,
+    /// Peer-protocol frames dropped because their message tag is unknown to
+    /// the receiving replica's version while [`ClusterConfig::mixed_versions`]
+    /// is enabled.
+    pub unknown_tags: u64,
     /// Messages sent, by the version of the peer protocol they were written
     /// at.
     pub sent_at: BTreeMap<u16, u64>,
@@ -1658,6 +1671,15 @@ impl ClusterWorld {
         }
         let message = match Message::decode_at(version, bytes) {
             Ok(m) => m,
+            Err(DecodeError::UnknownTag(tag)) if self.cfg.mixed_versions => {
+                self.report.unknown_tags += 1;
+                self.note(|| {
+                    format!(
+                        "replica {i} ignored unknown tag {tag:#04x} from {from} at version {version}"
+                    )
+                });
+                return;
+            }
             Err(e) => {
                 self.history.broke(
                     ClusterRule::Anomaly,
@@ -2760,6 +2782,21 @@ impl ClusterWorld {
             )
         });
         self.deliver_from_id(self.now, message.from, to, version, Bytes::from(bytes));
+    }
+
+    /// Hands replica `to` a raw peer-protocol frame `bytes` as if `from` had
+    /// sent it at `version` (defaulting to the highest version `to` speaks
+    /// when `version` is `None`), bypassing link encoding. Used to exercise
+    /// unknown-tag and malformed-frame handling directly.
+    pub fn hand_raw(&mut self, to: usize, from: u16, version: Option<u16>, bytes: Bytes) {
+        let version = version.unwrap_or_else(|| self.nodes[to].versions.highest());
+        self.note(|| {
+            format!(
+                "replica {to}: handed {} raw bytes as from {from} at version {version}",
+                bytes.len()
+            )
+        });
+        self.deliver_from_id(self.now, from, to, version, bytes);
     }
 
     /// Damages chunks of snapshots on their way to a peer with chance
