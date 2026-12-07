@@ -119,6 +119,31 @@ fn every_tag() -> Vec<Body> {
             }
             .to_bytes(),
         },
+        Body::ArchiveSegRequest {
+            first_lsn: 1,
+            incarnation: 7,
+            offset: 0,
+            max_bytes: 65_536,
+            digest: [0x11; 32],
+        },
+        Body::ArchiveSegReply {
+            first_lsn: 1,
+            incarnation: 7,
+            total_len: 128,
+            offset: 0,
+            digest: [0x11; 32],
+            found: true,
+            chunk: Bytes::from_static(b"archive-segment-chunk"),
+        },
+        Body::ArchiveSegReply {
+            first_lsn: 1,
+            incarnation: 7,
+            total_len: 0,
+            offset: 0,
+            digest: [0u8; 32],
+            found: false,
+            chunk: Bytes::new(),
+        },
     ]
 }
 

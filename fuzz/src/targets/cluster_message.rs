@@ -74,7 +74,7 @@ fn carried(message: &Message) -> Vec<&Bytes> {
         | Body::Repair {
             frame: Some(frame), ..
         } => vec![frame],
-        Body::InstallSnap { chunk, .. } => vec![chunk],
+        Body::InstallSnap { chunk, .. } | Body::ArchiveSegReply { chunk, .. } => vec![chunk],
         Body::Epoch { record } => vec![record],
         _ => Vec::new(),
     }
@@ -208,7 +208,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     zero_count[first_header + 8..first_header + 12].fill(0);
     seeds.push(zero_count);
     let mut unknown = seeds[3].clone();
-    unknown[0] = 18;
+    unknown[0] = 20;
     seeds.push(unknown);
     let mut flag = seeds[16].clone();
     *flag
@@ -296,6 +296,31 @@ pub fn seeds() -> Vec<Vec<u8>> {
             }
             .to_bytes(),
         },
+        Body::ArchiveSegRequest {
+            first_lsn: 1,
+            incarnation: 7,
+            offset: 64,
+            max_bytes: 65_536,
+            digest: [0x22; 32],
+        },
+        Body::ArchiveSegReply {
+            first_lsn: 1,
+            incarnation: 7,
+            total_len: 128,
+            offset: 64,
+            digest: [0x22; 32],
+            found: true,
+            chunk: Bytes::from_static(b"archive-segment-chunk"),
+        },
+        Body::ArchiveSegReply {
+            first_lsn: 1,
+            incarnation: 7,
+            total_len: 0,
+            offset: 0,
+            digest: [0u8; 32],
+            found: false,
+            chunk: Bytes::new(),
+        },
     ];
     for body in v2_populated {
         let message = Message::new(0x5eed, 3, 1, 2, body);
@@ -305,7 +330,8 @@ pub fn seeds() -> Vec<Vec<u8>> {
             .expect("populated seed encodes at version 2");
         seeds.push(bytes);
     }
-    // Damaged version 2 messages with reserved flag bits set.
+    // Damaged version 2 messages with reserved flag bits set or archive reply
+    // chunk extending past total_len.
     let mut bad_store_flags = seeds[1].clone();
     *bad_store_flags
         .last_mut()
@@ -314,6 +340,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let mut bad_dvc_flags = seeds[4].clone();
     bad_dvc_flags[68] = 1 << 3;
     seeds.push(bad_dvc_flags);
+    let mut bad_archive_reply = seeds[36].clone();
+    bad_archive_reply[51..59].copy_from_slice(&70u64.to_le_bytes());
+    seeds.push(bad_archive_reply);
     seeds
 }
 
@@ -335,7 +364,7 @@ mod tests {
             refused(17),
             zr_cluster::DecodeError::Malformed("a header names no positions")
         );
-        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(18));
+        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(20));
         assert_eq!(
             refused(19),
             zr_cluster::DecodeError::Malformed("a flag is neither 0 nor 1")
@@ -349,12 +378,18 @@ mod tests {
             zr_cluster::DecodeError::Malformed("message cut short")
         );
         assert_eq!(
-            refused(35),
+            refused(38),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
         assert_eq!(
-            refused(36),
+            refused(39),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
+        );
+        assert_eq!(
+            refused(40),
+            zr_cluster::DecodeError::Malformed(
+                "an ArchiveSegReply chunk past the end of its segment"
+            )
         );
     }
 }

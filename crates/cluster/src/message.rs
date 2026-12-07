@@ -255,6 +255,8 @@ impl StorePosition {
 ///         Body::PreVote { .. } => 15,
 ///         Body::PreVoteAnswer { .. } => 16,
 ///         Body::Epoch { .. } => 17,
+///         Body::ArchiveSegRequest { .. } => 18,
+///         Body::ArchiveSegReply { .. } => 19,
 ///     }
 /// }
 /// ```
@@ -491,9 +493,48 @@ pub enum Body {
         /// Canonical little-endian encoded epoch record.
         record: Bytes,
     },
+    /// Requests a byte range of a closed archive segment from a peer (tag 18,
+    /// version 2 and later; carried in the links' control class).
+    ArchiveSegRequest {
+        /// Target record LSN of the requested closed segment (must be non-zero;
+        /// matches the segment starting at or containing this LSN).
+        first_lsn: u64,
+        /// Group life (incarnation) identifier of the archive.
+        incarnation: u64,
+        /// Byte offset within the closed segment file to read from.
+        offset: u64,
+        /// Maximum chunk bytes requested in the reply (must be non-zero).
+        max_bytes: u32,
+        /// Expected SHA-256 digest of the segment, or all zeroes when unknown.
+        digest: [u8; 32],
+    },
+    /// Replies to [`Body::ArchiveSegRequest`] with a verified slice of a closed
+    /// archive segment or an absence notice (tag 19, version 2 and later;
+    /// carried in the links' bulk class).
+    ArchiveSegReply {
+        /// First record LSN of the matched closed segment (must be non-zero).
+        first_lsn: u64,
+        /// Group life (incarnation) identifier of the archive.
+        incarnation: u64,
+        /// Total byte length of the segment when `found` is `true`, or `0`
+        /// when absent.
+        total_len: u64,
+        /// Byte offset of `chunk` within the segment (`0` when absent).
+        offset: u64,
+        /// SHA-256 digest of the segment (`[0u8; 32]` when absent).
+        digest: [u8; 32],
+        /// Whether this peer holds a verified local copy of the segment.
+        found: bool,
+        /// Segment chunk bytes (zero-copy slice on decode; empty when absent).
+        chunk: Bytes,
+    },
 }
 
 impl Body {
+    /// Wire tag byte of [`Body::ArchiveSegRequest`] (control traffic class).
+    pub const ARCHIVE_SEG_REQUEST_TAG: u8 = ARCHIVE_SEG_REQUEST;
+    /// Wire tag byte of [`Body::ArchiveSegReply`] (bulk traffic class).
+    pub const ARCHIVE_SEG_REPLY_TAG: u8 = ARCHIVE_SEG_REPLY;
     /// [`Body::DoViewChange`] flag bit 0: the sender restarted while exposed
     /// and may have lost replicated memory.
     pub const DVC_FLAG_LOST: u8 = 1 << 0;
@@ -758,6 +799,8 @@ const SNAP_REQUEST: u8 = 14;
 const PRE_VOTE: u8 = 15;
 const PRE_VOTE_ANSWER: u8 = 16;
 const EPOCH: u8 = 17;
+const ARCHIVE_SEG_REQUEST: u8 = 18;
+const ARCHIVE_SEG_REPLY: u8 = 19;
 
 /// The size of one header in a version-1 Headers message.
 const HEADER_BYTES_V1: usize = 36;
@@ -947,6 +990,12 @@ impl Message {
                 Body::Epoch { .. } => {
                     return no_form("an Epoch notice");
                 }
+                Body::ArchiveSegRequest { .. } => {
+                    return no_form("an ArchiveSegRequest");
+                }
+                Body::ArchiveSegReply { .. } => {
+                    return no_form("an ArchiveSegReply");
+                }
                 _ => {}
             }
         } else {
@@ -960,6 +1009,58 @@ impl Message {
                 Body::Epoch { record } => {
                     if let Err(what) = GroupRecord::check_wire(record) {
                         return no_form(what);
+                    }
+                }
+                Body::ArchiveSegRequest {
+                    first_lsn,
+                    max_bytes,
+                    ..
+                } => {
+                    if *first_lsn == 0 {
+                        return no_form("an ArchiveSegRequest with zero first_lsn");
+                    }
+                    if *max_bytes == 0 {
+                        return no_form("an ArchiveSegRequest with zero max_bytes");
+                    }
+                }
+                Body::ArchiveSegReply {
+                    first_lsn,
+                    total_len,
+                    offset,
+                    digest,
+                    found,
+                    chunk,
+                    ..
+                } => {
+                    if *first_lsn == 0 {
+                        return no_form("an ArchiveSegReply with zero first_lsn");
+                    }
+                    if !*found {
+                        if *total_len != 0
+                            || *offset != 0
+                            || *digest != [0u8; 32]
+                            || !chunk.is_empty()
+                        {
+                            return no_form(
+                                "an ArchiveSegReply marked absent carries segment data",
+                            );
+                        }
+                    } else {
+                        if *total_len == 0 {
+                            return no_form("an ArchiveSegReply with zero total_len");
+                        }
+                        if chunk.is_empty() {
+                            return no_form("an ArchiveSegReply marked found with empty chunk");
+                        }
+                        if u32::try_from(chunk.len()).is_err() {
+                            return no_form("an ArchiveSegReply chunk exceeds u32 length");
+                        }
+                        if offset
+                            .checked_add(chunk.len() as u64)
+                            .is_none_or(|end| end > *total_len)
+                        {
+                            return no_form("an ArchiveSegReply chunk past the end of its segment");
+                        }
                     }
                 }
                 _ => {}
@@ -987,6 +1088,8 @@ impl Message {
             Body::PreVote { .. } => PRE_VOTE,
             Body::PreVoteAnswer { .. } => PRE_VOTE_ANSWER,
             Body::Epoch { .. } => EPOCH,
+            Body::ArchiveSegRequest { .. } => ARCHIVE_SEG_REQUEST,
+            Body::ArchiveSegReply { .. } => ARCHIVE_SEG_REPLY,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
@@ -1197,6 +1300,36 @@ impl Message {
             Body::Epoch { record } => {
                 out.extend_from_slice(record);
             }
+            Body::ArchiveSegRequest {
+                first_lsn,
+                incarnation,
+                offset,
+                max_bytes,
+                digest,
+            } => {
+                put_u64(out, *first_lsn);
+                put_u64(out, *incarnation);
+                put_u64(out, *offset);
+                put_u32(out, *max_bytes);
+                out.extend_from_slice(digest);
+            }
+            Body::ArchiveSegReply {
+                first_lsn,
+                incarnation,
+                total_len,
+                offset,
+                digest,
+                found,
+                chunk,
+            } => {
+                put_u64(out, *first_lsn);
+                put_u64(out, *incarnation);
+                put_u64(out, *total_len);
+                put_u64(out, *offset);
+                out.extend_from_slice(digest);
+                out.push(u8::from(*found));
+                put_frame(out, chunk);
+            }
         }
     }
 
@@ -1223,7 +1356,11 @@ impl Message {
         let cluster_id = r.u64()?;
         let partition = r.u32()?;
         let from = r.u16()?;
-        let max_tag = if version >= 2 { EPOCH } else { PRE_VOTE_ANSWER };
+        let max_tag = if version >= 2 {
+            ARCHIVE_SEG_REPLY
+        } else {
+            PRE_VOTE_ANSWER
+        };
         if !(PREPARE..=max_tag).contains(&tag) {
             return Err(DecodeError::UnknownTag(tag));
         }
@@ -1526,6 +1663,85 @@ impl Message {
                 GroupRecord::check_wire(&record).map_err(DecodeError::Malformed)?;
                 Body::Epoch { record }
             }
+            ARCHIVE_SEG_REQUEST => {
+                let first_lsn = r.u64()?;
+                let incarnation = r.u64()?;
+                let offset = r.u64()?;
+                let max_bytes = r.u32()?;
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(r.take(32)?);
+                if first_lsn == 0 {
+                    return Err(DecodeError::Malformed(
+                        "an ArchiveSegRequest with zero first_lsn",
+                    ));
+                }
+                if max_bytes == 0 {
+                    return Err(DecodeError::Malformed(
+                        "an ArchiveSegRequest with zero max_bytes",
+                    ));
+                }
+                Body::ArchiveSegRequest {
+                    first_lsn,
+                    incarnation,
+                    offset,
+                    max_bytes,
+                    digest,
+                }
+            }
+            ARCHIVE_SEG_REPLY => {
+                let first_lsn = r.u64()?;
+                let incarnation = r.u64()?;
+                let total_len = r.u64()?;
+                let offset = r.u64()?;
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(r.take(32)?);
+                let found = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                };
+                let chunk = r.frame()?;
+                if first_lsn == 0 {
+                    return Err(DecodeError::Malformed(
+                        "an ArchiveSegReply with zero first_lsn",
+                    ));
+                }
+                if !found {
+                    if total_len != 0 || offset != 0 || digest != [0u8; 32] || !chunk.is_empty() {
+                        return Err(DecodeError::Malformed(
+                            "an ArchiveSegReply marked absent carries segment data",
+                        ));
+                    }
+                } else {
+                    if total_len == 0 {
+                        return Err(DecodeError::Malformed(
+                            "an ArchiveSegReply with zero total_len",
+                        ));
+                    }
+                    if chunk.is_empty() {
+                        return Err(DecodeError::Malformed(
+                            "an ArchiveSegReply marked found with empty chunk",
+                        ));
+                    }
+                    if offset
+                        .checked_add(chunk.len() as u64)
+                        .is_none_or(|end| end > total_len)
+                    {
+                        return Err(DecodeError::Malformed(
+                            "an ArchiveSegReply chunk past the end of its segment",
+                        ));
+                    }
+                }
+                Body::ArchiveSegReply {
+                    first_lsn,
+                    incarnation,
+                    total_len,
+                    offset,
+                    digest,
+                    found,
+                    chunk,
+                }
+            }
             _ => return Err(DecodeError::UnknownTag(tag)),
         };
         if r.left() != 0 {
@@ -1656,6 +1872,8 @@ mod tests {
                 Some("a RecoveryResponse from a replica not in normal status")
             }
             Body::Epoch { .. } => Some("an Epoch notice"),
+            Body::ArchiveSegRequest { .. } => Some("an ArchiveSegRequest"),
+            Body::ArchiveSegReply { .. } => Some("an ArchiveSegReply"),
             _ => None,
         }
     }
@@ -1815,6 +2033,31 @@ mod tests {
             },
             Body::Epoch {
                 record: sample_epoch_record(),
+            },
+            Body::ArchiveSegRequest {
+                first_lsn: 1,
+                incarnation: 7,
+                offset: 128,
+                max_bytes: 65_536,
+                digest: [0x11; 32],
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 7,
+                total_len: 256,
+                offset: 128,
+                digest: [0x11; 32],
+                found: true,
+                chunk: Bytes::from_static(b"archive-segment-bytes"),
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 7,
+                total_len: 0,
+                offset: 0,
+                digest: [0u8; 32],
+                found: false,
+                chunk: Bytes::new(),
             },
         ]
     }
@@ -3696,6 +3939,194 @@ mod tests {
             Message::decode_at(2, &Bytes::from(bad_marked_wire)),
             Err(DecodeError::Malformed(
                 "a marked header must hold one record"
+            ))
+        );
+    }
+
+    #[test]
+    fn archive_segment_tags_round_trip_at_v2_and_unknown_at_v1() {
+        let req = Message::in_epoch(
+            7,
+            3,
+            2,
+            4,
+            11,
+            9,
+            Body::ArchiveSegRequest {
+                first_lsn: 41,
+                incarnation: 5,
+                offset: 1024,
+                max_bytes: 65_536,
+                digest: [0xaa; 32],
+            },
+        );
+        let mut req_wire = Vec::new();
+        req.encode_at(2, &mut req_wire).unwrap();
+        assert_eq!(req_wire[0], Body::ARCHIVE_SEG_REQUEST_TAG);
+        // 35-byte v2 header + 8 + 8 + 8 + 4 + 32 = 95 bytes.
+        assert_eq!(req_wire.len(), 95);
+        let req_bytes = Bytes::from(req_wire);
+        assert_eq!(Message::decode_at(2, &req_bytes), Ok(req.clone()));
+        assert_eq!(
+            Message::decode_at(1, &req_bytes),
+            Err(DecodeError::UnknownTag(Body::ARCHIVE_SEG_REQUEST_TAG))
+        );
+        let mut v1_out = Vec::new();
+        assert_eq!(
+            req.encode_at(1, &mut v1_out),
+            Err(EncodeError::NoForm {
+                version: 1,
+                what: "an ArchiveSegRequest",
+            })
+        );
+        assert!(v1_out.is_empty());
+
+        let reply = Message::in_epoch(
+            7,
+            3,
+            1,
+            4,
+            12,
+            9,
+            Body::ArchiveSegReply {
+                first_lsn: 41,
+                incarnation: 5,
+                total_len: 4096,
+                offset: 1024,
+                digest: [0xaa; 32],
+                found: true,
+                chunk: Bytes::from_static(b"verified-segment-slice"),
+            },
+        );
+        let mut reply_wire = Vec::new();
+        reply.encode_at(2, &mut reply_wire).unwrap();
+        assert_eq!(reply_wire[0], Body::ARCHIVE_SEG_REPLY_TAG);
+        let reply_bytes = Bytes::from(reply_wire.clone());
+        let decoded = Message::decode_at(2, &reply_bytes).unwrap();
+        assert_eq!(decoded, reply);
+        if let Body::ArchiveSegReply { ref chunk, .. } = decoded.body {
+            let within = reply_bytes.as_ptr_range();
+            assert!(within.contains(&chunk.as_ptr()) && chunk.as_ptr_range().end <= within.end);
+        }
+        assert_eq!(
+            Message::decode_at(1, &reply_bytes),
+            Err(DecodeError::UnknownTag(Body::ARCHIVE_SEG_REPLY_TAG))
+        );
+
+        // Absent reply round-trips cleanly.
+        let absent = Message::new(
+            7,
+            3,
+            1,
+            9,
+            Body::ArchiveSegReply {
+                first_lsn: 41,
+                incarnation: 5,
+                total_len: 0,
+                offset: 0,
+                digest: [0u8; 32],
+                found: false,
+                chunk: Bytes::new(),
+            },
+        );
+        let mut absent_wire = Vec::new();
+        absent.encode_at(2, &mut absent_wire).unwrap();
+        assert_eq!(Message::decode_at(2, &Bytes::from(absent_wire)), Ok(absent));
+
+        // Invalid request/reply shapes are rejected on both encode and decode.
+        for bad_body in [
+            Body::ArchiveSegRequest {
+                first_lsn: 0,
+                incarnation: 5,
+                offset: 0,
+                max_bytes: 1024,
+                digest: [0u8; 32],
+            },
+            Body::ArchiveSegRequest {
+                first_lsn: 1,
+                incarnation: 5,
+                offset: 0,
+                max_bytes: 0,
+                digest: [0u8; 32],
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 0,
+                incarnation: 5,
+                total_len: 0,
+                offset: 0,
+                digest: [0u8; 32],
+                found: false,
+                chunk: Bytes::new(),
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 5,
+                total_len: 10,
+                offset: 0,
+                digest: [0u8; 32],
+                found: false,
+                chunk: Bytes::new(),
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 5,
+                total_len: 0,
+                offset: 0,
+                digest: [0u8; 32],
+                found: true,
+                chunk: Bytes::from_static(b"x"),
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 5,
+                total_len: 10,
+                offset: 0,
+                digest: [0u8; 32],
+                found: true,
+                chunk: Bytes::new(),
+            },
+            Body::ArchiveSegReply {
+                first_lsn: 1,
+                incarnation: 5,
+                total_len: 10,
+                offset: 8,
+                digest: [0u8; 32],
+                found: true,
+                chunk: Bytes::from_static(b"abc"),
+            },
+        ] {
+            let mut out = Vec::new();
+            assert!(matches!(
+                Message::new(7, 3, 1, 9, bad_body).encode_at(2, &mut out),
+                Err(EncodeError::NoForm { version: 2, .. })
+            ));
+            assert!(out.is_empty());
+        }
+
+        // Corrupted wire replies fail decode with explicit Malformed reasons.
+        // Byte 99 is the `found` flag; setting it to 2 fails flag validation.
+        let mut bad_flag = reply_wire.clone();
+        bad_flag[99] = 2;
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(bad_flag)),
+            Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
+        );
+        // Setting `found` to 0 while leaving non-zero metadata/chunk fails.
+        let mut absent_with_data = reply_wire.clone();
+        absent_with_data[99] = 0;
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(absent_with_data)),
+            Err(DecodeError::Malformed(
+                "an ArchiveSegReply marked absent carries segment data"
+            ))
+        );
+        // Shrinking `total_len` below `offset + chunk.len()` fails.
+        let mut past_end = reply_wire;
+        past_end[51..59].copy_from_slice(&1030u64.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(past_end)),
+            Err(DecodeError::Malformed(
+                "an ArchiveSegReply chunk past the end of its segment"
             ))
         );
     }

@@ -826,20 +826,21 @@ impl ProbePayload {
 /// both TCP class queues and RDMA queue pairs.
 ///
 /// Consensus and view-change messages map to [`Lane::Protocol`]; catch-up
-/// requests and header replies (plus blob metadata messages) map to
-/// [`Lane::Control`]; `Repair` (`10`), `InstallSnap` (`13`), and blob chunk
-/// transfers (`67`) map to [`Lane::Bulk`].
+/// requests and header replies (plus archive segment requests and blob
+/// metadata messages) map to [`Lane::Control`]; `Repair` (`10`), `InstallSnap`
+/// (`13`), `ArchiveSegReply` (`19`), and blob chunk transfers (`67`) map to
+/// [`Lane::Bulk`].
 #[inline]
 pub const fn class_of(tag: u8) -> Lane {
     match tag {
         // Control: HeadersRequest (7), Headers (8), RepairRequest (9), SnapRequest (14),
-        // and blob metadata tags (64, 65, 66, 68, 69, 70).
-        7 | 8 | 9 | 14 | 64 | 65 | 66 | 68 | 69 | 70 => Lane::Control,
-        // Bulk: Repair (10), InstallSnap (13), and blob chunk data (67).
-        10 | 13 | 67 => Lane::Bulk,
+        // ArchiveSegRequest (18), and blob metadata tags (64, 65, 66, 68, 69, 70).
+        7 | 8 | 9 | 14 | 18 | 64 | 65 | 66 | 68 | 69 | 70 => Lane::Control,
+        // Bulk: Repair (10), InstallSnap (13), ArchiveSegReply (19), and blob chunk data (67).
+        10 | 13 | 19 | 67 => Lane::Bulk,
         // Protocol: Prepare (1), PrepareOk (2), Commit (3), StartViewChange (4),
         // DoViewChange (5), StartView (6), Recovery (11), RecoveryResponse (12),
-        // PreVote (15), PreVoteAnswer (16), and unknown future protocol tags.
+        // PreVote (15), PreVoteAnswer (16), Epoch (17), and unknown future protocol tags.
         _ => Lane::Protocol,
     }
 }
@@ -1281,9 +1282,31 @@ mod tests {
                 },
                 Lane::Protocol,
             ),
+            (
+                Body::ArchiveSegRequest {
+                    first_lsn: 1,
+                    incarnation: 0,
+                    offset: 0,
+                    max_bytes: 1024,
+                    digest: [0u8; 32],
+                },
+                Lane::Control,
+            ),
+            (
+                Body::ArchiveSegReply {
+                    first_lsn: 1,
+                    incarnation: 0,
+                    total_len: 128,
+                    offset: 0,
+                    digest: [0x11; 32],
+                    found: true,
+                    chunk: Bytes::from_static(b"seg"),
+                },
+                Lane::Bulk,
+            ),
         ];
 
-        let mut seen = [false; 17];
+        let mut seen = [false; 20];
         for (body, expected) in cases {
             let mut raw = Vec::new();
             Message::new(7, 42, 3, 1, body)
@@ -1296,9 +1319,10 @@ mod tests {
             assert_eq!(message_partition(&raw), 42, "tag {tag}");
         }
         assert!(
-            seen[1..=16].iter().all(|&ok| ok),
-            "every cluster tag 1..=16 covered"
+            seen[1..=16].iter().all(|&ok| ok) && seen[18] && seen[19],
+            "every cluster tag 1..=16 and archive tags 18..=19 covered"
         );
+        assert_eq!(class_of(17), Lane::Protocol);
 
         // Blob replication tags: chunk (67) is bulk, metadata tags are control.
         assert_eq!(class_of(67), Lane::Bulk);

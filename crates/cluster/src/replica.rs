@@ -2584,7 +2584,7 @@ impl Replica {
                 };
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
-            Body::Epoch { .. } => {}
+            Body::Epoch { .. } | Body::ArchiveSegRequest { .. } | Body::ArchiveSegReply { .. } => {}
             Body::Headers { .. } if self.pair_recovery.is_some() => {
                 self.on_headers(now, from, view, body, out)
             }
