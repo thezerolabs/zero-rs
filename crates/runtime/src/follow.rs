@@ -3222,7 +3222,7 @@ mod tests {
             2,
             parent,
             Timestamp(100),
-            &IncarnationBody {
+            IncarnationBody {
                 incarnation: 1,
                 boundary: Lsn(16),
                 hash: parent,
