@@ -439,6 +439,7 @@ fn assert_version_matches(
             let mut after: Option<Vec<u8>> = None;
             let mut page = Page::new(3, 512);
             loop {
+                page.clear();
                 let done = snap
                     .scan(table, kr, after.as_deref(), &mut page)
                     .expect("paged snapshot scan succeeds");
