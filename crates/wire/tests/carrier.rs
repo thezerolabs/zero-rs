@@ -4812,11 +4812,20 @@ fn the_hello_tells_the_partitions_and_the_placement_where_they_are_given() {
     }
 
     let rule = zr_core::PartitionRule::prefix(0x1F, 2).unwrap();
+    assert!(
+        WireCarrier::new(config.clone())
+            .with_partition_rule(zr_core::PartitionRule::Prefix {
+                separator: 0x1F,
+                fields: 0,
+            })
+            .is_err()
+    );
     let mut rig = Rig::new(config.clone());
     rig.carrier = WireCarrier::new(config)
         .with_partitions(8)
         .with_routing_hash(RoutingHash::SipHash13(key))
-        .with_partition_rule(rule);
+        .with_partition_rule(rule)
+        .unwrap();
     rig.send(&PREFACE);
     rig.send(&hello_ping(VERSION, 0));
     let hello = server_hello(&mut rig);

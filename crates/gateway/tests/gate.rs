@@ -2110,6 +2110,23 @@ fn prefix_rule_refuses_empty_and_overlong_placement_keys_at_gate() {
         assert_eq!(err.code, RefusalCode::BadMessage);
         req += 1;
     }
+    assert_eq!(g.stats().bookkeeping, 14);
+
+    // WaitDurable and Boundaries carry empty routing keys and skip placement-key checks.
+    let empty_part = g.backend().partition_of(b"");
+    let mut wait = Message::new(Kind::WaitDurable, req).with_after(Position {
+        partition: empty_part,
+        lsn: Lsn(1),
+    });
+    wait.after_incarnation = Some(1);
+    g.conn(&mut c).submit(wait).unwrap();
+    req += 1;
+    let boundaries = Message::new(Kind::Boundaries, req).with_after(Position {
+        partition: empty_part,
+        lsn: Lsn(0),
+    });
+    g.conn(&mut c).submit(boundaries).unwrap();
+    req += 1;
 
     // Exactly 255-byte placement key with a longer suffix is admitted.
     let mut exact = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN];
@@ -2145,7 +2162,8 @@ fn prefix_rule_refuses_empty_and_overlong_placement_keys_at_gate() {
     });
     let err = g.conn(&mut c).submit(wrong_query).unwrap_err();
     assert_eq!(err, Refusal::no_such_position());
-    assert_eq!(g.backend().routed.len(), 4);
+    assert_eq!(g.stats().bookkeeping, 15);
+    assert_eq!(g.backend().routed.len(), 6);
 }
 
 #[test]

@@ -213,14 +213,8 @@ fn put_outbound_frame(out: &mut Vec<u8>, outbound: &Outbound) {
 
 fn to_client(input: &mut Input<'_>) {
     let flags = input.byte();
-    let config = ClientConfig {
-        limits: limits(flags),
-        ..ClientConfig::default()
-    };
-    let pattern = input.u64();
-    let bytes = input.rest();
-    if flags & 2 != 0 {
-        if let Ok(hello) = frame::ServerHello::parse(bytes) {
+    if flags & 0x80 != 0 {
+        if let Ok(hello) = frame::ServerHello::parse(input.rest()) {
             let mut out = Vec::new();
             frame::put_server_hello(&mut out, &hello).expect("a parsed ServerHello encodes");
             let again = frame::ServerHello::parse(&out[frame::HEADER_LEN..])
@@ -229,6 +223,12 @@ fn to_client(input: &mut Input<'_>) {
         }
         return;
     }
+    let config = ClientConfig {
+        limits: limits(flags),
+        ..ClientConfig::default()
+    };
+    let pattern = input.u64();
+    let bytes = input.rest();
     let whole = receive_all(&config, &[bytes]);
     let pieces = receive_all(&config, &split(bytes, pattern));
     assert_eq!(whole, pieces, "frames to the client, whole and in pieces");
@@ -823,8 +823,7 @@ mod tests {
         for stream in [&valid_whole, &valid_prefix, &invalid_zero, &invalid_five] {
             let data = Script::new()
                 .byte(1)
-                .byte(2)
-                .u64(0x5555_5555_5555_5555)
+                .byte(0x80)
                 .raw(&stream[frame::HEADER_LEN..])
                 .build();
             run(&data);

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, PartitionRule, Place, Refusal, RefusalCode, RoutingHash};
+use zr_core::{Nanos, PartitionRule, Place, PlacementKeyError, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{
     After, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read,
     Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
@@ -359,10 +359,14 @@ impl WireCarrier {
     /// Tells the client, in the hello, the [`PartitionRule`] that extracts a
     /// placement key from each routing key before hashing. Sent alongside
     /// [`with_routing_hash`](Self::with_routing_hash) on listeners that tell
-    /// routing.
-    pub fn with_partition_rule(mut self, rule: PartitionRule) -> WireCarrier {
+    /// routing. Refuses invalid prefix field counts.
+    pub fn with_partition_rule(
+        mut self,
+        rule: PartitionRule,
+    ) -> Result<WireCarrier, PlacementKeyError> {
+        rule.validate()?;
         self.partition_rule = Some(rule);
-        self
+        Ok(self)
     }
 
     /// How many requests are with the gateway and have not been answered.

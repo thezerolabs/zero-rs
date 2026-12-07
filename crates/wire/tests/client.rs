@@ -452,7 +452,7 @@ fn a_servers_hello_tells_the_partitions_how_keys_are_placed_and_the_idle_timeout
         assert!(ServerHello::parse(bad).is_err(), "{bad:02x?}");
     }
 
-    // Encoding an invalid Prefix rule fails before emitting a frame.
+    // Encoding an invalid Prefix rule fails before emitting a frame, leaving `out` untouched.
     let mut bad_out = Vec::new();
     let invalid = ServerHello {
         partition_rule: Some(PartitionRule::Prefix {
@@ -462,6 +462,10 @@ fn a_servers_hello_tells_the_partitions_how_keys_are_placed_and_the_idle_timeout
         ..ServerHello::new()
     };
     assert!(frame::put_server_hello(&mut bad_out, &invalid).is_err());
+    assert!(bad_out.is_empty());
+    let mut kept = b"keep".to_vec();
+    assert!(frame::put_server_hello(&mut kept, &invalid).is_err());
+    assert_eq!(kept, b"keep");
 }
 
 #[test]

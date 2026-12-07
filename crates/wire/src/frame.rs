@@ -519,10 +519,13 @@ impl ServerHello {
 
     /// Reads a server's hello from the body of a [`HELLO`] frame. A field
     /// whose id this version does not know is skipped; one that is cut
-    /// short, or a known field other than the placement whose bytes are
-    /// not one integer, is an error. A placement of a scheme this version
-    /// does not know, or whose key is not as long as its scheme's, is taken
-    /// as not told.
+    /// short, or a known field other than 10 (`routing`) and 12
+    /// (`partition_rule`) whose bytes are not one integer, is an error. A
+    /// placement (field 10) of a scheme this version does not know, or whose
+    /// key is not as long as its scheme's, is taken as not told. A partition
+    /// rule (field 12) that is empty, names an unknown rule tag, has the
+    /// wrong length for its tag, or carries a prefix field count outside
+    /// `1..=4` is an error.
     pub fn parse(body: &[u8]) -> Result<ServerHello, FrameError> {
         const NAME: &str = "HELLO";
         if body.len() < 5 {
@@ -616,7 +619,17 @@ impl Default for ServerHello {
 }
 
 /// Appends a [`HELLO`] frame that carries `hello` to `out`.
+///
+/// Validates [`ServerHello::partition_rule`] before writing so `out` is left
+/// untouched on error.
 pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), FrameError> {
+    let encoded_rule = hello
+        .partition_rule
+        .map(|rule| {
+            rule.to_wire_bytes()
+                .map_err(|err| FrameError::bad_body("HELLO", format!("field 12: {err}")))
+        })
+        .transpose()?;
     let start = begin(out, HELLO);
     out.push(hello.version);
     out.extend_from_slice(&hello.capabilities.to_le_bytes());
@@ -633,10 +646,7 @@ pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), Fr
         out.extend_from_slice(key);
     }
     put_field(out, FIELD_IDLE_TIMEOUT, hello.idle_timeout_ms);
-    if let Some(rule) = hello.partition_rule {
-        let (bytes, len) = rule
-            .to_wire_bytes()
-            .map_err(|err| FrameError::bad_body("HELLO", format!("field 12: {err}")))?;
+    if let Some((bytes, len)) = encoded_rule {
         out.push(FIELD_PARTITION_RULE as u8);
         out.push(len as u8);
         out.extend_from_slice(&bytes[..len]);

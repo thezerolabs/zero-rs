@@ -1613,6 +1613,20 @@ mod tests {
         assert_eq!(f2.placement_key(b"\x1F").unwrap(), b"\x1F");
         assert_eq!(f2.placement_key(b"acme\x1F\x1Fitem").unwrap(), b"acme\x1F");
 
+        // Second separator at index 255 fits (255 bytes); at index 256 is refused.
+        let mut f2_exact = b"acme\x1F".to_vec();
+        f2_exact.extend_from_slice(&[b's'; PartitionRule::MAX_PLACEMENT_KEY_LEN - 5]);
+        let expected_f2 = f2_exact.clone();
+        f2_exact.push(0x1F);
+        f2_exact.extend_from_slice(b"tail");
+        assert_eq!(f2.placement_key(&f2_exact).unwrap(), expected_f2.as_slice());
+
+        let mut f2_over = b"acme\x1F".to_vec();
+        f2_over.extend_from_slice(&[b's'; PartitionRule::MAX_PLACEMENT_KEY_LEN - 4]);
+        f2_over.push(0x1F);
+        f2_over.extend_from_slice(b"tail");
+        assert_eq!(f2.placement_key(&f2_over), Err(PlacementKeyError::TooLong));
+
         // WholeKey leaves existing empty and >255-byte keys untouched.
         assert_eq!(PartitionRule::WholeKey.placement_key(b"").unwrap(), b"");
         assert_eq!(

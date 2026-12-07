@@ -756,6 +756,7 @@ pub(crate) fn read_partitions_file(
                         let fields: u8 = fields_str.parse().map_err(|_| damaged())?;
                         PartitionRule::prefix(separator, fields).map_err(|_| damaged())?
                     }
+                    "" => return Err(damaged()),
                     other => {
                         return Err(StoreError::Invalid(format!(
                             "the file that records the number of partitions uses partition rule \
@@ -771,9 +772,9 @@ pub(crate) fn read_partitions_file(
     Ok(Some((count, seed, rule)))
 }
 
-/// Parses one byte encoded as exactly two ASCII hex digits.
+/// Parses one byte encoded as exactly two lowercase ASCII hex digits.
 fn byte_from_hex(hex: &str) -> Option<u8> {
-    if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() != 2 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
     u8::from_str_radix(hex, 16).ok()
@@ -1402,12 +1403,15 @@ mod tests {
         // Malformed rule lines are Corrupt.
         for bad in [
             "2\nrule\n",
+            "2\nrule \n",
+            "2\nrule  prefix 1f 2\n",
             "2\nrule whole-key extra\n",
             "2\nrule prefix\n",
             "2\nrule prefix 1f\n",
             "2\nrule prefix 1f 0\n",
             "2\nrule prefix 1f 5\n",
             "2\nrule prefix 1f +2\n",
+            "2\nrule prefix 1F 2\n",
             "2\nrule prefix f 2\n",
             "2\nrule prefix 1g 2\n",
             "2\nrule prefix 1f 2 extra\n",

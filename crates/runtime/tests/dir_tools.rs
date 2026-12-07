@@ -1299,3 +1299,78 @@ fn manifest_saturates_total_bytes_and_rejects_duplicates_and_crlf() {
         );
     }
 }
+
+#[test]
+fn prefix_partition_rule_survives_verify_backup_and_restore() {
+    let tmp = TempDir::new("prefix-rule");
+    let src = tmp.path().join("src");
+    let bak = tmp.path().join("bak");
+    let dst = tmp.path().join("dst");
+    let seed = zr_core::RoutingSeed::from_bytes([21; 16]);
+    let rule = zr_core::PartitionRule::prefix(0x1F, 2).unwrap();
+
+    let storage = DirStorage::open(&src).unwrap().routing_seed(seed);
+    let rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .partition_rule(rule)
+        .storage(storage)
+        .start()
+        .unwrap();
+    let h = rt.handle();
+    match h
+        .command("acme\x1Froom-1\x1Fitem-a", Command::Deposit(17))
+        .wait()
+    {
+        Outcome::Accepted { .. } => {}
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    rt.shutdown();
+
+    let expected_routing = format!("siphash-1-3 {:016x} (prefix 0x1f 2)", seed.fingerprint());
+    let report = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    assert!(report.is_clean(), "{}", report.render_text());
+    assert_eq!(report.partitions, Some(2));
+    assert_eq!(report.routing.as_deref(), Some(expected_routing.as_str()));
+
+    let manifest = backup_dir(&src, &bak, &BackupOptions::default()).unwrap();
+    assert_eq!(manifest.partitions, 2);
+    assert_eq!(manifest.routing, expected_routing);
+
+    restore_dir(&bak, &dst).unwrap();
+    let restored_report = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+    assert!(
+        restored_report.is_clean(),
+        "{}",
+        restored_report.render_text()
+    );
+    assert_eq!(
+        restored_report.routing.as_deref(),
+        Some(expected_routing.as_str())
+    );
+
+    let err = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(&dst).unwrap())
+        .start()
+        .err()
+        .expect("restored Prefix directory must refuse WholeKey")
+        .to_string();
+    assert!(err.contains("prefix 0x1f 2"), "{err}");
+    assert!(err.contains("whole-key"), "{err}");
+
+    let reopened = Runtime::builder(Ledger)
+        .partitions(2)
+        .partition_rule(rule)
+        .storage(DirStorage::open(&dst).unwrap())
+        .start()
+        .unwrap();
+    match reopened
+        .handle()
+        .query("acme\x1Froom-1\x1Fitem-a", Query::Balance)
+        .wait()
+    {
+        Outcome::Answer { answer, .. } => assert_eq!(answer.0, 17),
+        other => panic!("unexpected answer: {other:?}"),
+    }
+    reopened.shutdown();
+}
