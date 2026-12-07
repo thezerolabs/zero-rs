@@ -481,6 +481,7 @@ fn is_read_only_or_recovery(body: &Body) -> bool {
 ///   X never leads `W` again or sends `DoViewChange(W)`.
 /// - X as old backup of `W`: peer P is normal primary -> branch 1 (backup of `W`),
 ///   mark `(W, h)`.
+///
 /// Both finish strictly within copy + one election timeout and enforce read
 /// rules (no `PrepareOk` before anchoring).
 #[test]
@@ -642,10 +643,12 @@ fn schedule_one_normal_peer_recovers_for_both_old_primary_and_old_backup() {
     assert!(mark1.passes(w2, h2));
     assert!(!mark1.passes(w2 - 1, h2));
     assert!(
-        g2.nodes[&p2]
-            .reads
-            .iter()
-            .any(|(id, r)| *id == 99 && r.is_ok()),
+        g2.run_until(100, |g| {
+            g.nodes[&p2]
+                .reads
+                .iter()
+                .any(|(id, r)| *id == 99 && r.is_ok())
+        }),
         "read resolves once X anchors"
     );
     for &(lsn, hash) in &committed2 {
@@ -2040,4 +2043,25 @@ fn pair_recovery_preserves_replicated_memory_k_rule() {
         g.replica(p2).view_waiting_for_kept() || g.replica(x2).view_waiting_for_kept(),
         "collector must report waiting for kept-memory replicas"
     );
+    assert_eq!(
+        g.replica(x2).role(),
+        Role::Recovering,
+        "recoverer must not anchor from an exposed peer that lost volatile memory"
+    );
+
+    // Restarting `x2` must not clear `lost_memory` via an unexposed anchor written
+    // during pair recovery: `x2` stays unanchored and no primary can be elected.
+    g.crash(x2);
+    g.start(x2);
+    g.run(300);
+    assert!(
+        g.primary(&ids).is_none(),
+        "restarting the recoverer must still not elect when both members lost memory"
+    );
+    assert!(
+        g.replica(p2).view_waiting_for_kept() || g.replica(x2).view_waiting_for_kept(),
+        "waiting for kept-memory replicas must persist across recoverer restart"
+    );
+    assert_eq!(g.replica(x2).role(), Role::Recovering);
+    assert!(g.replica(x2).lost_memory());
 }

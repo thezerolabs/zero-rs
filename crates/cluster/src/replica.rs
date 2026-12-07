@@ -2756,9 +2756,10 @@ impl Replica {
             self.counters.bad_notices += 1;
             return;
         }
-        // Never start crossing or R10 mid-adoption: finish the active durable
-        // cut/superblock pair first; later peer frames re-deliver newer notices.
-        if self.adopting.is_some() {
+        // Never start crossing or R10 mid-adoption or while a two-member
+        // recovery's anchoring superblock is in flight: finish the durable
+        // write first; later peer frames re-deliver newer notices.
+        if self.adopting.is_some() || self.pair_recovery.is_some_and(|pr| pr.anchored_written) {
             return;
         }
         if self
@@ -2773,12 +2774,22 @@ impl Replica {
         }
         // Keep a live cross-epoch snapshot transfer attached to the source's
         // newest epoch notice so completion adopts or enters the newest epoch
-        // matching the snapshot being streamed.
+        // matching the snapshot being streamed without crossing a stint change
+        // or downgrading an installing anchored snapshot.
+        let new_stint = rec
+            .members
+            .position_of_node(from)
+            .map(|p| rec.members.as_slice()[p].stint);
         if let Some(t) = self.transfer.as_mut()
             && t.source == from
-            && t.notice
-                .as_ref()
-                .is_some_and(|(cur, _)| rec.epoch > cur.epoch)
+            && t.notice.as_ref().is_some_and(|(cur, _)| {
+                let cur_stint = cur
+                    .members
+                    .position_of_node(from)
+                    .map(|p| cur.members.as_slice()[p].stint);
+                rec.epoch > cur.epoch && cur_stint.is_some() && cur_stint == new_stint
+            })
+            && (!t.installing || t.id.is_none_or(|id| id.base >= rec.q))
         {
             t.notice = Some((rec.clone(), raw.clone()));
         }
@@ -3692,10 +3703,14 @@ impl Replica {
                         .map(|p| cur.members.as_slice()[p].stint),
                 )
             })
-            && (t.installing || (cur_stint == new_stint && t.id.is_none_or(|id| id.base >= need)))
+            && (t.installing
+                || (cur_stint.is_some()
+                    && cur_stint == new_stint
+                    && t.id.is_none_or(|id| id.base >= need)))
         {
             t.need = t.need.max(need);
             if rec.epoch > cur_epoch
+                && cur_stint.is_some()
                 && cur_stint == new_stint
                 && (!t.installing || t.id.is_none_or(|id| id.base >= rec.q))
             {
@@ -8249,6 +8264,14 @@ impl Replica {
             self.acks[pos] = 0;
             self.acks_mem[pos] = 0;
             self.recovered[pos] = self.round + 1;
+        }
+        if is_pair
+            && self.sb_durable.exposed
+            && self.lost_memory
+            && !(self.status == Status::Normal && self.is_primary())
+        {
+            self.note_waiting_for_kept();
+            return;
         }
         if is_pair
             && (self.sb_durable.view != self.log_view || self.sb_durable.voted_view < self.view)
@@ -13013,6 +13036,16 @@ mod tests {
         let t = r.transfer.as_ref().expect("new source replaced transfer");
         assert_eq!(t.source, 2);
         assert_eq!(t.written, 0);
+
+        // Two unlisted source entries (`None` stint) must not alias across epoch bumps.
+        let (rec5, raw5) = make_rec(5, 12, 9);
+        r.want_cross_epoch_snapshot(70, 77, 12, rec5, raw5);
+        r.transfer.as_mut().expect("unlisted transfer").written = 64;
+        let (rec6, raw6) = make_rec(6, 12, 9);
+        r.want_cross_epoch_snapshot(80, 77, 12, rec6, raw6);
+        let t = r.transfer.as_ref().expect("unlisted transfer replaced");
+        assert_eq!(t.written, 0);
+        assert_eq!(t.notice.as_ref().map(|(rec, _)| rec.epoch), Some(6));
     }
 
     #[test]

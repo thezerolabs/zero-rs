@@ -1869,19 +1869,26 @@ fn a_replica_whose_lowest_run_lacks_base_hash_cuts_a_higher_run_from_refused_bas
 
     g.crash(lead);
     g.cut(b, other, false);
-    let alive = [b, other];
     assert!(
-        g.run_until(30_000, |g| g.settled_among(&alive)),
-        "the surviving pair settles without new commits"
+        g.run_until(10_000, |g| {
+            g.replica(b).base() == Lsn(6) && g.replica(b).faulty() == 0
+        }),
+        "backup cuts [6, 7] and heals from other's snapshot at 6 without new commits"
     );
     assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
     assert!(
         g.replica(b).counters().probed > 0,
         "higher run was cut via direct probe"
     );
-    assert_eq!(g.replica(b).faulty(), 0);
     assert_eq!(g.replica(b).counters().anomalies, 0);
     for &(lsn, hash) in committed.iter().skip(5) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
+
+    // Bringing `lead` back gives the group a full recovery quorum so `b`
+    // anchors and all three replicas settle cleanly.
+    g.start(lead);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
 }
