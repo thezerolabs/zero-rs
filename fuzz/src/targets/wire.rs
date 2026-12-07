@@ -197,6 +197,20 @@ fn receive_all(config: &ClientConfig, pieces: &[&[u8]]) -> Received {
     (events, None)
 }
 
+/// Appends an `OUTBOUND` frame, preserving a tag-14 promise wrapper when
+/// present.
+fn put_outbound_frame(out: &mut Vec<u8>, outbound: &Outbound) {
+    if outbound.promised.is_some() {
+        let start = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, frame::OUTBOUND]);
+        zr_gateway::codec::encode_promised(outbound, out);
+        let len = u32::try_from(out.len() - start - 4).expect("an outbound fits a frame");
+        out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    } else {
+        frame::put_outbound(out, outbound, usize::MAX).expect("an outbound can be written");
+    }
+}
+
 fn to_client(input: &mut Input<'_>) {
     let config = ClientConfig {
         limits: limits(input.byte()),
@@ -212,7 +226,7 @@ fn to_client(input: &mut Input<'_>) {
             continue;
         };
         let mut out = Vec::new();
-        frame::put_outbound(&mut out, &outbound, usize::MAX).expect("an outbound can be written");
+        put_outbound_frame(&mut out, &outbound);
         let (events, error) = receive_all(&ClientConfig::default(), &[&out]);
         assert_eq!(error, None, "a written outbound reads back");
         assert_eq!(events, [ClientEvent::Outbound(outbound)]);
@@ -723,5 +737,48 @@ mod tests {
         let taken = edge.subscribes();
         assert!((40..=52).contains(&taken), "{taken} subscribes taken");
         edge.finish();
+    }
+
+    #[test]
+    fn promised_outbound_frames_round_trip() {
+        let position = zr_core::Position {
+            partition: 256,
+            lsn: Lsn(42),
+        };
+        let cases = [
+            Outbound {
+                request: 1,
+                reply: Reply::Accepted {
+                    position,
+                    body: Bytes::from_static(b"\x01"),
+                },
+                promised: Some(zr_gateway::message::Promised {
+                    incarnation: 3,
+                    durable_through: Lsn(0),
+                }),
+            },
+            Outbound {
+                request: 2,
+                reply: Reply::Answer {
+                    position,
+                    body: Bytes::from_static(b"\x01"),
+                },
+                promised: Some(zr_gateway::message::Promised {
+                    incarnation: 14,
+                    durable_through: Lsn(1),
+                }),
+            },
+        ];
+        let mut stream = Vec::new();
+        for outbound in cases {
+            put_outbound_frame(&mut stream, &outbound);
+        }
+        let data = Script::new()
+            .byte(1)
+            .byte(0)
+            .u64(0x0101_0101_0101_0101)
+            .raw(&stream)
+            .build();
+        run(&data);
     }
 }
