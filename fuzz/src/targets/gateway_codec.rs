@@ -14,7 +14,9 @@
 
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
-use zr_gateway::codec::{decode_message, decode_outbound, encode_message, encode_outbound};
+use zr_gateway::codec::{
+    decode_message, decode_outbound, encode_message, encode_outbound, encode_promised,
+};
 use zr_gateway::{
     Budget, Checks, ConnInfo, ConnState, Dispatch, Gateway, Kind, Limits, Message, Outbound, Reply,
 };
@@ -222,16 +224,24 @@ fn message_bytes(bytes: &[u8]) {
     assert_eq!(once, twice, "one message, two encodings");
 }
 
+fn write_outbound(outbound: &Outbound, out: &mut Vec<u8>) {
+    if outbound.promised.is_some() {
+        encode_promised(outbound, out);
+    } else {
+        encode_outbound(outbound, out);
+    }
+}
+
 fn outbound_bytes(bytes: &[u8]) {
     let Ok(outbound) = decode_outbound(&Bytes::copy_from_slice(bytes)) else {
         return;
     };
     let mut once = Vec::new();
-    encode_outbound(&outbound, &mut once);
+    write_outbound(&outbound, &mut once);
     let again = decode_outbound(&Bytes::from(once.clone())).expect("a written outbound reads back");
     assert_eq!(again, outbound);
     let mut twice = Vec::new();
-    encode_outbound(&again, &mut twice);
+    write_outbound(&again, &mut twice);
     assert_eq!(once, twice, "one outbound, two encodings");
 }
 
@@ -568,5 +578,47 @@ mod tests {
             not_new >= 1,
             "{not_new} subscribes refused for an id that was not new"
         );
+    }
+
+    #[test]
+    fn promised_outbound_bytes_round_trip() {
+        let position = Position {
+            partition: 3,
+            lsn: Lsn(77),
+        };
+        let cases = [
+            Outbound {
+                request: 255,
+                reply: Reply::Accepted {
+                    position,
+                    body: Bytes::from_static(b"ok"),
+                },
+                promised: Some(zr_gateway::message::Promised {
+                    incarnation: 0,
+                    durable_through: Lsn(0),
+                }),
+            },
+            Outbound {
+                request: 639,
+                reply: Reply::Subscribed {
+                    mark: zr_core::Mark::whole(position),
+                },
+                promised: Some(zr_gateway::message::Promised {
+                    incarnation: 1,
+                    durable_through: Lsn(1),
+                }),
+            },
+        ];
+        for outbound in cases {
+            let mut bytes = Vec::new();
+            encode_promised(&outbound, &mut bytes);
+            outbound_bytes(&bytes);
+        }
+        // Non-canonical tag 13 (whole fact, no run) wrapped in tag 14.
+        let mut non_canonical = vec![14, 1, 2, 3, 13];
+        non_canonical.extend_from_slice(&3u32.to_le_bytes());
+        non_canonical.extend_from_slice(&77u64.to_le_bytes());
+        non_canonical.extend_from_slice(&[0, 0]);
+        outbound_bytes(&non_canonical);
     }
 }
