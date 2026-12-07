@@ -18,21 +18,21 @@ use std::time::{Duration, Instant};
 
 use zero_rs_client::ctl::{NO_NODE, NodeInfo, parse_node_info, verify_node_number};
 
-const EXIT_OK: i32 = 0;
-const EXIT_REFUSED: i32 = 1;
-const EXIT_USAGE: i32 = 2;
-const EXIT_CONNECT: i32 = 3;
-const EXIT_CREDENTIAL: i32 = 4;
+pub(crate) const EXIT_OK: i32 = 0;
+pub(crate) const EXIT_REFUSED: i32 = 1;
+pub(crate) const EXIT_USAGE: i32 = 2;
+pub(crate) const EXIT_CONNECT: i32 = 3;
+pub(crate) const EXIT_CREDENTIAL: i32 = 4;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_HOLD_NS: u64 = 2_000_000_000;
-const MAX_HOLD_NS: u64 = 60_000_000_000;
+pub(crate) const DEFAULT_HOLD_NS: u64 = 2_000_000_000;
+pub(crate) const MAX_HOLD_NS: u64 = 60_000_000_000;
 const MAX_HTTP_HEAD: usize = 64 * 1024;
 const MAX_CHUNK_LINE: usize = 1024;
 const MAX_HTTP_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
 
-fn http_err_code(status: u16) -> i32 {
+pub(crate) fn http_err_code(status: u16) -> i32 {
     if matches!(status, 401 | 403) {
         EXIT_CREDENTIAL
     } else {
@@ -113,14 +113,14 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
 }
 
 #[derive(Clone, Debug)]
-struct HttpOpts {
-    token: Option<String>,
-    tls: bool,
-    ca: Option<String>,
-    cert: Option<String>,
-    key: Option<String>,
-    server_name: Option<String>,
-    timeout: Duration,
+pub(crate) struct HttpOpts {
+    pub(crate) token: Option<String>,
+    pub(crate) tls: bool,
+    pub(crate) ca: Option<String>,
+    pub(crate) cert: Option<String>,
+    pub(crate) key: Option<String>,
+    pub(crate) server_name: Option<String>,
+    pub(crate) timeout: Duration,
 }
 
 impl Default for HttpOpts {
@@ -138,22 +138,22 @@ impl Default for HttpOpts {
 }
 
 #[derive(Clone)]
-struct HttpClient {
+pub(crate) struct HttpClient {
     token: Option<String>,
     #[cfg(feature = "tls")]
     tls_cfg: Option<std::sync::Arc<zero_rs_client::rustls::ClientConfig>>,
     #[cfg(feature = "tls")]
     server_name: Option<String>,
-    timeout: Duration,
+    pub(crate) timeout: Duration,
 }
 
-struct HttpReply {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpReply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 impl HttpClient {
-    fn build(opts: &HttpOpts) -> Result<Self, (i32, String)> {
+    pub(crate) fn build(opts: &HttpOpts) -> Result<Self, (i32, String)> {
         let token = match &opts.token {
             Some(path) => Some(read_token_file(path).map_err(|e| (EXIT_USAGE, e))?),
             None => None,
@@ -196,7 +196,7 @@ impl HttpClient {
         })
     }
 
-    fn request(
+    pub(crate) fn request(
         &self,
         addr: &str,
         method: &str,
@@ -262,7 +262,11 @@ impl HttpClient {
         read_http_reply(&mut stream, addr)
     }
 
-    fn get_node(&self, addr: &str, deadline: Instant) -> Result<NodeInfo, (i32, String)> {
+    pub(crate) fn get_node(
+        &self,
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<NodeInfo, (i32, String)> {
         let reply = self
             .request(addr, "GET", "/admin/node", None, deadline)
             .map_err(|e| (EXIT_CONNECT, e))?;
@@ -279,7 +283,7 @@ impl HttpClient {
         parse_node_info(&reply.body).map_err(|e| (EXIT_REFUSED, format!("{addr}: {e}")))
     }
 
-    fn get_members(
+    pub(crate) fn get_members(
         &self,
         addr: &str,
         partition: u32,
@@ -302,7 +306,7 @@ impl HttpClient {
         parse_json(&reply.body).map_err(|e| (EXIT_REFUSED, format!("{addr} GET {path}: {e}")))
     }
 
-    fn submit_and_wait(
+    pub(crate) fn submit_and_wait(
         &self,
         addr: &str,
         path: &str,
@@ -614,7 +618,7 @@ fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String
     }
 }
 
-fn extract_error_detail(body: &[u8]) -> String {
+pub(crate) fn extract_error_detail(body: &[u8]) -> String {
     if let Ok(val) = parse_json(body)
         && let Some(detail) = val.str_field("detail")
         && !detail.is_empty()
@@ -629,7 +633,7 @@ fn extract_error_detail(body: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(u64),
@@ -639,54 +643,54 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+    pub(crate) fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
         match self {
             JsonVal::Obj(m) => Some(m),
             _ => None,
         }
     }
 
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
         match self {
             JsonVal::Arr(v) => Some(v),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_obj()?.get(key)
     }
 
-    fn str_field(&self, key: &str) -> Option<&str> {
+    pub(crate) fn str_field(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             JsonVal::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn u64_field(&self, key: &str) -> Option<u64> {
+    pub(crate) fn u64_field(&self, key: &str) -> Option<u64> {
         match self.get(key)? {
             JsonVal::Num(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn u32_field(&self, key: &str) -> Option<u32> {
+    pub(crate) fn u32_field(&self, key: &str) -> Option<u32> {
         u32::try_from(self.u64_field(key)?).ok()
     }
 
-    fn u16_field(&self, key: &str) -> Option<u16> {
+    pub(crate) fn u16_field(&self, key: &str) -> Option<u16> {
         u16::try_from(self.u64_field(key)?).ok()
     }
 
-    fn bool_field(&self, key: &str) -> Option<bool> {
+    pub(crate) fn bool_field(&self, key: &str) -> Option<bool> {
         match self.get(key)? {
             JsonVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn to_json(&self) -> String {
+    pub(crate) fn to_json(&self) -> String {
         let mut out = String::new();
         self.write_to(&mut out);
         out
@@ -727,7 +731,7 @@ impl JsonVal {
     }
 }
 
-fn write_json_str(out: &mut String, s: &str) {
+pub(crate) fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -750,7 +754,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-fn parse_json(input: &[u8]) -> Result<JsonVal, String> {
+pub(crate) fn parse_json(input: &[u8]) -> Result<JsonVal, String> {
     std::str::from_utf8(input).map_err(|_| "response is not valid UTF-8".to_string())?;
     let mut p = JsonParser {
         bytes: input,
@@ -934,27 +938,27 @@ impl<'a> JsonParser<'a> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MemberAddr {
-    use_kind: String,
-    address: String,
+pub(crate) struct MemberAddr {
+    pub(crate) use_kind: String,
+    pub(crate) address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MemberEntry {
-    node: u16,
-    stint: u64,
-    addresses: Vec<MemberAddr>,
+pub(crate) struct MemberEntry {
+    pub(crate) node: u16,
+    pub(crate) stint: u64,
+    pub(crate) addresses: Vec<MemberAddr>,
 }
 
 impl MemberEntry {
-    fn addr(&self, use_kind: &str) -> Option<&str> {
+    pub(crate) fn addr(&self, use_kind: &str) -> Option<&str> {
         self.addresses
             .iter()
             .find(|a| a.use_kind == use_kind)
             .map(|a| a.address.as_str())
     }
 
-    fn to_json_val(&self) -> JsonVal {
+    pub(crate) fn to_json_val(&self) -> JsonVal {
         let mut m = BTreeMap::new();
         m.insert("node".to_string(), JsonVal::Num(u64::from(self.node)));
         m.insert("stint".to_string(), JsonVal::Num(self.stint));
@@ -973,7 +977,7 @@ impl MemberEntry {
     }
 }
 
-fn parse_addresses_val(val: &JsonVal) -> Vec<MemberAddr> {
+pub(crate) fn parse_addresses_val(val: &JsonVal) -> Vec<MemberAddr> {
     val.as_arr()
         .map(|arr| {
             arr.iter()
@@ -988,7 +992,7 @@ fn parse_addresses_val(val: &JsonVal) -> Vec<MemberAddr> {
         .unwrap_or_default()
 }
 
-fn parse_members_from_record(rec: &JsonVal) -> Result<Vec<MemberEntry>, (i32, String)> {
+pub(crate) fn parse_members_from_record(rec: &JsonVal) -> Result<Vec<MemberEntry>, (i32, String)> {
     let arr = rec
         .get("members")
         .and_then(JsonVal::as_arr)
@@ -1014,15 +1018,15 @@ fn parse_members_from_record(rec: &JsonVal) -> Result<Vec<MemberEntry>, (i32, St
     Ok(out)
 }
 
-fn quorum(n: usize) -> usize {
+pub(crate) fn quorum(n: usize) -> usize {
     n / 2 + 1
 }
 
-fn survives(n: usize) -> usize {
+pub(crate) fn survives(n: usize) -> usize {
     if n == 0 { 0 } else { n - quorum(n) }
 }
 
-fn format_members_summary(members: &[MemberEntry]) -> String {
+pub(crate) fn format_members_summary(members: &[MemberEntry]) -> String {
     let mut out = String::new();
     for (i, m) in members.iter().enumerate() {
         if i > 0 {
@@ -1070,7 +1074,7 @@ fn require_yes_if_needed(
 /// Resolves the primary admin address for `partition` starting from `seed_addr`,
 /// verifying `GET /admin/node` on the initial node and following `leader_admin`
 /// hops when needed. Returns `(admin_addr, members_snapshot)`.
-fn resolve_primary(
+pub(crate) fn resolve_primary(
     client: &HttpClient,
     seed_addr: &str,
     partition: u32,
@@ -1175,7 +1179,7 @@ fn resolve_primary(
     }
 }
 
-fn parse_duration(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
     let raw = raw.trim();
     if let Some(ms) = raw.strip_suffix("ms") {
         let n: u64 = ms
@@ -1197,7 +1201,7 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
-fn parse_member_spec(spec: &str) -> Result<MemberEntry, String> {
+pub(crate) fn parse_member_spec(spec: &str) -> Result<MemberEntry, String> {
     let parts: Vec<&str> = spec.split(',').collect();
     if parts.is_empty() {
         return Err(format!("empty --member specification {spec:?}"));
@@ -1271,7 +1275,7 @@ fn parse_member_spec(spec: &str) -> Result<MemberEntry, String> {
     })
 }
 
-fn merge_addresses(
+pub(crate) fn merge_addresses(
     base: Vec<MemberAddr>,
     peer: Option<&str>,
     client: Option<&str>,
@@ -1500,7 +1504,7 @@ fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
     Ok(parsed)
 }
 
-fn parse_u32_pos(args: &[String], idx: usize, name: &str) -> Result<u32, (i32, String)> {
+pub(crate) fn parse_u32_pos(args: &[String], idx: usize, name: &str) -> Result<u32, (i32, String)> {
     let raw = args
         .get(idx)
         .ok_or_else(|| (EXIT_USAGE, format!("missing required argument <{name}>")))?;
@@ -1508,7 +1512,11 @@ fn parse_u32_pos(args: &[String], idx: usize, name: &str) -> Result<u32, (i32, S
         .map_err(|_| (EXIT_USAGE, format!("invalid {name} {raw:?}")))
 }
 
-fn parse_node_pos(args: &[String], idx: usize, name: &str) -> Result<u16, (i32, String)> {
+pub(crate) fn parse_node_pos(
+    args: &[String],
+    idx: usize,
+    name: &str,
+) -> Result<u16, (i32, String)> {
     let raw = args
         .get(idx)
         .ok_or_else(|| (EXIT_USAGE, format!("missing required argument <{name}>")))?;
@@ -1701,7 +1709,7 @@ fn cmd_members(
     Ok(())
 }
 
-fn submit_change_following_leader(
+pub(crate) fn submit_change_following_leader(
     client: &HttpClient,
     start_addr: &str,
     partition: u32,
@@ -1924,7 +1932,7 @@ fn extract_learner_from_change(change: &JsonVal) -> Option<(u16, u64)> {
     }
 }
 
-fn drop_change_on_primary(
+pub(crate) fn drop_change_on_primary(
     client: &HttpClient,
     start_addr: &str,
     partition: u32,
@@ -2621,7 +2629,7 @@ fn build_expected_from_change(change: &JsonVal) -> Option<String> {
 /// Counts how many distinct non-empty, non-learner members of `members`
 /// matching `(partition, cluster, m.node)` report a durable superblock epoch
 /// `>= required_epoch` (never counting in-memory `epoch` alone).
-fn count_durable_epoch(
+pub(crate) fn count_durable_epoch(
     client: &HttpClient,
     partition: u32,
     cluster: Option<u64>,

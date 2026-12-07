@@ -7,6 +7,7 @@
 
 mod archive_cli;
 mod members_cli;
+mod ops_cli;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -24,6 +25,8 @@ fn main() {
             archive_cli::run(&raw_args[2..], true, &mut out, &mut err)
         } else if members_cli::matches(&raw_args) {
             members_cli::run(&raw_args, &mut out, &mut err)
+        } else if ops_cli::matches(&raw_args) {
+            ops_cli::run(&raw_args, &mut out, &mut err)
         } else {
             let args = raw_args
                 .into_iter()
