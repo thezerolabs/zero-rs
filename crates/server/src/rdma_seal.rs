@@ -360,7 +360,7 @@ struct KeyTableInner {
 impl KeyTableInner {
     fn allocate_generation(&self) -> Option<u64> {
         self.next_gen
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 cur.checked_add(1)
             })
             .ok()

@@ -11,7 +11,7 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -954,7 +954,7 @@ fn tls_without_trusted_fabric_and_without_keys_stays_on_tls() {
     let in_a = Collector::new();
     let in_b = Collector::new();
     a.start(in_a).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     assert!(!a.rdma_thread_started());
     assert!(!b.rdma_thread_started());
@@ -1000,8 +1000,8 @@ fn tls_without_trusted_fabric_seals_every_fragment() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma("sealed TLS RDMA sessions reach Rdma", &a, &b, &in_a, &in_b);
 
@@ -1090,8 +1090,8 @@ fn one_trusted_fabric_and_one_default_stays_sealed() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma(
         "mixed trusted_fabric pair opens sealed session",
@@ -1144,8 +1144,8 @@ fn tls_with_trusted_fabric_is_unsealed() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma(
         "trusted_fabric pair opens unsealed session",
@@ -1195,8 +1195,8 @@ fn a_fragment_that_fails_to_open_ends_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma("sealed session Rdma before tamper", &a, &b, &in_a, &in_b);
 
@@ -1266,8 +1266,8 @@ fn keys_changed_end_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma("sealed session Rdma before key clear", &a, &b, &in_a, &in_b);
 
@@ -1319,8 +1319,8 @@ fn keys_changed_on_revocation_ends_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma(
         "sealed session Rdma before revocation",
@@ -1537,8 +1537,8 @@ fn sealed_over_the_device() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(Arc::clone(&in_a)).unwrap();
-    b.start(Arc::clone(&in_b)).unwrap();
+    a.start(in_a.clone()).unwrap();
+    b.start(in_b.clone()).unwrap();
 
     bring_up_rdma(
         "real device sealed TLS RDMA sessions reach Rdma",
@@ -1557,19 +1557,19 @@ fn sealed_over_the_device() {
     assert!(keys_b.generation(0, Direction::Out).is_some());
     assert!(keys_b.generation(0, Direction::In).is_some());
 
-    let mut sent_ab: BTreeMap<Lane, Vec<u64>> = BTreeMap::new();
-    let mut sent_ba: BTreeMap<Lane, Vec<u64>> = BTreeMap::new();
+    let mut sent_ab: [Vec<u64>; 3] = Default::default();
+    let mut sent_ba: [Vec<u64>; 3] = Default::default();
     let mut seq = 1u64;
     let payload_sizes = [32usize, 256, 4096];
     for (idx, lane) in Lane::ALL.into_iter().enumerate() {
         let marker = vec![0xA0u8.wrapping_add(idx as u8); payload_sizes[idx]];
         for _ in 0..20 {
             send_guaranteed(&a, 1, make_marked_msg(lane, 0, 0, seq, &marker));
-            sent_ab.entry(lane).or_default().push(seq);
+            sent_ab[lane.index()].push(seq);
             seq += 1;
 
             send_guaranteed(&b, 0, make_marked_msg(lane, 0, 1, seq, &marker));
-            sent_ba.entry(lane).or_default().push(seq);
+            sent_ba[lane.index()].push(seq);
             seq += 1;
         }
     }
@@ -1578,18 +1578,17 @@ fn sealed_over_the_device() {
         in_a.len() == 60 && in_b.len() == 60
     });
 
-    let verify_order =
-        |got: Vec<Bytes>, expected_sender: u16, expected: &BTreeMap<Lane, Vec<u64>>| {
-            let mut by_lane: BTreeMap<Lane, Vec<u64>> = BTreeMap::new();
-            let mut seen = HashSet::new();
-            for msg in got {
-                assert_eq!(msg_sender(&msg), expected_sender);
-                let s = msg_seq(&msg);
-                assert!(seen.insert(s), "duplicate message seq {s}");
-                by_lane.entry(message_lane(&msg)).or_default().push(s);
-            }
-            assert_eq!(&by_lane, expected);
-        };
+    let verify_order = |got: Vec<Bytes>, expected_sender: u16, expected: &[Vec<u64>; 3]| {
+        let mut by_lane: [Vec<u64>; 3] = Default::default();
+        let mut seen = HashSet::new();
+        for msg in got {
+            assert_eq!(msg_sender(&msg), expected_sender);
+            let s = msg_seq(&msg);
+            assert!(seen.insert(s), "duplicate message seq {s}");
+            by_lane[message_lane(&msg).index()].push(s);
+        }
+        assert_eq!(&by_lane, expected);
+    };
     verify_order(in_b.snapshot(), 0, &sent_ab);
     verify_order(in_a.snapshot(), 1, &sent_ba);
 
