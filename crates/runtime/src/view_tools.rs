@@ -4282,6 +4282,8 @@ mod tests {
             base: Lsn::ZERO,
             base_chain_hash: 0,
             recovering: false,
+            exposed: false,
+            q_rec: 0,
         };
         assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
         drop(store);
@@ -4540,6 +4542,8 @@ mod tests {
             base: Lsn::ZERO,
             base_chain_hash: 0,
             recovering: false,
+            exposed: false,
+            q_rec: 0,
         };
         assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
         drop(store);
@@ -4902,6 +4906,8 @@ mod tests {
             base: Lsn::ZERO,
             base_chain_hash: 0,
             recovering: false,
+            exposed: false,
+            q_rec: 0,
         };
         assert_eq!(store.run(DiskOp::Superblock(sb1)), DiskDone::Done);
         let old_twin = fs::read(meta_path.join("superblock.1")).unwrap();
