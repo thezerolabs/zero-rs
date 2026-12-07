@@ -2612,7 +2612,9 @@ impl SegmentStore {
         }
         for (&first, parked) in &self.park.entries {
             if first > self.base && parked.mark.is_incarnation() {
-                seen.insert(first, parked.intact);
+                seen.entry(first)
+                    .and_modify(|intact| *intact |= parked.intact)
+                    .or_insert(parked.intact);
             }
         }
         let mut out = Vec::with_capacity(seen.len());

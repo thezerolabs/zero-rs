@@ -903,8 +903,8 @@ struct Node {
     /// the running replica instance.
     incarnation_changes_seen: usize,
     /// Whether `lost_memory` was observed set on the running replica instance,
-    /// paired with the incarnation at which it was observed.
-    had_lost_memory: Option<u32>,
+    /// paired with `(incarnation, epoch, commit_floor)` when first observed.
+    had_lost_memory: Option<(u32, u32, u64)>,
     /// Additional per-node wall-clock offset in milliseconds.
     wall_offset_ms: u64,
 }
@@ -2220,6 +2220,11 @@ impl ClusterWorld {
     /// collector's own contribution alongside received peer DVCs.
     fn record_own_dvc(&mut self, i: usize) {
         let node_id = self.nodes[i].node_id;
+        let sb_inc_nonzero = self.nodes[i].store.as_ref().is_some_and(|s| {
+            s.superblock_states()
+                .first()
+                .is_some_and(|sb| sb.incarnation > 0)
+        });
         let Some(r) = self.nodes[i].replica.as_ref() else {
             return;
         };
@@ -2229,27 +2234,44 @@ impl ClusterWorld {
         }
         let (inc, inc_at) = r.log_incarnation();
         let auto_allowed = r.config().on_loss == OnLoss::Automatic
-            && (r.config().memory_acks.is_on() || r.exposed() || r.lost_memory() || inc > 0);
-        let entry = self
+            && (r.config().memory_acks.is_on()
+                || r.exposed()
+                || r.lost_memory()
+                || inc > 0
+                || sb_inc_nonzero);
+        match self
             .view_dvc_received
             .entry((i, r.epoch(), r.view()))
             .or_default()
             .entry(node_id)
-            .or_default();
-        entry.lost |= r.lost_memory();
-        entry.accept_loss |= r.accept_loss_set();
-        entry.auto_allowed = auto_allowed;
-        entry.q_rec = r.q_rec();
-        entry.incarnation = inc;
-        entry.incarnation_at = inc_at;
+        {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(DvcFact {
+                    lost: r.lost_memory(),
+                    accept_loss: r.accept_loss_set(),
+                    auto_allowed,
+                    q_rec: r.q_rec(),
+                    incarnation: inc,
+                    incarnation_at: inc_at,
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                entry.lost |= r.lost_memory();
+                entry.accept_loss |= r.accept_loss_set();
+                entry.auto_allowed |= auto_allowed;
+            }
+        }
     }
 
-    /// Audits live replicated-memory invariants (`M1`, `M8`, `M9`, `M10`,
-    /// `M11`) on replica `i` at time `t`.
-    fn check_memory_invariants(&mut self, i: usize, _t: Nanos) {
+    /// Audits live replicated-memory invariants (`M1`, `M4`, `M8`, `M9`,
+    /// `M10`, `M11`) on replica `i` at time `t`.
+    fn check_memory_invariants(&mut self, i: usize, t: Nanos) {
+        let local_now = self.local(i, t);
         let ClusterWorld {
             nodes,
             history,
+            archive,
             view_dvc_received,
             ..
         } = self;
@@ -2262,6 +2284,7 @@ impl ClusterWorld {
         let cm = r.commit_mem().0;
         let c = r.commit().0;
         let inc = r.incarnation();
+        let epoch = r.epoch();
         let mem_on = r.config().memory_acks.is_on();
         if !mem_on && cm > c {
             history.broke(
@@ -2279,11 +2302,12 @@ impl ClusterWorld {
                 .quorum()
                 .map_or(0, |mq| mq.count(r.member_list().len()) as u8);
             // Record every batch in `(prev_cm, cm]` as memory-committed and
-            // check `ExposureOrder` whenever the primary had to count its own
-            // unsynced head (`cm > r.held()` and fewer than `q` other voting
-            // members already held/memory-acked the batch).
+            // check `ExposureOrder` / `BacklogBounded` whenever the primary
+            // had to count its own unsynced head (`b.last > r.held()` and
+            // fewer than `q` other voting members already held/memory-acked
+            // the batch).
             let base = r.base().0;
-            let mut primary_counted_unsynced = false;
+            let mut primary_needed_ceiling = 0u64;
             let mut cur = cm;
             while cur > prev_cm && cur > base {
                 let Some(b) = r.batch_holding(Lsn(cur)) else {
@@ -2292,15 +2316,24 @@ impl ClusterWorld {
                 if b.intact
                     && let Some(bh) = b.hash
                 {
+                    history.note_mem_committed(inc, b.first.0, b.last.0, bh);
                     let other_holders = if r.role() == Role::Primary
                         && r.member_role() == MemberRole::Member
                         && mem_on
                         && q > 0
                     {
-                        let peer_mem = history
-                            .mem_acked_by
-                            .get(&(inc, b.first.0, bh))
-                            .map_or(0, |set| set.iter().filter(|&&(n, _)| n != node_id).count());
+                        let peer_mem =
+                            history
+                                .mem_acked_by
+                                .get(&(inc, b.first.0, bh))
+                                .map_or(0, |set| {
+                                    set.iter()
+                                        .filter(|&&(n, st)| {
+                                            n != node_id
+                                                && r.member_list().position_of(n, st).is_some()
+                                        })
+                                        .count()
+                                });
                         let peer_dur = r
                             .member_list()
                             .iter()
@@ -2317,7 +2350,15 @@ impl ClusterWorld {
                                         .get(&k)
                                         .is_some_and(|h| h.get(&b.first.0) == Some(&bh))
                                         || history
+                                            .durable_lost
+                                            .get(&k)
+                                            .is_some_and(|l| l.contains(&(b.first.0, bh)))
+                                        || history
                                             .durable_base
+                                            .get(&k)
+                                            .is_some_and(|&db| db >= b.last.0)
+                                        || history
+                                            .durable_lost_base
                                             .get(&k)
                                             .is_some_and(|&db| db >= b.last.0))
                             })
@@ -2328,37 +2369,64 @@ impl ClusterWorld {
                     };
                     let needed_own = b.last.0 > r.held().0 && other_holders < usize::from(q);
                     if needed_own {
-                        primary_counted_unsynced = true;
+                        primary_needed_ceiling = primary_needed_ceiling.max(b.last.0);
                     }
                     let primary_exposed = r.role() == Role::Primary
                         && r.member_role() == MemberRole::Member
                         && (needed_own || (r.exposed() && r.q_rec() > 0 && r.q_rec() <= q));
                     if primary_exposed {
-                        history.note_mem_ack(inc, node_id, stint, b.first.0, b.last.0, bh);
-                    } else {
-                        history
-                            .mem_committed
-                            .entry((inc, b.last.0))
-                            .or_insert((b.first.0, bh));
+                        history.note_mem_ack(inc, node_id, stint, b.first.0, bh);
                     }
                 }
                 cur = b.first.0.saturating_sub(1);
             }
-            if primary_counted_unsynced && let Some(store) = node.store.as_ref() {
-                let states = store.superblock_states();
-                history.check_exposure_order(
-                    node_id,
-                    q,
-                    &states,
-                    "advanced commit_mem counting its own unsynced head",
-                );
+            if primary_needed_ceiling > 0 {
+                if let Some(store) = node.store.as_ref() {
+                    let states = store.superblock_states();
+                    history.check_exposure_order(
+                        node_id,
+                        q,
+                        &states,
+                        "advanced commit_mem counting its own unsynced head",
+                    );
+                }
+                if let MemoryAcks::On {
+                    max_unsynced_bytes,
+                    max_unsynced_age,
+                    ..
+                } = r.config().memory_acks
+                {
+                    let floor = r.held().0.max(base);
+                    let mut acked_bytes = 0u64;
+                    let mut scan = primary_needed_ceiling;
+                    while scan > floor {
+                        let Some(b) = r.batch_holding(Lsn(scan)) else {
+                            break;
+                        };
+                        if b.intact
+                            && let Some(bh) = b.hash
+                        {
+                            acked_bytes = acked_bytes
+                                .saturating_add(archive.get(&bh).map_or(0, |f| f.len() as u64));
+                        }
+                        scan = b.first.0.saturating_sub(1);
+                    }
+                    let oldest_age = r.memory_stats(local_now).oldest_unsynced_age;
+                    history.check_backlog_bounded(
+                        node_id,
+                        acked_bytes,
+                        max_unsynced_bytes,
+                        oldest_age,
+                        max_unsynced_age,
+                        "advanced commit_mem counting its own unsynced head",
+                    );
+                }
             }
         }
         let changes_len = r.incarnation_changes().len();
         if changes_len > node.incarnation_changes_seen {
             let new_changes: Vec<_> =
                 r.incarnation_changes()[node.incarnation_changes_seen..].to_vec();
-            let epoch = r.epoch();
             let n = r.member_list().len();
             let q = zr_cluster::quorum(n);
             let rq = r.config().restart_quorum.unwrap_or(q).clamp(q, n);
@@ -2366,8 +2434,8 @@ impl ClusterWorld {
             node.incarnation_changes_seen = changes_len;
             for change in new_changes {
                 history.note_incarnation_decision(&change);
-                if let Some(dvcs) = view_dvc_received.get(&(i, epoch, change.view)) {
-                    match change.cause {
+                match view_dvc_received.get(&(i, epoch, change.view)) {
+                    Some(dvcs) => match change.cause {
                         IncarnationCause::Automatic => {
                             let all_n = dvcs.len() >= n;
                             let all_auto = dvcs.values().all(|d| d.auto_allowed);
@@ -2405,21 +2473,33 @@ impl ClusterWorld {
                                 );
                             }
                         }
+                    },
+                    None => {
+                        history.broke(
+                            ClusterRule::OneDecider,
+                            format!(
+                                "node {node_id} decided incarnation {} in epoch {epoch} view {} with no recorded DoViewChange set",
+                                change.incarnation, change.view
+                            ),
+                        );
                     }
                 }
             }
         }
         if r.lost_memory() {
-            node.had_lost_memory.get_or_insert(inc);
-        } else if let Some(lost_inc) = node.had_lost_memory.take()
-            && r.role() == Role::ViewChange
+            node.had_lost_memory.get_or_insert((inc, epoch, c));
+        } else if let Some((lost_inc, lost_epoch, lost_commit_floor)) = node.had_lost_memory.take()
+            && r.role() != Role::Recovering
             && inc == lost_inc
-            && r.held() < r.commit()
+            && epoch == lost_epoch
+            && (r.held().0 < lost_commit_floor
+                || (r.role() == Role::ViewChange && r.held() < r.commit()))
         {
             history.broke(
                 ClusterRule::LostMemoryRule,
                 format!(
-                    "node {node_id} cleared lost_memory in view change before durable catch-up (held {} < commit {})",
+                    "node {node_id} cleared lost_memory in {:?} before durable catch-up (held {}, commit {}, floor {lost_commit_floor})",
+                    r.role(),
                     r.held(),
                     r.commit()
                 ),
@@ -2611,10 +2691,9 @@ impl ClusterWorld {
                                             "sent PrepareOk with memory > head",
                                         );
                                         if is_voter {
-                                            for (first, last, bh) in batches {
-                                                self.history.note_mem_ack(
-                                                    inc, node_id, stint, first, last, bh,
-                                                );
+                                            for (first, _, bh) in batches {
+                                                self.history
+                                                    .note_mem_ack(inc, node_id, stint, first, bh);
                                             }
                                         }
                                     }
@@ -3159,13 +3238,15 @@ impl ClusterWorld {
         for node in &mut self.nodes {
             node.links[i].conn = Conn::None;
         }
-        let node = &mut self.nodes[i];
-        node.restart_at = None;
-        if node.crash_first {
-            node.crash_first = false;
-            node.disk.crash();
+        if self.nodes[i].crash_first {
+            let (nid, st) = (self.nodes[i].node_id, self.nodes[i].stint);
+            self.history.note_unclean_stop(nid, st);
+            self.nodes[i].crash_first = false;
+            self.nodes[i].disk.crash();
             self.report.crashes += 1;
         }
+        let node = &mut self.nodes[i];
+        node.restart_at = None;
         node.starts += 1;
         self.report.starts += 1;
         let seed = self.cfg.seed ^ ((i as u64) << 48) ^ (node.starts << 32);
@@ -3256,7 +3337,9 @@ impl ClusterWorld {
                             base_lsn > 0 && r.hash_at(Lsn(base_lsn)).is_some_and(|h| h != 0);
                         let commit_lsn = r.commit().0;
                         let commit_mem_lsn = r.commit_mem().0;
-                        let lost_mem = r.lost_memory().then_some(r.incarnation());
+                        let lost_mem =
+                            r.lost_memory()
+                                .then_some((r.incarnation(), r.epoch(), commit_lsn));
                         for fi in &boot_incs {
                             if fi.first <= commit_lsn && fi.body.incarnation > 0 {
                                 self.known_boundaries.insert(
@@ -3283,9 +3366,14 @@ impl ClusterWorld {
                             }
                         }
                         self.held(i);
+                        let chosen_boundaries: Vec<(u32, Lsn, u64)> = self
+                            .known_boundaries
+                            .iter()
+                            .map(|(&inc, &(lsn, at))| (inc, lsn, at))
+                            .collect();
                         if let Some(s) = self.served.as_mut() {
                             if let Some(r) = self.nodes[i].replica.as_mut() {
-                                s.started(i, open, r, &mut self.history);
+                                s.started(i, open, r, &chosen_boundaries, &mut self.history);
                             }
                         } else if let Some(mut b) = self.blobs.take() {
                             if let Some(r) = self.nodes[i].replica.as_ref() {

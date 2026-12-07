@@ -228,7 +228,9 @@ fn double_loss_under_all_survives_while_majority_loss_under_majority_opens_incar
         held(world.check());
     }
 
-    // Part B: `Majority` on 3 nodes with 2 of 3 crashing unsynced opens incarnation 1.
+    // Part B: `Majority` on 3 nodes (`Q = 2`, `k = 2`) with 2 of 3 crashing
+    // unsynced while the 3rd keeps its memory (`kept = 1 < k = 2`) opens
+    // incarnation 1 automatically once all 3 reconnect.
     for (idx, store) in stores(211).into_iter().enumerate() {
         let cfg = slow_disk_cfg(
             211 + idx as u64,
@@ -245,17 +247,28 @@ fn double_loss_under_all_survives_while_majority_loss_under_majority_opens_incar
             .expect("warm write");
         wait_all_exposed(&mut world, 5_000 * MS);
 
+        // Isolate the 3rd member so `target` is memory-acknowledged only by
+        // the majority `{p, (p + 1) % 3}` while `survivor` keeps its memory.
+        let partner = (p + 1) % 3;
+        let survivor = (p + 2) % 3;
+        world.isolate(survivor, true);
+
         let target = world
             .write_with_promise(p, Promise::Replicated)
             .expect("replicated write");
         wait_commit_mem_ahead(&mut world, p, target, 100 * MS);
 
-        // Crash all 3 replicas while `target` is still unsynced so every disk
-        // drops `target` and starts with `lost_memory`.
-        world.power_cut(&[0, 1, 2]);
-        for i in 0..3 {
-            world.restart(i);
-        }
+        // Crash ONLY the 2 majority holders while `target` is unsynced, then
+        // heal `survivor` and restart the 2 crashed nodes: `survivor` keeps
+        // memory (`kept = 1`), below `k = 2`, so incarnation 1 must open.
+        world.power_cut(&[p, partner]);
+        world.isolate(survivor, false);
+        world.restart(p);
+        world.restart(partner);
+        assert!(
+            !world.replica(survivor).unwrap().lost_memory(),
+            "isolated 3rd member must keep its memory (`kept = 1 < k = 2`)"
+        );
 
         let settled = world.settle(SETTLE).expect("automatic incarnation settles");
         assert!(
@@ -826,7 +839,7 @@ fn slow_disk_backlog_bounds_cap_memory_acknowledgements() {
     // Burst writes while disks are slow; `M4` is checked on every PrepareOk.
     let mut overloaded = 0u64;
     let mut taken = 0u64;
-    for step in 0..80 {
+    for step in 0u64..80 {
         if let Some(leader) = world.primary() {
             match world.write_with_promise(leader, Promise::Replicated) {
                 Ok(_) => taken += 1,
@@ -834,7 +847,7 @@ fn slow_disk_backlog_bounds_cap_memory_acknowledgements() {
                 Err(_) => {}
             }
         }
-        world.advance(if step % 3 == 0 { 2 * MS } else { MS });
+        world.advance(if step.is_multiple_of(3) { 2 * MS } else { MS });
     }
     assert!(taken > 0, "at least some writes must be accepted");
     assert!(
@@ -941,8 +954,8 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
     // Step finely until ONE of A or B decides incarnation 1 as collector, then
     // immediately isolate that collector BEFORE the other declares the view.
     let mut decider = None;
-    for _ in 0..2_000 {
-        world.advance(MS);
+    for _ in 0..10_000 {
+        world.advance(200_000);
         for cand in [a, b] {
             if world.replica(cand).is_some_and(|r| r.incarnation() == 1) {
                 let other = if cand == a { b } else { a };
@@ -957,13 +970,8 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
             break;
         }
     }
-    let Some((collector, partner)) = decider else {
-        // If both already declared in the same millisecond, verify clean settle.
-        world.heal_links();
-        world.settle(SETTLE).expect("settle fallback");
-        held(world.check());
-        return;
-    };
+    let (collector, partner) =
+        decider.expect("collector must decide incarnation 1 before partner declares the view");
 
     // Heal partner and C (C kept memory -> k = 1 satisfied with NO waiver!).
     // Partner and C form a higher view in incarnation 0 and commit durably.
@@ -1049,13 +1057,19 @@ fn startview_drops_and_snapshot_installs_across_incarnation_entries() {
         let mut world = ClusterWorld::new(cfg);
         world.set_wall_base_ms(1_700_000_000_000);
         let p = wait_primary(&mut world, 10_000 * MS);
+        let _ = world
+            .write_with_promise(p, Promise::Replicated)
+            .expect("warm replicated write");
+        wait_all_exposed(&mut world, 15_000 * MS);
         for _ in 0..10 {
-            let _ = world.write_with_promise(p, Promise::Replicated);
+            if let Some(leader) = world.primary() {
+                let _ = world.write_with_promise(leader, Promise::Replicated);
+            }
             world.advance(5 * MS);
         }
-        // Trigger an all-node crash while drops are active so StartViews drop
-        // and backups must catch up across the incarnation entry via Prepare,
-        // Commit, Headers, or snapshot install.
+        // Trigger an all-node crash while exposed and while drops are active so
+        // StartViews drop and backups must catch up across the incarnation
+        // entry via Prepare, Commit, Headers, or snapshot install.
         world.power_cut(&[0, 1, 2]);
         for i in 0..3 {
             world.restart(i);
@@ -1069,6 +1083,12 @@ fn startview_drops_and_snapshot_installs_across_incarnation_entries() {
         world
             .settle(SETTLE)
             .expect("settles across dropped StartViews");
+        for i in 0..3 {
+            assert!(
+                world.replica(i).unwrap().incarnation() >= 1,
+                "replica {i} must advance to at least incarnation 1 across dropped StartViews"
+            );
+        }
         held(world.check());
     }
 }

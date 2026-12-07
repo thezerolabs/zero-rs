@@ -38,7 +38,8 @@ use zr_base::chain::siphash24;
 use zr_core::{Lsn, Records};
 use zr_wal::segments::{
     BatchMark, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, Scanned,
-    Step, check_replica_frame, class_log, encode_replica_frame, replica_frame_batch, scan_segment,
+    Step, check_replica_frame, check_replica_frame_with_mark, class_log, encode_replica_frame,
+    encode_replica_frame_with_mark, replica_frame_batch, scan_segment,
 };
 use zr_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -138,18 +139,22 @@ fn scan(layout: Layout, segment_units: u32, seq: u64, bodies_from: u64, bytes: &
                 mark.encode(layout, &mut again);
                 assert_eq!(again, padded(part, unit), "a mark does not write back");
             }
-            ItemKind::Frame { header, whole, .. } => {
+            ItemKind::Frame {
+                header,
+                mark,
+                whole,
+            } => {
                 assert_eq!(item.units, layout.frame_units(header.len()));
                 assert!(next <= segment_units, "a frame past the end of the segment");
                 let frame = padded(part, item.units as usize * unit);
-                let checked = check_replica_frame(&frame, layout);
-                assert!(checked.is_none_or(|h| h == *header));
+                let checked = check_replica_frame_with_mark(&frame, layout);
+                assert!(checked.is_none_or(|(h, m)| h == *header && m == *mark));
                 let read = header.first.0 >= bodies_from;
                 assert_eq!(*whole, !read || checked.is_some(), "a body misjudged");
                 if let Some(batch) = replica_frame_batch(&frame, layout) {
                     let mut again = Vec::new();
-                    let made = encode_replica_frame(&mut again, layout, &batch);
-                    assert_eq!(made.ok(), Some(*header));
+                    let made = encode_replica_frame_with_mark(&mut again, layout, &batch);
+                    assert_eq!(made.ok(), Some((*header, *mark)));
                     assert_eq!(again, frame, "a frame does not write back");
                 }
             }
@@ -310,9 +315,15 @@ fn any_mark(input: &mut Input<'_>, layout: Layout) -> (Mark, u64, u64, bool) {
     for _ in 0..input.below(4) {
         let place = u32::from(input.u16());
         let header = any_header(input);
+        let mark = match input.byte() % 3 {
+            0 => BatchMark::Plain,
+            1 => BatchMark::Group,
+            _ => BatchMark::Incarnation,
+        };
         let units = header.len().div_ceil(layout.unit()) as u64;
         let frame = header.first.0 >= 1
             && header.count >= 1
+            && (!mark.is_control() || header.count == 1)
             && header
                 .first
                 .0
@@ -324,7 +335,7 @@ fn any_mark(input: &mut Input<'_>, layout: Layout) -> (Mark, u64, u64, bool) {
         copies.push(HeaderCopy {
             unit: place,
             header,
-            mark: BatchMark::Plain,
+            mark,
         });
     }
     let mark = Mark {

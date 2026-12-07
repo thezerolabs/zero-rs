@@ -81,16 +81,17 @@ impl SnapshotFiles {
         Some(lsn)
     }
 
-    /// Removes every intact snapshot file in this store and syncs the
+    /// Removes the listed snapshot files from this store and syncs the
     /// directory. Used when a replica discards stale snapshots that lie past a
-    /// committed incarnation boundary.
-    pub(crate) fn remove_all(&self) {
-        let Ok(list) = self.intact() else {
+    /// committed incarnation boundary while leaving valid older snapshots
+    /// intact.
+    pub(crate) fn remove_lsns(&self, lsns: &[Lsn]) {
+        if lsns.is_empty() {
             return;
-        };
+        }
         let dir = self.disk.dir(&self.dir);
         self.disk.undisturbed(|| {
-            for (lsn, _) in list {
+            for &lsn in lsns {
                 let _ = dir.remove(&FileSnapshotStore::file_name(lsn));
             }
             let _ = dir.sync();

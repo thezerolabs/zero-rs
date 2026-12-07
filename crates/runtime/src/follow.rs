@@ -3181,8 +3181,9 @@ mod tests {
     #[test]
     fn group_pin_cap_counts_segment_store_across_segments_and_park() {
         use bytes::Bytes;
-        use zr_cluster::{DiskDone, DiskOp};
-        use zr_core::Records;
+        use zr_cluster::{DiskDone, DiskOp, encode_incarnation_entry_batch};
+        use zr_core::record::IncarnationBody;
+        use zr_core::{Records, Timestamp};
         use zr_io::{SimClock, SimDisk};
         use zr_store::batches::BatchStore;
         use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
@@ -3196,8 +3197,9 @@ mod tests {
 
         let mut parent = 0u64;
         let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
-        // 9 two-record batches (LSNs 1..=18) force rotation across at least 2 segments.
-        for i in 0u64..9 {
+        // 8 two-record plain batches (LSNs 1..=16) plus 1 incarnation entry
+        // batch (LSN 17) force rotation across at least 2 segments.
+        for i in 0u64..8 {
             let first = 1 + i * 2;
             let mut recs = Records::new();
             recs.push(b"rec-a");
@@ -3213,6 +3215,29 @@ mod tests {
             );
             frames.push((first, frame));
         }
+        let mut inc_frame = Vec::new();
+        parent = encode_incarnation_entry_batch(
+            &mut inc_frame,
+            17,
+            2,
+            parent,
+            Timestamp(100),
+            &IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn(16),
+                hash: parent,
+                decided_at: 1_700_000_000_000,
+            },
+        )
+        .expect("encode incarnation");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 17,
+                frame: Bytes::from(inc_frame.clone()),
+            }),
+            DiskDone::Done
+        );
+        frames.push((17, inc_frame));
 
         let seg_count = disk
             .dir("log")
@@ -3226,18 +3251,19 @@ mod tests {
             "expected multi-segment rotation, got {seg_count}"
         );
 
-        // Write a duplicate of batch 17..=18 AND a park-only tail batch 19..=20
-        // into `park/` so we verify both deduplication and park-only straddling.
+        // Write a duplicate of incarnation batch 17 AND a park-only tail batch
+        // 18..=19 into `park/` so we verify deduplication, incarnation marks,
+        // and park-only straddling.
         let mut tail_recs = Records::new();
         tail_recs.push(b"park-a");
         tail_recs.push(b"park-b");
         let mut tail_frame = Vec::new();
-        let _ = encode_batch(&mut tail_frame, Lsn(19), 1, parent, &tail_recs);
+        let _ = encode_batch(&mut tail_frame, Lsn(18), 2, parent, &tail_recs);
         let park_dir = disk.dir("log").subdir(PARK_DIR).expect("park subdir");
         let park_meta = disk.dir("park-meta");
         BatchStore::format(&*park_dir, park_meta.clone(), 9, 0).expect("format park");
         let (mut park_store, _, _) = BatchStore::boot(park_dir, park_meta).expect("boot park");
-        for (first, frame) in [(17u64, frames[8].1.clone()), (19u64, tail_frame)] {
+        for (first, frame) in [(17u64, frames[8].1.clone()), (18u64, tail_frame)] {
             assert_eq!(
                 park_store.run(DiskOp::Append {
                     first,
@@ -3254,10 +3280,10 @@ mod tests {
         assert_eq!(cap.held_batches(Lsn(1)), Some(10)); // 9 in segments + 1 unique in park
         assert_eq!(cap.held_batches(Lsn(2)), Some(10)); // straddles batch 1..=2
         assert_eq!(cap.held_batches(Lsn(3)), Some(9)); // batch 1..=2 below from
-        assert_eq!(cap.held_batches(Lsn(16)), Some(3)); // straddles 15..=16, plus 17..=18, 19..=20
-        assert_eq!(cap.held_batches(Lsn(17)), Some(2)); // 17..=18 (deduped) + 19..=20
-        assert_eq!(cap.held_batches(Lsn(19)), Some(1)); // park-only 19..=20
-        assert_eq!(cap.held_batches(Lsn(20)), Some(1)); // straddles park-only 19..=20
-        assert_eq!(cap.held_batches(Lsn(21)), Some(0));
+        assert_eq!(cap.held_batches(Lsn(16)), Some(3)); // straddles 15..=16, plus inc 17, plus 18..=19
+        assert_eq!(cap.held_batches(Lsn(17)), Some(2)); // inc 17 (deduped) + 18..=19
+        assert_eq!(cap.held_batches(Lsn(18)), Some(1)); // park-only 18..=19
+        assert_eq!(cap.held_batches(Lsn(19)), Some(1)); // straddles park-only 18..=19
+        assert_eq!(cap.held_batches(Lsn(20)), Some(0));
     }
 }

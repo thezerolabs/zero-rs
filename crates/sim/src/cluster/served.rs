@@ -733,8 +733,39 @@ impl Served {
         Some((core.incarnation(), core.incarnations().to_vec()))
     }
 
+    /// Removes only intact snapshot files on replica `i` that fail
+    /// [`Core::check_snapshot_against`] for `chosen_boundaries`, leaving valid
+    /// older snapshots intact.
+    fn prune_stale_snapshots(&self, i: usize, chosen_boundaries: &[(u32, Lsn, u64)]) -> usize {
+        if chosen_boundaries.is_empty() {
+            return 0;
+        }
+        let Ok(intact) = self.files[i].intact() else {
+            return 0;
+        };
+        let mut stale = Vec::new();
+        for (snap_at, bytes) in intact {
+            if let Ok(core) = Core::restore(
+                self.app.clone(),
+                self.cfg.partition,
+                self.cfg.idem_entries,
+                self.cfg.idem_bytes,
+                snap_at,
+                &bytes,
+            ) && core.check_snapshot_against(chosen_boundaries).is_err()
+            {
+                stale.push(snap_at);
+            }
+        }
+        let count = stale.len();
+        self.files[i].remove_lsns(&stale);
+        count
+    }
+
     /// Checks whether replica `i`'s standby stands past `chosen_boundaries`
-    /// and discards it if so, returning whether a discard occurred.
+    /// and discards it (pruning only stale snapshot files on disk and reopening
+    /// from any surviving valid snapshot) if so, returning whether a discard
+    /// occurred.
     pub(crate) fn check_standby_boundary(
         &mut self,
         i: usize,
@@ -743,19 +774,25 @@ impl Served {
         if chosen_boundaries.is_empty() {
             return false;
         }
+        let pruned = self.prune_stale_snapshots(i, chosen_boundaries);
         let Some(host) = self.hosts.get_mut(i).and_then(Option::as_mut) else {
-            return false;
+            return pruned > 0;
         };
         if let Some(refusal) = host.standby.discard_if_past_boundary(chosen_boundaries) {
+            let (open, point) = (host.open.clone(), host.member.point().clone());
             self.counts.snapshots_discarded += 1;
-            self.files[i].remove_all();
+            if let Ok(rebuilt) = self.standby(i, &open, &point)
+                && let Some(host) = self.hosts.get_mut(i).and_then(Option::as_mut)
+            {
+                host.standby = rebuilt;
+            }
             self.notes.push(format!(
                 "replica {i}: discarded standby snapshot past boundary: {}",
                 refusal.detail
             ));
             return true;
         }
-        false
+        pruned > 0
     }
 
     /// How many clients there are.
@@ -816,18 +853,32 @@ impl Served {
     }
 
     /// Replica `i` started: a member with no engine, and a standby from the
-    /// newest snapshot on its disk, each reading the log through `open`,
+    /// newest valid snapshot on its disk, each reading the log through `open`,
     /// which its store gave.
     pub(crate) fn started(
         &mut self,
         i: usize,
         open: OpenReader,
         replica: &mut Replica,
+        chosen_boundaries: &[(u32, Lsn, u64)],
         protocol: &mut History,
     ) {
         let point = ReadPoint::new();
         match self.standby(i, &open, &point) {
-            Ok(standby) => {
+            Ok(mut standby) => {
+                if !chosen_boundaries.is_empty() {
+                    let _ = self.prune_stale_snapshots(i, chosen_boundaries);
+                    if let Some(refusal) = standby.discard_if_past_boundary(chosen_boundaries) {
+                        self.counts.snapshots_discarded += 1;
+                        self.notes.push(format!(
+                            "replica {i}: discarded standby snapshot past boundary on start: {}",
+                            refusal.detail
+                        ));
+                        if let Ok(rebuilt) = self.standby(i, &open, &point) {
+                            standby = rebuilt;
+                        }
+                    }
+                }
                 if standby.core().applied() > Lsn::ZERO {
                     replica.note_time(
                         standby.core().applied(),
@@ -2287,6 +2338,29 @@ impl Served {
                 .is_some_and(|&(boundary, _, _)| pos > boundary)
         };
 
+        // Track every idempotency key whose `Promise::Replicated` answer in an
+        // earlier incarnation `i` was lost past closed boundary `H_i`, so we
+        // can verify `M5`: a later incarnation `j > i` must never answer
+        // `duplicate == true` from the lost entry without a genuine settled
+        // record decided after `H_i`.
+        let mut lost_replicated_idem: BTreeMap<(u128, &[u8], &[u8]), (u32, u64)> = BTreeMap::new();
+        for t in &self.told {
+            if t.promise == Promise::Replicated
+                && is_lost_in_settled(t.incarnation, t.position.0)
+                && let Some(idem) = t.idem
+                && let Some(&(boundary, _, _)) = protocol.settled_boundaries.get(&t.incarnation)
+            {
+                lost_replicated_idem
+                    .entry((idem.0, &t.key, &t.scope))
+                    .and_modify(|prev| {
+                        if t.incarnation > prev.0 {
+                            *prev = (t.incarnation, boundary);
+                        }
+                    })
+                    .or_insert((t.incarnation, boundary));
+            }
+        }
+
         // Every command acknowledged is in the log where it was told, unless it
         // was a `Promise::Replicated` answer past a closed incarnation boundary
         // (M2, M3, M5).
@@ -2298,6 +2372,30 @@ impl Served {
                 // Every settled LSN above `H_i` belongs to incarnation `>= i + 1`
                 // (possibly including a fresh retry of the same idempotency key).
                 continue;
+            }
+            if t.duplicate
+                && let Some(idem) = t.idem
+                && let Some(&(lost_inc, lost_boundary)) =
+                    lost_replicated_idem.get(&(idem.0, &t.key, &t.scope))
+                && t.incarnation > lost_inc
+            {
+                let scope_opt = (!t.scope.is_empty()).then_some(t.scope.as_slice());
+                let settled_at = decided.get(&(idem.0, t.key.as_slice(), scope_opt)).copied();
+                if settled_at != Some(t.position) || t.position.0 <= lost_boundary {
+                    protocol.broke(
+                        ClusterRule::MemoryOneOutcome,
+                        format!(
+                            "command {} in incarnation {} answered duplicate at {} for idempotency key {} lost in incarnation {} (boundary {}, settled at {:?})",
+                            t.token,
+                            t.incarnation,
+                            t.position,
+                            idem.0,
+                            lost_inc,
+                            lost_boundary,
+                            settled_at
+                        ),
+                    );
+                }
             }
             let rule = if t.duplicate {
                 Rule::Duplicate
@@ -2360,6 +2458,15 @@ impl Served {
                                 t.token, t.position
                             ),
                         );
+                        if t.duplicate && !protocol.settled_boundaries.is_empty() {
+                            protocol.broke(
+                                ClusterRule::MemoryOneOutcome,
+                                format!(
+                                    "duplicate command {} at {} (incarnation {}) does not match the settled log",
+                                    t.token, t.position, t.incarnation
+                                ),
+                            );
+                        }
                     }
                 }
                 Some(_) => {}

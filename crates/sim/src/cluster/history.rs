@@ -371,9 +371,9 @@ pub(crate) struct History {
     /// that had not yet reached disk durability when `(node_id, stint)` suffered
     /// an unclean stop (`crash`, `kill`, or `lose_disk`).
     pub unclean_mem_loss: BTreeMap<(u16, u64), BTreeSet<(u64, u64)>>,
-    /// Collector incarnation changes recorded during the run, keyed by new
-    /// incarnation number (`i + 1`).
-    pub decided_incarnations: BTreeMap<u32, IncarnationChange>,
+    /// Collector incarnation changes recorded during the run, keyed by
+    /// `(new_incarnation, view)`.
+    pub decided_incarnations: BTreeMap<(u32, u64), IncarnationChange>,
     /// Closed incarnation boundaries found in the settled log:
     /// `closed_incarnation -> (boundary, boundary_hash, decided_at_ms)`.
     pub settled_boundaries: BTreeMap<u32, (u64, u64, u64)>,
@@ -555,20 +555,25 @@ impl History {
         *entry = (*entry).max(lsn);
     }
 
-    /// Records that `(node_id, stint)` acknowledged batch `(first..=last, hash)`
-    /// in replicated memory during `incarnation`.
+    /// Records that batch `(first..=last, hash)` reached `commit_mem` during
+    /// `incarnation`.
+    pub fn note_mem_committed(&mut self, incarnation: u32, first: u64, last: u64, hash: u64) {
+        self.mem_committed
+            .entry((incarnation, last))
+            .or_insert((first, hash));
+    }
+
+    /// Records that `(node_id, stint)` acknowledged batch `(first, hash)` in
+    /// replicated memory during `incarnation` (without marking it committed
+    /// until `commit_mem` actually covers it).
     pub fn note_mem_ack(
         &mut self,
         incarnation: u32,
         node_id: u16,
         stint: u64,
         first: u64,
-        last: u64,
         hash: u64,
     ) {
-        self.mem_committed
-            .entry((incarnation, last))
-            .or_insert((first, hash));
         self.mem_acked_by
             .entry((incarnation, first, hash))
             .or_default()
@@ -597,29 +602,33 @@ impl History {
     /// Records a collector incarnation decision for [`ClusterRule::MemoryKept`]
     /// and [`ClusterRule::OneDecider`].
     pub fn note_incarnation_decision(&mut self, change: &IncarnationChange) {
-        if let Some(prev) = self.decided_incarnations.get(&change.incarnation) {
+        let key = (change.incarnation, change.view);
+        if let Some(prev) = self.decided_incarnations.get(&key) {
             if prev.boundary != change.boundary
                 || prev.boundary_hash != change.boundary_hash
                 || prev.decided_at != change.decided_at
+                || prev.cause != change.cause
             {
                 self.broke(
                     ClusterRule::OneDecider,
                     format!(
-                        "conflicting incarnation {} decisions: boundary {} ({:#x}) at {} vs boundary {} ({:#x}) at {}",
+                        "conflicting incarnation {} decisions in view {}: boundary {} ({:#x}, {:?}) at {} vs boundary {} ({:#x}, {:?}) at {}",
                         change.incarnation,
+                        change.view,
                         prev.boundary,
                         prev.boundary_hash,
+                        prev.cause,
                         prev.decided_at,
                         change.boundary,
                         change.boundary_hash,
+                        change.cause,
                         change.decided_at
                     ),
                 );
             }
             return;
         }
-        self.decided_incarnations
-            .insert(change.incarnation, change.clone());
+        self.decided_incarnations.insert(key, change.clone());
     }
 
     /// Checks [`ClusterRule::ExposureOrder`]: every superblock state durable,
@@ -964,6 +973,7 @@ impl History {
         let mut expected_epoch = 1u32;
         let mut expected_inc = 1u32;
         let mut settled_entries: Vec<(u32, u64)> = Vec::new();
+        let mut settled_incarnation_causes: BTreeMap<u32, IncarnationCause> = BTreeMap::new();
         self.settled_boundaries.clear();
         for b in log {
             let first = b.header.first.0;
@@ -1005,6 +1015,37 @@ impl History {
                         let closed = body.incarnation.saturating_sub(1);
                         self.settled_boundaries
                             .insert(closed, (body.boundary.0, body.hash, body.decided_at));
+                        if let Some(dec) =
+                            self.decided_incarnations.get(&(body.incarnation, hdr.view))
+                        {
+                            if dec.boundary != body.boundary
+                                || dec.boundary_hash != body.hash
+                                || dec.decided_at != body.decided_at
+                            {
+                                self.broke(
+                                    ClusterRule::OneDecider,
+                                    format!(
+                                        "settled incarnation {} entry in view {} ({} / {:#x} at {}) disagrees with collector decision ({} / {:#x} at {})",
+                                        body.incarnation,
+                                        hdr.view,
+                                        body.boundary,
+                                        body.hash,
+                                        body.decided_at,
+                                        dec.boundary,
+                                        dec.boundary_hash,
+                                        dec.decided_at
+                                    ),
+                                );
+                            }
+                            settled_incarnation_causes.insert(body.incarnation, dec.cause);
+                        } else if let Some(dec) = self.decided_incarnations.values().find(|dec| {
+                            dec.incarnation == body.incarnation
+                                && dec.boundary == body.boundary
+                                && dec.boundary_hash == body.hash
+                                && dec.decided_at == body.decided_at
+                        }) {
+                            settled_incarnation_causes.insert(body.incarnation, dec.cause);
+                        }
                         expected_inc = body.incarnation.saturating_add(1);
                     }
                     Err(e) => {
@@ -1353,8 +1394,8 @@ impl History {
                             ),
                         );
                     } else if !is_kept
-                        && let Some(dec) = self.decided_incarnations.get(&(inc + 1)).cloned()
-                        && dec.cause == IncarnationCause::Automatic
+                        && settled_incarnation_causes.get(&(inc + 1))
+                            == Some(&IncarnationCause::Automatic)
                         && let Some(ackers) = self.mem_acked_by.get(&(inc, first, hash)).cloned()
                     {
                         for (node_id, stint) in ackers {
@@ -1391,8 +1432,8 @@ impl History {
             }
             match self.settled_boundaries.get(&inc).copied() {
                 Some((boundary, _, _)) if last > boundary => {
-                    if let Some(dec) = self.decided_incarnations.get(&(inc + 1)).cloned()
-                        && dec.cause == IncarnationCause::Automatic
+                    if settled_incarnation_causes.get(&(inc + 1))
+                        == Some(&IncarnationCause::Automatic)
                         && let Some(ackers) = self.mem_acked_by.get(&(inc, first, hash)).cloned()
                     {
                         for (node_id, stint) in ackers {
