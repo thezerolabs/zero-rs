@@ -437,6 +437,47 @@ impl PendingWrites {
             self.recycle(cw.queue);
         }
     }
+
+    fn record_flush(
+        &mut self,
+        id: u64,
+        flush: Flush,
+        state: FlushState,
+        finished: &mut Vec<Nanos>,
+        clock: &SystemClock,
+        block: &EdgeBlock,
+    ) {
+        if flush.failed || state.write_failed {
+            finished.clear();
+            self.drop_conn(id);
+        } else if state.flushed {
+            if !finished.is_empty() || self.has(id) {
+                let done = clock.now();
+                self.record_all(id, done, block);
+                for started in finished.drain(..) {
+                    block.record_latency(done.saturating_sub(started));
+                }
+            }
+        } else {
+            self.push_in_link(id, finished);
+            self.advance(
+                id,
+                flush.written,
+                state.link_empty,
+                state.out_remaining,
+                clock,
+                block,
+            );
+        }
+    }
+}
+
+/// Snapshot of post-flush link emptiness passed to [`PendingWrites::record_flush`].
+struct FlushState {
+    flushed: bool,
+    link_empty: bool,
+    out_remaining: usize,
+    write_failed: bool,
 }
 
 fn take_sniff_started(list: &mut Vec<(u64, Nanos)>, id: u64) -> Option<Nanos> {
@@ -478,6 +519,12 @@ struct Edge<A: App> {
     /// turn so `max_encoded_bytes`, `max_connections`, and the single oversize
     /// reply rule never drop or re-encode an outcome.
     deferred_outcome: Option<(u64, Delivery, usize)>,
+    /// Reusable scratch list of distinct connections delivered outcomes in one
+    /// budgeted hand-out turn (avoids per-turn allocation).
+    delivered_conns: Vec<u64>,
+    /// Reusable scratch list holding skipped connections during a budgeted
+    /// queue scan so their original FIFO order is restored at the front.
+    deferred_queue: Vec<u64>,
     /// Cumulative calls to `Gateway::closed` for connections dropped on this edge.
     gateway_closed_total: u64,
     /// Cumulative subscriptions dropped by `Gateway::closed` on this edge.
@@ -656,9 +703,11 @@ struct ServeAllowance<'a> {
     flush: &'a mut usize,
 }
 
-/// Encoded payload byte length of one [`Delivery`] for turn outcome budgeting.
+/// Encoded byte estimate of one [`Delivery`] for turn outcome budgeting,
+/// including [`edge_turn::FRAME_HEADER_FLOOR`] so fixed empty-body frames do
+/// not count as zero bytes.
 fn delivery_bytes(delivery: &Delivery) -> usize {
-    match delivery {
+    let payload = match delivery {
         Delivery::Ended(_, refusal) => refusal.detail.len(),
         Delivery::Out(out) => match &out.reply {
             Reply::Accepted { body, .. }
@@ -676,52 +725,69 @@ fn delivery_bytes(delivery: &Delivery) -> usize {
             | Reply::Durable { .. }
             | Reply::Withheld { .. } => 0,
         },
-    }
+    };
+    edge_turn::FRAME_HEADER_FLOOR.saturating_add(payload)
 }
 
 /// Replaces a single outcome exceeding [`edge_turn::HandOutBudget::max_single_reply_bytes`]
 /// with a bounded refusal or subscription end notice before carrier framing.
-fn cap_oversize_delivery<A: App>(
-    id: u64,
-    alive: bool,
-    delivery: Delivery,
-    port: &mut EdgePort<A>,
-) -> Delivery {
+/// Returns `(request, topic)` only for [`Reply::Push`] so the caller drops the
+/// subscription on the port only when the gateway confirms it is still active
+/// and not already ending (a lagged subscription was already dropped by its
+/// partition).
+fn cap_oversize_delivery(delivery: Delivery) -> (Delivery, Option<(RequestId, bytes::Bytes)>) {
     match delivery {
-        Delivery::Ended(req, _) => Delivery::Ended(
-            req,
-            Refusal::new(
-                RefusalCode::TooLarge,
-                "the end notice exceeds the single-reply turn limit",
+        Delivery::Ended(req, _) => (
+            Delivery::Ended(
+                req,
+                Refusal::new(
+                    RefusalCode::TooLarge,
+                    "the end notice exceeds the single-reply turn limit",
+                ),
             ),
+            None,
         ),
         Delivery::Out(out) => match out.reply {
-            Reply::Accepted { .. } => Delivery::Out(Outbound::new(
-                out.request,
-                Reply::Refused(Refusal::new(
-                    RefusalCode::Internal,
-                    "the command was carried out, but its reply exceeds the single-reply turn limit",
+            Reply::Accepted { .. } => (
+                Delivery::Out(Outbound::new(
+                    out.request,
+                    Reply::Refused(Refusal::new(
+                        RefusalCode::Internal,
+                        "the command was carried out, but its reply exceeds the single-reply turn limit",
+                    )),
                 )),
-            )),
-            Reply::Push { topic, .. } | Reply::Lagged { topic, .. } => {
-                if alive {
-                    let _ = port.drop_subscription(id, out.request, topic);
-                }
+                None,
+            ),
+            Reply::Push { topic, .. } => (
                 Delivery::Ended(
                     out.request,
                     Refusal::new(
                         RefusalCode::TooLarge,
                         "the push exceeds the single-reply turn limit",
                     ),
-                )
-            }
-            _ => Delivery::Out(Outbound::new(
-                out.request,
-                Reply::Refused(Refusal::new(
-                    RefusalCode::TooLarge,
-                    "the reply exceeds the single-reply turn limit",
+                ),
+                Some((out.request, topic)),
+            ),
+            Reply::Lagged { .. } => (
+                Delivery::Ended(
+                    out.request,
+                    Refusal::new(
+                        RefusalCode::TooLarge,
+                        "the lag notice exceeds the single-reply turn limit",
+                    ),
+                ),
+                None,
+            ),
+            _ => (
+                Delivery::Out(Outbound::new(
+                    out.request,
+                    Reply::Refused(Refusal::new(
+                        RefusalCode::TooLarge,
+                        "the reply exceeds the single-reply turn limit",
+                    )),
                 )),
-            )),
+                None,
+            ),
         },
     }
 }
@@ -771,6 +837,8 @@ impl<A: App> Edge<A> {
             ready: VecDeque::new(),
             write_ready: VecDeque::new(),
             deferred_outcome: None,
+            delivered_conns: Vec::new(),
+            deferred_queue: Vec::new(),
             gateway_closed_total: 0,
             subscriptions_dropped_total: 0,
             pool,
@@ -829,7 +897,7 @@ impl<A: App> Edge<A> {
         self.has_queued_work() || self.timers.first().is_some_and(|&(at, _)| at <= now)
     }
 
-    fn dispatch_events(&mut self, events: &Events) {
+    fn dispatch_events(&mut self, events: &Events, track_write_ready: bool) {
         for event in events.iter() {
             let token = event.token();
             if token == WAKER {
@@ -863,6 +931,13 @@ impl<A: App> Edge<A> {
                 }
                 if event.is_writable() || event.is_write_closed() || event.is_error() {
                     conn.writable = true;
+                    if track_write_ready
+                        && (!conn.flushed() || conn.budget_writable())
+                        && !conn.write_queued()
+                    {
+                        conn.set_write_queued(true);
+                        self.write_ready.push_back(id);
+                    }
                 }
                 let deferred_read_only = conn.read_waiting()
                     && !event.is_writable()
@@ -889,7 +964,7 @@ impl<A: App> Edge<A> {
         }
         // One burst from each listener that has connections waiting,
         // and then the connections the edge already holds get their
-        // turn, however many more wait (DX11105).
+        // turn, however many more wait.
         for i in 0..self.accepting.len() {
             if self.accepting[i] {
                 self.accepting[i] = self.accept(i, now, burst);
@@ -897,7 +972,12 @@ impl<A: App> Edge<A> {
         }
     }
 
-    fn poll_once(&mut self, events: &mut Events, wait: Option<Duration>) -> Result<usize, String> {
+    fn poll_once(
+        &mut self,
+        events: &mut Events,
+        wait: Option<Duration>,
+        track_write_ready: bool,
+    ) -> Result<usize, String> {
         let polled = self.poll.poll(events, wait);
         if let Err(e) = polled {
             if e.kind() == io::ErrorKind::Interrupted {
@@ -906,7 +986,7 @@ impl<A: App> Edge<A> {
             return Err(format!("the edge's poll failed: {e}"));
         }
         let count = events.iter().count();
-        self.dispatch_events(events);
+        self.dispatch_events(events, track_write_ready);
         Ok(count)
     }
 
@@ -925,7 +1005,7 @@ impl<A: App> Edge<A> {
         if self.gateway.lapsing() {
             self.end_lapsed(now);
         }
-        self.dispatch_events(events);
+        self.dispatch_events(events, false);
         self.accept_ready(now, ACCEPT_BURST);
         let mut no_write_budget = None;
         self.deliver_outcomes(now, None, &mut no_write_budget, &mut report);
@@ -955,7 +1035,7 @@ impl<A: App> Edge<A> {
         let before_subs = self.subscriptions_dropped_total;
         let mut report = edge_turn::TurnReport::default();
         if poll {
-            let _ = self.poll_once(events, wait)?;
+            let _ = self.poll_once(events, wait, budget.is_some())?;
         }
         let now = self.now();
         self.gateway.set_time(now, self.shared.clock.wall());
@@ -980,7 +1060,13 @@ impl<A: App> Edge<A> {
     /// Runs the hand-out half of a callable edge turn: pops and delivers
     /// outcomes from the port (respecting the single oversize reply rule and
     /// plaintext write allowance when budgeted) and flushes queued outbound
-    /// bytes without reading new inbound data from links.
+    /// bytes without reading new inbound data from transport links.
+    ///
+    /// While `allow_read = false` suppresses link reads and buffers
+    /// non-`Writable` events in order for the next `take_in`, a carrier may
+    /// still submit requests already held in its internal decode buffer, and
+    /// capping an oversize push enqueues a `drop_subscription` notice; this
+    /// method ends with `port.flush()` so neither stalls waiting for `take_in`.
     pub(crate) fn hand_out(
         &mut self,
         budget: Option<edge_turn::HandOutBudget>,
@@ -997,6 +1083,7 @@ impl<A: App> Edge<A> {
         } else {
             self.serve_ready(now, None, &mut report);
         }
+        self.gateway.backend_mut().port.flush();
         report.gateway_closed = self.gateway_closed_total - before_closed;
         report.subscriptions_dropped = self.subscriptions_dropped_total - before_subs;
         report.has_more = self.has_more_at(now);
@@ -1229,7 +1316,7 @@ impl<A: App> Edge<A> {
                     return false;
                 }
             };
-            self.take_in(i, protocol, socket, peer, now);
+            self.admit_socket(i, protocol, socket, peer, now);
         }
         true
     }
@@ -1239,7 +1326,7 @@ impl<A: App> Edge<A> {
     /// when the edge has no room for it, as refused when its address holds
     /// too many connections, and with the accepts that failed when it could
     /// not be opened, registered with the poll or put in the table.
-    fn take_in(
+    fn admit_socket(
         &mut self,
         i: usize,
         protocol: Protocol,
@@ -1403,12 +1490,11 @@ impl<A: App> Edge<A> {
                 report,
             };
             let mut taken = 0;
-            if let Some((id, del, size)) = self.deferred_outcome.take() {
+            if let Some((id, del, _)) = self.deferred_outcome.take() {
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     to_send(gateway, state, del)
                 });
                 ctl.report.outcomes_delivered += 1;
-                ctl.report.encoded_bytes = ctl.report.encoded_bytes.saturating_add(size);
                 taken = 1;
             }
             for _ in taken..OUTCOME_BURST {
@@ -1417,12 +1503,10 @@ impl<A: App> Edge<A> {
                     return;
                 };
                 let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
-                let size = delivery_bytes(&del);
                 self.hand(id, now, &mut ctl, |gateway, state| {
                     to_send(gateway, state, del)
                 });
                 ctl.report.outcomes_delivered += 1;
-                ctl.report.encoded_bytes = ctl.report.encoded_bytes.saturating_add(size);
             }
             self.more_outcomes = true;
             return;
@@ -1433,17 +1517,22 @@ impl<A: App> Edge<A> {
             return;
         }
         self.more_outcomes = false;
-        let mut delivered_conns: Vec<u64> = Vec::new();
+        let mut delivered_conns = std::mem::take(&mut self.delivered_conns);
+        delivered_conns.clear();
         let mut outcomes = 0usize;
+        let mut polled_dead = 0usize;
         let mut encoded_bytes = 0usize;
         loop {
-            if outcomes >= budget.max_outcomes
+            if outcomes.saturating_add(polled_dead) >= budget.max_outcomes
                 || (outcomes > 0 && encoded_bytes >= budget.max_encoded_bytes)
             {
                 self.more_outcomes = true;
                 break;
             }
             let (id, del, size) = if let Some(saved) = self.deferred_outcome.take() {
+                if self.conns.get(saved.0).is_none() {
+                    continue;
+                }
                 saved
             } else {
                 let Some((event, released)) = self.gateway.backend_mut().port.poll_released()
@@ -1451,6 +1540,11 @@ impl<A: App> Edge<A> {
                     self.more_outcomes = false;
                     break;
                 };
+                let (conn_id, _) = event.target();
+                if self.conns.get(conn_id).is_none() {
+                    polled_dead += 1;
+                    continue;
+                }
                 let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
                 let size = delivery_bytes(&del);
                 (id, del, size)
@@ -1461,35 +1555,47 @@ impl<A: App> Edge<A> {
                 self.more_outcomes = true;
                 break;
             }
-            if size > budget.max_encoded_bytes {
+            let exceeds_hard = size > budget.max_single_reply_bytes;
+            let exceeds_turn = size > budget.max_encoded_bytes;
+            if exceeds_hard || exceeds_turn {
                 if outcomes > 0 {
-                    // Defer so this oversize reply is taken alone on the next turn.
+                    // Defer so this oversize outcome is handled alone on the next turn.
                     self.deferred_outcome = Some((id, del, size));
                     self.more_outcomes = true;
                     break;
                 }
-                let (del, effective_size) = if size > budget.max_single_reply_bytes {
-                    let alive = self.conns.get(id).is_some();
-                    let replaced =
-                        cap_oversize_delivery(id, alive, del, &mut self.gateway.backend_mut().port);
-                    report.oversize_capped += 1;
+                let (del, push_drop, effective_size) = if exceeds_hard {
+                    let (replaced, push_drop) = cap_oversize_delivery(del);
                     let replaced_size = delivery_bytes(&replaced);
-                    (replaced, replaced_size)
+                    (replaced, push_drop, replaced_size)
                 } else {
-                    (del, size)
+                    (del, None, size)
                 };
-                report.oversize_taken_alone = true;
+                let mut delivered = false;
                 let mut ctl = HandCtl {
                     write_remaining: &mut *write_remaining,
                     to_write_ready: true,
                     report: &mut *report,
                 };
                 self.hand(id, now, &mut ctl, |gateway, state| {
-                    to_send(gateway, state, del)
+                    let out = to_send(gateway, state, del);
+                    if out.is_some() {
+                        delivered = true;
+                        if let Some((req, topic)) = push_drop {
+                            let _ = gateway.backend_mut().port.drop_subscription(id, req, topic);
+                        }
+                    }
+                    out
                 });
+                if exceeds_hard && delivered {
+                    report.oversize_capped += 1;
+                }
+                if exceeds_turn && delivered {
+                    report.oversize_taken_alone = true;
+                }
                 outcomes += 1;
                 encoded_bytes = effective_size;
-                // Do not re-poll the port on the same turn; take the oversize reply alone.
+                // Do not re-poll the port on the same turn; take the oversize outcome alone.
                 self.more_outcomes = true;
                 break;
             }
@@ -1512,6 +1618,7 @@ impl<A: App> Edge<A> {
             outcomes += 1;
             encoded_bytes = encoded_bytes.saturating_add(size);
         }
+        self.delivered_conns = delivered_conns;
         report.outcomes_delivered += outcomes;
         report.encoded_bytes = report.encoded_bytes.saturating_add(encoded_bytes);
     }
@@ -1567,7 +1674,13 @@ impl<A: App> Edge<A> {
         // charged while it works. It is served after this, and they
         // are charged again there.
         conn.uncharge_buffers();
+        let mut did_run = false;
+        let mut write_failed = false;
+        let mut write_blocked = false;
+        let mut read_blocked = false;
+        let mut plaintext = 0usize;
         if let Phase::Running(carrier) = &mut conn.phase {
+            did_run = true;
             let mut held = Held {
                 socket: &mut conn.socket,
                 writable: &mut conn.writable,
@@ -1595,10 +1708,14 @@ impl<A: App> Edge<A> {
                 out,
                 now,
             );
-            let write_failed = held.failed;
-            let plaintext = held.plaintext_written;
-            let write_blocked = held.budget_write_blocked;
-            let read_blocked = held.budget_read_blocked;
+            write_failed = held.failed;
+            plaintext = held.plaintext_written;
+            write_blocked = held.budget_write_blocked;
+            read_blocked = held.budget_read_blocked;
+            let after = mark(&self.gateway, &self.web);
+            self.counts.routed(conn.label, before, after);
+        }
+        if did_run {
             ctl.report.plaintext_written = ctl.report.plaintext_written.saturating_add(plaintext);
             if write_blocked {
                 conn.set_budget_writable(true);
@@ -1610,8 +1727,6 @@ impl<A: App> Edge<A> {
                     self.ready.push_back(id);
                 }
             }
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(conn.label, before, after);
             if write_failed {
                 self.finished.clear();
                 self.pending_writes.drop_conn(id);
@@ -1627,6 +1742,11 @@ impl<A: App> Edge<A> {
                 conn.queued = true;
                 self.ready.push_back(id);
             }
+        }
+        if ctl.to_write_ready {
+            // Re-charge link buffers in case budgeted `flush_write_ready` stops
+            // before reaching this connection on the current turn.
+            conn.charge_buffers();
         }
     }
 
@@ -1674,16 +1794,20 @@ impl<A: App> Edge<A> {
         report: &mut edge_turn::TurnReport,
     ) {
         if let Some(b) = budget {
+            let initial = self.ready.len();
             let mut read_rem = b.max_read_bytes;
             let mut write_rem = Some(b.max_write_bytes);
             let mut flush_rem = b.max_flush_bytes;
             let mut served = 0;
-            while served < b.max_connections {
-                let Some(&id) = self.ready.front() else {
+            let mut scanned = 0;
+            let mut deferred = std::mem::take(&mut self.deferred_queue);
+            deferred.clear();
+            while served < b.max_connections && scanned < initial {
+                let Some(id) = self.ready.pop_front() else {
                     break;
                 };
+                scanned += 1;
                 let Some(Entry::Tcp(conn)) = self.conns.get(id) else {
-                    self.ready.pop_front();
                     continue;
                 };
                 if read_rem == 0 {
@@ -1691,19 +1815,23 @@ impl<A: App> Edge<A> {
                     let can_flush_more = flush_rem > 0 && conn.writable && !conn.flushed();
                     let due_now = conn.carrier_due.is_some_and(|at| at <= now)
                         || conn.hard_deadline.is_some_and(|at| at <= now);
+                    let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
                     let needs_non_read = conn.is_over(now)
                         || can_write_more
                         || can_flush_more
                         || conn.budget_readable()
                         || due_now
+                        || need_upgrade
                         || matches!(conn.phase, Phase::Handshake(_) | Phase::Upgrading(_))
                         || !conn.held.is_empty();
                     if !needs_non_read {
-                        // Keep the untouched connection at the front for fair FIFO service next turn.
-                        break;
+                        // Scan past read-only connections so writable, closing,
+                        // or due peers behind them are not starved; restore
+                        // untouched read-only connections at the front in FIFO order.
+                        deferred.push(id);
+                        continue;
                     }
                 }
-                self.ready.pop_front();
                 self.serve(
                     id,
                     now,
@@ -1716,6 +1844,10 @@ impl<A: App> Edge<A> {
                 );
                 served += 1;
             }
+            for id in deferred.drain(..).rev() {
+                self.ready.push_front(id);
+            }
+            self.deferred_queue = deferred;
             report.connections_served += served;
         } else {
             let count = self.ready.len();
@@ -1739,61 +1871,45 @@ impl<A: App> Edge<A> {
         write_remaining: &mut Option<usize>,
         report: &mut edge_turn::TurnReport,
     ) {
+        let initial = self.write_ready.len();
         let mut flush_rem = budget.max_flush_bytes;
         let mut served = 0;
-        while served < budget.max_connections {
-            let Some(&id) = self.write_ready.front() else {
+        let mut scanned = 0;
+        let mut deferred = std::mem::take(&mut self.deferred_queue);
+        deferred.clear();
+        while served < budget.max_connections && scanned < initial {
+            let Some(id) = self.write_ready.pop_front() else {
                 break;
             };
+            scanned += 1;
             let Some(Entry::Tcp(conn)) = self.conns.get(id) else {
-                self.write_ready.pop_front();
                 continue;
             };
             let w_rem = write_remaining.unwrap_or(usize::MAX);
+            let can_drive_write = conn.budget_writable() && w_rem > 0;
             let can_flush = flush_rem > 0 && conn.writable && !conn.flushed();
-            if w_rem == 0 && !can_flush && conn.budget_writable() && !conn.is_over(now) {
-                break;
+            let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
+            let blocked_on_write = w_rem == 0
+                && !can_flush
+                && conn.budget_writable()
+                && !conn.is_over(now)
+                && !need_upgrade;
+            let blocked_on_flush =
+                flush_rem == 0 && !can_drive_write && !conn.is_over(now) && !need_upgrade;
+            if blocked_on_write || blocked_on_flush {
+                deferred.push(id);
+                continue;
             }
-            self.write_ready.pop_front();
             self.flush_conn(id, now, write_remaining, &mut flush_rem, report);
             served += 1;
         }
+        for id in deferred.drain(..).rev() {
+            self.write_ready.push_front(id);
+        }
+        self.deferred_queue = deferred;
         report.connections_served += served;
         if self.pool.is_enabled() {
             self.wake_pool_waiters();
-        }
-    }
-
-    fn record_flush(
-        &mut self,
-        id: u64,
-        flush: Flush,
-        write_failed: bool,
-        state: (bool, bool, usize),
-    ) {
-        let (flushed, link_empty, out_remaining) = state;
-        let block = &self.shared.edge_stats[self.index];
-        if flush.failed || write_failed {
-            self.finished.clear();
-            self.pending_writes.drop_conn(id);
-        } else if flushed {
-            if !self.finished.is_empty() || self.pending_writes.has(id) {
-                let done = self.shared.clock.now();
-                self.pending_writes.record_all(id, done, block);
-                for started in self.finished.drain(..) {
-                    block.record_latency(done.saturating_sub(started));
-                }
-            }
-        } else {
-            self.pending_writes.push_in_link(id, &mut self.finished);
-            self.pending_writes.advance(
-                id,
-                flush.written,
-                link_empty,
-                out_remaining,
-                &self.shared.clock,
-                block,
-            );
         }
     }
 
@@ -1814,14 +1930,16 @@ impl<A: App> Edge<A> {
         conn.set_write_queued(false);
         conn.uncharge_buffers();
         let mut write_failed = false;
+        let mut write_blocked = false;
+        let mut read_blocked = false;
         let can_drive_write = !conn.budget_writable() || write_remaining.is_none_or(|r| r > 0);
+        if can_drive_write && matches!(conn.phase, Phase::Running(_)) && conn.budget_writable() {
+            conn.set_budget_writable(false);
+            conn.held.push_back(ConnEvent::Writable {
+                stream: StreamId::SINGLE,
+            });
+        }
         if can_drive_write && let Phase::Running(carrier) = &mut conn.phase {
-            if conn.budget_writable() {
-                conn.set_budget_writable(false);
-                conn.held.push_back(ConnEvent::Writable {
-                    stream: StreamId::SINGLE,
-                });
-            }
             if self.pool.is_enabled()
                 && conn.link.pool_write_blocked()
                 && (self.pool.has_free()
@@ -1856,15 +1974,11 @@ impl<A: App> Edge<A> {
                 now,
             );
             write_failed = held.failed;
+            write_blocked = held.budget_write_blocked;
+            read_blocked = held.budget_read_blocked;
             report.plaintext_written = report
                 .plaintext_written
                 .saturating_add(held.plaintext_written);
-            if held.budget_write_blocked {
-                conn.set_budget_writable(true);
-            }
-            if held.budget_read_blocked {
-                conn.set_budget_readable(true);
-            }
             let after = mark(&self.gateway, &self.web);
             self.counts.routed(conn.label, before, after);
             if carrier.is_done() && !conn.closing {
@@ -1874,19 +1988,28 @@ impl<A: App> Edge<A> {
             }
             conn.carrier_due = carrier.next_timeout();
         }
+        if write_blocked {
+            conn.set_budget_writable(true);
+        }
+        if read_blocked {
+            conn.set_budget_readable(true);
+        }
         let flush = conn.flush(&mut self.pool, Some(*flush_rem));
         *flush_rem = flush_rem.saturating_sub(flush.written);
         report.socket_written = report.socket_written.saturating_add(flush.written);
-        let flush_state = (
-            conn.flushed(),
-            !conn.link.has_output(),
-            conn.out_remaining(),
-        );
+        let flush_state = FlushState {
+            flushed: conn.flushed(),
+            link_empty: !conn.link.has_output(),
+            out_remaining: conn.out_remaining(),
+            write_failed,
+        };
         let over = conn.is_over(now);
-        let more_write = conn.budget_writable()
+        let more_write = flush.taken > 0
+            || conn.budget_writable()
             || flush.budget_stopped
             || (conn.writable && !conn.flushed() && !flush.pool_blocked);
-        let need_read_queue = conn.budget_readable();
+        let need_upgrade = matches!(conn.upgrade, Upgrade::Asked(_)) && conn.flushed();
+        let need_read_queue = conn.budget_readable() || need_upgrade;
         if !over {
             if !more_write && conn.flushed() && !conn.readable && !conn.budget_readable() {
                 conn.link.reclaim_idle();
@@ -1925,7 +2048,14 @@ impl<A: App> Edge<A> {
             conn.queued = true;
             self.ready.push_back(id);
         }
-        self.record_flush(id, flush, write_failed, flush_state);
+        self.pending_writes.record_flush(
+            id,
+            flush,
+            flush_state,
+            &mut self.finished,
+            &self.shared.clock,
+            &self.shared.edge_stats[self.index],
+        );
         if over {
             self.drop_conn(id, now);
             return;
@@ -2185,12 +2315,22 @@ impl<A: App> Edge<A> {
             // while it works (DX11112).
             conn.uncharge_buffers();
             let mut write_failed = false;
-            if let Phase::Running(carrier) = &mut conn.phase {
+            let mut write_blocked = false;
+            if matches!(conn.phase, Phase::Running(_)) {
                 if conn.budget_readable() {
                     conn.set_budget_readable(false);
-                    conn.held.push_back(ConnEvent::Readable {
-                        stream: StreamId::SINGLE,
-                    });
+                    if !conn.held.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            ConnEvent::Readable {
+                                stream: StreamId::SINGLE
+                            }
+                        )
+                    }) {
+                        conn.held.push_front(ConnEvent::Readable {
+                            stream: StreamId::SINGLE,
+                        });
+                    }
                 }
                 let write_room = allowance
                     .as_ref()
@@ -2202,6 +2342,8 @@ impl<A: App> Edge<A> {
                         stream: StreamId::SINGLE,
                     });
                 }
+            }
+            if let Phase::Running(carrier) = &mut conn.phase {
                 if self.pool.is_enabled()
                     && conn.link.pool_write_blocked()
                     && (self.pool.has_free()
@@ -2236,12 +2378,10 @@ impl<A: App> Edge<A> {
                     now,
                 );
                 write_failed = held.failed;
+                write_blocked = held.budget_write_blocked;
                 report.plaintext_written = report
                     .plaintext_written
                     .saturating_add(held.plaintext_written);
-                if held.budget_write_blocked {
-                    conn.set_budget_writable(true);
-                }
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(conn.label, before, after);
                 if carrier.is_done() && !conn.closing {
@@ -2251,6 +2391,9 @@ impl<A: App> Edge<A> {
                 }
                 conn.carrier_due = carrier.next_timeout();
             }
+            if write_blocked {
+                conn.set_budget_writable(true);
+            }
             let flush_limit = allowance.as_ref().map(|a| *a.flush);
             let flush = conn.flush(&mut self.pool, flush_limit);
             if let Some(a) = allowance.as_mut() {
@@ -2258,29 +2401,20 @@ impl<A: App> Edge<A> {
             }
             report.socket_written = report.socket_written.saturating_add(flush.written);
             flush_pool_blocked = flush.pool_blocked;
-            let block = &self.shared.edge_stats[self.index];
-            if flush.failed || write_failed {
-                self.finished.clear();
-                self.pending_writes.drop_conn(id);
-            } else if conn.flushed() {
-                if !self.finished.is_empty() || self.pending_writes.has(id) {
-                    let done = self.shared.clock.now();
-                    self.pending_writes.record_all(id, done, block);
-                    for started in self.finished.drain(..) {
-                        block.record_latency(done.saturating_sub(started));
-                    }
-                }
-            } else {
-                self.pending_writes.push_in_link(id, &mut self.finished);
-                self.pending_writes.advance(
-                    id,
-                    flush.written,
-                    !conn.link.has_output(),
-                    conn.out_remaining(),
-                    &self.shared.clock,
-                    block,
-                );
-            }
+            let flush_state = FlushState {
+                flushed: conn.flushed(),
+                link_empty: !conn.link.has_output(),
+                out_remaining: conn.out_remaining(),
+                write_failed,
+            };
+            self.pending_writes.record_flush(
+                id,
+                flush,
+                flush_state,
+                &mut self.finished,
+                &self.shared.clock,
+                &self.shared.edge_stats[self.index],
+            );
             let taken = flush.taken;
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
@@ -2324,6 +2458,7 @@ impl<A: App> Edge<A> {
             }
             if budgeted {
                 if more_input
+                    || taken > 0
                     || conn.budget_writable()
                     || conn.budget_readable()
                     || flush.budget_stopped
@@ -2435,6 +2570,13 @@ impl<A: App> Edge<A> {
         }
         if let Some(at) = conn.filed.take() {
             self.timers.remove(&(at, id));
+        }
+        if self
+            .deferred_outcome
+            .as_ref()
+            .is_some_and(|&(saved, _, _)| saved == id)
+        {
+            self.deferred_outcome = None;
         }
         self.pending_writes.drop_conn(id);
         take_sniff_started(&mut self.sniff_started, id);
@@ -3072,6 +3214,13 @@ impl<A: App> Edge<A> {
         if let Some(at) = q.filed.take() {
             self.timers.remove(&(at, id));
         }
+        if self
+            .deferred_outcome
+            .as_ref()
+            .is_some_and(|&(saved, _, _)| saved == id)
+        {
+            self.deferred_outcome = None;
+        }
         self.quic_finished[q.side].retain(|&(entry_id, _)| entry_id != id);
         let side = &mut self.quic[q.side];
         side.ids.remove(&q.handle.raw());
@@ -3293,11 +3442,19 @@ pub mod edge_turn {
     /// Default per-turn byte allowance (64 KiB) for reads, encoded outcomes,
     /// plaintext writes handed to links, and socket flushes.
     pub const TURN_BYTES: usize = 64 * 1024;
+    /// Minimum per-outcome byte floor added by budgeted outcome accounting so
+    /// fixed empty-body frames do not count as zero bytes (`64 KiB / 16 B == 4,096`).
+    pub const FRAME_HEADER_FLOOR: usize = 16;
     /// Default hard upper bound on a single oversize reply taken alone during a
     /// budgeted hand-out turn (matches the native default maximum frame size).
     pub const MAX_SINGLE_REPLY_BYTES: usize = (1 << 20) + (16 << 10);
 
     /// Allowances for one take-in half-turn.
+    ///
+    /// Setting `max_connections` to `0` skips serving ready TCP connections
+    /// without draining them (`has_more` reflects queued items). Pending
+    /// credential lapses (`end_lapsed`) still run to completion once a
+    /// credential expires or is revoked.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct TakeInBudget {
         /// Maximum due timers moved to the ready queue.
@@ -3326,6 +3483,16 @@ pub mod edge_turn {
     }
 
     /// Allowances for one hand-out half-turn.
+    ///
+    /// Setting `max_outcomes` or `max_connections` to `0` skips polling the
+    /// edge port, so `TurnReport::has_more` stays `false` unless an earlier
+    /// turn already left `more_outcomes` or a deferred outcome pending.
+    ///
+    /// Under a tight `max_write_bytes`, carriers hold framed replies against
+    /// their own `max_pending_output` limit while plaintext link writes are
+    /// deferred; callers should keep `max_write_bytes` aligned with
+    /// `max_encoded_bytes` or drain write-ready connections across turns
+    /// before delivering large bursts to one connection.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub struct HandOutBudget {
         /// Maximum outcomes taken from the edge port (or deferred slot).
@@ -3379,7 +3546,8 @@ pub mod edge_turn {
         pub timers_fired: usize,
         /// Outcomes popped (or taken from the deferred slot) and processed.
         pub outcomes_delivered: usize,
-        /// Encoded payload bytes of outcomes delivered.
+        /// Estimated encoded bytes (payload plus [`FRAME_HEADER_FLOOR`]) of
+        /// outcomes delivered on a budgeted turn (`0` when unbudgeted).
         pub encoded_bytes: usize,
         /// Whether an outcome exceeding `max_encoded_bytes` was taken alone.
         pub oversize_taken_alone: bool,
@@ -3540,7 +3708,7 @@ pub mod edge_turn {
         /// Polls the OS event queue once (waiting up to `wait`) and dispatches
         /// readiness flags into the edge's internal queues without serving yet.
         pub fn poll_once(&mut self, wait: Option<Duration>) -> Result<usize, String> {
-            self.edge.poll_once(&mut self.events, wait)
+            self.edge.poll_once(&mut self.events, wait, false)
         }
 
         /// Runs the take-in half of a turn with optional polling and budget.
@@ -3554,6 +3722,12 @@ pub mod edge_turn {
         }
 
         /// Runs the hand-out half of a turn with an optional budget.
+        ///
+        /// When budgeted, transport link reads are suppressed (`allow_read =
+        /// false`) and non-`Writable` events are buffered in order for the next
+        /// `take_in`. Any request decoded from bytes already buffered inside a
+        /// carrier and any subscription drop triggered by capping an oversize
+        /// push are flushed to the edge port before returning.
         pub fn hand_out(&mut self, budget: Option<HandOutBudget>) -> TurnReport {
             self.edge.hand_out(budget)
         }
@@ -3621,10 +3795,9 @@ pub mod edge_turn {
         pub fn open_read_calls(&self) -> u64 {
             self.edge
                 .conns
-                .keys()
-                .into_iter()
-                .filter_map(|id| match self.edge.conns.get(id) {
-                    Some(super::Entry::Tcp(c)) => Some(c.read_calls),
+                .iter()
+                .filter_map(|(_, entry)| match entry {
+                    super::Entry::Tcp(c) => Some(c.read_calls),
                     _ => None,
                 })
                 .sum()

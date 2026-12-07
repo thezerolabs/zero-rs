@@ -14,7 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_server::edge_turn::{
-    CallableEdge, HandOutBudget, MAX_SINGLE_REPLY_BYTES, TURN_BYTES, TakeInBudget,
+    CallableEdge, FRAME_HEADER_FLOOR, HandOutBudget, MAX_SINGLE_REPLY_BYTES, TURN_BYTES,
+    TakeInBudget,
 };
 use zero_rs_server::{Protocol, ServerConfig};
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
@@ -747,7 +748,7 @@ fn reply_longer_than_turn_budget_is_taken_alone_and_past_hard_bound_is_capped() 
                 report.outcomes_delivered, 1,
                 "oversize reply must be taken strictly alone"
             );
-            assert_eq!(report.encoded_bytes, oversize as usize);
+            assert_eq!(report.encoded_bytes, oversize as usize + FRAME_HEADER_FLOOR);
             assert_eq!(report.oversize_capped, 0);
         }
         delivered += report.outcomes_delivered;
@@ -807,6 +808,53 @@ fn reply_longer_than_turn_budget_is_taken_alone_and_past_hard_bound_is_capped() 
     match &client.replies[3].1 {
         Reply::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Internal),
         other => panic!("expected Internal refusal for capped Accepted, got {other:?}"),
+    }
+
+    // Hard cap must still apply when `max_single_reply_bytes < max_encoded_bytes`.
+    let mut medium = Vec::new();
+    push_fill(&mut medium, 5, "a", 1_000);
+    client.send(&medium);
+    while app.applied.load(Ordering::Acquire) < 5 {
+        assert!(Instant::now() < stop, "timed out taking in medium command");
+        edge.take_in(true, Some(Duration::from_millis(5)), None)
+            .unwrap();
+    }
+    wait_applied(&app.applied, 5);
+
+    let hard_below_turn = HandOutBudget {
+        max_encoded_bytes: TURN_BYTES,
+        max_single_reply_bytes: 500,
+        ..HandOutBudget::default()
+    };
+    let mut hard_capped = 0usize;
+    let mut saw_alone = false;
+    while client.replies.len() < 5 {
+        assert!(
+            Instant::now() < stop,
+            "timed out reading capped medium reply"
+        );
+        let report = edge.hand_out(Some(hard_below_turn));
+        hard_capped += report.oversize_capped;
+        saw_alone |= report.oversize_taken_alone;
+        assert!(
+            report.plaintext_written < 500,
+            "capped reply must stay below hard bound (wrote {})",
+            report.plaintext_written
+        );
+        client.drain();
+        if client.replies.len() < 5 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(hard_capped, 1);
+    assert!(
+        !saw_alone,
+        "reply <= max_encoded_bytes is not turn-oversize"
+    );
+    assert_eq!(client.replies[4].0, 5);
+    match &client.replies[4].1 {
+        Reply::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Internal),
+        other => panic!("expected Internal refusal when hard cap < turn budget, got {other:?}"),
     }
 
     edge.shutdown();
@@ -968,6 +1016,236 @@ fn budgeted_connections_advance_in_fifo_round_robin_without_starvation() {
     }
     assert_eq!(a.replies.len(), per_client as usize);
     assert_eq!(b.replies.len(), per_client as usize);
+
+    edge.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn writable_connection_behind_read_only_connection_is_not_starved_when_read_budget_is_zero() {
+    let app = Filler::default();
+    let runtime = Runtime::builder(app.clone())
+        .memory()
+        .partitions(1)
+        .start()
+        .unwrap();
+    let mut edge = CallableEdge::bind(
+        &runtime,
+        Protocol::Native,
+        local(),
+        None,
+        ServerConfig::default(),
+    )
+    .unwrap();
+
+    let mut a = PlainClient::connect_and_hello(&mut edge);
+    let mut b = PlainClient::connect_and_hello(&mut edge);
+
+    // Stage a 32 KiB outbound reply on `b`, partially written into `b`'s link
+    // with zero socket bytes flushed so both `budget_writable` and `!flushed` hold.
+    let mut wire_b1 = Vec::new();
+    push_fill(&mut wire_b1, 1, "b", 32_000);
+    b.send(&wire_b1);
+    let stop = Instant::now() + DEADLINE;
+    while app.applied.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < stop, "timed out taking in b1");
+        edge.take_in(true, Some(Duration::from_millis(5)), None)
+            .unwrap();
+    }
+    wait_applied(&app.applied, 1);
+
+    let stage = HandOutBudget {
+        max_write_bytes: 4_096,
+        max_flush_bytes: 0,
+        ..HandOutBudget::default()
+    };
+    loop {
+        assert!(Instant::now() < stop, "timed out staging b1 outcome");
+        let r = edge.hand_out(Some(stage));
+        assert_eq!(r.socket_written, 0);
+        if r.outcomes_delivered == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Clear any stale waker event from the completed partition turn.
+    let _ = edge.poll_once(Some(Duration::ZERO)).unwrap();
+
+    // Enqueue read-only `a` FIRST on `ready`, then `b` BEHIND `a`.
+    let mut wire_a = Vec::new();
+    push_fill(&mut wire_a, 1, "alpha", 16);
+    a.send(&wire_a);
+    while edge.poll_once(Some(Duration::from_millis(5))).unwrap() == 0 {
+        assert!(Instant::now() < stop, "timed out waiting for a readability");
+    }
+
+    let mut wire_b2 = Vec::new();
+    push_fill(&mut wire_b2, 2, "b", 8);
+    b.send(&wire_b2);
+    while edge.poll_once(Some(Duration::from_millis(5))).unwrap() == 0 {
+        assert!(Instant::now() < stop, "timed out waiting for b readability");
+    }
+
+    // With `max_read_bytes == 0`, `take_in` must scan past read-only `a` and
+    // drain `b`'s 32 KiB reply without reading inbound bytes from either peer.
+    let no_read = TakeInBudget {
+        max_read_bytes: 0,
+        max_write_bytes: TURN_BYTES,
+        max_flush_bytes: TURN_BYTES,
+        ..TakeInBudget::default()
+    };
+    while b.replies.is_empty() {
+        assert!(Instant::now() < stop, "timed out flushing b behind a");
+        let r = edge.take_in(false, None, Some(no_read)).unwrap();
+        assert_eq!(r.bytes_read, 0, "zero read budget must not read sockets");
+        b.drain();
+        if b.replies.is_empty() && r.socket_written == 0 && r.plaintext_written == 0 {
+            let _ = edge.poll_once(Some(Duration::from_millis(5))).unwrap();
+        }
+    }
+    match &b.replies[0].1 {
+        Reply::Accepted { body, .. } => assert_eq!(body.len(), 32_000),
+        other => panic!("unexpected reply for b1: {other:?}"),
+    }
+    assert_eq!(
+        app.applied.load(Ordering::Acquire),
+        1,
+        "neither a nor b2 may be read while max_read_bytes == 0"
+    );
+
+    // Restoring read budget with `max_connections == 1` must serve `a` first,
+    // proving untouched read-only connections kept their FIFO front slot.
+    let one_conn = TakeInBudget {
+        max_connections: 1,
+        max_read_bytes: TURN_BYTES,
+        ..TakeInBudget::default()
+    };
+    let first = edge.take_in(false, None, Some(one_conn)).unwrap();
+    assert_eq!(first.connections_served, 1);
+    assert_eq!(first.bytes_read, wire_a.len());
+    wait_applied(&app.applied, 2);
+    while a.replies.is_empty() {
+        assert!(Instant::now() < stop, "timed out handing out a reply");
+        let _ = edge.hand_out(Some(HandOutBudget::default()));
+        a.drain();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(a.replies.len(), 1);
+    assert_eq!(b.replies.len(), 1);
+    assert_eq!(app.applied.load(Ordering::Acquire), 2);
+
+    edge.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn single_connection_is_served_at_most_once_per_budgeted_turn() {
+    let app = Filler::default();
+    let runtime = Runtime::builder(app.clone())
+        .memory()
+        .partitions(1)
+        .start()
+        .unwrap();
+    let mut edge = CallableEdge::bind(
+        &runtime,
+        Protocol::Native,
+        local(),
+        None,
+        ServerConfig::default(),
+    )
+    .unwrap();
+
+    let mut client = PlainClient::connect_and_hello(&mut edge);
+    let count = 20u64;
+    let mut wire = Vec::new();
+    for id in 1..=count {
+        push_fill(&mut wire, id, &format!("k-{id:0140}"), 8);
+    }
+    client.send(&wire);
+
+    let stop = Instant::now() + DEADLINE;
+    while !edge.has_more() {
+        assert!(Instant::now() < stop, "timed out waiting for readability");
+        let _ = edge.poll_once(Some(Duration::from_millis(5))).unwrap();
+    }
+
+    let read_budget = TakeInBudget {
+        max_connections: 64,
+        max_read_bytes: 512,
+        ..TakeInBudget::default()
+    };
+    let mut total_read = 0usize;
+    let mut read_turns = 0usize;
+    while total_read < wire.len() {
+        assert!(
+            Instant::now() < stop,
+            "stalled at {total_read}/{}",
+            wire.len()
+        );
+        let calls_before = edge.open_read_calls();
+        let r = edge.take_in(false, None, Some(read_budget)).unwrap();
+        assert!(
+            r.connections_served <= 1,
+            "single connection served {} times in one take_in turn",
+            r.connections_served
+        );
+        assert!(
+            edge.open_read_calls() - calls_before <= 1,
+            "single connection issued more than one read call in one take_in turn"
+        );
+        assert!(r.bytes_read <= 512);
+        if r.bytes_read > 0 {
+            read_turns += 1;
+        }
+        total_read += r.bytes_read;
+        if r.bytes_read == 0 && !r.has_more {
+            let _ = edge.poll_once(Some(Duration::from_millis(5))).unwrap();
+        }
+    }
+    assert!(read_turns >= 3, "expected multiple turns, got {read_turns}");
+
+    // Queue a 16 KiB reply and verify `hand_out` with `max_connections == 64`
+    // likewise drives the single connection at most once per turn.
+    let mut big = Vec::new();
+    push_fill(&mut big, count + 1, "big", 16_384);
+    client.send(&big);
+    let want = count + 1;
+    while app.applied.load(Ordering::Acquire) < want {
+        assert!(Instant::now() < stop, "timed out taking in big command");
+        edge.take_in(true, Some(Duration::from_millis(5)), None)
+            .unwrap();
+    }
+    wait_applied(&app.applied, want);
+
+    let write_budget = HandOutBudget {
+        max_connections: 64,
+        max_write_bytes: 2_048,
+        max_flush_bytes: 2_048,
+        ..HandOutBudget::default()
+    };
+    let mut flush_turns = 0usize;
+    while client.replies.len() < want as usize {
+        assert!(Instant::now() < stop, "timed out draining budgeted replies");
+        let r = edge.hand_out(Some(write_budget));
+        assert!(
+            r.connections_served <= 1,
+            "single connection flushed {} times in one hand_out turn",
+            r.connections_served
+        );
+        assert!(r.plaintext_written <= 2_048);
+        assert!(r.socket_written <= 2_048);
+        if r.socket_written > 0 {
+            flush_turns += 1;
+        }
+        client.drain();
+        if r.outcomes_delivered == 0 && r.socket_written == 0 && r.plaintext_written == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(
+        flush_turns >= 4,
+        "expected >= 4 flush turns, got {flush_turns}"
+    );
 
     edge.shutdown();
     runtime.shutdown();

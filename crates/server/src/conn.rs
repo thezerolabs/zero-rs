@@ -87,8 +87,9 @@ pub(crate) struct Held<'a> {
     /// offered bytes (or a budgeted direct socket write ended early), so the
     /// edge must deliver a synthetic `Writable` event once budget is renewed.
     pub(crate) budget_write_blocked: bool,
-    /// Set when `allow_read == false` suppressed a `read` call, so the edge
-    /// must deliver a synthetic `Readable` event on the next take-in turn.
+    /// Set when `allow_read == false` suppressed a `read` call or buffered a
+    /// non-`Writable` event in `poll_event`, so the edge must schedule a
+    /// `take_in` pass to replay it.
     pub(crate) budget_read_blocked: bool,
     /// Set if a direct socket write during pool exhaustion failed.
     pub(crate) failed: bool,
@@ -108,7 +109,35 @@ impl Connection for Held<'_> {
     }
 
     fn poll_event(&mut self) -> Option<ConnEvent> {
-        self.events.pop_front().or_else(|| self.link.poll_event())
+        if self.allow_read {
+            return self.events.pop_front().or_else(|| self.link.poll_event());
+        }
+        if let Some(pos) = self
+            .events
+            .iter()
+            .position(|ev| matches!(ev, ConnEvent::Writable { .. }))
+        {
+            let ev = self.events.remove(pos);
+            if self
+                .events
+                .iter()
+                .any(|rest| !matches!(rest, ConnEvent::Writable { .. }))
+            {
+                self.budget_read_blocked = true;
+            }
+            return ev;
+        }
+        if !self.events.is_empty() {
+            self.budget_read_blocked = true;
+        }
+        while let Some(ev) = self.link.poll_event() {
+            if matches!(ev, ConnEvent::Writable { .. }) {
+                return Some(ev);
+            }
+            self.events.push_back(ev);
+            self.budget_read_blocked = true;
+        }
+        None
     }
 
     fn open(&mut self, kind: StreamKind) -> Result<StreamId, StreamError> {
@@ -846,6 +875,9 @@ impl Conn {
                     };
                     taken += n;
                 }
+                if !self.writable {
+                    break;
+                }
                 let at = self.out.at as usize;
                 let avail = (self.out.len - self.out.at) as usize;
                 let step = match allowance {
@@ -1478,5 +1510,146 @@ mod tests {
             assert!(held.budget_read_blocked);
         }
         assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn held_poll_event_buffers_non_writable_events_when_reads_suppressed() {
+        let (mut conn, _peer) = pair();
+        while conn.link.poll_event().is_some() {}
+        let mut pool = BlockPool::disabled();
+
+        // 1. Pre-queued events: Writable is surfaced while Readable and Closed stay ordered.
+        conn.held.push_back(ConnEvent::Readable {
+            stream: StreamId::SINGLE,
+        });
+        conn.held.push_back(ConnEvent::Writable {
+            stream: StreamId::SINGLE,
+        });
+        conn.held.push_back(ConnEvent::Closed {
+            reason: zr_gateway::CloseReason::Local,
+        });
+        {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut pool,
+                allow_read: false,
+                write_budget: None,
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Writable {
+                    stream: StreamId::SINGLE
+                })
+            ));
+            assert!(held.budget_read_blocked);
+            assert!(held.poll_event().is_none());
+        }
+        {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut pool,
+                allow_read: true,
+                write_budget: None,
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Readable {
+                    stream: StreamId::SINGLE
+                })
+            ));
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Closed {
+                    reason: zr_gateway::CloseReason::Local
+                })
+            ));
+            assert!(held.poll_event().is_none());
+        }
+
+        // 2. Link-queued events: fill send buffer, drain to raise Writable, feed bytes and fail.
+        let chunk = vec![1u8; 64 * 1024];
+        loop {
+            let n = conn.link.write(StreamId::SINGLE, &chunk).unwrap();
+            if n < chunk.len() {
+                break;
+            }
+        }
+        let mut drained = Vec::new();
+        assert!(conn.link.take_output(&mut drained, usize::MAX) > 0);
+        conn.link.feed(b"tail", 0);
+        conn.link.fail("gone");
+        {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut pool,
+                allow_read: false,
+                write_budget: None,
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Writable {
+                    stream: StreamId::SINGLE
+                })
+            ));
+            assert!(held.budget_read_blocked);
+            assert!(held.poll_event().is_none());
+        }
+        {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut pool,
+                allow_read: true,
+                write_budget: None,
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Readable {
+                    stream: StreamId::SINGLE
+                })
+            ));
+            assert!(matches!(
+                held.poll_event(),
+                Some(ConnEvent::Closed {
+                    reason: zr_gateway::CloseReason::Failed(_)
+                })
+            ));
+            assert!(held.poll_event().is_none());
+        }
     }
 }
