@@ -45,7 +45,8 @@ use zr_cluster::{
     AddressUse, BlobCounters, BlobMessage, Body, Boot, ChangeAccepted, ChangeError, ChangeKind,
     Config, Counters, DecodeError, DiskDone, DiskOp, EncodeError, GroupArea, GroupRecord,
     JoinDecision, JoinError, Member, MemberAddress, MemberChange, MemberRole, Members, MembersInfo,
-    Message, NO_NODE, Output, Replica, Role, Versions, check_join, draw_stint, retired_notice,
+    Message, NO_NODE, Output, Replica, Role, Versions, check_join, draw_stint, retired_blob_notice,
+    retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
@@ -64,7 +65,7 @@ use zr_wal::batch::{batch_header_hash, batch_records, check_replica_batch};
 use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
 pub use blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
-use blobs::{OutBlobFrame, ServedBlobs};
+use blobs::{OutBlobFrame, OutEpochNotice, ServedBlobs};
 use history::{Batch, History, Read, Write, expected_change_result, payload};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
@@ -1131,6 +1132,7 @@ impl ClusterWorld {
             Box::new(ServedBlobs::new(
                 rng.next_u64(),
                 disks,
+                node_ids.clone(),
                 cfg.snapshot_every,
                 bcfg,
             ))
@@ -1486,7 +1488,7 @@ impl ClusterWorld {
                     self.note(move || line);
                 }
                 self.blobs = Some(b);
-                self.flush_blob_outgoing(end);
+                self.flush_blob_events(end);
             }
         }
     }
@@ -1504,6 +1506,68 @@ impl ClusterWorld {
             };
             self.net
                 .send(t, from as u16, to_slot as u16, version, bytes);
+        }
+    }
+
+    /// Flushes queued outgoing blob frames, lower-epoch notices, and
+    /// primary wholeness reports into the simulated network and replicas.
+    fn flush_blob_events(&mut self, t: Nanos) {
+        if self.blobs.is_none() {
+            return;
+        }
+        loop {
+            self.flush_blob_outgoing(t);
+            let notices = self
+                .blobs
+                .as_deref_mut()
+                .map(ServedBlobs::take_epoch_notices)
+                .unwrap_or_default();
+            for OutEpochNotice { from, to } in notices {
+                if let Some(r) = self.nodes[from].replica.as_ref()
+                    && self.nodes[from]
+                        .last_durable_epoch
+                        .is_some_and(|ep| ep >= r.epoch())
+                {
+                    let msg = Message {
+                        cluster_id: SIM_CLUSTER,
+                        partition: PARTITION,
+                        from: self.nodes[from].node_id,
+                        epoch: r.epoch(),
+                        stint: r.stint(),
+                        view: r.view(),
+                        body: Body::Epoch {
+                            record: r.group_record().to_bytes(),
+                        },
+                    };
+                    let _ = self.send_wire(from, to, t, &msg);
+                }
+            }
+            let reports = self
+                .blobs
+                .as_deref_mut()
+                .map(ServedBlobs::take_whole_reports)
+                .unwrap_or_default();
+            if reports.is_empty() {
+                break;
+            }
+            for rep in reports {
+                let local_now = self.local(rep.slot, t);
+                if let Some(r) = self.nodes[rep.slot].replica.as_mut() {
+                    r.set_wall(local_now / MS);
+                    r.note_blob_whole(
+                        local_now,
+                        rep.epoch,
+                        rep.view,
+                        rep.node,
+                        rep.stint,
+                        rep.nonce,
+                        &mut self.out,
+                    );
+                }
+                if !self.out.is_empty() {
+                    self.handle_inner(rep.slot, t);
+                }
+            }
         }
     }
 
@@ -1550,11 +1614,18 @@ impl ClusterWorld {
             if !*silent
                 && self.nodes[i].stalled_until.is_none()
                 && self.nodes[i].versions.contains(version)
-                && !BlobMessage::is_blob(&bytes)
-                && let Ok(msg) = Message::decode_at(version, &bytes)
             {
                 let area = area.clone();
-                if let Some(reply) = retired_notice(SIM_CLUSTER, PARTITION, &area, &msg)
+                if BlobMessage::is_blob(&bytes) {
+                    if let Ok(msg) = BlobMessage::decode(&bytes)
+                        && let Some(reply) =
+                            retired_blob_notice(SIM_CLUSTER, PARTITION, &area, &msg)
+                        && self.send_wire(i, msg.from, t, &reply)
+                    {
+                        self.report.retired_notices_sent += 1;
+                    }
+                } else if let Ok(msg) = Message::decode_at(version, &bytes)
+                    && let Some(reply) = retired_notice(SIM_CLUSTER, PARTITION, &area, &msg)
                     && self.send_wire(i, msg.from, t, &reply)
                 {
                     self.report.retired_notices_sent += 1;
@@ -1666,7 +1737,7 @@ impl ClusterWorld {
                 self.note(move || line);
             }
             self.blobs = Some(b);
-            self.flush_blob_outgoing(t);
+            self.flush_blob_events(t);
             return;
         }
         let message = match Message::decode_at(version, bytes) {
@@ -1843,12 +1914,42 @@ impl ClusterWorld {
     /// that every commit the replica reported is checked against its log
     /// before the log moves on (D374).
     fn handle(&mut self, i: usize, t: Nanos) {
+        self.handle_inner(i, t);
+        self.flush_blob_events(t);
+    }
+
+    fn handle_inner(&mut self, i: usize, t: Nanos) {
         self.serve(i, t);
         self.carry_out(i, t);
         self.keep(i, t);
         while !self.out.is_empty() {
             self.carry_out(i, t);
         }
+        self.sync_blobs_replica(i, t);
+    }
+
+    fn sync_blobs_replica(&mut self, i: usize, t: Nanos) {
+        let Some(mut b) = self.blobs.take() else {
+            return;
+        };
+        if let Some(r) = self.nodes[i].replica.as_ref() {
+            let now = self.local(i, t);
+            let question = r.blob_whole_question();
+            b.sync_replica(
+                i,
+                now,
+                r.role(),
+                r.fence_view(),
+                r.is_loading_open_entry(),
+                question.as_ref(),
+                r.commit().0,
+                &mut self.history,
+            );
+        }
+        for line in b.take_notes() {
+            self.note(move || line);
+        }
+        self.blobs = Some(b);
     }
 
     /// Has replica `i`'s log released as far as its keeper, or its
@@ -2062,8 +2163,30 @@ impl ClusterWorld {
                     if role == Role::Primary {
                         self.history.primary(epoch, node_id, view);
                     }
-                    if let Some(b) = self.blobs.as_mut() {
-                        b.on_role(i, view, role);
+                    if let Some(mut b) = self.blobs.take() {
+                        let local_now = self.local(i, t);
+                        let (fence_view, loading_open_entry) =
+                            self.nodes[i].replica.as_ref().map_or((view, false), |r| {
+                                let fv = if r.epoch() == epoch {
+                                    view.max(r.fence_view())
+                                } else {
+                                    view
+                                };
+                                (fv, r.is_loading_open_entry())
+                            });
+                        b.on_role(
+                            i,
+                            local_now,
+                            view,
+                            fence_view,
+                            role,
+                            loading_open_entry,
+                            &mut self.history,
+                        );
+                        for line in b.take_notes() {
+                            self.note(move || line);
+                        }
+                        self.blobs = Some(b);
                     }
                     self.note(|| format!("node {node_id}: epoch {epoch}, view {view}, {role:?}"));
                     if role == Role::Stopped {
@@ -2083,14 +2206,68 @@ impl ClusterWorld {
                     let node_id = self.nodes[i].node_id;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.history.observe_record(node_id, &rec);
+                        if let Some(mut b) = self.blobs.take() {
+                            let local_now = self.local(i, t);
+                            let (stint, fence_view) = self.nodes[i].replica.as_ref().map_or(
+                                (self.nodes[i].stint, rec.first_view),
+                                |r| {
+                                    let fv = if r.epoch() == epoch {
+                                        r.fence_view()
+                                    } else {
+                                        rec.first_view
+                                    };
+                                    (r.stint(), fv)
+                                },
+                            );
+                            b.on_members(
+                                i,
+                                local_now,
+                                &rec,
+                                role,
+                                stint,
+                                fence_view,
+                                &mut self.history,
+                            );
+                            for line in b.take_notes() {
+                                self.note(move || line);
+                            }
+                            self.blobs = Some(b);
+                        }
                     }
                     self.note(|| format!("node {node_id}: epoch {epoch}, member role {role:?}"));
                 }
-                Output::Proposed { .. } => {}
+                Output::Proposed { epoch, members } => {
+                    if let Some(mut b) = self.blobs.take() {
+                        let local_now = self.local(i, t);
+                        match members {
+                            Some(bytes) => match Members::decode(&bytes) {
+                                Ok(m) => {
+                                    b.on_proposed(i, local_now, epoch, Some(&m), &mut self.history);
+                                }
+                                Err(e) => {
+                                    self.history.broke(
+                                        ClusterRule::Anomaly,
+                                        format!(
+                                            "node {}: could not decode proposed members: {e}",
+                                            self.nodes[i].node_id
+                                        ),
+                                    );
+                                }
+                            },
+                            None => {
+                                b.on_proposed(i, local_now, epoch, None, &mut self.history);
+                            }
+                        }
+                        for line in b.take_notes() {
+                            self.note(move || line);
+                        }
+                        self.blobs = Some(b);
+                    }
+                }
                 Output::HandOut { epoch, body } => {
-                    // Served groups drain `Output::HandOut` inside `Member::after`.
+                    // Served and blob groups drain `Output::HandOut` inside `Member::after`.
                     // Raw groups act as the single log writer directly here.
-                    if self.served.is_none() {
+                    if self.served.is_none() && self.blobs.is_none() {
                         let local_now = self.local(i, t);
                         let view = self.nodes[i].replica.as_ref().map_or(0, Replica::view);
                         let mut rec = Vec::with_capacity(body.len() + 12);
@@ -2114,6 +2291,14 @@ impl ClusterWorld {
                     );
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.history.observe_record(node_id, &rec);
+                    }
+                    if let Some(mut b) = self.blobs.take() {
+                        let local_now = self.local(i, t);
+                        b.on_retired(i, local_now, epoch, &mut self.history);
+                        for line in b.take_notes() {
+                            self.note(move || line);
+                        }
+                        self.blobs = Some(b);
                     }
                     self.note(|| format!("node {node_id}: retired at epoch {epoch}"));
                 }
@@ -2374,7 +2559,8 @@ impl ClusterWorld {
                     });
                     return;
                 }
-                let cfg = self.cfg.replica(node_id);
+                let mut cfg = self.cfg.replica(node_id);
+                cfg.replicates_blobs = self.blobs.is_some();
                 let now = self.local(i, self.now);
                 let found = boot.batches.len();
                 match Replica::new(cfg, boot, now, &mut self.out) {
@@ -2424,7 +2610,7 @@ impl ClusterWorld {
                                 self.note(move || line);
                             }
                             self.blobs = Some(b);
-                            self.flush_blob_outgoing(self.now);
+                            self.flush_blob_events(self.now);
                         } else {
                             let node = &mut self.nodes[i];
                             let keeper = Keeper::start(
@@ -3667,8 +3853,11 @@ impl ClusterWorld {
                 if let Some(s) = self.served.as_mut() {
                     s.last_copies();
                     s.check(&log, &mut self.history);
-                } else if let Some(b) = self.blobs.as_ref() {
-                    b.check(&log, &mut self.history);
+                } else if self.blobs.is_some() {
+                    let active = self.active_slots();
+                    if let Some(b) = self.blobs.as_ref() {
+                        b.check(&active, &log, &mut self.history);
+                    }
                 } else {
                     self.check_keepers(&log);
                 }
@@ -4126,7 +4315,7 @@ impl ClusterWorld {
             self.note(move || line);
         }
         self.blobs = Some(b);
-        self.flush_blob_outgoing(self.now);
+        self.flush_blob_events(self.now);
         res
     }
 
@@ -4155,7 +4344,7 @@ impl ClusterWorld {
             self.note(move || line);
         }
         self.blobs = Some(b);
-        self.flush_blob_outgoing(self.now);
+        self.flush_blob_events(self.now);
         res
     }
 
@@ -4297,11 +4486,16 @@ impl ClusterWorld {
             if !self.agreed() || self.now < audited {
                 continue;
             }
-            let head = self.nodes[0]
-                .replica
-                .as_ref()
+            let active = self.active_slots();
+            let head = active
+                .first()
+                .and_then(|&slot| self.nodes[slot].replica.as_ref())
                 .map_or(Lsn::ZERO, Replica::head);
-            if !self.blobs.as_ref().is_none_or(|b| b.all_settled(head)) {
+            if !self
+                .blobs
+                .as_ref()
+                .is_none_or(|b| b.all_settled(&active, head))
+            {
                 continue;
             }
             audited = self.now + 20 * MS;
@@ -4537,6 +4731,11 @@ impl ClusterWorld {
             disk.fail_next_syncs_in(dir, 0);
             disk.wipe(dir);
         }
+        if self.blobs.is_some() {
+            disk.fail_next_writes_in(CLUSTER_BLOB_DIR, 0);
+            disk.fail_next_syncs_in(CLUSTER_BLOB_DIR, 0);
+            disk.wipe(CLUSTER_BLOB_DIR);
+        }
         let sb_state = SuperblockState {
             cluster_id: SIM_CLUSTER,
             partition: PARTITION,
@@ -4547,6 +4746,9 @@ impl ClusterWorld {
         ReplicaStore::format_with_area(disk, self.cfg.store, &sb_state, &area_bytes).map_err(
             |_| JoinError::InvalidRecord("simulated disk failed to format learner superblock"),
         )?;
+        if let Some(b) = self.blobs.as_mut() {
+            b.reset_slot(slot);
+        }
         let n = &mut self.nodes[slot];
         n.stint = stint;
         n.is_formation = false;
@@ -4664,6 +4866,14 @@ impl ClusterWorld {
             disk.fail_next_writes_in(dir, 0);
             disk.fail_next_syncs_in(dir, 0);
             disk.wipe(dir);
+        }
+        if self.blobs.is_some() {
+            disk.fail_next_writes_in(CLUSTER_BLOB_DIR, 0);
+            disk.fail_next_syncs_in(CLUSTER_BLOB_DIR, 0);
+            disk.wipe(CLUSTER_BLOB_DIR);
+        }
+        if let Some(b) = self.blobs.as_mut() {
+            b.reset_slot(slot);
         }
         let n = &mut self.nodes[slot];
         n.is_formation = false;

@@ -20,7 +20,8 @@ use zr_blob::{BlobConfig as StoreBlobConfig, BlobScope, FileBlobStore};
 use zr_cluster::{
     BlobBody, BlobConfig as CopierBlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers,
     BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart,
-    BlobStat as ClusterBlobStat, Bounded, OpenReader, Output, ReadPoint, Replica, Role,
+    BlobStat as ClusterBlobStat, BlobWholeQuestion, Bounded, GroupRecord, MemberRole, Members,
+    OpenReader, Output, ReadPoint, Replica, Role,
 };
 use zr_core::record::RecordView;
 use zr_core::{
@@ -154,10 +155,13 @@ struct OpenOffer {
     blob: BlobRef,
     required: u64,
     data: Bytes,
-    /// Replicas confirmed to have durably held `blob` with expiry covering
-    /// `required` while this offer was open (kept even if a replica later
-    /// loses its disk or sweeps after acknowledging).
-    holders: BTreeSet<usize>,
+    /// Exact `(node_id, stint)` replicas confirmed to have durably held `blob`
+    /// with expiry covering `required` while this offer was open (kept even if
+    /// a replica later loses its disk or sweeps after acknowledging).
+    holders: BTreeSet<(u16, u64)>,
+    /// Active member list(s) (`current`, plus `next` while a membership change
+    /// is proposed) whose R1 quorum(s) must hold `blob` before acknowledgement.
+    required_members: BlobMembers,
 }
 
 struct SinkSetup {
@@ -166,6 +170,11 @@ struct SinkSetup {
 }
 
 struct BlobHost {
+    node_id: u16,
+    stint: u64,
+    member_role: MemberRole,
+    role: Role,
+    loading_open_entry: bool,
     member: Member<Inbox, u64>,
     standby: Standby<Inbox>,
     open: OpenReader,
@@ -193,6 +202,24 @@ pub(crate) struct OutBlobFrame {
     pub(crate) bytes: Bytes,
 }
 
+/// Lower-epoch notice trigger emitted by a [`BlobCopier`] for
+/// [`ClusterWorld`](super::ClusterWorld) to answer with [`Body::Epoch`](zr_cluster::Body::Epoch).
+pub(crate) struct OutEpochNotice {
+    pub(crate) from: usize,
+    pub(crate) to: u16,
+}
+
+/// Wholeness confirmation emitted by a primary's [`BlobCopier`] for
+/// [`ClusterWorld`](super::ClusterWorld) to pass into [`Replica::note_blob_whole`].
+pub(crate) struct OutWholeReport {
+    pub(crate) slot: usize,
+    pub(crate) epoch: u32,
+    pub(crate) view: u64,
+    pub(crate) node: u16,
+    pub(crate) stint: u64,
+    pub(crate) nonce: u64,
+}
+
 /// Manages per-replica [`Inbox`] engines, [`FileBlobStore`]s, [`BlobCopier`]s,
 /// [`BlobPinFollower`]s, optional [`SinkFollower`]s, and blob safety checks
 /// inside [`ClusterWorld`](super::ClusterWorld).
@@ -202,7 +229,7 @@ pub(crate) struct ServedBlobs {
     engine_cfg: EngineConfig,
     snapshot_every: u64,
     n: usize,
-    quorum: usize,
+    node_ids: Vec<u16>,
     rng: Rng,
     disks: Vec<SimDisk>,
     files: Vec<SnapshotFiles>,
@@ -216,12 +243,12 @@ pub(crate) struct ServedBlobs {
     upload_outcomes: BTreeMap<u64, Result<BlobRef, Refusal>>,
     load_outcomes: BTreeMap<u64, Result<Bytes, Refusal>>,
     answered_uploads: BTreeMap<BlobKey, AnsweredUpload>,
-    /// Replicas currently holding each blob durably on disk and their highest
-    /// observed expiry (`0` = kept permanently). Cleared on disk loss and on
-    /// sweep of expired staged entries; each [`OpenOffer`] snapshots and tracks
-    /// holders while open so a later disk loss cannot invalidate an earlier
-    /// acknowledgement or falsely credit a later upload.
-    currently_durable: BTreeMap<BlobKey, BTreeMap<usize, u64>>,
+    /// Exact `(node_id, stint)` replicas currently holding each blob durably on
+    /// disk and their highest observed expiry (`0` = kept permanently). Cleared
+    /// on disk loss and on sweep of expired staged entries; each [`OpenOffer`]
+    /// snapshots and tracks holders while open so a later disk loss cannot
+    /// invalidate an earlier acknowledgement or falsely credit a later upload.
+    currently_durable: BTreeMap<BlobKey, BTreeMap<(u16, u64), u64>>,
     /// Per-replica accumulated missing-blob counts across restarts.
     missing_accum: Vec<u64>,
     damage_chance: (u64, u64),
@@ -229,6 +256,8 @@ pub(crate) struct ServedBlobs {
     chunks_damaged: u64,
     sink_setup: Option<SinkSetup>,
     outgoing: VecDeque<OutBlobFrame>,
+    epoch_notices: VecDeque<OutEpochNotice>,
+    whole_reports: VecDeque<OutWholeReport>,
     notes: Vec<String>,
     /// Whether idle-partition `Engine::stamp` runs automatically every
     /// `sweep_every` when staging is enabled.
@@ -239,11 +268,12 @@ impl ServedBlobs {
     pub(crate) fn new(
         seed: u64,
         disks: Vec<SimDisk>,
+        node_ids: Vec<u16>,
         snapshot_every: u64,
         cfg: BlobWorldConfig,
     ) -> ServedBlobs {
         let n = disks.len();
-        let quorum = n / 2 + 1;
+        debug_assert_eq!(n, node_ids.len());
         let files = disks
             .iter()
             .map(|d| SnapshotFiles::new(d.clone(), CLUSTER_SNAP_DIR.to_string()))
@@ -258,7 +288,7 @@ impl ServedBlobs {
             engine_cfg,
             snapshot_every,
             n,
-            quorum,
+            node_ids,
             rng: Rng::new(seed),
             disks,
             files,
@@ -279,6 +309,8 @@ impl ServedBlobs {
             chunks_damaged: 0,
             sink_setup: None,
             outgoing: VecDeque::new(),
+            epoch_notices: VecDeque::new(),
+            whole_reports: VecDeque::new(),
             notes: Vec::new(),
             auto_stamp: true,
         }
@@ -290,6 +322,14 @@ impl ServedBlobs {
 
     pub(crate) fn take_outgoing(&mut self) -> Vec<OutBlobFrame> {
         self.outgoing.drain(..).collect()
+    }
+
+    pub(crate) fn take_epoch_notices(&mut self) -> Vec<OutEpochNotice> {
+        self.epoch_notices.drain(..).collect()
+    }
+
+    pub(crate) fn take_whole_reports(&mut self) -> Vec<OutWholeReport> {
+        self.whole_reports.drain(..).collect()
     }
 
     pub(crate) fn set_damage(&mut self, chance: (u64, u64), mode: BlobChunkDamage) {
@@ -434,22 +474,21 @@ impl ServedBlobs {
                 return;
             }
         };
-        let existing_sync = if self.n > 1 {
-            match store.sync_mark(PARTITION) {
-                Ok(m) => m,
-                Err(e) => {
-                    protocol.broke(
-                        ClusterRule::Blobs,
-                        format!("replica {i}: could not read sync mark: {e}"),
-                    );
-                    return;
-                }
+        let existing_sync = match store.sync_mark(PARTITION) {
+            Ok(m) => m,
+            Err(e) => {
+                protocol.broke(
+                    ClusterRule::Blobs,
+                    format!("replica {i}: could not read sync mark: {e}"),
+                );
+                return;
             }
-        } else {
-            None
         };
         let pins = Arc::new(BlobPins::new(1));
-        let wanted = Arc::new(Wanted::new(1, self.cfg.wanted, self.n > 1));
+        if replica.member_role() == MemberRole::Retired {
+            pins.set_active(PARTITION, false);
+        }
+        let wanted = Arc::new(Wanted::new(1, self.cfg.wanted, true));
         let (pin_follower, start_pin, skipped) = if self.cfg.staging {
             let Some(handle) = store.share() else {
                 protocol.broke(
@@ -496,17 +535,24 @@ impl ServedBlobs {
             (None, Lsn(first.0.saturating_sub(1)), false)
         };
 
+        let member_role = replica.member_role();
         let has_data =
             has_batches || base > Lsn::ZERO || replica.readable() > Lsn::ZERO || newest > Lsn::ZERO;
         let mut synced_targets = BTreeMap::new();
-        let start = if self.n == 1 {
+        let start = if member_role == MemberRole::Retired {
+            BlobStart::Whole
+        } else if member_role == MemberRole::Member && replica.member_list().len() == 1 {
             if matches!(store.joined(), Ok(false)) {
                 let _ = store.mark_joined();
             }
             BlobStart::Whole
         } else {
             let joined = store.joined().unwrap_or(false);
-            let need_full_sync = !joined && (!is_new_group || has_data);
+            let need_full_sync = match member_role {
+                MemberRole::Learner => !joined,
+                MemberRole::Member => !joined && (!is_new_group || has_data),
+                MemberRole::Retired => false,
+            };
             if need_full_sync || skipped || existing_sync.is_some() {
                 let target = start_pin.max(existing_sync.unwrap_or(Lsn::ZERO));
                 if let Err(e) = store.save_sync_mark(PARTITION, target) {
@@ -536,8 +582,13 @@ impl ServedBlobs {
             }
         };
 
+        let node_id = self.node_ids[i];
+        let stint = replica.stint();
+        let role = replica.role();
+        let fence_view = replica.fence_view();
+        let loading_open_entry = replica.is_loading_open_entry();
         let copier_seed = self.rng.next_u64() ^ ((i as u64) << 40) ^ self.starts[i];
-        let mut bc = CopierBlobConfig::new(SIM_CLUSTER, i as u16, copier_seed);
+        let mut bc = CopierBlobConfig::new(SIM_CLUSTER, node_id, copier_seed);
         bc.scope = store.scope_check();
         bc.chunk = self.cfg.chunk;
         bc.window = self.cfg.window;
@@ -550,7 +601,7 @@ impl ServedBlobs {
         bc.pause = self.cfg.pause;
         bc.offer_timeout = self.cfg.offer_timeout;
         bc.load_timeout = self.cfg.load_timeout;
-        let members = match BlobMembers::group(self.n as u16) {
+        let members = match BlobMembers::from_members(replica.member_list()) {
             Ok(m) => m,
             Err(why) => {
                 protocol.broke(ClusterRule::Blobs, format!("replica {i}: {why}"));
@@ -567,9 +618,28 @@ impl ServedBlobs {
                 return;
             }
         };
-        if self.cfg.staging {
-            let _ = copier.set_pin(PARTITION, wanted.pin(PARTITION).0);
+        let mut init_out = Vec::new();
+        if let Err(why) = copier.set_group_record(
+            now,
+            replica.group_record(),
+            member_role,
+            stint,
+            fence_view,
+            &mut init_out,
+        ) {
+            protocol.broke(
+                ClusterRule::Blobs,
+                format!("replica {i}: bad initial group record: {why}"),
+            );
+            return;
         }
+        copier.set_role(now, role, fence_view, loading_open_entry, &mut init_out);
+        let init_pin = if self.cfg.staging {
+            wanted.pin(PARTITION).0
+        } else {
+            replica.commit().0
+        };
+        let _ = copier.set_pin(PARTITION, init_pin);
 
         let sink = self.sink_setup.as_mut().and_then(|setup| {
             let raw = open().ok()?;
@@ -594,6 +664,11 @@ impl ServedBlobs {
         member.set_time(Timestamp(now).max(swept));
         let last_commit = replica.commit();
         self.hosts[i] = Some(BlobHost {
+            node_id,
+            stint,
+            member_role,
+            role,
+            loading_open_entry,
             member,
             standby,
             open,
@@ -613,12 +688,13 @@ impl ServedBlobs {
             stopped_err: None,
         });
         // Kick off R3 sync List requests immediately if starting NotWhole.
-        if self.hosts[i].as_ref().is_some_and(|h| !h.copier.is_whole()) {
-            let mut out = Vec::new();
-            if let Some(host) = self.hosts[i].as_mut() {
-                host.copier.tick(now, &mut out);
-            }
-            self.process_copier_outputs(i, now, out, protocol);
+        if self.hosts[i].as_ref().is_some_and(|h| !h.copier.is_whole())
+            && let Some(host) = self.hosts[i].as_mut()
+        {
+            host.copier.tick(now, &mut init_out);
+        }
+        if !init_out.is_empty() {
+            self.process_copier_outputs(i, now, init_out, protocol);
         }
     }
 
@@ -639,18 +715,172 @@ impl ServedBlobs {
     /// Forgets replica `i`'s currently durable blobs after its disk is wiped.
     /// Open offers keep any durability `i` already proved before the wipe.
     pub(crate) fn lost_disk(&mut self, i: usize) {
+        let node_id = self.node_ids[i];
         for map in self.currently_durable.values_mut() {
-            map.remove(&i);
+            map.retain(|&(nid, _), _| nid != node_id);
         }
         self.currently_durable.retain(|_, map| !map.is_empty());
     }
 
-    /// Updates [`SinkLead`] when replica `i` transitions view or role.
-    pub(crate) fn on_role(&mut self, i: usize, view: u64, role: Role) {
+    /// Resets per-slot state when a partition is freshly joined as a learner
+    /// or dropped by the operator.
+    pub(crate) fn reset_slot(&mut self, i: usize) {
+        self.down(i);
+        self.lost_disk(i);
+        self.first_start_done[i] = false;
+        self.missing_accum[i] = 0;
+    }
+
+    /// Applies an authoritative [`Output::Members`] update to replica `i`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_members(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        record: &GroupRecord,
+        role: MemberRole,
+        stint: u64,
+        fence_view: u64,
+        protocol: &mut History,
+    ) {
+        let mut out = Vec::new();
+        if let Some(host) = self.hosts[i].as_mut() {
+            host.stint = stint;
+            host.member_role = role;
+            if role == MemberRole::Retired {
+                host.pins.set_active(PARTITION, false);
+            }
+            if host.stopped_err.is_none() && !host.copier.is_stopped() {
+                if let Err(why) = host
+                    .copier
+                    .set_group_record(now, record, role, stint, fence_view, &mut out)
+                {
+                    protocol.broke(
+                        ClusterRule::Blobs,
+                        format!("replica {i}: failed to update blob members: {why}"),
+                    );
+                } else {
+                    let members = host.copier.members().clone();
+                    for offer in host.open_offers.values_mut() {
+                        offer.required_members = members.clone();
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            self.process_copier_outputs(i, now, out, protocol);
+        }
+    }
+
+    /// Applies an [`Output::Proposed`] update to primary `i`.
+    pub(crate) fn on_proposed(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        epoch: u32,
+        proposed: Option<&Members>,
+        protocol: &mut History,
+    ) {
+        let mut out = Vec::new();
         if let Some(host) = self.hosts[i].as_mut()
-            && let Some((_, Some(lead))) = host.sink.as_mut()
+            && host.stopped_err.is_none()
+            && !host.copier.is_stopped()
         {
-            lead.set_view(if role == Role::Primary { view } else { 0 });
+            if let Err(why) = host.copier.set_proposed(now, epoch, proposed, &mut out) {
+                protocol.broke(
+                    ClusterRule::Blobs,
+                    format!("replica {i}: failed to update proposed blob members: {why}"),
+                );
+            } else {
+                let members = host.copier.members().clone();
+                for offer in host.open_offers.values_mut() {
+                    offer.required_members = members.clone();
+                }
+            }
+        }
+        if !out.is_empty() {
+            self.process_copier_outputs(i, now, out, protocol);
+        }
+    }
+
+    /// Updates [`SinkLead`] and [`BlobCopier`] when replica `i` transitions
+    /// view or role.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_role(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        view: u64,
+        fence_view: u64,
+        role: Role,
+        loading_open_entry: bool,
+        protocol: &mut History,
+    ) {
+        let mut out = Vec::new();
+        if let Some(host) = self.hosts[i].as_mut() {
+            host.role = role;
+            host.loading_open_entry = loading_open_entry;
+            if let Some((_, Some(lead))) = host.sink.as_mut() {
+                lead.set_view(if role == Role::Primary { view } else { 0 });
+            }
+            if host.stopped_err.is_none() && !host.copier.is_stopped() {
+                host.copier
+                    .set_role(now, role, fence_view, loading_open_entry, &mut out);
+            }
+        }
+        if !out.is_empty() {
+            self.process_copier_outputs(i, now, out, protocol);
+        }
+    }
+
+    /// Marks replica `i`'s blob copier and pin floor as permanently retired at
+    /// `epoch`.
+    pub(crate) fn on_retired(&mut self, i: usize, now: Nanos, epoch: u32, protocol: &mut History) {
+        let mut out = Vec::new();
+        if let Some(host) = self.hosts[i].as_mut() {
+            host.member_role = MemberRole::Retired;
+            host.role = Role::Backup;
+            host.loading_open_entry = false;
+            host.pins.set_active(PARTITION, false);
+            if host.stopped_err.is_none() && !host.copier.is_stopped() {
+                host.copier.set_retired(epoch, &mut out);
+            }
+        }
+        if !out.is_empty() {
+            self.process_copier_outputs(i, now, out, protocol);
+        }
+    }
+
+    /// Synchronizes current replica fence view, open-entry loading state,
+    /// non-staging pin checkpoint, and active wholeness question to replica
+    /// `i`'s [`BlobCopier`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_replica(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        role: Role,
+        fence_view: u64,
+        loading_open_entry: bool,
+        question: Option<&BlobWholeQuestion>,
+        commit_lsn: u64,
+        protocol: &mut History,
+    ) {
+        let mut out = Vec::new();
+        if let Some(host) = self.hosts[i].as_mut() {
+            host.role = role;
+            host.loading_open_entry = loading_open_entry;
+            if host.stopped_err.is_none() && !host.copier.is_stopped() {
+                if !self.cfg.staging {
+                    let _ = host.copier.set_pin(PARTITION, commit_lsn);
+                }
+                host.copier
+                    .set_role(now, role, fence_view, loading_open_entry, &mut out);
+                host.copier.sync_whole_question(now, question, &mut out);
+            }
+        }
+        if !out.is_empty() {
+            self.process_copier_outputs(i, now, out, protocol);
         }
     }
 
@@ -874,13 +1104,17 @@ impl ServedBlobs {
                 }
             }
         }
-        if let Some(h) = swept_horizon {
+        if let Some(h) = swept_horizon
+            && let Some(peer) = self.hosts[i]
+                .as_ref()
+                .map(|host| (host.node_id, host.stint))
+        {
             for map in self.currently_durable.values_mut() {
-                if let Some(&held) = map.get(&i)
+                if let Some(&held) = map.get(&peer)
                     && held != 0
                     && held <= h
                 {
-                    map.remove(&i);
+                    map.remove(&peer);
                 }
             }
             self.currently_durable.retain(|_, map| !map.is_empty());
@@ -950,17 +1184,20 @@ impl ServedBlobs {
     }
 
     fn record_durable(&mut self, i: usize, blob: BlobRef, expires: u64) {
+        let Some(peer) = self.hosts[i].as_ref().map(|h| (h.node_id, h.stint)) else {
+            return;
+        };
         let map = self.currently_durable.entry(blob_key(&blob)).or_default();
-        match map.get_mut(&i) {
+        match map.get_mut(&peer) {
             Some(existing) => *existing = merge_expiry(*existing, expires),
             None => {
-                map.insert(i, expires);
+                map.insert(peer, expires);
             }
         }
         for host in self.hosts.iter_mut().flatten() {
             for offer in host.open_offers.values_mut() {
                 if offer.blob == blob && expiry_covers(expires, offer.required) {
-                    offer.holders.insert(i);
+                    offer.holders.insert(peer);
                 }
             }
         }
@@ -1010,18 +1247,38 @@ impl ServedBlobs {
                         ops.push_back((id, op));
                     }
                     BlobOutput::Held { id, blob, expires } => {
-                        let entry = self.hosts[i]
-                            .as_mut()
-                            .and_then(|h| h.open_offers.remove(&id));
+                        let (entry, is_valid_primary, node_id) = match self.hosts[i].as_mut() {
+                            Some(h) => (
+                                h.open_offers.remove(&id),
+                                h.role == Role::Primary && h.member_role == MemberRole::Member,
+                                h.node_id,
+                            ),
+                            None => (None, false, self.node_ids[i]),
+                        };
                         if let Some(offer) = entry {
-                            let holders = offer.holders.len();
-                            if holders < self.quorum {
+                            if !is_valid_primary {
                                 protocol.broke(
                                     ClusterRule::Blobs,
                                     format!(
-                                        "replica {i} acknowledged upload {} (expires {}) with \
-                                         only {holders} durable holder(s), need {}",
-                                        offer.blob, offer.required, self.quorum
+                                        "non-primary node {node_id} acknowledged upload {}",
+                                        offer.blob
+                                    ),
+                                );
+                            }
+                            if !offer
+                                .required_members
+                                .has_quorum(|peer| offer.holders.contains(&peer))
+                            {
+                                protocol.broke(
+                                    ClusterRule::Blobs,
+                                    format!(
+                                        "node {node_id} acknowledged upload {} (expires {}) \
+                                         without R1 quorum: holders={:?}, current={:?}, next={:?}",
+                                        offer.blob,
+                                        offer.required,
+                                        offer.holders,
+                                        offer.required_members.current(),
+                                        offer.required_members.next(),
                                     ),
                                 );
                             }
@@ -1101,6 +1358,25 @@ impl ServedBlobs {
                         self.notes.push(format!(
                             "replica {i}: blob scope mismatch from peer {peer} ({scope:#x})"
                         ));
+                    }
+                    BlobOutput::EpochNotice { to } => {
+                        self.epoch_notices.push_back(OutEpochNotice { from: i, to });
+                    }
+                    BlobOutput::WholeReported {
+                        epoch,
+                        view,
+                        node,
+                        stint,
+                        nonce,
+                    } => {
+                        self.whole_reports.push_back(OutWholeReport {
+                            slot: i,
+                            epoch,
+                            view,
+                            node,
+                            stint,
+                            nonce,
+                        });
                     }
                     BlobOutput::Stopped => {
                         if let Some(host) = self.hosts[i].as_mut() {
@@ -1189,6 +1465,23 @@ impl ServedBlobs {
         if let Some(err) = &host.stopped_err {
             return Err(Refusal::new(RefusalCode::Unavailable, err.clone()));
         }
+        // Refuse non-primaries and open-entry loaders via `BlobCopier::offer`
+        // before writing any bytes to the local blob store.
+        if !host.copier.is_primary()
+            || host.copier.member_role() != MemberRole::Member
+            || host.loading_open_entry
+        {
+            let id = self.next_offer;
+            self.next_offer += 1;
+            let mut out = Vec::new();
+            let probe = BlobRef {
+                hash: [0u8; 32],
+                len: data.len() as u64,
+            };
+            let res = host.copier.offer(now, id, probe, [0u8; 32], 0, &mut out);
+            debug_assert!(res.is_err());
+            return Err(res.expect_err("non-primary or loading offer must be refused"));
+        }
         let expires_opt = match explicit_expiry {
             Some(exp) => exp.map(|t| Timestamp(t.0.max(1))),
             None if self.cfg.staging => {
@@ -1217,11 +1510,12 @@ impl ServedBlobs {
         let mut out = Vec::new();
         host.copier
             .offer(now, id, blob, stat.sha256, required, &mut out)?;
+        let required_members = host.copier.members().clone();
         let mut holders = BTreeSet::new();
         if let Some(map) = self.currently_durable.get(&blob_key(&blob)) {
-            for (&j, &held) in map {
+            for (&peer, &held) in map {
                 if expiry_covers(held, required) {
-                    holders.insert(j);
+                    holders.insert(peer);
                 }
             }
         }
@@ -1232,6 +1526,7 @@ impl ServedBlobs {
                 required,
                 data,
                 holders,
+                required_members,
             },
         );
         self.record_durable(i, blob, eff_local);
@@ -1382,11 +1677,14 @@ impl ServedBlobs {
         count
     }
 
-    /// Whether every replica is whole, has pinned up to `head`, and has no
-    /// pending wanted blobs.
-    pub(crate) fn all_settled(&self, head: Lsn) -> bool {
-        for slot in &self.hosts {
-            let Some(host) = slot.as_ref() else {
+    /// Whether every active member replica is whole, has pinned up to `head`,
+    /// and has no pending wanted blobs.
+    pub(crate) fn all_settled(&self, active_slots: &[usize], head: Lsn) -> bool {
+        if active_slots.is_empty() {
+            return false;
+        }
+        for &i in active_slots {
+            let Some(host) = self.hosts.get(i).and_then(|s| s.as_ref()) else {
                 return false;
             };
             if host.stopped_err.is_some()
@@ -1417,8 +1715,8 @@ impl ServedBlobs {
 
     /// Checks that every answered upload named by a committed fact stamped at
     /// or before its expiry reads back byte-for-byte intact from every whole
-    /// replica.
-    pub(crate) fn check(&self, log: &[Batch], protocol: &mut History) {
+    /// active member replica.
+    pub(crate) fn check(&self, active_slots: &[usize], log: &[Batch], protocol: &mut History) {
         let mut named = Vec::new();
         for b in log {
             for (j, payload) in batch_records(&b.bytes).enumerate() {
@@ -1448,8 +1746,8 @@ impl ServedBlobs {
                         if !in_time {
                             continue;
                         }
-                        for (i, slot) in self.hosts.iter().enumerate() {
-                            let Some(host) = slot.as_ref() else {
+                        for &i in active_slots {
+                            let Some(host) = self.hosts.get(i).and_then(|s| s.as_ref()) else {
                                 continue;
                             };
                             if !host.copier.is_whole() || host.stopped_err.is_some() {

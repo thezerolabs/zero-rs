@@ -223,12 +223,16 @@ fn a_group_of_three_with_blobs_runs_a_leader_only_sink_on_its_primary_alone_and_
     });
 
     let p1 = wait_primary(&mut world, 2_000 * MS);
+    let backup1 = (p1 + 1) % 3;
+    let refused = world
+        .store_blob(backup1, make_body(0xee, 128))
+        .expect_err("backup must refuse uploads");
+    assert_eq!(refused.code, RefusalCode::NotLeader);
     let mut expected: Vec<(BlobRef, Bytes)> = Vec::new();
     let mut last_before = Lsn::ZERO;
     for k in 0..4usize {
         let body = make_body(k as u8 + 1, 1024 + k * 517);
-        let uploader = k % 3;
-        let blob = upload_ok(&mut world, uploader, body.clone(), 2_000 * MS);
+        let blob = upload_ok(&mut world, p1, body.clone(), 2_000 * MS);
         let (leader, lsn) = commit_deliver(&mut world, b"alice", (k + 1) as u128, blob, 2_000 * MS);
         assert_eq!(leader, p1);
         last_before = lsn;
@@ -261,15 +265,15 @@ fn a_group_of_three_with_blobs_runs_a_leader_only_sink_on_its_primary_alone_and_
     let p2 = wait_primary(&mut world, 3_000 * MS);
     assert_ne!(p2, p1);
 
+    let backup2 = (0..3).find(|&i| i != p1 && i != p2).unwrap();
+    let refused = world
+        .store_blob(backup2, make_body(0xef, 128))
+        .expect_err("backup must refuse uploads after failover");
+    assert_eq!(refused.code, RefusalCode::NotLeader);
     let mut last_after = last_before;
     for k in 4..8usize {
         let body = make_body(k as u8 + 1, 2048 + k * 313);
-        let uploader = if k.is_multiple_of(2) {
-            p2
-        } else {
-            (0..3).find(|&i| i != p1 && i != p2).unwrap()
-        };
-        let blob = upload_ok(&mut world, uploader, body.clone(), 2_000 * MS);
+        let blob = upload_ok(&mut world, p2, body.clone(), 2_000 * MS);
         let (leader, lsn) = commit_deliver(&mut world, b"bob", (k + 1) as u128, blob, 3_000 * MS);
         assert_eq!(leader, p2);
         last_after = lsn;
@@ -331,7 +335,8 @@ fn a_group_of_three_with_blobs_runs_a_leader_only_sink_on_its_primary_alone_and_
 
 #[test]
 fn an_upload_is_answered_only_once_two_of_three_replicas_hold_its_body() {
-    let cfg = calm_config(202, 3, (200_000, 500_000));
+    let mut cfg = calm_config(202, 3, (200_000, 500_000));
+    cfg.tune = |c| c.election_timeout = 500 * MS;
     let bcfg = BlobWorldConfig {
         offer_timeout: 300 * MS,
         retry: 20 * MS,
@@ -340,13 +345,15 @@ fn an_upload_is_answered_only_once_two_of_three_replicas_hold_its_body() {
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
-    wait_primary(&mut world, 2_000 * MS);
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let peer = (p + 1) % 3;
+    let cut = (p + 2) % 3;
 
-    // Cut replica 0 from both peers: upload must time out as Overloaded, not
+    // Cut the primary from both peers: upload must time out as Overloaded, not
     // succeed on a single replica.
-    world.isolate(0, true);
+    world.isolate(p, true);
     let body1 = make_body(0x11, 6_000);
-    let id1 = world.store_blob(0, body1).expect("offer accepted");
+    let id1 = world.store_blob(p, body1).expect("offer accepted");
     for _ in 0..50 {
         world.advance(5 * MS);
         assert!(
@@ -359,24 +366,27 @@ fn an_upload_is_answered_only_once_two_of_three_replicas_hold_its_body() {
         Err(r) => assert_eq!(r.code, RefusalCode::Overloaded, "got {r:?}"),
         Ok(b) => panic!("upload {b} succeeded with only 1 of 3 replicas reachable"),
     }
-    assert_eq!(world.blob_staged_count(0), 1);
-    assert_eq!(world.blob_staged_count(1), 0);
-    assert_eq!(world.blob_staged_count(2), 0);
+    assert_eq!(world.blob_staged_count(p), 1);
+    assert_eq!(world.blob_staged_count(peer), 0);
+    assert_eq!(world.blob_staged_count(cut), 0);
 
-    // Heal 0 <-> 1 while keeping replica 2 cut off: 2 of 3 is quorum (f + 1).
+    // Heal p <-> peer while keeping `cut` off: 2 of 3 is quorum (f + 1).
     world.heal_links();
-    world.isolate(2, true);
+    world.isolate(cut, true);
+    let p2 = wait_primary(&mut world, 2_000 * MS);
+    assert_ne!(p2, cut);
+    let other = (0..3).find(|&i| i != p2 && i != cut).unwrap();
     let body2 = make_body(0x22, 6_000);
-    let blob2 = upload_ok(&mut world, 0, body2.clone(), 1_000 * MS);
-    assert!(world.blob_stat_local(0, &blob2).is_some());
-    assert!(world.blob_stat_local(1, &blob2).is_some());
-    assert!(world.blob_stat_local(2, &blob2).is_none());
+    let blob2 = upload_ok(&mut world, p2, body2.clone(), 1_000 * MS);
+    assert!(world.blob_stat_local(p2, &blob2).is_some());
+    assert!(world.blob_stat_local(other, &blob2).is_some());
+    assert!(world.blob_stat_local(cut, &blob2).is_none());
 
-    // Heal everything and confirm a commit spreads the body to replica 2.
+    // Heal everything and confirm a commit spreads the body to `cut`.
     world.heal_links();
     commit_deliver(&mut world, b"alice", 1, blob2, 2_000 * MS);
     world.settle_blobs(10_000 * MS).expect("group settles");
-    assert_eq!(load_bytes(&mut world, 2, blob2, 2_000 * MS), body2);
+    assert_eq!(load_bytes(&mut world, cut, blob2, 2_000 * MS), body2);
     assert_all_blob_dirs_clean(&world, 3);
     world.check().expect("rules hold");
 }
@@ -395,32 +405,34 @@ fn a_replica_that_crashes_during_a_blob_copy_never_keeps_half_a_body() {
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
-    wait_primary(&mut world, 2_000 * MS);
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let recv = (p + 1) % 3;
+    let cut = (p + 2) % 3;
 
-    // Force replica 1 to be the only peer receiving the multi-chunk body.
-    world.isolate(2, true);
+    // Force `recv` to be the only peer receiving the multi-chunk body.
+    world.isolate(cut, true);
     let body = make_body(0x33, 32 * 1024);
-    let id = world.store_blob(0, body.clone()).expect("offer accepted");
+    let id = world.store_blob(p, body.clone()).expect("offer accepted");
 
     let deadline = world.now() + 200 * MS;
-    while world.blob_active_transfers(1) == 0 && world.now() < deadline {
+    while world.blob_active_transfers(recv) == 0 && world.now() < deadline {
         world.advance(MS);
     }
     assert!(
-        world.blob_active_transfers(1) > 0,
-        "replica 1 never started incoming transfer"
+        world.blob_active_transfers(recv) > 0,
+        "replica {recv} never started incoming transfer"
     );
-    // Let a couple of chunks land on replica 1 before crashing mid-copy.
+    // Let a couple of chunks land on `recv` before crashing mid-copy.
     for _ in 0..16 {
         world.advance(MS);
     }
     assert!(
-        world.blob_active_transfers(1) > 0,
+        world.blob_active_transfers(recv) > 0,
         "transfer completed too early before crash"
     );
-    assert_eq!(world.blob_staged_count(1), 0);
+    assert_eq!(world.blob_staged_count(recv), 0);
     let live_tmp: Vec<String> = world
-        .disk(1)
+        .disk(recv)
         .dir(CLUSTER_BLOB_DIR)
         .list()
         .unwrap()
@@ -429,15 +441,15 @@ fn a_replica_that_crashes_during_a_blob_copy_never_keeps_half_a_body() {
         .collect();
     assert!(
         !live_tmp.is_empty(),
-        "expected active temp file on replica 1"
+        "expected active temp file on replica {recv}"
     );
 
-    world.crash(1);
+    world.crash(recv);
 
-    // Also plant an uncleaned partial write temp file on replica 1's disk to
+    // Also plant an uncleaned partial write temp file on `recv`'s disk to
     // verify FileBlobStore::open removes torn temp files on recovery.
     {
-        let dir = world.disk(1).dir(CLUSTER_BLOB_DIR);
+        let dir = world.disk(recv).dir(CLUSTER_BLOB_DIR);
         let mut partial = dir.create("write-00000000000000000099.tmp").unwrap();
         partial.write_at(0, b"half-a-body").unwrap();
         partial.sync().unwrap();
@@ -446,9 +458,9 @@ fn a_replica_that_crashes_during_a_blob_copy_never_keeps_half_a_body() {
         assert!(!before.is_clean(), "expected leftover temp file finding");
     }
 
-    world.restart(1);
+    world.restart(recv);
     {
-        let dir = world.disk(1).dir(CLUSTER_BLOB_DIR);
+        let dir = world.disk(recv).dir(CLUSTER_BLOB_DIR);
         assert!(!dir.exists("write-00000000000000000099.tmp").unwrap());
         let report = verify_blobs(dir.as_ref(), false).unwrap();
         assert!(
@@ -459,7 +471,7 @@ fn a_replica_that_crashes_during_a_blob_copy_never_keeps_half_a_body() {
         assert_eq!(report.blobs_checked, 0);
         assert_eq!(report.staged_checked, 0);
     }
-    assert_eq!(world.blob_staged_count(1), 0);
+    assert_eq!(world.blob_staged_count(recv), 0);
 
     // Re-open all links; the upload completes whole on retry.
     world.heal_links();
@@ -475,7 +487,8 @@ fn a_replica_that_crashes_during_a_blob_copy_never_keeps_half_a_body() {
 
 #[test]
 fn a_partition_during_a_blob_copy_delays_the_answer_and_loses_nothing() {
-    let cfg = calm_config(404, 3, (4 * MS, 4 * MS));
+    let mut cfg = calm_config(404, 3, (4 * MS, 4 * MS));
+    cfg.tune = |c| c.election_timeout = 500 * MS;
     let bcfg = BlobWorldConfig {
         chunk: 2048,
         window: 1,
@@ -487,25 +500,27 @@ fn a_partition_during_a_blob_copy_delays_the_answer_and_loses_nothing() {
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
-    wait_primary(&mut world, 2_000 * MS);
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let r1 = (p + 1) % 3;
+    let r2 = (p + 2) % 3;
 
     let body = make_body(0x44, 24 * 1024);
-    let id = world.store_blob(0, body.clone()).expect("offer accepted");
+    let id = world.store_blob(p, body.clone()).expect("offer accepted");
 
     let deadline = world.now() + 200 * MS;
-    while world.blob_active_transfers(1) == 0
-        && world.blob_active_transfers(2) == 0
+    while world.blob_active_transfers(r1) == 0
+        && world.blob_active_transfers(r2) == 0
         && world.now() < deadline
     {
         world.advance(MS);
     }
     assert!(
-        world.blob_active_transfers(1) > 0 || world.blob_active_transfers(2) > 0,
+        world.blob_active_transfers(r1) > 0 || world.blob_active_transfers(r2) > 0,
         "no peer started transfer before partition"
     );
 
-    // Isolate the uploader shorter than offer_timeout; answer must wait.
-    world.isolate(0, true);
+    // Isolate the uploader shorter than offer_timeout and step-down; answer must wait.
+    world.isolate(p, true);
     for _ in 0..50 {
         world.advance(5 * MS);
         assert!(
@@ -539,13 +554,15 @@ fn a_damaged_chunk_is_refused_and_asked_for_again() {
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
-    wait_primary(&mut world, 2_000 * MS);
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let recv = (p + 1) % 3;
+    let cut = (p + 2) % 3;
 
     // Part A: bit flip without updating CRC-32C is caught on chunk receive.
-    world.isolate(2, true);
+    world.isolate(cut, true);
     world.damage_blob_chunks((1, 2), BlobChunkDamage::BadCrc);
     let body_a = make_body(0x55, 16 * 1024);
-    let id_a = world.store_blob(0, body_a.clone()).expect("offer a");
+    let id_a = world.store_blob(p, body_a.clone()).expect("offer a");
     let deadline = world.now() + 1_000 * MS;
     while world.blob_chunks_damaged() < 2 && world.now() < deadline {
         world.advance(MS);
@@ -553,10 +570,10 @@ fn a_damaged_chunk_is_refused_and_asked_for_again() {
     assert!(world.blob_chunks_damaged() >= 2);
     world.damage_blob_chunks((0, 1), BlobChunkDamage::BadCrc);
     let blob_a = wait_upload(&mut world, id_a, 2_000 * MS).expect("upload a recovers");
-    let c1 = world.blob_copier_counters(1).unwrap();
+    let c1 = world.blob_copier_counters(recv).unwrap();
     assert!(
         c1.bad_chunks > 0,
-        "expected replica 1 to reject bad-CRC chunks, got {c1:?}"
+        "expected replica {recv} to reject bad-CRC chunks, got {c1:?}"
     );
 
     // Part B: bit flip with recomputed valid CRC-32C is caught by finish_copy
@@ -564,7 +581,7 @@ fn a_damaged_chunk_is_refused_and_asked_for_again() {
     let damaged_before = world.blob_chunks_damaged();
     world.damage_blob_chunks((1, 1), BlobChunkDamage::BadSha256);
     let body_b = make_body(0x66, 8 * 1024);
-    let id_b = world.store_blob(0, body_b.clone()).expect("offer b");
+    let id_b = world.store_blob(p, body_b.clone()).expect("offer b");
     let deadline = world.now() + 1_000 * MS;
     while world.blob_chunks_damaged() == damaged_before && world.now() < deadline {
         world.advance(MS);
@@ -572,10 +589,10 @@ fn a_damaged_chunk_is_refused_and_asked_for_again() {
     assert!(world.blob_chunks_damaged() > damaged_before);
     world.damage_blob_chunks((0, 1), BlobChunkDamage::BadSha256);
     let blob_b = wait_upload(&mut world, id_b, 2_000 * MS).expect("upload b recovers");
-    let c1 = world.blob_copier_counters(1).unwrap();
+    let c1 = world.blob_copier_counters(recv).unwrap();
     assert!(
         c1.bad_bodies > 0,
-        "expected replica 1 to reject bad-SHA-256 body, got {c1:?}"
+        "expected replica {recv} to reject bad-SHA-256 body, got {c1:?}"
     );
 
     world.heal_links();
@@ -605,113 +622,120 @@ fn a_replica_that_lost_its_disk_holds_every_pinned_and_staged_blob_before_it_is_
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
     world.set_blob_auto_stamp(false);
-    wait_primary(&mut world, 2_000 * MS);
+    let p0 = wait_primary(&mut world, 2_000 * MS);
+    let peer = (p0 + 1) % 3;
+    let victim = (p0 + 2) % 3;
 
     let pinned_body = make_body(0x77, 10_000);
-    let pinned_ref = upload_ok(&mut world, 0, pinned_body.clone(), 2_000 * MS);
+    let pinned_ref = upload_ok(&mut world, p0, pinned_body.clone(), 2_000 * MS);
     for k in 1..=14u128 {
         commit_deliver(&mut world, b"alice", k, pinned_ref, 2_000 * MS);
     }
 
-    // Advance until replicas 0 and 1 have both saved snapshots and released
-    // their logs past LSN 1, forcing a peer snapshot skip on replica 2.
+    // Advance until both surviving replicas have saved snapshots and released
+    // their logs past LSN 1, forcing a peer snapshot skip on `victim`.
     let deadline = world.now() + 5_000 * MS;
-    while (world.replica(0).unwrap().base() < Lsn(1) || world.replica(1).unwrap().base() < Lsn(1))
+    while (world.replica(p0).unwrap().base() < Lsn(1)
+        || world.replica(peer).unwrap().base() < Lsn(1))
         && world.now() < deadline
     {
         world.advance(5 * MS);
     }
     assert!(
-        world.replica(0).unwrap().base() >= Lsn(1) && world.replica(1).unwrap().base() >= Lsn(1),
+        world.replica(p0).unwrap().base() >= Lsn(1)
+            && world.replica(peer).unwrap().base() >= Lsn(1),
         "peers did not release log prefix"
     );
 
-    // Wipe replica 2's disk, then upload a staged blob (unnamed by any fact)
-    // so replicas 0 and 1 both hold it durably before replica 2 returns.
-    world.lose_disk(2);
+    // Wipe `victim`'s disk, then upload a staged blob (unnamed by any fact)
+    // so both survivors hold it durably before `victim` returns.
+    world.lose_disk(victim);
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let q = (0..3).find(|&i| i != p && i != victim).unwrap();
     let staged_body = make_body(0x88, 7_500);
-    let staged_ref = upload_ok(&mut world, 0, staged_body.clone(), 2_000 * MS);
+    let staged_ref = upload_ok(&mut world, p, staged_body.clone(), 2_000 * MS);
     assert!(
         world
-            .blob_stat_local(0, &pinned_ref)
+            .blob_stat_local(p, &pinned_ref)
             .is_some_and(|s| s.staged.is_none())
     );
     assert!(
         world
-            .blob_stat_local(1, &pinned_ref)
+            .blob_stat_local(q, &pinned_ref)
             .is_some_and(|s| s.staged.is_none())
     );
     assert!(
         world
-            .blob_stat_local(0, &staged_ref)
+            .blob_stat_local(p, &staged_ref)
             .is_some_and(|s| s.staged.is_some())
     );
     assert!(
         world
-            .blob_stat_local(1, &staged_ref)
+            .blob_stat_local(q, &staged_ref)
             .is_some_and(|s| s.staged.is_some())
     );
 
-    // Restart replica 2 with only the primary reachable (one whole peer): it
+    // Restart `victim` with only the primary reachable (one whole peer): it
     // installs the snapshot, yet must NOT become whole until f + 1 = 2 other
     // whole replicas answer its list.
-    let p = wait_primary(&mut world, 2_000 * MS);
-    let q = if p == 0 { 1 } else { 0 };
-    world.cut(q, 2, true);
-    world.cut(2, q, true);
-    world.restart(2);
+    world.cut(q, victim, true);
+    world.cut(victim, q, true);
+    world.restart(victim);
     for _ in 0..100 {
         world.advance(5 * MS);
         assert!(
-            !world.blob_whole(2),
-            "replica 2 became whole with only one other whole replica reachable"
+            !world.blob_whole(victim),
+            "replica {victim} became whole with only one other whole replica reachable"
         );
     }
 
-    // Heal q <-> 2 and stop on the very step replica 2 becomes whole.
+    // Heal q <-> victim and stop on the very step `victim` becomes whole.
     world.heal_links();
     let deadline = world.now() + 10_000 * MS;
-    while !world.blob_whole(2) && world.now() < deadline {
+    while !world.blob_whole(victim) && world.now() < deadline {
         world.advance(2 * MS);
     }
-    assert!(world.blob_whole(2), "replica 2 never became whole");
     assert!(
-        world.replica(2).unwrap().base() >= Lsn(1),
-        "replica 2 should have installed a snapshot skipping LSN 1"
+        world.blob_whole(victim),
+        "replica {victim} never became whole"
+    );
+    assert!(
+        world.replica(victim).unwrap().base() >= Lsn(1),
+        "replica {victim} should have installed a snapshot skipping LSN 1"
     );
 
     let st_pinned = world
-        .blob_stat_local(2, &pinned_ref)
-        .expect("whole replica 2 missing pinned blob");
+        .blob_stat_local(victim, &pinned_ref)
+        .expect("whole replica missing pinned blob");
     assert!(
         st_pinned.staged.is_none(),
-        "pinned blob on replica 2 should be permanent"
+        "pinned blob on replica {victim} should be permanent"
     );
     assert!(
-        world.blob_stat_local(2, &staged_ref).is_some(),
-        "whole replica 2 missing staged blob"
+        world.blob_stat_local(victim, &staged_ref).is_some(),
+        "whole replica {victim} missing staged blob"
     );
 
-    // Now the original uploader (replica 0) loses its disk; both blobs still
-    // load byte-for-byte intact from replica 2.
-    world.lose_disk(0);
+    // Now the original uploader (`p`) loses its disk; both blobs still
+    // load byte-for-byte intact from `victim`.
+    world.lose_disk(p);
     assert_eq!(
-        load_bytes(&mut world, 2, pinned_ref, 2_000 * MS),
+        load_bytes(&mut world, victim, pinned_ref, 2_000 * MS),
         pinned_body
     );
     assert_eq!(
-        load_bytes(&mut world, 2, staged_ref, 2_000 * MS),
+        load_bytes(&mut world, victim, staged_ref, 2_000 * MS),
         staged_body
     );
 
-    world.restart(0);
+    world.restart(p);
     world.settle_blobs(10_000 * MS).expect("group settles");
     assert_eq!(
-        load_bytes(&mut world, 0, pinned_ref, 2_000 * MS),
+        load_bytes(&mut world, p, pinned_ref, 2_000 * MS),
         pinned_body
     );
     assert_eq!(
-        load_bytes(&mut world, 0, staged_ref, 2_000 * MS),
+        load_bytes(&mut world, p, staged_ref, 2_000 * MS),
         staged_body
     );
     assert_all_blob_dirs_clean(&world, 3);
@@ -795,15 +819,15 @@ fn a_staged_blob_no_fact_names_is_swept_on_every_replica_though_a_partition_is_i
         ..BlobWorldConfig::default()
     };
     let mut world = ClusterWorld::served_blobs(cfg, bcfg);
-    wait_primary(&mut world, 2_000 * MS);
+    let p = wait_primary(&mut world, 2_000 * MS);
 
     let body = make_body(0x99, 4_096);
-    let blob = upload_ok(&mut world, 0, body, 1_000 * MS);
+    let blob = upload_ok(&mut world, p, body, 1_000 * MS);
     let holders = (0..3)
         .filter(|&i| world.blob_stat_local(i, &blob).is_some())
         .count();
     assert!(holders >= 2);
-    let head_before = world.replica(0).unwrap().head();
+    let head_before = world.replica(p).unwrap().head();
 
     // Send no client commands at all; idle stamping advances the commit-stamp
     // horizon so every replica sweeps the unnamed staged body.
@@ -935,8 +959,19 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
         let up: Vec<usize> = (0..n).filter(|&i| !world.is_down(i)).collect();
 
         // Issue a new upload (mix of default staged, permanent, short-TTL late, empty).
+        // Most uploads target the primary; occasional uploads hit a backup to
+        // verify non-primary refusal.
         if pending_uploads.len() < 12 && !up.is_empty() && rng.chance(1, 5) {
-            let node = up[rng.below(up.len() as u64) as usize];
+            let node = if rng.chance(4, 5) {
+                world
+                    .primary()
+                    .unwrap_or_else(|| up[rng.below(up.len() as u64) as usize])
+            } else {
+                up[rng.below(up.len() as u64) as usize]
+            };
+            let is_non_primary = world
+                .replica(node)
+                .is_some_and(|r| r.role() != zr_cluster::Role::Primary);
             let len = if rng.chance(1, 10) {
                 0
             } else {
@@ -961,6 +996,11 @@ fn run_chaos_seed(seed: u64, steps: u64) -> Result<(), String> {
                 }
             };
             if let Ok((id, exp_opt)) = res {
+                if is_non_primary {
+                    return Err(format!(
+                        "seed {seed}: non-primary replica {node} accepted upload {id}"
+                    ));
+                }
                 pending_uploads.push((id, body, exp_opt));
             }
         }
