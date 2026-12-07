@@ -960,7 +960,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             }
         }
         for (part, lag) in parts.iter().zip(lag_tables) {
-            let _ = part.follower_lag.set(lag);
+            part.set_follower_lag(Some(lag));
         }
         // Each blob worker has a handle of its own onto the store, as many
         // as the store gives, up to `blob_workers`.
@@ -2383,12 +2383,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     let follower_lag = shared
         .parts
         .iter()
-        .flat_map(|part| {
-            part.follower_lag
-                .get()
-                .map(|lag| lag.snapshot(now))
-                .unwrap_or_default()
-        })
+        .flat_map(|part| part.follower_lag_snapshot(now))
         .collect();
     Health {
         partitions: shared.parts.len() as u32,
@@ -3130,7 +3125,12 @@ impl<A: App> Handle<A> {
         let down = self.shared.shutdown.load(Ordering::SeqCst);
         let answer = match self.shared.parts.get(partition as usize) {
             None => Err(Refusal::new(RefusalCode::NotFound, "no such partition")),
-            Some(part) if part.tx.is_closed() && (down || !part.stopped.load(Ordering::SeqCst)) => {
+            Some(part)
+                if part.tx.is_closed()
+                    && (down
+                        || part.closed(&self.shared.shutdown).code
+                            == RefusalCode::ShuttingDown) =>
+            {
                 Err(shutting_down())
             }
             Some(part) => Ok(part.stats.load()),

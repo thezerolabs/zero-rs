@@ -297,7 +297,14 @@ fn len_never_reads_the_receiver_ahead_of_the_producers_across_close_and_reopen()
             head <= tail,
             "the receiver's position read, {head}, is past the producers' position read, {tail}"
         );
-        assert!(tail - head <= 1, "{} counted for one value", tail - head);
+        // Two total values are pushed across close and reopen, so a reader that
+        // read `head = 0` before the close and `tail = 2` after the second push
+        // may observe a difference of up to 2.
+        assert!(
+            tail - head <= 2,
+            "{} counted across two values",
+            tail - head
+        );
         assert_eq!(tx.len(), 0);
     });
 }

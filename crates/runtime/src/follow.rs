@@ -2682,9 +2682,7 @@ impl<A: App> FollowerInbox<A> {
                         if let Some(lag) = &removed.lag {
                             lag.deactivate_all();
                         }
-                        if let Some(lag) = shared.parts[partition as usize].follower_lag.get() {
-                            lag.deactivate_all();
-                        }
+                        shared.parts[partition as usize].set_follower_lag(None);
                         clear_partition_notes(shared, partition);
                         // Drop every log reader, standby, view and sink on the
                         // follower thread before acknowledging the give-up.
@@ -2699,7 +2697,7 @@ impl<A: App> FollowerInbox<A> {
         true
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let dropped = {
             let mut pending = self
                 .pending

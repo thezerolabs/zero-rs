@@ -294,11 +294,14 @@ impl<T> Receiver<T> {
 
     /// Closes the queue and hands every value still in it to `each`.
     ///
-    /// From the moment this is called no `push` can succeed until
-    /// [`Receiver::reopen`] opens the queue again, and when it returns the
-    /// queue is empty. So a value is either handed to `each` here, was popped
-    /// before, or was given back to its sender: nothing pushed before the
-    /// close is left behind unseen or seen after a later reopen.
+    /// From the moment `CLOSED` is set no `push` can win a slot until
+    /// [`Receiver::reopen`] opens the queue again, and when `close` returns
+    /// the queue is empty. Every `push` that succeeded before `close` returned
+    /// is either popped before or handed to `each` here, never seen after a
+    /// later reopen. A concurrent `push` started before `close` that has not
+    /// yet won the compare-and-swap on `tail` either observes `CLOSED` and is
+    /// handed back to its sender, or—if stalled across both `close` and
+    /// `reopen`—may linearize after `reopen`.
     pub fn close(&mut self, mut each: impl FnMut(T)) {
         let q = &*self.queue;
         // After this no producer can win the exchange on `tail`: one that
@@ -326,8 +329,7 @@ impl<T> Receiver<T> {
     /// to zero, so [`Sender::pushed`], [`Sender::taken`] and [`Sender::len`]
     /// stay monotonic across closes and reopens.
     pub fn reopen(&mut self) {
-        let q = &*self.queue;
-        let tail = q.tail.load(Ordering::Relaxed);
+        let tail = self.queue.tail.load(Ordering::Relaxed);
         if tail & CLOSED == 0 {
             return;
         }
@@ -343,7 +345,7 @@ impl<T> Receiver<T> {
         // Only the receiver sets or clears `CLOSED`, and no producer can win
         // the exchange on `tail` while `CLOSED` is set, so `tail` is still
         // `end | CLOSED`. `SeqCst` orders clearing the flag with `close`.
-        q.tail.store(end, Ordering::SeqCst);
+        self.queue.tail.store(end, Ordering::SeqCst);
     }
 
     /// Whether every sender is gone. Values they sent may still be waiting.
@@ -852,5 +854,60 @@ mod tests {
             assert_eq!(got, expected, "round {round}");
             assert_eq!(Arc::strong_count(&marker), 1, "round {round}: leaked value");
         }
+    }
+
+    #[test]
+    fn live_producers_across_close_and_reopen_lose_and_duplicate_nothing() {
+        use std::sync::atomic::AtomicBool;
+
+        let producer_count: usize = if cfg!(miri) { 2 } else { 3 };
+        let cycles: usize = if cfg!(miri) { 4 } else { 24 };
+        let marker = Arc::new(());
+        let (tx, mut rx) = channel::<(usize, usize, Arc<()>)>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let handles: Vec<_> = (0..producer_count)
+            .map(|id| {
+                let tx = tx.clone();
+                let stop = stop.clone();
+                let marker = marker.clone();
+                std::thread::spawn(move || {
+                    let mut accepted = Vec::new();
+                    let mut seq = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        if tx.push((id, seq, marker.clone())).is_ok() {
+                            accepted.push(seq);
+                            seq += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    accepted
+                })
+            })
+            .collect();
+
+        let mut got: Vec<Vec<usize>> = vec![Vec::new(); producer_count];
+        for _ in 0..cycles {
+            while let Some((id, seq, _)) = rx.pop() {
+                got[id].push(seq);
+            }
+            rx.close(|(id, seq, _)| got[id].push(seq));
+            assert!(rx.pop().is_none());
+            // Reopen while producers are still alive and pushing concurrently.
+            rx.reopen();
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let expected: Vec<Vec<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        while let Some((id, seq, _)) = rx.pop() {
+            got[id].push(seq);
+        }
+        assert_eq!(got, expected);
+        assert_eq!(
+            Arc::strong_count(&marker),
+            1,
+            "leaked value across live reopen"
+        );
     }
 }

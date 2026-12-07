@@ -2034,8 +2034,9 @@ enum ServeExit {
 }
 
 /// Long-lived state owned by a partition thread while no replica or member is
-/// mounted in its slot. Runs the second loop (`run_empty`) so the active loop
-/// holds `Replica` and `Member` by value with no `Option` branch on the hot path.
+/// mounted in its slot. Runs the second loop ([`PartShell::wait_empty`]) so the
+/// active loop holds `Replica` and `Member` by value with no `Option` branch on
+/// the hot path.
 struct PartShell<A: App, H: Hooks<A>> {
     id: PartitionId,
     cluster_id: u64,
@@ -2120,15 +2121,70 @@ fn wake_edge_list<A: App>(shared: &Shared<A>, touched: &mut Vec<u32>) {
     }
 }
 
+/// Newly built replica and member ready to be mounted infallibly into a
+/// [`GroupPart`] via [`PartShell::mount_part`].
+struct PreparedPart<A: App, H: Hooks<A>> {
+    replica: Replica,
+    member: Member<A, Stamped<A>, H>,
+    out: Vec<Output>,
+    open: OpenReader,
+    tick_every: Nanos,
+    started: Nanos,
+    initial_batches: u64,
+    go: PartGo<A>,
+}
+
 impl<A: App, H: Hooks<A>> PartShell<A, H> {
-    /// Builds a live [`GroupPart`] on this partition thread from `start`,
-    /// waiting for the caller to install followers before reopening the queue
-    /// (if closed) and returning the active replica.
-    fn build_part(
-        mut self,
+    /// Marks `no_replica` and closes/drains `rx` before running fallible
+    /// incarnation setup on a rejoined slot, refusing queued requests as
+    /// `NotLeader` with no leader.
+    fn close_for_transition(&mut self) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        me.no_replica.store(true, Ordering::SeqCst);
+        let mut left = Vec::new();
+        self.rx.close(|request| left.push(request));
+        let had_left = !left.is_empty();
+        let mut embedded = 0usize;
+        for request in left {
+            embedded += usize::from(from_embedding(&request));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                deliver_refusal(&shared, &mut self.touched, request, no_replica());
+            }));
+        }
+        if had_left {
+            shared.taken_from_queue(self.id, embedded);
+        }
+        wake_edge_list(&shared, &mut self.touched);
+    }
+
+    /// Reopens `rx` for the empty-slot second loop and clears stale stop /
+    /// `no_replica` flags in the order that keeps concurrent `is_closed()`
+    /// senders from observing a bogus `ShuttingDown`.
+    fn reopen_for_empty(&mut self) {
+        let me = &self.shared.parts[self.id as usize];
+        self.rx.reopen();
+        me.stopped.store(false, Ordering::SeqCst);
+        *lock(&me.reason) = None;
+        me.no_replica.store(false, Ordering::SeqCst);
+    }
+
+    /// Builds `Replica` and `Member` on this partition thread from `start`,
+    /// waiting for the caller to install followers before returning them for
+    /// infallible mounting via [`Self::mount_part`].
+    ///
+    /// Takes `&mut self` so if an unexpected panic unwinds out of replica or
+    /// member construction, the caller still owns [`PartShell`] (including
+    /// `rx`) and can call [`Self::give_up_empty`].
+    fn prepare_part(
+        &mut self,
         start: StartPayload<A>,
         touch_memory: bool,
-    ) -> Result<GroupPart<A, H>, Self> {
+    ) -> Option<Box<PreparedPart<A, H>>> {
+        let me = &self.shared.parts[self.id as usize];
+        if !me.no_replica.load(Ordering::Acquire) || !me.tx.is_closed() {
+            self.close_for_transition();
+        }
         let before = touch_memory.then(zr_io::mem::private_regions);
         let mut out = Vec::new();
         let replica = match Replica::new(start.rc, start.boot, start.started, &mut out) {
@@ -2138,45 +2194,66 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     "partition {}: {e}",
                     self.id
                 ))));
-                return Err(self);
+                return None;
             }
         };
         let base = replica.base();
         let point = ReadPoint::new();
         point.set_first(base.next());
         point.set(replica.readable());
-        let mut member = Member::new(start.engine_cfg, point.clone(), start.open.clone());
+        let member = Member::new(start.engine_cfg, point.clone(), start.open.clone());
         if let Some(before) = before {
             let _ = touch_local(before, self.shared.cfg.huge_pages);
         }
         if start.ready.send(Ok((point, base))).is_err() {
-            return Err(self);
+            return None;
         }
-        let Ok(go) = start.go.recv() else {
-            // Caller rolled back before handing followers over; drop `member`
-            // and `replica` before returning to the empty-slot loop.
-            return Err(self);
-        };
+        // If the caller rolled back before handing followers over, drop
+        // `member` and `replica` before returning to the empty-slot loop.
+        let go = start.go.recv().ok()?;
+        Some(Box::new(PreparedPart {
+            replica,
+            member,
+            out,
+            open: start.open,
+            tick_every: start.tick_every,
+            started: start.started,
+            initial_batches: start.initial_batches,
+            go,
+        }))
+    }
+
+    /// Infallibly mounts `prepared` into a live [`GroupPart`], reopening `rx`
+    /// strictly before clearing `stopped` and `no_replica`.
+    fn mount_part(mut self, prepared: PreparedPart<A, H>) -> GroupPart<A, H> {
+        let PreparedPart {
+            replica,
+            mut member,
+            out,
+            open,
+            tick_every,
+            started,
+            initial_batches,
+            go,
+        } = prepared;
         let me = &self.shared.parts[self.id as usize];
         if let Some(t) = me.tables.get() {
             member.set_residency(t.residency());
         }
-        self.inbox.set_log_batches(start.initial_batches);
+        self.inbox.set_log_batches(initial_batches);
         self.inbox.set_retired(false);
         me.stats.store(&EngineStats::default());
         me.incarnation.store(0, Ordering::Release);
-        {
-            *lock(&me.reason) = None;
-            me.stopped.store(false, Ordering::SeqCst);
-        }
-        // Reopen the queue strictly before clearing `no_replica` so a sender
-        // that raced on `is_closed()` never observes a bogus `ShuttingDown`.
+        // Reopen the queue strictly before clearing `stopped` and `no_replica`
+        // so a sender racing on `is_closed()` never observes `ShuttingDown`.
         self.rx.reopen();
+        me.stopped.store(false, Ordering::SeqCst);
+        *lock(&me.reason) = None;
         me.no_replica.store(false, Ordering::SeqCst);
         self.inbox.set_phase(PHASE_RUNNING);
         let _ = go.ack.send(());
         let last_commit = replica.commit();
-        Ok(GroupPart {
+        GroupPart {
             id: self.id,
             shared: self.shared,
             inbox: self.inbox,
@@ -2184,14 +2261,14 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             member,
             hooks: self.hooks,
             clone_hooks: self.clone_hooks,
-            open: start.open,
+            open,
             catch_up: None,
             rx: self.rx,
             links: self.links,
             disk: self.disk,
             out,
-            tick_every: start.tick_every,
-            next_tick: start.started.saturating_add(start.tick_every),
+            tick_every,
+            next_tick: started.saturating_add(tick_every),
             asked: None,
             retry_at: None,
             peers: self.peers,
@@ -2209,12 +2286,12 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             last_unnoted: 0,
             swept: self.swept,
             last_commit,
-            last_commit_at: start.started,
+            last_commit_at: started,
             send_queue: self.send_queue,
             send_batch: self.send_batch,
             cluster_id: self.cluster_id,
             retired_out: None,
-        })
+        }
     }
 
     /// Second loop for a slot with no replica and no member: refuses client
@@ -2354,7 +2431,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
 }
 
 /// Drives a partition slot's thread across alternating active [`GroupPart`]
-/// runs and empty-slot [`PartShell::run_empty`] waits until shutdown or fatal
+/// runs and empty-slot [`PartShell::wait_empty`] waits until shutdown or fatal
 /// thread failure.
 fn part_thread_loop<A: App, H: Hooks<A>>(
     initial_part: Option<GroupPart<A, H>>,
@@ -2392,22 +2469,59 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                 }
                 Ok(ServeExit::Stopped { retired, reply }) => {
                     let autonomous = reply.is_none();
-                    if autonomous && let Some(follower) = part.inbox.follower() {
-                        // Reverse stop order: follower gives up partition first.
-                        let _ = follower.give_up(part.id);
+                    let shared = part.shared.clone();
+                    let id = part.id;
+                    let disk = part.disk.clone();
+                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                        if autonomous && let Some(follower) = part.inbox.follower() {
+                            // Reverse stop order: follower gives up partition first.
+                            let _ = follower.give_up(part.id);
+                        }
+                        part.stop_replica();
+                    })) {
+                        part.give_up(&*payload);
+                        part.inbox.set_phase(PHASE_FAILED);
+                        return;
                     }
-                    part.stop_replica();
-                    // Drop `Member` and `Replica` strictly before acknowledging
-                    // the caller or asking the disk thread to give up the store.
-                    let shell = part.into_shell();
+                    // `stop_replica` left `rx` closed and drained with
+                    // `no_replica = true`. Drop `Member` and `Replica` strictly
+                    // before reopening `rx`, acknowledging the caller, or
+                    // asking the disk thread to give up the store.
+                    let mut shell = match catch_unwind(AssertUnwindSafe(|| part.into_shell())) {
+                        Ok(shell) => shell,
+                        Err(payload) => {
+                            let reason = format!(
+                                "the partition's thread failed while stopping: {}",
+                                panic_text(&*payload)
+                            );
+                            shared.parts[id as usize].report_stop(reason.clone());
+                            inbox.set_phase(PHASE_FAILED);
+                            guarded(|| disk.stop());
+                            if id == 0 {
+                                let refusal = Refusal::new(RefusalCode::Stopped, reason);
+                                guarded(|| shared.system.close(&refusal));
+                            }
+                            shared.parts[id as usize]
+                                .sleeping
+                                .store(AWAKE, Ordering::SeqCst);
+                            return;
+                        }
+                    };
                     shell.inbox.set_retired(retired.is_some());
                     if let Some(reply) = reply {
+                        shell.reopen_for_empty();
                         let _ = reply.send(());
                     } else {
                         // Autonomous retirement: disk thread drains queued ops
                         // and drops the store last.
-                        shell.disk.give_up();
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                            shell.disk.give_up();
+                        })) {
+                            shell.give_up_empty(&*payload);
+                            return;
+                        }
                         shell.inbox.clear_disk();
+                        shell.reopen_for_empty();
                         shell.inbox.set_phase(PHASE_EMPTY);
                     }
                     empty = Some((shell, retired));
@@ -2421,23 +2535,15 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
         } else if let Some((mut shell, mut retired)) = empty.take() {
             match catch_unwind(AssertUnwindSafe(|| shell.wait_empty(&mut retired))) {
                 Ok(Some(start)) => {
-                    let shared = shell.shared.clone();
-                    let id = shell.id;
-                    let disk = shell.disk.clone();
-                    match catch_unwind(AssertUnwindSafe(|| shell.build_part(start, false))) {
-                        Ok(Ok(part)) => active = Some(part),
-                        Ok(Err(shell)) => {
+                    match catch_unwind(AssertUnwindSafe(|| shell.prepare_part(start, false))) {
+                        Ok(Some(prepared)) => active = Some(shell.mount_part(*prepared)),
+                        Ok(None) => {
+                            shell.reopen_for_empty();
                             shell.inbox.set_retired(retired.is_some());
                             empty = Some((shell, retired));
                         }
                         Err(payload) => {
-                            let reason = format!(
-                                "the partition's thread failed while starting: {}",
-                                panic_text(&*payload)
-                            );
-                            shared.parts[id as usize].report_stop(reason);
-                            disk.stop();
-                            inbox.set_phase(PHASE_FAILED);
+                            shell.give_up_empty(&*payload);
                             return;
                         }
                     }
@@ -2607,8 +2713,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Stops this mounted replica cleanly: steps down the engine so every
     /// in-flight client request receives `NotLeader` (no leader), flushes any
     /// waiting read-barrier queries and system writes as `NotLeader`, closes
-    /// and drains `rx` with `NotLeader`, and reopens `rx` for the empty-slot
-    /// second loop.
+    /// and drains `rx` with `NotLeader`, leaving `rx` closed with `no_replica`
+    /// set until [`Self::into_shell`] finishes dropping `Member` and `Replica`.
     fn stop_replica(&mut self) {
         if let Some(lead) = &self.sink_lead {
             lead.set_view(0);
@@ -2669,9 +2775,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if had_left {
             shared.taken_from_queue(self.id, embedded);
         }
-        // Reopen before clearing `no_replica` for the empty-slot second loop.
-        self.rx.reopen();
-        me.no_replica.store(false, Ordering::SeqCst);
         me.stats.store(&EngineStats::default());
         me.incarnation.store(0, Ordering::Release);
         self.wake_edges();
@@ -4034,11 +4137,7 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
             if args.shared.cfg.profile == Profile::Latency {
                 zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
             }
-            let shared = args.shared.clone();
-            let id = args.id;
-            let inbox = args.inbox.clone();
-            let disk_for_panic = args.disk.clone();
-            let shell = PartShell {
+            let mut shell = PartShell {
                 id: args.id,
                 cluster_id: args.cluster_id,
                 shared: args.shared,
@@ -4056,29 +4155,23 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
                 swept: args.swept,
             };
             match catch_unwind(AssertUnwindSafe(|| {
-                shell.build_part(args.first_start, args.touch_memory)
+                shell.prepare_part(args.first_start, args.touch_memory)
             })) {
-                Ok(Ok(part)) => part_thread_loop(Some(part), None, None),
-                Ok(Err(mut shell)) => {
+                Ok(Some(prepared)) => {
+                    let part = shell.mount_part(*prepared);
+                    part_thread_loop(Some(part), None, None);
+                }
+                Ok(None) => {
                     // First start failed or rolled back before entering `serve`.
                     // Reopen `rx` and keep the permanent slot thread parked in
                     // the empty-slot loop answering `NotLeader`.
-                    shell.rx.reopen();
-                    shell.shared.parts[shell.id as usize]
-                        .no_replica
-                        .store(false, Ordering::SeqCst);
+                    shell.reopen_for_empty();
                     shell.inbox.set_phase(PHASE_EMPTY);
                     part_thread_loop(None, Some(shell), None);
                 }
                 Err(payload) => {
-                    let reason = format!(
-                        "the partition's thread failed while starting: {}",
-                        panic_text(&*payload)
-                    );
-                    shared.parts[id as usize].report_stop(reason);
-                    disk_for_panic.stop();
-                    inbox.set_phase(PHASE_FAILED);
-                    inbox.close_cmds();
+                    shell.give_up_empty(&*payload);
+                    shell.inbox.close_cmds();
                 }
             }
         })
@@ -4201,17 +4294,20 @@ pub(crate) struct GroupControl<A: App> {
     pin_stores: Vec<SharedBlobStore>,
     sync_io: Arc<Mutex<()>>,
     has_sinks: bool,
+    replicate_blobs: bool,
     slots: Vec<SlotControl<A>>,
 }
 
+struct ActiveBoot {
+    store: BatchStore,
+    boot: Boot,
+    snapshots: Option<Arc<dyn Dir>>,
+    has_batches: bool,
+    initial_batches: u64,
+}
+
 enum BootedStore {
-    Active {
-        store: BatchStore,
-        boot: Boot,
-        snapshots: Option<Arc<dyn Dir>>,
-        has_batches: bool,
-        initial_batches: u64,
-    },
+    Active(Box<ActiveBoot>),
     Retired(GroupArea),
 }
 
@@ -4270,13 +4366,13 @@ fn boot_partition_store(
             .keep_snapshots(CountedDir::over(dir.clone(), tally))
             .map_err(io)?;
     }
-    Ok(BootedStore::Active {
+    Ok(BootedStore::Active(Box::new(ActiveBoot {
         store,
         boot,
         snapshots,
         has_batches,
         initial_batches,
-    })
+    })))
 }
 
 /// Opens the partition's standby copy (or restores snapshot time metadata when
@@ -4544,10 +4640,23 @@ impl<A: App> GroupControl<A> {
                 "live replica start is not supported while sinks are registered".to_string(),
             ));
         }
+        if self.replicate_blobs {
+            return Err(RuntimeError::Config(
+                "live replica start is not supported when group blob replication is enabled"
+                    .to_string(),
+            ));
+        }
         let slot = self.slot(partition)?;
         let _op = lock(&slot.op_lock);
         let existing = match &*lock(&slot.state) {
-            SlotState::NeverStarted { .. } => None,
+            SlotState::NeverStarted { .. } => {
+                if slot.has_boot_retired.load(Ordering::Acquire) {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {partition} is retired; forget it before joining again"
+                    )));
+                }
+                None
+            }
             SlotState::Started { inbox, disk } => match inbox.phase() {
                 PHASE_RUNNING => {
                     return Err(RuntimeError::Config(format!(
@@ -4562,6 +4671,11 @@ impl<A: App> GroupControl<A> {
                 PHASE_FAILED => {
                     return Err(RuntimeError::Config(format!(
                         "partition {partition} replica failed and cannot be restarted"
+                    )));
+                }
+                _ if inbox.has_retired() => {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {partition} is retired; forget it before joining again"
                     )));
                 }
                 _ => Some((inbox.clone(), disk.clone())),
@@ -4585,13 +4699,12 @@ impl<A: App> GroupControl<A> {
             format,
             &tally,
         )? {
-            BootedStore::Active {
-                store,
-                boot,
-                snapshots,
-                has_batches: _,
-                initial_batches,
-            } => (store, boot, snapshots, initial_batches),
+            BootedStore::Active(active) => (
+                active.store,
+                active.boot,
+                active.snapshots,
+                active.initial_batches,
+            ),
             BootedStore::Retired(area) => {
                 if existing.is_none() {
                     slot.set_boot_retired(Some(area));
@@ -4750,12 +4863,12 @@ impl<A: App> GroupControl<A> {
                 return Err(err);
             }
         };
-        let _ = shared.parts[partition as usize].follower_lag.set(lag);
         if let Err(why) = follower_inbox.take(followers) {
             drop(go_tx);
             sync_rollback(shared, partition, &inbox, &disk);
             return Err(RuntimeError::Config(why));
         }
+        shared.parts[partition as usize].set_follower_lag(Some(lag));
 
         // Step 4: release the partition thread to reopen `rx` (if closed) and enter `serve`.
         let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
@@ -4768,7 +4881,9 @@ impl<A: App> GroupControl<A> {
             .is_err()
             || ack_rx.recv().is_err()
         {
-            let _ = follower_inbox.give_up(partition);
+            if !follower_inbox.give_up(partition) {
+                shared.parts[partition as usize].set_follower_lag(None);
+            }
             sync_rollback(shared, partition, &inbox, &disk);
             return Err(RuntimeError::Config(format!(
                 "partition {partition} thread stopped before serving"
@@ -4842,9 +4957,12 @@ impl<A: App> GroupControl<A> {
         // Step 3: disk thread finishes queued operations and drops store last.
         disk.give_up();
         inbox.clear_disk();
-        if inbox.phase() != PHASE_FAILED {
-            inbox.set_phase(PHASE_EMPTY);
+        if inbox.phase() == PHASE_FAILED {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} replica failed while stopping"
+            )));
         }
+        inbox.set_phase(PHASE_EMPTY);
         Ok(was_running)
     }
 
@@ -4915,6 +5033,9 @@ impl<A: App> GroupControl<A> {
         if let Some(snap) = &dirs.snapshots {
             clear_dir(&**snap).map_err(io)?;
         }
+        let me = &shared.parts[partition as usize];
+        me.stopped.store(false, Ordering::SeqCst);
+        *lock(&me.reason) = None;
         Ok(())
     }
 
@@ -5045,6 +5166,12 @@ impl<A: App> Runtime<A> {
             .first()
             .and_then(|part| part.group_control.get())
             .is_some_and(|control| control.is_retired(partition))
+    }
+
+    /// Number of partition and worker threads currently owned by this runtime.
+    #[doc(hidden)]
+    pub fn thread_count(&self) -> usize {
+        self.partitions.len() + self.workers.len()
     }
 }
 
@@ -5200,7 +5327,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let link_cfg = (!app.tables().is_empty()).then(|| TablesConfig::new(&cfg, &*app, &clock));
     let mut loader_parts = Vec::new();
     let mut slot_inits: Vec<SlotInit<A, H>> = Vec::with_capacity(cfg.partitions as usize);
-    let mut any_opened = false;
     let mut any_empty = false;
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
@@ -5234,13 +5360,13 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             group.new_group,
             &tally,
         )? {
-            BootedStore::Active {
-                store,
-                boot,
-                snapshots,
-                has_batches,
-                initial_batches,
-            } => (store, boot, snapshots, has_batches, initial_batches),
+            BootedStore::Active(active) => (
+                active.store,
+                active.boot,
+                active.snapshots,
+                active.has_batches,
+                active.initial_batches,
+            ),
             BootedStore::Retired(area) => {
                 // Retired superblock: do not start a replica or spawn threads.
                 // Retain the record so lower-epoch peer messages still get the
@@ -5257,7 +5383,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 continue;
             }
         };
-        any_opened = true;
         let rc = group.replica_config(partition, seed(group.me, partition));
         let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
@@ -5590,17 +5715,15 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             origin,
         })));
     }
-    if any_empty && (!views.is_empty() || link_cfg.is_some()) {
+    if any_empty && (!views.is_empty() || link_cfg.is_some() || has_sinks || replicate_blobs) {
         return Err(RuntimeError::Config(
             "starting a replication group with empty or retired partition slots is not supported \
-             when views or tables are registered"
+             when views, tables, sinks, or group blob replication are configured"
                 .to_string(),
         ));
     }
-    if any_opened {
-        check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
-        check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
-    }
+    check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
+    check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
     let mut parts = Vec::with_capacity(cfg.partitions as usize);
     let mut active_launches = Vec::new();
@@ -5617,7 +5740,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 // retain the atomic max for completeness.
                 o.inbox.newest.fetch_max(o.newest.0, Ordering::AcqRel);
                 let _ = part.group.set(o.inbox.clone());
-                let _ = part.follower_lag.set(o.lag);
+                part.set_follower_lag(Some(o.lag));
                 if let Some(tables) = o.tables_shared {
                     let _ = part.tables.set(tables);
                 }
@@ -5768,6 +5891,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         pin_stores,
         sync_io,
         has_sinks,
+        replicate_blobs,
         slots: slot_controls,
     });
     if let Some(first) = parts.first() {
@@ -5815,10 +5939,40 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         down: false,
     };
     let thread = RuntimeError::Thread;
+    // Fixed-size pool of follower threads (indexed by `partition % follower_threads`),
+    // each listening on its `FollowerInbox` so empty slots can join later without
+    // resizing the pool. Spawn followers before partition threads (and close all
+    // inboxes on spawn failure) so no live partition thread can block in
+    // `FollowerInbox::give_up` during autonomous retirement if startup fails partway.
+    let mut groups: Vec<Vec<PartFollowers<A>>> =
+        (0..follower_threads).map(|_| Vec::new()).collect();
+    for part in followers {
+        let bucket = part.partition as usize % follower_threads;
+        groups[bucket].push(part);
+    }
+    for (at, (parts, inbox)) in groups.into_iter().zip(&follower_inboxes).enumerate() {
+        let shared = shared.clone();
+        let inbox_for_thread = inbox.clone();
+        let handle = match runtime
+            .lease
+            .spawn(&format!("zr-follow-{at}"), None, move || {
+                follow::run_with_inbox(shared, parts, inbox_for_thread)
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                for inbox in &follower_inboxes {
+                    inbox.close();
+                }
+                return Err(thread(err));
+            }
+        };
+        inbox.set_thread(handle.thread().clone());
+        runtime.workers.push(handle);
+    }
     for (id, store, inbox, disk, part_tables, sink_lead, origin) in active_launches {
         let partition = id as usize;
         let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
-        // Step 1: disk thread owns the store.
+        // Disk thread owns the store.
         let handle = runtime
             .lease
             .spawn(&format!("zr-disk-{id}"), None, move || {
@@ -5826,7 +5980,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             })
             .map_err(thread)?;
         runtime.workers.push(handle);
-        // Step 2: partition thread owns the replica and member.
+        // Partition thread owns the replica and member.
         match origin {
             PartOrigin::Pinned(waiter) => {
                 if let Some(handle) =
@@ -5889,26 +6043,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 runtime.partitions.push(handle);
             }
         }
-    }
-    // Step 3: fixed-size pool of follower threads (indexed by `partition % follower_threads`),
-    // each listening on its `FollowerInbox` so empty slots can join later without resizing the pool.
-    let mut groups: Vec<Vec<PartFollowers<A>>> =
-        (0..follower_threads).map(|_| Vec::new()).collect();
-    for part in followers {
-        let bucket = part.partition as usize % follower_threads;
-        groups[bucket].push(part);
-    }
-    for (at, (parts, inbox)) in groups.into_iter().zip(follower_inboxes).enumerate() {
-        let shared = shared.clone();
-        let inbox_for_thread = inbox.clone();
-        let handle = runtime
-            .lease
-            .spawn(&format!("zr-follow-{at}"), None, move || {
-                follow::run_with_inbox(shared, parts, inbox_for_thread)
-            })
-            .map_err(thread)?;
-        inbox.set_thread(handle.thread().clone());
-        runtime.workers.push(handle);
     }
     load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
     for (index, store) in blob_stores.into_iter().enumerate() {

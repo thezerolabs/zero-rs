@@ -71,8 +71,9 @@ pub(crate) struct PartShared<A: App> {
     /// follower thread writes it.
     pub(crate) scrub: ScrubCounts,
     /// Published lag state for each active follower of this partition.
-    /// Written only by the follower thread; read by health and stats.
-    pub(crate) follower_lag: OnceLock<Arc<FollowerLagTable>>,
+    /// Updated when a follower thread takes or gives up the partition; read
+    /// only on cold health and stats snapshot paths.
+    pub(crate) follower_lag: Mutex<Option<Arc<FollowerLagTable>>>,
     /// Since when the partition's write-and-sync has been outstanding, and
     /// what the watch found of it: two lines of their own, which no edge
     /// and no sender writes.
@@ -135,7 +136,7 @@ impl<A: App> PartShared<A> {
             tables: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
-            follower_lag: OnceLock::new(),
+            follower_lag: Mutex::new(None),
             stall,
             left: AtomicBool::new(false),
             halt: OnceLock::new(),
@@ -236,6 +237,18 @@ impl<A: App> PartShared<A> {
         self.snapshot_with(hist)
     }
 
+    /// Replaces or clears the published follower lag table for this partition.
+    pub(crate) fn set_follower_lag(&self, lag: Option<Arc<FollowerLagTable>>) {
+        *lock(&self.follower_lag) = lag;
+    }
+
+    /// Reads the current follower lag snapshot without holding the slot lock
+    /// while querying the table's log reader.
+    pub(crate) fn follower_lag_snapshot(&self, now: Instant) -> Vec<crate::stats::FollowerLag> {
+        let table = lock(&self.follower_lag).clone();
+        table.map(|lag| lag.snapshot(now)).unwrap_or_default()
+    }
+
     fn snapshot_with(&self, hist: Histogram) -> PartitionStats {
         PartitionStats {
             engine: self.stats.load(),
@@ -252,36 +265,43 @@ impl<A: App> PartShared<A> {
             stalls: self.stall.stalls(),
             resubmits: self.resubmits.load(Ordering::Relaxed),
             resubmit_pause: Duration::from_nanos(self.resubmit_pause.load(Ordering::Relaxed)),
-            followers: self
-                .follower_lag
-                .get()
-                .map(|lag| lag.snapshot(Instant::now()))
-                .unwrap_or_default(),
+            followers: self.follower_lag_snapshot(Instant::now()),
             latency: hist.summary(),
         }
+    }
+
+    fn stopped_refusal(&self) -> Refusal {
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| "the partition stopped".to_string());
+        Refusal::new(RefusalCode::Stopped, reason)
     }
 
     /// What a sender is told who finds the queue closed: `ShuttingDown` when
     /// the runtime is shutting down, `Stopped` with the failure reason when a
     /// partition failed while the runtime goes on, or `NotLeader` with no
     /// leader when the slot holds no replica (for instance before a first
-    /// replica has ever started in it, or if it reopened while this refusal
-    /// was being built).
-    pub(crate) fn closed(&self, shutting_down_now: bool) -> Refusal {
-        if shutting_down_now {
-            return shutting_down();
-        }
-        if self.stopped.load(Ordering::SeqCst) {
-            let reason = self
-                .reason
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-                .unwrap_or_else(|| "the partition stopped".to_string());
-            return Refusal::new(RefusalCode::Stopped, reason);
-        }
-        if self.no_replica.load(Ordering::SeqCst) || !self.tx.is_closed() {
-            return no_replica();
+    /// replica has ever started in it, during a live stop, or if it reopened
+    /// while this refusal was being built).
+    ///
+    /// Re-reads `shutdown`, `stopped` and `no_replica` after observing
+    /// `tx.is_closed()` (`Acquire`) so a concurrent reopen followed by a
+    /// second close (failure, live stop, or shutdown) reports the reason of
+    /// that latest close instead of a spurious `ShuttingDown`.
+    pub(crate) fn closed(&self, shutdown: &AtomicBool) -> Refusal {
+        for _ in 0..2 {
+            if shutdown.load(Ordering::SeqCst) {
+                return shutting_down();
+            }
+            if self.stopped.load(Ordering::SeqCst) {
+                return self.stopped_refusal();
+            }
+            if self.no_replica.load(Ordering::SeqCst) || !self.tx.is_closed() {
+                return no_replica();
+            }
         }
         shutting_down()
     }
@@ -1241,7 +1261,7 @@ impl<A: App> Shared<A> {
     /// is full.
     fn not_queued(&self, part: &PartShared<A>, request: Request<A>) -> (Request<A>, Refusal) {
         let refusal = if part.tx.is_closed() {
-            part.closed(self.shutdown.load(Ordering::SeqCst))
+            part.closed(&self.shutdown)
         } else {
             // A drop or an unsubscribe is not refused for this: its sender
             // keeps it until there is room, or lets a drop go, so it is not
@@ -1857,38 +1877,40 @@ mod tests {
     #[cfg(not(loom))]
     #[test]
     fn closed_distinguishes_shutting_down_stopped_and_no_replica() {
+        let down_false = AtomicBool::new(false);
+        let down_true = AtomicBool::new(true);
         let (tx, mut rx) = mpsc::channel::<Request<zr_testkit::ledger::Ledger>>(4);
         let part = PartShared::new(tx, Stall::new());
 
-        // Never-started slot: queue closed with `no_replica` set -> NotLeader with no leader.
-        rx.close(|_| {});
+        // Never-started / live-stopping slot: publish `no_replica` before closing `rx`.
         part.no_replica.store(true, Ordering::SeqCst);
-        let refusal = part.closed(false);
+        rx.close(|_| {});
+        let refusal = part.closed(&down_false);
         assert_eq!(refusal.code, RefusalCode::NotLeader);
         assert_eq!(refusal.leader, None);
 
         // Runtime shutdown takes precedence over `no_replica`.
-        assert_eq!(part.closed(true).code, RefusalCode::ShuttingDown);
+        assert_eq!(part.closed(&down_true).code, RefusalCode::ShuttingDown);
 
-        // If the queue reopened between a failed push and `closed(false)`, still answer NotLeader.
+        // If the queue reopened between a failed push and `closed`, still answer NotLeader.
         rx.reopen();
         part.no_replica.store(false, Ordering::SeqCst);
-        let reopened = part.closed(false);
+        let reopened = part.closed(&down_false);
         assert_eq!(reopened.code, RefusalCode::NotLeader);
         assert_eq!(reopened.leader, None);
 
-        // Failed partition answers Stopped with its recorded reason.
-        rx.close(|_| {});
+        // Failed partition: publish `report_stop` before closing `rx`.
         part.report_stop("disk failed".to_string());
-        let stopped = part.closed(false);
+        rx.close(|_| {});
+        let stopped = part.closed(&down_false);
         assert_eq!(stopped.code, RefusalCode::Stopped);
         assert_eq!(stopped.detail, "disk failed");
-        assert_eq!(part.closed(true).code, RefusalCode::ShuttingDown);
+        assert_eq!(part.closed(&down_true).code, RefusalCode::ShuttingDown);
 
         // Plain closed queue with neither `stopped` nor `no_replica` answers ShuttingDown.
         let (tx2, mut rx2) = mpsc::channel::<Request<zr_testkit::ledger::Ledger>>(4);
         rx2.close(|_| {});
         let part2 = PartShared::new(tx2, Stall::new());
-        assert_eq!(part2.closed(false).code, RefusalCode::ShuttingDown);
+        assert_eq!(part2.closed(&down_false).code, RefusalCode::ShuttingDown);
     }
 }
