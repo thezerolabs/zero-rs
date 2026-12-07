@@ -708,6 +708,12 @@ struct Probe {
     headers: Vec<MarkedHeader>,
     /// When the request outstanding was sent.
     asked: Nanos,
+    /// Whether this probe was started directly from a peer's refused base
+    /// while the lowest run has no probeable span.
+    base_only: bool,
+    /// Whether a peer's answer failed proof on a `base_only` probe, holding
+    /// off another attempt until the request timeout passes.
+    rejected: bool,
 }
 
 impl Probe {
@@ -9303,10 +9309,12 @@ impl Replica {
         else {
             return;
         };
-        let probed = self
-            .probe
-            .as_ref()
-            .is_some_and(|p| p.peer == from && p.shown().0 == after);
+        let probed = self.probe.as_ref().is_some_and(|p| {
+            !p.rejected
+                && p.peer == from
+                && p.shown().0 == after
+                && (!p.base_only || p.start.is_some() || base > after)
+        });
         if probed {
             if base > after {
                 self.on_probe_start(now, from, base, base_hash, out);
@@ -9393,6 +9401,7 @@ impl Replica {
                     s.asked = None;
                 }
                 self.check_recorded(out);
+                self.probe_base_start(now, from, base, base_hash, out);
             } else {
                 self.want_snapshot(now, from, base);
             }
@@ -9643,6 +9652,8 @@ impl Replica {
                 if let Some(need) = need {
                     self.want_snapshot(now, from, need.min(base));
                 }
+            } else if base >= first && f_hash == hash {
+                self.probe_base_from_repair(now, from, base, out);
             }
             return;
         };
@@ -9968,35 +9979,49 @@ impl Replica {
     /// was taken of the answers before is dropped, with where the peer said
     /// its log starts (DX15137).
     ///
-    /// Where the lowest run cannot be asked about, because the chain hash
-    /// below it is not known, a higher run its peers released into is not
-    /// asked about either. No replica is held back by that for longer than
-    /// its requests take, one request timeout for each peer asked in turn.
-    /// Only a log found beside no superblock it can trust starts with a
-    /// chain hash it does not know, and its commit point then starts where
-    /// the log does. A peer's snapshot past the commit point is never one
-    /// it would refuse; and the commit point passes a run no header split
-    /// only where the sync went on from a peer's base at which this log
-    /// knows the chain hash. The repair of such a run, which asks the peers
-    /// in turn, takes that peer's snapshot, which is not refused either.
+    /// Where the lowest run cannot be asked about, a peer's answer naming a
+    /// base whose snapshot this log would refuse starts a direct probe of
+    /// that start instead, proved against the first known chain hash in the
+    /// run holding it.
     fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let span = if self.status == Status::Normal && self.has_peers() {
-            self.probe_span().filter(|&(from, ..)| {
-                // A sync that is still below the run shows where its batches
-                // end, and splits it (DX15122).
-                self.sync.as_ref().is_none_or(|s| s.shown > from)
-            })
-        } else {
-            None
-        };
+        let active = self.status == Status::Normal && self.has_peers();
+        let lowest = if active { self.probe_span() } else { None };
+        let span = lowest.filter(|&(from, ..)| {
+            // A sync that is still below the run shows where its batches
+            // end, and splits it.
+            self.sync.as_ref().is_none_or(|s| s.shown > from)
+        });
         let Some((from, from_hash, to, to_hash)) = span else {
+            if active
+                && lowest.is_none()
+                && let Some(p) = self.probe.as_ref()
+                && p.base_only
+                && now < p.asked.saturating_add(self.cfg.request_timeout)
+            {
+                let keep = p.rejected
+                    || match p.start {
+                        Some((at, _, end, end_hash)) => {
+                            self.run_end_past(at) == Some((end, end_hash))
+                        }
+                        None => {
+                            p.from.checked_add(1).and_then(|at| self.run_end_past(at))
+                                == Some((p.to, p.to_hash))
+                        }
+                    };
+                if keep {
+                    return;
+                }
+            }
             self.probe = None;
             return;
         };
         let me = self.cfg.replica;
         let timeout = self.cfg.request_timeout;
         match self.probe.as_mut() {
-            Some(p) if (p.from, p.from_hash, p.to, p.to_hash) == (from, from_hash, to, to_hash) => {
+            Some(p)
+                if !p.base_only
+                    && (p.from, p.from_hash, p.to, p.to_hash) == (from, from_hash, to, to_hash) =>
+            {
                 if now < p.asked + timeout {
                     return;
                 }
@@ -10023,6 +10048,8 @@ impl Replica {
                     start: None,
                     headers: Vec::new(),
                     asked: now,
+                    base_only: false,
+                    rejected: false,
                 });
             }
         }
@@ -10030,6 +10057,76 @@ impl Replica {
             return;
         };
         self.send(peer, Body::HeadersRequest { after: from }, out);
+    }
+
+    /// Starts a probe directly at a peer's refused log base when the lowest
+    /// headerless run has no probeable span.
+    fn probe_base_start(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        base: u64,
+        base_hash: u64,
+        out: &mut Vec<Output>,
+    ) {
+        if self.status != Status::Normal
+            || !self.has_peers()
+            || self.probe.is_some()
+            || self.probe_span().is_some()
+        {
+            return;
+        }
+        let Some(from_pos) = base.checked_sub(1) else {
+            return;
+        };
+        let Some((to, to_hash)) = self.run_end_past(base) else {
+            return;
+        };
+        self.probe = Some(Probe {
+            peer: from,
+            from: from_pos,
+            from_hash: 0,
+            to,
+            to_hash,
+            start: Some((base, base_hash, to, to_hash)),
+            headers: Vec::new(),
+            asked: now,
+            base_only: true,
+            rejected: false,
+        });
+        self.send(from, Body::HeadersRequest { after: base }, out);
+    }
+
+    /// Asks a peer that answered a repair request with a refused log base
+    /// for headers just below that base so its reported base hash can be
+    /// proved without relying on a probeable lowest run.
+    fn probe_base_from_repair(&mut self, now: Nanos, from: u16, base: u64, out: &mut Vec<Output>) {
+        if self.status != Status::Normal
+            || !self.has_peers()
+            || self.probe.is_some()
+            || self.probe_span().is_some()
+        {
+            return;
+        }
+        let Some(from_pos) = base.checked_sub(1) else {
+            return;
+        };
+        let Some((to, to_hash)) = self.run_end_past(base) else {
+            return;
+        };
+        self.probe = Some(Probe {
+            peer: from,
+            from: from_pos,
+            from_hash: 0,
+            to,
+            to_hash,
+            start: None,
+            headers: Vec::new(),
+            asked: now,
+            base_only: true,
+            rejected: false,
+        });
+        self.send(from, Body::HeadersRequest { after: from_pos }, out);
     }
 
     /// A peer's answer to a probe that says its log starts after the
@@ -10133,6 +10230,9 @@ impl Replica {
             } else {
                 p.headers.clear();
                 p.start = None;
+                if p.base_only {
+                    p.rejected = true;
+                }
             }
             return;
         }
@@ -12375,5 +12475,411 @@ mod tests {
         assert!(sb.is_some(), "missing Superblock: {out:?}");
         assert!(trunc < sb, "truncate must precede superblock: {out:?}");
         assert_eq!(r.log_view, 2);
+    }
+
+    #[test]
+    fn on_headers_drops_asking_round_only_for_normal_primary_before_timeout() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let election = cfg.election_timeout;
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        let commit = Body::Commit {
+            commit: 0,
+            commit_mem: 0,
+            head: 0,
+            round: 1,
+        };
+        r.receive(1, message(0, 0, commit), &mut out);
+        assert_eq!(r.role(), Role::Backup);
+
+        let since = 1 + 2 * election;
+        r.tick(since, &mut out);
+        let nonce = r.asking.expect("pre-vote round started").nonce;
+        let before_timeout = since + election / 2;
+        assert!(before_timeout + 3 < since + election);
+
+        let empty_headers = |normal| Body::Headers {
+            normal,
+            log_view: 0,
+            head: 0,
+            head_hash: 0,
+            after: 0,
+            after_hash: 0,
+            base: 0,
+            base_hash: 0,
+            headers: Vec::new(),
+        };
+
+        // Non-normal headers from the primary do not drop the round.
+        r.receive(
+            before_timeout,
+            message(0, 0, empty_headers(false)),
+            &mut out,
+        );
+        assert_eq!(r.asking.map(|a| a.nonce), Some(nonce));
+
+        // Normal headers from a non-primary do not drop the round.
+        r.receive(
+            before_timeout + 1,
+            message(2, 0, empty_headers(true)),
+            &mut out,
+        );
+        assert_eq!(r.asking.map(|a| a.nonce), Some(nonce));
+
+        // Normal headers from the primary in another view do not drop the round.
+        r.receive(
+            before_timeout + 2,
+            message(0, 1, empty_headers(true)),
+            &mut out,
+        );
+        assert_eq!(r.asking.map(|a| a.nonce), Some(nonce));
+
+        // Normal headers from the primary in the current view drop the round immediately.
+        r.receive(
+            before_timeout + 3,
+            message(0, 0, empty_headers(true)),
+            &mut out,
+        );
+        assert!(r.asking.is_none(), "asking round dropped immediately");
+        assert_eq!(r.role(), Role::Backup);
+
+        // A stale yes for the dropped round before the timeout elapsed does not raise the view.
+        let raised = r.counters.view_changes;
+        r.receive(
+            before_timeout + 4,
+            message(2, 0, Body::PreVoteAnswer { nonce, yes: true }),
+            &mut out,
+        );
+        assert_eq!((r.view, r.counters.view_changes), (0, raised));
+    }
+
+    #[test]
+    fn probe_base_cuts_higher_run_when_lowest_run_has_unknown_base_hash() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let timeout = cfg.request_timeout;
+        let h1 = header(1, 0);
+        let h2 = header(2, h1.hash());
+        let h3 = header(3, h2.hash());
+        let h4 = header(4, h3.hash());
+        let h5 = header(5, h4.hash());
+        let h6 = header(6, h5.hash());
+        let h7 = header(7, h6.hash());
+        let h8 = header(8, h7.hash());
+        let found = |first, hdr: Option<BatchHeader>| Found {
+            first,
+            header: hdr,
+            intact: hdr.is_some(),
+            marked: false,
+        };
+        let make_replica = || {
+            let boot = Boot {
+                superblock: None,
+                area: None,
+                batches: vec![
+                    found(3, None),
+                    found(4, Some(h4)),
+                    found(5, Some(h5)),
+                    found(6, None),
+                    found(8, Some(h8)),
+                ],
+                repairs: true,
+            };
+            let mut out = Vec::new();
+            let mut r = Replica::new(cfg.clone(), boot, 0, &mut out).expect("it starts");
+            r.status = Status::Normal;
+            r.anchored = true;
+            r.sb.recovering = false;
+            r.sb_durable.recovering = false;
+            r.view = 3;
+            r.log_view = 1;
+            r.commit = 8;
+            r.last_heard = 100;
+            assert_eq!(r.base(), Lsn(2));
+            assert_eq!(r.hash_at(Lsn(2)), None);
+            assert!(r.probe_span().is_none(), "lowest run has unknown base hash");
+            assert!(r.would_refuse(6), "run [6, 7] is uncut below commit");
+            r
+        };
+        let asked_after = |out: &[Output], peer: u16, pos: u64| {
+            out.iter().any(|o| {
+                matches!(
+                    o,
+                    Output::Send { to, message }
+                        if *to == peer && matches!(message.body, Body::HeadersRequest { after } if after == pos)
+                )
+            })
+        };
+
+        // Part A: refused base in `on_headers`, forged proof rejected and rate-limited, then proved.
+        let mut r = make_replica();
+        r.sync = Some(Sync {
+            source: 0,
+            exact: false,
+            goal: 8,
+            matched: 2,
+            shown: 2,
+            shown_hash: 0,
+            asked: Some((2, 10)),
+            want: VecDeque::new(),
+            answered: None,
+            renewed: None,
+        });
+        let mut out = Vec::new();
+        r.receive(
+            100,
+            message(
+                0,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 2,
+                    after_hash: 0,
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: Vec::new(),
+                },
+            ),
+            &mut out,
+        );
+        assert!(asked_after(&out, 0, 6), "direct probe starts at base 6");
+        assert!(r.probe.as_ref().is_some_and(|p| p.base_only && !p.rejected));
+
+        let bad_h7 = BatchHeader {
+            body_crc: 999,
+            ..header(7, h6.hash())
+        };
+        out.clear();
+        r.receive(
+            110,
+            message(
+                0,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 6,
+                    after_hash: h6.hash(),
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: vec![MarkedHeader {
+                        header: bad_h7,
+                        marked: false,
+                    }],
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(r.counters.probed, 0);
+        assert!(r.would_refuse(6));
+        assert!(r.probe.as_ref().is_some_and(|p| p.base_only && p.rejected));
+
+        // Before the request timeout elapses, another refused base does not re-probe immediately.
+        out.clear();
+        r.probe_base_start(110, 0, 6, h6.hash(), &mut out);
+        assert!(!asked_after(&out, 0, 6), "rejected probe is rate-limited");
+
+        let t2 = 100 + timeout;
+        r.last_heard = t2;
+        out.clear();
+        r.tick(t2, &mut out);
+        assert!(r.probe.is_none(), "rejected probe clears after timeout");
+
+        if let Some(s) = r.sync.as_mut() {
+            s.shown = 2;
+            s.shown_hash = 0;
+        }
+        out.clear();
+        r.receive(
+            t2,
+            message(
+                0,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 2,
+                    after_hash: 0,
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: Vec::new(),
+                },
+            ),
+            &mut out,
+        );
+        assert!(asked_after(&out, 0, 6));
+
+        out.clear();
+        r.receive(
+            t2 + 1,
+            message(
+                0,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 6,
+                    after_hash: h6.hash(),
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: vec![MarkedHeader {
+                        header: h7,
+                        marked: false,
+                    }],
+                },
+            ),
+            &mut out,
+        );
+        assert!(r.probe.is_none());
+        assert_eq!(r.counters.probed, 1);
+        assert_eq!(r.hash_at(Lsn(6)), Some(h6.hash()));
+        assert!(!r.would_refuse(6));
+        let cut = r.batch_holding(Lsn(6)).expect("batch at 6");
+        assert_eq!((cut.first, cut.last), (Lsn(6), Lsn(6)));
+
+        // Part B: refused base in `on_repair` asks at `base - 1`, ignores `base <= after`, then proves.
+        let mut r2 = make_replica();
+        r2.fetch.insert(
+            3,
+            Fetch {
+                hash: h3.hash(),
+                kind: Kind::Replace,
+                peer: 2,
+                at: 50,
+            },
+        );
+        out.clear();
+        r2.receive(
+            100,
+            message(
+                2,
+                3,
+                Body::Repair {
+                    first: 3,
+                    hash: h3.hash(),
+                    base: 6,
+                    frame: None,
+                },
+            ),
+            &mut out,
+        );
+        assert!(asked_after(&out, 2, 5), "repair probe asks at base - 1");
+        assert!(
+            r2.probe
+                .as_ref()
+                .is_some_and(|p| p.base_only && p.start.is_none() && !p.rejected)
+        );
+
+        // A non-advancing answer must not feed the placeholder zero hash into `on_probe_headers`.
+        let fake_h6 = header(6, 0);
+        let fake_h7 = header(7, fake_h6.hash());
+        out.clear();
+        r2.receive(
+            105,
+            message(
+                2,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 5,
+                    after_hash: 0,
+                    base: 5,
+                    base_hash: 0,
+                    headers: vec![
+                        MarkedHeader {
+                            header: fake_h6,
+                            marked: false,
+                        },
+                        MarkedHeader {
+                            header: fake_h7,
+                            marked: false,
+                        },
+                    ],
+                },
+            ),
+            &mut out,
+        );
+        assert!(
+            r2.probe
+                .as_ref()
+                .is_some_and(|p| p.start.is_none() && !p.rejected)
+        );
+        assert_eq!(r2.counters.probed, 0);
+        assert_eq!(r2.hash_at(Lsn(6)), None);
+
+        // An advancing answer provides the real base hash, and the chained header proves the cut.
+        out.clear();
+        r2.receive(
+            106,
+            message(
+                2,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 5,
+                    after_hash: 0,
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: Vec::new(),
+                },
+            ),
+            &mut out,
+        );
+        assert!(asked_after(&out, 2, 6));
+        assert_eq!(
+            r2.probe.as_ref().and_then(|p| p.start),
+            Some((6, h6.hash(), 7, h7.hash()))
+        );
+
+        out.clear();
+        r2.receive(
+            107,
+            message(
+                2,
+                3,
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 8,
+                    head_hash: h8.hash(),
+                    after: 6,
+                    after_hash: h6.hash(),
+                    base: 6,
+                    base_hash: h6.hash(),
+                    headers: vec![MarkedHeader {
+                        header: h7,
+                        marked: false,
+                    }],
+                },
+            ),
+            &mut out,
+        );
+        assert!(r2.probe.is_none());
+        assert_eq!(r2.counters.probed, 1);
+        assert_eq!(r2.hash_at(Lsn(6)), Some(h6.hash()));
+        assert!(!r2.would_refuse(6));
     }
 }

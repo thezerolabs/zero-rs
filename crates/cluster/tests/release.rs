@@ -1729,3 +1729,159 @@ fn a_backup_whose_batches_after_a_lost_header_are_of_another_history_offers_them
         }
     }
 }
+
+#[test]
+fn a_damaged_batch_below_a_run_without_headers_stays_faulty_without_snapshot_then_is_replaced_when_peers_release_strictly_past()
+ {
+    // Phase 1: peers hold at 4, inside the headerless run [4, 5], while
+    // backup `b` also has a damaged batch body at 2 below it. While the
+    // run is whole no snapshot is sent and both faulty entries remain.
+    let (mut g, b, peers, committed) = damaged_below_lost_headers(96, true, 4);
+    assert_eq!(g.replica(b).faulty(), 2);
+    let whole = |g: &Group| {
+        g.replica(b)
+            .batch_holding(Lsn(4))
+            .is_some_and(|s| (s.first, s.last) == (Lsn(4), Lsn(5)))
+    };
+    let mut saw_refused_headers = false;
+    let mut asked_probe = false;
+    g.recording = true;
+    for _ in 0..20_000 {
+        assert!(whole(&g), "the run was cut before phase 2");
+        assert!(snapshot_sources(&g).is_empty(), "a snapshot was sent to it");
+        assert!(g.nodes[b].installed.is_empty());
+        assert!(!g.replica(b).receiving());
+        assert_eq!(g.replica(b).faulty(), 2);
+        assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+        saw_refused_headers |= g.sent.iter().any(|(_, to, m, _)| {
+            *to as usize == b && matches!(m.body, Body::Headers { base: 4, .. })
+        });
+        asked_probe |= g.sent.iter().any(|(from, _, m, _)| {
+            *from as usize == b && matches!(m.body, Body::HeadersRequest { after: 3 })
+        });
+        if saw_refused_headers && asked_probe && g.replica(b).role() == Role::Backup {
+            break;
+        }
+        g.step();
+    }
+    g.recording = false;
+    assert!(saw_refused_headers, "peer never reported refused base 4");
+    assert!(asked_probe, "backup never advanced past refused base 4");
+    assert_eq!(g.replica(b).role(), Role::Backup);
+
+    // Phase 2: freeze `b` while the run is still uncut, clear peer holds
+    // and release peers strictly past [4, 5] to 6, then reconnect `b`.
+    g.isolate(b, true);
+    for &i in &peers {
+        g.crash(i);
+        g.start(i);
+    }
+    assert!(g.run_until(20_000, |g| g.settled_among(&peers)));
+    peers_release(&mut g, b, 6);
+    assert!(whole(&g), "the run stayed whole during peer release");
+    assert!(g.nodes[b].installed.is_empty());
+    assert_eq!(g.replica(b).faulty(), 2);
+
+    g.isolate(b, false);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert_eq!(g.replica(b).base(), Lsn(6));
+    assert_eq!(g.replica(b).faulty(), 0);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    assert_eq!(g.replica(b).counters().probed, 0);
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(5).chain(&more) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_replica_whose_lowest_run_lacks_base_hash_cuts_a_higher_run_from_refused_base() {
+    // Backup `b` released to 2, lost its trusted superblock, lost the header
+    // of batch 3 (leaving the chain hash at base 2 unknown so its lowest run
+    // cannot be probed), and lost the headers of batches 6 and 7 reported as
+    // one run [6, 7]. It first raises its commit point to 8 through `lead`
+    // (which holds intact base 8, known to `b`), then `lead` crashes leaving
+    // only `other` at base 6 inside [6, 7]. With no new commits, `b` proves
+    // and cuts [6, 7] directly from `other`'s refused base 6 and installs
+    // `other`'s snapshot there.
+    let mut g = Group::tuned(3, 97, small_every);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(9);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.run(20);
+    let b = (g.primary().unwrap() + 1) % 3;
+    release_on(&mut g, &[b], 2);
+    g.crash(b);
+    for first in [3, 6, 7] {
+        g.nodes[b].store.damage_header(first);
+    }
+    g.nodes[b].store.runs_as_one = true;
+    g.nodes[b].store.superblock = None;
+
+    let peers = peers_release(&mut g, b, 6);
+    let lead = g.primary().unwrap();
+    let other = peers.iter().copied().find(|&i| i != lead).unwrap();
+    release_on(&mut g, &[lead], 8);
+
+    g.start(b);
+    assert_eq!(g.replica(b).base(), Lsn(2));
+    assert_eq!(g.replica(b).hash_at(Lsn(2)), None);
+    let run = g.replica(b).batch_holding(Lsn(6)).unwrap();
+    assert_eq!((run.first, run.last, run.intact), (Lsn(6), Lsn(7), false));
+
+    assert!(
+        g.run_until(5_000, |g| g.replica(b).role() == Role::Backup),
+        "backup recovers"
+    );
+    g.cut(b, other, true);
+    let lead_view = g.replica(lead).view();
+    for _ in 0..100 {
+        let msg = Message::new(
+            CLUSTER,
+            0,
+            lead as u16,
+            lead_view,
+            Body::Commit {
+                commit: 9,
+                commit_mem: 9,
+                head: 9,
+                round: 0,
+            },
+        );
+        g.call(b, |r, now, out| r.receive(now, msg, out));
+        if g.replica(b).commit() >= Lsn(8) {
+            break;
+        }
+        g.step();
+    }
+    assert!(
+        g.replica(b).commit() >= Lsn(8),
+        "backup advances commit past 6 while retaining base 2"
+    );
+    assert_eq!(g.replica(b).base(), Lsn(2));
+    assert_eq!(g.replica(b).hash_at(Lsn(2)), None);
+    assert!(g.nodes[b].installed.is_empty());
+    let run = g.replica(b).batch_holding(Lsn(6)).unwrap();
+    assert_eq!((run.first, run.last), (Lsn(6), Lsn(7)));
+
+    g.crash(lead);
+    g.cut(b, other, false);
+    let alive = [b, other];
+    assert!(
+        g.run_until(30_000, |g| g.settled_among(&alive)),
+        "the surviving pair settles without new commits"
+    );
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert!(
+        g.replica(b).counters().probed > 0,
+        "higher run was cut via direct probe"
+    );
+    assert_eq!(g.replica(b).faulty(), 0);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}

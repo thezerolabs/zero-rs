@@ -355,3 +355,194 @@ fn a_new_primary_that_can_never_take_its_view_up_is_let_go_once_its_own_wait_run
     }
     g.commit_batches(1);
 }
+
+#[test]
+fn on_headers_from_primary_drops_pre_vote_round_while_non_normal_and_non_primary_keep_it() {
+    let empty_headers = |g: &Group, p: usize, b: usize, view: u64, normal: bool| {
+        let (head, head_hash) = {
+            let r = g.replica(p);
+            (r.head().0, r.hash_at(r.head()).unwrap())
+        };
+        let after = g.replica(b).head();
+        let after_hash = g.replica(b).hash_at(after).unwrap();
+        Body::Headers {
+            normal,
+            log_view: view,
+            head,
+            head_hash,
+            after: after.0,
+            after_hash,
+            base: 0,
+            base_hash: 0,
+            headers: Vec::new(),
+        }
+    };
+
+    // Normal headers from the primary drop the round before its election
+    // timeout expires: no resend occurs inside the window, a second yes for
+    // the old nonce is ignored before the timeout, and the next round uses a
+    // fresh nonce that requires two new yes answers.
+    let (mut g, p, view) = settled_group(5, 59);
+    let (b, c, d) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5);
+    let election = g.config(b).election_timeout;
+    g.run(20);
+    let (n1, since) = asks(&mut g, b);
+    let raised = g.replica(b).counters().view_changes;
+    hand(
+        &mut g,
+        b,
+        c,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    let hdr = empty_headers(&g, p, b, view, true);
+    hand(&mut g, b, p, view, hdr);
+
+    let half_ms = (election / 2 / 1_000_000) as usize;
+    g.sent.clear();
+    g.recording = true;
+    g.run(half_ms);
+    let resent = g
+        .sent
+        .iter()
+        .any(|(from, _, m, _)| *from as usize == b && matches!(m.body, Body::PreVote { .. }));
+    assert!(!resent, "dropped pre-vote round must not be resent");
+    assert!(
+        g.now < since + election,
+        "still inside original round timeout"
+    );
+
+    hand(
+        &mut g,
+        b,
+        d,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    assert_eq!(
+        (g.replica(b).view(), g.replica(b).counters().view_changes),
+        (view, raised),
+        "stale yes before round timeout must not raise view after primary headers"
+    );
+
+    g.sent.clear();
+    let next_nonce = |g: &Group| {
+        g.sent.iter().find_map(|(from, _, m, _)| match m.body {
+            Body::PreVote { nonce } if *from as usize == b => Some(nonce),
+            _ => None,
+        })
+    };
+    assert!(
+        g.run_until(2_000, |g| next_nonce(g).is_some()),
+        "backup eventually starts a fresh round"
+    );
+    let n2 = next_nonce(&g).unwrap();
+    g.recording = false;
+    assert_ne!(n2, n1, "fresh round must carry a new nonce");
+    hand(
+        &mut g,
+        b,
+        c,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n2,
+            yes: true,
+        },
+    );
+    assert_eq!(
+        g.replica(b).view(),
+        view,
+        "one yes in new round is not enough"
+    );
+    hand(
+        &mut g,
+        b,
+        d,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n2,
+            yes: true,
+        },
+    );
+    assert_eq!(
+        g.replica(b).view(),
+        view + 1,
+        "two yeses in new round raise view"
+    );
+
+    // Negative contrast 1: `normal: false` headers from the primary keep the round alive.
+    let (mut g, p, view) = settled_group(5, 60);
+    let (b, c, d) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5);
+    let election = g.config(b).election_timeout;
+    g.run(20);
+    let (n1, since) = asks(&mut g, b);
+    hand(
+        &mut g,
+        b,
+        c,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    let hdr = empty_headers(&g, p, b, view, false);
+    hand(&mut g, b, p, view, hdr);
+    assert!(g.now < since + election);
+    hand(
+        &mut g,
+        b,
+        d,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    assert_eq!(
+        g.replica(b).view(),
+        view + 1,
+        "non-normal headers must not drop the active round"
+    );
+
+    // Negative contrast 2: `normal: true` headers from a non-primary keep the round alive.
+    let (mut g, p, view) = settled_group(5, 61);
+    let (b, c, d) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5);
+    let election = g.config(b).election_timeout;
+    g.run(20);
+    let (n1, since) = asks(&mut g, b);
+    hand(
+        &mut g,
+        b,
+        c,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    let hdr = empty_headers(&g, p, b, view, true);
+    hand(&mut g, b, c, view, hdr);
+    assert!(g.now < since + election);
+    hand(
+        &mut g,
+        b,
+        d,
+        view,
+        Body::PreVoteAnswer {
+            nonce: n1,
+            yes: true,
+        },
+    );
+    assert_eq!(
+        g.replica(b).view(),
+        view + 1,
+        "non-primary headers must not drop the active round"
+    );
+}
