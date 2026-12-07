@@ -15,9 +15,7 @@ zr-engine.workspace = true
 zr-wal.workspace = true
 zr-store = { workspace = true, features = ["simulator"] }
 zr-cluster.workspace = true
+zr-blob.workspace = true
 zr-testkit.workspace = true
 zr-state.workspace = true
 bytes.workspace = true
-
-[dev-dependencies]
-zr-blob.workspace = true

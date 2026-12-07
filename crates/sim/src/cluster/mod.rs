@@ -27,6 +27,7 @@
 //! chain hash, and holds every replica's log to the whole log from where
 //! its own starts (D374).
 
+mod blobs;
 mod history;
 mod keeper;
 mod served;
@@ -40,19 +41,25 @@ use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
 use zr_cluster::{
-    Body, Boot, Config, Counters, DiskDone, DiskOp, EncodeError, Message, Output, Replica, Role,
-    Versions,
+    BlobCounters, BlobMessage, Body, Boot, Config, Counters, DiskDone, DiskOp, EncodeError,
+    Message, Output, Replica, Role, Versions,
 };
-use zr_core::{IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode};
+use zr_core::{
+    BlobRef, BlobStat, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, Sink, SinkMode,
+    Timestamp,
+};
 use zr_engine::{Caller, EngineConfig, Outcome};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_store::segments::{Part, PartKind, SegmentCounters, Shape, segment_file};
 use zr_testkit::Ledger;
+use zr_testkit::inbox::{Command as InboxCommand, Inbox};
 use zr_testkit::ledger::{Command, Query};
 use zr_wal::batch::{batch_records, check_batch};
 
 use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
+pub use blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
+use blobs::{OutBlobFrame, ServedBlobs};
 use history::{Batch, History, Read, Write, payload};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
@@ -756,6 +763,8 @@ pub struct ClusterWorld {
     transcript: VecDeque<String>,
     /// The engine side, in a group that serves an application.
     served: Option<Box<Served>>,
+    /// The engine, blob store, and copier side, in a group with replicated blobs.
+    blobs: Option<Box<ServedBlobs>>,
     /// Every batch any store was given, by chain hash: what the audit
     /// rebuilds a released log from.
     archive: BTreeMap<u64, Bytes>,
@@ -767,7 +776,7 @@ pub struct ClusterWorld {
 impl ClusterWorld {
     /// A new group, its superblocks formatted and every replica started.
     pub fn new(cfg: ClusterConfig) -> ClusterWorld {
-        ClusterWorld::build(cfg, false)
+        ClusterWorld::build(cfg, false, None)
     }
 
     /// A new group that serves the reference ledger: every replica runs a
@@ -776,10 +785,19 @@ impl ClusterWorld {
     /// clients that send commands, queries and subscriptions take the
     /// place of the group's writes and reads (D345).
     pub fn served(cfg: ClusterConfig) -> ClusterWorld {
-        ClusterWorld::build(cfg, true)
+        ClusterWorld::build(cfg, true, None)
     }
 
-    fn build(cfg: ClusterConfig, serve: bool) -> ClusterWorld {
+    /// A new group that serves the [`Inbox`] test application with a
+    /// replicated [`FileBlobStore`](zr_blob::FileBlobStore) on each replica's
+    /// disk under [`CLUSTER_BLOB_DIR`], driven by a
+    /// [`BlobCopier`](zr_cluster::BlobCopier) exchanging frames over the
+    /// simulated network.
+    pub fn served_blobs(cfg: ClusterConfig, blobs: BlobWorldConfig) -> ClusterWorld {
+        ClusterWorld::build(cfg, false, Some(blobs))
+    }
+
+    fn build(cfg: ClusterConfig, serve: bool, blob_cfg: Option<BlobWorldConfig>) -> ClusterWorld {
         let n = cfg.replicas as usize;
         let mut rng = Rng::new(cfg.seed);
         let nodes: Vec<Node> = (0..n)
@@ -828,6 +846,15 @@ impl ClusterWorld {
             let disks = nodes.iter().map(|node| node.disk.clone()).collect();
             Box::new(Served::new(rng.next_u64(), disks, cfg.snapshot_every))
         });
+        let blobs = blob_cfg.map(|bcfg| {
+            let disks = nodes.iter().map(|node| node.disk.clone()).collect();
+            Box::new(ServedBlobs::new(
+                rng.next_u64(),
+                disks,
+                cfg.snapshot_every,
+                bcfg,
+            ))
+        });
         let mut world = ClusterWorld {
             n,
             rng,
@@ -847,6 +874,7 @@ impl ClusterWorld {
             digest: 0xcbf2_9ce4_8422_2325,
             transcript: VecDeque::new(),
             served,
+            blobs,
             archive: BTreeMap::new(),
             damage_chunks: (0, 1),
             cfg,
@@ -1081,6 +1109,26 @@ impl ClusterWorld {
                 r.tick(now, &mut self.out);
             }
             self.handle(i, end);
+            if let Some(mut b) = self.blobs.take() {
+                b.tick(i, now, &mut self.history);
+                for line in b.take_notes() {
+                    self.note(move || line);
+                }
+                self.blobs = Some(b);
+                self.flush_blob_outgoing(end);
+            }
+        }
+    }
+
+    fn flush_blob_outgoing(&mut self, t: Nanos) {
+        let Some(frames) = self.blobs.as_mut().map(ServedBlobs::take_outgoing) else {
+            return;
+        };
+        for OutBlobFrame { from, to, bytes } in frames {
+            let Some(version) = self.connect(from, usize::from(to)) else {
+                continue;
+            };
+            self.net.send(t, from as u16, to, version, bytes);
         }
     }
 
@@ -1169,6 +1217,18 @@ impl ClusterWorld {
             self.report.stale_versions += 1;
             return;
         }
+        if BlobMessage::is_blob(bytes)
+            && let Some(mut b) = self.blobs.take()
+        {
+            let now = self.local(i, t);
+            b.receive(i, now, bytes, &mut self.history);
+            for line in b.take_notes() {
+                self.note(move || line);
+            }
+            self.blobs = Some(b);
+            self.flush_blob_outgoing(t);
+            return;
+        }
         let message = match Message::decode_at(version, bytes) {
             Ok(m) => m,
             Err(e) => {
@@ -1250,6 +1310,7 @@ impl ClusterWorld {
             nodes,
             out,
             served,
+            blobs,
             history,
             ..
         } = self;
@@ -1259,6 +1320,10 @@ impl ClusterWorld {
         };
         if let Some(s) = served.as_mut() {
             s.keep(i, now, r, out);
+            return;
+        }
+        if let Some(b) = blobs.as_mut() {
+            b.keep(i, now, r, out);
             return;
         }
         let Some(keeper) = node.keeper.as_mut() else {
@@ -1416,6 +1481,9 @@ impl ClusterWorld {
                     if role == Role::Primary {
                         self.history.primary(i, view);
                     }
+                    if let Some(b) = self.blobs.as_mut() {
+                        b.on_role(i, view, role);
+                    }
                     self.note(|| format!("replica {i}: view {view}, {role:?}"));
                     if role == Role::Stopped {
                         self.report.stops += 1;
@@ -1460,7 +1528,49 @@ impl ClusterWorld {
     /// batch its engine hands the replica is a write of the history, known
     /// by its records (D345).
     fn serve(&mut self, i: usize, t: Nanos) {
-        let Some(mut s) = self.served.take() else {
+        if let Some(mut s) = self.served.take() {
+            let now = self.local(i, t);
+            let ClusterWorld {
+                nodes,
+                out,
+                history,
+                next_op,
+                ..
+            } = self;
+            if let Some(r) = nodes[i].replica.as_mut() {
+                for (first, count, digest) in s.after(i, now, t, r, out, history) {
+                    let last = first.0 + u64::from(count) - 1;
+                    let op = *next_op;
+                    *next_op += 1;
+                    let invoked = history.next();
+                    let hash = r.hash_at(Lsn(last)).unwrap_or(0);
+                    history.writes.push(Write {
+                        op,
+                        node: i,
+                        first: first.0,
+                        last,
+                        hash,
+                        count,
+                        digest,
+                        invoked,
+                        acked: None,
+                    });
+                    history.engine.insert((first.0, hash), op);
+                    let w = history.writes.len() - 1;
+                    history.pending[i].push(w);
+                }
+            }
+            for line in s.take_notes() {
+                self.note(move || line);
+            }
+            let x = s.mixed();
+            if x != 0 {
+                self.mix(x);
+            }
+            self.served = Some(s);
+            return;
+        }
+        let Some(mut b) = self.blobs.take() else {
             return;
         };
         let now = self.local(i, t);
@@ -1472,7 +1582,7 @@ impl ClusterWorld {
             ..
         } = self;
         if let Some(r) = nodes[i].replica.as_mut() {
-            for (first, count, digest) in s.after(i, now, t, r, out, history) {
+            for (first, count, digest) in b.after(i, now, r, out, history) {
                 let last = first.0 + u64::from(count) - 1;
                 let op = *next_op;
                 *next_op += 1;
@@ -1494,14 +1604,11 @@ impl ClusterWorld {
                 history.pending[i].push(w);
             }
         }
-        for line in s.take_notes() {
+        for line in b.take_notes() {
             self.note(move || line);
         }
-        let x = s.mixed();
-        if x != 0 {
-            self.mix(x);
-        }
-        self.served = Some(s);
+        self.blobs = Some(b);
+        self.flush_blob_outgoing(t);
     }
 
     // ----- Replicas going down and up -----
@@ -1601,6 +1708,15 @@ impl ClusterWorld {
                         self.held(i);
                         if let Some(s) = self.served.as_mut() {
                             s.started(i, open, &mut self.history);
+                        } else if let Some(mut b) = self.blobs.take() {
+                            if let Some(r) = self.nodes[i].replica.as_ref() {
+                                b.started(i, now, r, open, found > 0, &mut self.history);
+                            }
+                            for line in b.take_notes() {
+                                self.note(move || line);
+                            }
+                            self.blobs = Some(b);
+                            self.flush_blob_outgoing(self.now);
                         } else {
                             let node = &mut self.nodes[i];
                             let keeper = Keeper::start(
@@ -1775,6 +1891,9 @@ impl ClusterWorld {
         if let Some(s) = self.served.as_mut() {
             s.down(i);
         }
+        if let Some(b) = self.blobs.as_mut() {
+            b.down(i);
+        }
     }
 
     /// Crashes replica `i`'s machine: writes not synced are kept, lost or
@@ -1806,6 +1925,11 @@ impl ClusterWorld {
             disk.fail_next_syncs_in(dir, 0);
             disk.wipe(dir);
         }
+        if self.blobs.is_some() {
+            disk.fail_next_writes_in(CLUSTER_BLOB_DIR, 0);
+            disk.fail_next_syncs_in(CLUSTER_BLOB_DIR, 0);
+            disk.wipe(CLUSTER_BLOB_DIR);
+        }
         self.nodes[i].on_disk.clear();
         self.nodes[i].cut_off.clear();
         self.nodes[i].in_doubt.clear();
@@ -1813,6 +1937,9 @@ impl ClusterWorld {
         self.nodes[i].sb_damaged = false;
         if let Some(s) = self.served.as_mut() {
             s.lost_disk(i);
+        }
+        if let Some(b) = self.blobs.as_mut() {
+            b.lost_disk(i);
         }
         self.report.disks_lost += 1;
         self.mix(0x1057 ^ i as u64);
@@ -2188,7 +2315,7 @@ impl ClusterWorld {
     /// the position of its last record, or why it was refused. A group that
     /// serves an application refuses: its log is its engines'.
     pub fn write(&mut self, i: usize) -> Result<Lsn, Refusal> {
-        if self.served.is_some() {
+        if self.served.is_some() || self.blobs.is_some() {
             return Err(not_raw());
         }
         let op = self.next_op;
@@ -2247,7 +2374,7 @@ impl ClusterWorld {
     /// A group that serves an application refuses: its engines' queries
     /// read through the replica themselves.
     pub fn read(&mut self, i: usize) -> Result<u64, Refusal> {
-        if self.served.is_some() {
+        if self.served.is_some() || self.blobs.is_some() {
             return Err(not_raw());
         }
         let id = self.next_read;
@@ -2331,6 +2458,9 @@ impl ClusterWorld {
     /// that is down.
     pub fn calm_down(&mut self) {
         self.damage_chunks = (0, 1);
+        if let Some(b) = self.blobs.as_mut() {
+            b.clear_damage();
+        }
         self.net.heal();
         let mut quiet = self.cfg.net.clone();
         quiet.drop = (0, 1);
@@ -2343,6 +2473,10 @@ impl ClusterWorld {
             self.nodes[i].disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 0);
             self.nodes[i].disk.fail_next_writes_in(CLUSTER_META_DIR, 0);
             self.nodes[i].disk.fail_next_syncs_in(CLUSTER_META_DIR, 0);
+            if self.blobs.is_some() {
+                self.nodes[i].disk.fail_next_writes_in(CLUSTER_BLOB_DIR, 0);
+                self.nodes[i].disk.fail_next_syncs_in(CLUSTER_BLOB_DIR, 0);
+            }
             if self.nodes[i].own_disk_faults {
                 // The disk of a damaged replica goes back to the group's
                 // faults, with room if it had filled up. What it did to
@@ -2638,6 +2772,8 @@ impl ClusterWorld {
                 if let Some(s) = self.served.as_mut() {
                     s.last_copies();
                     s.check(&log, &mut self.history);
+                } else if let Some(b) = self.blobs.as_ref() {
+                    b.check(&log, &mut self.history);
                 } else {
                     self.check_keepers(&log);
                 }
@@ -2979,6 +3115,294 @@ impl ClusterWorld {
     /// it has been released.
     pub fn take_outcome(&mut self, token: u64) -> Option<Outcome<Ledger>> {
         self.served.as_mut()?.take_direct(token)
+    }
+
+    // ----- Replicated blobs -----
+
+    /// Attaches a sink factory in `mode` to every running and future replica
+    /// of a group started with [`ClusterWorld::served_blobs`].
+    pub fn attach_blob_sink(
+        &mut self,
+        mode: SinkMode,
+        make: impl FnMut(usize) -> Box<dyn Sink> + 'static,
+    ) {
+        let roles: Vec<(Option<u64>, Role)> = (0..self.n)
+            .map(|i| match self.nodes[i].replica.as_ref() {
+                Some(r) => (Some(r.view()), r.role()),
+                None => (None, Role::Stopped),
+            })
+            .collect();
+        let clocks: Vec<Nanos> = (0..self.n).map(|i| self.local(i, self.now)).collect();
+        if let Some(b) = self.blobs.as_mut() {
+            b.attach_sink(mode, Box::new(make), &roles, &clocks);
+        }
+    }
+
+    /// Writes `data` to replica `node`'s blob store and begins replicating it
+    /// to peers. Returns an offer id whose result is retrieved via
+    /// [`ClusterWorld::take_blob_stored`].
+    pub fn store_blob(&mut self, node: usize, data: Bytes) -> Result<u64, Refusal> {
+        self.store_blob_inner(node, data, None)
+    }
+
+    /// Like [`ClusterWorld::store_blob`], using an explicit expiry (`None` for
+    /// a permanently kept body, `Some(until)` for a staged body expiring at
+    /// `until`).
+    pub fn store_blob_with_expiry(
+        &mut self,
+        node: usize,
+        data: Bytes,
+        expires: Option<Timestamp>,
+    ) -> Result<u64, Refusal> {
+        self.store_blob_inner(node, data, Some(expires))
+    }
+
+    fn store_blob_inner(
+        &mut self,
+        node: usize,
+        data: Bytes,
+        explicit_expiry: Option<Option<Timestamp>>,
+    ) -> Result<u64, Refusal> {
+        if node >= self.n {
+            return Err(Refusal::new(RefusalCode::BadMessage, "unknown replica"));
+        }
+        let Some(mut b) = self.blobs.take() else {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "the group has no replicated blob store",
+            ));
+        };
+        let now = self.local(node, self.now);
+        let res = b.store_blob(node, now, data, explicit_expiry, &mut self.history);
+        for line in b.take_notes() {
+            self.note(move || line);
+        }
+        self.blobs = Some(b);
+        self.flush_blob_outgoing(self.now);
+        res
+    }
+
+    /// Removes and returns the result of an upload started with
+    /// [`ClusterWorld::store_blob`] or [`ClusterWorld::store_blob_with_expiry`].
+    pub fn take_blob_stored(&mut self, id: u64) -> Option<Result<BlobRef, Refusal>> {
+        self.blobs.as_mut()?.take_blob_stored(id)
+    }
+
+    /// Reads `blob` from replica `node`, fetching it from a peer if absent
+    /// locally. Returns a load id whose result is retrieved via
+    /// [`ClusterWorld::take_blob_loaded`].
+    pub fn load_blob(&mut self, node: usize, blob: BlobRef) -> Result<u64, Refusal> {
+        if node >= self.n {
+            return Err(Refusal::new(RefusalCode::BadMessage, "unknown replica"));
+        }
+        let Some(mut b) = self.blobs.take() else {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "the group has no replicated blob store",
+            ));
+        };
+        let now = self.local(node, self.now);
+        let res = b.load_blob(node, now, blob, &mut self.history);
+        for line in b.take_notes() {
+            self.note(move || line);
+        }
+        self.blobs = Some(b);
+        self.flush_blob_outgoing(self.now);
+        res
+    }
+
+    /// Removes and returns the result of a load started with
+    /// [`ClusterWorld::load_blob`].
+    pub fn take_blob_loaded(&mut self, id: u64) -> Option<Result<Bytes, Refusal>> {
+        self.blobs.as_mut()?.take_blob_loaded(id)
+    }
+
+    /// Submits an [`Inbox`] command to replica `node` in a replicated blob
+    /// group. Returns the request token for [`ClusterWorld::take_inbox_outcome`].
+    pub fn deliver_inbox(
+        &mut self,
+        node: usize,
+        mailbox: &[u8],
+        idem: Option<IdemKey>,
+        command: InboxCommand,
+    ) -> Option<u64> {
+        if node >= self.n {
+            return None;
+        }
+        let token = self
+            .blobs
+            .as_mut()?
+            .submit_command(node, mailbox, idem, command)?;
+        self.handle(node, self.now);
+        Some(token)
+    }
+
+    /// Removes and returns the released outcome for a request submitted with
+    /// [`ClusterWorld::deliver_inbox`].
+    pub fn take_inbox_outcome(&mut self, token: u64) -> Option<Outcome<Inbox>> {
+        self.blobs.as_mut()?.take_command_outcome(token)
+    }
+
+    /// Whether replica `node`'s replicated blob store is currently whole.
+    pub fn blob_whole(&self, node: usize) -> bool {
+        node < self.n && self.blobs.as_ref().is_some_and(|b| b.is_whole(node))
+    }
+
+    /// Number of unresolved wanted blobs queued by replica `node`'s pin
+    /// follower.
+    pub fn blob_wanted(&self, node: usize) -> usize {
+        if node >= self.n {
+            return 0;
+        }
+        self.blobs.as_ref().map_or(0, |b| b.wanted(node))
+    }
+
+    /// Cumulative count of committed blob references confirmed missing on
+    /// replica `node` across all its starts.
+    pub fn blob_missing(&self, node: usize) -> u64 {
+        if node >= self.n {
+            return 0;
+        }
+        self.blobs.as_ref().map_or(0, |b| b.missing(node))
+    }
+
+    /// Highest committed position pinned by replica `node`'s pin follower.
+    pub fn blob_pinned_to(&self, node: usize) -> Lsn {
+        if node >= self.n {
+            return Lsn::ZERO;
+        }
+        self.blobs.as_ref().map_or(Lsn::ZERO, |b| b.pinned_to(node))
+    }
+
+    /// Current commit-stamp sweep horizon on replica `node`.
+    pub fn blob_horizon(&self, node: usize) -> Timestamp {
+        if node >= self.n {
+            return Timestamp(0);
+        }
+        self.blobs
+            .as_ref()
+            .map_or(Timestamp(0), |b| b.horizon(node))
+    }
+
+    /// Number of incoming blob transfers currently active on replica `node`.
+    pub fn blob_active_transfers(&self, node: usize) -> usize {
+        if node >= self.n {
+            return 0;
+        }
+        self.blobs.as_ref().map_or(0, |b| b.active_transfers(node))
+    }
+
+    /// Diagnostic counters from replica `node`'s blob copier while it runs.
+    pub fn blob_copier_counters(&self, node: usize) -> Option<BlobCounters> {
+        (node < self.n)
+            .then(|| self.blobs.as_ref()?.copier_counters(node))
+            .flatten()
+    }
+
+    /// Local metadata for `blob` on replica `node`, without asking peers.
+    pub fn blob_stat_local(&self, node: usize, blob: &BlobRef) -> Option<BlobStat> {
+        (node < self.n)
+            .then(|| self.blobs.as_ref()?.stat_local(node, blob))
+            .flatten()
+    }
+
+    /// Number of currently staged blobs in replica `node`'s local store.
+    pub fn blob_staged_count(&self, node: usize) -> usize {
+        if node >= self.n {
+            return 0;
+        }
+        self.blobs.as_ref().map_or(0, |b| b.staged_count(node))
+    }
+
+    /// Corrupts outgoing blob chunks with probability `chance` using `mode`.
+    pub fn damage_blob_chunks(&mut self, chance: (u64, u64), mode: BlobChunkDamage) {
+        if let Some(b) = self.blobs.as_mut() {
+            b.set_damage(chance, mode);
+        }
+    }
+
+    /// Total outgoing blob chunks corrupted by [`ClusterWorld::damage_blob_chunks`].
+    pub fn blob_chunks_damaged(&self) -> u64 {
+        self.blobs.as_ref().map_or(0, ServedBlobs::chunks_damaged)
+    }
+
+    /// Enables or disables automatic idle-partition stamping on the primary
+    /// when staging is enabled.
+    pub fn set_blob_auto_stamp(&mut self, enabled: bool) {
+        if let Some(b) = self.blobs.as_mut() {
+            b.set_auto_stamp(enabled);
+        }
+    }
+
+    /// Calms all faults and advances time until the log is agreed, every
+    /// replica's blob store is whole with no unresolved wants, every pin
+    /// follower has caught up to the log head, and every disk matches the
+    /// settled log.
+    pub fn settle_blobs(&mut self, within: Nanos) -> Result<Vec<(Lsn, u64)>, ClusterViolation> {
+        self.calm_down();
+        let until = self.now + within;
+        let mut audited = 0;
+        let mut last_damage = String::new();
+        while self.now < until {
+            let dt = self.rng.range(200_000, 2 * MS);
+            self.advance(dt);
+            if !self.agreed() || self.now < audited {
+                continue;
+            }
+            let head = self.nodes[0]
+                .replica
+                .as_ref()
+                .map_or(Lsn::ZERO, Replica::head);
+            if !self.blobs.as_ref().is_none_or(|b| b.all_settled(head)) {
+                continue;
+            }
+            audited = self.now + 20 * MS;
+            match self.audit() {
+                Ok(log) => {
+                    self.note(|| format!("settled with blobs ({} batches)", log.len()));
+                    return Ok(log
+                        .iter()
+                        .map(|b| (b.header.last(), b.header.hash()))
+                        .collect());
+                }
+                Err(e) => last_damage = e,
+            }
+        }
+        let states: Vec<String> = (0..self.n)
+            .map(|i| match &self.nodes[i].replica {
+                None => format!("replica {i} down"),
+                Some(r) => format!(
+                    "replica {i} {:?} v{} commit {} head {} whole={} wanted={} pinned={}",
+                    r.role(),
+                    r.view(),
+                    r.commit().0,
+                    r.head().0,
+                    self.blob_whole(i),
+                    self.blob_wanted(i),
+                    self.blob_pinned_to(i).0,
+                ),
+            })
+            .collect();
+        let detail = if last_damage.is_empty() {
+            format!(
+                "the blob group did not settle within {} ms: {}",
+                within / MS,
+                states.join("; ")
+            )
+        } else {
+            format!(
+                "the blob group did not heal disk damage within {} ms: {last_damage}",
+                within / MS
+            )
+        };
+        Err(ClusterViolation {
+            rule: if last_damage.is_empty() {
+                ClusterRule::Liveness
+            } else {
+                ClusterRule::Recovery
+            },
+            detail,
+        })
     }
 
     /// Checks that no resumed subscription ever continued past a record the

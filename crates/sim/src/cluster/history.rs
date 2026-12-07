@@ -84,6 +84,11 @@ pub enum ClusterRule {
     /// engine on one disk, with the group's commit point for durability
     /// (D345).
     Engine(Rule),
+    /// A rule of replicated blob storage: an upload is acknowledged only once
+    /// a quorum of replicas holds it durably with a covering expiry, and every
+    /// acknowledged upload named by a committed fact before expiry reads back
+    /// intact from every whole replica.
+    Blobs,
 }
 
 /// One broken rule, and what broke it.
