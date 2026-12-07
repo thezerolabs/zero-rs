@@ -680,9 +680,7 @@ fn agree(seen: &Scanned, file: &BuiltFile, bodies_from: u64) {
         let same = match (&item.kind, built) {
             (ItemKind::Mark(read), Built::Mark(written)) => read == written,
             (
-                ItemKind::Frame {
-                    header, whole, ..
-                },
+                ItemKind::Frame { header, whole, .. },
                 Built::Frame {
                     header: written,
                     units,
