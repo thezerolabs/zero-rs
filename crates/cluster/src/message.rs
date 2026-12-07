@@ -3973,7 +3973,7 @@ mod tests {
         );
         let mut v1_out = Vec::new();
         assert_eq!(
-            req.encode_at(1, &mut v1_out),
+            Message::new(7, 3, 2, 9, req.body.clone()).encode_at(1, &mut v1_out),
             Err(EncodeError::NoForm {
                 version: 1,
                 what: "an ArchiveSegRequest",
