@@ -392,11 +392,13 @@ fn rotted_view_out_of_service_alone_and_never_silent() {
     let mut pushes = 0usize;
     for id in 37..=110u64 {
         let acct = ACCOUNTS[(id as usize) % ACCOUNTS.len()];
-        last = accept_remind(&rt, acct, id, vec![b'y'; 120]);
         if acct == "alice" {
+            last = accept_deposit(&rt, acct, id);
             let item = sub.recv_timeout(PATIENCE).expect("push");
             assert!(matches!(item, Some(Outcome::Push { .. })), "{item:?}");
             pushes += 1;
+        } else {
+            last = accept_remind(&rt, acct, id, vec![b'y'; 120]);
         }
     }
     assert!(pushes > 0, "subscription received live items");
