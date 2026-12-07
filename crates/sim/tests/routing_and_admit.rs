@@ -359,16 +359,15 @@ fn pos(lsn: u64) -> Position {
     }
 }
 
-fn open_sim_wal(
-    seed: u64,
-    rule: PartitionRule,
-) -> (
+type SimWal = (
     SimClock,
     SimDisk,
     Arc<RoomApp>,
     Engine<RoomApp, u64, ()>,
     CatchUpFollower<u64>,
-) {
+);
+
+fn open_sim_wal(seed: u64, rule: PartitionRule) -> SimWal {
     let clock = SimClock::new(1_000_000);
     let disk = SimDisk::new(seed, clock.clone());
     disk.set_faults(Faults {
@@ -1348,7 +1347,6 @@ fn run_in_flight_removal_seed(seed: u64) {
             }
         }
         let tok = next_tok;
-        next_tok += 1;
         e.command(
             tok,
             &Caller::key(&feed),
