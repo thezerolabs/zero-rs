@@ -226,7 +226,10 @@ use crate::promise::PromiseState;
 use crate::replay::Replay;
 use crate::stream::Stream;
 
-pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
+pub use group::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES, DEFAULT_EXCEPTION_CACHE_TTL,
+    GroupClient,
+};
 pub use promise::{ClientError, ClientEvent, OutboundExt, PromisedReply};
 
 /// The TLS library the client is built on, for its root store and its
@@ -236,8 +239,8 @@ pub use rustls;
 
 pub use zr_core::placement::MAX_HOPS;
 pub use zr_core::{
-    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, PartitionId, Place, Position, Promise,
-    Refusal, RefusalCode, RefusalRoute, Run, RunKind,
+    BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, PartitionId, PartitionRule, Partitioner,
+    Place, PlacementKeyError, Position, Promise, Refusal, RefusalCode, RefusalRoute, Run, RunKind,
 };
 pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
@@ -873,6 +876,12 @@ impl Client {
     /// answer the hello with its own, speaks 1.
     pub fn version(&self) -> u8 {
         self.codec.version()
+    }
+
+    /// The server's hello frame when the connection completed protocol version
+    /// 2+ negotiation.
+    pub(crate) fn server_hello(&self) -> Option<&zr_wire::frame::ServerHello> {
+        self.codec.server_hello()
     }
 
     /// Chooses whether each request is sent as soon as it is queued, which
