@@ -1901,3 +1901,208 @@ fn simulated_disk_view_reads_run_at_call_sites_and_draw_faults_identically_on_re
         "expected fault draw order to vary across distinct seeds"
     );
 }
+
+struct MirrorAccounts;
+
+impl Projection<Ledger> for MirrorAccounts {
+    fn name(&self) -> &str {
+        "mirror"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        if let Fact::Deposited(n) = fact {
+            let account = String::from_utf8_lossy(key);
+            out.put(format!("last/{account}"), format!("{lsn} +{n}"));
+        }
+    }
+}
+
+struct MemSink {
+    records: Arc<Mutex<Vec<Lsn>>>,
+}
+
+impl zr_core::Sink for MemSink {
+    fn name(&self) -> &str {
+        "audit"
+    }
+
+    fn position(&mut self, _partition: zr_core::PartitionId) -> Result<Lsn, zr_core::SinkError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("lock")
+            .last()
+            .copied()
+            .unwrap_or(Lsn::ZERO))
+    }
+
+    fn deliver(&mut self, batch: &[zr_core::Committed<'_>]) -> Result<(), zr_core::SinkError> {
+        let mut guard = self.records.lock().expect("lock");
+        for item in batch {
+            if guard.last().copied().is_none_or(|prev| item.lsn > prev) {
+                guard.push(item.lsn);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn rotted_disk_view_goes_out_of_service_alone_in_world() {
+    let seed = 37_001;
+    let bad_cfg = small_disk_config(seed, "accounts");
+    let good_cfg = small_disk_config(seed + 1, "mirror");
+    let bad_dir = format!("{VIEW_DIR}/0");
+    let delivered: Arc<Mutex<Vec<Lsn>>> = Arc::new(Mutex::new(Vec::new()));
+    let delivered_for_open = Arc::clone(&delivered);
+
+    let followers = Followers::new()
+        .disk_view(|| Box::new(Accounts), bad_cfg.clone())
+        .disk_view(|| Box::new(MirrorAccounts), good_cfg)
+        .sink(
+            move |_dir| {
+                Ok(Box::new(MemSink {
+                    records: Arc::clone(&delivered_for_open),
+                }))
+            },
+            |_dir| Ok(Vec::new()),
+        );
+    let sim_cfg = SimConfig {
+        seed,
+        segment_size: 4096,
+        snapshot_every: 6,
+        release: true,
+        faults: Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        },
+        ..SimConfig::default()
+    };
+    let mut world = World::with_followers(Ledger, sim_cfg, followers)
+        .unwrap_or_else(|e| panic!("world start failed: {e}"));
+
+    for round in 0..8u64 {
+        for (idx, account) in ACCOUNTS.iter().enumerate() {
+            world.command(account, None, Command::Deposit(round * 10 + idx as u64 + 1));
+        }
+        world.settle();
+    }
+
+    let names = world.disk().dir(&bad_dir).list().expect("view dir lists");
+    let mut runs: Vec<String> = names
+        .into_iter()
+        .filter(|n| parse_run_name(n).is_some())
+        .collect();
+    runs.sort();
+    let target = runs.first().expect("view 0 has a finalized run").clone();
+    assert!(
+        world.disk().corrupt(&bad_dir, &target, 4096, 0x01),
+        "corrupt {target}"
+    );
+
+    let bad_view = world.view(0).expect("view 0 open");
+    let err = view_scan(bad_view, b"", &mut |_, _| true)
+        .expect_err("rotted run must fail scan with Corrupt");
+    let StoreError::Corrupt(mark) = err else {
+        panic!("expected Corrupt, got {err:?}");
+    };
+    let disk_mark = DiskViewStore::damage_at(&*world.disk().dir(&bad_dir), &bad_cfg)
+        .expect("damage_at")
+        .expect("DAMAGE written");
+    assert_eq!(mark, disk_mark);
+    let oos_cp = view_checkpoint(bad_view);
+    let errors_before = world.stats().follower_errors;
+    let releases_before = world.stats().releases;
+
+    // Subscribe to alice and drive enough commands to roll segments and release
+    // the log strictly past view 0's checkpoint.
+    let sub_token = world.subscribe(b"alice");
+    let mut pushes = 0usize;
+    let mut last_lsn = oos_cp;
+    for round in 0..16u64 {
+        for account in ACCOUNTS {
+            let cmd_token = world.command(account, None, Command::Deposit(100 + round));
+            let outcomes = world.settle();
+            let mut saw_accept = false;
+            for (tok, outcome) in outcomes {
+                if tok == cmd_token {
+                    match outcome {
+                        zr_engine::Outcome::Accepted { position, .. } => {
+                            last_lsn = position.lsn;
+                            saw_accept = true;
+                        }
+                        other => panic!("append must never be refused for damaged view: {other:?}"),
+                    }
+                } else if tok == sub_token && matches!(outcome, zr_engine::Outcome::Push { .. }) {
+                    pushes += 1;
+                }
+            }
+            assert!(saw_accept, "command outcome missing");
+        }
+    }
+
+    assert!(
+        pushes >= 16,
+        "subscription kept receiving live items: {pushes}"
+    );
+    assert_eq!(
+        world.stats().follower_errors,
+        errors_before,
+        "out-of-service view must be skipped without counting as failed"
+    );
+    assert!(
+        world.stats().releases > releases_before,
+        "log releases must proceed past damaged view"
+    );
+    let first_after = world.first_held().expect("first_held");
+    assert!(
+        first_after > oos_cp,
+        "expected log start {first_after} to pass damaged view checkpoint {oos_cp}"
+    );
+
+    let good_view = world.view(1).expect("view 1 open");
+    assert_eq!(view_checkpoint(good_view), last_lsn);
+    assert!(
+        view_get(good_view, b"last/alice")
+            .expect("good get")
+            .is_some()
+    );
+    assert_eq!(
+        delivered.lock().expect("lock").last().copied(),
+        Some(last_lsn),
+        "sink must deliver every record"
+    );
+    let get_err = view_get(world.view(0).expect("view 0"), b"last/alice")
+        .expect_err("marked view must refuse get");
+    assert!(
+        matches!(get_err, StoreError::Corrupt(ref m) if m == &mark),
+        "expected Corrupt matching mark, got {get_err:?}"
+    );
+
+    // Restart succeeds with log already past view 0's checkpoint and view 0
+    // remaining out of service with the exact same durable mark.
+    let restarted = world.restart();
+    ok(&world, restarted);
+    let bad_after = world.view(0).expect("view 0 reopens refusing");
+    let after_err = view_get(bad_after, b"last/alice").expect_err("restarted view refuses get");
+    assert!(
+        matches!(after_err, StoreError::Corrupt(ref m) if m == &mark),
+        "expected Corrupt matching mark after restart, got {after_err:?}"
+    );
+    let post_tok = world.command(b"alice", None, Command::Deposit(999));
+    let outcomes = world.settle();
+    let post_lsn = outcomes
+        .into_iter()
+        .find_map(|(tok, out)| match (tok == post_tok, out) {
+            (true, zr_engine::Outcome::Accepted { position, .. }) => Some(position.lsn),
+            (true, other) => panic!("post-restart command refused: {other:?}"),
+            (false, _) => None,
+        })
+        .expect("post-restart outcome");
+    assert_eq!(view_checkpoint(world.view(1).expect("view 1")), post_lsn);
+    assert_eq!(
+        delivered.lock().expect("lock").last().copied(),
+        Some(post_lsn)
+    );
+    assert_eq!(world.stats().follower_errors, errors_before);
+}
