@@ -108,6 +108,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "tls")]
 use rustls::pki_types::ServerName;
 
+#[cfg(feature = "dir")]
+mod view;
+
 use crate::stream::Stream;
 
 /// The exit status when the server answered and all is well.
@@ -181,7 +184,8 @@ const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
                           [--live] backup <SRC> <DST>\n\
                           \x20      zr-ctl [--json] restore <BACKUP> <DST>\n\
-                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>";
+                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>\n\
+                          \x20      zr-ctl [--json] view <status|check|backup|restore|put-run|rebuild> ...";
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
@@ -199,7 +203,8 @@ const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [
                           \x20      zr-ctl [--json] [--blobs DIR] [--view DIR]... [--keyed-blobs] \
                           [--live] backup <SRC> <DST>\n\
                           \x20      zr-ctl [--json] restore <BACKUP> <DST>\n\
-                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>";
+                          \x20      zr-ctl [--json] [--partition N] drop-prepared-above-gap <DIR>\n\
+                          \x20      zr-ctl [--json] view <status|check|backup|restore|put-run|rebuild> ...";
 
 /// What help says before the usage line.
 const HELP_HEAD: &str = "zr-ctl: inspects a running zero-rs server over HTTP, or verifies, backs \
@@ -231,6 +236,8 @@ const HELP_OPTIONS: &str = "
   restore        restore a fresh directory from a backup (marks replicas recovering)
   drop-prepared-above-gap
                  remove blank prepared segment(s) left above a gap by an earlier build
+  view           inspect, check, back up, restore, put-run, or rebuild a stopped
+                 disk-backed view (see `zr-ctl view --help`)
 
   --addr         the listener: 127.0.0.1:8080 unless given
   --timeout      how long to wait for the answer, in seconds: 5 unless given
@@ -360,7 +367,11 @@ where
             Err(Failed(why)) => Err(why),
             Ok(answer) => Ok(answer),
         },
-        Command::Verify | Command::Backup | Command::Restore | Command::DropPreparedAboveGap => {
+        Command::Verify
+        | Command::Backup
+        | Command::Restore
+        | Command::DropPreparedAboveGap
+        | Command::View => {
             unreachable!("handled above")
         }
     };
@@ -438,13 +449,18 @@ enum Command {
     Backup,
     Restore,
     DropPreparedAboveGap,
+    View,
 }
 
 impl Command {
     fn is_dir(self) -> bool {
         matches!(
             self,
-            Command::Verify | Command::Backup | Command::Restore | Command::DropPreparedAboveGap
+            Command::Verify
+                | Command::Backup
+                | Command::Restore
+                | Command::DropPreparedAboveGap
+                | Command::View
         )
     }
 
@@ -618,6 +634,11 @@ impl Options {
                 "drop-prepared-above-gap" if command.is_none() => {
                     command = Some(Command::DropPreparedAboveGap);
                 }
+                "view" if command.is_none() => {
+                    command = Some(Command::View);
+                    paths.extend(args);
+                    break;
+                }
                 _ if command.is_some_and(Command::is_dir) && !arg.starts_with('-') => {
                     paths.push(arg);
                 }
@@ -629,8 +650,8 @@ impl Options {
         }
         let command = command.ok_or(
             "say what to do: health, stats, node, reload-tls, rotate-token-keys, \
-             retire-token-keys, revoke-token, unrevoke-token, verify, backup, restore, or \
-             drop-prepared-above-gap",
+             retire-token-keys, revoke-token, unrevoke-token, verify, backup, restore, \
+             drop-prepared-above-gap, or view",
         )?;
         if command.is_dir() {
             if addr_given
@@ -671,6 +692,29 @@ impl Options {
                         "--blobs, --view, and --keyed-blobs are only for verify and backup"
                             .to_string(),
                     );
+                }
+                if command == Command::View {
+                    return Ok(Some(Options {
+                        addr,
+                        timeout,
+                        json,
+                        command,
+                        token_file: None,
+                        client_crls: None,
+                        peer_crls: None,
+                        #[cfg(feature = "tls")]
+                        tls: None,
+                        paths,
+                        blobs: None,
+                        views: Vec::new(),
+                        keyed_blobs: false,
+                        live: false,
+                        partition: None,
+                        retire_keys: Vec::new(),
+                        token_id: None,
+                        until_ns: None,
+                        expect_node: None,
+                    }));
                 }
                 let expected = match command {
                     Command::Verify | Command::DropPreparedAboveGap => 1,
@@ -1002,6 +1046,10 @@ fn run_dir(options: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         BackupOptions, DropPreparedOptions, VerifyOptions, backup_dir, drop_prepared_above_gap,
         restore_dir, verify_dir,
     };
+
+    if options.command == Command::View {
+        return view::run_view(&options.paths, options.json, out, err);
+    }
 
     let map_err = |e: io::Error| -> (String, i32) {
         let code = match e.kind() {
