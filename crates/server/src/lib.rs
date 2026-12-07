@@ -93,6 +93,8 @@ mod udp;
 pub use config::{
     AdminToken, EdgeFailure, Listener, Protocol, ServerConfig, TcpKeepalive, TlsSettings,
 };
+#[doc(hidden)]
+pub use edge::edge_turn;
 pub use error::ServerError;
 pub use health::ServerHealth;
 pub use peer::{PeerTls, TlsLinks};
