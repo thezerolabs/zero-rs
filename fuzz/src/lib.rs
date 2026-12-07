@@ -363,6 +363,22 @@ pub const SHM_RING: Target = Target {
     time: millis(100, 20),
 };
 
+/// Immutable partition archive segment decoder and streaming verifier.
+pub const ARCHIVE_SEGMENT: Target = Target {
+    name: "fuzz_archive_segment",
+    run: targets::archive_segment::run,
+    seeds: targets::archive_segment::seeds,
+    time: millis(200, 40),
+};
+
+/// Immutable partition archive manifest decoder and chain validator.
+pub const ARCHIVE_MANIFEST: Target = Target {
+    name: "fuzz_archive_manifest",
+    run: targets::archive_manifest::run,
+    seeds: targets::archive_manifest::seeds,
+    time: millis(100, 20),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -401,4 +417,6 @@ pub const TARGETS: &[Target] = &[
     BLOB_MESSAGE,
     HCODEC_HUFFMAN,
     SHM_RING,
+    ARCHIVE_SEGMENT,
+    ARCHIVE_MANIFEST,
 ];

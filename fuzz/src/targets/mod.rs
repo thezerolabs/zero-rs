@@ -1,5 +1,7 @@
 //! One module for each fuzz target.
 
+pub mod archive_manifest;
+pub mod archive_segment;
 pub mod auth_token;
 pub mod blob_message;
 pub mod cluster_message;

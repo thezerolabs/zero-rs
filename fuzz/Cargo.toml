@@ -29,6 +29,7 @@ zr-wal = { package = "zero-rs-wal", path = "../crates/wal", features = ["fuzzing
 zr-store = { package = "zero-rs-store", path = "../crates/store" }
 zr-state = { package = "zero-rs-state", path = "../crates/state" }
 zr-blob = { package = "zero-rs-blob", path = "../crates/blob" }
+zr-archive = { package = "zero-rs-archive", path = "../crates/archive" }
 zr-engine = { package = "zero-rs-engine", path = "../crates/engine" }
 zr-cluster = { package = "zero-rs-cluster", path = "../crates/cluster" }
 zr-transport = { package = "zero-rs-transport", path = "../crates/transport" }
@@ -302,6 +303,20 @@ bench = false
 [[bin]]
 name = "fuzz_shm_ring"
 path = "fuzz_targets/fuzz_shm_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_segment"
+path = "fuzz_targets/fuzz_archive_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_manifest"
+path = "fuzz_targets/fuzz_archive_manifest.rs"
 test = false
 doc = false
 bench = false
