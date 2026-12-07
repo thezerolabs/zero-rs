@@ -2300,3 +2300,200 @@ fn standalone_and_grouped_operations_reject_interleaving_both_ways() {
         );
     }
 }
+
+#[test]
+fn incomplete_grouped_wave_with_zero_or_torn_head_mark_or_torn_first_frame_recovers_cleanly() {
+    let run_case = |seed: u64, mode: &str| {
+        let (disk, _clock) = formatted_disk(seed);
+        let log = disk.dir(LOG);
+        let meta = disk.dir(META);
+        let shape = shape_for(&*log, 32);
+        let u = shape.unit();
+        let cfg = SegmentConfig {
+            reuse_segments: 2,
+            data_sync_writes: true,
+            max_in_flight: 16,
+            max_group_batches: 8,
+            max_in_flight_bytes: 16 * u,
+        };
+        let (mut store, _, _) =
+            SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();
+        let all = make_frames(1, 0, 4, 64);
+        // Wave 1 (batch 1): durable and marked.
+        let r1 = store.run_append_group(vec![all[0].clone()]).unwrap();
+        assert_eq!(r1, vec![(1, DiskDone::Done)]);
+        // Wave 2 (batches 2 and 3 coalesced): flush writes [M_next, F_2, F_3] then M_after.
+        let r2 = store
+            .run_append_group(vec![all[1].clone(), all[2].clone()])
+            .unwrap();
+        assert_eq!(r2, vec![(2, DiskDone::Done), (3, DiskDone::Done)]);
+        drop(store);
+
+        // Layout of segment 1 (each frame fits in 1 unit):
+        // unit 0: header
+        // unit 1: head mark M_0 (empty)
+        // unit 2: F_1
+        // unit 3: closing mark M_1 (covers F_1, end = 4*u)
+        // unit 4: M_next (covers F_1, end = 7*u)
+        // unit 5: F_2 (adjacent to F_3)
+        // unit 6: F_3
+        // unit 7: M_after (covers F_2, F_3)
+        let mut f = log.open(&segment_file(1)).unwrap();
+        // Remove M_after at unit 7 to simulate wave 2 never having been acknowledged.
+        f.write_at((7 * u) as u64, &vec![0u8; u]).unwrap();
+        match mode {
+            "whole_m_zero_f1" => {
+                f.write_at((5 * u) as u64, &vec![0u8; u]).unwrap();
+            }
+            "whole_m_torn_f1" => {
+                f.write_at((5 * u) as u64, &vec![0xa5u8; u]).unwrap();
+            }
+            "zero_m_next" => {
+                f.write_at((4 * u) as u64, &vec![0u8; u]).unwrap();
+            }
+            "torn_m_next" => {
+                f.write_at((4 * u) as u64, &vec![0x5cu8; u]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        f.sync().unwrap();
+        drop(f);
+
+        let (mut reopened, boot, bstats) =
+            SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();
+        assert!(
+            boot.superblock.is_some(),
+            "mode={mode}: must not withhold superblock into recovering"
+        );
+        assert_eq!(bstats.untrusted, 0, "mode={mode}: superblock stays trusted");
+        assert_eq!(boot.batches.len(), 1, "mode={mode}: keeps durable batch 1");
+        assert_eq!(
+            reopened.run(DiskOp::Read { first: 1 }),
+            DiskDone::Read(Some(all[0].1.clone()))
+        );
+        // Orphaned F_2 and F_3 must not remain readable or present on disk.
+        assert_eq!(
+            reopened.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(None)
+        );
+        assert_eq!(
+            reopened.run(DiskOp::Read { first: 3 }),
+            DiskDone::Read(None)
+        );
+        let seg = disk.read_file(LOG, &segment_file(1)).unwrap();
+        for unit_idx in 5..8 {
+            let unit_bytes = &seg[unit_idx * u..(unit_idx + 1) * u];
+            assert!(
+                !unit_bytes.starts_with(b"ZRB3"),
+                "mode={mode}: orphaned frame remained at unit {unit_idx}"
+            );
+        }
+        assert!(
+            seg[6 * u..8 * u].iter().all(|&b| b == 0),
+            "mode={mode}: orphaned wave tail units must be wiped to zero"
+        );
+        // New appends continue cleanly from batch 1.
+        let r_next = reopened.run_append_group(vec![all[1].clone()]).unwrap();
+        assert_eq!(r_next, vec![(2, DiskDone::Done)]);
+    };
+
+    for (i, mode) in [
+        "whole_m_zero_f1",
+        "whole_m_torn_f1",
+        "zero_m_next",
+        "torn_m_next",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run_case(910 + i as u64, mode);
+    }
+}
+
+#[test]
+fn non_adjacent_frames_with_lost_marks_still_withhold_superblock() {
+    let (disk, _clock) = formatted_disk(920);
+    let log = disk.dir(LOG);
+    let meta = disk.dir(META);
+    let shape = shape_for(&*log, 32);
+    let u = shape.unit();
+    let (mut store, _, _) = SegmentStore::boot(log.clone(), meta.clone(), shape).unwrap();
+    let all = make_frames(1, 0, 3, 64);
+    for (first, frame) in &all {
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: *first,
+                frame: frame.clone(),
+            }),
+            DiskDone::Done
+        );
+    }
+    drop(store);
+
+    // Single-frame writes leave a mark unit between every frame; wipe all
+    // marks from batch 2 onward while keeping F_2 and F_3 (separated by a gap).
+    let bytes = disk.read_file(LOG, &segment_file(1)).unwrap();
+    let mut f = log.open(&segment_file(1)).unwrap();
+    for unit_idx in 4..bytes.len() / u {
+        let slice = &bytes[unit_idx * u..(unit_idx + 1) * u];
+        if slice.starts_with(b"ZRM4") {
+            f.write_at((unit_idx * u) as u64, &vec![0u8; u]).unwrap();
+        }
+    }
+    f.sync().unwrap();
+    drop(f);
+
+    let (_, boot, bstats) = SegmentStore::boot(log, meta, shape).unwrap();
+    assert!(
+        boot.superblock.is_none(),
+        "non-adjacent single-frame log with lost marks must withhold superblock"
+    );
+    assert!(bstats.untrusted > 0);
+}
+
+#[test]
+fn grouped_wave_relaxation_never_drops_above_commit_anchor() {
+    let (disk, _clock) = formatted_disk(921);
+    let log = disk.dir(LOG);
+    let meta = disk.dir(META);
+    let shape = shape_for(&*log, 32);
+    let u = shape.unit();
+    let cfg = SegmentConfig {
+        data_sync_writes: true,
+        max_in_flight: 16,
+        max_group_batches: 8,
+        max_in_flight_bytes: 16 * u,
+        ..SegmentConfig::default()
+    };
+    let (mut store, _, _) =
+        SegmentStore::boot_with_config(log.clone(), meta.clone(), shape, cfg).unwrap();
+    let all = make_frames(1, 0, 3, 64);
+    assert_eq!(
+        store.run_append_group(vec![all[0].clone()]).unwrap(),
+        vec![(1, DiskDone::Done)]
+    );
+    assert_eq!(
+        store
+            .run_append_group(vec![all[1].clone(), all[2].clone()])
+            .unwrap(),
+        vec![(2, DiskDone::Done), (3, DiskDone::Done)]
+    );
+    let h3 = check_batch(&all[2].1).unwrap();
+    let mut sb = *store.superblock_state();
+    sb.commit_lsn = Lsn(3);
+    sb.commit_chain_hash = zr_wal::batch::batch_header_hash(&h3, false);
+    assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+    drop(store);
+
+    let mut f = log.open(&segment_file(1)).unwrap();
+    f.write_at((4 * u) as u64, &vec![0u8; u]).unwrap();
+    f.write_at((7 * u) as u64, &vec![0u8; u]).unwrap();
+    f.sync().unwrap();
+    drop(f);
+
+    let (_, boot, _) = SegmentStore::boot_with_config(log, meta, shape, cfg).unwrap();
+    assert!(
+        boot.superblock.is_none() || boot.batches.len() >= 3,
+        "committed grouped batches must never be dropped silently"
+    );
+}

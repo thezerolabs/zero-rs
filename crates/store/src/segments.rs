@@ -1,7 +1,7 @@
 //! The store that keeps one replica's log in segments, with its superblock:
 //! the work of [`BatchStore`](crate::batches::BatchStore) on files that are
-//! made ahead and written in place. The simulated cluster runs on it; a
-//! runtime does not yet.
+//! made ahead and written in place. Both the simulated cluster and replicated
+//! runtimes can run on it.
 //!
 //! The log is a row of files of one size, each named by a sequence number
 //! ([`segment_file`]) and laid out in units of one size, the larger of 4096
@@ -65,9 +65,9 @@ use zr_wal::batch::{
     BatchHeader, batch_header_hash, batch_records, check_replica_batch, decode_replica_batch_header,
 };
 use zr_wal::segments::{
-    Anchor, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
-    check_replica_frame, class_log_with, encode_replica_frame_marked, frame_fits,
-    replica_frame_batch, scan_segment,
+    Anchor, Classed, HeaderCopy, Item, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark,
+    ReplicaSegment, Scanned, Step, check_replica_frame, class_log_with,
+    encode_replica_frame_marked, frame_fits, replica_frame_batch, scan_segment,
 };
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
@@ -185,6 +185,278 @@ pub fn pool_file(seq: u64) -> String {
 /// one.
 pub fn pool_of(name: &str) -> Option<u64> {
     parse_number(name.strip_suffix(".rpool")?)
+}
+
+/// Whether unit `u` of `scan` is known all-zero (including units past EOF).
+fn scan_zero_at(scan: &Scanned, u: u32) -> bool {
+    if u >= scan.units {
+        return true;
+    }
+    if u == 0 {
+        return scan.blank;
+    }
+    scan.items
+        .iter()
+        .any(|it| it.kind == ItemKind::Zero && it.at <= u && u < it.at.saturating_add(it.units))
+}
+
+/// Whether `scan` holds any non-zero item overlapping `[from, scan.units)`.
+fn scan_has_nonzero_from(scan: &Scanned, from: u32) -> bool {
+    scan.items
+        .iter()
+        .any(|it| it.kind != ItemKind::Zero && it.at.saturating_add(it.units) > from)
+}
+
+/// Clones `scans` with every item in `scans[seg]` from unit `from` onward
+/// replaced by zeros. Returns `None` if a non-zero item crosses `from`.
+fn zero_tail_clone(scans: &[Scanned], seg: usize, from: u32) -> Option<Vec<Scanned>> {
+    let mut cloned = scans.to_vec();
+    let target = cloned.get_mut(seg)?;
+    let mut kept = Vec::with_capacity(target.items.len() + 1);
+    for it in &target.items {
+        let end = it.at.saturating_add(it.units);
+        if end <= from {
+            kept.push(it.clone());
+        } else if it.at < from {
+            if it.kind != ItemKind::Zero {
+                return None;
+            }
+            kept.push(Item {
+                at: it.at,
+                units: from - it.at,
+                kind: ItemKind::Zero,
+            });
+        }
+    }
+    if target.units > from {
+        kept.push(Item {
+            at: from,
+            units: target.units - from,
+            kind: ItemKind::Zero,
+        });
+    }
+    target.items = kept;
+    Some(cloned)
+}
+
+/// Ensures `steps` zeroes and syncs `seg` from `from` onward strictly before
+/// writing any completion mark at or past `from`, unless `seg` is removed.
+fn ensure_fill_before_marks(steps: &mut Vec<Step>, seg: usize, from: u32) {
+    if steps
+        .iter()
+        .any(|st| matches!(st, Step::Remove { seg: s } if *s == seg))
+    {
+        return;
+    }
+    let insert_at = steps
+        .iter()
+        .position(|st| matches!(st, Step::Marks { seg: s, at, .. } if *s == seg && *at >= from))
+        .unwrap_or(steps.len());
+    let already = steps[..insert_at]
+        .iter()
+        .any(|st| matches!(st, Step::Fill { seg: s, from: f } if *s == seg && *f <= from));
+    if !already {
+        steps.insert(insert_at, Step::Fill { seg, from });
+    }
+}
+
+/// Relaxes a withheld tail classification when on-disk items unmistakably show
+/// a single unacknowledged multi-frame append wave torn by out-of-order block
+/// flushing:
+///
+/// - **Whole head mark (`M_next` intact, `U` zero):** `M_next` bounds the wave
+///   to `(m_at + 1)..uu`, nothing non-zero lies at or past `uu` or in any later
+///   segment, an earlier frame inside the wave is zero or torn, and a later
+///   frame inside the wave landed whole.
+/// - **Missing or torn head mark (`M_next` all-zero or torn at `(us, uu)`):**
+///   starting strictly at `uu + 1`, between `2` and `layout.copies()` whole
+///   frames lie directly adjacent (`next.at == prev.at + prev.units`, which no
+///   sequence of single-frame writes produces because each single-frame write
+///   inserts a mark unit) and hash-chain cleanly from the preceding tail, with
+///   no mark or disconnected whole frame after them and nothing non-zero in any
+///   later segment.
+///
+/// Never drops any batch at or below `anchor.commit`, and leaves single-frame
+/// logs and multi-fault gap states untouched (`recovering = true`).
+fn relax_incomplete_grouped_wave(
+    layout: Layout,
+    segment_units: u32,
+    scans: &[Scanned],
+    anchor: &Anchor,
+    classed: Classed,
+) -> Classed {
+    if scans.is_empty() {
+        return classed;
+    }
+    let unit = layout.unit() as u64;
+    let size = u64::from(segment_units) * unit;
+    let first_live = match scans.iter().position(|s| s.units > 0 && !s.is_zero()) {
+        Some(i) => i,
+        None => return classed,
+    };
+    let last_mark = scans.iter().enumerate().rev().find_map(|(si, scan)| {
+        scan.items.iter().rev().find_map(|it| match &it.kind {
+            ItemKind::Mark(m) => Some((si, it.at, *m)),
+            _ => None,
+        })
+    });
+    let (ms, m_at, mark) = match last_mark {
+        Some((si, at, m)) => (si, at, Some(m)),
+        None => (first_live, 0, None),
+    };
+    if mark.is_some_and(|m| m.open) {
+        return classed;
+    }
+    let closes = mark.is_some_and(|m| m.end >= size);
+    let (us, uu) = match mark {
+        Some(_) if closes => (ms + 1, 1),
+        Some(m) => {
+            if !m.end.is_multiple_of(unit) {
+                return classed;
+            }
+            (ms, (m.end / unit) as u32)
+        }
+        None => (ms, 1),
+    };
+
+    // Case A: whole head mark `M_next` with `U` zero and a torn earlier frame
+    // followed by a whole later frame strictly inside `(m_at + 1)..uu`.
+    if mark.is_some()
+        && !closes
+        && uu > m_at.saturating_add(1)
+        && uu <= scans[ms].units
+        && scan_zero_at(&scans[ms], uu)
+        && !scan_has_nonzero_from(&scans[ms], uu)
+        && scans[ms + 1..].iter().all(Scanned::is_zero)
+        && let Some(base_scans) = zero_tail_clone(scans, ms, m_at + 1)
+        && let Ok(base_cls) = class_log_with(layout, segment_units, &base_scans, anchor)
+        && base_cls.shown
+        && !base_cls.open
+    {
+        let mut cur_pos = base_cls.last.unwrap_or(anchor.base);
+        let mut cur_hash = base_cls.hash.or(anchor.base_hash);
+        let mut cut_at = m_at + 1;
+        for it in &scans[ms].items {
+            if it.at < cut_at {
+                continue;
+            }
+            if it.at >= uu {
+                break;
+            }
+            match &it.kind {
+                ItemKind::Frame {
+                    header,
+                    marked,
+                    whole: true,
+                } if it.at == cut_at
+                    && it.at.saturating_add(it.units) <= uu
+                    && cur_pos.checked_add(1) == Some(header.first.0)
+                    && cur_hash.is_none_or(|h| h == header.parent) =>
+                {
+                    cut_at = it.at.saturating_add(it.units);
+                    cur_pos = header.last().0;
+                    cur_hash = Some(batch_header_hash(header, *marked));
+                }
+                _ => break,
+            }
+        }
+        let has_mark_past = scans[ms]
+            .items
+            .iter()
+            .any(|it| it.at >= cut_at && matches!(it.kind, ItemKind::Mark(_)));
+        let has_whole_inside = scans[ms].items.iter().any(|it| {
+            it.at >= cut_at
+                && it.at.saturating_add(it.units) <= uu
+                && matches!(it.kind, ItemKind::Frame { whole: true, .. })
+        });
+        if cut_at < uu
+            && !has_mark_past
+            && has_whole_inside
+            && anchor.commit.is_none_or(|(c, _)| c <= cur_pos)
+            && let Some(clean) = zero_tail_clone(scans, ms, cut_at)
+            && let Ok(mut reclassed) = class_log_with(layout, segment_units, &clean, anchor)
+            && reclassed.shown
+            && !reclassed.open
+            && anchor
+                .commit
+                .is_none_or(|(c, _)| reclassed.last.unwrap_or(anchor.base) >= c)
+        {
+            ensure_fill_before_marks(&mut reclassed.steps, ms, cut_at);
+            return reclassed;
+        }
+    }
+
+    // Case B: `M_next` at `(us, uu)` is all-zero or torn (not a whole mark or
+    // whole frame), followed directly at `uu + 1` by 2..=copies strictly
+    // adjacent, hash-chained whole frames with nothing whole past them.
+    if us >= scans.len()
+        || scans[us].units <= uu.saturating_add(1)
+        || !scans[us + 1..].iter().all(Scanned::is_zero)
+    {
+        return classed;
+    }
+    let m_slot_missing_or_torn = scan_zero_at(&scans[us], uu)
+        || scans[us].items.iter().any(|it| {
+            it.at == uu
+                && it.units == 1
+                && matches!(
+                    it.kind,
+                    ItemKind::Other | ItemKind::Frame { whole: false, .. }
+                )
+        });
+    if !m_slot_missing_or_torn {
+        return classed;
+    }
+    let Some(clean) = zero_tail_clone(scans, us, uu) else {
+        return classed;
+    };
+    let Ok(mut reclassed) = class_log_with(layout, segment_units, &clean, anchor) else {
+        return classed;
+    };
+    if !reclassed.shown || reclassed.open {
+        return classed;
+    }
+    let mut cur_pos = reclassed.last.unwrap_or(anchor.base);
+    let mut cur_hash = reclassed.hash.or(anchor.base_hash);
+    if anchor.commit.is_some_and(|(c, _)| c > cur_pos) {
+        return classed;
+    }
+    let mut expect_at = uu.saturating_add(1);
+    let mut count = 0usize;
+    let mut chain_ended = false;
+    for it in &scans[us].items {
+        if it.at.saturating_add(it.units) <= uu.saturating_add(1) {
+            continue;
+        }
+        if !chain_ended
+            && it.at == expect_at
+            && let ItemKind::Frame {
+                header,
+                marked,
+                whole: true,
+            } = &it.kind
+            && cur_pos.checked_add(1) == Some(header.first.0)
+            && cur_hash.is_none_or(|h| h == header.parent)
+        {
+            count += 1;
+            expect_at = it.at.saturating_add(it.units);
+            cur_pos = header.last().0;
+            cur_hash = Some(batch_header_hash(header, *marked));
+            continue;
+        }
+        chain_ended = true;
+        if matches!(
+            it.kind,
+            ItemKind::Mark(_) | ItemKind::Frame { whole: true, .. }
+        ) {
+            return classed;
+        }
+    }
+    if (2..=layout.copies()).contains(&count) {
+        ensure_fill_before_marks(&mut reclassed.steps, us, uu);
+        return reclassed;
+    }
+    classed
 }
 
 /// Returns whether every byte in `0..len` of `file` reads as zero.
@@ -1870,6 +2142,9 @@ impl SegmentStore {
                 .then_some((state.commit_lsn.0, state.commit_chain_hash)),
         };
         let mut classed = class_log_with(layout, n, &scans, &anchor).map_err(unsound)?;
+        if !classed.shown && !park_has_files {
+            classed = relax_incomplete_grouped_wave(layout, n, &scans, &anchor, classed);
+        }
         // If `base` advanced past a headed parked batch that hid an open
         // headerless segment tail, do not keep the relabelled phantom batch at
         // `base + 1`: restore the raw start and close it so `release(base)`
@@ -2371,6 +2646,17 @@ impl SegmentStore {
     /// Whether the store has stopped after a failure.
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// A description of the storage error that stopped the store, if recorded.
+    pub fn failure_message(&self) -> Option<String> {
+        self.disk.failure.as_ref().map(ToString::to_string)
+    }
+
+    /// Waits for the asynchronous write or background segment preparation
+    /// currently in flight to make progress.
+    pub fn wait_append(&mut self) {
+        self.disk.wait();
     }
 
     /// What the store has done.
