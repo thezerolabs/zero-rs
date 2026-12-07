@@ -14,17 +14,17 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::rdma::control::{
-    AcceptFrame, ControlFrame, Decoded, LaneEndpoint, NoReason, OfferFrame, ProbePayload, Sealing,
-    message_lane, message_partition,
+    AcceptFrame, ControlError, ControlFrame, Decoded, LaneEndpoint, MAX_PING_PAYLOAD, NoReason,
+    OfferFrame, ProbePayload, Sealing, message_lane, message_partition,
 };
 use zero_rs_runtime::rdma::select::{
-    BACKOFF_MAX, CREDIT_STALL_TIMEOUT, Cause, GuardMeasurement, HANDOVER_BOUND, PeerState,
-    REPEAT_INTERVAL, RdmaMode, SETUP_TIMEOUT,
+    BACKOFF_MAX, CREDIT_STALL_TIMEOUT, Cause, GUARD_SAMPLES, GuardMeasurement, HANDOVER_BOUND,
+    PeerState, REPEAT_INTERVAL, RdmaMode, SETUP_TIMEOUT,
 };
 use zero_rs_runtime::rdma::session::{
     AskWord, ClassLimits, DEFAULT_MAX_MESSAGE, Direction, Entropy, HandoverState, InboundWrap,
-    KeyParams, Node, NodeConfig, PeerGates, PeerSender, PeerShared, RdmaKeys, TcpWriteBatch,
-    Transport, WireItem, encode_tcp_message, parse_tcp_wire,
+    KeyParams, Node, NodeConfig, PeerGates, PeerSender, PeerShared, RdmaKeys, SessionHandle,
+    SessionSpec, TcpWriteBatch, Transport, WireItem, encode_tcp_message, parse_tcp_wire,
 };
 use zero_rs_runtime::rdma::wait::Wake;
 use zero_rs_runtime::{Inbound, KeyPlacement};
@@ -32,12 +32,16 @@ use zr_base::Rng;
 use zr_io::rdma::buffers::Shape;
 use zr_io::rdma::frame::{AAD_LEN, Header, Lane, RecordingSeal, Refused, Seal, TAG_LEN, Writer};
 use zr_io::rdma::stand_in::{Fabric, ReceiveSpec, StandIn};
-use zr_io::rdma::verbs::LinkLayer;
+use zr_io::rdma::verbs::{LinkLayer, Verbs};
 
 const CLUSTER: u64 = 0x1122_3344_5566_7788;
 const TAG_PROTO: u8 = 1;
 const TAG_CTRL: u8 = 9;
 const TAG_BULK: u8 = 10;
+/// Payload extra length so `4 + 23 + extra == 32_736` (exact one unsealed fragment).
+const FULL_UNSEALED_EXTRA: usize = 32_736 - 27;
+/// Payload extra length so `4 + 23 + extra == 32_720` (exact one sealed fragment).
+const FULL_SEALED_EXTRA: usize = 32_720 - 27;
 
 const SMALL_SHAPES: [Shape; 3] = [
     Shape {
@@ -376,8 +380,8 @@ impl PairHarness {
         let mut node0 = Node::open(fabric.stand_in(), cfg0, in0.clone(), 4).unwrap();
         let mut node1 = Node::open(fabric.stand_in(), cfg1, in1.clone(), 4).unwrap();
 
-        let (shared0, mut sender0) = node0.add_peer(1, 1, Wake::new()).unwrap();
-        let (shared1, mut sender1) = node1.add_peer(0, 1, Wake::new()).unwrap();
+        let (shared0, mut sender0) = node0.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+        let (shared1, mut sender1) = node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
         let now = Instant::now();
 
         node0.set_tcp_out(1, true, 1, now);
@@ -548,12 +552,11 @@ fn the_sender_never_has_more_out_than_its_credits() {
     // Settle initial probe/credit-only completions first.
     h.pump_many(6);
 
-    // Enqueue 80 large-ish (28 KiB) messages per lane so every message fills a fragment
-    // while node 1 withholds polling and credit return.
+    // Enqueue 80 exact-fragment messages per lane while node 1 withholds polling.
     let count = 80u64;
     for lane in Lane::ALL {
         for seq in 0..count {
-            assert!(h.send_from_0(lane, 0, seq, 28_000));
+            assert!(h.send_from_0(lane, 0, seq, FULL_UNSEALED_EXTRA));
         }
     }
 
@@ -711,7 +714,7 @@ fn a_credit_stall_ends_the_session_after_two_seconds() {
 }
 
 // ============================================================================
-// Switching, fallback, single-poster rule, dead/restarted peers, step 6
+// Switching, fallback, single-poster rule, dead/restarted peers, TCP gate close
 // ============================================================================
 
 #[test]
@@ -915,8 +918,8 @@ fn messages_cross_a_switch_once_and_in_order() {
     let in1 = RecordingInbound::new();
     let mut node0 = Node::open(fabric.stand_in(), cfg0, in0.clone(), 4).unwrap();
     let mut node1 = Node::open(fabric.stand_in(), cfg1, in1.clone(), 4).unwrap();
-    let (shared0, mut sender0) = node0.add_peer(1, 1, Wake::new()).unwrap();
-    let (shared1, mut sender1) = node1.add_peer(0, 1, Wake::new()).unwrap();
+    let (shared0, mut sender0) = node0.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+    let (shared1, mut sender1) = node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
     let now = Instant::now();
     node0.set_tcp_out(1, true, 1, now);
     node0.set_tcp_in(1, true, 1, now);
@@ -1114,8 +1117,8 @@ fn one_thread_posts_on_each_pair() {
     let in1 = RecordingInbound::new();
     let mut node0 = Node::open(fabric.stand_in(), cfg0, in0.clone(), 4).unwrap();
     let mut node1 = Node::open(fabric.stand_in(), cfg1, in1.clone(), 4).unwrap();
-    let (shared0, mut sender0) = node0.add_peer(1, 1, Wake::new()).unwrap();
-    let (shared1, mut sender1) = node1.add_peer(0, 1, Wake::new()).unwrap();
+    let (shared0, mut sender0) = node0.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+    let (shared1, mut sender1) = node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
     let now = Instant::now();
     node0.set_tcp_out(1, true, 1, now);
     node0.set_tcp_in(1, true, 1, now);
@@ -1345,7 +1348,8 @@ fn a_restarted_peer_gets_nothing_resent() {
     cfg_fresh.entropy = Entropy::seeded(9999);
     let fresh_in = RecordingInbound::new();
     let mut fresh_node1 = Node::open(h.fabric.stand_in(), cfg_fresh, fresh_in.clone(), 4).unwrap();
-    let (_fresh_shared1, mut fresh_sender1) = fresh_node1.add_peer(0, 1, Wake::new()).unwrap();
+    let (_fresh_shared1, mut fresh_sender1) =
+        fresh_node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
     fresh_node1.set_tcp_out(0, true, 1, h.now);
     fresh_node1.set_tcp_in(0, true, 1, h.now);
     fresh_sender1.set_tcp_connection(true, 1);
@@ -1609,7 +1613,7 @@ fn membership_change_ends_the_session() {
         h.node0
             .stats(h.now)
             .counters
-            .cause_count(Cause::MembershipChanged)
+            .cause_count(Cause::MembershipRemoved)
             >= 1
     );
     h.stop_and_assert_clean();
@@ -1632,9 +1636,9 @@ fn a_protocol_frame_is_not_held_behind_bulk() {
         h.fabric.set_priority_qp(owner1.cq(), Some(proto_qp_on_1));
     }
 
-    // Flood 32 full bulk fragments (1 MiB) before sending 1 protocol message.
+    // Flood 32 exact full bulk fragments (1 MiB) before sending 1 protocol message.
     for seq in 0..32u64 {
-        assert!(h.send_from_0(Lane::Bulk, 0, seq, 30_000));
+        assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), 32);
@@ -1729,7 +1733,7 @@ fn a_protocol_frame_is_not_held_behind_bulk() {
 }
 
 // ============================================================================
-// Receive lock, exact Down counts, repeat Down, and step 6 race
+// Receive lock, exact Down counts, repeat Down, and TCP gate-close race
 // ============================================================================
 
 #[test]
@@ -1751,20 +1755,19 @@ fn a_down_counts_exactly_what_was_delivered() {
     let mut node1 = Node::open(fabric.stand_in(), cfg1, in1.clone(), 4).unwrap();
     let mut node2 = Node::open(fabric.stand_in(), cfg2, in2.clone(), 4).unwrap();
 
-    let (sh01, mut s01) = node0.add_peer(1, 1, Wake::new()).unwrap();
-    let (sh02, mut s02) = node0.add_peer(2, 1, Wake::new()).unwrap();
-    let (sh10, mut s10) = node1.add_peer(0, 1, Wake::new()).unwrap();
-    let (sh20, mut s20) = node2.add_peer(0, 1, Wake::new()).unwrap();
+    let (sh01, mut s01) = node0.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+    let (sh02, mut s02) = node0.add_peer(2, 1, Arc::new(Wake::new())).unwrap();
+    let (sh10, mut s10) = node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
+    let (sh20, mut s20) = node2.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
     let now = Instant::now();
-    for (n, p) in [
-        (&mut node0, 1),
-        (&mut node0, 2),
-        (&mut node1, 0),
-        (&mut node2, 0),
-    ] {
-        n.set_tcp_out(p, true, 1, now);
-        n.set_tcp_in(p, true, 1, now);
-    }
+    node0.set_tcp_out(1, true, 1, now);
+    node0.set_tcp_in(1, true, 1, now);
+    node0.set_tcp_out(2, true, 1, now);
+    node0.set_tcp_in(2, true, 1, now);
+    node1.set_tcp_out(0, true, 1, now);
+    node1.set_tcp_in(0, true, 1, now);
+    node2.set_tcp_out(0, true, 1, now);
+    node2.set_tcp_in(0, true, 1, now);
     s01.set_tcp_connection(true, 1);
     s02.set_tcp_connection(true, 1);
     s10.set_tcp_connection(true, 1);
@@ -1808,16 +1811,18 @@ fn a_down_counts_exactly_what_was_delivered() {
     assert!(handle1.is_gate_open(Lane::Protocol));
     assert!(handle2.is_gate_open(Lane::Protocol));
 
-    // Queue 4 separate full fragments from peer 1 and 4 from peer 2 (8 total <= POLL_BATCH=16).
+    // Queue 4 separate exact full fragments from peer 1 and 4 from peer 2 (8 total <= POLL_BATCH=16).
     for seq in 0..4u64 {
-        assert!(
-            sh10.queues()
-                .try_send(1, make_msg(Lane::Protocol, 0, 1, seq, 28_000), now)
-        );
-        assert!(
-            sh20.queues()
-                .try_send(1, make_msg(Lane::Protocol, 0, 2, seq, 28_000), now)
-        );
+        assert!(sh10.queues().try_send(
+            1,
+            make_msg(Lane::Protocol, 0, 1, seq, FULL_UNSEALED_EXTRA),
+            now
+        ));
+        assert!(sh20.queues().try_send(
+            1,
+            make_msg(Lane::Protocol, 0, 2, seq, FULL_UNSEALED_EXTRA),
+            now
+        ));
     }
     s10.step(now, &mut b);
     s20.step(now, &mut b);
@@ -2094,7 +2099,10 @@ fn an_offer_from_a_host_not_at_the_record_gets_no_session() {
     assert!(h.node1.active_session(0).is_none());
     let stats1 = h.node1.stats(h.now);
     assert_eq!(stats1.counters.probe_missing_nonce, 1);
-    assert_eq!(stats1.counters.cause_count(Cause::ProbeMismatch), 1);
+    assert_eq!(
+        stats1.counters.cause_count(Cause::ProbeMissingAcceptNonce),
+        1
+    );
     assert_ne!(stats1.peers[0].state, PeerState::Rdma);
     h.stop_and_assert_clean();
 }
@@ -2165,7 +2173,7 @@ fn a_probe_without_the_accept_nonce_ends_the_attempt() {
         h.node1
             .stats(h.now)
             .counters
-            .cause_count(Cause::ProbeMismatch)
+            .cause_count(Cause::ProbeMissingAcceptNonce)
             >= 1
     );
     h.stop_and_assert_clean();
@@ -2197,12 +2205,12 @@ fn sealed_if_either_side_requires_it() {
         });
         h.bring_up();
         assert_eq!(
-            h.node0.active_session(1).unwrap().sealed,
+            h.node0.active_session(1).unwrap().is_sealed(),
             expect_sealed,
             "case ({s0:?}, {s1:?}) on node 0"
         );
         assert_eq!(
-            h.node1.active_session(0).unwrap().sealed,
+            h.node1.active_session(0).unwrap().is_sealed(),
             expect_sealed,
             "case ({s0:?}, {s1:?}) on node 1"
         );
@@ -2302,9 +2310,9 @@ fn no_key_and_nonce_pair_repeats() {
         Transport::Rdma(reused_sid)
     );
 
-    // Send 150 full-fragment messages (crosses epochs 0, 1, 2).
+    // Send 150 exact sealed full-fragment messages (crosses epochs 0, 1, 2).
     for seq in 0..150u64 {
-        assert!(h.send_from_0(Lane::Protocol, 0, seq, 28_000));
+        assert!(h.send_from_0(Lane::Protocol, 0, seq, FULL_SEALED_EXTRA));
         if seq.is_multiple_of(8) {
             h.pump_many(4);
         }
@@ -2542,12 +2550,12 @@ fn stale_versions_are_dropped_on_rdma_as_on_tcp() {
 #[test]
 fn a_fallback_with_b_packed_fragments_in_flight_on_each_lane_drops_nothing() {
     let limits = ClassLimits {
-        protocol_max_messages: 32,
-        control_max_messages: 24,
-        control_max_bytes: 2 * 1024 * 1024,
+        protocol_messages: 32,
+        control_messages: 24,
+        control_bytes: 2 * 1024 * 1024,
         control_floor_bytes: 64 * 1024,
-        bulk_max_messages: 32,
-        bulk_max_bytes: 2 * 1024 * 1024,
+        bulk_messages: 32,
+        bulk_bytes: 2 * 1024 * 1024,
         bulk_floor_bytes: 256 * 1024,
         floor_wait: Duration::from_millis(50),
     };
@@ -2619,13 +2627,13 @@ fn the_resend_block_goes_ahead_in_its_own_class() {
     let sid = h.bring_up();
     h.pump_many(6);
 
-    // Post 4 bulk messages (0..4, ~16 KiB each) on RDMA, plus keep bulk message 4 in pending/held.
+    // Post 4 exact-fragment bulk messages (0..4) on RDMA, plus keep bulk message 4 in pending/held.
     for seq in 0..4u64 {
-        assert!(h.send_from_0(Lane::Bulk, 0, seq, 28_000));
+        assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), 4);
-    assert!(h.send_from_0(Lane::Bulk, 0, 4, 28_000));
+    assert!(h.send_from_0(Lane::Bulk, 0, 4, FULL_UNSEALED_EXTRA));
     h.step_sender0();
 
     // Fall back and deliver Down claiming 0 bulk delivered -> 0..4 in resend_block, 4 in held.
@@ -2647,9 +2655,9 @@ fn the_resend_block_goes_ahead_in_its_own_class() {
     assert!(h.send_from_0(Lane::Protocol, 0, 0, 64));
     assert!(h.send_from_0(Lane::Protocol, 0, 1, 64));
 
-    // Limit each TCP turn to 40 KiB so bulk's resend block + held takes multiple turns.
-    h.sender0.set_per_turn_cap(Some(40 * 1024));
-    h.sender0.set_gather_limit(40 * 1024);
+    // Limit each TCP turn to 20 KiB so bulk's resend block + held writes 1 message per turn.
+    h.sender0.set_per_turn_cap(Some(20 * 1024));
+    h.sender0.set_gather_limit(20 * 1024);
 
     let turn1 = h.step_sender0();
     let t1_proto: Vec<u64> = turn1
@@ -2768,6 +2776,52 @@ fn a_switch_after_the_close_is_dropped() {
     }
     assert_eq!(h.node0.stats(h.now).counters.dropped_switches, 3);
     h.stop_and_assert_clean();
+
+    // Case B: separate delayed wake — close happens before sender wakes with NO Down/RESEND yet,
+    // and Down arrives only in a later wake.
+    let mut h2 = PairHarness::new(1800);
+    let sid2 = h2.node0.try_offer(1, h2.now).unwrap();
+    for _ in 0..32 {
+        if h2
+            .node0
+            .active_session(1)
+            .is_some_and(|s| s.state.load() == HandoverState::Up)
+        {
+            break;
+        }
+        h2.step_sender0();
+        h2.step_sender1();
+        while h2.deliver_one_0_to_1().is_some() {}
+        while h2.deliver_one_1_to_0().is_some() {}
+        h2.node0.poll_batch(h2.now);
+        h2.node1.poll_batch(h2.now);
+    }
+    let _ = h2.node0.close_active(1, Cause::PeerDown, h2.now);
+    assert_eq!(h2.shared0.ask().peek() & AskWord::RESEND, 0);
+    let first_wake = h2.step_sender0();
+    assert!(
+        first_wake
+            .iter()
+            .all(|w| !matches!(w, WireItem::Control(ControlFrame::Switch { .. }))),
+        "delayed wake without Down must still drop stale Switch"
+    );
+    assert_eq!(h2.node0.stats(h2.now).counters.dropped_switches, 3);
+    // Later wake delivers Down and finishes the closing session cleanly.
+    h2.node0.on_control_frame(
+        1,
+        ControlFrame::Down {
+            session_id: sid2,
+            unknown: false,
+            delivered: [0; 3],
+        },
+        h2.now,
+    );
+    let _ = h2.step_sender0();
+    for lane in Lane::ALL {
+        assert_eq!(h2.sender0.transport(lane), Transport::Tcp);
+        assert_eq!(h2.sender0.switches_written(lane), 0);
+    }
+    h2.stop_and_assert_clean();
 }
 
 #[test]
@@ -2898,9 +2952,9 @@ fn a_switch_waits_for_the_old_sessions_hand_over() {
     let s1 = h.bring_up();
     h.pump_many(6);
 
-    // Put 4 large bulk fragments in flight on s1.
-    for seq in 0..4u64 {
-        assert!(h.send_from_0(Lane::Bulk, 0, seq, 28_000));
+    // Put 5 full bulk fragments in flight / pending on s1 so draining spans multiple turns.
+    for seq in 0..5u64 {
+        assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
     h.step_sender0();
     let _ = h.node0.close_active(1, Cause::PeerDown, h.now);
@@ -2912,8 +2966,11 @@ fn a_switch_waits_for_the_old_sessions_hand_over() {
     h.step_sender1();
     h.tcp_0_to_1.clear();
     h.tcp_1_to_0.clear();
-    h.node0.poll_batch(h.now);
-    h.node1.poll_batch(h.now);
+    for _ in 0..16 {
+        if h.node0.poll_batch(h.now) == 0 && h.node1.poll_batch(h.now) == 0 {
+            break;
+        }
+    }
     h.node0.drain_pairs(h.now);
     h.node1.drain_pairs(h.now);
 
@@ -2927,9 +2984,9 @@ fn a_switch_waits_for_the_old_sessions_hand_over() {
         h.now,
     );
 
-    // Cap TCP writes so s1's bulk resend block needs multiple turns.
-    h.sender0.set_per_turn_cap(Some(32 * 1024));
-    h.sender0.set_gather_limit(32 * 1024);
+    // Cap TCP writes at 20 KiB so each turn writes exactly 1 full 32 KiB bulk message.
+    h.sender0.set_per_turn_cap(Some(20 * 1024));
+    h.sender0.set_gather_limit(20 * 1024);
     let _ = h.step_sender0();
     assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Holding(s1));
 
@@ -3025,7 +3082,7 @@ fn a_message_posted_in_part_is_resent_once() {
     assert!(init_out < b - 2);
     let fill = (b - 2) - init_out;
     for seq in 0..fill {
-        assert!(h.send_from_0(Lane::Bulk, 0, seq, 30_000));
+        assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
     }
     h.step_sender0();
     assert_eq!(h.sender0.outstanding(Lane::Bulk), b - 2);
@@ -3108,10 +3165,10 @@ fn a_panic_in_poller_ends_all_sessions_and_is_counted() {
     let mut node0 = Node::open(fabric.stand_in(), cfg0, RecordingInbound::new(), 4).unwrap();
     let mut node1 = Node::open(fabric.stand_in(), cfg1, RecordingInbound::new(), 4).unwrap();
     let mut node2 = Node::open(fabric.stand_in(), cfg2, RecordingInbound::new(), 4).unwrap();
-    let (_sh01, mut s01) = node0.add_peer(1, 1, Wake::new()).unwrap();
-    let (_sh02, mut s02) = node0.add_peer(2, 1, Wake::new()).unwrap();
-    let (_sh10, s10) = node1.add_peer(0, 1, Wake::new()).unwrap();
-    let (_sh20, s20) = node2.add_peer(0, 1, Wake::new()).unwrap();
+    let (_sh01, mut s01) = node0.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+    let (_sh02, mut s02) = node0.add_peer(2, 1, Arc::new(Wake::new())).unwrap();
+    let (_sh10, s10) = node1.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
+    let (_sh20, s20) = node2.add_peer(0, 1, Arc::new(Wake::new())).unwrap();
     let now = Instant::now();
     node0.set_tcp_out(1, true, 1, now);
     node0.set_tcp_in(1, true, 1, now);
@@ -3183,12 +3240,30 @@ fn a_new_offer_ends_the_old_session_first() {
     )));
     assert!(h.node1.stats(h.now).counters.new_offers >= 1);
 
-    // Drain all of s1's flushed receives and markers before ticking so deferred s2 answers.
+    // Drain all of s1's flushed receives and markers first. While s1 is still
+    // in Closed (not yet Done), s2 MUST remain deferred.
     for _ in 0..24 {
         if h.node1.poll_batch(h.now) == 0 {
             break;
         }
     }
+    h.node1.tick(h.now);
+    assert!(
+        h.node1.active_session(0).is_none(),
+        "deferred offer waits until closing session reaches Done"
+    );
+
+    // Complete s1's hand-over via peer Down -> sender marks Done -> tick activates s2.
+    h.node1.on_control_frame(
+        0,
+        ControlFrame::Down {
+            session_id: s1,
+            unknown: false,
+            delivered: [0; 3],
+        },
+        h.now,
+    );
+    h.step_sender1();
     h.node1.tick(h.now);
     let active_after = h.node1.active_session(0).map(|s| s.session_id);
     assert_eq!(active_after, Some(s2));
@@ -3234,12 +3309,12 @@ fn resend_includes_messages_numbered_at_or_above_delivered() {
 #[test]
 fn a_held_list_is_bounded_by_class_limit_and_never_grows() {
     let limits = ClassLimits {
-        protocol_max_messages: 16,
-        control_max_messages: 16,
-        control_max_bytes: 512 * 1024,
+        protocol_messages: 16,
+        control_messages: 16,
+        control_bytes: 512 * 1024,
         control_floor_bytes: 64 * 1024,
-        bulk_max_messages: 16,
-        bulk_max_bytes: 512 * 1024,
+        bulk_messages: 16,
+        bulk_bytes: 512 * 1024,
         bulk_floor_bytes: 64 * 1024,
         floor_wait: Duration::from_millis(50),
     };
@@ -3264,7 +3339,7 @@ fn a_held_list_is_bounded_by_class_limit_and_never_grows() {
         let _ = h.node0.close_active(1, Cause::PeerDown, h.now);
         h.step_sender0();
         assert!(
-            h.sender0.held_len(Lane::Protocol) <= limits.protocol_max_messages,
+            h.sender0.held_len(Lane::Protocol) <= limits.protocol_messages,
             "held list exceeded class bound: {}",
             h.sender0.held_len(Lane::Protocol)
         );
@@ -3401,7 +3476,7 @@ fn guard_stay_sends_no_slower_than_tcp_and_go_promotes_both() {
 fn tcp_wire_encoding_round_trips_messages_and_controls() {
     let mut raw = Vec::new();
     let msg = make_msg(Lane::Control, 3, 0, 42, 17);
-    encode_tcp_message(&mut raw, &msg);
+    assert!(encode_tcp_message(&mut raw, &msg));
     let ping = ControlFrame::Ping {
         session_id: 9,
         seq: 1,
@@ -3420,4 +3495,700 @@ fn tcp_wire_encoding_round_trips_messages_and_controls() {
             WireItem::KeepAlive,
         ]
     );
+}
+
+// ============================================================================
+// Targeted regression tests for multi-session holding, probe binding, flushes,
+// setup rollback, repeated session generations, sealing upgrades, and framing
+// ============================================================================
+
+#[test]
+fn second_session_fallback_while_first_holds_bulk_drops_nothing() {
+    let mut h = PairHarness::with_configs(201, |c0, c1| {
+        c0.shapes = SMALL_SHAPES;
+        c1.shapes = SMALL_SHAPES;
+    });
+    let s1 = h.bring_up();
+    h.pump_many(6);
+
+    // Put 5 full bulk fragments in flight / pending on s1; keep Protocol idle so Protocol
+    // returns immediately to Tcp when Down(s1) arrives while Bulk stays Holding(s1).
+    for seq in 0..5u64 {
+        assert!(h.send_from_0(Lane::Bulk, 0, seq, FULL_UNSEALED_EXTRA));
+    }
+    h.step_sender0();
+    let _ = h.node0.close_active(1, Cause::PeerDown, h.now);
+    let _ = h.node1.close_active(0, Cause::PeerDown, h.now);
+    h.step_sender0();
+    h.step_sender1();
+    h.tcp_0_to_1.clear();
+    h.tcp_1_to_0.clear();
+    for _ in 0..24 {
+        if h.node0.poll_batch(h.now) == 0 && h.node1.poll_batch(h.now) == 0 {
+            break;
+        }
+    }
+    h.node0.drain_pairs(h.now);
+    h.node1.drain_pairs(h.now);
+
+    // Prepare s1's resend block: Bulk has 4 messages to drain across turns, Protocol is empty -> Tcp.
+    h.node0.on_control_frame(
+        1,
+        ControlFrame::Down {
+            session_id: s1,
+            unknown: false,
+            delivered: [0, 0, 0],
+        },
+        h.now,
+    );
+    h.sender0.set_per_turn_cap(Some(20 * 1024));
+    h.sender0.set_gather_limit(20 * 1024);
+    let first_drain = h.step_sender0();
+    assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Holding(s1));
+    assert_eq!(h.sender0.transport(Lane::Protocol), Transport::Tcp);
+
+    // Install a live new pair on slot 0 (Protocol) and switch Protocol to s2 while
+    // Bulk is STILL Holding(s1).
+    let s2_id = s1.wrapping_add(55);
+    let p_proto = {
+        let mut owner = h.node0.owner().lock().unwrap();
+        let p = owner.create_pair(0).unwrap();
+        let qp = owner.open_qp(0).unwrap();
+        owner
+            .verbs()
+            .modify(qp, &zr_io::rdma::verbs::Change::Init { port: 1 })
+            .unwrap();
+        owner.post_receives(0).unwrap();
+        p
+    };
+    let s1_postings = h.node0.closing_session(1).unwrap().postings;
+    let s2 = Arc::new(SessionHandle::new(SessionSpec {
+        session_id: s2_id,
+        local: 0,
+        peer: 1,
+        cluster_id: CLUSTER,
+        v_out: 1,
+        v_in: 1,
+        sealed: false,
+        is_offerer: true,
+        nonce_a: [4u8; 16],
+        nonce_b: Some([5u8; 16]),
+        postings: [p_proto, s1_postings[1], s1_postings[2]],
+        shapes: SMALL_SHAPES,
+        key_gen_out: None,
+        key_gen_in: None,
+        started_at: h.now,
+    }));
+    // Connect Protocol to node 1's slot 0 pair so s2 can post real SENDs.
+    let n1_proto = {
+        let mut owner1 = h.node1.owner().lock().unwrap();
+        let p = owner1.create_pair(0).unwrap();
+        let qp = owner1.open_qp(0).unwrap();
+        owner1
+            .verbs()
+            .modify(qp, &zr_io::rdma::verbs::Change::Init { port: 1 })
+            .unwrap();
+        owner1
+            .verbs()
+            .modify(
+                qp,
+                &zr_io::rdma::verbs::Change::ReadyToReceive {
+                    port: 1,
+                    remote_qp: p_proto.qp_num,
+                    remote_psn: 0,
+                    mtu: 5,
+                    route: zr_io::rdma::verbs::Route::Lid(1),
+                    min_rnr_timer: 12,
+                },
+            )
+            .unwrap();
+        owner1
+            .verbs()
+            .modify(
+                qp,
+                &zr_io::rdma::verbs::Change::ReadyToSend {
+                    psn: 0,
+                    timeout: 10,
+                    retry_count: 7,
+                    rnr_retry: 0,
+                },
+            )
+            .unwrap();
+        owner1.post_receives(0).unwrap();
+        p
+    };
+    {
+        let owner0 = h.node0.owner().lock().unwrap();
+        let qp = owner0.open_qp(0).unwrap();
+        owner0
+            .verbs()
+            .modify(
+                qp,
+                &zr_io::rdma::verbs::Change::ReadyToReceive {
+                    port: 1,
+                    remote_qp: n1_proto.qp_num,
+                    remote_psn: 0,
+                    mtu: 5,
+                    route: zr_io::rdma::verbs::Route::Lid(2),
+                    min_rnr_timer: 12,
+                },
+            )
+            .unwrap();
+        owner0
+            .verbs()
+            .modify(
+                qp,
+                &zr_io::rdma::verbs::Change::ReadyToSend {
+                    psn: 0,
+                    timeout: 10,
+                    retry_count: 7,
+                    rnr_retry: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    assert!(s2.state.promote_up());
+    h.shared0.set_current(Some(Arc::clone(&s2)));
+    h.shared0.request_switch(Lane::Protocol, Arc::clone(&s2));
+    let mut bulk_seen: Vec<u64> = first_drain
+        .iter()
+        .filter_map(|w| match w {
+            WireItem::Message(b) if message_lane(b) == Lane::Bulk => Some(msg_seq(b)),
+            _ => None,
+        })
+        .collect();
+    let step_sw = h.step_sender0();
+    for w in &step_sw {
+        if let WireItem::Message(b) = w
+            && message_lane(b) == Lane::Bulk
+        {
+            bulk_seen.push(msg_seq(b));
+        }
+    }
+    assert_eq!(h.sender0.transport(Lane::Protocol), Transport::Rdma(s2_id));
+    assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Holding(s1));
+
+    // Post 2 protocol messages on s2 (0, 1) and keep 1 more pending if window fills,
+    // then close s2 while Bulk is STILL Holding(s1)!
+    assert!(h.send_from_0(Lane::Protocol, 0, 100, 128));
+    assert!(h.send_from_0(Lane::Protocol, 0, 101, 128));
+    let step_post = h.step_sender0();
+    for w in &step_post {
+        if let WireItem::Message(b) = w
+            && message_lane(b) == Lane::Bulk
+        {
+            bulk_seen.push(msg_seq(b));
+        }
+    }
+    assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Holding(s1));
+
+    let _ = s2.close(Cause::PeerDown, h.now);
+    {
+        let mut owner0 = h.node0.owner().lock().unwrap();
+        let _ = owner0.close(0);
+    }
+    h.shared0.ask().set(AskWord::FALL_BACK_ALL);
+    let step_fb = h.step_sender0();
+    for w in &step_fb {
+        if let WireItem::Message(b) = w
+            && message_lane(b) == Lane::Bulk
+        {
+            bulk_seen.push(msg_seq(b));
+        }
+    }
+    // Both lanes are now simultaneously in Holding for two distinct sessions without dropping or wedging!
+    assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Holding(s1));
+    assert_eq!(
+        h.sender0.transport(Lane::Protocol),
+        Transport::Holding(s2_id)
+    );
+    assert_eq!(s2.state.begin_resend([0, 0, 0]), Ok(()));
+    h.shared0.ask().set(AskWord::RESEND);
+
+    let mut proto_seen = Vec::new();
+    for _ in 0..16 {
+        let items = h.step_sender0();
+        for w in items {
+            if let WireItem::Message(b) = w {
+                match message_lane(&b) {
+                    Lane::Bulk => bulk_seen.push(msg_seq(&b)),
+                    Lane::Protocol => proto_seen.push(msg_seq(&b)),
+                    Lane::Control => {}
+                }
+            }
+        }
+        if h.sender0.transport(Lane::Bulk) == Transport::Tcp
+            && h.sender0.transport(Lane::Protocol) == Transport::Tcp
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        bulk_seen,
+        vec![0, 1, 2, 3, 4],
+        "s1 bulk resend preserved intact"
+    );
+    assert_eq!(
+        proto_seen,
+        vec![100, 101],
+        "s2 protocol resend preserved intact"
+    );
+    assert_eq!(h.sender0.transport(Lane::Bulk), Transport::Tcp);
+    assert_eq!(h.sender0.transport(Lane::Protocol), Transport::Tcp);
+    assert_eq!(
+        h.node0.closing_session(1).unwrap().state.load(),
+        HandoverState::Done
+    );
+    assert_eq!(s2.state.load(), HandoverState::Done);
+
+    // Cleanly close manually created node 1 slot 0 pair before teardown.
+    {
+        let mut owner1 = h.node1.owner().lock().unwrap();
+        let _ = owner1.close(0);
+        let _ = owner1.hand_over(0, n1_proto.generation, h.now);
+    }
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn premature_switch_and_unprobed_data_are_rejected() {
+    let mut h = PairHarness::new(202);
+    let sid = h.node0.try_offer(1, h.now).unwrap();
+    h.step_sender0();
+    while h.deliver_one_0_to_1().is_some() {}
+    let s1 = h.node1.active_session(0).expect("acceptor created attempt");
+    assert_eq!(s1.session_id, sid);
+
+    // 1. Send a premature Switch BEFORE any Probe carrying Accept's nonce_b has passed.
+    h.node1.on_control_frame(
+        0,
+        ControlFrame::Switch {
+            session_id: sid,
+            lane: Lane::Protocol,
+        },
+        h.now,
+    );
+    assert!(
+        !s1.is_gate_open(Lane::Protocol),
+        "premature Switch must NOT open the receive gate before probe validation"
+    );
+    assert!(
+        !h.node1.peer_gates().is_lane_open(0, Lane::Protocol),
+        "lock-free PeerGates mask must stay closed before probe validation"
+    );
+    let co_before = h.sender1.credit_only_posted(Lane::Protocol);
+    h.step_sender1();
+    assert_eq!(
+        h.sender1.credit_only_posted(Lane::Protocol),
+        co_before,
+        "premature Switch must NOT post a gate-open credit-only fragment"
+    );
+
+    // 2. Inject an unprobed Kind::Data fragment carrying a forged credit bump (99).
+    let mut writer = Writer::new(sid as u32, Lane::Protocol, false);
+    let payload_msg = make_msg(Lane::Protocol, 0, 0, 77, 32);
+    let mut cursor = zr_io::rdma::frame::Cursor::default();
+    let mut buf = [0u8; 256];
+    let written = writer
+        .write_data(&[payload_msg], &mut cursor, &mut buf, 99, None)
+        .unwrap();
+    let qp = s1.postings[Lane::Protocol.index()].qp_num;
+    assert!(h.fabric.inject_receive(
+        qp,
+        &buf[..written.len as usize],
+        ReceiveSpec {
+            byte_len: None,
+            immediate: Some(written.immediate),
+            status: 0,
+            override_wr_id: None,
+            override_qp_num: None,
+        },
+    ));
+    h.node1.poll_batch(h.now);
+
+    assert_eq!(h.in1.len(), 0, "unprobed data must never be delivered");
+    assert!(
+        h.node1.active_session(0).is_none(),
+        "unprobed data must close the session"
+    );
+    assert!(
+        h.node1
+            .stats(h.now)
+            .counters
+            .cause_count(Cause::ProbeMissingAcceptNonce)
+            >= 1
+    );
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn unexpected_flush_on_active_pair_closes_session() {
+    let mut h = PairHarness::new(203);
+    h.bring_up();
+    h.pump_many(6);
+
+    // Transition node 1's active Protocol QP into error via stand-in fault so its
+    // posted receives complete with IBV_WC_WR_FLUSH_ERR while session state is Up.
+    let active_qp = h.node1.active_session(0).unwrap().postings[Lane::Protocol.index()].qp_num;
+    h.fabric.fail_qp(active_qp);
+    h.node1.poll_batch(h.now);
+
+    assert!(
+        h.node1.active_session(0).is_none(),
+        "unexpected flush on an active QP must close the session"
+    );
+    assert!(
+        h.node1
+            .stats(h.now)
+            .counters
+            .cause_count(Cause::QueuePairError)
+            >= 1
+    );
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn setup_rollback_hands_over_pairs_so_drain_completes() {
+    let mut h = PairHarness::with_configs(204, |c0, c1| {
+        c0.shapes = SMALL_SHAPES;
+        c1.shapes = SMALL_SHAPES;
+    });
+
+    // Fail post_recv after posting 3 receives on lane 0 inside `create_and_init_pairs`.
+    h.fabric.with_faults(|f| f.recv_fails_at = Some(4));
+    assert!(h.node0.try_offer(1, h.now).is_none());
+    h.fabric.with_faults(|f| f.recv_fails_at = None);
+
+    // Because rollback called both `close` and `hand_over`, polling flushes + draining
+    // reclaims every slot immediately without waiting for any sender or stalling teardown.
+    for _ in 0..16 {
+        if h.node0.poll_batch(h.now) == 0 {
+            break;
+        }
+    }
+    h.node0.drain_pairs(h.now);
+    assert_eq!(h.fabric.posted_receive_count(), 0);
+
+    // A subsequent offer now succeeds on the exact same reclaimed slots!
+    let sid = h.bring_up();
+    assert_eq!(h.sender0.transport(Lane::Protocol), Transport::Rdma(sid));
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn repeated_session_id_with_new_generation_uses_fresh_writer_and_seal() {
+    let ledger = Arc::new(Mutex::new(SealLedger::default()));
+    let k0 = TestKeys::new(64, Arc::clone(&ledger));
+    let k1 = TestKeys::new(64, Arc::clone(&ledger));
+    let mut h = PairHarness::with_configs(205, |c0, c1| {
+        c0.shapes = SMALL_SHAPES;
+        c1.shapes = SMALL_SHAPES;
+        c0.sealing = Sealing::Required;
+        c1.sealing = Sealing::Required;
+        c0.keys = Some(k0);
+        c1.keys = Some(k1);
+        c0.epoch_len = 64;
+        c1.epoch_len = 64;
+    });
+
+    let fixed_id = 0x7777_8888_9999_AAAAu64;
+    assert_eq!(
+        h.node0.try_offer_with_id(1, Some(fixed_id), h.now),
+        Some(fixed_id)
+    );
+    h.pump_many(20);
+    let gen1 = h.node0.active_session(1).unwrap().postings[0].generation;
+    assert!(h.send_from_0(Lane::Protocol, 0, 0, 128));
+    h.pump_many(8);
+    let send_num_before = h.sender0.next_send_number(Lane::Protocol).unwrap();
+    assert!(send_num_before >= 3);
+
+    // Tear down first generation and drain.
+    let _ = h.node0.close_active(1, Cause::PeerDown, h.now);
+    h.pump_many(24);
+    h.now += BACKOFF_MAX + Duration::from_secs(1);
+    h.node0.drain_pairs(h.now);
+    h.node1.drain_pairs(h.now);
+
+    // Re-offer the EXACT SAME session_id under a strictly higher posting generation.
+    assert_eq!(
+        h.node0.try_offer_with_id(1, Some(fixed_id), h.now),
+        Some(fixed_id)
+    );
+    h.pump_many(20);
+    let gen2 = h.node0.active_session(1).unwrap().postings[0].generation;
+    assert!(gen2 > gen1, "posting generation strictly increased");
+    assert!(h.send_from_0(Lane::Protocol, 0, 1, 128));
+    h.pump_many(8);
+    assert_eq!(h.in1.lane_seqs(0, Lane::Protocol), vec![0, 1]);
+    assert_eq!(ledger.lock().unwrap().duplicates, 0);
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn accept_upgrading_able_to_sealed_never_resurrects_closed_session() {
+    let ledger = Arc::new(Mutex::new(SealLedger::default()));
+    let k0 = TestKeys::new(64, Arc::clone(&ledger));
+    let k1 = TestKeys::new(64, Arc::clone(&ledger));
+    let mut h = PairHarness::with_configs(206, |c0, c1| {
+        c0.sealing = Sealing::Able;
+        c1.sealing = Sealing::Required;
+        c0.keys = Some(k0);
+        c1.keys = Some(k1);
+    });
+
+    let _ = h.node0.try_offer(1, h.now).unwrap();
+    let offer_handle = h.node0.active_session(1).unwrap();
+    assert!(offer_handle.is_sealed(), "pending Able handle fails closed");
+
+    h.step_sender0();
+    while h.deliver_one_0_to_1().is_some() {}
+    let items_from_1 = h.step_sender1();
+    let accept = items_from_1
+        .into_iter()
+        .find_map(|w| match w {
+            WireItem::Control(ControlFrame::Accept(a)) => Some(a),
+            _ => None,
+        })
+        .expect("acceptor emitted sealed Accept");
+    assert!(accept.sealed);
+
+    // Close the offer handle directly (simulating concurrent TCP gate close / sender failure)
+    // BEFORE node 0 processes Accept: handle_accept must NOT allocate a fresh handle or resurrect it!
+    let _ = offer_handle.close(Cause::TcpClosed, h.now);
+    assert!(offer_handle.state.is_closed_or_later());
+
+    h.node0
+        .on_control_frame(1, ControlFrame::Accept(accept), h.now);
+    assert!(
+        Arc::ptr_eq(&h.node0.active_session(1).unwrap(), &offer_handle),
+        "single SessionHandle identity preserved"
+    );
+    assert!(
+        offer_handle.state.is_closed_or_later(),
+        "closed session must never be resurrected by Accept"
+    );
+    assert!(
+        offer_handle.nonce_b().is_none(),
+        "Accept ignored after session moved to Closed"
+    );
+
+    // Verify Required key rotation between Offer and Accept closes with KeysChanged.
+    let ledger2 = Arc::new(Mutex::new(SealLedger::default()));
+    let rk0 = TestKeys::new(64, Arc::clone(&ledger2));
+    let rk1 = TestKeys::new(64, Arc::clone(&ledger2));
+    let rk0_ctrl = Arc::clone(&rk0);
+    let mut h2 = PairHarness::with_configs(207, |c0, c1| {
+        c0.sealing = Sealing::Required;
+        c1.sealing = Sealing::Required;
+        c0.keys = Some(rk0);
+        c1.keys = Some(rk1);
+    });
+    let _ = h2.node0.try_offer(1, h2.now).unwrap();
+    h2.step_sender0();
+    while h2.deliver_one_0_to_1().is_some() {}
+    let items2 = h2.step_sender1();
+    let accept2 = items2
+        .into_iter()
+        .find_map(|w| match w {
+            WireItem::Control(ControlFrame::Accept(a)) => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    rk0_ctrl.bump_out();
+    h2.node0
+        .on_control_frame(1, ControlFrame::Accept(accept2), h2.now);
+    assert!(h2.node0.active_session(1).is_none());
+    assert!(
+        h2.node0
+            .stats(h2.now)
+            .counters
+            .cause_count(Cause::KeysChanged)
+            >= 1
+    );
+
+    h.stop_and_assert_clean();
+    h2.stop_and_assert_clean();
+}
+
+#[test]
+fn corrupt_kind_five_oversized_ping_and_guard_pongs_cap() {
+    // 1. Corrupt kind-5 CRC returns Err rather than being silently skipped.
+    let mut bad = ControlFrame::Switch {
+        session_id: 1,
+        lane: Lane::Protocol,
+    }
+    .to_wire();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    assert!(parse_tcp_wire(&bad, DEFAULT_MAX_MESSAGE, true).is_err());
+
+    // 2. Non-kind-5 node frame (kind = 9) is skipped cleanly.
+    let mut other_kind = Vec::new();
+    let frame_len: u32 = 8 | (1u32 << 31);
+    other_kind.extend_from_slice(&frame_len.to_le_bytes());
+    other_kind.extend_from_slice(&[9, 1, 0, 0, 0, 0, 0xAA, 0xBB]);
+    assert_eq!(
+        parse_tcp_wire(&other_kind, DEFAULT_MAX_MESSAGE, true).unwrap(),
+        vec![WireItem::SkippedNodeFrame]
+    );
+
+    // 3. Ping payload above MAX_PING_PAYLOAD fails try_encode_wire cleanly.
+    let big_ping = ControlFrame::Ping {
+        session_id: 1,
+        seq: 0,
+        go: false,
+        payload: vec![0u8; MAX_PING_PAYLOAD + 1],
+    };
+    let mut out = Vec::new();
+    assert_eq!(
+        big_ping.try_encode_wire(&mut out),
+        Err(ControlError::PingPayloadTooLong(MAX_PING_PAYLOAD + 1))
+    );
+    assert!(out.is_empty());
+
+    // 4. guard_pongs is bounded at GUARD_SAMPLES * 2 and cleared on close.
+    let mut h = PairHarness::new(208);
+    let sid = h.node0.try_offer(1, h.now).unwrap();
+    for seq in 0..(GUARD_SAMPLES as u32 * 3) {
+        h.node0.on_control_frame(
+            1,
+            ControlFrame::Pong {
+                session_id: sid,
+                seq,
+                payload: Vec::new(),
+            },
+            h.now,
+        );
+    }
+    assert_eq!(h.node0.guard_pongs(1).len(), GUARD_SAMPLES * 2);
+    let _ = h.node0.close_active(1, Cause::PeerDown, h.now);
+    assert!(h.node0.guard_pongs(1).is_empty());
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn own_non_data_credit_ack_does_not_cancel_switch_repeat() {
+    let mut h = PairHarness::new(209);
+    let sid = h.node0.try_offer(1, h.now).unwrap();
+
+    // Advance until node 0 promotes and emits Switch; drop node 0's Protocol Switch
+    // while allowing node 1's Protocol Switch through so node 0 posts a non-data CreditOnly!
+    let mut dropped = false;
+    for _ in 0..32 {
+        let items0 = h.step_sender0();
+        let _ = h.step_sender1();
+        if !dropped
+            && items0.iter().any(|w| {
+                matches!(
+                    w,
+                    WireItem::Control(ControlFrame::Switch {
+                        lane: Lane::Protocol,
+                        ..
+                    })
+                )
+            })
+        {
+            let mut kept = VecDeque::new();
+            for entry in h.tcp_0_to_1.drain(..) {
+                if !dropped
+                    && matches!(
+                        entry.item,
+                        WireItem::Control(ControlFrame::Switch {
+                            session_id,
+                            lane: Lane::Protocol,
+                        }) if session_id == sid
+                    )
+                {
+                    dropped = true;
+                    continue;
+                }
+                kept.push_back(entry);
+            }
+            h.tcp_0_to_1 = kept;
+            while h.deliver_one_0_to_1().is_some() {}
+            while h.deliver_one_1_to_0().is_some() {}
+            h.node0.poll_batch(h.now);
+            h.node1.poll_batch(h.now);
+            break;
+        }
+        while h.deliver_one_0_to_1().is_some() {}
+        while h.deliver_one_1_to_0().is_some() {}
+        h.node0.poll_batch(h.now);
+        h.node1.poll_batch(h.now);
+    }
+    assert!(dropped);
+    // Let node 1 emit its own Switch(Protocol) after receiving Ping { go: true } and
+    // deliver it to node 0, while node 1's gate for node 0 stays CLOSED.
+    h.step_sender1();
+    while h.deliver_one_1_to_0().is_some() {}
+    assert!(
+        h.node0
+            .active_session(1)
+            .unwrap()
+            .is_gate_open(Lane::Protocol)
+    );
+    assert!(
+        !h.node1
+            .active_session(0)
+            .unwrap()
+            .is_gate_open(Lane::Protocol)
+    );
+    assert_eq!(h.sender1.transport(Lane::Protocol), Transport::Rdma(sid));
+
+    // Node 0 sends a gate-open CreditOnly to node 1. Node 1 credits it via a normal
+    // Data SEND back to node 0 — WITHOUT having opened node 1's receive gate for node 0!
+    h.step_sender0();
+    h.node1.poll_batch(h.now);
+    assert!(h.send_from_1(Lane::Protocol, 0, 0, 64));
+    h.step_sender1();
+    h.node0.poll_batch(h.now);
+
+    let written_before = h.sender0.switches_written(Lane::Protocol);
+    h.now += REPEAT_INTERVAL;
+    h.step_sender0();
+    assert_eq!(
+        h.sender0.switches_written(Lane::Protocol),
+        written_before + 1,
+        "acking our own non-data CreditOnly via peer Data must NOT cancel Switch repeats"
+    );
+    h.stop_and_assert_clean();
+}
+
+#[test]
+fn link_layer_mismatch_and_missing_required_keys_are_rejected() {
+    // 1. Link layer mismatch between InfiniBand and Ethernet ends with No(NotOnThisNetwork).
+    let mut h = PairHarness::with_configs(210, |c0, c1| {
+        c0.link_layer = LinkLayer::InfiniBand;
+        c1.link_layer = LinkLayer::Ethernet;
+    });
+    let _ = h.node0.try_offer(1, h.now).unwrap();
+    h.pump_many(10);
+    assert!(h.node0.active_session(1).is_none());
+    assert!(h.node1.active_session(0).is_none());
+    assert!(
+        h.node1
+            .stats(h.now)
+            .counters
+            .cause_count(Cause::NotOnThisNetwork)
+            >= 1
+    );
+    h.stop_and_assert_clean();
+
+    // 2. Offerer with Sealing::Required and keys = None records Cause::CannotSeal once.
+    let mut h2 = PairHarness::with_configs(211, |c0, _| {
+        c0.sealing = Sealing::Required;
+        c0.keys = None;
+    });
+    assert!(h2.node0.try_offer(1, h2.now).is_none());
+    assert!(h2.node0.try_offer(1, h2.now).is_none());
+    assert_eq!(
+        h2.node0
+            .stats(h2.now)
+            .counters
+            .cause_count(Cause::CannotSeal),
+        1
+    );
+    h2.stop_and_assert_clean();
 }
