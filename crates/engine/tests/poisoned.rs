@@ -242,6 +242,7 @@ const CALLS: &[(&str, &str)] = &[
     ("watch_system", "nothing"),
     ("next_system", "nothing"),
     ("caught_up", "nothing"),
+    ("note_publish_topic_mismatches", "nothing"),
     ("end_subscriptions", "nothing"),
     ("tick", "nothing"),
     ("next_outcome", "nothing"),
@@ -362,6 +363,9 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.watch_system();
     assert!(e.next_system().is_none());
     e.caught_up(1, Lsn(0), CaughtUp::Done);
+    let mismatches = e.stats().publish_topic_mismatches;
+    e.note_publish_topic_mismatches(3);
+    assert_eq!(e.stats().publish_topic_mismatches, mismatches);
     e.end_subscriptions(Refusal::new(RefusalCode::ShuttingDown, "over"));
     assert!(!e.tick());
     assert!(drain(e).is_empty());

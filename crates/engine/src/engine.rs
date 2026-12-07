@@ -1803,6 +1803,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// [`CatchUpFollower`](crate::CatchUpFollower) to
     /// [`EngineStats::publish_topic_mismatches`].
     pub fn note_publish_topic_mismatches(&mut self, count: u64) {
+        self.check();
+        if self.stopped.is_some() {
+            return;
+        }
         self.stats.publish_topic_mismatches =
             self.stats.publish_topic_mismatches.saturating_add(count);
     }
