@@ -3602,7 +3602,7 @@ impl<A: App> Handle<A> {
     /// [`RefusalCode::ShuttingDown`] while shutting down,
     /// [`RefusalCode::Forbidden`] when the partition is in normal status or
     /// not a voting member, and [`RefusalCode::TooEarly`] if the partition
-    /// left normal status less than two election timeouts ago.
+    /// left normal status less than four election timeouts ago.
     pub fn accept_loss(&self, partition: PartitionId) -> Result<(), Refusal> {
         if self.shared.shutdown.load(Ordering::SeqCst) {
             return Err(shutting_down());

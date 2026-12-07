@@ -1790,9 +1790,8 @@ impl<A: App> GroupInbox<A> {
         self.newest.store(lsn.0, Ordering::Release);
         self.installed.fetch_min(lsn.0, Ordering::AcqRel);
         self.reset_snapshot_to.store(lsn.0, Ordering::Release);
-        if need_peer_snapshot {
-            self.needs_snapshot.store(true, Ordering::Release);
-        }
+        self.needs_snapshot
+            .store(need_peer_snapshot, Ordering::Release);
     }
 
     fn take_snapshot_reset(&self) -> Option<Lsn> {
@@ -5295,10 +5294,28 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.sync_peer_versions_from(&versions);
         }
         if self.replica.incarnation() > 0 || !self.last_committed_boundaries.is_empty() {
-            let boundaries = self.replica.committed_boundaries();
-            if boundaries != self.last_committed_boundaries {
-                self.last_committed_boundaries = boundaries.clone();
-                self.inbox.publish_boundaries(boundaries);
+            let mut changed = false;
+            for entry in self.replica.committed_boundaries() {
+                match self
+                    .last_committed_boundaries
+                    .iter_mut()
+                    .find(|(j, _, _)| *j == entry.0)
+                {
+                    Some(existing) if *existing == entry => {}
+                    Some(existing) => {
+                        *existing = entry;
+                        changed = true;
+                    }
+                    None => {
+                        self.last_committed_boundaries.push(entry);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.last_committed_boundaries.sort_by_key(|&(j, _, _)| j);
+                self.inbox
+                    .publish_boundaries(self.last_committed_boundaries.clone());
                 if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get()
                 {
                     follower.unpark();
@@ -7111,6 +7128,12 @@ impl<A: App> GroupControl<A> {
             seed(self.group.me, partition),
             relaxed_durability,
         );
+        if self.group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: default_promise Replicated requires memory_acks to be \
+                 enabled"
+            )));
+        }
         let group_pin_limit = (shared.cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
                 .unwrap_or(u64::MAX)
@@ -8398,7 +8421,7 @@ impl<A: App> Runtime<A> {
     /// [`RefusalCode::ShuttingDown`] while shutting down,
     /// [`RefusalCode::Forbidden`] when the partition is in normal status or
     /// not a voting member, and [`RefusalCode::TooEarly`] if the partition
-    /// left normal status less than two election timeouts ago.
+    /// left normal status less than four election timeouts ago.
     pub fn accept_loss(&self, partition: PartitionId) -> Result<(), Refusal> {
         if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
             return Err(shutting_down());
@@ -8888,6 +8911,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
         }
         let rc = group.replica_config(partition, seed(group.me, partition), relaxed_durability);
+        if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: default_promise Replicated requires memory_acks to be \
+                 enabled"
+            )));
+        }
         let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
                 .unwrap_or(u64::MAX)
@@ -10789,5 +10818,23 @@ mod tests {
 
         remove_learner_move(&*meta).unwrap();
         assert!(read_learner_move(&*meta).unwrap().is_none());
+    }
+
+    #[test]
+    fn group_inbox_reset_newest_clears_pending_needs_snapshot_flag() {
+        let inbox = GroupInbox::<zr_testkit::ledger::Ledger>::new(
+            8,
+            1024,
+            Arc::new(AtomicDiskStats::default()),
+        );
+        inbox.reset_newest(Lsn::ZERO, true);
+        assert_eq!(inbox.newest(), Lsn::ZERO);
+        assert_eq!(inbox.take_snapshot_reset(), Some(Lsn::ZERO));
+        // A subsequent reset with `need_peer_snapshot = false` must clear a
+        // pending `needs_snapshot` flag before the partition consumes it.
+        inbox.reset_newest(Lsn(12), false);
+        assert_eq!(inbox.newest(), Lsn(12));
+        assert_eq!(inbox.take_snapshot_reset(), Some(Lsn(12)));
+        assert!(!inbox.take_needs_snapshot());
     }
 }

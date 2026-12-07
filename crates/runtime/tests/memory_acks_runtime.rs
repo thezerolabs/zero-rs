@@ -415,8 +415,8 @@ fn warm_exposure(nodes: &[Runtime<Ledger>], expected_q: u8) -> (usize, u64) {
         let all_exposed = nodes
             .iter()
             .all(|n| n.memory_stats(0).is_some_and(|s| s.exposed));
-        if !all_exposed {
-            if let Ok(Outcome::Accepted {
+        if !all_exposed
+            && let Ok(Outcome::Accepted {
                 reply: Balance(next),
                 ..
             }) = nodes[leader]
@@ -428,9 +428,8 @@ fn warm_exposure(nodes: &[Runtime<Ledger>], expected_q: u8) -> (usize, u64) {
                     Some(Promise::Replicated),
                 )
                 .wait_timeout(PATIENCE)
-            {
-                bal = next;
-            }
+        {
+            bal = next;
         }
         nodes.iter().all(|n| {
             n.memory_stats(0).is_some_and(|s| {

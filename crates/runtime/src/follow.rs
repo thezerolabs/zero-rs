@@ -1638,7 +1638,7 @@ impl<A: App> PartFollowers<A> {
             inbox.note_snapshot_discarded();
         }
         let base = Lsn(begin.first().0.saturating_sub(1));
-        inbox.reset_newest(Lsn::ZERO, base > Lsn::ZERO);
+        inbox.reset_newest(Lsn::ZERO, false);
         part.wake();
         let standby = begin.restart(&mut self.replica)?;
         if let (Some(tables), Some(version)) = (&mut self.tables, standby.core().tables_version()) {
