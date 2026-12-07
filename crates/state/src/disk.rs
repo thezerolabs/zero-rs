@@ -49,7 +49,7 @@ use crate::merge::{
     self, BackgroundMeasure, BackgroundStep, BackgroundStepEnv, DeviceActivity, DeviceCounters,
     DeviceMeasureMode, DeviceRateBindsWarning, DeviceRateLowWarning, DeviceRateMonitor,
     DeviceRecordMissing, DeviceWriteTotals, DirRunSource, MeasureConfig, MergeOptions, Pacer,
-    ProvisionalRateBindsWarning, RateUpdate, RateWindowSample,
+    ProvisionalRateBindsWarning, RateUpdate, RateWindowSample, SweepHold,
 };
 use crate::parity::Layout;
 use crate::run::{FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
@@ -1750,6 +1750,7 @@ pub struct DiskStore {
     checkpoints: CheckpointManager,
     pending_pieces: VecDeque<PlannedPiece>,
     merges_stalled: bool,
+    sweep_hold: SweepHold,
     extra_pinned: BTreeSet<FileId>,
     reader_pinned: BTreeSet<FileId>,
     views_made_exports: u64,
@@ -2032,6 +2033,7 @@ impl DiskStore {
             checkpoints,
             pending_pieces: VecDeque::new(),
             merges_stalled: false,
+            sweep_hold: SweepHold::none(),
             extra_pinned: BTreeSet::new(),
             reader_pinned: BTreeSet::new(),
             views_made_exports: 0,
@@ -2090,6 +2092,17 @@ impl DiskStore {
     /// Pauses or resumes executing merge pieces during [`StateStore::step`] (flushes continue).
     pub fn set_merges_stalled(&mut self, stalled: bool) {
         self.merges_stalled = stalled;
+    }
+
+    /// Sets or clears the last-level sweep key-range hold applied to inline merges executed by
+    /// [`DiskStore::run_next_piece`] and [`StateStore::step`].
+    pub fn set_sweep_hold(&mut self, hold: SweepHold) {
+        self.sweep_hold = hold;
+    }
+
+    /// Current last-level sweep hold applied to inline merges.
+    pub fn sweep_hold(&self) -> &SweepHold {
+        &self.sweep_hold
     }
 
     /// Records bytes written by the log (also counted in `store_device_bytes_written` when
@@ -2418,7 +2431,14 @@ impl DiskStore {
     /// the store stopped and refuses further mutations until reopened.
     pub fn run_next_piece(&mut self) -> Result<Option<PieceStepOutcome>, StoreError> {
         self.check_stopped()?;
-        let Some(piece) = self.pending_pieces.front() else {
+        let Some(idx) = self
+            .pending_pieces
+            .iter()
+            .position(|p| !self.sweep_hold.blocks(p))
+        else {
+            return Ok(None);
+        };
+        let Some(piece) = self.pending_pieces.get(idx) else {
             return Ok(None);
         };
         if !self.has_room_for(self.settings.piece_bytes.min(piece.estimated_bytes)) {
@@ -2427,7 +2447,7 @@ impl DiskStore {
                 self.config.log_reserve_bytes
             )));
         }
-        let Some(piece) = self.pending_pieces.pop_front() else {
+        let Some(piece) = self.pending_pieces.remove(idx) else {
             return Ok(None);
         };
         let opts = MergeOptions {
@@ -2448,7 +2468,7 @@ impl DiskStore {
         ) {
             Ok(out) => out,
             Err(RunError::Full(err)) => {
-                self.pending_pieces.push_front(piece);
+                self.pending_pieces.insert(idx, piece);
                 return Err(StoreError::Full(err.to_string()));
             }
             Err(err) => return Err(self.latch_fatal(run_err_to_store(err))),
@@ -2939,7 +2959,10 @@ impl DiskStore {
         !self.frozen.is_empty()
             || (self.config.run_merges_in_step
                 && !self.merges_stalled
-                && !self.pending_pieces.is_empty())
+                && self
+                    .pending_pieces
+                    .iter()
+                    .any(|p| !self.sweep_hold.blocks(p)))
     }
 
     /// Attaches or replaces the node-wide [`SharedCacheTracker`] for `partition`,

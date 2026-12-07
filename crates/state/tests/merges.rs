@@ -2094,14 +2094,9 @@ fn merge_threads_keep_off_the_cores_set_aside() {
     assert_eq!(p, 20);
 
     // SweepHold blocks partition 10's piece overlapping >= key(1, 25).
-    sched.set_sweep_hold(
-        10,
-        SweepHold {
-            hold_from: Some(key(1, 25)),
-        },
-    );
+    sched.set_sweep_hold(10, SweepHold::from_key(key(1, 25)));
     assert!(sched.pop_next(10_000_000_000).is_none());
-    sched.set_sweep_hold(10, SweepHold { hold_from: None });
+    sched.set_sweep_hold(10, SweepHold::none());
     let (p, _) = sched.pop_next(10_000_000_000).unwrap();
     assert_eq!(p, 10);
 }

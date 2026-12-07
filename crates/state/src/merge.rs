@@ -261,20 +261,85 @@ impl ViewHold {
     }
 }
 
-/// Optional key-range hold on a partition's last-level sweep (blocks starting sweep pieces that
-/// reach at or above `hold_from`, used while a transfer is streaming unsent ranges).
+/// Optional key-range hold on a partition's last-level sweep, blocking any
+/// sweep piece whose range overlaps keys not yet sent by a checkpoint transfer.
+///
+/// The two optional bounds encode all unsent sweep-order shapes:
+/// - `(None, None)`: no hold active.
+/// - `(Some(from), None)`: upper suffix `[from, ∞)` is unsent (`from = []` holds all keys).
+/// - `(None, Some(until))`: lower prefix `[0, until)` is unsent.
+/// - `(Some(from), Some(until))` with `from < until`: middle interval `[from, until)` is unsent
+///   (after a wrapped stream passed the highest key and returned to the bottom).
+/// - `(Some(from), Some(until))` with `until <= from`: wrapped complement `[0, until) ∪ [from, ∞)`
+///   is unsent (while a stream that began at `until` is still sending upward past `from`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SweepHold {
-    /// First key not yet sent; `None` means no sweep hold is active.
+    /// Start of the unsent upper key range (inclusive).
     pub hold_from: Option<Vec<u8>>,
+    /// Exclusive upper bound of the unsent lower key range when a transfer wraps around a sweep
+    /// cursor.
+    pub hold_until: Option<Vec<u8>>,
 }
 
 impl SweepHold {
-    /// Whether `piece` is blocked by this hold.
+    /// An inactive sweep hold that blocks no piece.
+    pub fn none() -> SweepHold {
+        SweepHold::default()
+    }
+
+    /// Blocks every last-level sweep piece (before any last-level file has been sent).
+    pub fn all() -> SweepHold {
+        SweepHold {
+            hold_from: Some(Vec::new()),
+            hold_until: None,
+        }
+    }
+
+    /// Blocks sweep pieces overlapping `[from, ∞)`.
+    pub fn from_key(from: Vec<u8>) -> SweepHold {
+        SweepHold {
+            hold_from: Some(from),
+            hold_until: None,
+        }
+    }
+
+    /// Blocks sweep pieces overlapping the half-open interval `[from, until)`.
+    /// Returns [`SweepHold::none`] when `from >= until`.
+    pub fn interval(from: Vec<u8>, until: Vec<u8>) -> SweepHold {
+        if from >= until {
+            return SweepHold::none();
+        }
+        SweepHold {
+            hold_from: Some(from),
+            hold_until: Some(until),
+        }
+    }
+
+    /// Blocks sweep pieces overlapping the wrapped union `[0, until) ∪ [from, ∞)`
+    /// (for a transfer that began at `until` and has sent `[until, from)`).
+    pub fn wrapped(until: Vec<u8>, from: Vec<u8>) -> SweepHold {
+        if until.is_empty() {
+            return SweepHold::from_key(from);
+        }
+        if until >= from {
+            return SweepHold::all();
+        }
+        SweepHold {
+            hold_from: Some(from),
+            hold_until: Some(until),
+        }
+    }
+
+    /// Whether this hold blocks any key range.
+    pub fn is_active(&self) -> bool {
+        self.hold_from.is_some() || self.hold_until.as_ref().is_some_and(|u| !u.is_empty())
+    }
+
+    /// Whether `piece` is a last-level sweep piece overlapping the held unsent range.
     pub fn blocks(&self, piece: &PlannedPiece) -> bool {
-        let Some(ref from) = self.hold_from else {
+        if !self.is_active() {
             return false;
-        };
+        }
         let PieceKind::Merge {
             is_sweep: true,
             ref range,
@@ -283,7 +348,18 @@ impl SweepHold {
         else {
             return false;
         };
-        range.end.as_deref().is_none_or(|e| e > from.as_slice())
+        let overlaps_from = |from: &[u8]| range.end.as_deref().is_none_or(|e| e > from);
+        let overlaps_until =
+            |until: &[u8]| !until.is_empty() && range.start.as_deref().is_none_or(|s| s < until);
+        match (&self.hold_from, &self.hold_until) {
+            (None, None) => false,
+            (Some(from), None) => overlaps_from(from),
+            (None, Some(until)) => overlaps_until(until),
+            (Some(from), Some(until)) if from < until => {
+                overlaps_from(from) && overlaps_until(until)
+            }
+            (Some(from), Some(until)) => overlaps_from(from) || overlaps_until(until),
+        }
     }
 }
 
@@ -1804,7 +1880,7 @@ impl DeviceScheduler {
 
     /// Sets or clears a sweep hold on `partition`.
     pub fn set_sweep_hold(&mut self, partition: PartitionId, hold: SweepHold) {
-        if hold.hold_from.is_none() {
+        if !hold.is_active() {
             self.sweep_holds.remove(&partition);
         } else {
             self.sweep_holds.insert(partition, hold);
