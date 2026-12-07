@@ -87,7 +87,7 @@ impl DialTarget {
 /// State of one partition's lazy attachment slot.
 enum Slot {
     /// An open connection that attached to this partition.
-    Attached(Client),
+    Attached(Box<Client>),
     /// A previous attach attempt was refused or closed before `ATTACHED`;
     /// avoid retrying until `until`, doubling `backoff` up to the configured
     /// maximum.
@@ -168,6 +168,7 @@ pub struct AffineClient {
     misrouted: u64,
     sub_conns: HashMap<RequestId, ConnKey>,
     pending_subs: HashMap<RequestId, ConnKey>,
+    ending_subs: HashMap<RequestId, ConnKey>,
     in_flight: HashMap<ConnKey, usize>,
     send_order: VecDeque<ConnKey>,
     recv_cursor: usize,
@@ -357,6 +358,7 @@ impl AffineClient {
             misrouted: 0,
             sub_conns: HashMap::new(),
             pending_subs: HashMap::new(),
+            ending_subs: HashMap::new(),
             in_flight: HashMap::new(),
             send_order: VecDeque::new(),
             recv_cursor: 0,
@@ -730,6 +732,7 @@ impl AffineClient {
                 if self.settings.reconnect.is_none()
                     && is_idle_goaway(&error)
                     && self.ordinary.waiting() == 0
+                    && !self.in_flight.contains_key(&ConnKey::Ordinary)
                     && !self.has_subs_on(ConnKey::Ordinary)
                 {
                     self.refresh_ordinary()?;
@@ -747,9 +750,13 @@ impl AffineClient {
             match outcome {
                 Ok(sent) => pinged |= sent,
                 Err(error) => {
-                    if self.settings.reconnect.is_none() {
+                    if self.settings.reconnect.is_none()
+                        && !self.in_flight.contains_key(&ConnKey::Partition(partition))
+                        && !self.has_subs_on(ConnKey::Partition(partition))
+                    {
                         // Attached connection ended while idle (or its resident
-                        // stopped): forget it so the next use recreates it.
+                        // stopped) with no active subscriptions: forget it so
+                        // the next use recreates it.
                         let can_drop = match self.slots.get(&partition) {
                             Some(Slot::Attached(conn)) => conn.waiting() == 0,
                             _ => false,
@@ -1044,13 +1051,17 @@ impl AffineClient {
                     && self.ordinary.waiting() == 0
                     && !self.has_subs_on(ConnKey::Ordinary) =>
             {
+                self.sync_ordinary_ids();
                 self.refresh_ordinary()?;
                 self.ordinary.set_next_request(self.next_request);
-                let reply = self.ordinary.store_blob(bytes)?;
+                let res = self.ordinary.store_blob(bytes);
                 self.sync_ordinary_ids();
-                Ok(reply)
+                res
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.sync_ordinary_ids();
+                Err(error)
+            }
         }
     }
 
@@ -1069,13 +1080,17 @@ impl AffineClient {
                     && self.ordinary.waiting() == 0
                     && !self.has_subs_on(ConnKey::Ordinary) =>
             {
+                self.sync_ordinary_ids();
                 self.refresh_ordinary()?;
                 self.ordinary.set_next_request(self.next_request);
-                let reply = self.ordinary.load_blob(blob)?;
+                let res = self.ordinary.load_blob(blob);
                 self.sync_ordinary_ids();
-                Ok(reply)
+                res
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.sync_ordinary_ids();
+                Err(error)
+            }
         }
     }
 
@@ -1148,6 +1163,12 @@ impl AffineClient {
     /// Queues a message on the appropriate connection without waiting for its
     /// reply and returns its globally unique request id.
     pub fn send(&mut self, message: Message) -> io::Result<RequestId> {
+        self.send_tracked(message).map(|(req, _)| req)
+    }
+
+    /// Queues one message and returns both its assigned request id and the
+    /// connection that owns it.
+    fn send_tracked(&mut self, message: Message) -> io::Result<(RequestId, ConnKey)> {
         let kind = message.kind;
         let conn_key = self.route_and_prepare(&message)?;
         self.send_on(conn_key, message, kind)
@@ -1159,16 +1180,31 @@ impl AffineClient {
     ///
     /// Ordering across different partitions is not promised.
     pub fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
+        let mut sent = Vec::new();
+        self.send_batch_tracked(messages, &mut sent)
+    }
+
+    /// Queues a batch of messages split by owner, appending each actually-sent
+    /// `(RequestId, ConnKey)` to `sent` as each chunk succeeds so callers such
+    /// as [`AffinePipeline`] never lose track of a sent prefix if a later
+    /// chunk fails.
+    fn send_batch_tracked(
+        &mut self,
+        messages: &mut [Message],
+        sent: &mut Vec<(RequestId, ConnKey)>,
+    ) -> io::Result<()> {
         if messages.is_empty() {
             return self.ordinary.send_batch(messages);
         }
         if !self.affine {
             self.ensure_ordinary()?;
             self.ordinary.set_next_request(self.next_request);
-            self.ordinary.send_batch(messages)?;
+            let res = self.ordinary.send_batch(messages);
             self.sync_ordinary_ids();
+            res?;
             for msg in messages.iter() {
                 self.note_sent(ConnKey::Ordinary, msg.kind, msg.request);
+                sent.push((msg.request, ConnKey::Ordinary));
             }
             return Ok(());
         }
@@ -1180,8 +1216,8 @@ impl AffineClient {
         let mut ordinary_indices: Vec<usize> = Vec::new();
         for (idx, msg) in messages.iter().enumerate() {
             if msg.kind == Kind::Unsubscribe {
-                match self.sub_conns.get(&msg.request).copied() {
-                    Some(ConnKey::Partition(p)) if self.slots.contains_key(&p) => {
+                match self.subscription_owner(msg.request) {
+                    Some(ConnKey::Partition(p)) if self.has_attached_slot(p) => {
                         by_partition.entry(p).or_default().push(idx);
                     }
                     Some(ConnKey::Ordinary) => ordinary_indices.push(idx),
@@ -1235,7 +1271,7 @@ impl AffineClient {
             );
             ordinary_indices.extend(overflow);
             for chunk in chunks {
-                self.send_chunk_on(ConnKey::Partition(partition), messages, &chunk)?;
+                self.send_chunk_on(ConnKey::Partition(partition), messages, &chunk, sent)?;
             }
         }
 
@@ -1252,12 +1288,14 @@ impl AffineClient {
                 batch_max_req,
             );
             for chunk in chunks {
-                self.send_chunk_on(ConnKey::Ordinary, messages, &chunk)?;
+                self.send_chunk_on(ConnKey::Ordinary, messages, &chunk, sent)?;
             }
             for orig_idx in single_overflow {
                 let kind = messages[orig_idx].kind;
-                let req = self.send_on(ConnKey::Ordinary, messages[orig_idx].clone(), kind)?;
+                let (req, owner) =
+                    self.send_on(ConnKey::Ordinary, messages[orig_idx].clone(), kind)?;
                 messages[orig_idx].request = req;
+                sent.push((req, owner));
             }
         }
 
@@ -1290,16 +1328,12 @@ impl AffineClient {
     /// Receives the next outbound event directly from the underlying
     /// connections (bypassing `self.stashed`, which callers check first).
     fn recv_wire(&mut self) -> io::Result<Outbound> {
-        self.flush()?;
         let keys = self.open_keys();
-        if let Some(outbound) = self.try_sweep(&keys)? {
+        // Always drain already-buffered replies/pushes before flushing so
+        // server backpressure never deadlocks `recv` and salvaged replies are
+        // delivered before errors.
+        if let Some(outbound) = self.try_pop_buffered(&keys)? {
             return Ok(outbound);
-        }
-
-        let candidates = self.active_candidates(&keys);
-        if candidates.len() <= 1 {
-            let key = candidates.first().copied().unwrap_or(ConnKey::Ordinary);
-            return self.blocking_recv_on(key);
         }
 
         let started = Instant::now();
@@ -1307,10 +1341,47 @@ impl AffineClient {
             .settings
             .read_timeout
             .and_then(|limit| started.checked_add(limit));
+
+        // Drive reconnection on any down connections with the caller's real
+        // budget (capped at HELLO_WAIT) instead of starving redial to 1 ms.
+        self.redial_down_conns(&keys, deadline, started)?;
+        if let Some(outbound) = self.try_pop_buffered(&keys)? {
+            return Ok(outbound);
+        }
+
+        if let Err(error) = self.flush_for_recv(&keys) {
+            if let Some(outbound) = self.try_pop_buffered(&keys)? {
+                return Ok(outbound);
+            }
+            return Err(error);
+        }
+        if let Some(outbound) = self.try_sweep(&keys)? {
+            return Ok(outbound);
+        }
+
+        let keys = self.open_keys();
+        let candidates = self.active_candidates(&keys);
+        if candidates.len() <= 1 {
+            let key = candidates.first().copied().unwrap_or(ConnKey::Ordinary);
+            return self.blocking_recv_on(key);
+        }
+
         let mut cursor = self.preferred_candidate_index(&candidates);
         loop {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 return Err(timed_out("timed out waiting for the server"));
+            }
+            if candidates
+                .iter()
+                .any(|&key| self.conn_ref(key).is_some_and(Client::is_down))
+            {
+                self.redial_down_conns(&candidates, deadline, started)?;
+                if let Some(outbound) = self.try_pop_buffered(&candidates)? {
+                    return Ok(outbound);
+                }
+                if let Some(outbound) = self.try_sweep(&candidates)? {
+                    return Ok(outbound);
+                }
             }
             let slice = match deadline {
                 Some(dl) => {
@@ -1337,6 +1408,115 @@ impl AffineClient {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Pops one already-buffered outbound message across `keys` in fair
+    /// round-robin order without touching any socket.
+    fn try_pop_buffered(&mut self, keys: &[ConnKey]) -> io::Result<Option<Outbound>> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let start = self.recv_cursor % keys.len();
+        for offset in 0..keys.len() {
+            let idx = (start + offset) % keys.len();
+            let key = keys[idx];
+            let res = match self.conn_mut(key) {
+                Some(conn) => conn.pop_buffered(),
+                None => continue,
+            };
+            match res {
+                Ok(Some(outbound)) => {
+                    self.recv_cursor = (idx + 1) % keys.len();
+                    self.observe_outbound(key, &outbound);
+                    return Ok(Some(outbound));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.observe_recv_error(key, &error);
+                    self.cleanup_if_dead(key);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Redials any connections in `keys` that are currently down, giving each
+    /// the remaining caller budget (capped at [`HELLO_WAIT`]).
+    fn redial_down_conns(
+        &mut self,
+        keys: &[ConnKey],
+        deadline: Option<Instant>,
+        started: Instant,
+    ) -> io::Result<()> {
+        for &key in keys {
+            if !self.conn_ref(key).is_some_and(Client::is_down) {
+                continue;
+            }
+            let attempt_cap = Instant::now().checked_add(HELLO_WAIT);
+            let redial_dl = match (deadline, attempt_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let res = match self.conn_mut(key) {
+                Some(conn) => conn.redial_if_down(redial_dl, started),
+                None => continue,
+            };
+            if let Err(error) = res {
+                if error.kind() == io::ErrorKind::TimedOut
+                    && deadline.is_none_or(|dl| Instant::now() < dl)
+                {
+                    continue;
+                }
+                if self.any_waiting(keys) {
+                    return Ok(());
+                }
+                self.cleanup_if_dead(key);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes unsent bytes on `keys` prior to waiting in `recv_wire`,
+    /// ignoring `WouldBlock` (server backpressure) and deferring non-`WouldBlock`
+    /// flush errors while any connection still holds buffered replies.
+    fn flush_for_recv(&mut self, keys: &[ConnKey]) -> io::Result<()> {
+        let mut deferred_error: Option<(ConnKey, io::Error)> = None;
+        for &key in keys {
+            let needs_flush = self
+                .conn_ref(key)
+                .is_some_and(|c| c.unsent() > 0 && !c.is_down());
+            if !needs_flush {
+                continue;
+            }
+            let res = match self.conn_mut(key) {
+                Some(conn) => conn.flush(),
+                None => continue,
+            };
+            match res {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    if deferred_error.is_none() {
+                        deferred_error = Some((key, error));
+                    }
+                }
+            }
+        }
+        if let Some((key, error)) = deferred_error {
+            if self.any_waiting(keys) {
+                return Ok(());
+            }
+            self.cleanup_if_dead(key);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn any_waiting(&self, keys: &[ConnKey]) -> bool {
+        keys.iter()
+            .any(|&key| self.conn_ref(key).is_some_and(|c| c.waiting() > 0))
     }
 
     /// Performs one fair non-blocking sweep across `keys`.
@@ -1469,12 +1649,17 @@ impl AffineClient {
                         Ok(res)
                     }
                     Err(error) => {
+                        let (next, last, waiting) = self
+                            .conn_ref(ConnKey::Partition(partition))
+                            .map_or((0, 0, 0), |c| {
+                                (c.next_request(), c.last_request(), c.waiting())
+                            });
+                        self.advance_ids(next, last);
                         let should_retry_idle = self.settings.reconnect.is_none()
                             && is_idle_goaway(&error)
                             && retry_msg.is_some()
-                            && self
-                                .conn_ref(ConnKey::Partition(partition))
-                                .is_some_and(|c| c.waiting() == 0);
+                            && waiting == 0
+                            && !self.has_subs_on(ConnKey::Partition(partition));
                         self.cleanup_if_dead(ConnKey::Partition(partition));
                         if should_retry_idle && let Some(retry) = retry_msg {
                             let retry_fit_id = unsub_id.unwrap_or(self.next_request);
@@ -1492,10 +1677,11 @@ impl AffineClient {
                                     fresh.set_next_request(self.next_request);
                                 }
                                 let fresh_attached = fresh.attached_partition();
-                                let res = fresh.call_promised(retry)?;
+                                let res = fresh.call_promised(retry);
                                 let next = fresh.next_request();
                                 let last = fresh.last_request();
                                 self.advance_ids(next, last);
+                                let res = res?;
                                 if fresh_attached == Some(partition)
                                     && res
                                         .reply
@@ -1568,19 +1754,23 @@ impl AffineClient {
                     && self.ordinary.waiting() == 0
                     && !self.has_subs_on(ConnKey::Ordinary) =>
             {
+                self.sync_ordinary_ids();
                 if let Some(retry) = retry_msg {
                     self.refresh_ordinary()?;
                     if kind != Kind::Unsubscribe {
                         self.ordinary.set_next_request(self.next_request);
                     }
-                    let res = self.ordinary.call_promised(retry)?;
+                    let res = self.ordinary.call_promised(retry);
                     self.sync_ordinary_ids();
-                    Ok(res)
+                    res
                 } else {
                     Err(error)
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.sync_ordinary_ids();
+                Err(error)
+            }
         }
     }
 
@@ -1618,11 +1808,16 @@ impl AffineClient {
                 Ok(replies)
             }
             Err(error) => {
+                let (next, last, waiting) = self
+                    .conn_ref(ConnKey::Partition(partition))
+                    .map_or((0, 0, 0), |c| {
+                        (c.next_request(), c.last_request(), c.waiting())
+                    });
+                self.advance_ids(next, last);
                 let should_retry_idle = self.settings.reconnect.is_none()
                     && is_idle_goaway(&error)
-                    && self
-                        .conn_ref(ConnKey::Partition(partition))
-                        .is_some_and(|c| c.waiting() == 0);
+                    && waiting == 0
+                    && !self.has_subs_on(ConnKey::Partition(partition));
                 self.cleanup_if_dead(ConnKey::Partition(partition));
                 if should_retry_idle {
                     if self.ensure_attached(partition)
@@ -1630,10 +1825,11 @@ impl AffineClient {
                     {
                         fresh.set_next_request(self.next_request);
                         let fresh_attached = fresh.attached_partition();
-                        let replies = fresh.command_batch(commands)?;
+                        let res = fresh.command_batch(commands);
                         let next = fresh.next_request();
                         let last = fresh.last_request();
                         self.advance_ids(next, last);
+                        let replies = res?;
                         if fresh_attached == Some(partition) {
                             for reply in &replies {
                                 if reply.position().is_some_and(|p| p.partition != partition) {
@@ -1665,24 +1861,29 @@ impl AffineClient {
                     && self.ordinary.waiting() == 0
                     && !self.has_subs_on(ConnKey::Ordinary) =>
             {
+                self.sync_ordinary_ids();
                 self.refresh_ordinary()?;
                 self.ordinary.set_next_request(self.next_request);
-                let replies = self.ordinary.command_batch(commands)?;
+                let res = self.ordinary.command_batch(commands);
                 self.sync_ordinary_ids();
-                Ok(replies)
+                res
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.sync_ordinary_ids();
+                Err(error)
+            }
         }
     }
 
     /// Queues one message on `conn_key` (falling back to ordinary if an
-    /// attached connection rejects it as over its frame limit).
+    /// attached connection rejects it as over its frame limit) and returns the
+    /// assigned request id together with the connection that actually sent it.
     fn send_on(
         &mut self,
         conn_key: ConnKey,
         message: Message,
         kind: Kind,
-    ) -> io::Result<RequestId> {
+    ) -> io::Result<(RequestId, ConnKey)> {
         match conn_key {
             ConnKey::Ordinary => {
                 self.ensure_ordinary()?;
@@ -1698,27 +1899,32 @@ impl AffineClient {
                     Ok(req) => {
                         self.sync_ordinary_ids();
                         self.note_sent(ConnKey::Ordinary, kind, req);
-                        Ok(req)
+                        Ok((req, ConnKey::Ordinary))
                     }
                     Err(error)
                         if is_idle_goaway(&error)
                             && self.ordinary.waiting() == 0
                             && !self.has_subs_on(ConnKey::Ordinary) =>
                     {
+                        self.sync_ordinary_ids();
                         if let Some(retry) = retry_msg {
                             self.refresh_ordinary()?;
                             if kind != Kind::Unsubscribe {
                                 self.ordinary.set_next_request(self.next_request);
                             }
-                            let req = self.ordinary.send(retry)?;
+                            let res = self.ordinary.send(retry);
                             self.sync_ordinary_ids();
+                            let req = res?;
                             self.note_sent(ConnKey::Ordinary, kind, req);
-                            Ok(req)
+                            Ok((req, ConnKey::Ordinary))
                         } else {
                             Err(error)
                         }
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        self.sync_ordinary_ids();
+                        Err(error)
+                    }
                 }
             }
             ConnKey::Partition(partition) => {
@@ -1750,15 +1956,20 @@ impl AffineClient {
                         let last = conn.last_request();
                         self.advance_ids(next, last);
                         self.note_sent(ConnKey::Partition(partition), kind, req);
-                        Ok(req)
+                        Ok((req, ConnKey::Partition(partition)))
                     }
                     Err(error) => {
+                        let (next, last, waiting) = self
+                            .conn_ref(ConnKey::Partition(partition))
+                            .map_or((0, 0, 0), |c| {
+                                (c.next_request(), c.last_request(), c.waiting())
+                            });
+                        self.advance_ids(next, last);
                         let should_retry_idle = self.settings.reconnect.is_none()
                             && is_idle_goaway(&error)
                             && retry_msg.is_some()
-                            && self
-                                .conn_ref(ConnKey::Partition(partition))
-                                .is_some_and(|c| c.waiting() == 0);
+                            && waiting == 0
+                            && !self.has_subs_on(ConnKey::Partition(partition));
                         self.cleanup_if_dead(ConnKey::Partition(partition));
                         if should_retry_idle && let Some(retry) = retry_msg {
                             let target = if self.ensure_attached(partition) {
@@ -1775,46 +1986,100 @@ impl AffineClient {
         }
     }
 
-    /// Sends one pre-sized batch chunk on `conn_key` and copies assigned
-    /// request ids back into `messages`.
+    /// Sends one pre-sized batch chunk on `conn_key` (with one-shot idle-close
+    /// recovery when safe), copies assigned request ids back into `messages`,
+    /// and appends each sent `(RequestId, ConnKey)` to `sent`.
     fn send_chunk_on(
         &mut self,
         conn_key: ConnKey,
         messages: &mut [Message],
         chunk: &[usize],
+        sent: &mut Vec<(RequestId, ConnKey)>,
     ) -> io::Result<()> {
         let mut sub: Vec<Message> = chunk.iter().map(|&i| messages[i].clone()).collect();
         let next_id = self.next_request;
-        let (actual_key, outcome) = match self.conn_mut(conn_key) {
+        let actual_key = if self.conn_ref(conn_key).is_some() {
+            conn_key
+        } else {
+            self.ensure_ordinary()?;
+            ConnKey::Ordinary
+        };
+        let can_retry_idle = self.settings.reconnect.is_none()
+            && !self.has_subs_on(actual_key)
+            && self
+                .conn_ref(actual_key)
+                .is_some_and(|c| c.near_idle() && c.waiting() == 0);
+        let outcome = match self.conn_mut(actual_key) {
             Some(conn) => {
                 conn.set_next_request(next_id);
                 let res = conn.send_batch(&mut sub);
-                (
-                    conn_key,
-                    res.map(|()| (conn.next_request(), conn.last_request())),
-                )
+                let ids = (conn.next_request(), conn.last_request());
+                (res, ids)
             }
             None => {
-                self.ensure_ordinary()?;
                 self.ordinary.set_next_request(next_id);
-                let res = self
-                    .ordinary
-                    .send_batch(&mut sub)
-                    .map(|()| (self.ordinary.next_request(), self.ordinary.last_request()));
-                (ConnKey::Ordinary, res)
+                let res = self.ordinary.send_batch(&mut sub);
+                let ids = (self.ordinary.next_request(), self.ordinary.last_request());
+                (res, ids)
             }
         };
-        let (next, last) = match outcome {
-            Ok(ids) => ids,
-            Err(error) => {
-                self.cleanup_if_dead(actual_key);
-                return Err(error);
-            }
-        };
+        let (res, (next, last)) = outcome;
         self.advance_ids(next, last);
+        if let Err(error) = res {
+            let waiting_zero = self.conn_ref(actual_key).is_some_and(|c| c.waiting() == 0);
+            let retry_idle = can_retry_idle && waiting_zero && is_idle_goaway(&error);
+            self.cleanup_if_dead(actual_key);
+            if retry_idle {
+                let retry_key = match actual_key {
+                    ConnKey::Partition(partition) => {
+                        if self.ensure_attached(partition) {
+                            ConnKey::Partition(partition)
+                        } else {
+                            self.ensure_ordinary()?;
+                            ConnKey::Ordinary
+                        }
+                    }
+                    ConnKey::Ordinary => {
+                        self.refresh_ordinary()?;
+                        ConnKey::Ordinary
+                    }
+                };
+                let mut retry_sub: Vec<Message> =
+                    chunk.iter().map(|&i| messages[i].clone()).collect();
+                let retry_next = self.next_request;
+                let (retry_res, (r_next, r_last)) = match self.conn_mut(retry_key) {
+                    Some(conn) => {
+                        conn.set_next_request(retry_next);
+                        let r = conn.send_batch(&mut retry_sub);
+                        (r, (conn.next_request(), conn.last_request()))
+                    }
+                    None => {
+                        self.ordinary.set_next_request(retry_next);
+                        let r = self.ordinary.send_batch(&mut retry_sub);
+                        (
+                            r,
+                            (self.ordinary.next_request(), self.ordinary.last_request()),
+                        )
+                    }
+                };
+                self.advance_ids(r_next, r_last);
+                if let Err(err2) = retry_res {
+                    self.cleanup_if_dead(retry_key);
+                    return Err(err2);
+                }
+                for (&orig_idx, sent_msg) in chunk.iter().zip(retry_sub.iter()) {
+                    messages[orig_idx].request = sent_msg.request;
+                    self.note_sent(retry_key, sent_msg.kind, sent_msg.request);
+                    sent.push((sent_msg.request, retry_key));
+                }
+                return Ok(());
+            }
+            return Err(error);
+        }
         for (&orig_idx, sent_msg) in chunk.iter().zip(sub.iter()) {
             messages[orig_idx].request = sent_msg.request;
             self.note_sent(actual_key, sent_msg.kind, sent_msg.request);
+            sent.push((sent_msg.request, actual_key));
         }
         Ok(())
     }
@@ -1823,14 +2088,13 @@ impl AffineClient {
     /// its partition connection when applicable.
     fn route_and_prepare(&mut self, message: &Message) -> io::Result<ConnKey> {
         if message.kind == Kind::Unsubscribe
-            && let Some(&owner) = self.sub_conns.get(&message.request)
+            && let Some(owner) = self.subscription_owner(message.request)
         {
-            if owner == ConnKey::Ordinary
-                || matches!(owner, ConnKey::Partition(p) if self.slots.contains_key(&p))
-            {
-                return Ok(owner);
-            }
-            return Ok(ConnKey::Ordinary);
+            return Ok(match owner {
+                ConnKey::Ordinary => ConnKey::Ordinary,
+                ConnKey::Partition(p) if self.has_attached_slot(p) => ConnKey::Partition(p),
+                ConnKey::Partition(_) => ConnKey::Ordinary,
+            });
         }
         if !self.affine {
             return Ok(ConnKey::Ordinary);
@@ -1860,6 +2124,20 @@ impl AffineClient {
         }
     }
 
+    /// Looks up which connection owns an active or pending subscription id.
+    fn subscription_owner(&self, request: RequestId) -> Option<ConnKey> {
+        self.sub_conns
+            .get(&request)
+            .or_else(|| self.pending_subs.get(&request))
+            .copied()
+    }
+
+    /// Whether `partition` currently holds an open attached connection slot
+    /// (as opposed to a backoff entry or absent slot).
+    fn has_attached_slot(&self, partition: PartitionId) -> bool {
+        matches!(self.slots.get(&partition), Some(Slot::Attached(_)))
+    }
+
     /// Computes the owning partition for `message`.
     fn target_partition_for_message(&self, message: &Message) -> Option<PartitionId> {
         match message.kind {
@@ -1887,11 +2165,16 @@ impl AffineClient {
         if !self.affine {
             return false;
         }
+        let has_subs = self.has_subs_on(ConnKey::Partition(partition));
         let need_drop = match self.slots.get_mut(&partition) {
             Some(Slot::Attached(conn)) => {
-                if conn.is_idle_clean() && conn.probe_idle_closed() {
+                if !has_subs && conn.is_idle_clean() && conn.probe_idle_closed() {
                     true
-                } else if conn.is_over() && !conn.has_reconnect() && conn.waiting() == 0 {
+                } else if !has_subs
+                    && conn.is_over()
+                    && !conn.has_reconnect()
+                    && conn.waiting() == 0
+                {
                     true
                 } else {
                     return true;
@@ -1917,7 +2200,7 @@ impl AffineClient {
         };
         match self.dial_and_attach(partition) {
             Ok(Some(conn)) => {
-                self.slots.insert(partition, Slot::Attached(conn));
+                self.slots.insert(partition, Slot::Attached(Box::new(conn)));
                 true
             }
             Ok(None) | Err(_) => {
@@ -2032,7 +2315,7 @@ impl AffineClient {
         match key {
             ConnKey::Ordinary => Some(&self.ordinary),
             ConnKey::Partition(p) => match self.slots.get(&p) {
-                Some(Slot::Attached(conn)) => Some(conn),
+                Some(Slot::Attached(conn)) => Some(conn.as_ref()),
                 _ => None,
             },
         }
@@ -2042,7 +2325,7 @@ impl AffineClient {
         match key {
             ConnKey::Ordinary => Some(&mut self.ordinary),
             ConnKey::Partition(p) => match self.slots.get_mut(&p) {
-                Some(Slot::Attached(conn)) => Some(conn),
+                Some(Slot::Attached(conn)) => Some(conn.as_mut()),
                 _ => None,
             },
         }
@@ -2062,8 +2345,14 @@ impl AffineClient {
     }
 
     fn note_sent(&mut self, key: ConnKey, kind: Kind, request: RequestId) {
-        if kind == Kind::Subscribe {
-            self.pending_subs.insert(request, key);
+        match kind {
+            Kind::Subscribe => {
+                self.pending_subs.insert(request, key);
+            }
+            Kind::Unsubscribe => {
+                self.ending_subs.insert(request, key);
+            }
+            _ => {}
         }
         let count = self.in_flight.entry(key).or_insert(0);
         if *count == 0 {
@@ -2093,14 +2382,19 @@ impl AffineClient {
             }
             Reply::Push { .. } => {}
             _ => {
-                self.pending_subs.remove(&outbound.request);
-                if matches!(
+                let was_pending_sub = self.pending_subs.remove(&outbound.request).is_some();
+                let was_ending = self.ending_subs.remove(&outbound.request).is_some();
+                let was_active_sub = matches!(
                     outbound.reply,
                     Reply::Unsubscribed | Reply::Lagged { .. } | Reply::Refused(_)
-                ) {
-                    self.sub_conns.remove(&outbound.request);
+                ) && self.sub_conns.remove(&outbound.request).is_some();
+                // Unsolicited termination (`Lagged` or `Refused`) of an
+                // already-active subscription has no matching `in_flight`
+                // counter to decrement.
+                let unsolicited_sub_end = was_active_sub && !was_pending_sub && !was_ending;
+                if !unsolicited_sub_end {
+                    self.decrement_in_flight(key);
                 }
-                self.decrement_in_flight(key);
             }
         }
     }
@@ -2108,6 +2402,7 @@ impl AffineClient {
     fn observe_recv_error(&mut self, key: ConnKey, error: &io::Error) {
         if let Some(req) = outcome_unknown_request(error) {
             self.pending_subs.remove(&req);
+            self.ending_subs.remove(&req);
             self.decrement_in_flight(key);
         }
     }
@@ -2182,6 +2477,7 @@ impl AffineClient {
         self.in_flight.remove(&key);
         self.sub_conns.retain(|_, owner| *owner != key);
         self.pending_subs.retain(|_, owner| *owner != key);
+        self.ending_subs.retain(|_, owner| *owner != key);
         self.send_order.retain(|&k| k != key);
     }
 }
@@ -2196,7 +2492,7 @@ impl AffineClient {
 pub struct AffinePipeline<'a> {
     client: &'a mut AffineClient,
     max: usize,
-    open: HashMap<RequestId, usize>,
+    open: HashMap<RequestId, (usize, ConnKey)>,
     in_flight: usize,
     counted: HashMap<RequestId, usize>,
     before: usize,
@@ -2225,21 +2521,29 @@ impl AffinePipeline<'_> {
     /// globally unique request id.
     pub fn send(&mut self, message: Message) -> io::Result<RequestId> {
         self.make_room(1)?;
-        let request = self.client.send(message)?;
-        self.opened(request);
+        let (request, owner) = self.client.send_tracked(message)?;
+        self.opened(request, owner);
         Ok(request)
     }
 
     /// Queues a batch of messages (split per partition and attached limits)
     /// once there is room under
     /// [`max_in_flight`](AffinePipeline::max_in_flight).
+    ///
+    /// If a multi-connection batch fails partway through, every prefix chunk
+    /// that was already queued on a connection is still tracked in
+    /// [`in_flight`](AffinePipeline::in_flight) so its replies can be drained.
     pub fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
         self.make_room(messages.len())?;
-        self.client.send_batch(messages)?;
-        for message in messages.iter() {
-            self.opened(message.request);
+        let mut sent = Vec::with_capacity(messages.len());
+        let res = self.client.send_batch_tracked(messages, &mut sent);
+        for (request, owner) in sent {
+            self.opened(request, owner);
         }
-        Ok(())
+        if res.is_err() {
+            self.prune_dead_connections();
+        }
+        res
     }
 
     /// Returns the next reply or push from any connection, waiting if none has
@@ -2264,6 +2568,7 @@ impl AffinePipeline<'_> {
                 if let Some(req) = outcome_unknown_request(&error) {
                     self.answered(req);
                 }
+                self.prune_dead_connections();
                 Err(error)
             }
         }
@@ -2278,6 +2583,7 @@ impl AffinePipeline<'_> {
                     if let Some(req) = outcome_unknown_request(&error) {
                         self.answered(req);
                     }
+                    self.prune_dead_connections();
                     return Err(error);
                 }
             };
@@ -2290,8 +2596,11 @@ impl AffinePipeline<'_> {
         Ok(())
     }
 
-    fn opened(&mut self, request: RequestId) {
-        *self.open.entry(request).or_insert(0) += 1;
+    fn opened(&mut self, request: RequestId, owner: ConnKey) {
+        self.open
+            .entry(request)
+            .and_modify(|(count, _)| *count += 1)
+            .or_insert((1, owner));
         self.in_flight += 1;
     }
 
@@ -2307,13 +2616,37 @@ impl AffinePipeline<'_> {
     }
 
     fn answered(&mut self, request: RequestId) {
-        if let Some(count) = self.open.get_mut(&request) {
+        if let Some((count, _)) = self.open.get_mut(&request) {
             *count -= 1;
             if *count == 0 {
                 self.open.remove(&request);
             }
             self.in_flight -= 1;
         }
+    }
+
+    /// Removes tracked in-flight requests whose owning connection has died and
+    /// been dropped (so callers draining remaining live partitions never hang
+    /// waiting on a dead connection).
+    fn prune_dead_connections(&mut self) {
+        let mut dropped = 0usize;
+        let client = &*self.client;
+        self.open.retain(|req, (count, owner)| {
+            let alive = match *owner {
+                ConnKey::Ordinary => {
+                    !client.ordinary.is_over()
+                        || client.ordinary.has_reconnect()
+                        || client.ordinary.waiting() > 0
+                }
+                ConnKey::Partition(p) => matches!(client.slots.get(&p), Some(Slot::Attached(_))),
+            };
+            if !alive {
+                dropped += *count;
+                self.counted.remove(req);
+            }
+            alive
+        });
+        self.in_flight = self.in_flight.saturating_sub(dropped);
     }
 }
 
@@ -2567,7 +2900,7 @@ mod tests {
             max_batch_frame: 220,
             max_batch: 2,
         };
-        let messages = vec![
+        let messages = [
             Message::command(0, "deposit", "k1", "1"),
             Message::command(0, "deposit", "k2", "2"),
             Message::command(0, "deposit", "k3", "3"),
@@ -2575,7 +2908,7 @@ mod tests {
         ];
         let indices = [0, 1, 2, 3];
         let (chunks, overflow) = split_batch_indices(&messages, &indices, b"", &limits, false, 4);
-        assert_eq!(overflow, vec![3]);
-        assert_eq!(chunks, vec![vec![0, 1], vec![2]]);
+        assert_eq!(overflow, [3]);
+        assert_eq!(chunks, [vec![0, 1], vec![2]]);
     }
 }

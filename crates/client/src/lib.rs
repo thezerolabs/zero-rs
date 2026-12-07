@@ -2047,10 +2047,14 @@ impl Client {
     /// with the client's own word for a request it may not send again left
     /// as it is.
     fn take_next(&mut self) -> io::Result<Outbound> {
+        self.take_next_inner(true)
+    }
+
+    fn take_next_inner(&mut self, allow_redial: bool) -> io::Result<Outbound> {
         if let Some(outbound) = self.inbox.pop() {
             return Ok(outbound);
         }
-        let received = self.wait(|event| match event {
+        let received = self.wait_inner(Instant::now(), allow_redial, |event| match event {
             WireEvent::Outbound(outbound) => ControlFlow::Break(outbound),
             other => ControlFlow::Continue(other),
         });
@@ -2601,18 +2605,54 @@ impl Client {
             })
     }
 
+    /// Whether `failure` represents an idle connection closure by the server
+    /// (rather than an authentication, protocol, or client-refused error).
+    fn is_idle_failure(failure: &Failure) -> bool {
+        matches!(
+            failure,
+            Failure::Wire(ClientError::GoneAway {
+                code: RefusalCode::ShuttingDown,
+                detail,
+            }) if detail.contains("idle")
+        )
+    }
+
+    /// Whether `error` discovered while probing an otherwise-healthy quiet
+    /// connection represents an idle server closure (idle `GOAWAY`, clean EOF,
+    /// or reset) rather than a non-idle fatal error.
+    fn is_idle_probe_error(error: &io::Error) -> bool {
+        match error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ClientError>())
+        {
+            Some(ClientError::GoneAway {
+                code: RefusalCode::ShuttingDown,
+                detail,
+            }) => detail.contains("idle"),
+            Some(ClientError::Closed) => true,
+            Some(_) => false,
+            None => matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            ),
+        }
+    }
+
     /// Checks without blocking whether an idle connection has already been
     /// closed by the server (`GOAWAY` or EOF) before writing a new request.
     ///
     /// Performs zero syscalls when the connection was active within half the
-    /// server's advertised idle timeout. Returns `true` when the connection is
-    /// dead and cannot reconnect on its own (so [`AffineClient`] can forget
-    /// and recreate it). When reconnect is enabled and a reconnectable close is
+    /// server's advertised idle timeout. Returns `true` only when the
+    /// connection was closed for idleness and cannot reconnect on its own (so
+    /// [`AffineClient`] can forget and recreate it without masking non-idle
+    /// fatal errors). When reconnect is enabled and a reconnectable close is
     /// observed, transitions the connection to `down` so the next call redials
     /// and re-attaches before sending.
     pub(crate) fn probe_idle_closed(&mut self) -> bool {
-        if self.failed.is_some() || self.write_end.is_some() {
-            return self.again.is_none();
+        if let Some(failure) = self.failed.as_ref().or(self.write_end.as_ref()) {
+            return self.again.is_none() && Client::is_idle_failure(failure);
         }
         if self.down {
             return false;
@@ -2628,26 +2668,28 @@ impl Client {
         }
         let read_res = self.read_ahead().and_then(|_| self.take_arrived());
         if let Err(error) = read_res {
-            if self.again.is_some() && self.recover(error).is_ok() {
+            if self.again.is_some() {
+                let _ = self.recover(error);
                 return false;
             }
-            return true;
+            return Client::is_idle_probe_error(&error);
         }
         if self.rpos == self.rlen
             && self.codec.pending() == 0
             && let Some(error) = self.read_ended()
         {
-            if self.again.is_some() && self.recover(error).is_ok() {
+            if self.again.is_some() {
+                let _ = self.recover(error);
                 return false;
             }
-            return true;
+            return Client::is_idle_probe_error(&error);
         }
-        self.failed.is_some() || self.write_end.is_some()
+        false
     }
 
-    /// Attempts to return one already-arrived or non-blockingly readable
-    /// outbound message without waiting for the server.
-    pub(crate) fn try_recv_nonblocking(&mut self) -> io::Result<Option<Outbound>> {
+    /// Pops one already-decoded outbound message from the local inbox or
+    /// replay queue without performing any socket I/O.
+    pub(crate) fn pop_buffered(&mut self) -> io::Result<Option<Outbound>> {
         if let Some(outbound) = self.inbox.pop() {
             return self.delivered(outbound).map(Some);
         }
@@ -2655,6 +2697,34 @@ impl Client {
             if let WireEvent::Outbound(outbound) = event {
                 return self.delivered(outbound).map(Some);
             }
+        }
+        Ok(None)
+    }
+
+    /// If this connection is currently down awaiting reconnect, redials it
+    /// (and re-attaches if attached) using `deadline` rather than a short poll
+    /// slice, then flushes its re-queued backlog.
+    pub(crate) fn redial_if_down(
+        &mut self,
+        deadline: Option<Instant>,
+        started: Instant,
+    ) -> io::Result<()> {
+        if !self.down {
+            return Ok(());
+        }
+        self.redial(deadline)?;
+        match self.send_queued(Some(started)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => self.recover(error),
+        }
+    }
+
+    /// Attempts to return one already-arrived or non-blockingly readable
+    /// outbound message without waiting for the server.
+    pub(crate) fn try_recv_nonblocking(&mut self) -> io::Result<Option<Outbound>> {
+        if let Some(outbound) = self.pop_buffered()? {
+            return Ok(Some(outbound));
         }
         if let Some(failure) = &self.failed {
             return Err(failure.to_error());
@@ -2664,47 +2734,43 @@ impl Client {
         }
         let read_res = self.read_ahead().and_then(|_| self.take_arrived());
         if let Err(error) = read_res {
-            self.recover(error)?;
-            if let Some(outbound) = self.inbox.pop() {
-                return self.delivered(outbound).map(Some);
+            let recovered = self.recover(error);
+            if let Some(outbound) = self.pop_buffered()? {
+                return Ok(Some(outbound));
             }
-            while let Some(event) = self.replay.pop() {
-                if let WireEvent::Outbound(outbound) = event {
-                    return self.delivered(outbound).map(Some);
-                }
-            }
+            recovered?;
             return Ok(None);
         }
-        if let Some(outbound) = self.inbox.pop() {
-            return self.delivered(outbound).map(Some);
+        if let Some(outbound) = self.pop_buffered()? {
+            return Ok(Some(outbound));
         }
         if self.rpos == self.rlen
             && self.codec.pending() == 0
             && let Some(error) = self.read_ended()
         {
-            self.recover(error)?;
-            if let Some(outbound) = self.inbox.pop() {
-                return self.delivered(outbound).map(Some);
+            let recovered = self.recover(error);
+            if let Some(outbound) = self.pop_buffered()? {
+                return Ok(Some(outbound));
             }
-            while let Some(event) = self.replay.pop() {
-                if let WireEvent::Outbound(outbound) = event {
-                    return self.delivered(outbound).map(Some);
-                }
-            }
+            recovered?;
             return Ok(None);
         }
         Ok(None)
     }
 
     /// Waits for the next outbound message for at most `timeout` (clamped by
-    /// any shorter read timeout already configured on this client).
+    /// any shorter read timeout already configured on this client), without
+    /// driving a short-slice reconnect and restoring the caller's read timeout
+    /// before [`delivered`](Client::delivered) so boundary resolution is never
+    /// starved by a short polling slice.
     pub(crate) fn recv_within(&mut self, timeout: Duration) -> io::Result<Outbound> {
         let prev = self.read_timeout;
         let bound = prev.map_or(timeout, |limit| limit.min(timeout));
         self.read_timeout = Some(bound.max(Duration::from_millis(1)));
-        let res = self.recv();
+        let taken = self.take_next_inner(false);
         self.read_timeout = prev;
-        res
+        let outbound = taken?;
+        self.delivered(outbound)
     }
 
     /// Checks that requests can still be sent, and sends what is queued if
@@ -2852,6 +2918,15 @@ impl Client {
     fn wait_from<T>(
         &mut self,
         started: Instant,
+        pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
+    ) -> io::Result<T> {
+        self.wait_inner(started, true, pick)
+    }
+
+    fn wait_inner<T>(
+        &mut self,
+        started: Instant,
+        allow_redial: bool,
         mut pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
     ) -> io::Result<T> {
         if let Some(failure) = &self.failed
@@ -2891,6 +2966,9 @@ impl Client {
                 return Err(failure.to_error());
             }
             if self.down {
+                if !allow_redial {
+                    return Err(timed_out("connection awaiting reconnect"));
+                }
                 self.redial(self.deadline(started))?;
                 continue;
             }
@@ -3597,9 +3675,7 @@ impl Client {
                 Ok(n) => {
                     self.codec.advance(n);
                     stalled = None;
-                    if self.keepalive.is_some() {
-                        self.last_sent = Instant::now();
-                    }
+                    self.last_sent = Instant::now();
                     self.top_up();
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -3655,9 +3731,7 @@ impl Client {
                 Err(error) => return Err(self.writes_over(Failure::from_io(&error))),
             }
         }
-        if self.keepalive.is_some() {
-            self.last_sent = Instant::now();
-        }
+        self.last_sent = Instant::now();
         if self.ping_queued {
             self.ping_queued = false;
             if self.pong_wait.is_some() {

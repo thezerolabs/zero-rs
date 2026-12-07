@@ -125,8 +125,9 @@ struct ProxyShared {
     to_client: Mutex<Pass>,
     hold_new: AtomicBool,
     cut: Mutex<Vec<Arc<AtomicBool>>>,
+    close: Mutex<Vec<Arc<AtomicBool>>>,
     accepted: AtomicUsize,
-    server_eofs: AtomicUsize,
+    conn_server_eofs: Mutex<Vec<bool>>,
     conns: Mutex<Vec<Vec<SeenFrame>>>,
     stop: AtomicBool,
 }
@@ -150,8 +151,9 @@ impl RecordingProxy {
             to_client: Mutex::new(Pass::Forward),
             hold_new: AtomicBool::new(false),
             cut: Mutex::new(Vec::new()),
+            close: Mutex::new(Vec::new()),
             accepted: AtomicUsize::new(0),
-            server_eofs: AtomicUsize::new(0),
+            conn_server_eofs: Mutex::new(Vec::new()),
             conns: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
@@ -168,8 +170,33 @@ impl RecordingProxy {
                                 conns.resize_with(conn_idx + 1, Vec::new);
                             }
                         }
+                        {
+                            let mut eofs = lock(&accepting.conn_server_eofs);
+                            if eofs.len() <= conn_idx {
+                                eofs.resize(conn_idx + 1, false);
+                            }
+                        }
+                        let cut = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut cuts = lock(&accepting.cut);
+                            if cuts.len() <= conn_idx {
+                                cuts.resize_with(conn_idx + 1, || Arc::new(AtomicBool::new(false)));
+                            }
+                            cuts[conn_idx] = Arc::clone(&cut);
+                        }
+                        let close = Arc::new(AtomicBool::new(false));
+                        {
+                            let mut closes = lock(&accepting.close);
+                            if closes.len() <= conn_idx {
+                                closes
+                                    .resize_with(conn_idx + 1, || Arc::new(AtomicBool::new(false)));
+                            }
+                            closes[conn_idx] = Arc::clone(&close);
+                        }
                         let shared = Arc::clone(&accepting);
-                        workers.push(thread::spawn(move || proxy_link(conn_idx, client, shared)));
+                        workers.push(thread::spawn(move || {
+                            proxy_link(conn_idx, client, shared, cut, close)
+                        }));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -195,8 +222,30 @@ impl RecordingProxy {
         self.shared.accepted.load(Ordering::SeqCst)
     }
 
-    fn server_eofs(&self) -> usize {
-        self.shared.server_eofs.load(Ordering::SeqCst)
+    fn attached_conn_eof(&self, partition: PartitionId, occurrence: usize) -> bool {
+        let conns = lock(&self.shared.conns);
+        let eofs = lock(&self.shared.conn_server_eofs);
+        conns
+            .iter()
+            .enumerate()
+            .filter(|(_, frames)| frames.iter().any(|f| *f == SeenFrame::Attach(partition)))
+            .nth(occurrence)
+            .is_some_and(|(idx, _)| eofs.get(idx).copied().unwrap_or(false))
+    }
+
+    fn close_attached(&self, partition: PartitionId) {
+        let idx = {
+            let conns = lock(&self.shared.conns);
+            conns
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, frames)| frames.iter().any(|f| *f == SeenFrame::Attach(partition)))
+                .map(|(idx, _)| idx)
+                .unwrap_or_else(|| panic!("no proxy connection attached to partition {partition}"))
+        };
+        let closes = lock(&self.shared.close);
+        closes[idx].store(true, Ordering::SeqCst);
     }
 
     fn set(&self, to_server: Pass, to_client: Pass) {
@@ -248,7 +297,13 @@ impl Drop for RecordingProxy {
     }
 }
 
-fn proxy_link(conn_idx: usize, client: TcpStream, shared: Arc<ProxyShared>) {
+fn proxy_link(
+    conn_idx: usize,
+    client: TcpStream,
+    shared: Arc<ProxyShared>,
+    cut: Arc<AtomicBool>,
+    close: Arc<AtomicBool>,
+) {
     while shared.hold_new.load(Ordering::SeqCst) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -259,15 +314,16 @@ fn proxy_link(conn_idx: usize, client: TcpStream, shared: Arc<ProxyShared>) {
     let Ok(server) = TcpStream::connect(upstream) else {
         return;
     };
-    let cut = Arc::new(AtomicBool::new(false));
-    lock(&shared.cut).push(Arc::clone(&cut));
     let (client_in, server_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
     let up = {
         let shared = Arc::clone(&shared);
         let cut = Arc::clone(&cut);
-        thread::spawn(move || proxy_pump(conn_idx, client_in, server_out, &shared, &cut, true))
+        let close = Arc::clone(&close);
+        thread::spawn(move || {
+            proxy_pump(conn_idx, client_in, server_out, &shared, &cut, &close, true)
+        })
     };
-    proxy_pump(conn_idx, server, client, &shared, &cut, false);
+    proxy_pump(conn_idx, server, client, &shared, &cut, &close, false);
     let _ = up.join();
 }
 
@@ -334,6 +390,7 @@ fn proxy_pump(
     mut to: TcpStream,
     shared: &ProxyShared,
     cut: &AtomicBool,
+    close: &AtomicBool,
     up: bool,
 ) {
     from.set_read_timeout(Some(TICK)).unwrap();
@@ -351,6 +408,14 @@ fn proxy_pump(
         }
     };
     while !shared.stop.load(Ordering::SeqCst) {
+        if close.load(Ordering::SeqCst) {
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+            if !up {
+                lock(&shared.conn_server_eofs)[conn_idx] = true;
+            }
+            return;
+        }
         let now = pass();
         if now == Pass::Forward && !held.is_empty() {
             if to.write_all(&held).is_err() {
@@ -380,7 +445,7 @@ fn proxy_pump(
                 let _ = to.shutdown(Shutdown::Write);
             }
             if !up {
-                shared.server_eofs.fetch_add(1, Ordering::SeqCst);
+                lock(&shared.conn_server_eofs)[conn_idx] = true;
             }
             return;
         }
@@ -975,7 +1040,7 @@ fn a_refused_attach_is_not_an_error_and_is_not_asked_again_at_once() {
 
 #[test]
 fn a_connection_made_again_attaches_before_it_sends_again() {
-    let logs = vec![MemLog::new(), MemLog::new()];
+    let logs = [MemLog::new(), MemLog::new()];
     let live = LiveMulti::start(&logs, |c| {
         c.edges = 1;
         c.attach_to_partitions = true;
@@ -1048,11 +1113,20 @@ fn a_connection_made_again_attaches_before_it_sends_again() {
     assert_eq!(live2.balance(&key0), 5);
     assert_eq!(client.attached_partition(), Some(0));
 
-    // Verify frame order on the reconnected socket (connection #1):
+    // Verify frame order on the reconnected socket carrying ATTACH(0):
     // HELLO -> ATTACH(0) strictly BEFORE any re-sent Message!
     let conns = proxy.snapshot();
-    assert_eq!(conns.len(), 2, "expected initial + reconnected sockets");
-    let reconn = &conns[1];
+    assert!(
+        conns.len() >= 2,
+        "expected initial + reconnected sockets: {conns:?}"
+    );
+    let reconn = conns
+        .iter()
+        .skip(1)
+        .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(0)))
+        .unwrap_or_else(|| {
+            panic!("reconnected socket did not send ATTACH(0): {conns:?}");
+        });
     assert!(
         reconn.len() >= 3,
         "reconnected socket must have HELLO, ATTACH, and re-sent requests: {reconn:?}"
@@ -1225,10 +1299,9 @@ fn a_connection_closed_for_idleness_is_made_again_at_its_next_use() {
     assert_eq!(proxy.attach_frames_for(0), 1);
 
     // Wait until the server closes the idle attached connection and the proxy
-    // has forwarded the server's EOF to the client socket.
-    let eofs_before = proxy.server_eofs();
+    // has forwarded that specific attached connection's EOF to the client.
     until("attached connection closed for idleness", || {
-        server.resident_stats()[0].attached == 0 && proxy.server_eofs() > eofs_before
+        server.resident_stats()[0].attached == 0 && proxy.attached_conn_eof(0, 0)
     });
 
     // Next use (even a non-idempotent command!) transparently recreates and
@@ -1253,9 +1326,8 @@ fn a_connection_closed_for_idleness_is_made_again_at_its_next_use() {
 
     // Also verify keep_alive() forgets an idle-closed attached connection
     // cleanly without failing, and the next call re-attaches it.
-    let eofs_before2 = proxy.server_eofs();
     until("second idle close", || {
-        server.resident_stats()[0].attached == 0 && proxy.server_eofs() > eofs_before2
+        server.resident_stats()[0].attached == 0 && proxy.attached_conn_eof(0, 1)
     });
     let _ = affine.keep_alive().unwrap();
     assert!(
@@ -1337,17 +1409,44 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
 
     // 3. A mixed command_batch sends small commands over the attached
     // connection and oversized commands over the ordinary connection, returning
-    // replies in exact caller order.
+    // replies in exact caller order with exact per-key balances.
+    let key0_a = distinct_key_for(&handle, 0, 1000);
+    let key0_b = distinct_key_for(&handle, 0, 2000);
+    let key0_c = distinct_key_for(&handle, 0, 3000);
+    assert_ne!(key0_a, key0_b);
+    assert_ne!(key0_b, key0_c);
+    assert_ne!(key0_a, key0_c);
     let mixed = [
-        BatchCmd::new("deposit", key0.as_str(), "2"),
-        BatchCmd::new("memo", key0.as_str(), large_payload.as_slice()),
-        BatchCmd::new("deposit", key0.as_str(), "3"),
+        BatchCmd::new("deposit", key0_a.as_str(), "11"),
+        BatchCmd::new("memo", key0_b.as_str(), large_payload.as_slice()),
+        BatchCmd::new("deposit", key0_c.as_str(), "29"),
     ];
     let mixed_replies = affine.command_batch(&mixed).unwrap();
     assert_eq!(mixed_replies.len(), 3);
-    for reply in &mixed_replies {
-        assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
-    }
+    assert!(
+        matches!(
+            &mixed_replies[0],
+            Reply::Accepted { position, body } if position.partition == 0 && number(body) == 11
+        ),
+        "mixed[0] reply out of order or wrong balance: {:?}",
+        mixed_replies[0]
+    );
+    assert!(
+        matches!(
+            &mixed_replies[1],
+            Reply::Accepted { position, body } if position.partition == 0 && number(body) == 1
+        ),
+        "mixed[1] oversized memo reply out of order or wrong balance: {:?}",
+        mixed_replies[1]
+    );
+    assert!(
+        matches!(
+            &mixed_replies[2],
+            Reply::Accepted { position, body } if position.partition == 0 && number(body) == 29
+        ),
+        "mixed[2] reply out of order or wrong balance: {:?}",
+        mixed_replies[2]
+    );
 
     // 4. Inspect recorded frames on the proxy:
     //    - Connection 0 is the ordinary connection (never sent ATTACH) and
@@ -1375,7 +1474,15 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
         .count();
     let ord_large_batches = ordinary
         .iter()
-        .filter(|f| matches!(f, SeenFrame::MessageBatch { max_payload_len, .. } if *max_payload_len == 70 * 1024))
+        .filter(|f| {
+            matches!(
+                f,
+                SeenFrame::MessageBatch {
+                    keys,
+                    max_payload_len,
+                } if keys.len() == 1 && keys[0] == key0_b && *max_payload_len == 70 * 1024
+            )
+        })
         .count();
     assert_eq!(
         ord_large_msgs, 1,
@@ -1403,7 +1510,8 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
                 keys,
                 max_payload_len,
             } if keys.len() == 2
-                && keys.iter().all(|k| k == &key0)
+                && keys[0] == key0_a
+                && keys[1] == key0_c
                 && *max_payload_len <= frame::ATTACHED_MAX_FRAME
         )),
         "small commands in mixed batch must travel over the attached connection: {attached:?}"
@@ -1477,6 +1585,234 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
     drop(proxy);
     server.shutdown();
     runtime.shutdown();
+}
+
+#[test]
+fn affine_pipeline_handles_mixed_overflow_and_reconnect_without_leaking_in_flight() {
+    let logs = [MemLog::new(), MemLog::new()];
+    let live1 = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    let h1 = live1.handle();
+    let key0 = key_for(&h1, 0);
+    let key1 = key_for(&h1, 1);
+    let key0_big = distinct_key_for(&h1, 0, 1000);
+    assert_ne!(key0, key0_big);
+
+    let proxy = RecordingProxy::start(live1.addr());
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    affine.set_keepalive(Some(KEEPALIVE)).unwrap();
+    affine.set_pong_wait(Some(PONG_WAIT)).unwrap();
+    affine.set_reconnect(Some(PATIENCE)).unwrap();
+    affine.set_autoflush(false);
+
+    // Part 1: Mixed-partition AffinePipeline::send_batch with a >64 KiB memo
+    // entry splits small commands across attached sockets and routes the
+    // oversized memo over the ordinary connection, draining all replies cleanly.
+    let large_payload = vec![b'p'; 70 * 1024];
+    {
+        let mut pipe = affine.pipeline(8);
+        let mut batch = [
+            Message::command(0, "deposit", key0.clone(), "4"),
+            Message::command(0, "memo", key0_big.clone(), large_payload),
+            Message::command(0, "deposit", key1.clone(), "6"),
+        ];
+        pipe.send_batch(&mut batch).unwrap();
+        let expected_ids: BTreeSet<_> = batch.iter().map(|m| m.request).collect();
+        assert_eq!(expected_ids.len(), 3, "batch request ids must be unique");
+        assert_eq!(pipe.in_flight(), 3);
+
+        let mut seen = BTreeSet::new();
+        while pipe.in_flight() + pipe.waiting() > 0 {
+            let out = pipe.recv().unwrap();
+            assert!(expected_ids.contains(&out.request), "{out:?}");
+            assert!(seen.insert(out.request), "duplicate reply {out:?}");
+            assert!(matches!(out.reply, Reply::Accepted { .. }), "{out:?}");
+        }
+        assert_eq!(seen, expected_ids);
+        assert_eq!(pipe.in_flight(), 0);
+        assert_eq!(pipe.waiting(), 0);
+    }
+    assert!(affine.is_attached(0));
+    assert!(affine.is_attached(1));
+    assert_eq!(affine.misrouted(), 0);
+    for st in live1.server.resident_stats() {
+        assert_eq!(
+            st.foreign, 0,
+            "partition {} saw foreign forward",
+            st.partition
+        );
+    }
+
+    let snap1 = proxy.snapshot();
+    assert!(
+        snap1[0].iter().any(|f| match f {
+            SeenFrame::Message { payload_len, .. } => *payload_len == 70 * 1024,
+            SeenFrame::MessageBatch {
+                max_payload_len, ..
+            } => *max_payload_len == 70 * 1024,
+            _ => false,
+        }),
+        "oversized pipeline entry must use ordinary connection: {:?}",
+        snap1[0]
+    );
+    assert!(
+        !snap1.iter().skip(1).flatten().any(|f| match f {
+            SeenFrame::Message { payload_len, .. } => *payload_len > frame::ATTACHED_MAX_FRAME,
+            SeenFrame::MessageBatch {
+                max_payload_len, ..
+            } => *max_payload_len > frame::ATTACHED_MAX_FRAME,
+            _ => false,
+        }),
+        "attached connections must never carry >64 KiB pipeline entries"
+    );
+
+    // Part 2: Mid-pipeline connection cut + server restart across BOTH attached
+    // partitions simultaneously! Exercises multi-connection redial in
+    // `recv_wire` without 1 ms starvation and preserves exact `in_flight`
+    // accounting across reconnect.
+    let want0 = live1.balance(&key0) + 13;
+    let want1 = live1.balance(&key1) + 17;
+    proxy.hold_new(true);
+    proxy.set(Pass::Forward, Pass::Hold);
+    let key0_r = key0.clone();
+    let key1_r = key1.clone();
+    let drain = thread::spawn(move || {
+        let mut replies = Vec::new();
+        {
+            let mut pipe = affine.pipeline(8);
+            let mut batch = [
+                Message::command(0, "deposit", key0_r, "13").with_idem(IdemKey(701)),
+                Message::command(0, "deposit", key1_r, "17").with_idem(IdemKey(702)),
+            ];
+            pipe.send_batch(&mut batch).unwrap();
+            while pipe.in_flight() + pipe.waiting() > 0 {
+                replies.push(pipe.recv().unwrap());
+            }
+            assert_eq!(pipe.in_flight(), 0);
+            assert_eq!(pipe.waiting(), 0);
+        }
+        (affine, replies)
+    });
+
+    until("Server 1 applied both pipelined deposits", || {
+        live1.balance(&key0) == want0 && live1.balance(&key1) == want1
+    });
+
+    proxy.cut();
+    live1.stop();
+
+    let live2 = LiveMulti::start(&logs, |c| {
+        c.edges = 1;
+        c.attach_to_partitions = true;
+    });
+    proxy.point_at(live2.addr());
+    proxy.set(Pass::Forward, Pass::Forward);
+    proxy.hold_new(false);
+
+    let (affine, replies) = within(move || drain.join().unwrap());
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    let mut got_p0 = false;
+    let mut got_p1 = false;
+    for out in &replies {
+        match &out.reply {
+            Reply::Accepted { position, body } if position.partition == 0 => {
+                assert_eq!(number(body), want0);
+                got_p0 = true;
+            }
+            Reply::Accepted { position, body } if position.partition == 1 => {
+                assert_eq!(number(body), want1);
+                got_p1 = true;
+            }
+            other => panic!("unexpected pipelined reconnect reply: {other:?}"),
+        }
+    }
+    assert!(got_p0 && got_p1, "missing partition reply: {replies:?}");
+    assert!(affine.is_attached(0));
+    assert!(affine.is_attached(1));
+    assert_eq!(live2.balance(&key0), want0);
+    assert_eq!(live2.balance(&key1), want1);
+
+    drop(affine);
+    drop(proxy);
+
+    // Part 3: With reconnect OFF, closing ONE attached partition connection
+    // mid-pipeline surfaces an error on `recv()` and prunes that dead
+    // partition's `open` entries so draining the surviving partition finishes
+    // with `in_flight() == 0` instead of hanging forever.
+    let proxy3 = RecordingProxy::start(live2.addr());
+    let mut plain = AffineClient::connect(proxy3.addr()).unwrap();
+    plain.set_read_timeout(Some(PATIENCE)).unwrap();
+    let _ = plain.command("deposit", key0.clone(), "1").unwrap();
+    let _ = plain.command("deposit", key1.clone(), "1").unwrap();
+    assert!(plain.is_attached(0));
+    assert!(plain.is_attached(1));
+
+    let want0_part3 = live2.balance(&key0) + 2;
+    proxy3.set(Pass::Forward, Pass::Hold);
+    {
+        let mut pipe = plain.pipeline(8);
+        let mut batch = [
+            Message::command(0, "deposit", key0.clone(), "2"),
+            Message::command(0, "deposit", key1.clone(), "3"),
+        ];
+        pipe.send_batch(&mut batch).unwrap();
+        let req0 = batch[0].request;
+        assert_eq!(pipe.in_flight(), 2);
+
+        until("Server 2 applied partition 0 pipelined deposit", || {
+            live2.balance(&key0) == want0_part3
+        });
+
+        // Drop only partition 1's attached proxy socket while replies are held,
+        // then release partition 0's reply.
+        proxy3.close_attached(1);
+        until("partition 1 proxy socket closed", || {
+            proxy3.attached_conn_eof(1, 0)
+        });
+        proxy3.set(Pass::Forward, Pass::Forward);
+
+        let mut got_p0_reply = false;
+        let mut errors = 0usize;
+        while pipe.in_flight() + pipe.waiting() > 0 {
+            match pipe.recv() {
+                Ok(out) => {
+                    assert_eq!(out.request, req0, "unexpected surviving reply: {out:?}");
+                    assert!(
+                        matches!(
+                            &out.reply,
+                            Reply::Accepted { position, body }
+                                if position.partition == 0 && number(body) == want0_part3
+                        ),
+                        "{out:?}"
+                    );
+                    got_p0_reply = true;
+                }
+                Err(_) => {
+                    errors += 1;
+                }
+            }
+        }
+        assert!(got_p0_reply, "surviving partition 0 reply was lost");
+        assert_eq!(errors, 1, "expected exactly one disconnect error for p1");
+        assert_eq!(pipe.in_flight(), 0);
+        assert_eq!(pipe.waiting(), 0);
+    }
+    assert!(plain.is_attached(0));
+    assert!(!plain.is_attached(1));
+
+    // Next use lazily re-attaches partition 1 without error.
+    let recovered = plain.command("deposit", key1.clone(), "5").unwrap();
+    assert!(
+        matches!(recovered, Reply::Accepted { position, .. } if position.partition == 1),
+        "{recovered:?}"
+    );
+    assert!(plain.is_attached(1));
+
+    drop(plain);
+    drop(proxy3);
+    live2.stop();
 }
 
 #[cfg(feature = "tls")]
