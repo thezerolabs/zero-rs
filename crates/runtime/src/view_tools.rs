@@ -3258,7 +3258,12 @@ fn scan_wal_segment_for_anchor(
         } else {
             let flags = le_u32(&h, 40);
             let low = flags & ((1u32 << WAL_PAD_SHIFT) - 1);
-            if low != 0 {
+            let bad_flags = if format == 5 {
+                (low & !0xff) != 0 || (low & 0x0f) > ((low >> 4) & 0x0f)
+            } else {
+                low != 0
+            };
+            if bad_flags {
                 return Err(ViewToolError::Corrupt(format!(
                     "WAL segment {name} unknown batch flags {low:#x} at offset {offset}"
                 )));
@@ -4989,6 +4994,54 @@ mod tests {
         let ro = ReadOnlyDir::open(&wal_path).unwrap();
         let err =
             scan_wal_segment_for_anchor(&*ro, 1, "0000000001.seg", Lsn(1), Lsn(1)).unwrap_err();
+        assert!(
+            matches!(err, ViewToolError::Corrupt(ref m) if m.contains("unknown batch flags")),
+            "{err:?}"
+        );
+
+        // Format 3 still rejects non-zero low flags; format 5 accepts valid
+        // `(c, k)` (`c <= k`, bits 8..16 zero) and rejects `c > k` or high bits.
+        let secret = 0x1234_5678_9abc_def0u64;
+        let write_keyed = |fname: &str, fmt: u8, low_flags: u32| {
+            let mut s = vec![0u8; seg_len];
+            s[0..7].copy_from_slice(b"ZRWAL\0\0");
+            s[7] = fmt;
+            s[8..16].copy_from_slice(&1u64.to_le_bytes());
+            s[16..24].copy_from_slice(&1u64.to_le_bytes());
+            s[24..32].copy_from_slice(&(seg_len as u64).to_le_bytes());
+            s[48..56].copy_from_slice(&secret.to_le_bytes());
+            let sc = crc32c(&s[..60]);
+            s[60..64].copy_from_slice(&sc.to_le_bytes());
+            let bh = &mut s[64..112];
+            bh[0..4].copy_from_slice(b"ZRB3");
+            bh[4..8].copy_from_slice(&1u32.to_le_bytes());
+            bh[8..16].copy_from_slice(&1u64.to_le_bytes());
+            bh[32..36].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            bh[36..40].copy_from_slice(&crc32c(&body).to_le_bytes());
+            bh[40..44].copy_from_slice(&low_flags.to_le_bytes());
+            let seal = wal_check_v3(secret, &bh[..44]);
+            bh[44..48].copy_from_slice(&seal.to_le_bytes());
+            s[112..112 + body.len()].copy_from_slice(&body);
+            fs::write(wal_path.join(fname), &s).unwrap();
+        };
+        write_keyed("f3-bad.seg", 3, 0x30);
+        let err = scan_wal_segment_for_anchor(&*ro, 1, "f3-bad.seg", Lsn(1), Lsn(1)).unwrap_err();
+        assert!(
+            matches!(err, ViewToolError::Corrupt(ref m) if m.contains("unknown batch flags")),
+            "{err:?}"
+        );
+        write_keyed("f5-ok.seg", 5, 0x32); // c=2, k=3
+        assert!(scan_wal_segment_for_anchor(&*ro, 1, "f5-ok.seg", Lsn(1), Lsn(1)).is_ok());
+        write_keyed("f5-c-gt-k.seg", 5, 0x34); // c=4 > k=3
+        let err =
+            scan_wal_segment_for_anchor(&*ro, 1, "f5-c-gt-k.seg", Lsn(1), Lsn(1)).unwrap_err();
+        assert!(
+            matches!(err, ViewToolError::Corrupt(ref m) if m.contains("unknown batch flags")),
+            "{err:?}"
+        );
+        write_keyed("f5-hi-bit.seg", 5, 0x0100); // reserved bit 8 set
+        let err =
+            scan_wal_segment_for_anchor(&*ro, 1, "f5-hi-bit.seg", Lsn(1), Lsn(1)).unwrap_err();
         assert!(
             matches!(err, ViewToolError::Corrupt(ref m) if m.contains("unknown batch flags")),
             "{err:?}"

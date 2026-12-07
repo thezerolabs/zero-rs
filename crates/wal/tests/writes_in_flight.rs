@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use zr_base::Rng;
 use zr_core::{Log, LogError, Lsn, Records};
-use zr_io::{Dir, Faults, SimClock, SimDisk};
+use zr_io::{Dir, DirLock, Faults, File, Pending, SimClock, SimDisk};
 
-use zero_rs_wal::{LogSecret, Wal, WalConfig};
+use zero_rs_wal::{LogSecret, Wal, WalConfig, scan_copied_segment};
 
 const DIR: &str = "wal";
 const SECRET: LogSecret = LogSecret::new(0x12c2_0000_cafe_babe);
@@ -940,6 +940,190 @@ fn padding_bytes_per_command_matches_write_unit_formula() {
                     "pad/cmd bounded strictly below unit/n"
                 );
             }
+        }
+    }
+}
+
+struct FlipFlushOnSeg {
+    inner: Arc<dyn Dir>,
+    disk: Arc<SimDisk>,
+    target: &'static str,
+}
+
+impl Dir for FlipFlushOnSeg {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        if name == self.target {
+            self.disk.set_shared_full_flush(false);
+        }
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[test]
+fn roll_on_updates_stale_k_flag_when_concurrency_rises_across_roll() {
+    let clock = SimClock::new(0);
+    let disk = Arc::new(SimDisk::new(701, clock.clone()));
+    disk.set_faults(Faults {
+        flush_latency: (10_000, 10_000),
+        ..clean_faults()
+    });
+    disk.set_write_unit(4096);
+
+    let dir = disk.dir(DIR).writes_in_flight(4).unwrap();
+    // Clamp segment 1's effective concurrency to 1 while encoding the roll.
+    disk.set_shared_full_flush(true);
+    let wrapped: Arc<dyn Dir> = Arc::new(FlipFlushOnSeg {
+        inner: dir,
+        disk: Arc::clone(&disk),
+        target: "0000000002.seg",
+    });
+
+    // 16 KiB holds 4 aligned 4 KiB batches per segment.
+    let seg_size = 16 * 1024;
+    let mut wal = Wal::open_with_secret(
+        wrapped,
+        WalConfig {
+            segment_size: seg_size,
+            reuse_segments: 0,
+            writes_in_flight: 4,
+        },
+        SECRET,
+    )
+    .unwrap();
+    assert_eq!(wal.appends_in_flight(), 1);
+    for i in 1..=4u8 {
+        assert_eq!(
+            append_sync(&mut wal, &clock, &[i; 64]).unwrap(),
+            Lsn(i as u64)
+        );
+    }
+    let seg1 = disk.read_file(DIR, "0000000001.seg").unwrap();
+    assert_eq!(seg1[SEG_HEADER + 40], 0x00, "seg 1 encoded k=0");
+
+    // Batch 5 rolls onto segment 2; opening segment 2 clears shared_full_flush
+    // so new_k rises from 0 to 3 inside roll_on.
+    assert_eq!(append_sync(&mut wal, &clock, &[5; 64]).unwrap(), Lsn(5));
+    assert_eq!(wal.appends_in_flight(), 4);
+    let seg2 = disk.read_file(DIR, "0000000002.seg").unwrap();
+    assert_eq!(
+        seg2[SEG_HEADER + 40],
+        0x30,
+        "seg 2 batch 0 must update k_flag to 3 (c=0) and re-seal"
+    );
+
+    // Overlap batch 6 and batch 7 on segment 2, then emulate a crash leaving
+    // batch 6 with an unreadable torn header (half-written) and batch 7 with
+    // non-zero torn noise past batch 6's unit.
+    wal.begin_append(&recs(&[&[6; 64]])).unwrap();
+    wal.begin_append(&recs(&[&[7; 64]])).unwrap();
+    clock.advance(500_000);
+    assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(6));
+    assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(7));
+    drop(wal);
+
+    let mut f = disk.dir(DIR).open("0000000002.seg").unwrap();
+    f.write_at(4096 + 20, &vec![0u8; 4096 - 20]).unwrap();
+    f.write_at(8192, &[0x77u8; 128]).unwrap();
+    f.write_at(8192 + 128, &vec![0u8; 4096 - 128]).unwrap();
+    f.sync().unwrap();
+    drop(f);
+
+    let mut reopened = open_k(&disk, seg_size, 0, 1).unwrap();
+    assert_eq!(reopened.last(), Lsn(5));
+    assert_eq!(replay_all(&mut reopened).len(), 5);
+}
+
+#[test]
+fn scan_copied_segment_checks_hole_is_damage_starting_at_offset() {
+    for overlap in [false, true] {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(800 + u64::from(overlap), clock.clone());
+        disk.set_faults(clean_faults());
+        disk.set_write_unit(4096);
+
+        let seg_size = 32 * 1024;
+        let mut wal = open_k(&disk, seg_size, 4, 4).unwrap();
+        // Fill segs 1 and 2, release them into pool, fill seg 3, roll into reused seg 4.
+        for i in 0..17u32 {
+            append_sync(&mut wal, &clock, &i.to_le_bytes()).unwrap();
+        }
+        wal.release_before(Lsn(17)).unwrap();
+        for i in 17..25u32 {
+            append_sync(&mut wal, &clock, &i.to_le_bytes()).unwrap();
+        }
+        let seg_name = latest_seg_name(&disk);
+        let seg_seq: u64 = seg_name.strip_suffix(".seg").unwrap().parse().unwrap();
+        assert_eq!(disk.read_file(DIR, &seg_name).unwrap()[56], 1);
+
+        if overlap {
+            // b1 (c=0, Lsn 26) and b2 (c=1, Lsn 27) overlap in flight.
+            wal.begin_append(&recs(&[b"b1"])).unwrap();
+            wal.begin_append(&recs(&[b"b2"])).unwrap();
+            clock.advance(500_000);
+            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(26));
+            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(27));
+        } else {
+            // Sequential: b2 has c=0, proving Lsn 26 was durable before b2 began.
+            assert_eq!(append_sync(&mut wal, &clock, b"b1").unwrap(), Lsn(26));
+            assert_eq!(append_sync(&mut wal, &clock, b"b2").unwrap(), Lsn(27));
+        }
+        wal.close().unwrap();
+
+        // Place valid sealed b2 (Lsn 27) right at offset 4096 (where Lsn 26 goes)
+        // and wipe everything past 8192 so nothing appears at offset + 1 or later.
+        let raw = disk.read_file(DIR, &seg_name).unwrap();
+        let b2_unit = raw[8192..12_288].to_vec();
+        let mut copy = disk.dir(DIR).create("copy.seg").unwrap();
+        copy.write_at(0, &raw).unwrap();
+        copy.write_at(4096, &b2_unit).unwrap();
+        copy.write_at(8192, &vec![0u8; seg_size as usize - 8192])
+            .unwrap();
+        copy.sync().unwrap();
+
+        let res = scan_copied_segment(&mut *copy, seg_seq, None, Some(SECRET), true);
+        if overlap {
+            assert!(
+                res.is_ok(),
+                "in-flight c=1 batch at offset should trim cleanly: {res:?}"
+            );
+            let trimmed = disk.read_file(DIR, "copy.seg").unwrap();
+            assert!(trimmed[4096..8192].iter().all(|&b| b == 0));
+        } else {
+            let err = res.expect_err("durable c=0 out-of-sequence batch at offset must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
     }
 }

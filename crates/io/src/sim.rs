@@ -3480,11 +3480,11 @@ impl File for SimFile {
         if write_len > 0 && !d.files[&self.id].ops.is_empty() {
             let unit = d.write_unit() as u64;
             let start_u = offset / unit;
-            let end_u = (offset + write_len as u64 - 1) / unit;
+            let end_u = offset.saturating_add(write_len as u64 - 1) / unit;
             let overlaps = d.files[&self.id].ops.iter().any(|op| {
                 op.len > 0 && {
                     let os = op.offset / unit;
-                    let oe = (op.offset + op.len as u64 - 1) / unit;
+                    let oe = op.offset.saturating_add(op.len as u64 - 1) / unit;
                     start_u <= oe && os <= end_u
                 }
             });

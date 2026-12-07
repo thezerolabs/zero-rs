@@ -1229,7 +1229,7 @@ pub(crate) fn hole_is_damage(
     let mut seen: usize = 0;
     let mut at = from;
     while at + shortest as u64 <= size {
-        let want = buf.len().min((size - at) as usize);
+        let want = (size - at).min(buf.len() as u64) as usize;
         let mut n = 0usize;
         while n < want {
             let got = file.read_at(at + n as u64, &mut buf[n..want])?;

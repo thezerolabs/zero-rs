@@ -2597,19 +2597,26 @@ impl Wal {
         self.shared.halted.load(Ordering::Acquire)
     }
 
+    /// Computes effective write concurrency from configuration, file write
+    /// unit, and file backend slot cap.
+    fn effective_for(cfg_k: usize, align: u64, file_k: usize) -> usize {
+        if align <= 1 {
+            return 1;
+        }
+        cfg_k.min(file_k).clamp(1, MAX_WRITES_IN_FLIGHT)
+    }
+
     /// How many write-and-syncs this log may currently hold in flight.
     ///
     /// Capped at `1` when the active file reports `write_unit() == 1` (so two
     /// concurrent writes can never share a sector) or when the file's backend
     /// supports fewer slots than `cfg.writes_in_flight`.
     fn effective_in_flight(&self) -> usize {
-        if self.active.align <= 1 {
-            return 1;
-        }
-        self.cfg
-            .writes_in_flight
-            .min(self.active.file.writes_in_flight())
-            .clamp(1, MAX_WRITES_IN_FLIGHT)
+        Self::effective_for(
+            self.cfg.writes_in_flight,
+            self.active.align,
+            self.active.file.writes_in_flight(),
+        )
     }
 
     /// Number of write buffers currently retained for reuse (at most `K`).
@@ -2708,6 +2715,14 @@ impl Wal {
         let seq = self.active.seq + 1;
         let first = self.last.next();
         let size = self.cfg.segment_size;
+        let mut file = self.shared.dir.open(&segment_name(seq))?;
+        let align = unit_of(&*file)?;
+        let new_eff =
+            Self::effective_for(self.cfg.writes_in_flight, align, file.writes_in_flight());
+        let new_k = (new_eff - 1) as u8;
+        let hdr_start = rolling.from + SEG_HEADER;
+        let old_k = (rolling.buf[hdr_start + 40] >> 4) & 0x0f;
+        let k_changed = new_k != old_k;
         if kind != rolling.kind {
             let mut head = Vec::with_capacity(SEG_HEADER);
             SegHeader {
@@ -2721,16 +2736,16 @@ impl Wal {
                 kind,
             }
             .encode(&mut head);
-            rolling.buf[rolling.from..rolling.from + SEG_HEADER].copy_from_slice(&head);
-            let seal = Seal::of_segment(Format::WRITTEN, kind, self.secret, seq);
-            seal_frame_header(
-                &mut rolling.buf
-                    [rolling.from + SEG_HEADER..rolling.from + SEG_HEADER + FRAME_HEADER],
-                seal,
-            );
+            rolling.buf[rolling.from..hdr_start].copy_from_slice(&head);
         }
-        let mut file = self.shared.dir.open(&segment_name(seq))?;
-        let align = unit_of(&*file)?;
+        if kind != rolling.kind || k_changed {
+            rolling.buf[hdr_start + 40] = new_k << 4;
+            let seal = Seal::of_segment(Format::WRITTEN, kind, self.secret, seq);
+            seal_frame_header(&mut rolling.buf[hdr_start..hdr_start + FRAME_HEADER], seal);
+        }
+        if k_changed {
+            self.first_pending = true;
+        }
         if !self.keyed {
             // The log's first keyed segment: every segment before it is of
             // an earlier format, so none holds the secret. Its header goes

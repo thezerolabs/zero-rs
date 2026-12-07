@@ -776,6 +776,9 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
                             complete = false;
                             break;
                         }
+                        // Offline verification expects a settled log, so an
+                        // unsettled crash tail on a reused segment with writes
+                        // in flight is flagged here until `Wal::open` clears it.
                         if let Some(search_from) = offset.checked_add(1)
                             && batch_after(&*file, search_from, scan_limit, next, &[seal])?
                         {
@@ -1178,12 +1181,13 @@ pub fn scan_copied_segment(
                 ReusedSlot::AtEnd => break,
                 ReusedSlot::Valid(info) => {
                     if info.first != next || info.parent != chain {
-                        let damaged = match offset.checked_add(1) {
-                            Some(from) if trim_tail => {
-                                hole_is_damage(file, from, header.size, next, &[seal])?
+                        let damaged = if trim_tail {
+                            hole_is_damage(file, offset, header.size, next, &[seal])?
+                        } else {
+                            match offset.checked_add(1) {
+                                Some(from) => batch_after(file, from, header.size, next, &[seal])?,
+                                None => false,
                             }
-                            Some(from) => batch_after(file, from, header.size, next, &[seal])?,
-                            None => false,
                         };
                         if trim_tail && !damaged {
                             need_zero_from = Some(offset);

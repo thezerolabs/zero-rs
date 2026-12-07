@@ -764,10 +764,16 @@ fn peek(h: &[u8], format: u8, kind: u8, secret: u64, seq: u64) -> FramePeek {
             && frame_check(&h[..len - 4], format, secret) == u32_at(h, len - 4)
     };
     // The high half of the flags of formats 2, 3 and 5 is the length of the
-    // padding after the body; the low half has no meaning yet, and must be
-    // zero.
+    // padding after the body. In formats 2 and 3 the low half must be zero; in
+    // format 5 bits 0..4 hold `c` (in-flight count), bits 4..8 hold `k`
+    // (`K - 1`), `c <= k`, and bits 8..16 must be zero.
     let flags = if chained { u32_at(h, 40) } else { 0 };
-    let unknown = flags & 0xffff;
+    let low = flags & 0xffff;
+    let bad_flags = if format == 5 {
+        (low & !0xff) != 0 || (low & 0x0f) > ((low >> 4) & 0x0f)
+    } else {
+        low != 0
+    };
     // No batch runs past the last position there is.
     let fits = u64_at(h, 8).checked_add(u64::from(u32_at(h, 4))).is_some();
     let peeked = fuzzing::peek_frame(h, format, kind, secret, seq);
@@ -781,7 +787,7 @@ fn peek(h: &[u8], format: u8, kind: u8, secret: u64, seq: u64) -> FramePeek {
             "a sound batch header refused: {why}"
         ),
         FramePeek::Wrong(why) => assert!(
-            sound && (u32_at(h, 4) == 0 || unknown != 0 || !fits),
+            sound && (u32_at(h, 4) == 0 || bad_flags || !fits),
             "a batch header that keeps the rules refused: {why}"
         ),
         FramePeek::Header {
@@ -794,7 +800,7 @@ fn peek(h: &[u8], format: u8, kind: u8, secret: u64, seq: u64) -> FramePeek {
             pad,
         } => {
             assert!(
-                sound && *count != 0 && unknown == 0 && fits,
+                sound && *count != 0 && !bad_flags && fits,
                 "a batch header taken that breaks the rules"
             );
             let fields = if chained {
