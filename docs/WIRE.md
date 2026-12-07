@@ -221,18 +221,17 @@ name it. Bits a side does not know are ignored.
 | 0 (value 1) | `CAP_BATCHES` | The server takes `MESSAGE_BATCH` frames, and gathers what it sends into `OUTBOUND_BATCH` frames of at most 65,536 bytes and 4096 entries. A client names it only if it takes frames that large. |
 | 1 (value 2) | `CAP_NOT_LEADER` | The client reads refusal code 13, `NotLeader`, with its leader hint and `var`-length-prefixed TLV field block, as well as codes 16 (`Damaged`) and 17 (`Unavailable`) (section 6.2). |
 | 2 (value 4) | `CAP_AFFINE` | Opt-in capability: the client may send one `ATTACH` frame (type 9) before its first request to hand a TCP or TLS-over-TCP connection to one partition's thread, and the server answers with `ATTACHED` (type 9) (section 7.6). A server with partition-affine connections turned off does not offer this bit. |
-| 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
+| 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). |
 | 4 (value 16) | `CAP_MARKS` | The client reads pushes with the index of their fact (tag 12) and subscriptions with their mark (tag 13), and may send a subscribe with a mark (flag bit 2). |
 | 5 (value 32) | `CAP_WITHHELD` | The client reads reply tag 17, `Withheld` (section 6), which the server sends in place of the reply to a command it carried out when that reply is longer than the client takes (section 8.2). |
 | 6 (value 64) | `CAP_MOVED` | The client reads refusal code 18, `Moved`, and its optional partition hint (section 6.2). Without it, the server sends code 2 (`Stopped`), naming the partition in the detail text. |
+| 7 (value 128) | `CAP_REPLY_ERASED` | The client reads reply tag 18, `ReplyErased` (section 6), which the server sends when a repeated idempotent command's stored reply was cryptographically erased. Without it, the server sends refusal code 12 (`Internal`). |
 
 An opt-in capability (`CAP_AFFINE`) is offered by a server only when its
 corresponding setting is enabled and by a client only when its caller asks for
-it; with the setting off, the server does not offer bit 2. A reserved number
-(`CAP_PROMISE`) is held for an addition to this version that is not in use yet:
-no server of this version names it, so nothing it brings is sent or taken on
-any connection. The forms that `CAP_PROMISE` brings are fixed, and given in the
-sections named above.
+it; with the setting off, the server does not offer bit 2. `CAP_PROMISE` is
+offered by default on version 2 servers and negotiated when the client names
+bit 3 in its hello.
 
 ### 4.4 A client and a server of different versions
 
@@ -285,8 +284,8 @@ The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
 | 3 | signal | to pass something to the subscribers of the key, in order with the key's commands; never written | `Signalled` or `Refused` |
 | 4 | subscribe | to receive what is published for the key (section 7.3) | `Subscribed`, then pushes; or `Refused` |
 | 5 | unsubscribe | to end the subscription whose request id it carries; its key is the subscription's | `Unsubscribed` or `Refused` |
-| 6 | wait durable | to be answered once a position is durable: the "after" position and its incarnation (flag bits 1 and 5) name it. Reserved, with `CAP_PROMISE` | `Durable` or `Refused` |
-| 7 | boundaries | the boundary of each incarnation of a partition after a given one: the "after" position names the partition, with 0 for its sequence number, and its incarnation (flag bit 5), if given, the incarnation after which they are listed, 0 if not. Reserved, with `CAP_PROMISE` | `Boundaries` or `Refused` |
+| 6 | wait durable | to be answered once a position is durable: the "after" position and its incarnation (flag bits 1 and 5) name it. With `CAP_PROMISE` | `Durable` or `Refused` |
+| 7 | boundaries | the boundary of each incarnation of a partition after a given one: the "after" position names the partition, with 0 for its sequence number, and its incarnation (flag bit 5), if given, the incarnation after which they are listed, 0 if not. With `CAP_PROMISE` | `Boundaries` or `Refused` |
 
 The name says which handler of the application the message is for, and the
 key which entity, which decides the partition it goes to. The credential is
@@ -352,10 +351,11 @@ The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
 | 11 | `Blob` | 32 bytes hash, `u64` length, `bytes` content | a blob to load |
 | 12 | `Push` with its fact | `bytes` topic, `position`, `var` fact, `bytes` body | nothing: a push of a record's item, with the 0-based index of its fact, where `CAP_MARKS` is in use (a signal's push is tag 7) |
 | 13 | `Subscribed` with its mark | `position`, mark tail (section 7.3.1) | a subscribe, with its mark and run token, where `CAP_MARKS` is in use |
-| 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. Reserved, with `CAP_PROMISE` |
-| 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. Reserved, with `CAP_PROMISE` |
-| 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. Reserved, with `CAP_PROMISE` |
+| 14 | `Promised` | `var` incarnation, `var` durable_through, `u8` inner tag, then the inner tag's fields after its request id | what the inner tag answers, with the server's incarnation and its durable point when it was sent. With `CAP_PROMISE` |
+| 15 | `Durable` | `var` incarnation, `position` | a wait durable: the position is durable in that incarnation. With `CAP_PROMISE` |
+| 16 | `Boundaries` | `var` count, then for each: `var` incarnation, `u64` boundary | a boundaries request: each incarnation after the one asked for, with the last sequence number it kept. With `CAP_PROMISE` |
 | 17 | `Withheld` | `position`, `u64` length | a command that was carried out, at that position of the log, whose reply, of that many bytes, is longer than the client takes and is not sent. The same command sent again with the same idempotency key gets the same answer and is not carried out again. With `CAP_WITHHELD` |
+| 18 | `ReplyErased` | `position` | a repeated idempotent command that was carried out at that position, whose stored reply was cryptographically erased before the repeat arrived. With `CAP_REPLY_ERASED` |
 
 Nothing follows the fields of a tag, except after a refusal code the reader
 does not know (section 6.2).
@@ -364,10 +364,11 @@ A reply of a tag the client does not know, whose request id can be read, is
 taken as a refusal with the code `Unknown` for that request: the server did
 something with the request, and the client cannot tell what. A server sends a tag above 11 only to a client that has said it reads it:
 tags 12 and 13 only where `CAP_MARKS` is in use, tags 14 to 16 only where
-`CAP_PROMISE` is in use, and tag 17 only where `CAP_WITHHELD` is.
+`CAP_PROMISE` is in use, tag 17 only where `CAP_WITHHELD` is, and tag 18 only
+where `CAP_REPLY_ERASED` is.
 
 Where `CAP_PROMISE` is in use, every reply that names a position (tags 1,
-3, 5, 7, 8, 12, 13 and 17) comes as `Promised`,
+3, 5, 7, 8, 12, 13, 17 and 18) comes as `Promised`,
 and in no other form. The request id is the wrapper's, and the inner reply
 carries none of its own. The answer reached the stronger promise, durable,
 if its position's sequence number is at or below durable_through, and the
@@ -401,8 +402,8 @@ server gave it.
 | 11 | `ShuttingDown` | the server is shutting down, or is closing a connection that was idle for its idle timeout or on which a frame arrived below its minimum rate (section 8.3) | yes, for a command that was already on its way to the log |
 | 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, to a client that does not read `Withheld`, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
 | 13 | `NotLeader` | the replica is not the primary (or does not hold the partition); after the detail comes a `var` leader hint (0 for none, n + 1 for node n), followed when `CAP_NOT_LEADER` is in use by a `var`-length-prefixed TLV field block (below) | yes: the outcome is not known |
-| 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. Reserved, with `CAP_PROMISE` | no |
-| 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. Reserved, with `CAP_PROMISE` | no |
+| 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. With `CAP_PROMISE` | no |
+| 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. With `CAP_PROMISE` | no |
 | 16 | `Damaged` | the log holds a record a subscription needs and cannot read it back, or reads it back whole and cannot decode it: it is damaged there; one more field follows the detail: `u64` the position of the damage. Never in answer to a command: it ends a subscription | no |
 | 17 | `Unavailable` | this node cannot serve the request now: its copy of the revoked tokens is not fresh enough to verify a token; try again after the hint, or another node. Nothing was carried out | no |
 | 18 | `Moved` | the caller's key belongs to another partition; one more field follows the detail: a `var` partition hint, 0 for none, p + 1 for partition p (p in `0..=u32::MAX`). Sent only where `CAP_MOVED` is in use; any other client receives code 2 (`Stopped`) with the partition named in the detail | yes: the outcome is not known |

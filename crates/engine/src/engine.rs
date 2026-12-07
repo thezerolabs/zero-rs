@@ -2103,9 +2103,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // The reply rests on the first command alone (and, when erased, on the
         // erasure record at `wait_lsn >= lsn`). Once `wait_lsn` has reached the
         // point this request waits for, the reply reveals nothing that has not,
-        // so it waits for nothing (D161); before, it waits for it (DX28221). A
-        // reply that cannot be decoded is a refusal, and waits for the durable
-        // point.
+        // so it waits for nothing (D161); before, it waits for it. A reply
+        // that cannot be decoded is a refusal, and waits for the durable point.
         let (at, gate) = match &outcome {
             Outcome::Refused(_) => (Point::Durable, Lsn::ZERO),
             _ => (at, self.gate_at(wait_lsn)),
