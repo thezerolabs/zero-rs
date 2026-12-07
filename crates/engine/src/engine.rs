@@ -360,7 +360,8 @@ impl<'a> Caller<'a> {
 ///         Outcome::Ended { .. } => 9,
 ///         Outcome::Durable { .. } => 10,
 ///         Outcome::Boundaries(_) => 11,
-///         Outcome::Refused(_) => 12,
+///         Outcome::ReplyErased { .. } => 12,
+///         Outcome::Refused(_) => 13,
 ///     }
 /// }
 /// ```
@@ -446,6 +447,13 @@ pub enum Outcome<A: App> {
     },
     /// Closed `(incarnation, boundary)` pairs after the incarnation asked for.
     Boundaries(Vec<(u32, Lsn)>),
+    /// A repeated command whose original record committed at `position`, but
+    /// whose stored reply was cryptographically erased after `position`. The
+    /// command is not decided again.
+    ReplyErased {
+        /// Where the original command's record is in the log.
+        position: Position,
+    },
     /// The engine refused. The application never saw the message, or, for
     /// `Stopped`, the outcome is not known.
     Refused(Refusal),
@@ -456,9 +464,9 @@ impl<A: App> Outcome<A> {
     ///
     /// Every request gets exactly one answer: `Accepted`, `Rejected`,
     /// `Answer`, `Signalled`, `Subscribed`, `Unsubscribed`, `Durable`,
-    /// `Boundaries` or `Refused`. The rest are items and notices for a
-    /// subscription that is already in place: any number of `Push`, then at
-    /// most one `Lagged` or `Ended`.
+    /// `Boundaries`, `ReplyErased` or `Refused`. The rest are items and notices
+    /// for a subscription that is already in place: any number of `Push`, then
+    /// at most one `Lagged` or `Ended`.
     pub fn is_answer(&self) -> bool {
         !matches!(
             self,
@@ -553,6 +561,10 @@ where
                 .field("position", position)
                 .finish(),
             Outcome::Boundaries(list) => f.debug_tuple("Boundaries").field(list).finish(),
+            Outcome::ReplyErased { position } => f
+                .debug_struct("ReplyErased")
+                .field("position", position)
+                .finish(),
             Outcome::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
         }
     }
@@ -635,6 +647,7 @@ where
                 },
             ) => i1 == i2 && p1 == p2,
             (Boundaries(a), Boundaries(b)) => a == b,
+            (ReplyErased { position: p1 }, ReplyErased { position: p2 }) => p1 == p2,
             (Refused(a), Refused(b)) => a == b,
             _ => false,
         }
@@ -1465,6 +1478,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 found: first,
             });
         }
+        core.set_partition_rule(cfg.partition_rule);
         core.set_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
         let mut failed = None;
         let replayed = log.replay(core.applied.next(), &mut |lsn, payload| {
@@ -2041,27 +2055,37 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             lsn,
         };
         let codec_ctx = CodecCtx::new(self.cfg.partition, key, position);
-        let outcome = match self.core.app.decode_reply(&entry.reply, &codec_ctx) {
-            Ok(DecodeOutcome::Value(reply)) => Outcome::Accepted {
-                position,
-                reply,
-                duplicate: true,
-            },
-            Ok(DecodeOutcome::Erased { by }) => Outcome::Refused(Refusal::new(
-                RefusalCode::Internal,
-                format!(
-                    "the stored reply was erased at partition {} lsn {}",
-                    by.partition, by.lsn.0
-                ),
-            )),
-            Ok(_) => Outcome::Refused(Refusal::new(
-                RefusalCode::Internal,
-                "the stored reply returned an unsupported decode outcome",
-            )),
-            Err(e) => Outcome::Refused(Refusal::new(
-                RefusalCode::Internal,
-                format!("the stored reply cannot be decoded: {e}"),
-            )),
+        let outcome = if self.core.is_reply_erased(key, lsn) {
+            Outcome::ReplyErased { position }
+        } else {
+            match self.core.app.decode_reply(&entry.reply, &codec_ctx) {
+                Ok(DecodeOutcome::Value(reply)) => Outcome::Accepted {
+                    position,
+                    reply,
+                    duplicate: true,
+                },
+                Ok(DecodeOutcome::Erased { by }) => {
+                    if by.partition == self.cfg.partition && by.lsn > lsn {
+                        Outcome::ReplyErased { position }
+                    } else {
+                        Outcome::Refused(Refusal::new(
+                            RefusalCode::Internal,
+                            format!(
+                                "invalid erasure position: reply at partition {} lsn {} cannot be erased by partition {} lsn {}",
+                                self.cfg.partition, lsn.0, by.partition, by.lsn.0
+                            ),
+                        ))
+                    }
+                }
+                Ok(_) => Outcome::Refused(Refusal::new(
+                    RefusalCode::Internal,
+                    "the stored reply returned an unsupported decode outcome",
+                )),
+                Err(e) => Outcome::Refused(Refusal::new(
+                    RefusalCode::Internal,
+                    format!("the stored reply cannot be decoded: {e}"),
+                )),
+            }
         };
         self.stats.duplicates += 1;
         // The reply rests on the first command alone. Once that has reached

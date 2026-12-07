@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -236,6 +237,9 @@ pub struct Replica<A: App> {
     /// `(incarnation, applied)` position fell past a closed incarnation
     /// boundary.
     discarded_snapshots: u64,
+    /// Optional companion directory and spill threshold for persisting
+    /// `pending_erasures.bin` beside each saved snapshot.
+    pending_dir: Option<(PathBuf, usize)>,
 }
 
 impl<A: App> Replica<A> {
@@ -270,7 +274,18 @@ impl<A: App> Replica<A> {
             watching: false,
             rebuilt: false,
             discarded_snapshots: 0,
+            pending_dir: None,
         }
+    }
+
+    /// Configures a directory and spill threshold for atomically persisting
+    /// `pending_erasures.bin` beside every checkpoint saved by [`Replica::save`]
+    /// and reloading it on [`Replica::rebuild`].
+    pub fn with_pending_dir(mut self, dir: PathBuf, spill_threshold_bytes: usize) -> Replica<A> {
+        self.core
+            .set_pending_dir(dir.clone(), spill_threshold_bytes);
+        self.pending_dir = Some((dir, spill_threshold_bytes));
+        self
     }
 
     /// Keeps, from now on, each system record the copy applies, to be taken
@@ -358,10 +373,13 @@ impl<A: App> Replica<A> {
     /// from there. For a copy that is poisoned: what a restart would do with
     /// it, without the restart (DX11211). On an error the copy is as it was.
     pub fn rebuild(&mut self) -> Result<(), EngineError> {
-        let core = match self.store.latest()? {
+        let mut core = match self.store.latest()? {
             Some((lsn, bytes)) => self.core.restored(lsn, &bytes)?,
             None => self.core.emptied(),
         };
+        if let Some((dir, threshold)) = &self.pending_dir {
+            core.load_pending_erasures(dir, *threshold)?;
+        }
         self.core = core;
         if self.watching {
             self.core.watch_system();
@@ -398,6 +416,9 @@ impl<A: App> Replica<A> {
             return Ok(false);
         }
         let taken = self.core.snapshot(&mut self.buf);
+        if taken && let Some((dir, _)) = &self.pending_dir {
+            self.core.save_pending_erasures(dir)?;
+        }
         // The check comes before the save: a snapshot that fails it no
         // longer counts in its store, which would otherwise remove the one
         // before it to make room for the new one.
@@ -1118,13 +1139,16 @@ impl<A: App> Follower for ViewFollower<A> {
                     {
                         DecodeOutcome::Value(fact) => fact,
                         DecodeOutcome::Erased { by } => {
-                            return Err(EngineError::Record {
-                                lsn,
-                                error: CodecError::new(format!(
-                                    "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
-                                    lsn.0, by.partition, by.lsn.0
-                                )),
-                            });
+                            if by.partition != partition || by.lsn <= lsn {
+                                return Err(EngineError::Record {
+                                    lsn,
+                                    error: CodecError::new(format!(
+                                        "invalid erasure position: fact at partition {partition} lsn {} cannot be erased by partition {} lsn {}",
+                                        lsn.0, by.partition, by.lsn.0
+                                    )),
+                                });
+                            }
+                            continue;
                         }
                         _ => {
                             return Err(EngineError::Record {

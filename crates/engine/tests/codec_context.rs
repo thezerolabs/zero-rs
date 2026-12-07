@@ -1077,7 +1077,8 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
     while replica.step().unwrap() {}
     let k2_snap = snaps.get(Lsn(1)).expect("key-2 snapshot at lsn 1");
 
-    // Tombstone key 1 at q = (PART, 10) > lsn 1.
+    // Tombstone key 1 at q = (PART, 10) > lsn 1 (valid future erasure: Rule 2 & 3).
+    let mut bad_ring = ring.clone();
     let q = Position {
         partition: PART,
         lsn: Lsn(10),
@@ -1085,28 +1086,30 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
     ring.tombstone(1, q).unwrap();
     let erased_app = Arc::new(Sealed::seeded_by_os(ContextApp::default(), ring).unwrap());
 
-    // 1. Core::apply_record (replay) returns structured EngineError::Record naming the erasure.
-    let err = Engine::<Sealed<ContextApp>, u64, ()>::open(
+    // 1. Core::apply_record (replay) skips the erased fact (Rule 2), preserves the
+    //    idempotency entry, and records pending erasure at q = Lsn(10) (Rule 3).
+    let replayed = Engine::<Sealed<ContextApp>, u64, ()>::open(
         Arc::clone(&erased_app),
         (),
         Box::new(log.reopen()),
         None,
         cfg.clone(),
     )
-    .err()
-    .expect("replaying erased fact must fail");
-    assert!(
-        matches!(err, EngineError::Record { lsn: Lsn(1), ref error } if error.0.contains("erased by partition 5 lsn 10")),
-        "unexpected replay error: {err:?}"
+    .expect("valid future erasure skips fact on replay");
+    assert_eq!(
+        replayed.core().state().totals.get(b"alice".as_slice()),
+        None
     );
+    assert_eq!(replayed.core().remembered(), 1);
+    assert_eq!(replayed.core().pending_erasures().next_due(), Some(Lsn(10)));
 
-    // 2. Engine repeat reply returns RefusalCode::Internal naming the erasure.
+    // 2. Engine repeat reply returns Outcome::ReplyErased { position }.
     let mut e2: Engine<Sealed<ContextApp>, u64, ()> = Engine::open(
         Arc::clone(&erased_app),
         (),
         Box::new(log.reopen()),
         Some((Lsn(1), &k2_snap)),
-        cfg,
+        cfg.clone(),
     )
     .unwrap();
     e2.set_time(Timestamp(20));
@@ -1120,33 +1123,30 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
         },
     );
     let repeat_out = settle(&mut e2);
-    assert!(
-        matches!(
-            &repeat_out[0].1,
-            Outcome::Refused(r)
-                if r.code == RefusalCode::Internal
-                    && r.detail.contains("erased at partition 5 lsn 10")
-        ),
-        "unexpected repeat outcome: {:?}",
-        repeat_out[0].1
+    assert_eq!(
+        repeat_out[0].1,
+        Outcome::ReplyErased {
+            position: Position {
+                partition: PART,
+                lsn: Lsn(1),
+            },
+        }
     );
 
-    // 3. ViewFollower returns structured EngineError::Record naming the erasure.
+    // 3. ViewFollower skips the erased fact cleanly without projecting it.
     let view = SharedView::new(Box::new(MemViewStore::new()));
     let mut vf = ViewFollower::new(
         Arc::clone(&erased_app),
         PART,
         Box::new(LatestAmount),
-        view,
+        view.clone(),
         log.reopen().reader().unwrap(),
     );
-    let verr = vf.step().unwrap_err();
-    assert!(
-        matches!(verr, EngineError::Record { lsn: Lsn(1), ref error } if error.0.contains("erased by partition 5 lsn 10")),
-        "unexpected view error: {verr:?}"
-    );
+    while vf.step().unwrap() {}
+    assert_eq!(view_checkpoint(&view), Lsn(1));
+    assert_eq!(view_get(&view, b"alice").unwrap(), None);
 
-    // 4. BlobPinFollower returns structured EngineError::Record naming the erasure.
+    // 4. BlobPinFollower skips the erased fact without pinning its blob.
     let pins = Arc::new(BlobPins::new(PART + 1));
     let mut pf = BlobPinFollower::new(
         Arc::clone(&erased_app),
@@ -1157,13 +1157,11 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
         log.reopen().first(),
     )
     .unwrap();
-    let perr = pf.step().unwrap_err();
-    assert!(
-        matches!(perr, EngineError::Record { lsn: Lsn(1), ref error } if error.0.contains("erased by partition 5 lsn 10")),
-        "unexpected pin error: {perr:?}"
-    );
+    while pf.step().unwrap() {}
+    assert_eq!(pf.pinned_to(), Lsn(1));
+    assert_eq!(blobs.staged_blobs().len(), 1);
 
-    // 5. CatchUpFollower reports CaughtUp::Damaged(Lsn(1)) and names the erasure in take_damage().
+    // 5. CatchUpFollower skips the erased fact and finishes CaughtUp::Done.
     let mut cf: CatchUpFollower<u64> = CatchUpFollower::new(vec![e2.reader().unwrap()]);
     e2.subscribe_after(
         800,
@@ -1189,9 +1187,103 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
         Delivery::Taken
     }) {}
     assert_eq!(delivered, 0);
-    let (_, _, how) = cf.take_done().expect("catch-up finished with damage");
-    assert_eq!(how, CaughtUp::Damaged(Lsn(1)));
-    let (damaged_lsn, detail) = cf.take_damage().expect("damage recorded");
-    assert_eq!(damaged_lsn, Lsn(1));
-    assert!(detail.contains("erased by partition 5 lsn 10"), "{detail}");
+    let (_, _, how) = cf.take_done().expect("catch-up finished cleanly");
+    assert_eq!(how, CaughtUp::Done);
+    assert!(cf.take_damage().is_none());
+
+    // 6. Rule 4: invalid erasure (q <= p, here q == (PART, 1)) stops every site.
+    bad_ring
+        .tombstone(
+            1,
+            Position {
+                partition: PART,
+                lsn: Lsn(1),
+            },
+        )
+        .unwrap();
+    let bad_app = Arc::new(Sealed::seeded_by_os(ContextApp::default(), bad_ring).unwrap());
+    let err = Engine::<Sealed<ContextApp>, u64, ()>::open(
+        Arc::clone(&bad_app),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg.clone(),
+    )
+    .err()
+    .expect("q <= p must fail replay");
+    assert!(
+        matches!(err, EngineError::Record { lsn: Lsn(1), .. }),
+        "{err:?}"
+    );
+
+    let mut e3: Engine<Sealed<ContextApp>, u64, ()> = Engine::open(
+        Arc::clone(&bad_app),
+        (),
+        Box::new(log.reopen()),
+        Some((Lsn(1), &k2_snap)),
+        cfg,
+    )
+    .unwrap();
+    e3.set_time(Timestamp(20));
+    e3.command(
+        3,
+        &Caller::key(b"alice"),
+        Some(IdemKey(77)),
+        Entry {
+            amount: 15,
+            blob: b1,
+        },
+    );
+    let bad_repeat = settle(&mut e3);
+    assert!(
+        matches!(&bad_repeat[0].1, Outcome::Refused(r) if r.code == RefusalCode::Internal),
+        "expected Internal refusal for invalid erasure reply, got {:?}",
+        bad_repeat[0].1
+    );
+
+    let bad_view = SharedView::new(Box::new(MemViewStore::new()));
+    let mut bad_vf = ViewFollower::new(
+        Arc::clone(&bad_app),
+        PART,
+        Box::new(LatestAmount),
+        bad_view,
+        log.reopen().reader().unwrap(),
+    );
+    assert!(matches!(
+        bad_vf.step().unwrap_err(),
+        EngineError::Record { lsn: Lsn(1), .. }
+    ));
+
+    let bad_pins = Arc::new(BlobPins::new(PART + 1));
+    let mut bad_pf = BlobPinFollower::new(
+        Arc::clone(&bad_app),
+        PART,
+        shared_blob_store(&blobs),
+        log.reopen().reader().unwrap(),
+        bad_pins,
+        log.reopen().first(),
+    )
+    .unwrap();
+    assert!(matches!(
+        bad_pf.step().unwrap_err(),
+        EngineError::Record { lsn: Lsn(1), .. }
+    ));
+
+    let mut bad_cf: CatchUpFollower<u64> = CatchUpFollower::new(vec![e3.reader().unwrap()]);
+    e3.subscribe_after(
+        801,
+        b"alice",
+        Position {
+            partition: PART,
+            lsn: Lsn::ZERO,
+        },
+    );
+    let _ = settle(&mut e3);
+    while let Some(part) = e3.take_catch_up() {
+        bad_cf.add(part);
+    }
+    while bad_cf.step(bad_app.as_ref(), &mut |_, _, _, _| Delivery::Taken) {}
+    let (_, _, bad_how) = bad_cf.take_done().expect("catch-up stopped on damage");
+    assert_eq!(bad_how, CaughtUp::Damaged(Lsn(1)));
+    assert!(bad_cf.take_damage().is_some());
 }

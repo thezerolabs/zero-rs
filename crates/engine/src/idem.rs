@@ -211,6 +211,10 @@ pub(crate) struct IdemTable {
     /// Maximum age of a legacy entry in committed records (`applied - lsn < max`).
     /// `None` keeps legacy entries until normal count or byte eviction.
     legacy_max_records: Option<u64>,
+    /// Whether live entries in `order` are non-decreasing by `lsn`.
+    ordered_by_lsn: bool,
+    /// Last inserted `lsn`, used to maintain `ordered_by_lsn`.
+    last_lsn: Lsn,
     max_entries: usize,
     max_bytes: usize,
     /// What files a routing key and a scope: `hash64`, or a hash the tests
@@ -256,6 +260,8 @@ impl IdemTable {
             legacy_order: VecDeque::new(),
             legacy_ordered: true,
             legacy_max_records: None,
+            ordered_by_lsn: true,
+            last_lsn: Lsn::ZERO,
             max_entries,
             max_bytes,
             #[cfg(test)]
@@ -529,6 +535,25 @@ impl IdemTable {
         self.len() - self.legacy
     }
 
+    /// The lowest `lsn` among all currently remembered entries, or `None` when
+    /// the table is empty. Runs in O(1) amortized time when entries were
+    /// inserted in non-decreasing `lsn` order.
+    pub(crate) fn oldest_lsn(&self) -> Option<Lsn> {
+        if self.len() == 0 {
+            return None;
+        }
+        if self.ordered_by_lsn {
+            self.order
+                .iter()
+                .find_map(|&(seq, k)| Self::find(&self.map, &self.waiting, seq, k).map(|e| e.lsn))
+        } else {
+            self.order
+                .iter()
+                .filter_map(|&(seq, k)| Self::find(&self.map, &self.waiting, seq, k).map(|e| e.lsn))
+                .min()
+        }
+    }
+
     /// Remembers the command sent with idempotency key `key` and routing key
     /// `routing` by callers of `scope`, or with `None` for any caller,
     /// recorded at `lsn`, and its reply: as [`IdemTable::insert_at`] does.
@@ -615,6 +640,11 @@ impl IdemTable {
             }
         }
         self.order.push_back((seq, k));
+        if lsn < self.last_lsn {
+            self.ordered_by_lsn = false;
+        } else {
+            self.last_lsn = lsn;
+        }
         if scope.is_none() && self.legacy_max_records.is_some() {
             if self
                 .legacy_order

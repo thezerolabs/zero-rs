@@ -34,6 +34,7 @@
 
 mod catchup;
 mod engine;
+pub mod erasure;
 mod error;
 mod follow;
 mod gather;
@@ -54,6 +55,10 @@ pub use catchup::{
 pub use engine::{
     Caller, Durability, Engine, EngineConfig, EngineStats, LineRun, MAX_FLOOR_MEMO, Outcome,
     RunHistory,
+};
+pub use erasure::{
+    DEFAULT_SPILL_THRESHOLD_BYTES, PENDING_ERASURES_FILE, PendingErasures,
+    validate_pending_erasures_file,
 };
 pub use error::{EngineError, POISONED};
 pub use follow::{

@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use zr_core::{Refusal, RefusalCode, Timer, TimerChange, TimerOps, TimerPlan, Timestamp};
+use zr_core::{
+    PartitionRule, Refusal, RefusalCode, Timer, TimerChange, TimerOps, TimerPlan, Timestamp,
+};
 
 /// Configured bounds on one partition's durable timers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,29 @@ impl Timers {
         let timer = self.by_id.remove(&id)?;
         self.due.remove(&(timer.due, id));
         Some(timer)
+    }
+
+    /// Cancels every durable timer whose routing key maps to `placement_key`
+    /// under `rule`, returning the cancelled timer ids.
+    pub(crate) fn cancel_by_placement_key(
+        &mut self,
+        rule: PartitionRule,
+        placement_key: &[u8],
+    ) -> Vec<u64> {
+        if self.by_id.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u64> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, timer)| {
+                (rule.placement_key(&timer.key).ok() == Some(placement_key)).then_some(id)
+            })
+            .collect();
+        for &id in &ids {
+            self.remove(id);
+        }
+        ids
     }
 
     /// The timers in the order they fall due.

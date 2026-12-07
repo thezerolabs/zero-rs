@@ -2,7 +2,8 @@
 //! it. The engine holds one of these, and so does a follower that rebuilds
 //! the same state from the log to take snapshots.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
@@ -10,12 +11,13 @@ use zr_core::record::{
     IncarnationBody, RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var,
 };
 use zr_core::{
-    App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, IdemKey, Lsn, PartitionId, Position,
-    ReadSet, Refusal, RefusalCode, SnapshotCtx, StateStore, StateVersion, StateWrite,
+    App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, IdemKey, Lsn, PartitionId, PartitionRule,
+    Position, ReadSet, Refusal, RefusalCode, SnapshotCtx, StateStore, StateVersion, StateWrite,
     SubscriptionEnd, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
 };
 use zr_state::MemStore;
 
+use crate::erasure::PendingErasures;
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
 use crate::system::{SystemApplied, SystemTable};
@@ -28,14 +30,18 @@ use crate::timers::{TimerLimitError, TimerLimits, Timers, timer_bytes};
 /// of one scope ([`SCOPED`]), and then that scope after its length. A
 /// partition that remembers no command for a scope is written in version 2,
 /// byte for byte as before scopes, and both versions are read. Version 4
-/// is version 3 with the system's entries after the timers and before the
-/// tables' section, if there is one ([`crate::system`]); a partition that
-/// holds none in force is written in version 3 or 2, byte for byte as
-/// before them. Version 5 is version 4 (allowing zero system entries) with
-/// the incarnation boundary list after the system section and before the
-/// tables' section; a partition at incarnation 0 (empty list) is written
-/// in version 4, 3 or 2, byte for byte as before.
+/// Version 5 is version 4 (allowing zero system entries) with the incarnation
+/// boundary list after the system section and before the tables' section; a
+/// partition at incarnation 0 (empty list) is written in version 4, 3 or 2,
+/// byte for byte as before. Version 6 is version 5 (allowing zero system
+/// entries and zero incarnations) with the active erased-reply watermark map
+/// after the incarnation list and before the tables' section; a partition with
+/// no active erased-reply watermarks is written in version 5, 4, 3 or 2, byte
+/// for byte as before.
 const MAGIC: &[u8; 8] = b"ZRSNAP\0\x03";
+
+/// The first bytes of a snapshot of version 6.
+const MAGIC_V6: &[u8; 8] = b"ZRSNAP\0\x06";
 
 /// The first bytes of a snapshot of version 5.
 const MAGIC_V5: &[u8; 8] = b"ZRSNAP\0\x05";
@@ -71,6 +77,7 @@ const LAST: Lsn = Lsn(u64::MAX);
 pub struct Core<A: App> {
     pub(crate) app: Arc<A>,
     pub(crate) partition: PartitionId,
+    pub(crate) partition_rule: PartitionRule,
     pub(crate) state: A::State,
     pub(crate) idem: IdemTable,
     pub(crate) timers: Timers,
@@ -86,6 +93,12 @@ pub struct Core<A: App> {
     /// `boundary` at `decided_at_ms` milliseconds since the Unix epoch.
     /// The current incarnation is `last.0 + 1`, or `0` when empty.
     pub(crate) incarnations: Vec<(u32, Lsn, u64)>,
+    /// Unbounded pending `(erased_at_lsn, placement_key)` expectations recorded
+    /// whenever replay skips an erased fact at `p < q`, verified at `q`.
+    pub(crate) pending_erasures: PendingErasures,
+    /// Active erased-reply watermarks (`placement_key -> latest erasure LSN q`),
+    /// kept only while `q` is newer than the oldest remembered idempotency entry.
+    pub(crate) erased_replies: BTreeMap<Box<[u8]>, Lsn>,
     /// The system records applied since they were last taken, kept only
     /// once someone watches ([`Core::watch_system`]).
     pub(crate) watched: Option<Vec<SystemApplied>>,
@@ -143,6 +156,7 @@ impl<A: App> Core<A> {
         Core {
             app,
             partition,
+            partition_rule: PartitionRule::WholeKey,
             state,
             idem: IdemTable::new(idem_entries, idem_bytes),
             timers: Timers::default(),
@@ -151,6 +165,8 @@ impl<A: App> Core<A> {
             at: Timestamp(0),
             system: SystemTable::default(),
             incarnations: Vec::new(),
+            pending_erasures: PendingErasures::new(),
+            erased_replies: BTreeMap::new(),
             watched: None,
             idem_entries,
             idem_bytes,
@@ -261,6 +277,7 @@ impl<A: App> Core<A> {
             self.idem_entries,
             self.idem_bytes,
         )
+        .with_partition_rule(self.partition_rule)
         .with_idem_legacy_max_records(self.idem.legacy_max_records())
     }
 
@@ -274,8 +291,94 @@ impl<A: App> Core<A> {
             lsn,
             bytes,
         )?;
+        core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(self.idem.legacy_max_records());
         Ok(core)
+    }
+
+    /// Sets the partition's [`PartitionRule`] used to extract placement keys
+    /// for cryptographic erasure timer cancellation, pending-erasure tracking,
+    /// and erased-reply checks.
+    pub fn set_partition_rule(&mut self, rule: PartitionRule) {
+        self.partition_rule = rule;
+    }
+
+    /// Returns this partition with [`Core::set_partition_rule`] applied.
+    pub fn with_partition_rule(mut self, rule: PartitionRule) -> Core<A> {
+        self.partition_rule = rule;
+        self
+    }
+
+    /// The [`PartitionRule`] configured on this partition core.
+    pub fn partition_rule(&self) -> PartitionRule {
+        self.partition_rule
+    }
+
+    /// Pending erasure expectations recorded during replay of erased facts.
+    pub fn pending_erasures(&self) -> &PendingErasures {
+        &self.pending_erasures
+    }
+
+    /// Configures a directory and in-memory byte threshold for spilling
+    /// unbounded pending-erasure runs during replay.
+    pub fn set_pending_dir(&mut self, dir: PathBuf, spill_threshold_bytes: usize) {
+        self.pending_erasures
+            .set_spill_dir(dir, spill_threshold_bytes);
+    }
+
+    /// Atomically writes `pending_erasures.bin` beside a checkpoint at
+    /// [`Core::applied`] in `dir`, returning the number of pending entries
+    /// persisted.
+    pub fn save_pending_erasures(&mut self, dir: &Path) -> Result<u64, EngineError> {
+        self.pending_erasures.write_companion(dir, self.applied)
+    }
+
+    /// Opens and validates `pending_erasures.bin` in `dir` for a partition
+    /// restored at [`Core::applied`].
+    pub fn load_pending_erasures(
+        &mut self,
+        dir: &Path,
+        spill_threshold_bytes: usize,
+    ) -> Result<(), EngineError> {
+        self.pending_erasures =
+            PendingErasures::open_companion(dir, self.applied, spill_threshold_bytes)?;
+        Ok(())
+    }
+
+    /// Returns whether a repeated command under routing `key` originally
+    /// decided at `lsn` had its placement key erased at a later position.
+    #[inline]
+    pub(crate) fn is_reply_erased(&self, key: &[u8], lsn: Lsn) -> bool {
+        if self.erased_replies.is_empty() {
+            return false;
+        }
+        self.partition_rule
+            .placement_key(key)
+            .ok()
+            .and_then(|pk| self.erased_replies.get(pk))
+            .is_some_and(|&erased_at| lsn < erased_at)
+    }
+
+    /// Cancels every durable timer whose routing key maps to `placement_key`
+    /// under [`Core::partition_rule`], removing each cancelled timer's stamp.
+    pub(crate) fn cancel_timers_for_placement_key(&mut self, placement_key: &[u8]) {
+        let cancelled = self
+            .timers
+            .cancel_by_placement_key(self.partition_rule, placement_key);
+        for id in cancelled {
+            self.stamps.remove(id);
+        }
+    }
+
+    /// Drops erased-reply watermarks once every idempotency entry decided
+    /// before that erasure has aged out of [`Core::idem`].
+    fn prune_erased_replies(&mut self) {
+        if self.erased_replies.is_empty() {
+            return;
+        }
+        let oldest = self.idem.oldest_lsn();
+        self.erased_replies
+            .retain(|_, &mut erased_at| oldest.is_some_and(|o| o < erased_at));
     }
 
     /// Sets the maximum age, in committed records, for legacy idempotency
@@ -637,6 +740,12 @@ impl<A: App> Core<A> {
         // Cleared below, once every fact is applied. If the application
         // panics in between, the mark stays.
         self.poisoned = true;
+        let mut erased_keys: Vec<Box<[u8]>> = Vec::new();
+        for fact in facts {
+            if let Some(pk) = self.app.erases(fact) {
+                erased_keys.push(Box::<[u8]>::from(pk));
+            }
+        }
         match writing {
             None => match timer_limits {
                 None => {
@@ -657,6 +766,9 @@ impl<A: App> Core<A> {
                             ctx = ctx.with_subscription_ends(ends);
                         }
                         self.app.apply(&mut self.state, fact, &mut ctx);
+                    }
+                    for pk in &erased_keys {
+                        self.cancel_timers_for_placement_key(pk);
                     }
                 }
                 Some(limits) => {
@@ -697,6 +809,9 @@ impl<A: App> Core<A> {
                         self.release_timers(&mut staged);
                     }
                     self.staged_timers = staged;
+                    for pk in &erased_keys {
+                        self.cancel_timers_for_placement_key(pk);
+                    }
                 }
             },
             Some(Writing {
@@ -771,12 +886,31 @@ impl<A: App> Core<A> {
                         return Some(breach);
                     }
                 }
+                match held.as_deref_mut() {
+                    Some(list) => {
+                        for pk in &erased_keys {
+                            list.push(TimerOp::CancelPlacement(pk.clone()));
+                        }
+                    }
+                    None => {
+                        for pk in &erased_keys {
+                            self.cancel_timers_for_placement_key(pk);
+                        }
+                    }
+                }
             }
         }
         self.idem.evict_legacy(lsn);
         if let Some((place, scope)) = idem {
             self.idem.insert_at(place, key, scope, lsn, reply);
         }
+        for pk in erased_keys {
+            self.erased_replies
+                .entry(pk)
+                .and_modify(|cur| *cur = (*cur).max(lsn))
+                .or_insert(lsn);
+        }
+        self.prune_erased_replies();
         self.applied = lsn;
         if at > self.at {
             self.at = at;
@@ -801,6 +935,9 @@ impl<A: App> Core<A> {
                 TimerOp::Cancel(id) => {
                     self.stamps.remove(id);
                     self.timers.cancel(id);
+                }
+                TimerOp::CancelPlacement(pk) => {
+                    self.cancel_timers_for_placement_key(&pk);
                 }
             }
         }
@@ -911,10 +1048,14 @@ impl<A: App> Core<A> {
         let view =
             RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
         if let Some(body) = &view.system {
+            self.pending_erasures
+                .verify_and_consume(self.partition, lsn, &[])?;
             self.commit_system(lsn, view.at, body, true);
             return Ok(());
         }
         if let Some(inc) = view.incarnation {
+            self.pending_erasures
+                .verify_and_consume(self.partition, lsn, &[])?;
             return self.commit_incarnation(lsn, view.at, inc);
         }
         let mut facts = std::mem::take(&mut self.scratch);
@@ -927,19 +1068,25 @@ impl<A: App> Core<A> {
                 lsn,
             },
         );
+        let mut skipped_by: Vec<Lsn> = Vec::new();
         for bytes in view.facts() {
             match self.app.decode_fact(bytes, &codec_ctx) {
                 Ok(DecodeOutcome::Value(fact)) => facts.push(fact),
                 Ok(DecodeOutcome::Erased { by }) => {
-                    facts.clear();
-                    self.scratch = facts;
-                    return Err(EngineError::Record {
-                        lsn,
-                        error: CodecError::new(format!(
-                            "fact at partition {} lsn {} was erased by partition {} lsn {}",
-                            self.partition, lsn.0, by.partition, by.lsn.0
-                        )),
-                    });
+                    // Rule 4: non-future or cross-partition erasure is fatal.
+                    if by.partition != self.partition || by.lsn <= lsn {
+                        facts.clear();
+                        self.scratch = facts;
+                        return Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new(format!(
+                                "invalid erasure position: fact at partition {} lsn {} cannot be erased by partition {} lsn {}",
+                                self.partition, lsn.0, by.partition, by.lsn.0
+                            )),
+                        });
+                    }
+                    // Rule 2 & 3: skip applying this fact and remember (placement_key, q).
+                    skipped_by.push(by.lsn);
                 }
                 Ok(_) => {
                     facts.clear();
@@ -954,6 +1101,39 @@ impl<A: App> Core<A> {
                     self.scratch = facts;
                     return Err(EngineError::Record { lsn, error });
                 }
+            }
+        }
+        let skipped_pk = if !skipped_by.is_empty() {
+            match self.partition_rule.placement_key(view.key) {
+                Ok(pk) => Some(pk),
+                Err(error) => {
+                    facts.clear();
+                    self.scratch = facts;
+                    return Err(EngineError::Record {
+                        lsn,
+                        error: CodecError::new(error.to_string()),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        // Rule 3: if any pending erasure expects `lsn`, verify every pending
+        // placement key is named by `App::erases` on at least one fact in this record.
+        if self
+            .pending_erasures
+            .next_due()
+            .is_some_and(|first| first <= lsn)
+        {
+            let erased_in_record: Vec<&[u8]> =
+                facts.iter().filter_map(|f| self.app.erases(f)).collect();
+            if let Err(err) =
+                self.pending_erasures
+                    .verify_and_consume(self.partition, lsn, &erased_in_record)
+            {
+                facts.clear();
+                self.scratch = facts;
+                return Err(err);
             }
         }
         // A record of version 1 holds no scope, and what it remembers
@@ -1005,7 +1185,14 @@ impl<A: App> Core<A> {
         self.scratch = facts;
         match breach {
             Some(breach) => Err(fault(breach)),
-            None => Ok(()),
+            None => {
+                if let Some(pk) = skipped_pk {
+                    for q_lsn in skipped_by {
+                        self.pending_erasures.insert(q_lsn, pk)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1059,17 +1246,21 @@ impl<A: App> Core<A> {
             out.clear();
             return false;
         }
+        let has_erased_replies = !self.erased_replies.is_empty();
         let has_incarnations = !self.incarnations.is_empty();
         let system = self.system.in_force(self.at).count();
-        // Versions 4 and 5 write the scope of each command as version 3 does.
-        let scoped = self.idem.scoped() > 0 || system > 0 || has_incarnations;
+        // Versions 4, 5 and 6 write the scope of each command as version 3 does.
+        let scoped = self.idem.scoped() > 0 || system > 0 || has_incarnations || has_erased_replies;
         let mut header = [0u8; HEADER];
-        header[..8].copy_from_slice(match (has_incarnations, system > 0, scoped) {
-            (true, _, _) => MAGIC_V5,
-            (false, true, _) => MAGIC_V4,
-            (false, false, true) => MAGIC,
-            (false, false, false) => MAGIC_V2,
-        });
+        header[..8].copy_from_slice(
+            match (has_erased_replies, has_incarnations, system > 0, scoped) {
+                (true, _, _, _) => MAGIC_V6,
+                (false, true, _, _) => MAGIC_V5,
+                (false, false, true, _) => MAGIC_V4,
+                (false, false, false, true) => MAGIC,
+                (false, false, false, false) => MAGIC_V2,
+            },
+        );
         header[8..12].copy_from_slice(&self.partition.to_le_bytes());
         header[12..20].copy_from_slice(&self.applied.0.to_le_bytes());
         header[20..28].copy_from_slice(&self.at.0.to_le_bytes());
@@ -1108,7 +1299,7 @@ impl<A: App> Core<A> {
             put_var(out, timer.payload.len() as u64);
             out.extend_from_slice(&timer.payload);
         }
-        if system > 0 || has_incarnations {
+        if system > 0 || has_incarnations || has_erased_replies {
             put_var(out, system as u64);
             for (kind, key, end) in self.system.in_force(self.at) {
                 out.push(kind);
@@ -1117,12 +1308,20 @@ impl<A: App> Core<A> {
                 out.extend_from_slice(&end.0.to_le_bytes());
             }
         }
-        if has_incarnations {
+        if has_incarnations || has_erased_replies {
             put_var(out, self.incarnations.len() as u64);
             for &(ended, boundary, decided_at) in &self.incarnations {
                 out.extend_from_slice(&ended.to_le_bytes());
                 out.extend_from_slice(&boundary.0.to_le_bytes());
                 out.extend_from_slice(&decided_at.to_le_bytes());
+            }
+        }
+        if has_erased_replies {
+            put_var(out, self.erased_replies.len() as u64);
+            for (pk, erased_at) in &self.erased_replies {
+                put_var(out, pk.len() as u64);
+                out.extend_from_slice(pk);
+                out.extend_from_slice(&erased_at.0.to_le_bytes());
             }
         }
         if let Some(store) = self.store.as_ref().filter(|_| tables) {
@@ -1175,6 +1374,7 @@ impl<A: App> Core<A> {
             bytes,
             existing,
         )?;
+        core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(max_records);
         Ok(core)
     }
@@ -1197,25 +1397,27 @@ impl<A: App> Core<A> {
             return Err(bad("checksum does not match"));
         }
         let mut cur = Cur(body);
-        let (scoped, with_system, with_incarnations) = match cur.take(MAGIC.len()) {
-            Some(magic) if magic == MAGIC_V5 => (true, true, true),
-            Some(magic) if magic == MAGIC_V4 => (true, true, false),
-            Some(magic) if magic == MAGIC => (true, false, false),
-            Some(magic) if magic == MAGIC_V2 => (false, false, false),
-            // The magic with another version in its last byte: a snapshot
-            // of a partition that this build does not read, named as the
-            // other formats name theirs.
-            Some(magic) if magic[..MAGIC.len() - 1] == MAGIC[..MAGIC.len() - 1] => {
-                return Err(EngineError::Snapshot(format!(
-                    "the partition's snapshot has format version {}; this code reads \
-                     versions {} to {}",
-                    magic[MAGIC.len() - 1],
-                    MAGIC_V2[MAGIC.len() - 1],
-                    MAGIC_V5[MAGIC.len() - 1]
-                )));
-            }
-            _ => return Err(bad("not a partition's snapshot")),
-        };
+        let (scoped, with_system, with_incarnations, with_erased_replies) =
+            match cur.take(MAGIC.len()) {
+                Some(magic) if magic == MAGIC_V6 => (true, true, true, true),
+                Some(magic) if magic == MAGIC_V5 => (true, true, true, false),
+                Some(magic) if magic == MAGIC_V4 => (true, true, false, false),
+                Some(magic) if magic == MAGIC => (true, false, false, false),
+                Some(magic) if magic == MAGIC_V2 => (false, false, false, false),
+                // The magic with another version in its last byte: a snapshot
+                // of a partition that this build does not read, named as the
+                // other formats name theirs.
+                Some(magic) if magic[..MAGIC.len() - 1] == MAGIC[..MAGIC.len() - 1] => {
+                    return Err(EngineError::Snapshot(format!(
+                        "the partition's snapshot has format version {}; this code reads \
+                         versions {} to {}",
+                        magic[MAGIC.len() - 1],
+                        MAGIC_V2[MAGIC.len() - 1],
+                        MAGIC_V6[MAGIC.len() - 1]
+                    )));
+                }
+                _ => return Err(bad("not a partition's snapshot")),
+            };
         if cur.u32() != Some(partition) {
             return Err(bad("taken of another partition"));
         }
@@ -1292,11 +1494,11 @@ impl<A: App> Core<A> {
                 last = Some((kind, key));
             }
         }
-        // Version 5: closed incarnations `(ended, boundary, decided_at_ms)`.
+        // Version 5 and 6: closed incarnations `(ended, boundary, decided_at_ms)`.
         let mut incarnations = Vec::new();
         if with_incarnations {
             let count = cur.var().map_err(bad)?;
-            if count == 0 {
+            if count == 0 && !with_erased_replies {
                 return Err(bad("of version 5 holds no incarnation"));
             }
             if count > u64::from(u32::MAX) {
@@ -1328,6 +1530,29 @@ impl<A: App> Core<A> {
                 }
                 incarnations.push((ended, boundary, decided_at));
                 prev = Some(boundary);
+            }
+        }
+        // Version 6: active erased-reply watermarks `(placement_key, erased_at_lsn)`.
+        let mut erased_replies = BTreeMap::new();
+        if with_erased_replies {
+            let count = cur.var().map_err(bad)?;
+            if count == 0 {
+                return Err(bad("of version 6 holds no erased reply watermark"));
+            }
+            let mut prev_pk: Option<&[u8]> = None;
+            for _ in 0..count {
+                let pk = cur.bytes().map_err(bad)?;
+                let erased_at = Lsn(cur.u64().ok_or_else(truncated)?);
+                if erased_at == Lsn::ZERO || erased_at > lsn {
+                    return Err(bad(
+                        "holds an erased reply watermark outside 1..=snapshot position",
+                    ));
+                }
+                if prev_pk.is_some_and(|last| pk <= last) {
+                    return Err(bad("holds erased reply watermarks out of order"));
+                }
+                erased_replies.insert(Box::<[u8]>::from(pk), erased_at);
+                prev_pk = Some(pk);
             }
         }
         // An application with tables: the store's checkpoint, which only a
@@ -1384,6 +1609,7 @@ impl<A: App> Core<A> {
         Ok(Core {
             app,
             partition,
+            partition_rule: PartitionRule::WholeKey,
             state,
             idem,
             timers,
@@ -1392,6 +1618,8 @@ impl<A: App> Core<A> {
             at: Timestamp(at),
             system,
             incarnations,
+            pending_erasures: PendingErasures::new(),
+            erased_replies,
             watched: None,
             idem_entries,
             idem_bytes,
@@ -1440,7 +1668,9 @@ impl<A: App> Core<A> {
             self.applied,
             &bytes,
         )?;
+        copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
+        copy.pending_erasures = self.pending_erasures.clone_in_memory();
         copy.version = version;
         Ok(Some(copy))
     }
@@ -1573,6 +1803,7 @@ impl StagedTimers<'_> {
                     TimerOp::Cancel(i) | TimerOp::Fired(i) => {
                         map.insert(*i, false);
                     }
+                    TimerOp::CancelPlacement(_) => {}
                 }
             }
             map.insert(id, live);
@@ -1656,6 +1887,7 @@ pub(crate) enum TimerOp {
     Fired(u64),
     Set(Timer),
     Cancel(u64),
+    CancelPlacement(Box<[u8]>),
 }
 
 /// The timers as `apply` sees them inside the window: what it sets and

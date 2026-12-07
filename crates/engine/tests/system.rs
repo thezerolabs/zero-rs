@@ -339,14 +339,14 @@ fn the_snapshot_keeps_the_entries_in_force_in_version_4_and_none_leaves_it_as_be
 }
 
 #[test]
-fn a_snapshot_of_version_6_is_refused_and_named() {
+fn a_snapshot_of_version_7_is_refused_and_named() {
     let log = MemLog::new();
     let mut e = open(&log);
     e.system(1, &[(b"a", Timestamp(u64::MAX))]).unwrap();
     settle(&mut e);
     let mut bytes = Vec::new();
     assert!(e.core().snapshot(&mut bytes));
-    bytes[7] = 6;
+    bytes[7] = 7;
     let end = bytes.len() - 4;
     let crc = zr_base::crc32c(&bytes[..end]);
     bytes[end..].copy_from_slice(&crc.to_le_bytes());
@@ -363,7 +363,7 @@ fn a_snapshot_of_version_6_is_refused_and_named() {
     .expect("refused")
     .to_string();
     assert!(
-        said.contains("format version 6; this code reads versions 2 to 5"),
+        said.contains("format version 7; this code reads versions 2 to 6"),
         "{said}"
     );
 }

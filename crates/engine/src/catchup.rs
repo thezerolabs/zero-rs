@@ -968,13 +968,16 @@ impl<T> CatchUpFollower<T> {
                     {
                         DecodeOutcome::Value(fact) => fact,
                         DecodeOutcome::Erased { by } => {
-                            return Err(EngineError::Record {
-                                lsn,
-                                error: CodecError::new(format!(
-                                    "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
-                                    lsn.0, by.partition, by.lsn.0
-                                )),
-                            });
+                            if by.partition != partition || by.lsn <= lsn {
+                                return Err(EngineError::Record {
+                                    lsn,
+                                    error: CodecError::new(format!(
+                                        "invalid erasure position: fact at partition {partition} lsn {} cannot be erased by partition {} lsn {}",
+                                        lsn.0, by.partition, by.lsn.0
+                                    )),
+                                });
+                            }
+                            continue;
                         }
                         _ => {
                             return Err(EngineError::Record {

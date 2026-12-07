@@ -9,7 +9,7 @@ use zr_base::CachePadded;
 use zr_core::record::RecordView;
 use zr_core::{
     App, BlobPin, BlobRef, BlobStore, CodecCtx, CodecError, DecodeOutcome, LogError, LogReader,
-    Lsn, PartitionId, Position, Timestamp,
+    Lsn, PartitionId, PartitionRule, Position, Timestamp,
 };
 
 use crate::error::EngineError;
@@ -690,6 +690,7 @@ struct GroupPins {
 pub struct BlobPinFollower<A: App> {
     app: Arc<A>,
     partition: PartitionId,
+    partition_rule: PartitionRule,
     store: SharedBlobStore,
     reader: Box<dyn LogReader>,
     pins: Arc<BlobPins>,
@@ -718,7 +719,9 @@ pub struct BlobPinFollower<A: App> {
     slack: u64,
     named: Vec<BlobRef>,
     blobs: Vec<BlobRef>,
+    blob_keys: Vec<Vec<u8>>,
     lsns: Vec<Lsn>,
+    erased_keys: Vec<Vec<u8>>,
     found: Vec<BlobPin>,
 }
 
@@ -758,6 +761,7 @@ impl<A: App> BlobPinFollower<A> {
         Ok(BlobPinFollower {
             app,
             partition,
+            partition_rule: PartitionRule::WholeKey,
             store,
             reader,
             pins,
@@ -772,7 +776,9 @@ impl<A: App> BlobPinFollower<A> {
             slack: 4096,
             named: Vec::new(),
             blobs: Vec::new(),
+            blob_keys: Vec::new(),
             lsns: Vec::new(),
+            erased_keys: Vec::new(),
             found: Vec::new(),
         })
     }
@@ -816,6 +822,7 @@ impl<A: App> BlobPinFollower<A> {
             BlobPinFollower {
                 app,
                 partition,
+                partition_rule: PartitionRule::WholeKey,
                 store,
                 reader,
                 pins,
@@ -835,7 +842,9 @@ impl<A: App> BlobPinFollower<A> {
                 slack: 4096,
                 named: Vec::new(),
                 blobs: Vec::new(),
+                blob_keys: Vec::new(),
                 lsns: Vec::new(),
+                erased_keys: Vec::new(),
                 found: Vec::new(),
             },
             skipped,
@@ -848,6 +857,13 @@ impl<A: App> BlobPinFollower<A> {
         if let Some(group) = &mut self.group {
             group.sync_io = Some(sync_io);
         }
+        self
+    }
+
+    /// Sets the partition's [`PartitionRule`] used to extract placement keys
+    /// for recording placement-keyed blob pins and releasing them on erasure.
+    pub fn with_partition_rule(mut self, rule: PartitionRule) -> Self {
+        self.partition_rule = rule;
         self
     }
 
@@ -876,27 +892,44 @@ impl<A: App> BlobPinFollower<A> {
     /// at a time, and returns the last record gathered.
     fn gather(&mut self, from: Lsn) -> Result<Option<Lsn>, EngineError> {
         self.blobs.clear();
+        self.blob_keys.clear();
         self.lsns.clear();
+        self.erased_keys.clear();
         self.last_stamp = None;
         if let Some(group) = &mut self.group {
             group.records.clear();
         }
         let app = &self.app;
         let partition = self.partition;
+        let rule = self.partition_rule;
         let named = &mut self.named;
         let blobs = &mut self.blobs;
+        let blob_keys = &mut self.blob_keys;
         let lsns = &mut self.lsns;
+        let erased_keys = &mut self.erased_keys;
         let mut records = self.group.as_mut().map(|g| &mut g.records);
         let max_blobs = self.max_blobs;
         let mut last = None;
         let mut last_stamp = None;
         read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
-            if blobs.len() >= max_blobs {
+            // Stop gathering once a blob bound is reached OR immediately after
+            // a record that carries an erasure fact, so the erasure's pin
+            // release runs before any later record.
+            if blobs.len() >= max_blobs || !erased_keys.is_empty() {
                 return Ok(());
             }
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
             let start = blobs.len();
+            let rec_pk = if view.system.is_some() || view.incarnation.is_some() {
+                b"".as_slice()
+            } else {
+                rule.placement_key(view.key)
+                    .map_err(|e| EngineError::Record {
+                        lsn,
+                        error: CodecError::new(e.to_string()),
+                    })?
+            };
             let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
             for bytes in view.facts() {
                 let fact = match app
@@ -905,13 +938,16 @@ impl<A: App> BlobPinFollower<A> {
                 {
                     DecodeOutcome::Value(fact) => fact,
                     DecodeOutcome::Erased { by } => {
-                        return Err(EngineError::Record {
-                            lsn,
-                            error: CodecError::new(format!(
-                                "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
-                                lsn.0, by.partition, by.lsn.0
-                            )),
-                        });
+                        if by.partition != partition || by.lsn <= lsn {
+                            return Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new(format!(
+                                    "invalid erasure position: fact at partition {partition} lsn {} cannot be erased by partition {} lsn {}",
+                                    lsn.0, by.partition, by.lsn.0
+                                )),
+                            });
+                        }
+                        continue;
                     }
                     _ => {
                         return Err(EngineError::Record {
@@ -920,10 +956,14 @@ impl<A: App> BlobPinFollower<A> {
                         });
                     }
                 };
+                if let Some(erased_pk) = app.erases(&fact) {
+                    erased_keys.push(erased_pk.to_vec());
+                }
                 named.clear();
                 app.blob_refs(&fact, named);
                 for blob in named.drain(..) {
                     blobs.push(blob);
+                    blob_keys.push(rec_pk.to_vec());
                     lsns.push(lsn);
                 }
             }
@@ -936,6 +976,27 @@ impl<A: App> BlobPinFollower<A> {
         })?;
         self.last_stamp = last_stamp;
         Ok(last)
+    }
+
+    /// Pins every gathered blob with its record's placement key, grouping
+    /// contiguous blobs that share the same placement key.
+    fn pin_gathered(&mut self) -> Result<(), EngineError> {
+        self.found.clear();
+        if self.blobs.is_empty() {
+            return Ok(());
+        }
+        let mut store = lock(&self.store);
+        let mut start = 0usize;
+        while start < self.blobs.len() {
+            let pk = &self.blob_keys[start];
+            let mut end = start + 1;
+            while end < self.blobs.len() && self.blob_keys[end] == *pk {
+                end += 1;
+            }
+            store.pin_for_key(self.partition, pk, &self.blobs[start..end], &mut self.found)?;
+            start = end;
+        }
+        Ok(())
     }
 
     /// Advances the group pin checkpoint past records removed by a peer
@@ -995,8 +1056,7 @@ impl<A: App> BlobPinFollower<A> {
             return Ok(false);
         }
         if !self.blobs.is_empty() {
-            self.found.clear();
-            lock(&self.store).pin(&self.blobs, &mut self.found)?;
+            self.pin_gathered()?;
             for found in &self.found {
                 if *found == BlobPin::Pinned {
                     self.pins.pinned.fetch_add(1, Ordering::Relaxed);
@@ -1051,6 +1111,12 @@ impl<A: App> BlobPinFollower<A> {
             }
         }
         if let Some((last_lsn, last_stamp)) = advanced_to {
+            if !self.erased_keys.is_empty() && Some(last_lsn) == gathered {
+                let mut store = lock(&self.store);
+                for pk in &self.erased_keys {
+                    store.release_placement_key(self.partition, pk)?;
+                }
+            }
             self.at = last_lsn;
             // In a group each replica raises its horizon from the committed
             // record stamp it just pinned and publishes that stamp as its floor
@@ -1086,8 +1152,7 @@ impl<A: App> Follower for BlobPinFollower<A> {
         let last = self.gather(self.at.next())?;
         if let Some(last) = last {
             if !self.blobs.is_empty() {
-                self.found.clear();
-                lock(&self.store).pin(&self.blobs, &mut self.found)?;
+                self.pin_gathered()?;
                 for ((blob, lsn), found) in self.blobs.iter().zip(&self.lsns).zip(&self.found) {
                     match found {
                         BlobPin::Pinned => {
@@ -1100,6 +1165,12 @@ impl<A: App> Follower for BlobPinFollower<A> {
                             blob: *blob,
                         }),
                     }
+                }
+            }
+            if !self.erased_keys.is_empty() {
+                let mut store = lock(&self.store);
+                for pk in &self.erased_keys {
+                    store.release_placement_key(self.partition, pk)?;
                 }
             }
             self.at = last;
