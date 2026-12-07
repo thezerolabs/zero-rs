@@ -42,7 +42,8 @@ use zr_base::chain::siphash24;
 use zr_base::crc::crc32c_append;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::record::{
-    RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_system_record, put_var,
+    RecordView, RecordWriter, SYSTEM_KEY_MAX, put_group_record, put_incarnation_record,
+    put_system_record, put_var,
 };
 use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
 use zr_io::{Dir, Faults, SimClock, SimDisk};
@@ -293,6 +294,11 @@ fn write_record(view: &RecordView<'_>) -> Vec<u8> {
             .expect("a system record read is written");
         return out;
     }
+    if let Some(inc) = view.incarnation {
+        put_incarnation_record(&mut out, view.at, inc)
+            .expect("an incarnation record read is written");
+        return out;
+    }
     let mut writer = match (view.idem, view.scope) {
         (Some(idem), Some(scope)) => RecordWriter::begin_scoped(
             &mut out,
@@ -322,6 +328,10 @@ fn same_record(a: &RecordView<'_>, b: &RecordView<'_>) {
     assert!(a.facts().eq(b.facts()), "the facts differ");
     assert_eq!(a.body, b.body, "the group bodies differ");
     assert_eq!(system_of(a), system_of(b), "the system bodies differ");
+    assert_eq!(
+        a.incarnation, b.incarnation,
+        "the incarnation bodies differ"
+    );
 }
 
 /// An entry of a system record: its key and its end.
@@ -1155,6 +1165,8 @@ fn superblock_copy(
     b[64..72].copy_from_slice(&state.base.0.to_le_bytes());
     b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
     b[80..84].copy_from_slice(&(area.len() as u32).to_le_bytes());
+    b[84..88].copy_from_slice(&state.incarnation.to_le_bytes());
+    b[88..96].copy_from_slice(&state.incarnation_at.to_le_bytes());
     b[2048..4092].copy_from_slice(carried);
     b[4096..4096 + area.len()].copy_from_slice(area);
     superblock_seal(&mut b);
@@ -1233,8 +1245,11 @@ fn superblock_file(
                         0 => b[28] = 2 + input.byte() % 254,
                         1 => b[29] |= 2 << (input.byte() % 7),
                         2 => b[30 + usize::from(input.byte() % 2)] = 1,
-                        3 => b[84 + usize::from(input.byte() % 4)] = 1,
-                        4 => b[88 + input.below(2048 - 88)] = 1,
+                        3 => {
+                            b[84..88].copy_from_slice(&0u32.to_le_bytes());
+                            b[88 + usize::from(input.byte() % 8)] = 1;
+                        }
+                        4 => b[96 + input.below(2048 - 96)] = 1,
                         5 if len < GROUP_AREA_MAX => {
                             b[4096 + len + input.below(GROUP_AREA_MAX - len)] = 1
                         }

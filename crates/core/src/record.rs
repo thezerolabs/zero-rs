@@ -7,8 +7,8 @@
 //! ```text
 //! u8   version (1 or 2)
 //! u8   flags: bit 0 idempotency key present, bit 1 timer id present;
-//!      bit 2 is the group record's and bit 3 the system record's, below,
-//!      and bits 4 to 7 are zero
+//!      bit 2 is the group record's, bit 3 the system record's, and bit 4
+//!      the incarnation record's, below; bits 5 to 7 are zero
 //! u64  timestamp, nanoseconds since the Unix epoch
 //! u128 idempotency key            (if flag bit 0)
 //! var  scope length, scope bytes  (version 2 only)
@@ -78,9 +78,32 @@
 //! body that is not exactly a kind and whole entries. To everything that
 //! follows the log it is, as a group record is, a record with its time, an
 //! empty key, an empty reply and no facts.
+//!
+//! # The incarnation record
+//!
+//! An incarnation record closes one incarnation of a replicated partition's
+//! log at a kept boundary and opens the next when a view change waives the
+//! memory-holder quorum. Only the view-change collector places it, alone in
+//! a batch carrying batch header flag bit 1.
+//!
+//! ```text
+//! u8   version (1)
+//! u8   flags: bit 4 and no other
+//! u64  timestamp, nanoseconds since the Unix epoch (last record's time at boundary)
+//! u16  length of the body, always 28
+//! u32  incarnation (new incarnation number, >= 1)
+//! u64  boundary (last kept position H_i of incarnation - 1)
+//! u64  hash (chain hash of the log at boundary; 0 when boundary is 0)
+//! u64  decided_at (milliseconds since the Unix epoch)
+//! ```
+//!
+//! [`put_incarnation_record`] writes it, and [`RecordWriter`] cannot. A
+//! reader refuses bit 4 beside another flag, in a record of version 2, with
+//! a length other than 28, with `incarnation == 0`, with `boundary == 0`
+//! and `hash != 0`, or with trailing bytes.
 
 use crate::error::CodecError;
-use crate::ids::{IdemKey, Timestamp};
+use crate::ids::{IdemKey, Lsn, Timestamp};
 
 /// The version of a record with no scope.
 const VERSION: u8 = 1;
@@ -93,6 +116,17 @@ const GROUP: u8 = 4;
 
 /// The flag of a system record. No other flag goes with it.
 const SYSTEM: u8 = 8;
+
+/// The flag of an incarnation record (bit 4). No other flag goes with it.
+pub const RECORD_FLAG_INCARNATION: u8 = 1 << 4;
+
+/// The exact body length in bytes of an incarnation record:
+/// `u32` incarnation + `u64` boundary + `u64` chain hash + `u64` decided_at.
+pub const INCARNATION_BODY_LEN: usize = 28;
+
+/// The exact encoded length in bytes of an incarnation record (`12`-byte
+/// header plus `28`-byte body).
+pub const INCARNATION_RECORD_LEN: usize = GROUP_HEAD + INCARNATION_BODY_LEN;
 
 /// The bytes of a group record before its body: the version, the flags,
 /// the timestamp and the body's length. A system record's are the same.
@@ -441,6 +475,84 @@ fn system_key_len(len: usize) -> Result<(), CodecError> {
     }
 }
 
+/// Decoded body of an incarnation record (`version == 1`, flag bit 4 alone,
+/// fixed 28-byte payload).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IncarnationBody {
+    /// The newly opened incarnation number (`ended + 1`, always at least `1`).
+    pub incarnation: u32,
+    /// The last kept position `H_i` of the closed incarnation (`incarnation - 1`).
+    pub boundary: Lsn,
+    /// The chain hash of the log at `boundary` (`0` when `boundary` is `0`).
+    pub hash: u64,
+    /// Wall-clock decision time `T` in milliseconds since the Unix epoch.
+    pub decided_at: u64,
+}
+
+impl IncarnationBody {
+    /// Parses a fixed 28-byte incarnation record body.
+    pub fn parse(body: &[u8]) -> Result<IncarnationBody, CodecError> {
+        if body.len() < INCARNATION_BODY_LEN {
+            return Err(truncated());
+        }
+        if body.len() > INCARNATION_BODY_LEN {
+            return Err(CodecError::new("trailing bytes in incarnation record body"));
+        }
+        let incarnation = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        let boundary = Lsn(u64::from_le_bytes([
+            body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11],
+        ]));
+        let hash = u64::from_le_bytes([
+            body[12], body[13], body[14], body[15], body[16], body[17], body[18], body[19],
+        ]);
+        let decided_at = u64::from_le_bytes([
+            body[20], body[21], body[22], body[23], body[24], body[25], body[26], body[27],
+        ]);
+        let parsed = IncarnationBody {
+            incarnation,
+            boundary,
+            hash,
+            decided_at,
+        };
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    fn validate(self) -> Result<(), CodecError> {
+        if self.incarnation == 0 {
+            return Err(CodecError::new("an incarnation record with incarnation 0"));
+        }
+        if self.boundary == Lsn::ZERO && self.hash != 0 {
+            return Err(CodecError::new(
+                "an incarnation record at boundary 0 with a non-zero chain hash",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Appends an incarnation record to `out`: the time `at` and fixed 28-byte
+/// `body`. It is the one writer of that kind of record.
+///
+/// Fails, with nothing written, if `body.incarnation == 0` or if
+/// `body.boundary == Lsn::ZERO` with `body.hash != 0`.
+pub fn put_incarnation_record(
+    out: &mut Vec<u8>,
+    at: Timestamp,
+    body: IncarnationBody,
+) -> Result<(), CodecError> {
+    body.validate()?;
+    out.reserve(INCARNATION_RECORD_LEN);
+    out.extend_from_slice(&[VERSION, RECORD_FLAG_INCARNATION]);
+    out.extend_from_slice(&at.0.to_le_bytes());
+    out.extend_from_slice(&(INCARNATION_BODY_LEN as u16).to_le_bytes());
+    out.extend_from_slice(&body.incarnation.to_le_bytes());
+    out.extend_from_slice(&body.boundary.0.to_le_bytes());
+    out.extend_from_slice(&body.hash.to_le_bytes());
+    out.extend_from_slice(&body.decided_at.to_le_bytes());
+    Ok(())
+}
+
 /// The body of a system record, read: its kind and its entries, each a key
 /// and the time it ends. It borrows from the record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -560,6 +672,9 @@ pub struct RecordView<'a> {
     /// The body of a system record: the kind and the entries it carries.
     /// `None` in every other record.
     pub system: Option<SystemBody<'a>>,
+    /// The decoded body of an incarnation record (`version == 1`, flag bit 4
+    /// alone). `None` in every other record.
+    pub incarnation: Option<IncarnationBody>,
     facts: &'a [u8],
     count: u32,
 }
@@ -587,7 +702,7 @@ impl<'a> RecordView<'a> {
             }
         };
         let flags = payload[1];
-        if flags & !(HAS_IDEM | HAS_TIMER | GROUP | SYSTEM) != 0 {
+        if flags & !(HAS_IDEM | HAS_TIMER | GROUP | SYSTEM | RECORD_FLAG_INCARNATION) != 0 {
             return Err(CodecError::new(format!(
                 "unknown record flags {flags:#04x}"
             )));
@@ -619,6 +734,7 @@ impl<'a> RecordView<'a> {
                 reply: &[],
                 body: Some(body),
                 system: None,
+                incarnation: None,
                 facts: &[],
                 count: 0,
             });
@@ -648,6 +764,41 @@ impl<'a> RecordView<'a> {
                 reply: &[],
                 body: None,
                 system: Some(SystemBody::parse(body)?),
+                incarnation: None,
+                facts: &[],
+                count: 0,
+            });
+        }
+        if flags & RECORD_FLAG_INCARNATION != 0 {
+            if flags != RECORD_FLAG_INCARNATION {
+                return Err(CodecError::new("an incarnation record with another flag"));
+            }
+            if scoped {
+                return Err(CodecError::new("an incarnation record of version 2"));
+            }
+            let (len, body) = p.split_first_chunk::<2>().ok_or_else(truncated)?;
+            let len = usize::from(u16::from_le_bytes(*len));
+            if len != INCARNATION_BODY_LEN {
+                return Err(CodecError::new(format!(
+                    "an incarnation record with a body of {len} bytes, where it has {INCARNATION_BODY_LEN}"
+                )));
+            }
+            if body.len() < len {
+                return Err(truncated());
+            }
+            if body.len() > len {
+                return Err(CodecError::new("trailing bytes in record"));
+            }
+            return Ok(RecordView {
+                at,
+                idem: None,
+                scope: None,
+                timer: None,
+                key: &[],
+                reply: &[],
+                body: None,
+                system: None,
+                incarnation: Some(IncarnationBody::parse(body)?),
                 facts: &[],
                 count: 0,
             });
@@ -704,6 +855,7 @@ impl<'a> RecordView<'a> {
             reply,
             body: None,
             system: None,
+            incarnation: None,
             facts,
             count,
         })
@@ -870,5 +1022,91 @@ mod tests {
         assert!(RecordView::parse(&longer).is_err());
         out[0] = 9;
         assert!(RecordView::parse(&out).is_err());
+    }
+
+    #[test]
+    fn incarnation_record_round_trips_and_rejects_malformed_variants() {
+        let body = IncarnationBody {
+            incarnation: 2,
+            boundary: Lsn(42),
+            hash: 0xfeed_face_cafe_beef,
+            decided_at: 1_700_000_000_123,
+        };
+        let mut out = Vec::new();
+        put_incarnation_record(&mut out, Timestamp(999), body).unwrap();
+        assert_eq!(out.len(), INCARNATION_RECORD_LEN);
+        assert_eq!(out[0], VERSION);
+        assert_eq!(out[1], RECORD_FLAG_INCARNATION);
+        let view = RecordView::parse(&out).unwrap();
+        assert_eq!(view.at, Timestamp(999));
+        assert_eq!(view.incarnation, Some(body));
+        assert!(view.body.is_none() && view.system.is_none());
+        assert_eq!(view.fact_count(), 0);
+        assert!(view.key.is_empty() && view.reply.is_empty());
+
+        // Boundary 0 with hash 0 is valid.
+        let mut zero_b = Vec::new();
+        let zb = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn::ZERO,
+            hash: 0,
+            decided_at: 0,
+        };
+        put_incarnation_record(&mut zero_b, Timestamp(0), zb).unwrap();
+        assert_eq!(RecordView::parse(&zero_b).unwrap().incarnation, Some(zb));
+
+        // Incarnation 0 or boundary 0 with non-zero hash are refused on write and read.
+        let mut scratch = Vec::new();
+        assert!(
+            put_incarnation_record(
+                &mut scratch,
+                Timestamp(1),
+                IncarnationBody {
+                    incarnation: 0,
+                    ..body
+                }
+            )
+            .is_err()
+        );
+        assert!(scratch.is_empty());
+        assert!(
+            put_incarnation_record(
+                &mut scratch,
+                Timestamp(1),
+                IncarnationBody {
+                    incarnation: 1,
+                    boundary: Lsn::ZERO,
+                    hash: 1,
+                    decided_at: 10,
+                }
+            )
+            .is_err()
+        );
+        assert!(scratch.is_empty());
+
+        // Truncation, trailing byte, version 2, wrong length, and paired flags are refused.
+        for cut in 0..out.len() {
+            assert!(RecordView::parse(&out[..cut]).is_err(), "cut {cut}");
+        }
+        let mut longer = out.clone();
+        longer.push(0);
+        assert!(RecordView::parse(&longer).is_err());
+        let mut v2 = out.clone();
+        v2[0] = SCOPED;
+        assert!(RecordView::parse(&v2).is_err());
+        let mut bad_len = out.clone();
+        bad_len[10..12].copy_from_slice(&27u16.to_le_bytes());
+        assert!(RecordView::parse(&bad_len).is_err());
+        for other in [HAS_IDEM, HAS_TIMER, GROUP, SYSTEM, 0x20, 0x80] {
+            let mut paired = out.clone();
+            paired[1] |= other;
+            assert!(RecordView::parse(&paired).is_err(), "other {other:#04x}");
+        }
+        let mut inc0 = out.clone();
+        inc0[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(RecordView::parse(&inc0).is_err());
+        let mut b0_hash = out;
+        b0_hash[16..24].copy_from_slice(&0u64.to_le_bytes());
+        assert!(RecordView::parse(&b0_hash).is_err());
     }
 }

@@ -41,10 +41,10 @@ const AREA_AT: usize = BLOCK;
 pub const GROUP_AREA_MAX: usize = COPY - AREA_AT;
 /// Where the length of the group area lies.
 const AREA_LEN_AT: usize = 80;
-/// Where the incarnation lies: a field placed, with no code in this build.
+/// Where the recorded incarnation lies (`u32`, bytes `84..88`).
 const INCARNATION_AT: usize = 84;
-/// Where the time the incarnation was decided lies, in milliseconds since
-/// the Unix epoch: a field placed, with no code in this build.
+/// Where the decision time of `incarnation` lies (`u64`, bytes `88..96`), in
+/// milliseconds since the Unix epoch (`0` when `incarnation == 0`).
 const INCARNATION_TIME_AT: usize = 88;
 /// The area for later fields that a build must understand to start.
 const UNDERSTOOD_AT: usize = 96;
@@ -99,6 +99,14 @@ pub struct SuperblockState {
     /// (`byte 30`). `0` when `exposed` is `false`; non-zero when `exposed` is
     /// `true`.
     pub q_rec: u8,
+    /// Incarnation of the replica's log at its head as of the last write that
+    /// set `view` (`bytes 84..88`). Recorded for operators and older builds;
+    /// replicas derive the authoritative incarnation from their log and base
+    /// snapshot list.
+    pub incarnation: u32,
+    /// Wall-clock decision time of `incarnation` in milliseconds since the
+    /// Unix epoch (`bytes 88..96`). Must be `0` when `incarnation` is `0`.
+    pub incarnation_at: u64,
 }
 
 impl SuperblockState {
@@ -120,6 +128,15 @@ fn check_exposure(state: &SuperblockState) -> Result<(), LogError> {
             format!(
                 "inconsistent superblock exposure: exposed={}, q_rec={}",
                 state.exposed, state.q_rec
+            ),
+        ));
+    }
+    if state.incarnation == 0 && state.incarnation_at != 0 {
+        return Err(refused(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "inconsistent superblock incarnation_at={} with incarnation=0",
+                state.incarnation_at
             ),
         ));
     }
@@ -195,6 +212,9 @@ fn encode(
     b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
     // An area is never longer than `GROUP_AREA_MAX`, which fits.
     b[AREA_LEN_AT..AREA_LEN_AT + 4].copy_from_slice(&(area.len() as u32).to_le_bytes());
+    b[INCARNATION_AT..INCARNATION_AT + 4].copy_from_slice(&state.incarnation.to_le_bytes());
+    b[INCARNATION_TIME_AT..INCARNATION_TIME_AT + 8]
+        .copy_from_slice(&state.incarnation_at.to_le_bytes());
     b[CARRIED_AT..CRC_AT].copy_from_slice(carried);
     b[AREA_AT..AREA_AT + area.len()].copy_from_slice(area);
     let crc = checksum(&b);
@@ -228,6 +248,8 @@ fn decode(b: &[u8]) -> Taken {
             recovering: b[29] & STATE_RECOVERING != 0,
             exposed: b[29] & STATE_EXPOSED != 0,
             q_rec: b[30],
+            incarnation: u32_at(b, INCARNATION_AT),
+            incarnation_at: u64_at(b, INCARNATION_TIME_AT),
         },
         store: if b[28] == 1 {
             StoreKind::Segments
@@ -272,12 +294,11 @@ fn not_understood(b: &[u8], area: bool) -> Option<String> {
         ));
     }
     let incarnation = u32_at(b, INCARNATION_AT);
-    if incarnation != 0 {
-        return Some(format!("its incarnation is {incarnation}"));
-    }
     let decided = u64_at(b, INCARNATION_TIME_AT);
-    if decided != 0 {
-        return Some(format!("its incarnation_at is {decided}"));
+    if incarnation == 0 && decided != 0 {
+        return Some(format!(
+            "its incarnation_at is {decided} with incarnation 0"
+        ));
     }
     if let Some(at) = (UNDERSTOOD_AT..CARRIED_AT).find(|at| b[*at] != 0) {
         return Some(format!(
@@ -1636,6 +1657,8 @@ pub fn mark_superblock_recovering(
         recovering: true,
         exposed: false,
         q_rec: 0,
+        incarnation: 0,
+        incarnation_at: 0,
     };
     sb.write(&next)?;
     dir.sync()?;
@@ -1660,6 +1683,8 @@ mod tests {
             recovering: true,
             exposed: true,
             q_rec: 3,
+            incarnation: 5,
+            incarnation_at: 1_700_000_123_456,
         };
         // The carried area set, and a group area of the greatest length.
         let carried: Vec<u8> = (0..CARRIED_LEN).map(|i| i as u8 ^ 0x5a).collect();
@@ -1689,6 +1714,8 @@ mod tests {
                 recovering: false,
                 exposed,
                 q_rec,
+                incarnation: 0,
+                incarnation_at: 0,
             };
             assert!(check_exposure(&state).is_ok());
             let b = encode(2, &state, StoreKind::BatchFiles, &carried, &[], COPY);
@@ -1717,8 +1744,41 @@ mod tests {
             assert!(not_understood(&b, false).is_some());
         }
 
-        // Incarnation and incarnation_at remain rejected until supported.
-        let base_bytes = encode(
+        // Valid (incarnation, incarnation_at) pairs round-trip; incarnation == 0
+        // with non-zero incarnation_at is rejected on both read and write.
+        for (incarnation, incarnation_at) in [(0, 0), (1, 0), (1, 1_700_000_000_000), (u32::MAX, 9)]
+        {
+            let state = SuperblockState {
+                cluster_id: 42,
+                partition: 1,
+                view: 3,
+                voted_view: 4,
+                commit_lsn: Lsn(10),
+                commit_chain_hash: 0x1234,
+                base: Lsn(0),
+                base_chain_hash: 0,
+                recovering: false,
+                exposed: false,
+                q_rec: 0,
+                incarnation,
+                incarnation_at,
+            };
+            assert!(check_exposure(&state).is_ok());
+            let b = encode(2, &state, StoreKind::BatchFiles, &carried, &[], COPY);
+            assert_eq!(u32_at(&b, INCARNATION_AT), incarnation);
+            assert_eq!(u64_at(&b, INCARNATION_TIME_AT), incarnation_at);
+            assert_eq!(not_understood(&b, false), None);
+            assert_eq!(decode(&b).state, state);
+        }
+        let bad_inc = SuperblockState {
+            incarnation: 0,
+            incarnation_at: 1,
+            ..SuperblockState::default()
+        };
+        assert!(check_exposure(&bad_inc).is_err());
+        let with_time = encode(2, &bad_inc, StoreKind::BatchFiles, &carried, &[], COPY);
+        assert!(not_understood(&with_time, false).is_some());
+        let mut with_understood = encode(
             2,
             &SuperblockState::default(),
             StoreKind::BatchFiles,
@@ -1726,11 +1786,7 @@ mod tests {
             &[],
             COPY,
         );
-        let mut with_inc = base_bytes.clone();
-        with_inc[INCARNATION_AT] = 1;
-        assert!(not_understood(&with_inc, false).is_some());
-        let mut with_time = base_bytes;
-        with_time[INCARNATION_TIME_AT] = 1;
-        assert!(not_understood(&with_time, false).is_some());
+        with_understood[UNDERSTOOD_AT] = 1;
+        assert!(not_understood(&with_understood, false).is_some());
     }
 }

@@ -14,6 +14,8 @@ use zero_rs_core::{IdemKey, Log, LogError, LogReader, Lsn, Records, Timestamp};
 const GROUP: u8 = 0x04;
 /// The flag of a system record.
 const SYSTEM: u8 = 0x08;
+/// The flag of an incarnation record.
+const INCARNATION: u8 = 0x10;
 
 /// Numbers that are the same on every run.
 struct Numbers(u64);
@@ -210,13 +212,21 @@ fn a_record_with_a_flag_above_the_system_flag_is_refused() {
     for (version, flags, record) in written() {
         assert_eq!(record[..2], [version, flags]);
         assert!(RecordView::parse(&record).is_ok());
-        // Every setting of bits 4 to 7, with and without the group flag
-        // and the system flag (bit 3), whose own refusals are in
-        // `system_record.rs`.
-        for high in 1..16u8 {
-            for group in [0, GROUP, SYSTEM, GROUP | SYSTEM] {
+        // Every setting of bits 5 to 7, with and without the group (bit 2),
+        // system (bit 3), and incarnation (bit 4) flags.
+        for high in 1..8u8 {
+            for kind in [
+                0,
+                GROUP,
+                SYSTEM,
+                INCARNATION,
+                GROUP | SYSTEM,
+                GROUP | INCARNATION,
+                SYSTEM | INCARNATION,
+                GROUP | SYSTEM | INCARNATION,
+            ] {
                 let mut bytes = record.clone();
-                bytes[1] = flags | group | (high << 4);
+                bytes[1] = flags | kind | (high << 5);
                 assert!(
                     RecordView::parse(&bytes).is_err(),
                     "version {version}, flags {:#04x}: parses",

@@ -39,6 +39,8 @@ fn state(n: u64) -> SuperblockState {
         recovering: false,
         exposed: false,
         q_rec: 0,
+        incarnation: 0,
+        incarnation_at: 0,
     }
 }
 

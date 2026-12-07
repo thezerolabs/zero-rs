@@ -34,26 +34,117 @@ pub const BATCH_HEADER: usize = FRAME_HEADER;
 /// refuse all low 16 flag bits.
 pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
 
-/// Batch header flag bit 1: reserved for incarnation entries and refused by
-/// every decoder until incarnation support lands.
-pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = 1 << 1;
+/// Batch header flag bit 1: marks a standalone incarnation-change entry batch.
+///
+/// Only replica decoders aware of [`BatchMark`] accept this bit; single-node
+/// WAL logs refuse all low 16 flag bits, and bits 0 and 1 are never both set.
+pub const BATCH_FLAG_INCARNATION: u32 = 1 << 1;
+
+/// Compatibility alias for [`BATCH_FLAG_INCARNATION`].
+pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = BATCH_FLAG_INCARNATION;
+
+/// Control-entry mark carried in the low 16 flag bits of a replica batch header.
+///
+/// Bits 0 ([`BATCH_FLAG_GROUP`]) and 1 ([`BATCH_FLAG_INCARNATION`]) are
+/// mutually exclusive. Single-node WAL logs accept only [`BatchMark::Plain`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BatchMark {
+    /// Ordinary application batch (low flag bits `0`).
+    #[default]
+    Plain = 0,
+    /// Standalone membership-change entry batch ([`BATCH_FLAG_GROUP`], bit 0).
+    /// Its chain hash sets bit 31 of `count`.
+    Group = 1,
+    /// Standalone incarnation-change entry batch ([`BATCH_FLAG_INCARNATION`],
+    /// bit 1). Its chain hash sets bit 30 of `count`.
+    Incarnation = 2,
+}
+
+impl BatchMark {
+    /// Returns the low-16 header flag word for this mark.
+    #[inline]
+    pub const fn flag_bits(self) -> u32 {
+        match self {
+            BatchMark::Plain => 0,
+            BatchMark::Group => BATCH_FLAG_GROUP,
+            BatchMark::Incarnation => BATCH_FLAG_INCARNATION,
+        }
+    }
+
+    /// Decodes a wire mark byte (`0 = Plain`, `1 = Group`, `2 = Incarnation`).
+    #[inline]
+    pub const fn from_byte(b: u8) -> Option<BatchMark> {
+        match b {
+            0 => Some(BatchMark::Plain),
+            1 => Some(BatchMark::Group),
+            2 => Some(BatchMark::Incarnation),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire byte for this mark (`0`, `1`, or `2`).
+    #[inline]
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+
+    /// Whether this mark identifies a control entry (`Group` or `Incarnation`).
+    #[inline]
+    pub const fn is_control(self) -> bool {
+        !matches!(self, BatchMark::Plain)
+    }
+
+    /// Whether this mark is [`BatchMark::Group`].
+    #[inline]
+    pub const fn is_group(self) -> bool {
+        matches!(self, BatchMark::Group)
+    }
+
+    /// Whether this mark is [`BatchMark::Incarnation`].
+    #[inline]
+    pub const fn is_incarnation(self) -> bool {
+        matches!(self, BatchMark::Incarnation)
+    }
+}
+
+/// Computes the chain hash of `header` for `mark`: setting bit 31 of `count`
+/// for [`BatchMark::Group`], bit 30 of `count` for [`BatchMark::Incarnation`],
+/// and leaving `count` unchanged for [`BatchMark::Plain`].
+#[inline]
+pub fn batch_header_hash_for(header: &BatchHeader, mark: BatchMark) -> u64 {
+    match mark {
+        BatchMark::Plain => header.hash(),
+        BatchMark::Group => batch_chain_hash(
+            header.parent,
+            header.view,
+            header.first.0,
+            header.count | (1u32 << 31),
+            header.body_crc,
+        ),
+        BatchMark::Incarnation => batch_chain_hash(
+            header.parent,
+            header.view,
+            header.first.0,
+            header.count | (1u32 << 30),
+            header.body_crc,
+        ),
+    }
+}
 
 /// Computes the chain hash of `header`, setting bit 31 of `count` in the hash
 /// input when `marked` is `true` so stripping [`BATCH_FLAG_GROUP`] breaks the
 /// chain.
 #[inline]
 pub fn batch_header_hash(header: &BatchHeader, marked: bool) -> u64 {
-    if marked {
-        batch_chain_hash(
-            header.parent,
-            header.view,
-            header.first.0,
-            header.count | (1u32 << 31),
-            header.body_crc,
-        )
-    } else {
-        header.hash()
-    }
+    batch_header_hash_for(
+        header,
+        if marked {
+            BatchMark::Group
+        } else {
+            BatchMark::Plain
+        },
+    )
 }
 
 /// What the header of a batch says.
@@ -139,8 +230,8 @@ pub fn encode_batch_header(header: &BatchHeader) -> [u8; BATCH_HEADER] {
 }
 
 /// Encodes `header` in the standalone batch header format, with no padding,
-/// setting [`BATCH_FLAG_GROUP`] when `marked` is `true`.
-pub fn encode_marked_batch_header(header: &BatchHeader, marked: bool) -> [u8; BATCH_HEADER] {
+/// carrying `mark` in the low 16 flag bits.
+pub fn encode_batch_header_with_mark(header: &BatchHeader, mark: BatchMark) -> [u8; BATCH_HEADER] {
     let raw = format::FrameHeader {
         first: header.first,
         count: header.count,
@@ -149,11 +240,24 @@ pub fn encode_marked_batch_header(header: &BatchHeader, marked: bool) -> [u8; BA
         body_len: header.body_len,
         body_crc: header.body_crc,
         pad: 0,
-        marked,
+        mark,
         in_flight: 0,
         max_in_flight: 0,
     };
     format::encode_frame_header(seal(), &raw)
+}
+
+/// Encodes `header` in the standalone batch header format, with no padding,
+/// setting [`BATCH_FLAG_GROUP`] when `marked` is `true`.
+pub fn encode_marked_batch_header(header: &BatchHeader, marked: bool) -> [u8; BATCH_HEADER] {
+    encode_batch_header_with_mark(
+        header,
+        if marked {
+            BatchMark::Group
+        } else {
+            BatchMark::Plain
+        },
+    )
 }
 
 /// Appends one standalone marked group-entry batch carrying `record` at `first`
@@ -165,6 +269,30 @@ pub fn encode_marked_batch(
     view: u64,
     parent: u64,
     record: &[u8],
+) -> u64 {
+    encode_single_control_batch(out, first, view, parent, record, BatchMark::Group)
+}
+
+/// Appends one standalone incarnation-entry batch carrying `record` at `first`
+/// with [`BATCH_FLAG_INCARNATION`] set and returns its marked chain hash
+/// (computed with bit 30 of `count` set).
+pub fn encode_incarnation_batch(
+    out: &mut Vec<u8>,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    record: &[u8],
+) -> u64 {
+    encode_single_control_batch(out, first, view, parent, record, BatchMark::Incarnation)
+}
+
+fn encode_single_control_batch(
+    out: &mut Vec<u8>,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    record: &[u8],
+    mark: BatchMark,
 ) -> u64 {
     let body_len = (4 + record.len()) as u32;
     let start = out.len();
@@ -180,9 +308,9 @@ pub fn encode_marked_batch(
         body_len,
         body_crc,
     };
-    let encoded = encode_marked_batch_header(&header, true);
+    let encoded = encode_batch_header_with_mark(&header, mark);
     out[start..start + BATCH_HEADER].copy_from_slice(&encoded);
-    batch_header_hash(&header, true)
+    batch_header_hash_for(&header, mark)
 }
 
 /// Reads the header at the start of `bytes`: its magic, its checksum and
@@ -236,10 +364,13 @@ pub fn check_batch(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
     Ok(h)
 }
 
-/// Reads the header of a standalone replica batch, returning `(header, marked)`
-/// where `marked` is `true` when [`BATCH_FLAG_GROUP`] is set. Reserved bit 1
-/// and bits 2..=15 remain refused, and marked batches must hold one record.
-pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+/// Reads the header of a standalone replica batch, returning `(header, mark)`
+/// accepting [`BATCH_FLAG_GROUP`] (bit 0) or [`BATCH_FLAG_INCARNATION`] (bit 1)
+/// exclusively on single-record batches. Combining bits 0 and 1 or setting
+/// bits 2..=15 is refused.
+pub fn decode_replica_batch_header_mark(
+    bytes: &[u8],
+) -> Result<(BatchHeader, BatchMark), BatchError> {
     if bytes.len() < BATCH_HEADER {
         return Err(BatchError("shorter than a batch header"));
     }
@@ -266,23 +397,24 @@ pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), 
             body_len: h.body_len,
             body_crc: h.body_crc,
         },
-        h.marked,
+        h.mark,
     ))
 }
 
 /// Checks a whole standalone replica batch: header (allowing
-/// [`BATCH_FLAG_GROUP`] with `count == 1`), exact length, body CRC-32C, and
-/// record framing. For unmarked batches (`flags & 0xffff == 0`), delegates
-/// directly to [`check_batch`] with a single header checksum pass.
-pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+/// [`BATCH_FLAG_GROUP`] or [`BATCH_FLAG_INCARNATION`] with `count == 1`),
+/// exact length, body CRC-32C, and record framing. For unmarked batches
+/// (`flags & 0xffff == 0`), delegates directly to [`check_batch`] with a
+/// single header checksum pass.
+pub fn check_replica_batch_mark(bytes: &[u8]) -> Result<(BatchHeader, BatchMark), BatchError> {
     if bytes.len() < BATCH_HEADER {
         return Err(BatchError("shorter than a batch header"));
     }
     let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
     if (flags & 0xffff) == 0 {
-        return check_batch(bytes).map(|h| (h, false));
+        return check_batch(bytes).map(|h| (h, BatchMark::Plain));
     }
-    let (h, marked) = decode_replica_batch_header(bytes)?;
+    let (h, mark) = decode_replica_batch_header_mark(bytes)?;
     if bytes.len() != h.len() {
         return Err(BatchError("batch is not as long as its header says"));
     }
@@ -293,7 +425,35 @@ pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchErr
     if !format::check_body(body, h.count) {
         return Err(BatchError("batch body does not hold its records"));
     }
-    Ok((h, marked))
+    Ok((h, mark))
+}
+
+/// Reads the header of a standalone replica batch, returning `(header, marked)`
+/// where `marked` is `true` when [`BATCH_FLAG_GROUP`] is set. Callers that
+/// handle [`BATCH_FLAG_INCARNATION`] use [`decode_replica_batch_header_mark`];
+/// this boolean helper rejects bit 1 so callers cannot hash without bit 30.
+pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    let (h, mark) = decode_replica_batch_header_mark(bytes)?;
+    match mark {
+        BatchMark::Plain => Ok((h, false)),
+        BatchMark::Group => Ok((h, true)),
+        BatchMark::Incarnation => Err(BatchError(
+            "batch header has flags this version does not know",
+        )),
+    }
+}
+
+/// Checks a whole standalone replica batch for plain or group-marked entries.
+/// Callers that handle [`BATCH_FLAG_INCARNATION`] use [`check_replica_batch_mark`].
+pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    let (h, mark) = check_replica_batch_mark(bytes)?;
+    match mark {
+        BatchMark::Plain => Ok((h, false)),
+        BatchMark::Group => Ok((h, true)),
+        BatchMark::Incarnation => Err(BatchError(
+            "batch header has flags this version does not know",
+        )),
+    }
 }
 
 /// The records of a batch that passed [`check_batch`], in order.
@@ -423,5 +583,55 @@ mod tests {
             format::replica_frame_batch(&seg_frame, layout),
             Some(marked)
         );
+    }
+
+    #[test]
+    fn incarnation_batch_round_trips_with_bit_30_hash_and_rejects_mixed_flags() {
+        let mut inc = Vec::new();
+        let ihash = encode_incarnation_batch(&mut inc, Lsn(4), 3, 0x5678, b"incarnation-rec");
+        // Single-node and boolean-only replica decoders refuse bit 1.
+        assert!(decode_batch_header(&inc).is_err());
+        assert!(check_batch(&inc).is_err());
+        assert!(decode_replica_batch_header(&inc).is_err());
+        assert!(check_replica_batch(&inc).is_err());
+
+        let (h, mark) = check_replica_batch_mark(&inc).expect("mark decoder accepts bit 1");
+        assert_eq!(mark, BatchMark::Incarnation);
+        assert_eq!(h.first, Lsn(4));
+        assert_eq!(h.count, 1);
+        assert_eq!(batch_header_hash_for(&h, BatchMark::Incarnation), ihash);
+        assert_ne!(ihash, h.hash());
+        assert_ne!(ihash, batch_header_hash_for(&h, BatchMark::Group));
+
+        // Combining bit 0 and bit 1, or setting bits 2..=15, is refused everywhere.
+        for bits in [BATCH_FLAG_GROUP | BATCH_FLAG_INCARNATION, 1 << 2, 1 << 15] {
+            let mut bad = inc.clone();
+            bad[40..44].copy_from_slice(&bits.to_le_bytes());
+            let crc = zr_base::crc32c(&bad[..44]);
+            bad[44..48].copy_from_slice(&crc.to_le_bytes());
+            assert!(decode_replica_batch_header_mark(&bad).is_err());
+            assert!(check_replica_batch_mark(&bad).is_err());
+        }
+
+        // Incarnation batch with count != 1 is refused.
+        let mut two = Vec::new();
+        encode_batch(&mut two, Lsn(4), 3, 0x5678, &records(&[b"a", b"b"]));
+        two[40..44].copy_from_slice(&BATCH_FLAG_INCARNATION.to_le_bytes());
+        let crc = zr_base::crc32c(&two[..44]);
+        two[44..48].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_replica_batch_header_mark(&two).is_err());
+        assert!(check_replica_batch_mark(&two).is_err());
+
+        // Replica segment frame round-trip preserves bit 1 byte-for-byte.
+        let layout = format::Layout::new(4096, LogSecret::new(0xfeed_face)).expect("valid layout");
+        let mut seg_frame = Vec::new();
+        let (sh, sm) = format::encode_replica_frame_with_mark(&mut seg_frame, layout, &inc)
+            .expect("segment frame accepts incarnation batch");
+        assert_eq!((sh, sm), (h, BatchMark::Incarnation));
+        assert_eq!(
+            format::check_replica_frame_with_mark(&seg_frame, layout),
+            Some((h, BatchMark::Incarnation))
+        );
+        assert_eq!(format::replica_frame_batch(&seg_frame, layout), Some(inc));
     }
 }

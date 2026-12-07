@@ -47,6 +47,8 @@ fn state(n: u64) -> SuperblockState {
         recovering: n % 3 == 1,
         exposed: false,
         q_rec: 0,
+        incarnation: 0,
+        incarnation_at: 0,
     }
 }
 
@@ -116,6 +118,8 @@ fn v4(generation: u64, s: &SuperblockState) -> Vec<u8> {
     b[56..64].copy_from_slice(&s.commit_chain_hash.to_le_bytes());
     b[64..72].copy_from_slice(&s.base.0.to_le_bytes());
     b[72..80].copy_from_slice(&s.base_chain_hash.to_le_bytes());
+    b[84..88].copy_from_slice(&s.incarnation.to_le_bytes());
+    b[88..96].copy_from_slice(&s.incarnation_at.to_le_bytes());
     reseal(&mut b);
     b
 }
@@ -1854,7 +1858,7 @@ fn only_a_write_of_the_commit_point_alone_not_recovering_and_beside_a_whole_copy
     let mut s = state(2);
     sb.write(&s).unwrap();
     type Change = fn(SuperblockState) -> SuperblockState;
-    let changes: [(&str, Change, u64); 18] = [
+    let changes: [(&str, Change, u64); 22] = [
         ("a commit point", |s| committed(s, 70), 1),
         ("the same state", |s| s, 1),
         (
@@ -1947,6 +1951,38 @@ fn only_a_write_of_the_commit_point_alone_not_recovering_and_beside_a_whole_copy
             2,
         ),
         ("a commit point after clearing", |s| committed(s, 74), 1),
+        (
+            "setting incarnation and incarnation_at",
+            |s| SuperblockState {
+                incarnation: 1,
+                incarnation_at: 1_700_000_000_000,
+                ..s
+            },
+            2,
+        ),
+        (
+            "a commit point while incarnation is set",
+            |s| committed(s, 75),
+            1,
+        ),
+        (
+            "advancing incarnation_at",
+            |s| SuperblockState {
+                incarnation: 2,
+                incarnation_at: 1_700_003_600_000,
+                ..s
+            },
+            2,
+        ),
+        (
+            "lowering incarnation after truncating an abandoned entry",
+            |s| SuperblockState {
+                incarnation: 1,
+                incarnation_at: 1_700_000_000_000,
+                ..s
+            },
+            2,
+        ),
     ];
     for (what, change, copies) in changes {
         let next = change(s);
@@ -1975,8 +2011,8 @@ fn a_field_this_build_has_no_code_for_or_a_byte_zero_by_rule_set_stops_the_open_
         ("the last state bit", 29, 0x80),
         ("q_rec without exposed", 30, 1),
         ("byte 31", 31, 1),
-        ("the incarnation", 84, 1),
-        ("the incarnation's last byte", 87, 1),
+        ("incarnation_at with incarnation 0", 88, 1),
+        ("incarnation_at last byte with incarnation 0", 95, 1),
         ("a group area of 1 byte", 80, 1),
         ("a group area of 8,193 bytes", 81, 0x20),
         ("a byte past the group area", 12_287, 1),
@@ -2073,4 +2109,62 @@ fn a_write_from_generation_0_makes_a_damaged_twin_anew_before_writing_over_super
         in_doubt > 0,
         "on no disk was the twin's name forgotten when its directory sync failed"
     );
+}
+
+#[test]
+fn incarnation_and_incarnation_at_persist_as_pairs_and_reject_zero_with_time() {
+    let disk = sim(410);
+    let base = state(2);
+    let mut sb = Superblock::format(disk.dir(DIR), &base, StoreKind::BatchFiles).unwrap();
+
+    // Zero incarnation with non-zero incarnation_at is refused without stopping the superblock.
+    let bad = SuperblockState {
+        incarnation: 0,
+        incarnation_at: 123,
+        ..base
+    };
+    let err = sb.begin_write(&bad, None).unwrap_err();
+    assert!(matches!(err, LogError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+    let fmt_err = Superblock::format(disk.dir("bad"), &bad, StoreKind::BatchFiles).unwrap_err();
+    assert!(matches!(fmt_err, LogError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
+
+    // Setting incarnation (including decided_at == 0) writes both copies and reloads identically.
+    let inc1_zero = SuperblockState {
+        incarnation: 1,
+        incarnation_at: 0,
+        ..base
+    };
+    sb.write(&inc1_zero).unwrap();
+    drop(sb);
+    let mut sb = open(&disk).unwrap();
+    assert_eq!(sb.state(), &inc1_zero);
+    for copy in 0..2 {
+        assert_eq!(u32_at(&bytes(&disk, copy), 84), 1);
+        assert_eq!(u64_at(&bytes(&disk, copy), 88), 0);
+    }
+
+    // Advancing incarnation and lowering back down after cutting an abandoned entry both persist.
+    let inc2 = SuperblockState {
+        view: 9,
+        voted_view: 9,
+        incarnation: 2,
+        incarnation_at: 1_700_003_600_789,
+        ..inc1_zero
+    };
+    sb.write(&inc2).unwrap();
+    let lowered = SuperblockState {
+        view: 10,
+        voted_view: 10,
+        incarnation: 1,
+        incarnation_at: 1_700_000_000_111,
+        ..inc2
+    };
+    sb.write(&lowered).unwrap();
+    drop(sb);
+    let reopened = open(&disk).unwrap();
+    assert_eq!(reopened.state(), &lowered);
+    for copy in 0..2 {
+        assert_eq!(u32_at(&bytes(&disk, copy), 84), 1);
+        assert_eq!(u64_at(&bytes(&disk, copy), 88), 1_700_000_000_111);
+    }
 }

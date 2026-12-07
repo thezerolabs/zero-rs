@@ -278,8 +278,9 @@ pub mod segments {
     pub use crate::format::{
         Anchor, Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS,
         MIN_UNIT, Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame,
-        check_replica_frame_marked, class_log, class_log_with, encode_replica_frame,
-        encode_replica_frame_marked, frame_fits, replica_frame_batch, scan_segment,
+        check_replica_frame_marked, check_replica_frame_with_mark, class_log, class_log_with,
+        encode_replica_frame, encode_replica_frame_marked, encode_replica_frame_with_mark,
+        frame_fits, replica_frame_batch, scan_segment,
     };
 }
 
