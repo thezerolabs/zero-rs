@@ -115,6 +115,11 @@ pub(crate) struct PartShared<A: App> {
     /// (for a slot where no replica has ever started, or briefly during a live
     /// stop while the queue drains). Read only on the cold closed-queue path.
     pub(crate) no_replica: AtomicBool,
+    /// Whether this node currently leads this partition. Always `true` on a
+    /// single-node runtime; updated on role changes and replica lifecycle
+    /// transitions in a replication group. Read lock-free on the calling
+    /// thread only when [`App::route_key`] overrides a key's partition.
+    pub(crate) leads: AtomicBool,
     /// Live replica lifecycle controller for a replication group runtime. Set
     /// once on partition 0 at group start; unset on single-node runtimes.
     pub(crate) group_control: OnceLock<Arc<GroupControl<A>>>,
@@ -162,6 +167,7 @@ impl<A: App> PartShared<A> {
             incarnation: AtomicU32::new(0),
             latency: CachePadded::default(),
             no_replica: AtomicBool::new(false),
+            leads: AtomicBool::new(true),
             group_control: OnceLock::new(),
             resident: ResidentSlot::new(),
             resident_waker: Mutex::new(None),
@@ -1110,9 +1116,65 @@ fn pack(from: Option<u16>, version: u16, kind: u64, what: u64) -> u64 {
 }
 
 impl<A: App> Shared<A> {
+    /// Resolves the partition that owns `key`, consulting [`App::route_key`]
+    /// on the placement key before falling back to the partitioner hash.
+    ///
+    /// Returns `(partition, true)` when [`App::route_key`] named a valid
+    /// partition (`< partitions`), and `(partition, false)` when routing fell
+    /// back to the hash function (on `None`, an out-of-range partition, or a
+    /// key with no valid placement key under the partition rule).
+    #[inline]
+    pub(crate) fn route_key(&self, key: &[u8]) -> (PartitionId, bool) {
+        let mut routed = false;
+        let partition = match self.placement.route_with(key, |placement_key| {
+            let target = self.app.route_key(placement_key);
+            if let Some(partition) = target
+                && partition < self.placement.partitions()
+            {
+                routed = true;
+                return Some(partition);
+            }
+            None
+        }) {
+            Ok(partition) => partition,
+            Err(_) => self.placement.partition_of(key),
+        };
+        (partition, routed)
+    }
+
     #[inline]
     pub(crate) fn partition_of(&self, key: &[u8]) -> PartitionId {
-        self.placement.partition_of(key)
+        self.route_key(key).0
+    }
+
+    /// Refuses with [`RefusalCode::Moved`] naming `partition` when `routed` is
+    /// `true` and this node does not currently lead `partition`.
+    #[inline]
+    pub(crate) fn check_routed_leader(
+        &self,
+        partition: PartitionId,
+        routed: bool,
+    ) -> Result<(), Refusal> {
+        if routed && !self.parts[partition as usize].leads.load(Ordering::Acquire) {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(shutting_down());
+            }
+            return Err(Refusal::moved(
+                Some(partition),
+                "key belongs to another partition",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolves the target partition for `key` on the calling thread, refusing
+    /// immediately with [`RefusalCode::Moved`] when [`App::route_key`] names a
+    /// partition that this node does not currently lead.
+    #[inline]
+    pub(crate) fn route_local(&self, key: &[u8]) -> Result<PartitionId, Refusal> {
+        let (partition, routed) = self.route_key(key);
+        self.check_routed_leader(partition, routed)?;
+        Ok(partition)
     }
 
     /// Queues a request of the embedding program's for a partition and wakes

@@ -2721,6 +2721,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
     fn close_for_transition(&mut self) {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
+        me.leads.store(false, Ordering::Release);
         me.no_replica.store(true, Ordering::SeqCst);
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
@@ -3341,6 +3342,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let me = &shared.parts[self.id as usize];
         // Mark `no_replica` before closing `rx` so any concurrent sender that
         // observes the closed queue gets `NotLeader` with no leader.
+        me.leads.store(false, Ordering::Release);
         me.no_replica.store(true, Ordering::SeqCst);
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
@@ -3827,6 +3829,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
         }
         self.flush_sends();
+        let is_primary = self.replica.role() == Role::Primary;
+        let me = &self.shared.parts[self.id as usize];
+        if me.leads.load(Ordering::Relaxed) != is_primary {
+            me.leads.store(is_primary, Ordering::Release);
+        }
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
@@ -4018,22 +4025,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             Request::Subscribe {
                 to,
                 key,
+                caller,
                 after,
                 after_incarnation,
                 promise,
             } => {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
-                match (after, after_incarnation) {
-                    (Some(after), _) => self.member.subscribe_after_with(
-                        &self.replica,
-                        stamped,
-                        &key,
-                        *after,
-                        after_incarnation,
-                        promise,
-                    ),
-                    (None, Some(_)) => self.deliver(
+                if after.is_none() && after_incarnation.is_some() {
+                    self.deliver(
                         stamped,
                         Outcome::Refused(Refusal::new(
                             RefusalCode::BadMessage,
@@ -4041,8 +4041,29 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         )),
                         None,
                         &mut None,
-                    ),
-                    (None, None) => self.member.subscribe_with(stamped, &key, promise),
+                    );
+                } else if let Some(caller) = caller {
+                    self.mark(&stamped);
+                    self.member.subscribe_as_with(
+                        &self.replica,
+                        stamped,
+                        &caller,
+                        &key,
+                        after.map(|mark| *mark),
+                        after_incarnation,
+                        promise,
+                    );
+                } else if let Some(after) = after {
+                    self.member.subscribe_after_with(
+                        &self.replica,
+                        stamped,
+                        &key,
+                        *after,
+                        after_incarnation,
+                        promise,
+                    );
+                } else {
+                    self.member.subscribe_with(stamped, &key, promise);
                 }
             }
             Request::Unsubscribe { to, key } => {
@@ -4329,7 +4350,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn stopped(&mut self, reason: String) {
         self.reported_stop = true;
         self.publish();
-        self.shared.parts[self.id as usize].report_stop(reason);
+        let me = &self.shared.parts[self.id as usize];
+        me.leads.store(false, Ordering::Release);
+        me.report_stop(reason);
     }
 
     /// After the application panicked on this thread: the engine halts,
@@ -4413,6 +4436,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
             *told = Some(reason.clone());
         }
+        me.leads.store(false, Ordering::Release);
         me.stopped.store(true, Ordering::SeqCst);
         self.reported_stop = true;
         guarded(|| {
@@ -4771,6 +4795,7 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
 /// its queue and setting `no_replica` when no replica starts in it yet.
 fn make_slot<A: App>(tx: mpsc::Sender<Request<A>>, start_closed: bool) -> PartShared<A> {
     let part = PartShared::new(tx, Stall::new());
+    part.leads.store(false, Ordering::SeqCst);
     if start_closed {
         part.no_replica.store(true, Ordering::SeqCst);
     }

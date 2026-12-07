@@ -3059,7 +3059,10 @@ impl<A: App> Handle<A> {
             principal,
             tenant,
         } = from;
-        let partition = self.shared.partition_of(&key);
+        let partition = match self.shared.route_local(&key) {
+            Ok(partition) => partition,
+            Err(refusal) => return self.spun(slot::done(Outcome::Refused(refusal))),
+        };
         self.request(partition, |to| Request::Command {
             to,
             key,
@@ -3092,10 +3095,14 @@ impl<A: App> Handle<A> {
         query: A::Query,
     ) -> Call<Outcome<A>> {
         let key = key.into();
-        if after.partition != self.shared.partition_of(&key) {
+        let (partition, routed) = self.shared.route_key(&key);
+        if after.partition != partition {
             return self.spun(slot::done(Outcome::Refused(Refusal::no_such_position())));
         }
-        self.query_from(Origin::key(key), Some(after.lsn), query)
+        if let Err(refusal) = self.shared.check_routed_leader(partition, routed) {
+            return self.spun(slot::done(Outcome::Refused(refusal)));
+        }
+        self.query_at(partition, Origin::key(key), Some(after.lsn), query)
     }
 
     /// Asks a question with everything spelled out.
@@ -3105,12 +3112,25 @@ impl<A: App> Handle<A> {
         after: Option<Lsn>,
         query: A::Query,
     ) -> Call<Outcome<A>> {
+        let partition = match self.shared.route_local(&from.key) {
+            Ok(partition) => partition,
+            Err(refusal) => return self.spun(slot::done(Outcome::Refused(refusal))),
+        };
+        self.query_at(partition, from, after, query)
+    }
+
+    fn query_at(
+        &self,
+        partition: PartitionId,
+        from: Origin,
+        after: Option<Lsn>,
+        query: A::Query,
+    ) -> Call<Outcome<A>> {
         let Origin {
             key,
             principal,
             tenant,
         } = from;
-        let partition = self.shared.partition_of(&key);
         self.request(partition, |to| Request::Query {
             to,
             key,
@@ -3129,7 +3149,10 @@ impl<A: App> Handle<A> {
     ) -> Call<Outcome<A>> {
         let key = key.into();
         let payload = payload.into();
-        let partition = self.shared.partition_of(&key);
+        let partition = match self.shared.route_local(&key) {
+            Ok(partition) => partition,
+            Err(refusal) => return self.spun(slot::done(Outcome::Refused(refusal))),
+        };
         self.request(partition, |to| Request::Signal { to, key, payload })
     }
 
@@ -3161,12 +3184,20 @@ impl<A: App> Handle<A> {
         key: impl Into<SmallBytes>,
         after: impl Into<zr_core::Mark>,
     ) -> Subscription<A> {
-        let key = key.into();
-        let after = after.into();
-        if after.partition() != self.shared.partition_of(&key) {
-            return Subscription::refused(&self.shared, key, Refusal::no_such_position());
-        }
-        Subscription::open(&self.shared, key, Some(after))
+        Subscription::open(&self.shared, key.into(), Some(after.into()))
+    }
+
+    /// Subscribes to what is published for `key` as `caller` (optionally after
+    /// `after`), checking [`App::admit`](zr_core::App::admit) on the partition
+    /// thread in command order and recording `caller` for
+    /// [`ApplyCtx::end_subscriptions_for`](zr_core::ApplyCtx::end_subscriptions_for).
+    pub fn subscribe_as(
+        &self,
+        key: impl Into<SmallBytes>,
+        after: Option<zr_core::Mark>,
+        caller: impl Into<SmallBytes>,
+    ) -> Subscription<A> {
+        Subscription::open_as(&self.shared, key.into(), after, caller.into())
     }
 
     /// Stores `data` as a blob and resolves to its name, for no tenant in

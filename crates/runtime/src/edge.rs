@@ -1085,7 +1085,7 @@ impl<A: App> EdgePort<A> {
             principal,
             tenant,
         } = from;
-        let partition = self.shared.partition_of(&key);
+        let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
         if let Some(tables) = self.shared.parts[partition as usize].tables.get() {
             tables.hint(&*self.shared.app, &command, &key, &mut self.hints);
@@ -1150,7 +1150,7 @@ impl<A: App> EdgePort<A> {
             principal,
             tenant,
         } = from;
-        let partition = self.shared.partition_of(&key);
+        let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
         let waiting = self.waiting(&tenant);
         let message = Request::Query {
@@ -1195,7 +1195,7 @@ impl<A: App> EdgePort<A> {
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
-        let partition = self.shared.partition_of(&key);
+        let partition = self.shared.route_local(&key)?;
         let tenant = tenant.into();
         let slot = self.admit(partition, &tenant)?;
         let waiting = self.waiting(&tenant);
@@ -1273,6 +1273,87 @@ impl<A: App> EdgePort<A> {
         after_incarnation: Option<u32>,
         promise: Option<Promise>,
     ) -> Result<(), Refusal> {
+        self.subscribe_inner(
+            conn,
+            request,
+            tenant.into(),
+            key.into(),
+            None,
+            after,
+            after_incarnation,
+            promise,
+        )
+    }
+
+    /// Subscribes the request to `key` as `caller`, checking
+    /// [`App::admit`](zr_core::App::admit) on the partition thread in command
+    /// order and recording `caller` for
+    /// [`ApplyCtx::end_subscriptions_for`](zr_core::ApplyCtx::end_subscriptions_for).
+    pub fn subscribe_as(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+        after: Option<zr_core::Mark>,
+        caller: impl Into<SmallBytes>,
+    ) -> Result<(), Refusal> {
+        self.subscribe_as_with(
+            conn,
+            request,
+            SmallBytes::new(),
+            key,
+            after,
+            None,
+            Some(Promise::Durable),
+            caller,
+        )
+    }
+
+    /// Subscribes the request to `key` as `caller`, with `tenant` accounting,
+    /// an optional incarnation for `after`, and an optional read point
+    /// (`promise`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "edge subscribe identifiers plus tenant, optional mark incarnation, read point, and caller"
+    )]
+    pub fn subscribe_as_with(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        key: impl Into<SmallBytes>,
+        after: Option<zr_core::Mark>,
+        after_incarnation: Option<u32>,
+        promise: Option<Promise>,
+        caller: impl Into<SmallBytes>,
+    ) -> Result<(), Refusal> {
+        self.subscribe_inner(
+            conn,
+            request,
+            tenant.into(),
+            key.into(),
+            Some(caller.into()),
+            after,
+            after_incarnation,
+            promise,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared subscribe queueing helper for anonymous and authenticated subscribes"
+    )]
+    fn subscribe_inner(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: SmallBytes,
+        key: SmallBytes,
+        caller: Option<SmallBytes>,
+        after: Option<zr_core::Mark>,
+        after_incarnation: Option<u32>,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
         if after.is_none() && after_incarnation.is_some() {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -1281,14 +1362,13 @@ impl<A: App> EdgePort<A> {
         }
         self.room()?;
         let to = self.token(conn, request);
-        let key = key.into();
-        let partition = self.shared.partition_of(&key);
-        let tenant = tenant.into();
+        let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
         let waiting = self.waiting(&tenant);
         let message = Request::Subscribe {
             to,
             key,
+            caller,
             after: after.map(Box::new),
             after_incarnation,
             promise,
@@ -1382,7 +1462,7 @@ impl<A: App> EdgePort<A> {
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
-        let partition = self.shared.partition_of(&key);
+        let partition = self.shared.route_local(&key)?;
         let ports = self.ports();
         let slot = self.places.slot_to_hold(partition, &tenant.into(), ports);
         self.put(partition, slot, Request::Unsubscribe { to, key })?;

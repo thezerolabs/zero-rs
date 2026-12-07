@@ -340,6 +340,9 @@ pub(crate) enum Request<A: App> {
     Subscribe {
         to: Token<A>,
         key: SmallBytes,
+        /// Authenticated caller checked by [`App::admit`](zr_core::App::admit)
+        /// on the partition thread, or `None` for an anonymous subscription.
+        caller: Option<SmallBytes>,
         /// Catch up from the log on everything after this mark first.
         after: Option<Box<Mark>>,
         after_incarnation: Option<u32>,

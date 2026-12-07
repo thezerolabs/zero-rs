@@ -978,21 +978,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             Request::Subscribe {
                 to,
                 key,
+                caller,
                 after,
                 after_incarnation,
                 promise,
             } => {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
-                match (after, after_incarnation) {
-                    (Some(after), _) => self.engine.subscribe_after_with_incarnation(
-                        stamped,
-                        &key,
-                        *after,
-                        after_incarnation,
-                        promise,
-                    ),
-                    (None, Some(_)) => self.deliver(
+                if after.is_none() && after_incarnation.is_some() {
+                    self.deliver(
                         stamped,
                         Outcome::Refused(Refusal::new(
                             RefusalCode::BadMessage,
@@ -1000,8 +994,27 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         )),
                         None,
                         &mut None,
-                    ),
-                    (None, None) => self.engine.subscribe_with(stamped, &key, promise),
+                    );
+                } else if let Some(caller) = caller {
+                    self.mark(&stamped);
+                    self.engine.subscribe_as_with(
+                        stamped,
+                        &caller,
+                        &key,
+                        after.map(|mark| *mark),
+                        after_incarnation,
+                        promise,
+                    );
+                } else if let Some(after) = after {
+                    self.engine.subscribe_after_with_incarnation(
+                        stamped,
+                        &key,
+                        *after,
+                        after_incarnation,
+                        promise,
+                    );
+                } else {
+                    self.engine.subscribe_with(stamped, &key, promise);
                 }
             }
             Request::Unsubscribe { to, key } => {

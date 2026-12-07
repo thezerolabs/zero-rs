@@ -239,15 +239,42 @@ impl<A: App> Subscription<A> {
         key: SmallBytes,
         after: Option<Mark>,
     ) -> Subscription<A> {
+        Subscription::open_inner(shared, key, after, None)
+    }
+
+    pub(crate) fn open_as(
+        shared: &Arc<Shared<A>>,
+        key: SmallBytes,
+        after: Option<Mark>,
+        caller: SmallBytes,
+    ) -> Subscription<A> {
+        Subscription::open_inner(shared, key, after, Some(caller))
+    }
+
+    fn open_inner(
+        shared: &Arc<Shared<A>>,
+        key: SmallBytes,
+        after: Option<Mark>,
+        caller: Option<SmallBytes>,
+    ) -> Subscription<A> {
+        let (partition, routed) = shared.route_key(&key);
+        if let Some(after) = after
+            && after.partition() != partition
+        {
+            return Subscription::refused_at(shared, partition, key, Refusal::no_such_position());
+        }
+        if let Err(refusal) = shared.check_routed_leader(partition, routed) {
+            return Subscription::refused_at(shared, partition, key, refusal);
+        }
         let follow = after.map_or_else(Follow::new, Follow::from_mark);
         let stream = Arc::new(Stream::new(shared.cfg.subscription_buffer));
         let token = Arc::new(StreamTx {
             stream: stream.clone(),
         });
-        let partition = shared.partition_of(&key);
         let request = Request::Subscribe {
             to: Token::Stream(token.clone()),
             key: key.clone(),
+            caller,
             after: after.map(Box::new),
             after_incarnation: None,
             promise: Some(zr_core::Promise::Durable),
@@ -271,8 +298,9 @@ impl<A: App> Subscription<A> {
     }
 
     /// A subscription that was refused before it was asked for.
-    pub(crate) fn refused(
+    fn refused_at(
         shared: &Arc<Shared<A>>,
+        partition: PartitionId,
         key: SmallBytes,
         refusal: Refusal,
     ) -> Subscription<A> {
@@ -282,7 +310,7 @@ impl<A: App> Subscription<A> {
             stream,
             token: None,
             shared: shared.clone(),
-            partition: shared.partition_of(&key),
+            partition,
             key,
             follow: Follow::new(),
         }
