@@ -3341,11 +3341,12 @@ impl ClusterWorld {
                             r.lost_memory()
                                 .then_some((r.incarnation(), r.epoch(), commit_lsn));
                         for fi in &boot_incs {
-                            if fi.first <= commit_lsn && fi.body.incarnation > 0 {
-                                self.known_boundaries.insert(
-                                    fi.body.incarnation - 1,
-                                    (fi.body.boundary, fi.body.decided_at),
-                                );
+                            if fi.first <= commit_lsn
+                                && let Some(body) = fi.body
+                                && body.incarnation > 0
+                            {
+                                self.known_boundaries
+                                    .insert(body.incarnation - 1, (body.boundary, body.decided_at));
                             }
                         }
                         self.history.observe_record(node_id, r.group_record());

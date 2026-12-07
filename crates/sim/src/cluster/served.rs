@@ -2331,9 +2331,9 @@ impl Served {
             }
         }
 
+        let settled_boundaries = protocol.settled_boundaries.clone();
         let is_lost_in_settled = |inc: u32, pos: u64| -> bool {
-            protocol
-                .settled_boundaries
+            settled_boundaries
                 .get(&inc)
                 .is_some_and(|&(boundary, _, _)| pos > boundary)
         };

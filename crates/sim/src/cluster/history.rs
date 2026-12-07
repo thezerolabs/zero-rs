@@ -1015,8 +1015,10 @@ impl History {
                         let closed = body.incarnation.saturating_sub(1);
                         self.settled_boundaries
                             .insert(closed, (body.boundary.0, body.hash, body.decided_at));
-                        if let Some(dec) =
-                            self.decided_incarnations.get(&(body.incarnation, hdr.view))
+                        if let Some(dec) = self
+                            .decided_incarnations
+                            .get(&(body.incarnation, hdr.view))
+                            .cloned()
                         {
                             if dec.boundary != body.boundary
                                 || dec.boundary_hash != body.hash
