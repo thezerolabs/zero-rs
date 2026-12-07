@@ -13,8 +13,9 @@ use zr_cluster::{
     MemberRole, quorum,
 };
 use zr_core::Nanos;
+use zr_wal::batch::decode_replica_batch_header;
 
-use super::{ClusterConfig, ClusterPlan, ClusterWorld, MS, PartitionSlot};
+use super::{ClusterConfig, ClusterPlan, ClusterWorld, MS, PartitionSlot, store};
 
 /// How long an un-handed-out change goal waits before the operator attempts
 /// `drop_change` during a chaotic run.
@@ -39,13 +40,56 @@ pub(crate) struct Operator {
 }
 
 impl ClusterWorld {
-    /// Returns whether `node_id`'s slot is marked damaged or lost its
-    /// change-placed superblock.
+    /// Returns whether `node_id`'s slot is marked damaged, lost its
+    /// change-placed superblock, or is currently an `Empty` slot despite being
+    /// listed in the active epoch record.
     fn is_node_faulty_for_budget(&self, node_id: u16) -> bool {
+        let is_listed = self
+            .active_record
+            .as_ref()
+            .is_some_and(|rec| rec.members.contains_node(node_id));
         self.slot_of.get(&node_id).is_some_and(|&slot| {
             self.nodes[slot].damaged
                 || matches!(self.nodes[slot].slot_state, PartitionSlot::LostChangePlaced)
+                || (is_listed && matches!(self.nodes[slot].slot_state, PartitionSlot::Empty))
         })
+    }
+
+    /// Returns `true` only when every active member of `rec` is running and no
+    /// running state or on-disk active log holds a pending registration or
+    /// marked (or header-damaged) batch above `rec.q`. Prevents dropping a
+    /// learner while an entry naming it may still commit across a crash.
+    fn safe_to_drop_learner(&self, rec: &GroupRecord) -> bool {
+        for m in rec.members.iter() {
+            let Some(&slot) = self.slot_of.get(&m.node) else {
+                return false;
+            };
+            let node = &self.nodes[slot];
+            if !matches!(node.slot_state, PartitionSlot::Running) {
+                return false;
+            }
+            let Some(r) = node.replica.as_ref() else {
+                return false;
+            };
+            let info = r.members();
+            if r.is_crossing() || info.open_entry.is_some() || info.pending.is_some() {
+                return false;
+            }
+            let base = r.base().0;
+            for (first, frame) in store::batches_on(&node.disk, self.cfg.store) {
+                if first <= base || first <= rec.q {
+                    continue;
+                }
+                match frame
+                    .ok()
+                    .and_then(|bytes| decode_replica_batch_header(&bytes).ok())
+                {
+                    Some((_, false)) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 
     /// Returns whether `list` stays within the fault budget
@@ -100,6 +144,10 @@ impl ClusterWorld {
                         }
                     } else if let Some((MemberRole::Learner, _, true)) = info
                         && Some(node_id) != active_learner
+                        && self
+                            .active_record
+                            .as_ref()
+                            .is_some_and(|rec| self.safe_to_drop_learner(rec))
                         && (force_reclaim || self.rng.chance(1, 2))
                     {
                         let _ = self.drop_partition(node_id);
@@ -128,14 +176,17 @@ impl ClusterWorld {
             .collect()
     }
 
-    /// Finds an active member that lost its change-placed superblock and needs
-    /// replacement by the operator.
+    /// Finds an active member that lost its change-placed superblock (or sits
+    /// in an `Empty` slot) and needs replacement by the operator.
     fn lost_change_placed_member(&self, rec: &GroupRecord) -> Option<Member> {
         rec.members
             .iter()
             .find(|m| {
                 self.slot_of.get(&m.node).is_some_and(|&slot| {
-                    matches!(self.nodes[slot].slot_state, PartitionSlot::LostChangePlaced)
+                    matches!(
+                        self.nodes[slot].slot_state,
+                        PartitionSlot::LostChangePlaced | PartitionSlot::Empty
+                    )
                 })
             })
             .cloned()
@@ -187,6 +238,7 @@ impl ClusterWorld {
                 self.operator.goal = None;
                 if let Some(learner) = goal.learner
                     && !rec.members.contains_node(learner)
+                    && self.safe_to_drop_learner(&rec)
                 {
                     let _ = self.drop_partition(learner);
                 }
@@ -197,18 +249,17 @@ impl ClusterWorld {
                     && matches!(self.drop_change(leader), Ok(true))
                 {
                     self.operator.goal = None;
-                    if let Some(learner) = goal.learner {
+                    if let Some(learner) = goal.learner
+                        && self.safe_to_drop_learner(&rec)
+                    {
                         let _ = self.drop_partition(learner);
                     }
                     return;
                 }
-                // Drop an un-registered goal if no primary is holding it.
-                let any_pending = self.active_slots().into_iter().any(|slot| {
-                    self.nodes[slot].replica.as_ref().is_some_and(|r| {
-                        r.members().pending.is_some() || r.members().open_entry.is_some()
-                    })
-                });
-                if !any_pending {
+                // Drop an un-registered goal only when every active member is
+                // up and no active replica or disk holds a pending or marked
+                // entry above `rec.q`.
+                if self.safe_to_drop_learner(&rec) {
                     self.operator.goal = None;
                     if let Some(learner) = goal.learner {
                         let _ = self.drop_partition(learner);
@@ -421,7 +472,12 @@ impl ClusterWorld {
                 });
             }
             Ok(ChangeAccepted::Done) => {
-                if let Some(l) = learner {
+                if let Some(l) = learner
+                    && self
+                        .active_record
+                        .as_ref()
+                        .is_some_and(|rec| self.safe_to_drop_learner(rec))
+                {
                     let _ = self.drop_partition(l);
                 }
             }
@@ -456,10 +512,7 @@ impl ClusterWorld {
             // Learner lost its disk and was reclaimed before promotion: drop
             // the stale registration if not yet handed out so a fresh join runs.
             if let Some(leader) = self.primary_node()
-                && matches!(
-                    self.drop_change(leader),
-                    Ok(_) | Err(ChangeError::NotPrimary { .. })
-                )
+                && self.drop_change(leader).is_ok()
             {
                 self.operator.goal = None;
                 return;
@@ -502,7 +555,9 @@ impl ClusterWorld {
             }
             Err(_) => {
                 self.operator.goal = None;
-                if let Some(learner) = goal.learner {
+                if let Some(learner) = goal.learner
+                    && self.safe_to_drop_learner(rec)
+                {
                     let _ = self.drop_partition(learner);
                 }
             }
@@ -531,13 +586,12 @@ impl ClusterWorld {
                 if !already_replacing {
                     if let Some(prev) = self.operator.goal.clone()
                         && let Some(leader) = self.primary_node()
-                        && !matches!(
-                            self.drop_change(leader),
-                            Err(ChangeError::HandedOut | ChangeError::EntryOpen)
-                        )
+                        && self.drop_change(leader).is_ok()
                     {
                         self.operator.goal = None;
-                        if let Some(l) = prev.learner {
+                        if let Some(l) = prev.learner
+                            && self.safe_to_drop_learner(&rec)
+                        {
                             let _ = self.drop_partition(l);
                         }
                     }
@@ -553,6 +607,7 @@ impl ClusterWorld {
                     self.operator.goal = None;
                     if let Some(learner) = goal.learner
                         && !rec.members.contains_node(learner)
+                        && self.safe_to_drop_learner(&rec)
                     {
                         let _ = self.drop_partition(learner);
                     }

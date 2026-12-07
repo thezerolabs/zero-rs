@@ -654,11 +654,12 @@ fn scenario_b1_snapshot_between_two_epochs_with_engines() {
     // Reconnect lagging member `lag` so it receives the snapshot under epoch 2;
     // verify once its base passes q(1) that its epoch is already 2 (never epoch 0).
     world.isolate_node(lag, false);
-    let mut re_isolated = false;
+    let mut saw_base_ge_q1 = false;
     for _ in 0..4_000 {
         world.advance(MS);
         if let Some(r) = world.replica_by_id(lag) {
             if r.base().0 >= q1 {
+                saw_base_ge_q1 = true;
                 assert_eq!(
                     r.epoch(),
                     2,
@@ -666,8 +667,7 @@ fn scenario_b1_snapshot_between_two_epochs_with_engines() {
                     r.base().0,
                     r.epoch()
                 );
-                if !re_isolated && r.role() == Role::Recovering {
-                    re_isolated = true;
+                if r.role() == Role::Recovering {
                     world.isolate_node(lag, true);
                     world.advance(250 * MS);
                     assert_eq!(
@@ -684,6 +684,10 @@ fn scenario_b1_snapshot_between_two_epochs_with_engines() {
             }
         }
     }
+    assert!(
+        saw_base_ge_q1,
+        "B1 Part A: lagging member {lag} never observed base >= q1 ({q1}) during cross-epoch snapshot install"
+    );
     assert_eq!(balance(&mut world, b"b1", 5_000 * MS), 110);
     // `finish_and_check` also validates `ClusterRule::Members` on every durable
     // superblock write recorded during the entire run (including B1's anchored base bound).
@@ -853,12 +857,15 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
         assert_eq!(wl.join_learner(3, s3, rec0), Ok(JoinDecision::Fresh));
         wl.advance(150 * MS);
         let add3 = MemberChange::Add(ClusterConfig::member_for(3, s3));
+        // Hold learner 3 once caught up so A's marked entry stays open while B
+        // loses its disk and heals from A in view V.
+        wl.isolate_node(3, true);
         assert_eq!(
             wl.propose_change(a, add3.clone(), 50 * MS),
             Ok(ChangeAccepted::UnderWay)
         );
-        // Hold learner 3 briefly right after entry opens on A so B can heal from A in view V.
         let mut b_healed = false;
+        let mut b_anchored_with_mark = false;
         let bslot = wl.slot(b).expect("slot B");
         let cslot = wl.slot(c).expect("slot C");
         for _ in 0..300 {
@@ -868,7 +875,6 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
                     .replica_by_id(a)
                     .is_some_and(|r| r.members().open_entry.is_some())
             {
-                wl.isolate_node(3, true);
                 wl.lose_disk(bslot);
                 wl.restart(bslot);
                 // Let B complete recovery from A (normal status in view V).
@@ -878,6 +884,7 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
                         .replica_by_id(b)
                         .is_some_and(|r| r.is_anchored() && r.healing_mark().is_some())
                     {
+                        b_anchored_with_mark = true;
                         break;
                     }
                 }
@@ -886,6 +893,14 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
                 break;
             }
         }
+        assert!(
+            b_healed,
+            "Test 25 Part B (lose_c_disk={lose_c_disk}): primary {a} never held open_entry for B to heal against"
+        );
+        assert!(
+            b_anchored_with_mark,
+            "Test 25 Part B (lose_c_disk={lose_c_disk}): backup {b} never anchored with a healing mark while entry was open"
+        );
         // Wait for A to adopt epoch 1 (while keeping C isolated or losing C's disk after A adopts).
         for _ in 0..2_000 {
             wl.advance(MS);

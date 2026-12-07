@@ -470,7 +470,11 @@ impl Served {
         every: u64,
     ) -> Served {
         let n = disks.len();
-        let active = initial_active.max(1).min(n);
+        let active = if n == 0 {
+            0
+        } else {
+            initial_active.clamp(1, n)
+        };
         let mut rng = Rng::new(seed);
         let roles = (0..WRITERS)
             .map(|_| Does::Writes)
@@ -549,6 +553,14 @@ impl Served {
         let key = (self.node_ids[i], self.stints[i]);
         let slot = self.durable_base.entry(key).or_insert(0);
         *slot = (*slot).max(base);
+    }
+
+    pub(crate) fn has_stint(&self, node_id: u16, stint: u64) -> bool {
+        let key = (node_id, stint);
+        self.held.contains_key(&key)
+            || self.lost.contains_key(&key)
+            || self.durable_base.contains_key(&key)
+            || self.lost_base.contains_key(&key)
     }
 
     fn mix(&mut self, x: u64) {

@@ -266,9 +266,9 @@ pub(crate) struct History {
     pub acks: u64,
     /// Canonical [`GroupRecord`] observed per epoch across all nodes.
     pub epoch_records: BTreeMap<u32, GroupRecord>,
-    /// Operator-requested membership changes `(kind, resulting_members)` that
-    /// may legally appear as marked entries in the settled log.
-    pub allowed_changes: Vec<(ChangeKind, Members)>,
+    /// Operator-requested membership changes `(target_epoch, kind, resulting_members)`
+    /// that may legally appear as marked entries in the settled log.
+    pub allowed_changes: Vec<(u32, ChangeKind, Members)>,
     /// Maximum `(commit_lsn, base_lsn)` ever durably stored by
     /// `(node_id, epoch, recovering)` on a trusted boot or answered superblock.
     pub observed_superblocks: BTreeMap<(u16, u32, bool), (u64, u64)>,
@@ -452,6 +452,10 @@ impl History {
 
     /// Checks a role transition against the node's membership role and the
     /// epoch's record ([`ClusterRule::Counted`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "role check takes explicit Output::Role and GroupRecord fields"
+    )]
     pub fn check_role(
         &mut self,
         epoch: u32,
@@ -512,12 +516,21 @@ impl History {
     }
 
     /// Authorizes an operator-requested membership change result for
-    /// [`ClusterRule::Invented`].
-    pub fn allow_change(&mut self, kind: ChangeKind, members: Members) {
-        let entry = (kind, members);
+    /// `target_epoch` ([`ClusterRule::Invented`]).
+    pub fn allow_change(&mut self, target_epoch: u32, kind: ChangeKind, members: Members) {
+        let entry = (target_epoch, kind, members);
         if !self.allowed_changes.contains(&entry) {
             self.allowed_changes.push(entry);
         }
+    }
+
+    /// Returns whether ground-truth durability state already records `(node_id, stint)`.
+    pub fn has_stint(&self, node_id: u16, stint: u64) -> bool {
+        let key = (node_id, stint);
+        self.durable_held.contains_key(&key)
+            || self.durable_lost.contains_key(&key)
+            || self.durable_base.contains_key(&key)
+            || self.durable_lost_base.contains_key(&key)
     }
 
     /// Records a durable superblock's `(commit_lsn, base_lsn)` under
@@ -749,7 +762,7 @@ impl History {
                     ),
                 );
             }
-            min_view = entry.first_view;
+            min_view = min_view.max(entry.first_view);
             if entry.epoch != expected_epoch {
                 self.broke(
                     ClusterRule::Members,
@@ -763,7 +776,7 @@ impl History {
             if !self
                 .allowed_changes
                 .iter()
-                .any(|(k, m)| *k == entry.kind && *m == entry.members)
+                .any(|(ep, k, m)| *ep == entry.epoch && *k == entry.kind && *m == entry.members)
             {
                 self.broke(
                     ClusterRule::Invented,
@@ -831,7 +844,7 @@ impl History {
         // R9 (and B1): no durable superblock may commit at or past an entry its
         // record does not cover, and no anchored superblock may hold a base at
         // or past such an entry.
-        let sbs: Vec<((u16, u32, bool), (u64, u64))> = self
+        let sbs: Vec<_> = self
             .observed_superblocks
             .iter()
             .map(|(&k, &v)| (k, v))
@@ -1184,6 +1197,9 @@ mod tests {
                 },
             );
         }
+        // Authorizing the same change for a different target epoch (2 != 1) must
+        // still fail `Invented` (S3 target-epoch binding).
+        h.allow_change(2, ChangeKind::Add, m4.clone());
         // Uncovered epoch-0 superblock with commit 1 (R9) and anchored base 1 (B1).
         h.observe_superblock(2, 0, false, 1, 1);
         h.check(&log, Some(&rec1));

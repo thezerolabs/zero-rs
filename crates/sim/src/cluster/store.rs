@@ -114,6 +114,10 @@ enum Inner {
     },
 }
 
+/// In-flight superblock write: state, optional replacement group area, and
+/// whether both copies are written.
+type PendingSuperblock = (SuperblockState, Option<Arc<[u8]>>, bool);
+
 /// One replica's store, while the replica runs.
 pub struct ReplicaStore {
     inner: Inner,
@@ -145,7 +149,7 @@ pub struct ReplicaStore {
     /// The superblock write currently under way, if any: the state being
     /// written, the replacement group area if given, and whether it writes
     /// both copies.
-    sb_writing: Option<(SuperblockState, Option<Arc<[u8]>>, bool)>,
+    sb_writing: Option<PendingSuperblock>,
     /// The canonical group area bytes held durable by the superblock, if any.
     sb_area: Option<Arc<[u8]>>,
     /// The superblock state and generation last reported done by
