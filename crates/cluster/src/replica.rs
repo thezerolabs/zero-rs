@@ -2065,7 +2065,8 @@ impl Replica {
                     self.counters.stint_mismatches += 1;
                     return;
                 }
-                self.serve_read_only(now, from, view, false, body, out);
+                let disk_member = self.members.position_of(from, stint).is_some();
+                self.serve_read_only(now, from, view, false, disk_member, body, out);
             }
             return;
         }
@@ -2154,7 +2155,7 @@ impl Replica {
                     self.counters.stint_mismatches += 1;
                     return;
                 }
-                self.serve_read_only(now, from, view, false, body, out);
+                self.serve_read_only(now, from, view, false, false, body, out);
                 return;
             }
             if !self.holds_notice_for(epoch) {
@@ -2173,7 +2174,7 @@ impl Replica {
                     self.send_notice(now, from, out);
                     return;
                 }
-                self.serve_read_only(now, from, view, false, body, out);
+                self.serve_read_only(now, from, view, false, false, body, out);
             }
             return;
         }
@@ -2188,7 +2189,7 @@ impl Replica {
             }
             None => {
                 if is_read_only(&body) {
-                    self.serve_read_only(now, from, view, false, body, out);
+                    self.serve_read_only(now, from, view, false, false, body, out);
                 } else if let Body::Recovery { nonce } = body {
                     if self.on_learner_recovery(now, from, stint, out) {
                         self.on_recovery(from, false, nonce, out);
@@ -2238,7 +2239,7 @@ impl Replica {
             Body::Recovery { nonce } => self.on_recovery(from, true, nonce, out),
             Body::RecoveryResponse { .. } => self.on_recovery_response(now, from, view, body, out),
             Body::RepairRequest { first, hash } => {
-                self.on_repair_request(now, from, view, true, first, hash, out)
+                self.on_repair_request(now, from, view, true, true, first, hash, out)
             }
             Body::Repair {
                 first,
@@ -2247,7 +2248,7 @@ impl Replica {
                 frame,
             } => self.on_repair(now, from, first, hash, base, frame, out),
             Body::SnapRequest { snap_lsn, offset } => {
-                self.on_snap_request(now, from, view, true, snap_lsn, offset, out)
+                self.on_snap_request(now, from, view, true, true, snap_lsn, offset, out)
             }
             Body::InstallSnap {
                 snap_lsn,
@@ -3677,6 +3678,31 @@ impl Replica {
         if need <= self.log.base() || source == self.cfg.replica {
             return;
         }
+        let new_stint = rec
+            .members
+            .position_of_node(source)
+            .map(|p| rec.members.as_slice()[p].stint);
+        if let Some(t) = self.transfer.as_mut()
+            && t.source == source
+            && let Some((cur_epoch, cur_stint)) = t.notice.as_ref().map(|(cur, _)| {
+                (
+                    cur.epoch,
+                    cur.members
+                        .position_of_node(source)
+                        .map(|p| cur.members.as_slice()[p].stint),
+                )
+            })
+            && (t.installing || (cur_stint == new_stint && t.id.is_none_or(|id| id.base >= need)))
+        {
+            t.need = t.need.max(need);
+            if rec.epoch > cur_epoch
+                && cur_stint == new_stint
+                && (!t.installing || t.id.is_none_or(|id| id.base >= rec.q))
+            {
+                t.notice = Some((rec, raw));
+            }
+            return;
+        }
         self.transfer = Some(Transfer {
             source,
             need,
@@ -4081,24 +4107,35 @@ impl Replica {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve_read_only(
         &mut self,
         now: Nanos,
         from: u16,
         view: u64,
-        is_member: bool,
+        view_member: bool,
+        disk_member: bool,
         body: Body,
         out: &mut Vec<Output>,
     ) {
         match body {
             Body::HeadersRequest { after } if self.status != Status::Recovering => {
-                self.on_headers_request(now, from, view, is_member, after, out);
+                self.on_headers_request(now, from, view, view_member, after, out);
             }
             Body::RepairRequest { first, hash } => {
-                self.on_repair_request(now, from, view, is_member, first, hash, out);
+                self.on_repair_request(now, from, view, view_member, disk_member, first, hash, out);
             }
             Body::SnapRequest { snap_lsn, offset } => {
-                self.on_snap_request(now, from, view, is_member, snap_lsn, offset, out);
+                self.on_snap_request(
+                    now,
+                    from,
+                    view,
+                    view_member,
+                    disk_member,
+                    snap_lsn,
+                    offset,
+                    out,
+                );
             }
             _ => {}
         }
@@ -9524,19 +9561,20 @@ impl Replica {
         now: Nanos,
         from: u16,
         view: u64,
-        is_member: bool,
+        view_member: bool,
+        disk_member: bool,
         first: u64,
         hash: u64,
         out: &mut Vec<Output>,
     ) {
-        if is_member {
+        if view_member {
             self.heard_from_new_primary(now, from, view);
         }
         let base = self.log.base();
         // The asker fetches its batches in order, a window at a time: none
         // it has yet to fetch lies a margin below this one, so the log is
         // kept from there, raised or lowered to it.
-        if is_member
+        if view_member
             && let Some(before) = first.checked_sub(1)
             && before < self.log.head()
             && let Some(pos) = self.hold_point(before, self.hold_margin())
@@ -9560,12 +9598,12 @@ impl Replica {
             .log
             .starting(first)
             .is_some_and(|e| e.intact && e.hash == Some(hash));
-        if have && self.can_serve_disk(from, is_member) {
+        if have && self.can_serve_disk(from, disk_member) {
             self.serving += 1;
-            self.account_non_member_read(from, is_member);
+            self.account_non_member_read(from, disk_member);
             let pending = Pending::Read {
                 first,
-                serve: Some((from, hash, !is_member)),
+                serve: Some((from, hash, !disk_member)),
             };
             self.issue(DiskOp::Read { first }, pending, out);
         } else {
@@ -10667,12 +10705,13 @@ impl Replica {
         now: Nanos,
         from: u16,
         view: u64,
-        is_member: bool,
+        view_member: bool,
+        disk_member: bool,
         snap_lsn: u64,
         offset: u64,
         out: &mut Vec<Output>,
     ) {
-        if is_member {
+        if view_member {
             self.heard_from_new_primary(now, from, view);
         }
         let lsn = if snap_lsn == 0 {
@@ -10691,12 +10730,12 @@ impl Replica {
         };
         // Once it has the snapshot, the asker fetches what follows its base
         // from here.
-        if is_member && let Some(pos) = self.hold_point(base, 0) {
+        if view_member && let Some(pos) = self.hold_point(base, 0) {
             self.hold_for(now, from, pos, Ask::Snapshot, (lsn, offset));
         }
         // A request at the snapshot's length, as the peer sends while it
         // installs it, asks for nothing to be read.
-        if is_member
+        if disk_member
             && let Some(pos) = self.members.position_of_node(from)
             && self
                 .snap_sent
@@ -10707,11 +10746,11 @@ impl Replica {
         }
         let chunk = self.cfg.snapshot_chunk as u64;
         for k in 0..self.cfg.snapshot_window as u64 {
-            if !self.can_serve_disk(from, is_member) {
+            if !self.can_serve_disk(from, disk_member) {
                 break;
             }
             self.serving += 1;
-            self.account_non_member_read(from, is_member);
+            self.account_non_member_read(from, disk_member);
             let at = offset + k * chunk;
             let op = DiskOp::SnapRead {
                 lsn,
@@ -10722,7 +10761,7 @@ impl Replica {
                 to: from,
                 lsn,
                 offset: at,
-                non_member: !is_member,
+                non_member: !disk_member,
             };
             self.issue(op, pending, out);
         }
@@ -12881,5 +12920,191 @@ mod tests {
         assert_eq!(r2.counters.probed, 1);
         assert_eq!(r2.hash_at(Lsn(6)), Some(h6.hash()));
         assert!(!r2.would_refuse(6));
+    }
+
+    #[test]
+    fn want_cross_epoch_snapshot_preserves_progress_across_epoch_bumps() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        let make_rec = |epoch: u32, q: u64, src_stint: u64| {
+            let members = Members::from_vec(vec![
+                crate::members::Member::new(0, src_stint, Vec::new()).expect("m0"),
+                crate::members::Member::formation(1),
+                crate::members::Member::formation(2),
+            ])
+            .expect("members");
+            let rec = GroupRecord {
+                epoch,
+                q,
+                hash: q.wrapping_mul(17),
+                first_view: u64::from(epoch),
+                members,
+            };
+            let mut raw = Vec::new();
+            rec.encode(&mut raw);
+            (rec, Bytes::from(raw))
+        };
+
+        let (rec1, raw1) = make_rec(1, 5, 0);
+        r.want_cross_epoch_snapshot(10, 0, 5, rec1, raw1);
+        let snap10 = SnapId {
+            lsn: 10,
+            total: 1000,
+            base: 10,
+            base_hash: 0xabc,
+        };
+        let t = r.transfer.as_mut().expect("transfer started");
+        t.id = Some(snap10);
+        t.written = 256;
+        t.ahead.insert(320, Bytes::from_static(b"chunk"));
+
+        // Higher epoch from same source and stint with id.base >= need keeps progress.
+        let (rec2, raw2) = make_rec(2, 8, 0);
+        r.want_cross_epoch_snapshot(20, 0, 8, rec2, raw2);
+        let t = r.transfer.as_ref().expect("transfer preserved");
+        assert_eq!(t.id, Some(snap10));
+        assert_eq!(t.written, 256);
+        assert_eq!(t.ahead.len(), 1);
+        assert_eq!(t.need, 8);
+        assert_eq!(t.notice.as_ref().map(|(rec, _)| rec.epoch), Some(2));
+
+        // While installing, a higher epoch with q > id.base keeps the in-flight install
+        // and retains the earlier notice so anchored adoption is not downgraded.
+        r.transfer.as_mut().expect("transfer").installing = true;
+        let (rec3, raw3) = make_rec(3, 12, 0);
+        r.want_cross_epoch_snapshot(30, 0, 12, rec3.clone(), raw3.clone());
+        let t = r.transfer.as_ref().expect("installing transfer preserved");
+        assert!(t.installing);
+        assert_eq!(t.id, Some(snap10));
+        assert_eq!(t.written, 256);
+        assert_eq!(t.need, 12);
+        assert_eq!(t.notice.as_ref().map(|(rec, _)| rec.epoch), Some(2));
+
+        // When not installing and id.base < need, the transfer restarts for the newer snapshot.
+        r.transfer.as_mut().expect("transfer").installing = false;
+        r.want_cross_epoch_snapshot(40, 0, 12, rec3, raw3);
+        let t = r.transfer.as_ref().expect("transfer replaced");
+        assert_eq!(t.id, None);
+        assert_eq!(t.written, 0);
+        assert_eq!(t.need, 12);
+        assert_eq!(t.notice.as_ref().map(|(rec, _)| rec.epoch), Some(3));
+
+        // Changing the source's stint while not installing replaces the transfer.
+        r.transfer.as_mut().expect("transfer").written = 128;
+        let (rec4, raw4) = make_rec(4, 12, 9);
+        r.want_cross_epoch_snapshot(50, 0, 12, rec4.clone(), raw4.clone());
+        let t = r.transfer.as_ref().expect("stint change replaced transfer");
+        assert_eq!(t.written, 0);
+        assert_eq!(t.notice.as_ref().map(|(rec, _)| rec.epoch), Some(4));
+
+        // Switching to a different source replaces the transfer.
+        r.transfer.as_mut().expect("transfer").written = 64;
+        r.want_cross_epoch_snapshot(60, 2, 12, rec4, raw4);
+        let t = r.transfer.as_ref().expect("new source replaced transfer");
+        assert_eq!(t.source, 2);
+        assert_eq!(t.written, 0);
+    }
+
+    #[test]
+    fn lower_epoch_listed_member_gets_full_snap_window_without_touching_view_deadline() {
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        cfg.snapshot_window = 3;
+        cfg.snapshot_chunk = 64;
+        cfg.fetch_window = 8;
+        let h1 = header(1, 0);
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 6,
+                voted_view: 6,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1.hash(),
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: vec![Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            }],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        let members = Members::from_vec(vec![
+            crate::members::Member::new(0, 5, Vec::new()).expect("m0"),
+            crate::members::Member::formation(1),
+            crate::members::Member::formation(2),
+        ])
+        .expect("members");
+        r.record = GroupRecord {
+            epoch: 2,
+            q: 1,
+            hash: h1.hash(),
+            first_view: 4,
+            members: members.clone(),
+        };
+        let mut raw = Vec::new();
+        r.record.encode(&mut raw);
+        r.notice_bytes = Bytes::from(raw);
+        r.members = members;
+        r.status = Status::ViewChange;
+        r.view = 6;
+        r.last_heard = 10;
+        r.snapshot_saved(Lsn(1));
+
+        let snap_req = |from: u16, stint: u64| Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from,
+            epoch: 1,
+            stint,
+            view: 6,
+            body: Body::SnapRequest {
+                snap_lsn: 1,
+                offset: 0,
+            },
+        };
+        let count_reads = |out: &[Output]| {
+            out.iter()
+                .filter(|o| matches!(o, Output::Disk(DiskOp::SnapRead { .. })))
+                .count()
+        };
+
+        // Listed member with matching stint from a lower epoch gets a full window
+        // without updating `last_heard` or counting against `non_member_serving`.
+        out.clear();
+        r.receive(500, snap_req(0, 5), &mut out);
+        assert_eq!(count_reads(&out), 3);
+        assert_eq!(r.serving, 3);
+        assert!(r.non_member_serving.is_empty());
+        assert_eq!(r.last_heard, 10);
+
+        // Same node with a mismatched stint is rejected with no disk read.
+        out.clear();
+        let mismatches = r.counters.stint_mismatches;
+        r.receive(510, snap_req(0, 4), &mut out);
+        assert_eq!(count_reads(&out), 0);
+        assert_eq!(r.counters.stint_mismatches, mismatches + 1);
+        assert_eq!(r.serving, 3);
+
+        // An unlisted non-member remains capped to one in-flight snapshot read.
+        out.clear();
+        r.receive(520, snap_req(77, 0), &mut out);
+        assert_eq!(count_reads(&out), 1);
+        assert_eq!(r.serving, 4);
+        assert_eq!(r.non_member_serving.get(&77), Some(&1));
+        assert_eq!(r.last_heard, 10);
     }
 }
