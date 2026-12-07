@@ -356,8 +356,12 @@ above stand.
 A last segment whose file is lost, with no prepared segment above it, is
 not seen either: without a close in order the log opens ending at the
 segment before it (or starts again empty if it was the log's first segment)
-and says nothing. When a prepared segment holding bytes remains above the
-missing one, or after a close in order, the open refuses and says so.
+and says nothing. When a prepared segment holding bytes remains above a
+missing later segment (with an earlier written segment still present), when
+any blank segment past segment 2 remains with no written segment below it,
+or after a close in order, the open refuses and says so; a lost first
+segment with only prepared segment 2 above it and no close in order also
+starts empty.
 
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
@@ -636,10 +640,13 @@ it runs one node, as before, and nothing in this section applies to it.
   file fails with `Corrupt`, and storing the content again replaces it. The
   check covers the file as opened; changes made while the handle keeps the
   file open are checked by CRC-32C alone.
-- **The background scrub and `verify_blobs` always check SHA-256,** whether
-  `BlobConfig::verify_on_read` is on or off. A committed blob whose chunk
-  was altered with its CRC-32C recomputed is reported as damage by the
-  scrub (and by `verify_blobs`) even under the default read setting.
+- **The background scrub and `verify_blobs` always check SHA-256 against
+  each blob's header hash,** whether `BlobConfig::verify_on_read` is on or
+  off. A committed blob whose chunk was altered with its CRC-32C recomputed
+  is reported as damage by the scrub (and by `verify_blobs`) even under the
+  default read setting. Under `BlobScope::Shared` the header hash is also
+  checked against the file name; under `BlobScope::TenantKeyed`, tenant-name
+  binding is checked on read when the tenant name is supplied.
 
 ### Blobs kept apart by tenant
 

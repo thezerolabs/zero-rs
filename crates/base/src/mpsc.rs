@@ -189,11 +189,12 @@ impl<T> Sender<T> {
     /// reads the receiver's position first (`Acquire`) and then the producers'
     /// (`Relaxed`), which is never below the first, and counts the positions
     /// between them. Because the receiver's position can advance between the
-    /// two loads, the result is never below what waited when the producers'
-    /// position was read, and may exceed what waited at any single instant by
-    /// the number of pops completed between those two loads, clamped to the
-    /// capacity. Do not use it to decide whether a push will succeed or a pop
-    /// will find a value: `push` and `pop` say that themselves.
+    /// two loads, the result is never below what waited for the producers'
+    /// position it read (a concurrent producer's push need not be visible
+    /// yet), and may exceed what waited at any single instant by the number of
+    /// pops completed between those two loads, clamped to the capacity. Do not
+    /// use it to decide whether a push will succeed or a pop will find a
+    /// value: `push` and `pop` say that themselves.
     pub fn len(&self) -> usize {
         let (head, tail) = self.positions();
         // `head <= tail` (see `positions`), so the difference does not wrap;
