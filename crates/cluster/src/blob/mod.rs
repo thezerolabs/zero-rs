@@ -8,7 +8,7 @@ mod message;
 pub use config::BlobConfig;
 pub use copier::{
     BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobOp, BlobOpId, BlobOutput, BlobRead,
-    BlobStart, BlobStat,
+    BlobStart, BlobStat, BlobWholeQuestion, retired_blob_notice,
 };
 pub use message::{BlobBody, BlobMessage, BlobName};
 

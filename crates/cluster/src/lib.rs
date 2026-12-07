@@ -50,13 +50,14 @@
 //! # Blob replication
 //!
 //! [`BlobMessage`], [`BlobBody`] and [`BlobName`] define the sans-IO wire
-//! format (tags 64 to 70) that replicas use to copy blob bodies across peer
-//! links with the 35-byte group header carrying the partition number, without
-//! copying chunk payloads or allocating ahead of checked counts.
-//! [`BlobConfig`] holds the validated size, table and timing bounds, and
-//! [`BlobCopier`] implements the bounded peer replication state machine
-//! (quorum upload acknowledgment, missing-blob fetch and whole-replica absence
-//! counting, and paginated name-list sync for not-whole replicas).
+//! format (tags 64 to 72) that replicas use to copy blob bodies across peer
+//! links with the 35-byte group header carrying the partition number, epoch,
+//! sender stint, and view, without copying chunk payloads or allocating ahead
+//! of checked counts. [`BlobConfig`] holds the validated size, table and timing
+//! bounds, and [`BlobCopier`] implements the bounded peer replication state
+//! machine (quorum upload acknowledgment across membership changes, missing-blob
+//! fetch and whole-replica absence counting, paginated name-list sync for
+//! not-whole replicas, and wholeness verification before membership handoff).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -72,7 +73,8 @@ mod replicated;
 
 pub use blob::{
     BlobBody, BlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobMessage, BlobName,
-    BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat,
+    BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat, BlobWholeQuestion,
+    retired_blob_notice,
 };
 pub use config::{
     Config, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,

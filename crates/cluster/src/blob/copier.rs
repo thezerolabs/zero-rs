@@ -3,32 +3,40 @@
 //! [`BlobCopier`] opens no socket, reads no clock and touches no disk. The
 //! driver feeds it monotonic timestamps (`Nanos`), incoming [`BlobMessage`]s,
 //! local requests ([`BlobCopier::offer`], [`BlobCopier::want`],
-//! [`BlobCopier::load`]) and the results of store operations
+//! [`BlobCopier::load`]), membership and role updates
+//! ([`BlobCopier::set_epoch_members`], [`BlobCopier::set_proposed`],
+//! [`BlobCopier::set_role`], [`BlobCopier::set_retired`],
+//! [`BlobCopier::sync_whole_question`]), and the results of store operations
 //! ([`BlobCopier::store_done`]), and carries out each [`BlobOutput`] in order.
 //!
 //! Three safety rules govern every transition:
 //!
-//! * **Upload durability:** an [`offer`](BlobCopier::offer) completes with
-//!   [`BlobOutput::Held`] only once `f + 1` replicas in every active member set
-//!   (including this replica after local durability is confirmed by `stat`)
-//!   hold the body durably with an expiry covering the requested expiry (`0`
-//!   means kept permanently and covers every staged expiry).
+//! * **Upload durability:** only the partition's primary accepts an
+//!   [`offer`](BlobCopier::offer), and it completes with [`BlobOutput::Held`]
+//!   only once `quorum(n) = n / 2 + 1` members (by exact `(node, stint)`) in
+//!   the current member set and, while a membership change is registered, in
+//!   the proposed member set hold the body durably in the offer's epoch and
+//!   view with an expiry covering the requested expiry (`0` means kept
+//!   permanently and covers every staged expiry).
 //! * **Missing bodies:** a [`want`](BlobCopier::want) or
 //!   [`load`](BlobCopier::load) concludes [`BlobOutput::Absent`] (or
-//!   [`RefusalCode::NotFound`]) only once `f + 1` **whole** replicas in every
-//!   active member set (including this replica only when whole continuously
-//!   since issuing the local `stat`) report absence on requests issued at or
-//!   after that waiter was registered.
-//! * **Wholeness sync:** a replica that starts or enters the not-whole state
-//!   (new blob store beside a non-empty log, lost disk, or skipped pin
-//!   checkpoint) still accepts uploads and serves bodies it holds, never sends
-//!   `BlobBody::None` and never sends a covering `BlobBody::Names`. It becomes
-//!   whole ([`BlobOutput::Whole`]) only after merging complete covering name
-//!   lists from `f + 1` **other** whole replicas in every active member set
-//!   whose pin checkpoints have reached all required starting positions, and
-//!   holding every listed body (unless `f + 1` other whole peers confirm on
-//!   requests issued at or after listing that a listed body — staged or kept —
-//!   is no longer held, so no quorum holds it).
+//!   [`RefusalCode::NotFound`]) only once `w(n) = n - quorum(n) + 1` **whole**
+//!   members of the current member set (including this replica only when whole
+//!   continuously since issuing the local `stat`) report absence on requests
+//!   issued at or after that waiter was registered.
+//! * **Wholeness sync and reconfiguration checks:** a replica that starts or
+//!   enters the not-whole state (new blob store beside a non-empty log, fresh
+//!   learner, lost disk, or skipped pin checkpoint) still accepts uploads when
+//!   asked and serves bodies it holds, never sends `BlobBody::None` and never
+//!   sends a covering `BlobBody::Names`. It becomes whole ([`BlobOutput::Whole`])
+//!   only after merging complete covering name lists from `w(n)` **other**
+//!   whole members of the current member set (or `w(n)` whole members for a
+//!   learner) whose pin checkpoints have reached all required starting
+//!   positions, and holding every listed body (unless `w(n)` whole members of
+//!   the current member set confirm absence on post-list checks). During a
+//!   membership change, each proposed member verifies wholeness for the
+//!   registration's nonce via a separate check round without dropping its own
+//!   wholeness flag.
 //!
 //! Every internal table is strictly bounded by [`BlobConfig`] and
 //! [`BlobMembers`]. Failed store operations are never retried: the copier emits
@@ -44,6 +52,12 @@ use super::config::BlobConfig;
 use super::key;
 use super::message::{BlobBody, BlobMessage, BlobName};
 use crate::config::MAX_REPLICAS;
+use crate::members::{GroupArea, GroupRecord, MemberRole, Members, NO_NODE};
+use crate::message::{Body, Message};
+use crate::replica::Role;
+
+/// Exact member identity: `(node_id, stint)`.
+type PeerId = (u16, u64);
 
 /// Canonical ordering wrapper for [`BlobRef`] so every map and set iterates in
 /// deterministic `(hash, len)` order.
@@ -71,25 +85,96 @@ impl From<BlobKey> for BlobRef {
     }
 }
 
-/// One replica set, or two overlapping sets during a membership change.
+/// Active blob-wholeness question for an open membership registration.
 ///
-/// Quorum is a strict majority (`len / 2 + 1`, which equals `f + 1` for
-/// `2f + 1` replicas). Transient even-sized sets during reconfiguration are
-/// accepted and require a strict majority (for example, a 2-node set has
-/// quorum `2`, so both replicas must participate and `has_other_quorum` cannot
-/// succeed without a third member). When a second (`next`) set is present,
-/// quorum checks require a majority in **both** sets simultaneously.
+/// Produced by [`crate::Replica::blob_whole_question`] on the primary while a
+/// membership change waits for clause 3 wholeness confirmation and consumed by
+/// [`BlobCopier::sync_whole_question`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobWholeQuestion {
+    /// Membership epoch in which the change is registered.
+    pub epoch: u32,
+    /// Group view in which the primary is asking.
+    pub view: u64,
+    /// Strictly monotonic non-zero nonce bound to the open registration.
+    pub nonce: u64,
+    /// Committed log position whose blob references peers must have pinned
+    /// before answering whole.
+    pub pin_lsn: u64,
+    /// Proposed members `(node, stint)` that have not yet answered whole for
+    /// `(epoch, view, nonce)`.
+    pub missing: Vec<(u16, u64)>,
+}
+
+/// Stateless epoch-notice responder for a retired partition directory when a
+/// peer blob message arrives from an earlier epoch.
+///
+/// Mirrors [`crate::retired_notice`] for [`BlobMessage`] frames so a retired
+/// node that has already dropped its live [`BlobCopier`] still returns a
+/// [`Body::Epoch`] notice carrying the retiring [`GroupRecord`].
+pub fn retired_blob_notice(
+    cluster_id: u64,
+    partition: u32,
+    area: &GroupArea,
+    message: &BlobMessage,
+) -> Option<Message> {
+    if area.role != MemberRole::Retired
+        || area.node == NO_NODE
+        || message.cluster_id != cluster_id
+        || message.partition != partition
+        || message.from == area.node
+        || message.from == NO_NODE
+        || message.epoch >= area.record.epoch
+    {
+        return None;
+    }
+    Some(Message {
+        cluster_id,
+        partition,
+        from: area.node,
+        epoch: area.record.epoch,
+        stint: area.stint,
+        view: area.record.first_view,
+        body: Body::Epoch {
+            record: area.record.to_bytes(),
+        },
+    })
+}
+
+/// One replica set, or two overlapping sets during a membership change, keyed
+/// by exact `(node, stint)` identity.
+///
+/// Upload durability (R1) requires a strict majority (`quorum_of(n) = n / 2 + 1`)
+/// in `current` and, while `next` is active, in `next` simultaneously. Absence
+/// voting (R2) and wholeness name-list sync (R3) use `whole_quorum_of(n) =
+/// n - quorum_of(n) + 1` over `current` only, which intersects every upload
+/// quorum of `current` (`quorum_of(n) + whole_quorum_of(n) = n + 1`) for both
+/// odd and even group sizes (for example, `w(2) = 1` and `w(4) = 2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlobMembers {
-    current: Vec<u16>,
-    next: Option<Vec<u16>>,
-    all: Vec<u16>,
+    current: Vec<PeerId>,
+    next: Option<Vec<PeerId>>,
+    all: Vec<PeerId>,
 }
 
 impl BlobMembers {
-    /// Builds a single active replica set from distinct node numbers.
+    /// Builds a single active replica set from distinct node numbers with
+    /// stint `0`.
     pub fn single(replicas: impl IntoIterator<Item = u16>) -> Result<BlobMembers, &'static str> {
-        let current = normalize_set(replicas)?;
+        Self::single_stints(replicas.into_iter().map(|r| (r, 0)))
+    }
+
+    /// Builds a single active replica set containing nodes `0..count` with
+    /// stint `0`.
+    pub fn group(count: u16) -> Result<BlobMembers, &'static str> {
+        Self::single(0..count)
+    }
+
+    /// Builds a single active replica set from distinct `(node, stint)` pairs.
+    pub fn single_stints(
+        members: impl IntoIterator<Item = (u16, u64)>,
+    ) -> Result<BlobMembers, &'static str> {
+        let current = normalize_stint_set(members)?;
         let all = current.clone();
         Ok(BlobMembers {
             current,
@@ -98,19 +183,31 @@ impl BlobMembers {
         })
     }
 
-    /// Builds a single active replica set containing nodes `0..count`.
-    pub fn group(count: u16) -> Result<BlobMembers, &'static str> {
-        Self::single(0..count)
+    /// Builds a single active replica set from a consensus [`Members`] list.
+    pub fn from_members(members: &Members) -> Result<BlobMembers, &'static str> {
+        Self::single_stints(members.as_slice().iter().map(|m| (m.node, m.stint)))
     }
 
-    /// Builds a joint membership configuration requiring quorum in both
-    /// `current` and `next`.
+    /// Builds a joint membership configuration with stint `0` requiring R1
+    /// quorum in both `current` and `next`.
     pub fn joint(
         current: impl IntoIterator<Item = u16>,
         next: impl IntoIterator<Item = u16>,
     ) -> Result<BlobMembers, &'static str> {
-        let current = normalize_set(current)?;
-        let next = normalize_set(next)?;
+        Self::joint_stints(
+            current.into_iter().map(|r| (r, 0)),
+            next.into_iter().map(|r| (r, 0)),
+        )
+    }
+
+    /// Builds a joint membership configuration keyed by `(node, stint)`
+    /// requiring R1 quorum in both `current` and `next`.
+    pub fn joint_stints(
+        current: impl IntoIterator<Item = (u16, u64)>,
+        next: impl IntoIterator<Item = (u16, u64)>,
+    ) -> Result<BlobMembers, &'static str> {
+        let current = normalize_stint_set(current)?;
+        let next = normalize_stint_set(next)?;
         let mut all = BTreeSet::new();
         for &r in &current {
             all.insert(r);
@@ -125,77 +222,187 @@ impl BlobMembers {
         })
     }
 
-    /// Returns the sorted current replica set.
-    pub fn current(&self) -> &[u16] {
+    /// Builds a joint membership configuration from two consensus [`Members`]
+    /// lists.
+    pub fn from_joint_members(
+        current: &Members,
+        next: &Members,
+    ) -> Result<BlobMembers, &'static str> {
+        Self::joint_stints(
+            current.as_slice().iter().map(|m| (m.node, m.stint)),
+            next.as_slice().iter().map(|m| (m.node, m.stint)),
+        )
+    }
+
+    /// Returns a copy of this configuration with any proposed (`next`) set
+    /// stripped.
+    pub fn without_next(&self) -> BlobMembers {
+        BlobMembers {
+            current: self.current.clone(),
+            next: None,
+            all: self.current.clone(),
+        }
+    }
+
+    /// Returns the sorted current `(node, stint)` member set.
+    pub fn current(&self) -> &[(u16, u64)] {
         &self.current
     }
 
-    /// Returns the sorted incoming replica set, if a membership change is
-    /// active.
-    pub fn next(&self) -> Option<&[u16]> {
+    /// Returns the sorted proposed `(node, stint)` member set, if a membership
+    /// change is active at the primary.
+    pub fn next(&self) -> Option<&[(u16, u64)]> {
         self.next.as_deref()
     }
 
-    /// Returns whether `replica` belongs to any active set.
-    pub fn contains(&self, replica: u16) -> bool {
-        self.all.binary_search(&replica).is_ok()
+    /// Returns whether `(node, stint)` belongs to any active set.
+    pub fn contains(&self, node: u16, stint: u64) -> bool {
+        self.all.binary_search(&(node, stint)).is_ok()
     }
 
-    /// Returns the strict-majority quorum size (`count / 2 + 1`) for a set of
-    /// `count` replicas.
+    /// Returns whether `(node, stint)` belongs to the `current` member set.
+    pub fn contains_current(&self, node: u16, stint: u64) -> bool {
+        self.current.binary_search(&(node, stint)).is_ok()
+    }
+
+    /// Returns whether `(node, stint)` belongs to the proposed (`next`) member
+    /// set.
+    pub fn contains_next(&self, node: u16, stint: u64) -> bool {
+        self.next
+            .as_ref()
+            .is_some_and(|s| s.binary_search(&(node, stint)).is_ok())
+    }
+
+    /// Returns whether `node` appears in any active set under any stint.
+    pub fn contains_node(&self, node: u16) -> bool {
+        self.all.iter().any(|&(n, _)| n == node)
+    }
+
+    /// Returns whether `node` is listed in an active set with a stint other
+    /// than `stint`.
+    pub fn stint_mismatch(&self, node: u16, stint: u64) -> bool {
+        self.contains_node(node) && !self.contains(node, stint)
+    }
+
+    /// Returns the stint recorded for `node` in `current`, or in `next` if not
+    /// in `current`.
+    pub fn stint_of(&self, node: u16) -> Option<u64> {
+        self.current
+            .iter()
+            .find(|&&(n, _)| n == node)
+            .or_else(|| {
+                self.next
+                    .as_ref()
+                    .and_then(|s| s.iter().find(|&&(n, _)| n == node))
+            })
+            .map(|&(_, s)| s)
+    }
+
+    /// Returns the strict-majority upload quorum size (`count / 2 + 1`) for a
+    /// set of `count` replicas.
     pub const fn quorum_of(count: usize) -> usize {
         count / 2 + 1
     }
 
-    /// Returns whether `holds` is true for at least a majority in every active
-    /// set.
-    pub fn has_quorum(&self, holds: impl Fn(u16) -> bool) -> bool {
-        set_quorum(&self.current, None, &holds)
-            && self
-                .next
-                .as_ref()
-                .is_none_or(|s| set_quorum(s, None, &holds))
+    /// Returns the whole-replica intersection threshold
+    /// (`count - quorum_of(count) + 1`) for a set of `count` replicas.
+    ///
+    /// Every subset of size `whole_quorum_of(n)` intersects every R1 quorum of
+    /// size `quorum_of(n)` in at least one replica.
+    pub const fn whole_quorum_of(count: usize) -> usize {
+        if count == 0 {
+            0
+        } else {
+            count - Self::quorum_of(count) + 1
+        }
     }
 
-    /// Returns whether `holds` is true for at least a majority of replicas
-    /// **other than** `exclude` in every active set.
-    pub fn has_other_quorum(&self, exclude: u16, holds: impl Fn(u16) -> bool) -> bool {
-        set_quorum(&self.current, Some(exclude), &holds)
-            && self
-                .next
-                .as_ref()
-                .is_none_or(|s| set_quorum(s, Some(exclude), &holds))
+    /// Returns whether `holds` is true for at least an R1 upload quorum
+    /// (`quorum_of`) in `current` and, when active, in `next`.
+    pub fn has_quorum(&self, holds: impl Fn((u16, u64)) -> bool) -> bool {
+        set_threshold(
+            &self.current,
+            Self::quorum_of(self.current.len()),
+            None,
+            &holds,
+        ) && self
+            .next
+            .as_ref()
+            .is_none_or(|s| set_threshold(s, Self::quorum_of(s.len()), None, &holds))
     }
 
-    /// Iterates over all distinct member replicas other than `self_id` in
-    /// ascending order without allocating.
-    pub fn peers(&self, self_id: u16) -> impl Iterator<Item = u16> + '_ {
-        self.all.iter().copied().filter(move |&r| r != self_id)
+    /// Returns whether `holds` is true for at least `whole_quorum_of(n)`
+    /// members of `current` (R2 absence threshold; never counts `next` or
+    /// learners).
+    pub fn has_whole_quorum(&self, holds: impl Fn((u16, u64)) -> bool) -> bool {
+        set_threshold(
+            &self.current,
+            Self::whole_quorum_of(self.current.len()),
+            None,
+            &holds,
+        )
+    }
+
+    /// Returns whether `holds` is true for at least `whole_quorum_of(n)`
+    /// members of `current` **other than** `exclude` (R3 sync threshold; for a
+    /// learner not in `current`, `exclude` is absent so all `w(n)` come from
+    /// `current`).
+    pub fn has_sync_quorum(&self, exclude: (u16, u64), holds: impl Fn((u16, u64)) -> bool) -> bool {
+        set_threshold(
+            &self.current,
+            Self::whole_quorum_of(self.current.len()),
+            Some(exclude),
+            &holds,
+        )
+    }
+
+    /// Iterates over all distinct `(node, stint)` peers in `current ∪ next`
+    /// other than `self_peer` in ascending order without allocating.
+    pub fn peers(&self, self_peer: (u16, u64)) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.all.iter().copied().filter(move |&r| r != self_peer)
+    }
+
+    /// Iterates over all `(node, stint)` peers in `current` other than
+    /// `self_peer` in ascending order without allocating.
+    pub fn current_peers(&self, self_peer: (u16, u64)) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.current
+            .iter()
+            .copied()
+            .filter(move |&r| r != self_peer)
     }
 }
 
-fn normalize_set(replicas: impl IntoIterator<Item = u16>) -> Result<Vec<u16>, &'static str> {
+fn normalize_stint_set(
+    members: impl IntoIterator<Item = PeerId>,
+) -> Result<Vec<PeerId>, &'static str> {
     let mut set = Vec::new();
-    for r in replicas {
+    for m in members {
         if set.len() >= MAX_REPLICAS as usize {
             return Err("too many replicas in member set");
         }
-        set.push(r);
+        set.push(m);
     }
     if set.is_empty() {
         return Err("member set is empty");
     }
     set.sort_unstable();
     for pair in set.windows(2) {
-        if pair[0] == pair[1] {
+        if pair[0].0 == pair[1].0 {
             return Err("duplicate replica in member set");
         }
     }
     Ok(set)
 }
 
-fn set_quorum(set: &[u16], exclude: Option<u16>, holds: &impl Fn(u16) -> bool) -> bool {
-    let need = BlobMembers::quorum_of(set.len());
+fn set_threshold(
+    set: &[PeerId],
+    need: usize,
+    exclude: Option<PeerId>,
+    holds: &impl Fn(PeerId) -> bool,
+) -> bool {
+    if need == 0 {
+        return true;
+    }
     let mut count = 0usize;
     for &r in set {
         if exclude == Some(r) {
@@ -438,6 +645,28 @@ pub enum BlobOutput {
         /// Mismatched check value sent by `peer`.
         scope: u64,
     },
+    /// A peer sent a blob message from an earlier membership epoch. The driver
+    /// should send the current [`crate::GroupRecord`] in a [`Body::Epoch`]
+    /// notice to `to`.
+    EpochNotice {
+        /// Destination node number.
+        to: u16,
+    },
+    /// A proposed member (or this primary itself) confirmed wholeness for the
+    /// active membership registration. The driver should pass this to
+    /// [`crate::Replica::note_blob_whole`].
+    WholeReported {
+        /// Epoch of the open membership change.
+        epoch: u32,
+        /// View in which wholeness was checked.
+        view: u64,
+        /// Reporting node number.
+        node: u16,
+        /// Reporting node stint.
+        stint: u64,
+        /// Nonce bound to the open membership change.
+        nonce: u64,
+    },
     /// A store operation failed; the copier has stopped permanently and will
     /// emit no further outputs.
     Stopped,
@@ -467,9 +696,16 @@ pub struct BlobCounters {
     pub bad_bodies: u64,
     /// `Have` messages dropped because `scope` differed from local config.
     pub scope_mismatches: u64,
-    /// Messages dropped for wrong cluster/partition/sender, stale `ask`, or
-    /// malformed bounds.
+    /// Messages dropped for wrong cluster/partition/sender, wrong epoch or
+    /// view, stale `ask`, or malformed bounds.
     pub dropped_messages: u64,
+    /// Same-epoch messages dropped because the sender's stint did not match
+    /// the stint recorded for that node.
+    pub stint_mismatches: u64,
+    /// Lower-epoch notices requested via [`BlobOutput::EpochNotice`].
+    pub epoch_notices_sent: u64,
+    /// Offers refused because this replica was not the active ready primary.
+    pub non_primary_offers_refused: u64,
     /// Peer requests dropped because `taking` or `serving` was at its bound.
     pub dropped_overloaded: u64,
     /// Incoming copies backed off after [`BlobDone::Full`].
@@ -532,7 +768,8 @@ fn is_strictly_sorted_names(entries: &[BlobName]) -> bool {
 }
 
 struct HaveMsg {
-    from: u16,
+    from: PeerId,
+    view: u64,
     ask: u64,
     scope: u64,
     blob: BlobRef,
@@ -541,7 +778,7 @@ struct HaveMsg {
 }
 
 struct ChunkMsg {
-    from: u16,
+    from: PeerId,
     ask: u64,
     blob: BlobRef,
     sha256: [u8; 32],
@@ -552,7 +789,7 @@ struct ChunkMsg {
 }
 
 struct NamesReply {
-    from: u16,
+    from: PeerId,
     ask: u64,
     covers: bool,
     end: bool,
@@ -567,14 +804,15 @@ struct TaskStatOp {
 }
 
 struct HaveStatOp {
-    from: u16,
+    from: PeerId,
     key: BlobKey,
     stat_seq: u64,
     issued_whole_gen: Option<u64>,
 }
 
 struct ServeChunkOp {
-    to: u16,
+    to: PeerId,
+    epoch: u32,
     ask: u64,
     blob: BlobRef,
     offset: u64,
@@ -583,14 +821,17 @@ struct ServeChunkOp {
 }
 
 struct ServeEndOp {
-    to: u16,
+    to: PeerId,
+    epoch: u32,
     ask: u64,
     blob: BlobRef,
     issued_whole_gen: Option<u64>,
 }
 
 struct ServeNamesOp {
-    to: u16,
+    to: PeerId,
+    epoch: u32,
+    min_view: u64,
     ask: u64,
     after: Option<BlobRef>,
     max: usize,
@@ -612,23 +853,27 @@ struct CopyFinishOp {
 }
 
 struct Offer {
+    epoch: u32,
+    view: u64,
     blob: BlobRef,
     sha256: [u8; 32],
     expires: u64,
     effective_expires: u64,
     stat_op: BlobOpId,
     local_confirmed: bool,
-    holders: BTreeSet<u16>,
-    peer_asks: BTreeMap<u16, u64>,
+    holders: BTreeSet<PeerId>,
+    peer_asks: BTreeMap<PeerId, u64>,
     /// Next byte offset a peer must reach before extending `deadline` again.
-    peer_next_offset: BTreeMap<u16, u64>,
-    peer_last_want: BTreeMap<u16, Nanos>,
+    peer_next_offset: BTreeMap<PeerId, u64>,
+    peer_last_want: BTreeMap<PeerId, Nanos>,
     next_send: Nanos,
     deadline: Nanos,
 }
 
 #[derive(Copy, Clone)]
 struct OfferReply {
+    epoch: u32,
+    view: u64,
     ask: u64,
     sha256: [u8; 32],
     expires: u64,
@@ -668,7 +913,7 @@ impl PeerTrack {
 }
 
 struct InFlightChunk {
-    peer: u16,
+    peer: PeerId,
     ask: u64,
     /// Monotonic sequence number when this `ask` was first sent. Preserved on
     /// same-`ask` retries so a delayed `None` cannot satisfy a newer waiter.
@@ -689,7 +934,7 @@ enum WriteState {
 
 struct Transfer {
     attempt: u64,
-    source_peer: Option<u16>,
+    source_peer: Option<PeerId>,
     expected_sha256: Option<[u8; 32]>,
     copy_expires: Option<u64>,
     peer_chunk: Option<u64>,
@@ -697,7 +942,7 @@ struct Transfer {
     write_state: WriteState,
     in_flight: BTreeMap<u64, InFlightChunk>,
     buffered: BTreeMap<u64, Bytes>,
-    contributors: BTreeSet<u16>,
+    contributors: BTreeSet<PeerId>,
     saw_sha_conflict: bool,
     last_progress: Nanos,
 }
@@ -793,23 +1038,25 @@ struct FetchTask {
     stat_state: StatState,
     /// Exact in-flight `(BlobOpId, issued_stat_seq)` for `TaskStat`, if any.
     pending_stat: Option<(BlobOpId, u64)>,
-    /// Whether this task is waiting for a paced sync `Stat` (counted in
-    /// `BlobCopier::needed_stat_count`).
+    /// Whether this task is waiting for a paced sync or question `Stat`
+    /// (counted in `BlobCopier::needed_stat_count`).
     needs_paced_stat: bool,
     /// Whether another immediate `TaskStat` must be emitted once `pending_stat`
     /// completes (because a newer waiter arrived or `whole_gen` changed).
     needs_restat: bool,
     want_started_seq: Option<u64>,
     load_ids: BTreeSet<u64>,
-    offer_reply: BTreeMap<u16, OfferReply>,
+    offer_reply: BTreeMap<PeerId, OfferReply>,
     sync_started_seq: Option<u64>,
     sync_min_expires: Option<u64>,
+    question_started_seq: Option<u64>,
+    question_min_expires: Option<u64>,
     min_expires: Option<u64>,
     have_sha256: Option<[u8; 32]>,
-    known_holders: BTreeSet<u16>,
+    known_holders: BTreeSet<PeerId>,
     /// Whole-replica `BlobBody::None` votes: `peer -> max Want sent_seq`.
-    none_from: BTreeMap<u16, u64>,
-    peer_track: BTreeMap<u16, PeerTrack>,
+    none_from: BTreeMap<PeerId, u64>,
+    peer_track: BTreeMap<PeerId, PeerTrack>,
     rr_offset: usize,
     ready_at: Nanos,
     transfer: Option<Transfer>,
@@ -828,6 +1075,8 @@ impl FetchTask {
             offer_reply: BTreeMap::new(),
             sync_started_seq: None,
             sync_min_expires: None,
+            question_started_seq: None,
+            question_min_expires: None,
             min_expires: None,
             have_sha256: None,
             known_holders: BTreeSet::new(),
@@ -847,15 +1096,23 @@ impl FetchTask {
         self.sync_started_seq.is_some()
     }
 
+    fn is_question(&self) -> bool {
+        self.question_started_seq.is_some()
+    }
+
     fn has_waiters(&self) -> bool {
         self.is_wanted()
             || !self.load_ids.is_empty()
             || !self.offer_reply.is_empty()
             || self.is_sync()
+            || self.is_question()
     }
 
     fn is_foreground(&self) -> bool {
-        self.is_wanted() || !self.load_ids.is_empty() || !self.offer_reply.is_empty()
+        self.is_wanted()
+            || !self.load_ids.is_empty()
+            || !self.offer_reply.is_empty()
+            || self.is_question()
     }
 
     fn recompute_offer_meta(&mut self) {
@@ -867,6 +1124,11 @@ impl FetchTask {
             && let Some(se) = self.sync_min_expires
         {
             req = merge_opt_expiry(req, se);
+        }
+        if self.is_question()
+            && let Some(qe) = self.question_min_expires
+        {
+            req = merge_opt_expiry(req, qe);
         }
         self.min_expires = req;
         let still_offered = self
@@ -895,7 +1157,7 @@ impl FetchTask {
     }
 
     /// Returns the maximum `started_seq` across active absence-eligible
-    /// waiters (`want`, `load`, `sync`), if any.
+    /// waiters (`want`, `load`, `sync`, `question`), if any.
     fn max_waiter_seq(&self, loads: &BTreeMap<u64, LoadWaiter>) -> Option<u64> {
         let mut max_s: Option<u64> = None;
         let mut push = |s: u64| {
@@ -905,6 +1167,9 @@ impl FetchTask {
             push(s);
         }
         if let Some(s) = self.sync_started_seq {
+            push(s);
+        }
+        if let Some(s) = self.question_started_seq {
             push(s);
         }
         for lid in &self.load_ids {
@@ -918,7 +1183,7 @@ impl FetchTask {
     /// A peer is completely exhausted (skipped by `choose_peer`) only when no
     /// `offer_reply` is waiting on it and its latest `None` vote covers every
     /// active waiter's `started_seq`.
-    fn peer_exhausted(&self, peer: u16, loads: &BTreeMap<u64, LoadWaiter>) -> bool {
+    fn peer_exhausted(&self, peer: PeerId, loads: &BTreeMap<u64, LoadWaiter>) -> bool {
         if self.offer_reply.contains_key(&peer) {
             return false;
         }
@@ -933,11 +1198,11 @@ impl FetchTask {
         }
     }
 
-    fn peer_has_stale_none(&self, peer: u16) -> bool {
+    fn peer_has_stale_none(&self, peer: PeerId) -> bool {
         self.none_from.contains_key(&peer)
     }
 
-    fn record_none(&mut self, peer: u16, sent_seq: u64) {
+    fn record_none(&mut self, peer: PeerId, sent_seq: u64) {
         self.none_from
             .entry(peer)
             .and_modify(|prev| *prev = (*prev).max(sent_seq))
@@ -973,13 +1238,57 @@ impl SyncPeer {
 
 struct SyncState {
     pins: Vec<(u32, u64)>,
-    peers: BTreeMap<u16, SyncPeer>,
+    peers: BTreeMap<PeerId, SyncPeer>,
     reserved: usize,
     rr: usize,
 }
 
+/// Primary-side retry state for an active wholeness question.
+struct ActiveQuestion {
+    epoch: u32,
+    view: u64,
+    nonce: u64,
+    pin_lsn: u64,
+    missing: BTreeSet<PeerId>,
+    next_send: Nanos,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum QuestionOrigin {
+    /// Started locally by the primary to verify its own wholeness for its
+    /// active membership change.
+    PrimarySelf,
+    /// Started on receipt of `WholeCheck` from the primary `(node, stint)`.
+    Peer(PeerId),
+}
+
+/// Separate nonce-tagged wholeness check round that preserves `self.whole`.
+struct QuestionRound {
+    origin: QuestionOrigin,
+    epoch: u32,
+    view: u64,
+    nonce: u64,
+    pin_lsn: u64,
+    /// `Some(whole_gen)` if this replica was whole and in `current` when the
+    /// round started, allowing it to count itself as 1 of `w(n)` while whole.
+    self_whole_gen: Option<u64>,
+    peers: BTreeMap<PeerId, SyncPeer>,
+    reserved: usize,
+    rr: usize,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct WholeAnswer {
+    epoch: u32,
+    view: u64,
+    nonce: u64,
+    whole_gen: u64,
+}
+
 struct HaveStatEntry {
     op_id: BlobOpId,
+    epoch: u32,
+    view: u64,
     ask: u64,
     sha256: [u8; 32],
     expires: u64,
@@ -1004,6 +1313,12 @@ pub struct BlobCopier {
     config: BlobConfig,
     partition: u32,
     members: BlobMembers,
+    epoch: u32,
+    stint: u64,
+    view: u64,
+    member_role: MemberRole,
+    is_primary: bool,
+    loading_open_entry: bool,
     rng: Rng,
     whole: bool,
     whole_gen: u64,
@@ -1014,7 +1329,8 @@ pub struct BlobCopier {
     task_rr: usize,
 
     pins: BTreeMap<u32, u64>,
-    scope_mismatches: BTreeMap<u16, u64>,
+    scope_mismatches: BTreeMap<PeerId, u64>,
+    epoch_notice_at: BTreeMap<u16, Nanos>,
 
     offers: BTreeMap<u64, Offer>,
     offer_by_ask: BTreeMap<u64, u64>,
@@ -1024,6 +1340,7 @@ pub struct BlobCopier {
     wanted_count: usize,
     taking_count: usize,
     sync_count: usize,
+    question_count: usize,
     needed_stat_count: usize,
     active_count: usize,
     closing_writes: usize,
@@ -1033,9 +1350,13 @@ pub struct BlobCopier {
 
     serving_count: usize,
     sync_stat_count: usize,
-    have_stats: BTreeMap<(u16, BlobKey), HaveStatEntry>,
+    have_stats: BTreeMap<(PeerId, BlobKey), HaveStatEntry>,
 
     sync: Option<SyncState>,
+    active_question: Option<ActiveQuestion>,
+    question_round: Option<QuestionRound>,
+    highest_question: (u64, u64),
+    last_whole_answer: Option<WholeAnswer>,
 
     pending_ops: BTreeMap<BlobOpId, PendingOp>,
 
@@ -1050,6 +1371,10 @@ impl BlobCopier {
 
     /// Creates a new blob copier for `partition` using validated `config`,
     /// `members`, and initial wholeness `start`.
+    ///
+    /// Starts in [`Role::Backup`] (`is_primary == false`); the driver must
+    /// call [`BlobCopier::set_role`] with [`Role::Primary`] before
+    /// [`BlobCopier::offer`] will accept uploads.
     pub fn new(
         config: BlobConfig,
         partition: u32,
@@ -1057,15 +1382,19 @@ impl BlobCopier {
         start: BlobStart,
     ) -> Result<BlobCopier, &'static str> {
         config.validate()?;
-        if !members.contains(config.replica) {
-            return Err("this replica is not in the member set");
-        }
+        let stint = members.stint_of(config.replica).unwrap_or(0);
+        let member_role = if members.contains_current(config.replica, stint) {
+            MemberRole::Member
+        } else {
+            MemberRole::Learner
+        };
+        let self_peer = (config.replica, stint);
         let (whole, whole_gen, sync) = match start {
             BlobStart::Whole => (true, 1, None),
             BlobStart::NotWhole { pins } => {
                 let pins = validate_pins(pins, config.partitions)?;
                 let mut peers = BTreeMap::new();
-                for p in members.peers(config.replica) {
+                for p in members.current_peers(self_peer) {
                     peers.insert(p, SyncPeer::new());
                 }
                 (
@@ -1085,6 +1414,12 @@ impl BlobCopier {
             config,
             partition,
             members,
+            epoch: 0,
+            stint,
+            view: 0,
+            member_role,
+            is_primary: false,
+            loading_open_entry: false,
             rng,
             whole,
             whole_gen,
@@ -1095,6 +1430,7 @@ impl BlobCopier {
             task_rr: 0,
             pins: BTreeMap::new(),
             scope_mismatches: BTreeMap::new(),
+            epoch_notice_at: BTreeMap::new(),
             offers: BTreeMap::new(),
             offer_by_ask: BTreeMap::new(),
             offers_by_blob: BTreeMap::new(),
@@ -1102,6 +1438,7 @@ impl BlobCopier {
             wanted_count: 0,
             taking_count: 0,
             sync_count: 0,
+            question_count: 0,
             needed_stat_count: 0,
             active_count: 0,
             closing_writes: 0,
@@ -1111,6 +1448,10 @@ impl BlobCopier {
             sync_stat_count: 0,
             have_stats: BTreeMap::new(),
             sync,
+            active_question: None,
+            question_round: None,
+            highest_question: (0, 0),
+            last_whole_answer: None,
             pending_ops: BTreeMap::new(),
             counters: BlobCounters::default(),
         })
@@ -1130,6 +1471,32 @@ impl BlobCopier {
     /// Returns the active membership set(s).
     pub fn members(&self) -> &BlobMembers {
         &self.members
+    }
+
+    /// Returns the current membership epoch.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Returns this replica's membership stint.
+    pub fn stint(&self) -> u64 {
+        self.stint
+    }
+
+    /// Returns the current fenced view number.
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
+    /// Returns this replica's membership role (`Member`, `Learner`, or `Retired`).
+    pub fn member_role(&self) -> MemberRole {
+        self.member_role
+    }
+
+    /// Returns whether this copier is currently authorized to accept primary
+    /// uploads (in [`Role::Primary`] as an active [`MemberRole::Member`]).
+    pub fn is_primary(&self) -> bool {
+        self.is_primary
     }
 
     /// Returns whether this replica's blob store is currently whole.
@@ -1185,6 +1552,13 @@ impl BlobCopier {
         self.sync_count
     }
 
+    /// Returns the number of blobs discovered during an active wholeness check
+    /// round that have not yet been confirmed durable locally or absent on a
+    /// whole quorum.
+    pub fn question_pending(&self) -> usize {
+        self.question_count
+    }
+
     /// Returns the number of tracked pending store operations (including
     /// in-flight aborts).
     pub fn pending_ops(&self) -> usize {
@@ -1226,7 +1600,7 @@ impl BlobCopier {
 
     /// Transitions this replica to the not-whole state and begins merging name
     /// lists covering `pins` (merged monotonically with any already required
-    /// sync pins) from `f + 1` other whole replicas.
+    /// sync pins) from `w(n)` other whole members of `current`.
     pub fn enter_not_whole(
         &mut self,
         now: Nanos,
@@ -1249,7 +1623,7 @@ impl BlobCopier {
         if merged.len() > self.config.partitions {
             return Err("more partitions than configured");
         }
-        if self.stopped {
+        if self.stopped || self.member_role == MemberRole::Retired {
             return Ok(());
         }
 
@@ -1261,7 +1635,7 @@ impl BlobCopier {
             }
         }
         let mut peers = BTreeMap::new();
-        for p in self.members.peers(self.config.replica) {
+        for p in self.members.current_peers(self.self_peer()) {
             peers.insert(p, SyncPeer::new());
         }
         self.sync = Some(SyncState {
@@ -1274,6 +1648,497 @@ impl BlobCopier {
         Ok(())
     }
 
+    /// Updates this replica's consensus role, fenced view number, and whether
+    /// an inherited open membership entry is still being loaded from the log.
+    ///
+    /// Leaving [`Role::Primary`] immediately cancels every open R1 upload offer
+    /// with [`RefusalCode::NotLeader`], strips any proposed member list, and
+    /// clears any active primary wholeness question. Advancing `fence_view`
+    /// prunes stale-view `Have` replies and aborts stale-view wholeness rounds.
+    pub fn set_role(
+        &mut self,
+        now: Nanos,
+        role: Role,
+        fence_view: u64,
+        loading_open_entry: bool,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let old_view = self.view;
+        if fence_view > self.view {
+            self.view = fence_view;
+        }
+        self.loading_open_entry = loading_open_entry;
+        let now_primary = role == Role::Primary && self.member_role == MemberRole::Member;
+
+        if self.is_primary && !now_primary {
+            self.is_primary = false;
+            self.cancel_all_offers(self.not_leader(), out);
+            self.active_question = None;
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+            {
+                self.clear_question_round(out);
+            }
+            if self.members.next().is_some() {
+                let single = self.members.without_next();
+                self.apply_members_update(now, single, out);
+            }
+        } else {
+            self.is_primary = now_primary;
+        }
+
+        if self.view > old_view {
+            let cur_view = self.view;
+            // Cancel any open offers stamped for an older view.
+            let stale_offers: Vec<u64> = self
+                .offers
+                .iter()
+                .filter(|(_, o)| o.view < cur_view)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in stale_offers {
+                let refusal = self.not_leader();
+                self.fail_offer(id, refusal, out);
+            }
+            if self
+                .active_question
+                .as_ref()
+                .is_some_and(|q| q.view < cur_view)
+            {
+                self.active_question = None;
+            }
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.view < cur_view)
+            {
+                self.clear_question_round(out);
+            }
+            // Prune incoming `Have` replies from older views so a backup never
+            // emits `Held` for a fenced primary after voting for a higher view.
+            let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
+            for key in keys {
+                let mut emptied_taking = false;
+                if let Some(task) = self.tasks.get_mut(&key)
+                    && !task.offer_reply.is_empty()
+                {
+                    task.offer_reply.retain(|_, r| r.view >= cur_view);
+                    if task.offer_reply.is_empty() {
+                        emptied_taking = true;
+                    }
+                    task.recompute_offer_meta();
+                }
+                if emptied_taking {
+                    self.taking_count -= 1;
+                    self.cleanup_task_if_idle(key, out);
+                }
+            }
+        }
+
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
+    }
+
+    /// Updates the primary's proposed member set from [`crate::Output::Proposed`].
+    ///
+    /// When `Some(next)` arrives, every already-open offer is immediately
+    /// upgraded to require R1 quorum in both `current` and `next` and sends
+    /// `Have` to any newly added learner. When `None` arrives, `next` is
+    /// stripped without synchronously completing open offers so a step-down
+    /// output sequence cannot complete an offer on `current` alone before
+    /// [`BlobCopier::set_role`] cancels it.
+    pub fn set_proposed(
+        &mut self,
+        now: Nanos,
+        epoch: u32,
+        proposed: Option<&Members>,
+        out: &mut Vec<BlobOutput>,
+    ) -> Result<(), &'static str> {
+        let next = proposed.map(|m| {
+            m.as_slice()
+                .iter()
+                .map(|member| (member.node, member.stint))
+                .collect::<Vec<_>>()
+        });
+        self.set_proposed_stints(now, epoch, next, out)
+    }
+
+    /// Updates the primary's proposed `(node, stint)` member set for `epoch`.
+    pub fn set_proposed_stints(
+        &mut self,
+        now: Nanos,
+        epoch: u32,
+        proposed: Option<Vec<(u16, u64)>>,
+        out: &mut Vec<BlobOutput>,
+    ) -> Result<(), &'static str> {
+        if self.stopped || epoch != self.epoch {
+            return Ok(());
+        }
+        match proposed {
+            Some(next) => {
+                if !self.is_primary || self.member_role != MemberRole::Member {
+                    return Ok(());
+                }
+                let joint =
+                    BlobMembers::joint_stints(self.members.current().iter().copied(), next)?;
+                self.apply_members_update(now, joint, out);
+            }
+            None => {
+                self.active_question = None;
+                if self
+                    .question_round
+                    .as_ref()
+                    .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+                {
+                    self.clear_question_round(out);
+                }
+                if self.members.next().is_some() {
+                    let single = self.members.without_next();
+                    self.apply_members_update(now, single, out);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies an authoritative membership record update from
+    /// [`crate::Output::Members`].
+    pub fn set_group_record(
+        &mut self,
+        now: Nanos,
+        record: &GroupRecord,
+        role: MemberRole,
+        stint: u64,
+        view: u64,
+        out: &mut Vec<BlobOutput>,
+    ) -> Result<(), &'static str> {
+        let current = record
+            .members
+            .as_slice()
+            .iter()
+            .map(|m| (m.node, m.stint))
+            .collect();
+        self.set_epoch_members(now, record.epoch, view, stint, role, current, out)
+    }
+
+    /// Applies a membership epoch, view, stint, role, and `current` member
+    /// list update.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_epoch_members(
+        &mut self,
+        now: Nanos,
+        epoch: u32,
+        view: u64,
+        stint: u64,
+        role: MemberRole,
+        current: Vec<(u16, u64)>,
+        out: &mut Vec<BlobOutput>,
+    ) -> Result<(), &'static str> {
+        let single = BlobMembers::single_stints(current)?;
+        if self.stopped || epoch < self.epoch {
+            return Ok(());
+        }
+        if role == MemberRole::Retired {
+            self.set_retired(epoch, out);
+            return Ok(());
+        }
+        if epoch == self.epoch {
+            self.stint = stint;
+            self.member_role = role;
+            if view > self.view {
+                self.view = view;
+            }
+            if role != MemberRole::Member && self.is_primary {
+                self.is_primary = false;
+                self.cancel_all_offers(self.not_leader(), out);
+                self.active_question = None;
+                if self
+                    .question_round
+                    .as_ref()
+                    .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+                {
+                    self.clear_question_round(out);
+                }
+            }
+            let updated = if self.is_primary
+                && let Some(next) = self.members.next()
+            {
+                BlobMembers::joint_stints(single.current().iter().copied(), next.iter().copied())?
+            } else {
+                single
+            };
+            self.apply_members_update(now, updated, out);
+            return Ok(());
+        }
+
+        // Epoch strictly advanced.
+        let keep_primary_role = self.is_primary && role == MemberRole::Member;
+        self.epoch = epoch;
+        self.stint = stint;
+        self.view = view;
+        self.member_role = role;
+        if role != MemberRole::Member {
+            self.is_primary = false;
+        }
+        self.highest_question = (0, 0);
+        self.last_whole_answer = None;
+        self.epoch_notice_at.clear();
+        self.active_question = None;
+        self.clear_question_round(out);
+
+        // Old-epoch offers cannot receive new-epoch `Held` acknowledgments;
+        // fail them cleanly so callers retry in the new epoch.
+        let refusal = if keep_primary_role {
+            self.overloaded()
+        } else {
+            self.not_leader()
+        };
+        self.cancel_all_offers(refusal, out);
+
+        self.members = single;
+        let self_peer = self.self_peer();
+        self.scope_mismatches
+            .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
+
+        // Reset epoch-scoped peer state on open fetch tasks while preserving
+        // local `want`, `load`, and `sync` obligations across the epoch edge.
+        let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
+        for key in keys {
+            let mut drop_asks = Vec::new();
+            let mut emptied_taking = false;
+            if let Some(task) = self.tasks.get_mut(&key) {
+                if !task.offer_reply.is_empty() {
+                    task.offer_reply.clear();
+                    emptied_taking = true;
+                }
+                task.none_from.clear();
+                task.known_holders
+                    .retain(|&p| p != self_peer && self.members.contains_current(p.0, p.1));
+                task.peer_track
+                    .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
+                task.recompute_offer_meta();
+                if let Some(tr) = &mut task.transfer {
+                    tr.source_peer = None;
+                    for req in tr.in_flight.values() {
+                        drop_asks.push(req.ask);
+                    }
+                    tr.in_flight.clear();
+                }
+            }
+            if emptied_taking {
+                self.taking_count -= 1;
+            }
+            for ask in drop_asks {
+                self.want_by_ask.remove(&ask);
+            }
+            self.resolve_absent_if_quorum(key, out);
+            self.cleanup_task_if_idle(key, out);
+        }
+
+        // Restart not-whole name-list sync against the new epoch's `current`
+        // members so R3 completes from `w(n_new)` whole members of the new list.
+        if let Some(sync) = &mut self.sync {
+            sync.peers.clear();
+            sync.reserved = 0;
+            for p in self.members.current_peers(self_peer) {
+                sync.peers.insert(p, SyncPeer::new());
+            }
+        }
+        self.drive_sync(now, out);
+        self.maybe_finish_sync(out);
+        self.schedule_transfers(now, out);
+        Ok(())
+    }
+
+    /// Marks this partition slot as permanently retired at `epoch`.
+    ///
+    /// Cancels all open offers, loads, transfers, and syncs, and refuses all
+    /// future work while continuing to answer lower-epoch peer blob messages
+    /// with [`BlobOutput::EpochNotice`].
+    pub fn set_retired(&mut self, epoch: u32, out: &mut Vec<BlobOutput>) {
+        if self.stopped {
+            return;
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.epoch_notice_at.clear();
+        }
+        self.member_role = MemberRole::Retired;
+        self.is_primary = false;
+        self.loading_open_entry = false;
+        self.active_question = None;
+        self.clear_question_round(out);
+        self.sync = None;
+        self.cancel_all_offers(self.not_leader(), out);
+
+        // Fail all open client loads cleanly.
+        let open_loads: Vec<(u64, BlobKey)> =
+            self.loads.iter().map(|(&id, w)| (id, w.key)).collect();
+        self.loads.clear();
+        for (id, key) in open_loads {
+            self.counters.loads_timed_out += 1;
+            out.push(BlobOutput::LoadFailed {
+                id,
+                blob: BlobRef::from(key),
+                refusal: self.not_leader(),
+            });
+        }
+
+        // Abort any active transfers so open store write handles are released.
+        let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
+        for key in keys {
+            self.remove_task(key, out);
+        }
+        self.wanted_count = 0;
+        self.taking_count = 0;
+        self.sync_count = 0;
+        self.question_count = 0;
+        self.needed_stat_count = 0;
+    }
+
+    /// Synchronizes the primary's active wholeness question from
+    /// [`crate::Replica::blob_whole_question`].
+    pub fn sync_whole_question(
+        &mut self,
+        now: Nanos,
+        question: Option<&BlobWholeQuestion>,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let Some(q) = question else {
+            self.active_question = None;
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+            {
+                self.clear_question_round(out);
+            }
+            return;
+        };
+        if !self.is_primary
+            || self.member_role != MemberRole::Member
+            || q.epoch != self.epoch
+            || q.view != self.view
+            || q.nonce == 0
+        {
+            self.active_question = None;
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+            {
+                self.clear_question_round(out);
+            }
+            return;
+        }
+
+        let self_peer = self.self_peer();
+        let new_missing: BTreeSet<PeerId> = q.missing.iter().copied().collect();
+        let mut to_send: Vec<u16> = Vec::new();
+        let same_question = self
+            .active_question
+            .as_ref()
+            .is_some_and(|cur| cur.epoch == q.epoch && cur.view == q.view && cur.nonce == q.nonce);
+        if same_question {
+            if let Some(cur) = &mut self.active_question {
+                for &p in &new_missing {
+                    if p != self_peer && !cur.missing.contains(&p) {
+                        to_send.push(p.0);
+                    }
+                }
+                cur.missing = new_missing.clone();
+                cur.pin_lsn = q.pin_lsn;
+            }
+        } else {
+            for &p in &new_missing {
+                if p != self_peer {
+                    to_send.push(p.0);
+                }
+            }
+            self.active_question = Some(ActiveQuestion {
+                epoch: q.epoch,
+                view: q.view,
+                nonce: q.nonce,
+                pin_lsn: q.pin_lsn,
+                missing: new_missing.clone(),
+                next_send: now.saturating_add(self.config.retry),
+            });
+        }
+
+        for peer_node in to_send {
+            self.send_with_view(
+                peer_node,
+                q.nonce,
+                q.view,
+                BlobBody::WholeCheck {
+                    nonce: q.nonce,
+                    pin_lsn: q.pin_lsn,
+                },
+                out,
+            );
+        }
+
+        // Primary also verifies its own wholeness against other whole members
+        // of `current` (for example in `{A, B, C} -> {A, B}` when a blob is on
+        // `{B, C}`).
+        if new_missing.contains(&self_peer) {
+            let local_pin = self.pins.get(&self.partition).copied().unwrap_or(0);
+            let already_answered = self.whole
+                && self.wanted_count == 0
+                && local_pin >= q.pin_lsn
+                && self.last_whole_answer
+                    == Some(WholeAnswer {
+                        epoch: q.epoch,
+                        view: q.view,
+                        nonce: q.nonce,
+                        whole_gen: self.whole_gen,
+                    });
+            if already_answered {
+                out.push(BlobOutput::WholeReported {
+                    epoch: q.epoch,
+                    view: q.view,
+                    node: self.config.replica,
+                    stint: self.stint,
+                    nonce: q.nonce,
+                });
+            } else {
+                let running_same = self.question_round.as_ref().is_some_and(|r| {
+                    r.origin == QuestionOrigin::PrimarySelf
+                        && r.epoch == q.epoch
+                        && r.view == q.view
+                        && r.nonce == q.nonce
+                });
+                if !running_same {
+                    self.start_question_round(
+                        QuestionOrigin::PrimarySelf,
+                        q.epoch,
+                        q.view,
+                        q.nonce,
+                        q.pin_lsn,
+                        out,
+                    );
+                }
+            }
+        } else if self
+            .question_round
+            .as_ref()
+            .is_some_and(|r| r.origin == QuestionOrigin::PrimarySelf)
+        {
+            self.clear_question_round(out);
+        }
+
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
+    }
+
     /// Updates the active replica set(s), e.g. entering or leaving a joint
     /// membership configuration.
     pub fn set_members(
@@ -1282,70 +2147,78 @@ impl BlobCopier {
         members: BlobMembers,
         out: &mut Vec<BlobOutput>,
     ) -> Result<(), &'static str> {
-        if !members.contains(self.config.replica) {
-            return Err("this replica is not in the member set");
-        }
         if self.stopped {
             return Ok(());
         }
-        self.members = members;
-        let self_id = self.config.replica;
-        self.scope_mismatches
-            .retain(|&p, _| p != self_id && self.members.contains(p));
+        if let Some(s) = members.stint_of(self.config.replica) {
+            self.stint = s;
+        }
+        if self.member_role != MemberRole::Retired {
+            self.member_role = if members.contains_current(self.config.replica, self.stint) {
+                MemberRole::Member
+            } else {
+                MemberRole::Learner
+            };
+        }
+        self.apply_members_update(now, members, out);
+        Ok(())
+    }
 
-        // Update offers: prune departed peers, allocate asks for new peers, and
-        // check whether any offer now meets the updated quorum.
+    fn apply_members_update(
+        &mut self,
+        now: Nanos,
+        members: BlobMembers,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        self.members = members;
+        let self_peer = self.self_peer();
+        self.scope_mismatches
+            .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
+
+        // Update offers: prune departed peers and allocate asks for newly added
+        // peers. Open offers are NEVER synchronously completed here so a
+        // step-down output sequence cannot complete an offer on `current` alone
+        // before `set_role` cancels it; live primaries complete eligible offers
+        // in `tick_offers` or on the next `Held`.
         let offer_ids: Vec<u64> = self.offers.keys().copied().collect();
-        let new_peers: Vec<u16> = self.members.peers(self_id).collect();
+        let all_peers: Vec<PeerId> = self.members.peers(self_peer).collect();
+        let cur_peers: Vec<PeerId> = self.members.current_peers(self_peer).collect();
         for id in offer_ids {
             let mut removed_asks = Vec::new();
             let mut add_peers = Vec::new();
-            let (local_confirmed, blob, sha256, expires, effective_expires, reached) = {
+            let (local_confirmed, offer_view, blob, sha256, expires) = {
                 let Some(offer) = self.offers.get_mut(&id) else {
                     continue;
                 };
-                offer.holders.retain(|&r| self.members.contains(r));
+                offer.holders.retain(|&r| self.members.contains(r.0, r.1));
                 offer
                     .peer_next_offset
-                    .retain(|&p, _| self.members.contains(p));
+                    .retain(|&p, _| self.members.contains(p.0, p.1));
                 offer
                     .peer_last_want
-                    .retain(|&p, _| self.members.contains(p));
+                    .retain(|&p, _| self.members.contains(p.0, p.1));
                 offer.peer_asks.retain(|&p, &mut ask| {
-                    let keep = p != self_id && self.members.contains(p);
+                    let keep = p != self_peer && self.members.contains(p.0, p.1);
                     if !keep {
                         removed_asks.push(ask);
                     }
                     keep
                 });
-                for &p in &new_peers {
+                for &p in &all_peers {
                     if !offer.peer_asks.contains_key(&p) {
                         add_peers.push(p);
                     }
                 }
-                let reached = offer.local_confirmed
-                    && self.members.has_quorum(|r| offer.holders.contains(&r));
                 (
                     offer.local_confirmed,
+                    offer.view,
                     offer.blob,
                     offer.sha256,
                     offer.expires,
-                    offer.effective_expires,
-                    reached,
                 )
             };
             for ask in removed_asks {
                 self.offer_by_ask.remove(&ask);
-            }
-            if reached {
-                self.remove_offer(id);
-                self.counters.offers_held += 1;
-                out.push(BlobOutput::Held {
-                    id,
-                    blob,
-                    expires: effective_expires,
-                });
-                continue;
             }
             for p in add_peers {
                 let ask = self.draw_ask();
@@ -1353,10 +2226,11 @@ impl BlobCopier {
                     offer.peer_asks.insert(p, ask);
                     self.offer_by_ask.insert(ask, id);
                 }
-                if local_confirmed {
-                    self.send(
-                        p,
+                if local_confirmed && self.is_primary && offer_view == self.view {
+                    self.send_with_view(
+                        p.0,
                         ask,
+                        offer_view,
                         BlobBody::Have {
                             scope: self.config.scope,
                             blob,
@@ -1369,8 +2243,8 @@ impl BlobCopier {
             }
         }
 
-        // Update tasks: prune departed peers, cancel their in-flight requests,
-        // and re-check absence quorum.
+        // Update tasks: prune peers no longer in `current`, cancel their
+        // in-flight requests, and re-check R2 absence quorum.
         let keys: Vec<BlobKey> = self.tasks.keys().copied().collect();
         for key in keys {
             let mut drop_asks = Vec::new();
@@ -1378,13 +2252,13 @@ impl BlobCopier {
             if let Some(task) = self.tasks.get_mut(&key) {
                 let had_reply = !task.offer_reply.is_empty();
                 task.known_holders
-                    .retain(|&p| p != self_id && self.members.contains(p));
+                    .retain(|&p| p != self_peer && self.members.contains_current(p.0, p.1));
                 task.none_from
-                    .retain(|&p, _| p != self_id && self.members.contains(p));
+                    .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
                 task.peer_track
-                    .retain(|&p, _| p != self_id && self.members.contains(p));
+                    .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
                 task.offer_reply
-                    .retain(|&p, _| p != self_id && self.members.contains(p));
+                    .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
                 if had_reply && task.offer_reply.is_empty() {
                     emptied_taking = true;
                 }
@@ -1392,12 +2266,13 @@ impl BlobCopier {
                 if let Some(tr) = &mut task.transfer {
                     if tr
                         .source_peer
-                        .is_some_and(|p| p == self_id || !self.members.contains(p))
+                        .is_some_and(|p| p == self_peer || !self.members.contains_current(p.0, p.1))
                     {
                         tr.source_peer = None;
                     }
                     tr.in_flight.retain(|_, req| {
-                        let keep = req.peer != self_id && self.members.contains(req.peer);
+                        let keep = req.peer != self_peer
+                            && self.members.contains_current(req.peer.0, req.peer.1);
                         if !keep {
                             drop_asks.push(req.ask);
                         }
@@ -1415,34 +2290,54 @@ impl BlobCopier {
             self.cleanup_task_if_idle(key, out);
         }
 
-        // Update name-list sync peers.
+        // Update name-list sync peers (`current` members only).
         if let Some(sync) = &mut self.sync {
             let mut freed = 0usize;
             sync.peers.retain(|&p, sp| {
-                let keep = p != self_id && self.members.contains(p);
+                let keep = p != self_peer && self.members.contains_current(p.0, p.1);
                 if !keep && let Some(req) = &sp.in_flight {
                     freed += req.max;
                 }
                 keep
             });
             sync.reserved = sync.reserved.saturating_sub(freed);
-            for &p in &new_peers {
+            for &p in &cur_peers {
                 sync.peers.entry(p).or_insert_with(SyncPeer::new);
+            }
+        }
+        // Update wholeness-question peers (`current` members only).
+        if let Some(round) = &mut self.question_round {
+            let mut freed = 0usize;
+            round.peers.retain(|&p, sp| {
+                let keep = p != self_peer && self.members.contains_current(p.0, p.1);
+                if !keep && let Some(req) = &sp.in_flight {
+                    freed += req.max;
+                }
+                keep
+            });
+            round.reserved = round.reserved.saturating_sub(freed);
+            for &p in &cur_peers {
+                round.peers.entry(p).or_insert_with(SyncPeer::new);
             }
         }
         self.drive_sync(now, out);
         self.maybe_finish_sync(out);
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
         self.schedule_transfers(now, out);
-        Ok(())
     }
 
-    /// Offers a locally stored blob for quorum replication.
+    /// Offers a locally stored blob for R1 quorum replication.
     ///
-    /// Local durability is confirmed via [`BlobOp::Stat`] before counting this
-    /// replica or sending `Have` to peers. Completes with [`BlobOutput::Held`]
-    /// once `f + 1` replicas in every active member set hold `blob` with a
-    /// covering expiry, or [`BlobOutput::TimedOut`] (`Overloaded`) if no peer
-    /// advances for `offer_timeout` (or if local confirmation fails).
+    /// Only accepted when this replica is the partition's active primary
+    /// ([`Role::Primary`], [`MemberRole::Member`], and not loading an inherited
+    /// open membership entry). Non-primaries refuse with
+    /// [`RefusalCode::NotLeader`]. Local durability is confirmed via
+    /// [`BlobOp::Stat`] before counting this replica or sending `Have` to
+    /// peers. Completes with [`BlobOutput::Held`] once `quorum(n)` members in
+    /// `current` and, while active, `next` hold `blob` with a covering expiry
+    /// in the offer's epoch and view, or [`BlobOutput::TimedOut`] if the offer
+    /// times out, fails local confirmation, or this replica steps down.
     pub fn offer(
         &mut self,
         now: Nanos,
@@ -1455,6 +2350,14 @@ impl BlobCopier {
         if self.stopped {
             return Err(stopped_refusal());
         }
+        if !self.is_primary || self.member_role != MemberRole::Member {
+            self.counters.non_primary_offers_refused += 1;
+            return Err(self.not_leader());
+        }
+        if self.loading_open_entry {
+            self.counters.non_primary_offers_refused += 1;
+            return Err(self.overloaded());
+        }
         if self.offers.contains_key(&id) {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -1465,7 +2368,7 @@ impl BlobCopier {
             return Err(self.overloaded());
         }
 
-        let peers: Vec<u16> = self.members.peers(self.config.replica).collect();
+        let peers: Vec<PeerId> = self.members.peers(self.self_peer()).collect();
         let mut peer_asks = BTreeMap::new();
         for p in peers {
             let ask = self.draw_ask();
@@ -1485,6 +2388,8 @@ impl BlobCopier {
         self.offers.insert(
             id,
             Offer {
+                epoch: self.epoch,
+                view: self.view,
                 blob,
                 sha256,
                 expires,
@@ -1507,8 +2412,8 @@ impl BlobCopier {
     ///
     /// Idempotent if `blob` is already wanted. Pin-follower wants never time
     /// out: they conclude only with [`BlobOutput::Fetched`] or
-    /// [`BlobOutput::Absent`] (once `f + 1` whole replicas confirm absence on
-    /// checks issued at or after this call).
+    /// [`BlobOutput::Absent`] (once `w(n)` whole members of `current` confirm
+    /// absence on checks issued at or after this call).
     pub fn want(
         &mut self,
         now: Nanos,
@@ -1517,6 +2422,9 @@ impl BlobCopier {
     ) -> Result<(), Refusal> {
         if self.stopped {
             return Err(stopped_refusal());
+        }
+        if self.member_role == MemberRole::Retired {
+            return Err(self.not_leader());
         }
         let key = BlobKey::from(blob);
         if self.tasks.get(&key).is_some_and(FetchTask::is_wanted) {
@@ -1559,6 +2467,9 @@ impl BlobCopier {
         if self.stopped {
             return Err(stopped_refusal());
         }
+        if self.member_role == MemberRole::Retired {
+            return Err(self.not_leader());
+        }
         if self.loads.contains_key(&id) {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -1597,9 +2508,12 @@ impl BlobCopier {
 
     /// Processes one decoded incoming peer message.
     ///
-    /// Messages with the wrong cluster, wrong partition, unknown or self
-    /// sender, mismatched `ask`, or invalid bounds are dropped without error
-    /// or panic.
+    /// Enforces epoch fencing (R5) first, emitting a rate-limited
+    /// [`BlobOutput::EpochNotice`] when `message.epoch < self.epoch` even on a
+    /// retired slot. Then enforces stint and role checks (R6) while serving
+    /// same-epoch read-only `Want` and `List` requests to learners and
+    /// accepting learner `Held` and `WholeStatement` replies exclusively at the
+    /// primary for the active proposed registration.
     pub fn receive(&mut self, now: Nanos, message: BlobMessage, out: &mut Vec<BlobOutput>) {
         if self.stopped {
             return;
@@ -1607,33 +2521,72 @@ impl BlobCopier {
         if message.cluster_id != self.config.cluster_id
             || message.partition != self.partition
             || message.from == self.config.replica
-            || !self.members.contains(message.from)
+            || message.from == NO_NODE
         {
             self.counters.dropped_messages += 1;
             return;
         }
-        let from = message.from;
+        // R5: epoch check precedes all role, stint, and body handling.
+        if message.epoch < self.epoch {
+            self.counters.dropped_messages += 1;
+            self.maybe_emit_epoch_notice(now, message.from, out);
+            return;
+        }
+        if message.epoch > self.epoch || self.member_role == MemberRole::Retired {
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        let from: PeerId = (message.from, message.stint);
+        // R6: reject any sender whose node is known in the active list(s) with
+        // a different stint, even for read-only requests.
+        if self.members.stint_mismatch(from.0, from.1) {
+            self.counters.stint_mismatches += 1;
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        let in_current = self.members.contains_current(from.0, from.1);
+        let in_next = self.is_primary
+            && self.member_role == MemberRole::Member
+            && self.members.contains_next(from.0, from.1);
         let ask = message.ask;
+        let msg_view = message.view;
         match message.body {
             BlobBody::Have {
                 scope,
                 blob,
                 sha256,
                 expires,
-            } => self.on_have(
-                now,
-                HaveMsg {
-                    from,
-                    ask,
-                    scope,
-                    blob,
-                    sha256,
-                    expires,
-                },
-                out,
-            ),
-            BlobBody::Held { blob, expires } => self.on_held(now, from, ask, blob, expires, out),
-            BlobBody::Want { blob, offset } => self.on_want(from, ask, blob, offset, out),
+            } => {
+                if !in_current {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_have(
+                    now,
+                    HaveMsg {
+                        from,
+                        view: msg_view,
+                        ask,
+                        scope,
+                        blob,
+                        sha256,
+                        expires,
+                    },
+                    out,
+                );
+            }
+            BlobBody::Held { blob, expires } => {
+                if !in_current && !in_next {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_held(now, from, msg_view, ask, blob, expires, out);
+            }
+            BlobBody::Want { blob, offset } => {
+                // Read-only R6 exception: serve Want to any same-epoch peer
+                // whose stint does not contradict a known member's stint.
+                self.on_want(from, ask, blob, offset, out);
+            }
             BlobBody::Chunk {
                 blob,
                 sha256,
@@ -1641,37 +2594,73 @@ impl BlobCopier {
                 offset,
                 crc,
                 chunk,
-            } => self.on_chunk(
-                now,
-                ChunkMsg {
-                    from,
-                    ask,
-                    blob,
-                    sha256,
-                    expires,
-                    offset,
-                    crc,
-                    chunk,
-                },
-                out,
-            ),
-            BlobBody::None { blob } => self.on_none(now, from, ask, blob, out),
-            BlobBody::List { after, max, pins } => self.on_list(from, ask, after, max, pins, out),
+            } => {
+                if !in_current {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_chunk(
+                    now,
+                    ChunkMsg {
+                        from,
+                        ask,
+                        blob,
+                        sha256,
+                        expires,
+                        offset,
+                        crc,
+                        chunk,
+                    },
+                    out,
+                );
+            }
+            BlobBody::None { blob } => {
+                if !in_current {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_none(now, from, ask, blob, out);
+            }
+            BlobBody::List { after, max, pins } => {
+                // Read-only R6 exception: serve List to any same-epoch peer
+                // whose stint does not contradict a known member's stint.
+                self.on_list(from, msg_view, ask, after, max, pins, out);
+            }
             BlobBody::Names {
                 covers,
                 end,
                 entries,
-            } => self.on_names(
-                now,
-                NamesReply {
-                    from,
-                    ask,
-                    covers,
-                    end,
-                    entries,
-                },
-                out,
-            ),
+            } => {
+                if !in_current {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_names(
+                    now,
+                    NamesReply {
+                        from,
+                        ask,
+                        covers,
+                        end,
+                        entries,
+                    },
+                    out,
+                );
+            }
+            BlobBody::WholeCheck { nonce, pin_lsn } => {
+                if !in_current {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_whole_check(now, from, msg_view, nonce, pin_lsn, out);
+            }
+            BlobBody::WholeStatement { nonce } => {
+                if !in_next {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                self.on_whole_statement(from, msg_view, nonce, out);
+            }
         }
     }
 
@@ -1722,7 +2711,8 @@ impl BlobCopier {
         }
     }
 
-    /// Advances timeouts, retries, chunk pipelines and name-list sync to `now`.
+    /// Advances timeouts, retries, chunk pipelines, name-list sync and
+    /// wholeness checks to `now`.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
         if self.stopped {
             return;
@@ -1730,8 +2720,11 @@ impl BlobCopier {
         self.tick_offers(now, out);
         self.tick_deadlines(now, out);
         self.tick_transfers(now, out);
+        self.tick_active_question(now, out);
         self.drive_sync(now, out);
         self.maybe_finish_sync(out);
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
         self.schedule_transfers(now, out);
     }
 
@@ -1740,12 +2733,17 @@ impl BlobCopier {
     // -----------------------------------------------------------------------
 
     fn on_have(&mut self, now: Nanos, msg: HaveMsg, out: &mut Vec<BlobOutput>) {
+        // Race A: reject `Have` from any primary speaking for an older view.
+        if msg.view < self.view {
+            self.counters.dropped_messages += 1;
+            return;
+        }
         if msg.scope != self.config.scope {
             self.counters.scope_mismatches += 1;
             if self.scope_mismatches.get(&msg.from) != Some(&msg.scope) {
                 self.scope_mismatches.insert(msg.from, msg.scope);
                 out.push(BlobOutput::ScopeMismatch {
-                    peer: msg.from,
+                    peer: msg.from.0,
                     scope: msg.scope,
                 });
             }
@@ -1757,14 +2755,21 @@ impl BlobCopier {
         if self.tasks.contains_key(&key) {
             let reply_deadline = now.saturating_add(self.config.offer_timeout);
             let mut need_taking_slot = false;
-            if let Some(task) = self.tasks.get(&key)
-                && task.offer_reply.is_empty()
-            {
-                if self.taking_count >= self.config.taking {
-                    self.counters.dropped_overloaded += 1;
+            if let Some(task) = self.tasks.get(&key) {
+                if let Some(existing) = task.offer_reply.get(&msg.from)
+                    && existing.epoch == self.epoch
+                    && msg.view < existing.view
+                {
+                    self.counters.dropped_messages += 1;
                     return;
                 }
-                need_taking_slot = true;
+                if task.offer_reply.is_empty() {
+                    if self.taking_count >= self.config.taking {
+                        self.counters.dropped_overloaded += 1;
+                        return;
+                    }
+                    need_taking_slot = true;
+                }
             }
             if need_taking_slot {
                 self.taking_count += 1;
@@ -1776,13 +2781,17 @@ impl BlobCopier {
                 if let Some(pt) = task.peer_track.get_mut(&msg.from) {
                     pt.cooldown_until = pt.cooldown_until.min(now);
                 }
-                let merged_expires = task
-                    .offer_reply
-                    .get(&msg.from)
-                    .map_or(msg.expires, |old| merge_expiry(old.expires, msg.expires));
+                let merged_expires = match task.offer_reply.get(&msg.from) {
+                    Some(old) if old.epoch == self.epoch && old.view == msg.view => {
+                        merge_expiry(old.expires, msg.expires)
+                    }
+                    _ => msg.expires,
+                };
                 task.offer_reply.insert(
                     msg.from,
                     OfferReply {
+                        epoch: self.epoch,
+                        view: msg.view,
                         ask: msg.ask,
                         sha256: msg.sha256,
                         expires: merged_expires,
@@ -1812,9 +2821,21 @@ impl BlobCopier {
 
         // Deduplicate concurrent HaveStat checks for the same (peer, blob).
         if let Some(existing) = self.have_stats.get_mut(&(msg.from, key)) {
-            existing.ask = msg.ask;
-            existing.sha256 = msg.sha256;
-            existing.expires = merge_expiry(existing.expires, msg.expires);
+            if existing.epoch == self.epoch && msg.view < existing.view {
+                self.counters.dropped_messages += 1;
+                return;
+            }
+            if existing.epoch == self.epoch && existing.view == msg.view {
+                existing.ask = msg.ask;
+                existing.sha256 = msg.sha256;
+                existing.expires = merge_expiry(existing.expires, msg.expires);
+            } else {
+                existing.epoch = self.epoch;
+                existing.view = msg.view;
+                existing.ask = msg.ask;
+                existing.sha256 = msg.sha256;
+                existing.expires = msg.expires;
+            }
             return;
         }
         if self.serving_count >= self.config.serving {
@@ -1838,6 +2859,8 @@ impl BlobCopier {
             (msg.from, key),
             HaveStatEntry {
                 op_id,
+                epoch: self.epoch,
+                view: msg.view,
                 ask: msg.ask,
                 sha256: msg.sha256,
                 expires: msg.expires,
@@ -1845,15 +2868,21 @@ impl BlobCopier {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_held(
         &mut self,
         now: Nanos,
-        from: u16,
+        from: PeerId,
+        msg_view: u64,
         ask: u64,
         blob: BlobRef,
         expires: u64,
         out: &mut Vec<BlobOutput>,
     ) {
+        if !self.is_primary || self.member_role != MemberRole::Member {
+            self.counters.dropped_messages += 1;
+            return;
+        }
         let Some(&offer_id) = self.offer_by_ask.get(&ask) else {
             self.counters.dropped_messages += 1;
             return;
@@ -1864,6 +2893,9 @@ impl BlobCopier {
                 return;
             };
             if !offer.local_confirmed
+                || offer.epoch != self.epoch
+                || offer.view != self.view
+                || msg_view != offer.view
                 || offer.blob != blob
                 || offer.peer_asks.get(&from) != Some(&ask)
             {
@@ -1897,7 +2929,7 @@ impl BlobCopier {
 
     fn on_want(
         &mut self,
-        from: u16,
+        from: PeerId,
         ask: u64,
         blob: BlobRef,
         offset: u64,
@@ -1913,11 +2945,13 @@ impl BlobCopier {
         }
         self.serving_count += 1;
         let issued_whole_gen = self.current_whole_gen();
+        let epoch = self.epoch;
         if offset == blob.len {
             self.emit_store(
                 BlobOp::Stat { blob },
                 PendingOp::ServeEnd(ServeEndOp {
                     to: from,
+                    epoch,
                     ask,
                     blob,
                     issued_whole_gen,
@@ -1930,6 +2964,7 @@ impl BlobCopier {
                 BlobOp::ReadRaw { blob, offset, len },
                 PendingOp::ServeChunk(ServeChunkOp {
                     to: from,
+                    epoch,
                     ask,
                     blob,
                     offset,
@@ -2085,7 +3120,7 @@ impl BlobCopier {
     fn on_none(
         &mut self,
         now: Nanos,
-        from: u16,
+        from: PeerId,
         ask: u64,
         blob: BlobRef,
         out: &mut Vec<BlobOutput>,
@@ -2137,6 +3172,8 @@ impl BlobCopier {
         self.resolve_absent_if_quorum(key, out);
         if self.cleanup_task_if_idle(key, out) {
             self.maybe_finish_sync(out);
+            self.drive_question(now, out);
+            self.maybe_finish_question(out);
             self.schedule_transfers(now, out);
             return;
         }
@@ -2145,9 +3182,11 @@ impl BlobCopier {
         self.schedule_transfers(now, out);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_list(
         &mut self,
-        from: u16,
+        from: PeerId,
+        msg_view: u64,
         ask: u64,
         after: Option<BlobRef>,
         max: u32,
@@ -2158,13 +3197,19 @@ impl BlobCopier {
             self.counters.dropped_messages += 1;
             return;
         }
+        // Only a whole full member of the current epoch whose fenced view has
+        // reached the requester's view and whose pins cover all asked positions
+        // may answer `covers: true`. Learners and stale-view replicas answer
+        // `covers: false`.
         let covers = self.whole
+            && self.member_role == MemberRole::Member
+            && self.view >= msg_view
             && pins
                 .iter()
                 .all(|&(part, need)| self.pins.get(&part).copied().unwrap_or(0) >= need);
         if !covers {
             self.send(
-                from,
+                from.0,
                 ask,
                 BlobBody::Names {
                     covers: false,
@@ -2182,6 +3227,7 @@ impl BlobCopier {
         let page_max = (max as usize).min(self.config.names_page);
         self.serving_count += 1;
         let issued_whole_gen = self.current_whole_gen();
+        let epoch = self.epoch;
         self.emit_store(
             BlobOp::Names {
                 after,
@@ -2189,6 +3235,8 @@ impl BlobCopier {
             },
             PendingOp::ServeNames(ServeNamesOp {
                 to: from,
+                epoch,
+                min_view: msg_view,
                 ask,
                 after,
                 max: page_max,
@@ -2199,22 +3247,116 @@ impl BlobCopier {
     }
 
     fn on_names(&mut self, now: Nanos, reply: NamesReply, out: &mut Vec<BlobOutput>) {
-        let Some(sync) = &mut self.sync else {
-            self.counters.dropped_messages += 1;
+        // Match against not-whole `SyncState` first, else against an active
+        // wholeness `QuestionRound`.
+        let matches_sync = self
+            .sync
+            .as_ref()
+            .and_then(|s| s.peers.get(&reply.from))
+            .and_then(|sp| sp.in_flight.as_ref())
+            .is_some_and(|req| req.ask == reply.ask);
+        if matches_sync {
+            let Some(sync) = &mut self.sync else {
+                return;
+            };
+            let Some(sp) = sync.peers.get_mut(&reply.from) else {
+                return;
+            };
+            let Some(req) = &sp.in_flight else {
+                return;
+            };
+            if reply.covers {
+                if reply.entries.len() > req.max
+                    || !is_strictly_sorted_names(&reply.entries)
+                    || (reply.entries.is_empty() && !reply.end)
+                {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+                if let (Some(cursor), Some(first)) = (req.after, reply.entries.first())
+                    && key(&first.blob) <= key(&cursor)
+                {
+                    self.counters.dropped_messages += 1;
+                    return;
+                }
+            }
+            let reserved = req.max;
+            sp.in_flight = None;
+            sync.reserved = sync.reserved.saturating_sub(reserved);
+
+            if !reply.covers {
+                sp.after = None;
+                sp.done = false;
+                sp.next_send = Some(now.saturating_add(self.config.pause));
+                return;
+            }
+            if reply.end {
+                sp.done = true;
+                sp.next_send = None;
+            } else {
+                sp.after = reply.entries.last().map(|e| e.blob);
+                sp.next_send = Some(now);
+            }
+
+            for entry in reply.entries {
+                let bkey = BlobKey::from(entry.blob);
+                let started_seq = self.take_seq();
+                let rr = self.next_task_rr();
+                let task = self
+                    .tasks
+                    .entry(bkey)
+                    .or_insert_with(|| FetchTask::new(entry.blob, StatState::Unchecked, now, rr));
+                if !task.is_sync() {
+                    self.sync_count += 1;
+                }
+                task.sync_started_seq = Some(started_seq);
+                task.sync_min_expires = merge_opt_expiry(task.sync_min_expires, entry.expires);
+                task.recompute_offer_meta();
+                task.none_from.remove(&reply.from);
+                task.known_holders.insert(reply.from);
+                if let Some(pt) = task.peer_track.get_mut(&reply.from) {
+                    pt.cooldown_until = pt.cooldown_until.min(now);
+                }
+                task.ready_at = task.ready_at.min(now);
+                // Always verify against the local store via a fresh `Stat`
+                // rather than trusting a cached staged `PresentNeedsUpgrade`.
+                if !task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+                    if task.pending_stat.is_some() {
+                        task.needs_restat = true;
+                    } else if !task.needs_paced_stat {
+                        task.needs_paced_stat = true;
+                        self.needed_stat_count += 1;
+                    }
+                }
+            }
+
+            self.drive_sync(now, out);
+            self.maybe_finish_sync(out);
+            self.drive_question(now, out);
+            self.maybe_finish_question(out);
+            self.schedule_transfers(now, out);
             return;
-        };
-        let Some(sp) = sync.peers.get_mut(&reply.from) else {
-            self.counters.dropped_messages += 1;
-            return;
-        };
-        let Some(req) = &sp.in_flight else {
-            self.counters.dropped_messages += 1;
-            return;
-        };
-        if req.ask != reply.ask {
+        }
+
+        let matches_question = self
+            .question_round
+            .as_ref()
+            .and_then(|r| r.peers.get(&reply.from))
+            .and_then(|sp| sp.in_flight.as_ref())
+            .is_some_and(|req| req.ask == reply.ask);
+        if !matches_question {
             self.counters.dropped_messages += 1;
             return;
         }
+        let Some(round) = &mut self.question_round else {
+            return;
+        };
+        let Some(sp) = round.peers.get_mut(&reply.from) else {
+            return;
+        };
+        let Some(req) = &sp.in_flight else {
+            return;
+        };
         if reply.covers {
             if reply.entries.len() > req.max
                 || !is_strictly_sorted_names(&reply.entries)
@@ -2232,17 +3374,14 @@ impl BlobCopier {
         }
         let reserved = req.max;
         sp.in_flight = None;
-        sync.reserved = sync.reserved.saturating_sub(reserved);
+        round.reserved = round.reserved.saturating_sub(reserved);
 
         if !reply.covers {
-            // Peer is not whole or its pins have not yet reached our required
-            // positions; reset cursor in case the peer restarted.
             sp.after = None;
             sp.done = false;
             sp.next_send = Some(now.saturating_add(self.config.pause));
             return;
         }
-
         if reply.end {
             sp.done = true;
             sp.next_send = None;
@@ -2259,11 +3398,11 @@ impl BlobCopier {
                 .tasks
                 .entry(bkey)
                 .or_insert_with(|| FetchTask::new(entry.blob, StatState::Unchecked, now, rr));
-            if !task.is_sync() {
-                self.sync_count += 1;
+            if !task.is_question() {
+                self.question_count += 1;
             }
-            task.sync_started_seq = Some(started_seq);
-            task.sync_min_expires = merge_opt_expiry(task.sync_min_expires, entry.expires);
+            task.question_started_seq = Some(started_seq);
+            task.question_min_expires = merge_opt_expiry(task.question_min_expires, entry.expires);
             task.recompute_offer_meta();
             task.none_from.remove(&reply.from);
             task.known_holders.insert(reply.from);
@@ -2271,8 +3410,6 @@ impl BlobCopier {
                 pt.cooldown_until = pt.cooldown_until.min(now);
             }
             task.ready_at = task.ready_at.min(now);
-            // Always verify against the local store via a fresh `Stat` rather
-            // than trusting a cached staged `PresentNeedsUpgrade`.
             if !task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
                 if task.pending_stat.is_some() {
                     task.needs_restat = true;
@@ -2283,9 +3420,106 @@ impl BlobCopier {
             }
         }
 
+        // `drive_sync` issues bounded local `Stat`s for `needed_stat_count > 0`
+        // even when `self.whole == true`.
         self.drive_sync(now, out);
-        self.maybe_finish_sync(out);
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
         self.schedule_transfers(now, out);
+    }
+
+    fn on_whole_check(
+        &mut self,
+        now: Nanos,
+        from: PeerId,
+        msg_view: u64,
+        nonce: u64,
+        pin_lsn: u64,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if self.is_primary || nonce == 0 || msg_view != self.view {
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        let key = (msg_view, nonce);
+        if key < self.highest_question {
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        if key == self.highest_question {
+            let local_pin = self.pins.get(&self.partition).copied().unwrap_or(0);
+            if self.whole
+                && self.wanted_count == 0
+                && local_pin >= pin_lsn
+                && self.last_whole_answer
+                    == Some(WholeAnswer {
+                        epoch: self.epoch,
+                        view: msg_view,
+                        nonce,
+                        whole_gen: self.whole_gen,
+                    })
+            {
+                self.send_with_view(
+                    from.0,
+                    nonce,
+                    msg_view,
+                    BlobBody::WholeStatement { nonce },
+                    out,
+                );
+                return;
+            }
+            if self
+                .question_round
+                .as_ref()
+                .is_some_and(|r| r.epoch == self.epoch && r.view == msg_view && r.nonce == nonce)
+            {
+                return;
+            }
+        }
+        self.highest_question = key;
+        self.start_question_round(
+            QuestionOrigin::Peer(from),
+            self.epoch,
+            msg_view,
+            nonce,
+            pin_lsn,
+            out,
+        );
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
+    }
+
+    fn on_whole_statement(
+        &mut self,
+        from: PeerId,
+        msg_view: u64,
+        nonce: u64,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if !self.is_primary
+            || self.member_role != MemberRole::Member
+            || nonce == 0
+            || msg_view != self.view
+        {
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        let Some(q) = &mut self.active_question else {
+            self.counters.dropped_messages += 1;
+            return;
+        };
+        if q.epoch != self.epoch || q.view != msg_view || q.nonce != nonce {
+            self.counters.dropped_messages += 1;
+            return;
+        }
+        q.missing.remove(&from);
+        out.push(BlobOutput::WholeReported {
+            epoch: self.epoch,
+            view: msg_view,
+            node: from.0,
+            stint: from.1,
+            nonce,
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -2318,34 +3552,40 @@ impl BlobCopier {
             if self.tasks.contains_key(&key) {
                 self.complete_local_blob(key, Some(s.sha256), s.expires, stat_seq, out);
                 self.maybe_finish_sync(out);
+                self.drive_question(now, out);
+                self.maybe_finish_question(out);
             }
         }
+        let self_peer = self.self_peer();
+        let cur_epoch = self.epoch;
+        let cur_view = self.view;
+        let is_primary = self.is_primary && self.member_role == MemberRole::Member;
         let Some(offer) = self.offers.get_mut(&offer_id) else {
             return;
         };
+        if !is_primary || offer.epoch != cur_epoch || offer.view != cur_view {
+            let refusal = self.not_leader();
+            self.fail_offer(offer_id, refusal, out);
+            return;
+        }
         let Some(effective) = (match stat {
             Some(s) if s.sha256 == offer.sha256 && expiry_covers(s.expires, offer.expires) => {
                 Some(s.expires)
             }
             _ => None,
         }) else {
-            let blob = offer.blob;
-            self.remove_offer(offer_id);
-            self.counters.offers_timed_out += 1;
-            out.push(BlobOutput::TimedOut {
-                id: offer_id,
-                blob,
-                refusal: self.overloaded(),
-            });
+            let refusal = self.overloaded();
+            self.fail_offer(offer_id, refusal, out);
             return;
         };
         offer.local_confirmed = true;
         offer.effective_expires = effective;
-        offer.holders.insert(self.config.replica);
+        offer.holders.insert(self_peer);
         offer.next_send = now.saturating_add(self.config.retry);
         let blob = offer.blob;
         let sha256 = offer.sha256;
         let expires = offer.expires;
+        let offer_view = offer.view;
         if self.members.has_quorum(|r| offer.holders.contains(&r)) {
             self.remove_offer(offer_id);
             self.counters.offers_held += 1;
@@ -2356,11 +3596,12 @@ impl BlobCopier {
             });
             return;
         }
-        let sends: Vec<(u16, u64)> = offer.peer_asks.iter().map(|(&p, &a)| (p, a)).collect();
+        let sends: Vec<(PeerId, u64)> = offer.peer_asks.iter().map(|(&p, &a)| (p, a)).collect();
         for (peer, ask) in sends {
-            self.send(
-                peer,
+            self.send_with_view(
+                peer.0,
                 ask,
+                offer_view,
                 BlobBody::Have {
                     scope: self.config.scope,
                     blob,
@@ -2390,6 +3631,7 @@ impl BlobCopier {
             .is_some_and(|(expected, _)| expected == op_id);
         if !matches {
             self.drive_sync(now, out);
+            self.drive_question(now, out);
             return;
         }
         if let Some(task) = self.tasks.get_mut(&info.key) {
@@ -2404,6 +3646,7 @@ impl BlobCopier {
                 self.needed_stat_count += 1;
             }
             self.drive_sync(now, out);
+            self.drive_question(now, out);
             return;
         };
         match stat {
@@ -2426,7 +3669,7 @@ impl BlobCopier {
         }
         let need_restat = self.tasks.get_mut(&info.key).is_some_and(|task| {
             let stale_whole = self.whole
-                && (task.is_wanted() || !task.load_ids.is_empty())
+                && (task.is_wanted() || !task.load_ids.is_empty() || task.is_question())
                 && matches!(
                     task.stat_state,
                     StatState::Absent { whole_gen, .. } if whole_gen != Some(self.whole_gen)
@@ -2447,6 +3690,8 @@ impl BlobCopier {
         }
         self.drive_sync(now, out);
         self.maybe_finish_sync(out);
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
         self.schedule_transfers(now, out);
     }
 
@@ -2486,10 +3731,18 @@ impl BlobCopier {
                 return;
             }
             if expiry_covers(s.expires, entry.expires) {
-                if self.members.contains(info.from) && info.from != self.config.replica {
-                    self.send(
-                        info.from,
+                // Race A: emit `Held` only if epoch and view still match the
+                // `Have` and sender is still in `current`.
+                if self.epoch == entry.epoch
+                    && self.view == entry.view
+                    && self.member_role != MemberRole::Retired
+                    && self.members.contains_current(info.from.0, info.from.1)
+                    && info.from != self.self_peer()
+                {
+                    self.send_with_view(
+                        info.from.0,
                         entry.ask,
+                        entry.view,
                         BlobBody::Held {
                             blob,
                             expires: s.expires,
@@ -2498,10 +3751,19 @@ impl BlobCopier {
                     );
                 }
                 self.maybe_finish_sync(out);
+                self.drive_question(now, out);
+                self.maybe_finish_question(out);
                 return;
             }
         }
-        if !self.members.contains(info.from) || info.from == self.config.replica {
+        // Drop if epoch advanced, retired, view fenced past `entry.view`, or
+        // sender left `current`.
+        if self.epoch != entry.epoch
+            || self.member_role == MemberRole::Retired
+            || entry.view < self.view
+            || !self.members.contains_current(info.from.0, info.from.1)
+            || info.from == self.self_peer()
+        {
             return;
         }
         let reply_deadline = now.saturating_add(self.config.offer_timeout);
@@ -2534,7 +3796,10 @@ impl BlobCopier {
         }
         if task.stat_state == StatState::Unchecked {
             task.stat_state = initial_stat;
-            if task.needs_paced_stat && task.sync_started_seq.is_none_or(|s| info.stat_seq >= s) {
+            if task.needs_paced_stat
+                && task.sync_started_seq.is_none_or(|s| info.stat_seq >= s)
+                && task.question_started_seq.is_none_or(|s| info.stat_seq >= s)
+            {
                 task.needs_paced_stat = false;
                 self.needed_stat_count -= 1;
             }
@@ -2543,12 +3808,25 @@ impl BlobCopier {
         task.known_holders.insert(info.from);
         // Preserve any newer `OfferReply` installed while `HaveStat` was in flight.
         if let Some(existing) = task.offer_reply.get_mut(&info.from) {
-            existing.expires = merge_expiry(existing.expires, entry.expires);
-            existing.deadline = existing.deadline.max(reply_deadline);
+            if existing.epoch == entry.epoch && existing.view == entry.view {
+                existing.expires = merge_expiry(existing.expires, entry.expires);
+                existing.deadline = existing.deadline.max(reply_deadline);
+            } else if entry.view > existing.view {
+                *existing = OfferReply {
+                    epoch: entry.epoch,
+                    view: entry.view,
+                    ask: entry.ask,
+                    sha256: entry.sha256,
+                    expires: entry.expires,
+                    deadline: reply_deadline,
+                };
+            }
         } else {
             task.offer_reply.insert(
                 info.from,
                 OfferReply {
+                    epoch: entry.epoch,
+                    view: entry.view,
                     ask: entry.ask,
                     sha256: entry.sha256,
                     expires: entry.expires,
@@ -2576,14 +3854,22 @@ impl BlobCopier {
             self.counters.anomalies += 1;
             return;
         };
-        if !self.members.contains(info.to) || info.to == self.config.replica {
+        if self.epoch != info.epoch
+            || self.member_role == MemberRole::Retired
+            || info.to.0 == self.config.replica
+            || self.members.stint_mismatch(info.to.0, info.to.1)
+        {
             return;
         }
         match stat {
             Some(s) => {
-                self.record_offer_probe(now, info.to, BlobKey::from(info.blob));
+                // Only known members (in `current` or primary's `next`) may
+                // extend open upload offer deadlines.
+                if self.members.contains(info.to.0, info.to.1) {
+                    self.record_offer_probe(now, info.to, BlobKey::from(info.blob));
+                }
                 self.send(
-                    info.to,
+                    info.to.0,
                     info.ask,
                     BlobBody::Chunk {
                         blob: info.blob,
@@ -2596,8 +3882,10 @@ impl BlobCopier {
                     out,
                 );
             }
-            None if self.is_whole_since(info.issued_whole_gen) => {
-                self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
+            None if self.is_whole_since(info.issued_whole_gen)
+                && self.member_role == MemberRole::Member =>
+            {
+                self.send(info.to.0, info.ask, BlobBody::None { blob: info.blob }, out);
             }
             None => {}
         }
@@ -2627,21 +3915,27 @@ impl BlobCopier {
                     self.stop(out);
                     return;
                 }
-                if !self.members.contains(info.to) || info.to == self.config.replica {
+                if self.epoch != info.epoch
+                    || self.member_role == MemberRole::Retired
+                    || info.to.0 == self.config.replica
+                    || self.members.stint_mismatch(info.to.0, info.to.1)
+                {
                     return;
                 }
-                let step = (read.data.len() as u64).max(self.config.chunk as u64);
-                let next_offset = info.offset.saturating_add(step);
-                self.record_offer_progress(
-                    now,
-                    info.to,
-                    BlobKey::from(info.blob),
-                    info.offset,
-                    next_offset,
-                );
+                if self.members.contains(info.to.0, info.to.1) {
+                    let step = (read.data.len() as u64).max(self.config.chunk as u64);
+                    let next_offset = info.offset.saturating_add(step);
+                    self.record_offer_progress(
+                        now,
+                        info.to,
+                        BlobKey::from(info.blob),
+                        info.offset,
+                        next_offset,
+                    );
+                }
                 let crc = crc32c(&read.data);
                 self.send(
-                    info.to,
+                    info.to.0,
                     info.ask,
                     BlobBody::Chunk {
                         blob: info.blob,
@@ -2655,10 +3949,12 @@ impl BlobCopier {
                 );
             }
             None if self.is_whole_since(info.issued_whole_gen)
-                && self.members.contains(info.to)
-                && info.to != self.config.replica =>
+                && self.member_role == MemberRole::Member
+                && self.epoch == info.epoch
+                && info.to.0 != self.config.replica
+                && !self.members.stint_mismatch(info.to.0, info.to.1) =>
             {
-                self.send(info.to, info.ask, BlobBody::None { blob: info.blob }, out);
+                self.send(info.to.0, info.ask, BlobBody::None { blob: info.blob }, out);
             }
             None => {}
         }
@@ -2683,12 +3979,19 @@ impl BlobCopier {
             self.stop(out);
             return;
         }
-        if !self.members.contains(info.to) || info.to == self.config.replica {
+        if self.epoch != info.epoch
+            || self.member_role == MemberRole::Retired
+            || info.to.0 == self.config.replica
+            || self.members.stint_mismatch(info.to.0, info.to.1)
+        {
             return;
         }
-        if !self.is_whole_since(info.issued_whole_gen) {
+        if !self.is_whole_since(info.issued_whole_gen)
+            || self.member_role != MemberRole::Member
+            || self.view < info.min_view
+        {
             self.send(
-                info.to,
+                info.to.0,
                 info.ask,
                 BlobBody::Names {
                     covers: false,
@@ -2700,7 +4003,7 @@ impl BlobCopier {
             return;
         }
         self.send(
-            info.to,
+            info.to.0,
             info.ask,
             BlobBody::Names {
                 covers: true,
@@ -2841,6 +4144,8 @@ impl BlobCopier {
                 let seq = self.take_seq();
                 self.complete_local_blob(info.key, Some(info.sha256), expires, seq, out);
                 self.maybe_finish_sync(out);
+                self.drive_question(now, out);
+                self.maybe_finish_question(out);
             }
             self.schedule_transfers(now, out);
             return;
@@ -2868,10 +4173,10 @@ impl BlobCopier {
             }
             BlobDone::Mismatch => {
                 self.counters.bad_bodies += 1;
-                let self_id = self.config.replica;
+                let self_peer = self.self_peer();
                 if let Some(task) = self.tasks.get_mut(&info.key) {
                     for &peer in &contributors {
-                        if peer != self_id && self.members.contains(peer) {
+                        if peer != self_peer && self.members.contains_current(peer.0, peer.1) {
                             task.peer_track
                                 .entry(peer)
                                 .or_default()
@@ -2894,7 +4199,7 @@ impl BlobCopier {
                     });
                     if contributors.is_empty() {
                         for peer in dropped_peers {
-                            if peer != self_id && self.members.contains(peer) {
+                            if peer != self_peer && self.members.contains_current(peer.0, peer.1) {
                                 task.peer_track
                                     .entry(peer)
                                     .or_default()
@@ -2911,7 +4216,7 @@ impl BlobCopier {
                     task.recompute_offer_meta();
                     task.ready_at = earliest_peer_ready(
                         &self.members,
-                        self.config.replica,
+                        self_peer,
                         self.config.pause,
                         task,
                         &self.loads,
@@ -2931,6 +4236,8 @@ impl BlobCopier {
         }
         self.drive_sync(now, out);
         self.maybe_finish_sync(out);
+        self.drive_question(now, out);
+        self.maybe_finish_question(out);
         self.schedule_transfers(now, out);
     }
 
@@ -2938,7 +4245,7 @@ impl BlobCopier {
     // Completion, absence, and transfer scheduling
     // -----------------------------------------------------------------------
 
-    fn record_offer_probe(&mut self, now: Nanos, peer: u16, key: BlobKey) {
+    fn record_offer_probe(&mut self, now: Nanos, peer: PeerId, key: BlobKey) {
         let Some(ids) = self.offers_by_blob.get(&key) else {
             return;
         };
@@ -2962,7 +4269,7 @@ impl BlobCopier {
     fn record_offer_progress(
         &mut self,
         now: Nanos,
-        peer: u16,
+        peer: PeerId,
         key: BlobKey,
         offset: u64,
         next_offset: u64,
@@ -3036,7 +4343,7 @@ impl BlobCopier {
                     return false;
                 }
                 if expiry_covers(effective_expires, reply.expires) {
-                    held_replies.push((peer, reply.ask));
+                    held_replies.push((peer, reply.epoch, reply.view, reply.ask));
                     false
                 } else {
                     true
@@ -3054,6 +4361,16 @@ impl BlobCopier {
                 task.sync_started_seq = None;
                 task.sync_min_expires = None;
                 self.sync_count -= 1;
+            }
+            if let Some(qs) = task.question_started_seq
+                && (permanent || observed_seq >= qs)
+                && task
+                    .question_min_expires
+                    .is_none_or(|need| expiry_covers(effective_expires, need))
+            {
+                task.question_started_seq = None;
+                task.question_min_expires = None;
+                self.question_count -= 1;
             }
             task.recompute_offer_meta();
             if task.has_waiters() {
@@ -3073,11 +4390,18 @@ impl BlobCopier {
         if need_remove {
             self.remove_task(key, out);
         }
-        for (peer, ask) in held_replies {
-            if self.members.contains(peer) && peer != self.config.replica {
-                self.send(
-                    peer,
+        for (peer, reply_epoch, reply_view, ask) in held_replies {
+            // Race A: emit `Held` only if epoch and view still match the `Have`.
+            if self.epoch == reply_epoch
+                && self.view == reply_view
+                && self.member_role != MemberRole::Retired
+                && self.members.contains_current(peer.0, peer.1)
+                && peer != self.self_peer()
+            {
+                self.send_with_view(
+                    peer.0,
                     ask,
+                    reply_view,
                     BlobBody::Held {
                         blob,
                         expires: effective_expires,
@@ -3104,16 +4428,18 @@ impl BlobCopier {
     }
 
     fn resolve_absent_if_quorum(&mut self, key: BlobKey, out: &mut Vec<BlobOutput>) {
-        let self_id = self.config.replica;
-        let whole = self.whole;
+        let self_peer = self.self_peer();
+        let whole = self.whole && self.member_role == MemberRole::Member;
         let whole_gen = self.whole_gen;
         let members = &self.members;
         let blob = BlobRef::from(key);
         let mut emit_absent = false;
         let mut fail_loads = Vec::new();
 
+        // R2: absence requires `w(n)` whole members of `current` only (never
+        // `next` or learners).
         let is_absent_for =
-            |stat_state: StatState, none_from: &BTreeMap<u16, u64>, started_seq: u64| -> bool {
+            |stat_state: StatState, none_from: &BTreeMap<PeerId, u64>, started_seq: u64| -> bool {
                 let local_vote = whole
                     && matches!(
                         stat_state,
@@ -3122,8 +4448,8 @@ impl BlobCopier {
                             stat_seq,
                         } if g == whole_gen && stat_seq >= started_seq
                     );
-                members.has_quorum(|r| {
-                    if r == self_id {
+                members.has_whole_quorum(|r| {
+                    if r == self_peer {
                         local_vote
                     } else {
                         none_from
@@ -3162,6 +4488,13 @@ impl BlobCopier {
                 task.sync_started_seq = None;
                 task.sync_min_expires = None;
                 self.sync_count -= 1;
+            }
+            if let Some(qs) = task.question_started_seq
+                && is_absent_for(stat_state, &task.none_from, qs)
+            {
+                task.question_started_seq = None;
+                task.question_min_expires = None;
+                self.question_count -= 1;
             }
             task.recompute_offer_meta();
         }
@@ -3305,6 +4638,7 @@ impl BlobCopier {
     }
 
     fn schedule_transfers(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
+        let self_peer = self.self_peer();
         while self.active_count + self.closing_writes < self.config.incoming {
             let next_key = self
                 .tasks
@@ -3313,15 +4647,8 @@ impl BlobCopier {
                 .filter(|(_, t)| {
                     // A 0-byte `Have` needs no peer at all once we know sha256.
                     (t.blob.len == 0 && t.have_sha256.is_some())
-                        || choose_peer(
-                            &self.members,
-                            self.config.replica,
-                            t,
-                            &self.loads,
-                            None,
-                            now,
-                        )
-                        .is_some()
+                        || choose_peer(&self.members, self_peer, t, &self.loads, None, now)
+                            .is_some()
                 })
                 .min_by_key(|&(k, t)| (!t.is_foreground(), t.ready_at, *k))
                 .map(|(&k, _)| k);
@@ -3332,7 +4659,10 @@ impl BlobCopier {
             self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
             let mut tr = Transfer::new(attempt, now);
             if let Some(task) = self.tasks.get_mut(&key) {
-                let offer_only = !task.is_wanted() && task.load_ids.is_empty() && !task.is_sync();
+                let offer_only = !task.is_wanted()
+                    && task.load_ids.is_empty()
+                    && !task.is_sync()
+                    && !task.is_question();
                 if task.blob.len == 0
                     && let Some(sha) = task.have_sha256
                 {
@@ -3350,24 +4680,18 @@ impl BlobCopier {
     }
 
     fn has_waiting_ready_task(&self, now: Nanos) -> bool {
+        let self_peer = self.self_peer();
         self.tasks.values().any(|t| {
             t.transfer.is_none()
                 && t.can_transfer()
                 && t.ready_at <= now
                 && ((t.blob.len == 0 && t.have_sha256.is_some())
-                    || choose_peer(
-                        &self.members,
-                        self.config.replica,
-                        t,
-                        &self.loads,
-                        None,
-                        now,
-                    )
-                    .is_some())
+                    || choose_peer(&self.members, self_peer, t, &self.loads, None, now).is_some())
         })
     }
 
     fn fill_window(&mut self, now: Nanos, key: BlobKey, out: &mut Vec<BlobOutput>) {
+        let self_peer = self.self_peer();
         loop {
             let plan = {
                 let Some(task) = self.tasks.get(&key) else {
@@ -3388,7 +4712,7 @@ impl BlobCopier {
                     }
                     let Some(peer) = choose_peer(
                         &self.members,
-                        self.config.replica,
+                        self_peer,
                         task,
                         &self.loads,
                         tr.source_peer,
@@ -3405,7 +4729,7 @@ impl BlobCopier {
                     };
                     let Some(peer) = choose_peer(
                         &self.members,
-                        self.config.replica,
+                        self_peer,
                         task,
                         &self.loads,
                         tr.source_peer,
@@ -3435,7 +4759,7 @@ impl BlobCopier {
                 );
                 self.want_by_ask.insert(ask, (key, offset));
             }
-            self.send(peer, ask, BlobBody::Want { blob, offset }, out);
+            self.send(peer.0, ask, BlobBody::Want { blob, offset }, out);
         }
     }
 
@@ -3594,7 +4918,7 @@ impl BlobCopier {
             } else if tr.write_state == WriteState::Idle {
                 DemoteAction::Demote(earliest_peer_ready(
                     &self.members,
-                    self.config.replica,
+                    self.self_peer(),
                     self.config.pause,
                     task,
                     &self.loads,
@@ -3612,7 +4936,7 @@ impl BlobCopier {
                 if stalled {
                     DemoteAction::Demote(earliest_peer_ready(
                         &self.members,
-                        self.config.replica,
+                        self.self_peer(),
                         self.config.pause,
                         task,
                         &self.loads,
@@ -3633,10 +4957,10 @@ impl BlobCopier {
                     .map(|tr| (tr.contributors.clone(), tr.expected_sha256))
                     .unwrap_or_default();
                 self.detach_transfer(key, None, out);
-                let self_id = self.config.replica;
+                let self_peer = self.self_peer();
                 if let Some(task) = self.tasks.get_mut(&key) {
                     for &p in &contributors {
-                        if p != self_id && self.members.contains(p) {
+                        if p != self_peer && self.members.contains_current(p.0, p.1) {
                             task.peer_track
                                 .entry(p)
                                 .or_default()
@@ -3665,7 +4989,7 @@ impl BlobCopier {
                     task.rr_offset = task.rr_offset.wrapping_add(1);
                     task.ready_at = earliest_peer_ready(
                         &self.members,
-                        self.config.replica,
+                        self_peer,
                         self.config.pause,
                         task,
                         &self.loads,
@@ -3691,14 +5015,23 @@ impl BlobCopier {
         if self.offers.is_empty() {
             return;
         }
+        let is_primary = self.is_primary && self.member_role == MemberRole::Member;
+        let cur_epoch = self.epoch;
+        let cur_view = self.view;
         let ids: Vec<u64> = self.offers.keys().copied().collect();
         for id in ids {
-            let (expired, blob, sends) = {
+            let decision = {
                 let Some(offer) = self.offers.get_mut(&id) else {
                     continue;
                 };
-                if now >= offer.deadline {
-                    (true, offer.blob, Vec::new())
+                if !is_primary || offer.epoch != cur_epoch || offer.view != cur_view {
+                    OfferTick::FailNotLeader
+                } else if offer.local_confirmed
+                    && self.members.has_quorum(|r| offer.holders.contains(&r))
+                {
+                    OfferTick::Held(offer.blob, offer.effective_expires)
+                } else if now >= offer.deadline {
+                    OfferTick::Expired
                 } else if offer.local_confirmed && now >= offer.next_send {
                     offer.next_send = now.saturating_add(self.config.retry);
                     let mut to_send = Vec::new();
@@ -3711,36 +5044,45 @@ impl BlobCopier {
                             .get(&peer)
                             .is_some_and(|&t| now < t.saturating_add(self.config.retry));
                         if !recently_pulling {
-                            to_send.push((peer, ask, offer.sha256, offer.expires));
+                            to_send.push((peer.0, ask, offer.view, offer.sha256, offer.expires));
                         }
                     }
-                    (false, offer.blob, to_send)
+                    OfferTick::Send(offer.blob, to_send)
                 } else {
-                    (false, offer.blob, Vec::new())
+                    OfferTick::Idle
                 }
             };
-            if expired {
-                self.remove_offer(id);
-                self.counters.offers_timed_out += 1;
-                out.push(BlobOutput::TimedOut {
-                    id,
-                    blob,
-                    refusal: self.overloaded(),
-                });
-            } else {
-                for (peer, ask, sha256, expires) in sends {
-                    self.send(
-                        peer,
-                        ask,
-                        BlobBody::Have {
-                            scope: self.config.scope,
-                            blob,
-                            sha256,
-                            expires,
-                        },
-                        out,
-                    );
+            match decision {
+                OfferTick::FailNotLeader => {
+                    let refusal = self.not_leader();
+                    self.fail_offer(id, refusal, out);
                 }
+                OfferTick::Held(blob, expires) => {
+                    self.remove_offer(id);
+                    self.counters.offers_held += 1;
+                    out.push(BlobOutput::Held { id, blob, expires });
+                }
+                OfferTick::Expired => {
+                    let refusal = self.overloaded();
+                    self.fail_offer(id, refusal, out);
+                }
+                OfferTick::Send(blob, sends) => {
+                    for (peer, ask, offer_view, sha256, expires) in sends {
+                        self.send_with_view(
+                            peer,
+                            ask,
+                            offer_view,
+                            BlobBody::Have {
+                                scope: self.config.scope,
+                                blob,
+                                sha256,
+                                expires,
+                            },
+                            out,
+                        );
+                    }
+                }
+                OfferTick::Idle => {}
             }
         }
     }
@@ -3808,7 +5150,7 @@ impl BlobCopier {
             .collect();
 
         for key in active_keys {
-            let timed_out: Vec<(u64, u16, u64, Nanos)> = {
+            let timed_out: Vec<(u64, PeerId, u64, Nanos)> = {
                 let Some(tr) = self.tasks.get(&key).and_then(|t| t.transfer.as_ref()) else {
                     continue;
                 };
@@ -3819,6 +5161,7 @@ impl BlobCopier {
                     .collect()
             };
             let blob = BlobRef::from(key);
+            let self_peer = self.self_peer();
             for (offset, old_peer, old_ask, old_backoff) in timed_out {
                 let next_backoff = old_backoff.saturating_mul(2).min(self.config.pause);
                 let alt_peer = {
@@ -3835,14 +5178,7 @@ impl BlobCopier {
                     {
                         tr.source_peer = None;
                     }
-                    choose_peer(
-                        &self.members,
-                        self.config.replica,
-                        task,
-                        &self.loads,
-                        None,
-                        now,
-                    )
+                    choose_peer(&self.members, self_peer, task, &self.loads, None, now)
                 };
                 match alt_peer {
                     Some(new_peer) if new_peer != old_peer => {
@@ -3862,7 +5198,7 @@ impl BlobCopier {
                             req.retry_at = now.saturating_add(next_backoff);
                             self.want_by_ask.insert(new_ask, (key, offset));
                         }
-                        self.send(new_peer, new_ask, BlobBody::Want { blob, offset }, out);
+                        self.send(new_peer.0, new_ask, BlobBody::Want { blob, offset }, out);
                     }
                     _ => {
                         // No alternate ready peer right now: keep waiting on
@@ -3878,7 +5214,7 @@ impl BlobCopier {
                             req.backoff = next_backoff;
                             req.retry_at = now.saturating_add(next_backoff);
                         }
-                        self.send(old_peer, old_ask, BlobBody::Want { blob, offset }, out);
+                        self.send(old_peer.0, old_ask, BlobBody::Want { blob, offset }, out);
                     }
                 }
             }
@@ -3887,12 +5223,45 @@ impl BlobCopier {
         }
     }
 
+    fn tick_active_question(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
+        if !self.is_primary || self.member_role != MemberRole::Member {
+            return;
+        }
+        let self_peer = self.self_peer();
+        let (view, nonce, pin_lsn, peers) = {
+            let Some(q) = &mut self.active_question else {
+                return;
+            };
+            if q.epoch != self.epoch || q.view != self.view || now < q.next_send {
+                return;
+            }
+            q.next_send = now.saturating_add(self.config.retry);
+            let peers: Vec<u16> = q
+                .missing
+                .iter()
+                .filter(|&&p| p != self_peer)
+                .map(|&(n, _)| n)
+                .collect();
+            (q.view, q.nonce, q.pin_lsn, peers)
+        };
+        for to in peers {
+            self.send_with_view(
+                to,
+                nonce,
+                view,
+                BlobBody::WholeCheck { nonce, pin_lsn },
+                out,
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // Wholeness name-list sync
+    // Wholeness name-list sync (R3) and reconfiguration wholeness check
     // -----------------------------------------------------------------------
 
     fn drive_sync(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
-        // Issue bounded local `Stat` checks for discovered sync entries.
+        // Issue bounded local `Stat` checks for discovered sync and question
+        // entries.
         let stat_cap = self.config.serving;
         if self.needed_stat_count > 0 && self.sync_stat_count < stat_cap {
             let need = (stat_cap - self.sync_stat_count).min(self.needed_stat_count);
@@ -3913,13 +5282,13 @@ impl BlobCopier {
             }
         }
 
-        if self.whole {
+        if self.whole || self.member_role == MemberRole::Retired {
             return;
         }
+        let self_peer = self.self_peer();
         let quorum_listed = self.sync.as_ref().is_some_and(|sync| {
-            self.members.has_other_quorum(self.config.replica, |p| {
-                sync.peers.get(&p).is_some_and(|sp| sp.done)
-            })
+            self.members
+                .has_sync_quorum(self_peer, |p| sync.peers.get(&p).is_some_and(|sp| sp.done))
         });
         if quorum_listed {
             return;
@@ -3947,7 +5316,7 @@ impl BlobCopier {
                     } else {
                         req.backoff = req.backoff.saturating_mul(2).min(self.config.pause);
                         req.retry_at = now.saturating_add(req.backoff);
-                        retries.push((peer, req.ask, req.after, req.max as u32));
+                        retries.push((peer.0, req.ask, req.after, req.max as u32));
                     }
                 }
                 if let Some(max) = release_max {
@@ -3979,7 +5348,7 @@ impl BlobCopier {
                 if avail == 0 {
                     return;
                 }
-                let mut candidates: Vec<u16> = sync
+                let mut candidates: Vec<PeerId> = sync
                     .peers
                     .iter()
                     .filter(|(_, sp)| {
@@ -4029,7 +5398,7 @@ impl BlobCopier {
             left -= max;
             sent_any = true;
             self.send(
-                peer,
+                peer.0,
                 ask,
                 BlobBody::List {
                     after,
@@ -4045,13 +5414,17 @@ impl BlobCopier {
     }
 
     fn maybe_finish_sync(&mut self, out: &mut Vec<BlobOutput>) {
-        if self.whole || self.stopped || self.sync_count != 0 {
+        if self.whole
+            || self.stopped
+            || self.member_role == MemberRole::Retired
+            || self.sync_count != 0
+        {
             return;
         }
+        let self_peer = self.self_peer();
         let done = self.sync.as_ref().is_some_and(|sync| {
-            self.members.has_other_quorum(self.config.replica, |p| {
-                sync.peers.get(&p).is_some_and(|sp| sp.done)
-            })
+            self.members
+                .has_sync_quorum(self_peer, |p| sync.peers.get(&p).is_some_and(|sp| sp.done))
         });
         if !done {
             return;
@@ -4061,13 +5434,14 @@ impl BlobCopier {
         self.sync = None;
         out.push(BlobOutput::Whole);
 
-        // Re-stat every open `want` or `load` whose prior local absence was not
-        // observed in this whole epoch, without disrupting any active transfer.
+        // Re-stat every open `want`, `load`, or `question` whose prior local
+        // absence was not observed in this whole epoch, without disrupting any
+        // active transfer.
         let to_recheck: Vec<BlobKey> = self
             .tasks
             .iter()
             .filter(|(_, t)| {
-                (t.is_wanted() || !t.load_ids.is_empty())
+                (t.is_wanted() || !t.load_ids.is_empty() || t.is_question())
                     && matches!(
                         t.stat_state,
                         StatState::Absent { whole_gen, .. } if whole_gen != Some(self.whole_gen)
@@ -4094,9 +5468,295 @@ impl BlobCopier {
         }
     }
 
+    fn start_question_round(
+        &mut self,
+        origin: QuestionOrigin,
+        epoch: u32,
+        view: u64,
+        nonce: u64,
+        pin_lsn: u64,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        self.clear_question_round(out);
+        let self_peer = self.self_peer();
+        let self_whole_gen = (self.whole
+            && self.member_role == MemberRole::Member
+            && self.members.contains_current(self_peer.0, self_peer.1))
+        .then_some(self.whole_gen);
+        let mut peers = BTreeMap::new();
+        for p in self.members.current_peers(self_peer) {
+            peers.insert(p, SyncPeer::new());
+        }
+        self.question_round = Some(QuestionRound {
+            origin,
+            epoch,
+            view,
+            nonce,
+            pin_lsn,
+            self_whole_gen,
+            peers,
+            reserved: 0,
+            rr: 0,
+        });
+    }
+
+    fn clear_question_round(&mut self, out: &mut Vec<BlobOutput>) {
+        self.question_round = None;
+        if self.question_count == 0 {
+            return;
+        }
+        let keys: Vec<BlobKey> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.is_question())
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(task) = self.tasks.get_mut(&key)
+                && task.is_question()
+            {
+                task.question_started_seq = None;
+                task.question_min_expires = None;
+                self.question_count = self.question_count.saturating_sub(1);
+                task.recompute_offer_meta();
+            }
+            self.cleanup_task_if_idle(key, out);
+        }
+    }
+
+    fn question_need_others(&self, round: &QuestionRound) -> usize {
+        let w = BlobMembers::whole_quorum_of(self.members.current().len());
+        let self_counts = self.member_role == MemberRole::Member
+            && self
+                .members
+                .contains_current(self.config.replica, self.stint)
+            && self.is_whole_since(round.self_whole_gen);
+        if self_counts { w.saturating_sub(1) } else { w }
+    }
+
+    fn drive_question(&mut self, now: Nanos, out: &mut Vec<BlobOutput>) {
+        if !self.whole || self.stopped || self.member_role == MemberRole::Retired {
+            return;
+        }
+        let Some(round) = &self.question_round else {
+            return;
+        };
+        if round.epoch != self.epoch || round.view != self.view {
+            return;
+        }
+        let need = self.question_need_others(round);
+        let done = round
+            .peers
+            .iter()
+            .filter(|&(peer, sp)| sp.done && self.members.contains_current(peer.0, peer.1))
+            .count();
+        if done >= need {
+            return;
+        }
+
+        let round_view = round.view;
+        let round_pins = if round.pin_lsn > 0 {
+            vec![(self.partition, round.pin_lsn)]
+        } else {
+            Vec::new()
+        };
+
+        let mut retries = Vec::new();
+        if let Some(round) = &mut self.question_round {
+            let initial_avail = self
+                .config
+                .taking
+                .saturating_sub(self.question_count.saturating_add(round.reserved));
+            let other_waiting = round.peers.values().any(|sp| {
+                !sp.done && sp.in_flight.is_none() && sp.next_send.is_none_or(|t| now >= t)
+            });
+            for (&peer, sp) in &mut round.peers {
+                let mut release_max = None;
+                if let Some(req) = &mut sp.in_flight
+                    && now >= req.retry_at
+                {
+                    if initial_avail == 0 && other_waiting && req.backoff >= self.config.pause {
+                        release_max = Some(req.max);
+                    } else {
+                        req.backoff = req.backoff.saturating_mul(2).min(self.config.pause);
+                        req.retry_at = now.saturating_add(req.backoff);
+                        retries.push((peer.0, req.ask, req.after, req.max as u32));
+                    }
+                }
+                if let Some(max) = release_max {
+                    sp.in_flight = None;
+                    round.reserved = round.reserved.saturating_sub(max);
+                    sp.next_send = Some(now.saturating_add(self.config.pause));
+                }
+            }
+        }
+        for (peer, ask, after, max) in retries {
+            self.send_with_view(
+                peer,
+                ask,
+                round_view,
+                BlobBody::List {
+                    after,
+                    max,
+                    pins: round_pins.clone(),
+                },
+                out,
+            );
+        }
+
+        let (ready_peers, avail) = match &self.question_round {
+            Some(round) => {
+                let avail = self
+                    .config
+                    .taking
+                    .saturating_sub(self.question_count.saturating_add(round.reserved));
+                if avail == 0 {
+                    return;
+                }
+                let mut candidates: Vec<PeerId> = round
+                    .peers
+                    .iter()
+                    .filter(|(_, sp)| {
+                        !sp.done && sp.in_flight.is_none() && sp.next_send.is_none_or(|t| now >= t)
+                    })
+                    .map(|(&p, _)| p)
+                    .collect();
+                if candidates.is_empty() {
+                    return;
+                }
+                let rot = round.rr % candidates.len();
+                candidates.rotate_left(rot);
+                (candidates, avail)
+            }
+            None => return,
+        };
+
+        let mut left = avail;
+        let per_peer = (avail / ready_peers.len())
+            .max(1)
+            .min(self.config.names_page);
+        let mut sent_any = false;
+        for peer in ready_peers {
+            if left == 0 {
+                break;
+            }
+            let max = per_peer.min(left);
+            let ask = self.draw_ask();
+            let after = {
+                let Some(round) = &mut self.question_round else {
+                    break;
+                };
+                let Some(sp) = round.peers.get_mut(&peer) else {
+                    continue;
+                };
+                let after = sp.after;
+                sp.in_flight = Some(SyncInFlight {
+                    ask,
+                    after,
+                    max,
+                    backoff: self.config.retry,
+                    retry_at: now.saturating_add(self.config.retry),
+                });
+                round.reserved += max;
+                after
+            };
+            left -= max;
+            sent_any = true;
+            self.send_with_view(
+                peer.0,
+                ask,
+                round_view,
+                BlobBody::List {
+                    after,
+                    max: max as u32,
+                    pins: round_pins.clone(),
+                },
+                out,
+            );
+        }
+        if sent_any && let Some(round) = &mut self.question_round {
+            round.rr = round.rr.wrapping_add(1);
+        }
+    }
+
+    fn maybe_finish_question(&mut self, out: &mut Vec<BlobOutput>) {
+        if self.stopped
+            || !self.whole
+            || self.member_role == MemberRole::Retired
+            || self.question_count != 0
+            || self.wanted_count != 0
+        {
+            return;
+        }
+        let ready = {
+            let Some(round) = &self.question_round else {
+                return;
+            };
+            if round.epoch != self.epoch || round.view != self.view {
+                return;
+            }
+            let local_pin = self.pins.get(&self.partition).copied().unwrap_or(0);
+            if local_pin < round.pin_lsn {
+                return;
+            }
+            let need = self.question_need_others(round);
+            let done = round
+                .peers
+                .iter()
+                .filter(|&(peer, sp)| sp.done && self.members.contains_current(peer.0, peer.1))
+                .count();
+            done >= need
+        };
+        if !ready {
+            return;
+        }
+        let Some(round) = self.question_round.take() else {
+            return;
+        };
+        self.last_whole_answer = Some(WholeAnswer {
+            epoch: round.epoch,
+            view: round.view,
+            nonce: round.nonce,
+            whole_gen: self.whole_gen,
+        });
+        match round.origin {
+            QuestionOrigin::PrimarySelf => {
+                if self.is_primary && self.member_role == MemberRole::Member {
+                    if let Some(q) = &mut self.active_question
+                        && q.epoch == round.epoch
+                        && q.view == round.view
+                        && q.nonce == round.nonce
+                    {
+                        q.missing.remove(&self.self_peer());
+                    }
+                    out.push(BlobOutput::WholeReported {
+                        epoch: round.epoch,
+                        view: round.view,
+                        node: self.config.replica,
+                        stint: self.stint,
+                        nonce: round.nonce,
+                    });
+                }
+            }
+            QuestionOrigin::Peer((to_node, _)) => {
+                self.send_with_view(
+                    to_node,
+                    round.nonce,
+                    round.view,
+                    BlobBody::WholeStatement { nonce: round.nonce },
+                    out,
+                );
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    fn self_peer(&self) -> PeerId {
+        (self.config.replica, self.stint)
+    }
 
     fn current_whole_gen(&self) -> Option<u64> {
         self.whole.then_some(self.whole_gen)
@@ -4110,6 +5770,22 @@ impl BlobCopier {
         let s = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         s
+    }
+
+    fn fail_offer(&mut self, id: u64, refusal: Refusal, out: &mut Vec<BlobOutput>) {
+        let Some(blob) = self.offers.get(&id).map(|o| o.blob) else {
+            return;
+        };
+        self.remove_offer(id);
+        self.counters.offers_timed_out += 1;
+        out.push(BlobOutput::TimedOut { id, blob, refusal });
+    }
+
+    fn cancel_all_offers(&mut self, refusal: Refusal, out: &mut Vec<BlobOutput>) {
+        let ids: Vec<u64> = self.offers.keys().copied().collect();
+        for id in ids {
+            self.fail_offer(id, refusal.clone(), out);
+        }
     }
 
     fn remove_offer(&mut self, id: u64) {
@@ -4128,13 +5804,51 @@ impl BlobCopier {
         }
     }
 
+    fn maybe_emit_epoch_notice(&mut self, now: Nanos, to: u16, out: &mut Vec<BlobOutput>) {
+        let retry = self.config.retry;
+        if self
+            .epoch_notice_at
+            .get(&to)
+            .is_some_and(|&t| now < t.saturating_add(retry))
+        {
+            return;
+        }
+        let limit = (MAX_REPLICAS as usize) * 4;
+        if !self.epoch_notice_at.contains_key(&to) && self.epoch_notice_at.len() >= limit {
+            self.epoch_notice_at
+                .retain(|_, t| now < t.saturating_add(retry));
+            if self.epoch_notice_at.len() >= limit
+                && let Some((&oldest, _)) = self.epoch_notice_at.iter().min_by_key(|&(_, t)| *t)
+            {
+                self.epoch_notice_at.remove(&oldest);
+            }
+        }
+        self.epoch_notice_at.insert(to, now);
+        self.counters.epoch_notices_sent += 1;
+        out.push(BlobOutput::EpochNotice { to });
+    }
+
     fn send(&self, to: u16, ask: u64, body: BlobBody, out: &mut Vec<BlobOutput>) {
+        self.send_with_view(to, ask, self.view, body, out);
+    }
+
+    fn send_with_view(
+        &self,
+        to: u16,
+        ask: u64,
+        view: u64,
+        body: BlobBody,
+        out: &mut Vec<BlobOutput>,
+    ) {
         out.push(BlobOutput::Send {
             to,
             message: BlobMessage {
                 cluster_id: self.config.cluster_id,
                 partition: self.partition,
                 from: self.config.replica,
+                epoch: self.epoch,
+                stint: self.stint,
+                view,
                 ask,
                 body,
             },
@@ -4175,7 +5889,13 @@ impl BlobCopier {
                     .values()
                     .any(|sp| sp.in_flight.as_ref().is_some_and(|r| r.ask == candidate))
             });
-            if !in_sync {
+            let in_question = self.question_round.as_ref().is_some_and(|round| {
+                round
+                    .peers
+                    .values()
+                    .any(|sp| sp.in_flight.as_ref().is_some_and(|r| r.ask == candidate))
+            });
+            if !in_sync && !in_question {
                 return candidate;
             }
         }
@@ -4191,6 +5911,10 @@ impl BlobCopier {
         Refusal::overloaded(retry_ms(self.config.retry))
     }
 
+    fn not_leader(&self) -> Refusal {
+        Refusal::not_leader(None, "not the partition primary")
+    }
+
     fn stop(&mut self, out: &mut Vec<BlobOutput>) {
         if self.stopped {
             return;
@@ -4203,6 +5927,7 @@ impl BlobCopier {
         self.wanted_count = 0;
         self.taking_count = 0;
         self.sync_count = 0;
+        self.question_count = 0;
         self.needed_stat_count = 0;
         self.active_count = 0;
         self.closing_writes = 0;
@@ -4212,6 +5937,10 @@ impl BlobCopier {
         self.sync_stat_count = 0;
         self.have_stats.clear();
         self.sync = None;
+        self.active_question = None;
+        self.question_round = None;
+        self.last_whole_answer = None;
+        self.epoch_notice_at.clear();
         self.pending_ops.clear();
         out.push(BlobOutput::Stopped);
     }
@@ -4232,15 +5961,21 @@ struct PeerRank {
 
 fn choose_peer(
     members: &BlobMembers,
-    self_id: u16,
+    self_peer: PeerId,
     task: &FetchTask,
     loads: &BTreeMap<u64, LoadWaiter>,
-    preferred: Option<u16>,
+    preferred: Option<PeerId>,
     now: Nanos,
-) -> Option<u16> {
-    let mut best: Option<(PeerRank, u16)> = None;
-    let peer_count = members.all.len().saturating_sub(1).max(1);
-    for (idx, p) in members.peers(self_id).enumerate() {
+) -> Option<PeerId> {
+    let mut best: Option<(PeerRank, PeerId)> = None;
+    let peer_count = members
+        .current()
+        .len()
+        .saturating_sub(usize::from(
+            members.contains_current(self_peer.0, self_peer.1),
+        ))
+        .max(1);
+    for (idx, p) in members.current_peers(self_peer).enumerate() {
         if task.peer_exhausted(p, loads) {
             continue;
         }
@@ -4264,14 +5999,14 @@ fn choose_peer(
 
 fn earliest_peer_ready(
     members: &BlobMembers,
-    self_id: u16,
+    self_peer: PeerId,
     pause: Nanos,
     task: &FetchTask,
     loads: &BTreeMap<u64, LoadWaiter>,
     now: Nanos,
 ) -> Nanos {
     let mut earliest: Option<Nanos> = None;
-    for p in members.peers(self_id) {
+    for p in members.current_peers(self_peer) {
         if task.peer_exhausted(p, loads) {
             continue;
         }
@@ -4285,6 +6020,14 @@ fn earliest_peer_ready(
         });
     }
     earliest.unwrap_or_else(|| now.saturating_add(pause))
+}
+
+enum OfferTick {
+    FailNotLeader,
+    Held(BlobRef, u64),
+    Expired,
+    Send(BlobRef, Vec<(u16, u64, u64, [u8; 32], u64)>),
+    Idle,
 }
 
 enum WriteAction {

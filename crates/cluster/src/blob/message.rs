@@ -5,12 +5,11 @@
 //! tag (1 byte), cluster (8), partition (4), sender node (2), epoch (4),
 //! sender stint (8), and view (8). The sender stays at bytes 13..15, where a
 //! link checks it on every frame (D394). Each blob message carries the
-//! partition whose group it is about; epoch, stint and view are written as
-//! zero and refused when non-zero, until membership epochs and stints are
-//! carried on blob messages. Its tag is 64 or more (64 to 70), whereas log
-//! messages use tags below 64. After the 35-byte header comes the 8-byte
-//! number of the asking the message makes or answers, then the fields of its
-//! kind. Numbers are little-endian.
+//! partition, membership epoch, sender stint, and view of the group it speaks
+//! for. Its tag is 64 or more (64 to 72), whereas log messages use tags below
+//! 64. After the 35-byte header comes the 8-byte number of the asking the
+//! message makes or answers, then the fields of its kind. Numbers are
+//! little-endian.
 //!
 //! `decode` takes nothing on trust: a frame that is cut short, has bytes
 //! left over, counts more entries than it holds or than its kind may carry,
@@ -33,6 +32,12 @@ pub struct BlobMessage {
     pub partition: u32,
     /// The sender's node number.
     pub from: u16,
+    /// The membership epoch the sender speaks in.
+    pub epoch: u32,
+    /// The sender's membership stint.
+    pub stint: u64,
+    /// The group view the sender speaks in.
+    pub view: u64,
     /// The number of the asking this message makes or answers. A replica
     /// draws a new number for each thing it asks, and an answer repeats the
     /// number of what it answers, so that an answer to an earlier asking is
@@ -121,6 +126,22 @@ pub enum BlobBody {
         /// The names, each with its length and expiry.
         entries: Vec<BlobName>,
     },
+    /// Asks a proposed member to confirm that it holds every body present on
+    /// the current group before a membership change hands off.
+    WholeCheck {
+        /// Non-zero number bound to the open membership registration.
+        nonce: u64,
+        /// Committed log position whose blob references peers must have pinned
+        /// before answering whole.
+        pin_lsn: u64,
+    },
+    /// Answers `WholeCheck`: the sender has merged covering name lists from
+    /// whole members of the current group after receiving `nonce` and holds
+    /// every listed body durably locally.
+    WholeStatement {
+        /// Non-zero number echoed from the `WholeCheck` being answered.
+        nonce: u64,
+    },
 }
 
 /// One body in a page of names.
@@ -139,6 +160,8 @@ const CHUNK: u8 = 67;
 const NONE: u8 = 68;
 const LIST: u8 = 69;
 const NAMES: u8 = 70;
+const WHOLE_CHECK: u8 = 71;
+const WHOLE_STATEMENT: u8 = 72;
 
 /// The 35-byte group header: tag, cluster, partition, sender node, epoch,
 /// sender stint, view.
@@ -170,6 +193,9 @@ impl BlobMessage {
     /// The lowest tag of a blob message. A frame whose first byte is this
     /// or more is not a message of the log.
     pub const FIRST_TAG: u8 = HAVE;
+
+    /// The highest tag of a blob message defined by this release.
+    pub const LAST_TAG: u8 = WHOLE_STATEMENT;
 
     /// The length in bytes of the common group header at the start of every
     /// encoded blob message: tag (1), cluster (8), partition (4), sender node
@@ -216,14 +242,16 @@ impl BlobMessage {
             BlobBody::None { .. } => NONE,
             BlobBody::List { .. } => LIST,
             BlobBody::Names { .. } => NAMES,
+            BlobBody::WholeCheck { .. } => WHOLE_CHECK,
+            BlobBody::WholeStatement { .. } => WHOLE_STATEMENT,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
         put_u32(out, self.partition);
         out.extend_from_slice(&self.from.to_le_bytes());
-        put_u32(out, 0);
-        put_u64(out, 0);
-        put_u64(out, 0);
+        put_u32(out, self.epoch);
+        put_u64(out, self.stint);
+        put_u64(out, self.view);
         put_u64(out, self.ask);
         match &self.body {
             BlobBody::Have {
@@ -290,6 +318,13 @@ impl BlobMessage {
                     put_u64(out, entry.expires);
                 }
             }
+            BlobBody::WholeCheck { nonce, pin_lsn } => {
+                put_u64(out, *nonce);
+                put_u64(out, *pin_lsn);
+            }
+            BlobBody::WholeStatement { nonce } => {
+                put_u64(out, *nonce);
+            }
         }
     }
 
@@ -300,21 +335,15 @@ impl BlobMessage {
     pub fn decode(bytes: &Bytes) -> Result<BlobMessage, DecodeError> {
         let mut r = Reader { bytes, at: 0 };
         let tag = r.u8()?;
-        if !(HAVE..=NAMES).contains(&tag) {
+        if !(HAVE..=WHOLE_STATEMENT).contains(&tag) {
             return Err(DecodeError::Malformed("not a blob message"));
         }
         let cluster_id = r.u64()?;
         let partition = r.u32()?;
         let from = r.u16()?;
-        if r.u32()? != 0 {
-            return Err(DecodeError::Malformed("a blob message that names an epoch"));
-        }
-        if r.u64()? != 0 {
-            return Err(DecodeError::Malformed("a blob message that names a stint"));
-        }
-        if r.u64()? != 0 {
-            return Err(DecodeError::Malformed("a blob message that names a view"));
-        }
+        let epoch = r.u32()?;
+        let stint = r.u64()?;
+        let view = r.u64()?;
         let ask = r.u64()?;
         let body = match tag {
             HAVE => BlobBody::Have {
@@ -391,7 +420,7 @@ impl BlobMessage {
                 }
                 BlobBody::List { after, max, pins }
             }
-            _ => {
+            NAMES => {
                 let covers = r.flag()?;
                 let end = r.flag()?;
                 let n = r.u32()? as usize;
@@ -421,6 +450,25 @@ impl BlobMessage {
                     entries,
                 }
             }
+            WHOLE_CHECK => {
+                let nonce = r.u64()?;
+                if nonce == 0 {
+                    return Err(DecodeError::Malformed(
+                        "a wholeness check with a zero nonce",
+                    ));
+                }
+                let pin_lsn = r.u64()?;
+                BlobBody::WholeCheck { nonce, pin_lsn }
+            }
+            _ => {
+                let nonce = r.u64()?;
+                if nonce == 0 {
+                    return Err(DecodeError::Malformed(
+                        "a wholeness statement with a zero nonce",
+                    ));
+                }
+                BlobBody::WholeStatement { nonce }
+            }
         };
         if r.left() != 0 {
             return Err(DecodeError::Malformed("bytes after the message"));
@@ -429,6 +477,9 @@ impl BlobMessage {
             cluster_id,
             partition,
             from,
+            epoch,
+            stint,
+            view,
             ask,
             body,
         })
@@ -596,6 +647,11 @@ mod tests {
                     },
                 ],
             },
+            BlobBody::WholeCheck {
+                nonce: 42,
+                pin_lsn: 123,
+            },
+            BlobBody::WholeStatement { nonce: 42 },
         ]
     }
 
@@ -604,6 +660,9 @@ mod tests {
             cluster_id: 7,
             partition: 3,
             from: 0x0201,
+            epoch: 0x0403_0201,
+            stint: 0x0807_0605_0403_0201,
+            view: 0x1817_1615_1413_1211,
             ask: 0x1122_3344_5566_7788,
             body,
         }
@@ -629,7 +688,9 @@ mod tests {
             assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
         }
         tags.dedup();
-        assert_eq!(tags, vec![64, 65, 66, 67, 68, 69, 70]);
+        assert_eq!(tags, vec![64, 65, 66, 67, 68, 69, 70, 71, 72]);
+        assert_eq!(BlobMessage::FIRST_TAG, 64);
+        assert_eq!(BlobMessage::LAST_TAG, 72);
     }
 
     #[test]
@@ -660,10 +721,10 @@ mod tests {
             assert_eq!(out[9..13], 3u32.to_le_bytes());
             // Where a link reads the sender of any frame.
             assert_eq!(out[13..15], 0x0201u16.to_le_bytes());
-            // Epoch, sender stint, and view are written as zero.
-            assert_eq!(out[15..19], 0u32.to_le_bytes());
-            assert_eq!(out[19..27], 0u64.to_le_bytes());
-            assert_eq!(out[27..35], 0u64.to_le_bytes());
+            // Epoch, sender stint, and view occupy bytes 15..35.
+            assert_eq!(out[15..19], m.epoch.to_le_bytes());
+            assert_eq!(out[19..27], m.stint.to_le_bytes());
+            assert_eq!(out[27..35], m.view.to_le_bytes());
             assert_eq!(out[35..43], m.ask.to_le_bytes());
             assert!(BlobMessage::is_blob(&out));
         }
@@ -734,9 +795,9 @@ mod tests {
             Err(DecodeError::Malformed("not a blob message"))
         );
         // Whatever tag stands in front of a blob message's bytes, only the
-        // seven of the blob messages are read.
+        // defined blob message tags are read.
         let have = encoded(&message(every_body().remove(0)));
-        for tag in (0..64).chain(71..=255) {
+        for tag in (0..64).chain(73..=255) {
             let mut frame = have.clone();
             frame[0] = tag;
             assert_eq!(
@@ -748,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_message_carries_its_partition_and_refuses_nonzero_epoch_stint_or_view() {
+    fn a_blob_message_carries_its_partition_epoch_stint_and_view() {
         for body in every_body() {
             for partition in [0, 3, 0x1234_5678, u32::MAX] {
                 let mut m = message(body.clone());
@@ -757,26 +818,43 @@ mod tests {
                 assert_eq!(out[9..13], partition.to_le_bytes());
                 assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
             }
-            let good = encoded(&message(body));
-            let mut frame = good.clone();
-            frame[15..19].copy_from_slice(&1u32.to_le_bytes());
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names an epoch"))
-            );
-            let mut frame = good.clone();
-            frame[19..27].copy_from_slice(&1u64.to_le_bytes());
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names a stint"))
-            );
-            let mut frame = good.clone();
-            frame[27..35].copy_from_slice(&1u64.to_le_bytes());
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names a view"))
-            );
+            for epoch in [0, 1, 0x1234_5678, u32::MAX] {
+                let mut m = message(body.clone());
+                m.epoch = epoch;
+                let out = encoded(&m);
+                assert_eq!(out[15..19], epoch.to_le_bytes());
+                assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
+            }
+            for stint in [0, 1, 0x1122_3344_5566_7788, u64::MAX] {
+                let mut m = message(body.clone());
+                m.stint = stint;
+                let out = encoded(&m);
+                assert_eq!(out[19..27], stint.to_le_bytes());
+                assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
+            }
+            for view in [0, 1, 0x8877_6655_4433_2211, u64::MAX] {
+                let mut m = message(body.clone());
+                m.view = view;
+                let out = encoded(&m);
+                assert_eq!(out[27..35], view.to_le_bytes());
+                assert_eq!(BlobMessage::decode(&Bytes::from(out)).unwrap(), m);
+            }
         }
+        assert_eq!(
+            decode(&message(BlobBody::WholeCheck {
+                nonce: 0,
+                pin_lsn: 10,
+            })),
+            Err(DecodeError::Malformed(
+                "a wholeness check with a zero nonce"
+            ))
+        );
+        assert_eq!(
+            decode(&message(BlobBody::WholeStatement { nonce: 0 })),
+            Err(DecodeError::Malformed(
+                "a wholeness statement with a zero nonce"
+            ))
+        );
     }
 
     #[test]
@@ -999,7 +1077,7 @@ mod tests {
         let blob = BlobRef { hash, len };
         let mut sha256 = [0u8; 32];
         rng.fill(&mut sha256);
-        let body = match rng.below(7) {
+        let body = match rng.below(9) {
             0 => BlobBody::Have {
                 scope: rng.next_u64(),
                 blob,
@@ -1039,7 +1117,7 @@ mod tests {
                     .map(|p| (p * 3, rng.next_u64()))
                     .collect(),
             },
-            _ => BlobBody::Names {
+            6 => BlobBody::Names {
                 covers: rng.chance(1, 2),
                 end: rng.chance(1, 2),
                 entries: (0..rng.below(12))
@@ -1049,11 +1127,21 @@ mod tests {
                     })
                     .collect(),
             },
+            7 => BlobBody::WholeCheck {
+                nonce: rng.next_u64().max(1),
+                pin_lsn: rng.next_u64(),
+            },
+            _ => BlobBody::WholeStatement {
+                nonce: rng.next_u64().max(1),
+            },
         };
         BlobMessage {
             cluster_id: rng.next_u64(),
             partition: rng.next_u64() as u32,
             from: rng.below(15) as u16,
+            epoch: rng.next_u64() as u32,
+            stint: rng.next_u64(),
+            view: rng.next_u64(),
             ask: rng.next_u64(),
             body,
         }
@@ -1119,8 +1207,7 @@ mod tests {
             let mut frame = vec![0u8; rng.below(200) as usize];
             rng.fill(&mut frame);
             if rng.chance(1, 2) && frame.len() >= HEAD {
-                frame[0] = rng.range(64, 70) as u8;
-                frame[15..35].fill(0);
+                frame[0] = rng.range(64, 72) as u8;
             }
             if decode_and_check(frame) {
                 random_taken += 1;
