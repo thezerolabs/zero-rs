@@ -59,6 +59,7 @@ fn a_replica_refuses_to_start_on_a_store_that_cannot_repair_in_the_middle() {
             cluster_id: CLUSTER,
             ..SuperblockState::default()
         }),
+        area: None,
         batches: Vec::new(),
         repairs: false,
     };
@@ -426,10 +427,12 @@ fn recovery_does_not_accept_a_view_below_the_recorded_log_view() {
             commit_chain_hash: 0x1234,
             ..SuperblockState::default()
         }),
+        area: None,
         batches: vec![Found {
             first: 1,
             header: Some(h1),
             intact: true,
+            marked: false,
         }],
         repairs: true,
     };
@@ -510,6 +513,7 @@ fn in_view_zero_a_distrusting_replica_acknowledges_only_durable_matched_batches(
             recovering: true,
             ..SuperblockState::default()
         }),
+        area: None,
         batches: Vec::new(),
         repairs: true,
     };
@@ -720,6 +724,7 @@ fn a_cross_view_prepare_while_overwriting_a_headerless_past_entry_does_not_wedge
             recovering: true,
             ..SuperblockState::default()
         }),
+        area: None,
         // Misplaced header at 2 splits the log after 1 and normalizes 2 to
         // headerless in `past` directly ahead of 3.
         batches: vec![
@@ -727,16 +732,19 @@ fn a_cross_view_prepare_while_overwriting_a_headerless_past_entry_does_not_wedge
                 first: 1,
                 header: Some(h1),
                 intact: true,
+                marked: false,
             },
             Found {
                 first: 2,
                 header: Some(h3_v0),
                 intact: false,
+                marked: false,
             },
             Found {
                 first: 3,
                 header: Some(h3_v0),
                 intact: true,
+                marked: false,
             },
         ],
         repairs: true,
@@ -992,6 +1000,7 @@ fn a_headerless_past_entry_with_an_internal_stray_uses_remove_then_append_and_re
                 recovering: true,
                 ..SuperblockState::default()
             }),
+            area: None,
             batches: Vec::new(),
             repairs: true,
         };

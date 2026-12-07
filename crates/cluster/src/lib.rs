@@ -77,10 +77,13 @@ pub use blob::{
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use members::{
-    AddressUse, BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION_RESERVED, GROUP_RECORD_WIRE_MAX,
-    GroupRecord, MAX_ADDRESS_LEN, MAX_AREA_ADDRESSES, MAX_BODY_ADDRESSES, Member, MemberAddress,
-    MemberRole, Members, NO_NODE, check_replica_batch, decode_replica_batch_header,
-    encode_marked_batch, header_hash, quorum, recovery_quorum, valid_address,
+    AREA_FLAG_HEALING, AREA_FLAG_MARK, AddressUse, AreaMark, BATCH_FLAG_GROUP,
+    BATCH_FLAG_INCARNATION_RESERVED, ChangeKind, ENTRY_BODY_MAX, EntryBody, GROUP_AREA_ENCODED_MAX,
+    GROUP_AREA_HEADER_BYTES, GROUP_AREA_VERSION, GROUP_RECORD_WIRE_MAX, GroupArea, GroupRecord,
+    HealingMark, MAX_ADDRESS_LEN, MAX_AREA_ADDRESSES, MAX_BODY_ADDRESSES, Member, MemberAddress,
+    MemberRole, Members, NO_NODE, check_replica_batch, compute_first_view,
+    decode_replica_batch_header, encode_group_entry_batch, encode_marked_batch, header_hash,
+    parse_marked_batch_body, quorum, recovery_quorum, valid_address,
 };
 pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
 pub use replica::{BatchState, Counters, LAST_VIEW, Output, Replica, Role};

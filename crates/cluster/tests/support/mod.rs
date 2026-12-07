@@ -10,11 +10,12 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zero_rs_cluster::{
     BatchState, Body, Boot, Config, DiskDone, DiskOp, Found, Message, Output, Replica, Role,
-    Versions,
+    Versions, check_replica_batch, decode_replica_batch_header,
 };
 
 /// The version of the peer protocol the replicas here speak: the newest a
@@ -22,7 +23,6 @@ use zero_rs_cluster::{
 pub const VERSION: u16 = Versions::RELEASED.highest();
 use zr_core::{Lsn, Records, Refusal};
 use zr_wal::SuperblockState;
-use zr_wal::batch::{check_batch, decode_batch_header};
 
 /// The cluster every group belongs to.
 pub const CLUSTER: u64 = 7;
@@ -35,6 +35,8 @@ pub const MS: u64 = 1_000_000;
 pub struct Store {
     /// The superblock, if it can be trusted.
     pub superblock: Option<SuperblockState>,
+    /// The superblock's opaque group area, when written.
+    pub area: Option<Arc<[u8]>>,
     /// The batches, by first position.
     pub batches: BTreeMap<u64, Bytes>,
     /// Operations given and not yet carried out. A crash loses them.
@@ -98,16 +100,26 @@ impl Store {
         let mut batches: Vec<Found> = self
             .batches
             .iter()
-            .map(|(&first, bytes)| match check_batch(bytes) {
-                Ok(h) => Found {
+            .map(|(&first, bytes)| match check_replica_batch(bytes) {
+                Ok((h, marked)) => Found {
                     first,
                     header: Some(h),
                     intact: true,
+                    marked,
                 },
-                Err(_) => Found {
-                    first,
-                    header: decode_batch_header(bytes).ok(),
-                    intact: false,
+                Err(_) => match decode_replica_batch_header(bytes) {
+                    Ok((h, marked)) => Found {
+                        first,
+                        header: Some(h),
+                        intact: false,
+                        marked,
+                    },
+                    Err(_) => Found {
+                        first,
+                        header: None,
+                        intact: false,
+                        marked: false,
+                    },
                 },
             })
             .collect();
@@ -125,8 +137,10 @@ impl Store {
                 .last()
                 .is_none_or(|b| b.first != at || b.header.is_some())
         });
+        let superblock = self.superblock.filter(|_| shown);
         Boot {
-            superblock: self.superblock.filter(|_| shown),
+            superblock,
+            area: superblock.and_then(|_| self.area.clone()),
             batches,
             repairs: true,
         }
@@ -176,7 +190,7 @@ impl Store {
                 if !self.batches.contains_key(&first) {
                     return Some(DiskDone::Failed);
                 }
-                let h = decode_batch_header(&frame).expect("a batch");
+                let (h, _) = decode_replica_batch_header(&frame).expect("a batch");
                 assert_eq!(h.first.0, first);
                 let next = self.batches.range(first + 1..).next().map(|(&at, _)| at);
                 let fits = next.is_none_or(|at| at == h.last().0 + 1);
@@ -204,6 +218,11 @@ impl Store {
             DiskOp::Read { first } => DiskDone::Read(self.batches.get(&first).cloned()),
             DiskOp::Superblock(state) => {
                 self.superblock = Some(state);
+                DiskDone::Done
+            }
+            DiskOp::SuperblockWithArea(state, area) => {
+                self.superblock = Some(state);
+                self.area = Some(area);
                 DiskDone::Done
             }
             DiskOp::Release { upto } => {
@@ -487,7 +506,12 @@ impl Group {
                 Output::Committed { .. } => {}
                 Output::ReadReady { id, lsn } => self.nodes[i].reads.push((id, Ok(lsn))),
                 Output::ReadFailed { id, refusal } => self.nodes[i].reads.push((id, Err(refusal))),
-                Output::Role { view, role } => self.nodes[i].roles.push((view, role)),
+                Output::Role {
+                    epoch: _,
+                    view,
+                    role,
+                } => self.nodes[i].roles.push((view, role)),
+                Output::Members { .. } => {}
                 Output::Installed { lsn } => self.nodes[i].installed.push(lsn),
             }
         }

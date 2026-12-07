@@ -9,10 +9,13 @@
 //! position in the ordered list, never by node number.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::{Rng, batch_chain_hash, crc32c};
-use zr_core::Lsn;
+use zr_core::record::{GROUP_BODY_MAX, RecordView, put_group_record};
+use zr_core::{Lsn, Timestamp};
+use zr_wal::GROUP_AREA_MAX;
 use zr_wal::batch::{BATCH_HEADER, BatchError, BatchHeader, check_batch, decode_batch_header};
 
 use crate::config::MAX_REPLICAS;
@@ -40,6 +43,33 @@ pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
 
 /// Batch header flag bit 1: reserved for incarnation entries and refused here.
 pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = 1 << 1;
+
+/// Maximum size in bytes of an encoded [`EntryBody`]: 21 fixed bytes plus up
+/// to 15 members of up to 401 bytes each (3 addresses of up to 128 bytes).
+pub const ENTRY_BODY_MAX: usize = GROUP_BODY_MAX;
+
+/// Format version byte written at offset 0 of a superblock [`GroupArea`].
+pub const GROUP_AREA_VERSION: u8 = 1;
+
+/// Fixed header length in bytes of an encoded [`GroupArea`] (including the
+/// 1-byte member count).
+pub const GROUP_AREA_HEADER_BYTES: usize = 61;
+
+/// Maximum encoded size in bytes of a [`GroupArea`]: 61 fixed bytes plus up to
+/// 15 members of up to 531 bytes each (4 addresses of up to 128 bytes).
+pub const GROUP_AREA_ENCODED_MAX: usize =
+    GROUP_AREA_HEADER_BYTES + (MAX_REPLICAS as usize) * (2 + 8 + 1 + 4 * (2 + MAX_ADDRESS_LEN));
+
+/// [`GroupArea`] flag bit 0: the recovery healing mark `(view, position)` is set.
+pub const AREA_FLAG_MARK: u8 = 1 << 0;
+
+/// [`GroupArea`] flag bit 1: this replica started with no whole superblock copy
+/// and is healing until its anchoring superblock write records a mark.
+pub const AREA_FLAG_HEALING: u8 = 1 << 1;
+
+const _: () = assert!(ENTRY_BODY_MAX == 6_036);
+const _: () = assert!(GROUP_AREA_ENCODED_MAX == 8_026);
+const _: () = assert!(GROUP_AREA_ENCODED_MAX <= GROUP_AREA_MAX);
 
 /// Magic bytes of a standalone format-2 batch frame header.
 const BATCH_V2_MAGIC: [u8; 4] = *b"ZRB2";
@@ -489,6 +519,486 @@ pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchErr
         return Err(BatchError("batch body does not hold its records"));
     }
     Ok((h, true))
+}
+
+/// Kind tag carried in a membership-change [`EntryBody`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ChangeKind {
+    /// Add one new member at the end of the list (tag `1`).
+    Add = 1,
+    /// Remove one existing member, keeping the rest in order (tag `2`).
+    Remove = 2,
+    /// Replace one existing member in place with a new node number (tag `3`).
+    Replace = 3,
+    /// Change the advertised addresses of one existing member (tag `4`).
+    NewAddress = 4,
+}
+
+impl ChangeKind {
+    /// Canonical wire byte for this change kind.
+    #[inline]
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses a wire byte into a [`ChangeKind`].
+    #[inline]
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Add),
+            2 => Some(Self::Remove),
+            3 => Some(Self::Replace),
+            4 => Some(Self::NewAddress),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded payload of a membership-change group record inside a marked batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryBody {
+    /// Operator-facing change kind matching the one-step list transition.
+    pub kind: ChangeKind,
+    /// Epoch created by this entry (`writer_epoch + 1`, always `>= 1`).
+    pub epoch: u32,
+    /// First view number of `epoch` (strictly above the entry batch's view).
+    pub first_view: u64,
+    /// Ordered member list of `epoch` (1 to 3 addresses per member, peer use required).
+    pub members: Members,
+}
+
+impl EntryBody {
+    /// Appends the canonical little-endian encoding of this entry body to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.kind.byte());
+        out.push(0);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.first_view.to_le_bytes());
+        encode_members(&self.members, out);
+    }
+
+    /// Encodes this entry body into a fresh byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+
+    /// Decodes and validates an [`EntryBody`] from exact bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty() || bytes.len() > ENTRY_BODY_MAX {
+            return Err("entry body length is out of bounds");
+        }
+        let mut at = 0usize;
+        let kind_byte = read_u8(bytes, &mut at)?;
+        let Some(kind) = ChangeKind::from_byte(kind_byte) else {
+            return Err("unknown entry change kind");
+        };
+        if read_u8(bytes, &mut at)? != 0 || read_u16(bytes, &mut at)? != 0 {
+            return Err("reserved zero bytes in entry body are non-zero");
+        }
+        if read_u32(bytes, &mut at)? != 0 {
+            return Err("entry body carries unsupported settings");
+        }
+        let epoch = read_u32(bytes, &mut at)?;
+        if epoch == 0 {
+            return Err("entry body epoch cannot be 0");
+        }
+        let first_view = read_u64(bytes, &mut at)?;
+        if first_view > LAST_VIEW {
+            return Err("entry body first view exceeds the last view");
+        }
+        let members = decode_members_from(bytes, &mut at, MAX_BODY_ADDRESSES, true)?;
+        if at != bytes.len() {
+            return Err("bytes after the entry body");
+        }
+        Ok(Self {
+            kind,
+            epoch,
+            first_view,
+            members,
+        })
+    }
+
+    /// Checks that this entry transitions `current` by one valid step and names
+    /// a valid `first_view` strictly above `batch_view` mapping to a member
+    /// common to both lists (by node and stint).
+    pub fn check_one_step(&self, current: &Members, batch_view: u64) -> Result<(), &'static str> {
+        if self.first_view <= batch_view || self.first_view > LAST_VIEW {
+            return Err("entry first view is not strictly above the batch view");
+        }
+        let first_primary = self.members.primary_of(self.first_view);
+        let Some(new_pos) = self.members.position_of_node(first_primary) else {
+            return Err("entry first view primary is not in the new list");
+        };
+        let fp_stint = self.members.as_slice()[new_pos].stint;
+        if current.position_of(first_primary, fp_stint).is_none() {
+            return Err("entry first view primary is not common to both lists");
+        }
+        let old = current.as_slice();
+        let new = self.members.as_slice();
+        match self.kind {
+            ChangeKind::Add => {
+                if new.len() != old.len() + 1 {
+                    return Err("add entry must append exactly one member");
+                }
+                if old != &new[..old.len()] {
+                    return Err("add entry must preserve existing members in order");
+                }
+                let added = &new[old.len()];
+                if current.position_of_node(added.node).is_some() {
+                    return Err("added node number is already a present member");
+                }
+            }
+            ChangeKind::Remove => {
+                if old.len() < 2 || new.len() + 1 != old.len() {
+                    return Err(
+                        "remove entry must drop exactly one member from a list of at least two",
+                    );
+                }
+                let mut skipped = false;
+                let mut j = 0usize;
+                for m in old {
+                    if j < new.len() && m == &new[j] {
+                        j += 1;
+                    } else if !skipped {
+                        skipped = true;
+                    } else {
+                        return Err("remove entry alters more than one member");
+                    }
+                }
+                if !skipped || j != new.len() {
+                    return Err("remove entry does not drop one member in order");
+                }
+            }
+            ChangeKind::Replace => {
+                if old.len() < 2 || new.len() != old.len() {
+                    return Err("replace entry requires at least two members and equal length");
+                }
+                let mut diff = None;
+                for i in 0..old.len() {
+                    if old[i] != new[i] {
+                        if diff.is_some() {
+                            return Err("replace entry alters more than one slot");
+                        }
+                        diff = Some(i);
+                    }
+                }
+                let Some(idx) = diff else {
+                    return Err("replace entry changes no member");
+                };
+                if current.position_of_node(new[idx].node).is_some() {
+                    return Err("replacement node number is already a present member");
+                }
+            }
+            ChangeKind::NewAddress => {
+                if new.len() != old.len() {
+                    return Err("new-address entry must keep the same member count");
+                }
+                let mut changed = 0usize;
+                for i in 0..old.len() {
+                    if old[i].node != new[i].node || old[i].stint != new[i].stint {
+                        return Err("new-address entry cannot change node numbers or stints");
+                    }
+                    if old[i].addresses != new[i].addresses {
+                        changed += 1;
+                    }
+                }
+                if changed != 1 {
+                    return Err("new-address entry must update exactly one member's addresses");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the [`GroupRecord`] adopted once this entry commits at `(q, hash)`.
+    pub fn into_record(self, q: u64, hash: u64) -> GroupRecord {
+        GroupRecord {
+            epoch: self.epoch,
+            q,
+            hash,
+            first_view: self.first_view,
+            members: self.members,
+        }
+    }
+}
+
+/// Computes the lowest view strictly above `batch_view` (and at most
+/// [`LAST_VIEW`]) whose primary under `next` is `writer` (if still in `next`),
+/// or otherwise the first member of `next` also present in `current` by
+/// `(node, stint)`.
+pub fn compute_first_view(
+    current: &Members,
+    next: &Members,
+    writer: u16,
+    batch_view: u64,
+) -> Option<u64> {
+    let wanted_pos = if let Some(pos) = next.position_of_node(writer)
+        && current
+            .position_of(writer, next.as_slice()[pos].stint)
+            .is_some()
+    {
+        pos
+    } else {
+        next.iter()
+            .position(|m| current.position_of(m.node, m.stint).is_some())?
+    };
+    let start = batch_view.checked_add(1)?;
+    let n = next.len() as u64;
+    let rem = start % n;
+    let target = wanted_pos as u64;
+    let delta = (target + n - rem) % n;
+    let view = start.checked_add(delta)?;
+    (view <= LAST_VIEW).then_some(view)
+}
+
+/// Encodes a complete standalone marked group-entry batch wrapping `body` in a
+/// version-1 group record (flags `0x04`) stamped with `at`, returning its
+/// marked chain hash.
+pub fn encode_group_entry_batch(
+    out: &mut Vec<u8>,
+    first: u64,
+    view: u64,
+    parent: u64,
+    at: Timestamp,
+    body: &EntryBody,
+) -> Result<u64, &'static str> {
+    let encoded_body = body.to_bytes();
+    if encoded_body.len() > ENTRY_BODY_MAX {
+        return Err("entry body exceeds maximum length");
+    }
+    let mut rec = Vec::with_capacity(12 + encoded_body.len());
+    put_group_record(&mut rec, at, &encoded_body)
+        .map_err(|_| "entry body could not be encoded as a group record")?;
+    Ok(encode_marked_batch(out, first, view, parent, &rec))
+}
+
+/// Parses and checks a standalone marked group-entry batch frame, verifying its
+/// header mark, checksum, single version-1 group record (flags `0x04`), and
+/// canonical [`EntryBody`].
+pub fn parse_marked_batch_body(
+    frame: &[u8],
+) -> Result<(BatchHeader, Timestamp, EntryBody), &'static str> {
+    let (header, marked) = check_replica_batch(frame).map_err(|e| e.0)?;
+    if !marked || header.count != 1 {
+        return Err("batch is not a single-record marked group entry");
+    }
+    let body_slice = &frame[BATCH_HEADER..];
+    let rec_len =
+        u32::from_le_bytes([body_slice[0], body_slice[1], body_slice[2], body_slice[3]]) as usize;
+    let payload = body_slice
+        .get(4..4 + rec_len)
+        .ok_or("marked batch record payload is truncated")?;
+    let view = RecordView::parse(payload).map_err(|_| "marked batch record failed validation")?;
+    let Some(group_body) = view.body else {
+        return Err("marked batch does not hold a group record");
+    };
+    let entry = EntryBody::decode(group_body)?;
+    Ok((header, view.at, entry))
+}
+
+/// Healing mark `(view, position)` stored in a superblock group area once a
+/// replica that started with no whole copy regains its anchor.
+///
+/// An entry `E` of the replica's epoch passes when `E.batch_view >= self.view`
+/// or `E.position > self.position`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HealingMark {
+    /// Lowest batch view `W` that passes (`W0` from normal primary of `W0`,
+    /// `W0 + 1` otherwise).
+    pub view: u64,
+    /// Log head `h` reported by the answer the recovery round rested on.
+    pub position: u64,
+}
+
+impl HealingMark {
+    /// Builds a mark from a completed recovery round whose highest view was
+    /// `view_found` and whose chosen answer reported head `head`.
+    #[inline]
+    pub const fn from_round(view_found: u64, head: u64, from_normal_primary: bool) -> Self {
+        let view = if from_normal_primary {
+            view_found
+        } else {
+            view_found.saturating_add(1)
+        };
+        Self {
+            view,
+            position: head,
+        }
+    }
+
+    /// Whether an entry batch prepared in `batch_view` at log position
+    /// `position` passes this mark (allowing R4 adoption instead of R10).
+    #[inline]
+    pub const fn passes(self, batch_view: u64, position: u64) -> bool {
+        batch_view >= self.view || position > self.position
+    }
+}
+
+/// Recovery-mark state persisted in the superblock [`GroupArea`] flags byte.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AreaMark {
+    /// Neither mark nor healing flag is set (`flags = 0`).
+    #[default]
+    None,
+    /// Anchored after a no-whole-copy start; carries `(view, position)` (`flags = 1`).
+    Mark(HealingMark),
+    /// Started with no whole copy and not yet anchored (`flags = 2`).
+    Healing,
+}
+
+impl AreaMark {
+    /// Encoded flags byte (`0`, `1`, or `2`; bits 0 and 1 are never both set).
+    #[inline]
+    pub const fn flags(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Mark(_) => AREA_FLAG_MARK,
+            Self::Healing => AREA_FLAG_HEALING,
+        }
+    }
+
+    /// Whether the healing flag (`bit 1`) is active.
+    #[inline]
+    pub const fn is_healing(self) -> bool {
+        matches!(self, Self::Healing)
+    }
+
+    /// Returns the stored [`HealingMark`], if set.
+    #[inline]
+    pub const fn mark(self) -> Option<HealingMark> {
+        match self {
+            Self::Mark(m) => Some(m),
+            Self::None | Self::Healing => None,
+        }
+    }
+}
+
+/// Opaque group-area payload stored in superblock format 4 (up to
+/// [`GROUP_AREA_ENCODED_MAX`] = 8,026 bytes, under [`zr_wal::GROUP_AREA_MAX`] = 8,192).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupArea {
+    /// This node's membership role with respect to `record`.
+    pub role: MemberRole,
+    /// Recovery mark or healing flag carried across restarts.
+    pub mark: AreaMark,
+    /// This node's assigned node number.
+    pub node: u16,
+    /// This node's membership stint in this partition.
+    pub stint: u64,
+    /// Active epoch record.
+    pub record: GroupRecord,
+}
+
+impl GroupArea {
+    /// Validates all invariants of this superblock group area.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.node == NO_NODE {
+            return Err("group area names the reserved node number");
+        }
+        self.record.check(MAX_AREA_ADDRESSES)?;
+        let listed = self
+            .record
+            .members
+            .position_of(self.node, self.stint)
+            .is_some();
+        match self.role {
+            MemberRole::Member if !listed => {
+                Err("member group area does not list this node and stint")
+            }
+            MemberRole::Learner | MemberRole::Retired if listed => {
+                Err("learner or retired group area lists this node and stint")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Appends the canonical little-endian encoding of this group area to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let (mark_view, mark_pos) = match self.mark {
+            AreaMark::Mark(m) => (m.view, m.position),
+            AreaMark::None | AreaMark::Healing => (0, 0),
+        };
+        out.push(GROUP_AREA_VERSION);
+        out.push(self.role.byte());
+        out.push(self.mark.flags());
+        out.push(0);
+        out.extend_from_slice(&self.node.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.stint.to_le_bytes());
+        out.extend_from_slice(&mark_view.to_le_bytes());
+        out.extend_from_slice(&mark_pos.to_le_bytes());
+        self.record.encode(out);
+    }
+
+    /// Encodes this group area into a shared immutable buffer for [`crate::DiskOp`].
+    pub fn to_arc(&self) -> Arc<[u8]> {
+        let mut out = Vec::with_capacity(GROUP_AREA_HEADER_BYTES + self.record.members.len() * 16);
+        self.encode(&mut out);
+        Arc::from(out)
+    }
+
+    /// Decodes and validates a canonical superblock group area.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > GROUP_AREA_ENCODED_MAX {
+            return Err("group area exceeds the encoded maximum length");
+        }
+        let mut at = 0usize;
+        if read_u8(bytes, &mut at)? != GROUP_AREA_VERSION {
+            return Err("unknown group area version");
+        }
+        let role_byte = read_u8(bytes, &mut at)?;
+        let Some(role) = MemberRole::from_byte(role_byte) else {
+            return Err("unknown group area role");
+        };
+        let flags = read_u8(bytes, &mut at)?;
+        if read_u8(bytes, &mut at)? != 0 {
+            return Err("reserved zero byte in group area is non-zero");
+        }
+        let node = read_u16(bytes, &mut at)?;
+        if read_u16(bytes, &mut at)? != 0 {
+            return Err("reserved zero word in group area is non-zero");
+        }
+        let stint = read_u64(bytes, &mut at)?;
+        let mark_view = read_u64(bytes, &mut at)?;
+        let mark_pos = read_u64(bytes, &mut at)?;
+        let mark = match flags {
+            0 => {
+                if mark_view != 0 || mark_pos != 0 {
+                    return Err("unmarked group area carries non-zero mark fields");
+                }
+                AreaMark::None
+            }
+            AREA_FLAG_MARK => AreaMark::Mark(HealingMark {
+                view: mark_view,
+                position: mark_pos,
+            }),
+            AREA_FLAG_HEALING => {
+                if mark_view != 0 || mark_pos != 0 {
+                    return Err("healing group area carries non-zero mark fields");
+                }
+                AreaMark::Healing
+            }
+            _ => return Err("group area has invalid or combined flag bits"),
+        };
+        let record = decode_record_from(bytes, &mut at, MAX_AREA_ADDRESSES)?;
+        if at != bytes.len() {
+            return Err("bytes after the group area");
+        }
+        let area = Self {
+            role,
+            mark,
+            node,
+            stint,
+            record,
+        };
+        area.check()?;
+        Ok(area)
+    }
 }
 
 /// A simple majority of `n` members: `n / 2 + 1`.
@@ -954,5 +1464,208 @@ mod tests {
         assert_eq!(m.next_peer(30, 10), Some(20));
         assert_eq!(m.next_peer(20, 10), Some(40));
         assert_eq!(m.next_peer(99, 40), Some(10));
+    }
+
+    fn peer_member(node: u16, stint: u64, addr: &str) -> Member {
+        Member {
+            node,
+            stint,
+            addresses: vec![MemberAddress {
+                use_kind: AddressUse::Peer,
+                address: addr.to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn group_area_layout_round_trip_and_refusals() {
+        let members = Members::from_vec(vec![
+            peer_member(10, 0, "127.0.0.1:7010"),
+            peer_member(20, 7, "127.0.0.1:7020"),
+        ])
+        .unwrap();
+        let rec = GroupRecord {
+            epoch: 4,
+            q: 55,
+            hash: 0x0102_0304_0506_0708,
+            first_view: 9,
+            members,
+        };
+        for (role, node, stint, mark) in [
+            (MemberRole::Member, 20, 7, AreaMark::None),
+            (
+                MemberRole::Member,
+                10,
+                0,
+                AreaMark::Mark(HealingMark {
+                    view: 11,
+                    position: 50,
+                }),
+            ),
+            (MemberRole::Member, 10, 0, AreaMark::Healing),
+            (MemberRole::Learner, 30, 99, AreaMark::None),
+            (MemberRole::Retired, 10, 5, AreaMark::None),
+        ] {
+            let area = GroupArea {
+                role,
+                mark,
+                node,
+                stint,
+                record: rec.clone(),
+            };
+            let bytes = area.to_arc();
+            assert_eq!(bytes[0], GROUP_AREA_VERSION);
+            assert_eq!(bytes[1], role.byte());
+            assert_eq!(bytes[2], mark.flags());
+            assert_eq!(bytes[3], 0);
+            assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), node);
+            assert_eq!(&bytes[6..8], &[0, 0]);
+            assert_eq!(GroupArea::decode(&bytes), Ok(area));
+            for cut in 0..bytes.len() {
+                assert!(GroupArea::decode(&bytes[..cut]).is_err());
+            }
+            let mut extra = bytes.to_vec();
+            extra.push(0);
+            assert!(GroupArea::decode(&extra).is_err());
+        }
+
+        // Both mark and healing bits set simultaneously (flags = 3) must fail.
+        let base = GroupArea {
+            role: MemberRole::Member,
+            mark: AreaMark::None,
+            node: 10,
+            stint: 0,
+            record: rec.clone(),
+        }
+        .to_arc();
+        let mut both = base.to_vec();
+        both[2] = AREA_FLAG_MARK | AREA_FLAG_HEALING;
+        assert!(GroupArea::decode(&both).is_err());
+
+        // Unmarked area with non-zero mark fields must fail.
+        let mut bad_mark = base.to_vec();
+        bad_mark[16] = 1;
+        assert!(GroupArea::decode(&bad_mark).is_err());
+
+        // Healing area with non-zero mark fields must fail.
+        let mut bad_heal = base.to_vec();
+        bad_heal[2] = AREA_FLAG_HEALING;
+        bad_heal[24] = 1;
+        assert!(GroupArea::decode(&bad_heal).is_err());
+
+        // Member role whose (node, stint) is absent must fail.
+        assert!(
+            GroupArea {
+                role: MemberRole::Member,
+                mark: AreaMark::None,
+                node: 10,
+                stint: 1,
+                record: rec.clone(),
+            }
+            .check()
+            .is_err()
+        );
+        // Learner role whose (node, stint) is listed must fail.
+        assert!(
+            GroupArea {
+                role: MemberRole::Learner,
+                mark: AreaMark::None,
+                node: 20,
+                stint: 7,
+                record: rec,
+            }
+            .check()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn entry_body_marked_batch_first_view_and_healing_mark_rules() {
+        let old = Members::from_vec(vec![
+            peer_member(10, 0, "127.0.0.1:7010"),
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+        ])
+        .unwrap();
+        let added = Members::from_vec(vec![
+            peer_member(10, 0, "127.0.0.1:7010"),
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+            peer_member(40, 1, "127.0.0.1:7040"),
+        ])
+        .unwrap();
+        let fv = compute_first_view(&old, &added, 20, 5).unwrap();
+        assert!(fv > 5);
+        assert_eq!(added.primary_of(fv), 20);
+        let body = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 1,
+            first_view: fv,
+            members: added.clone(),
+        };
+        body.check_one_step(&old, 5).unwrap();
+        assert!(body.check_one_step(&old, fv).is_err());
+
+        let mut frame = Vec::new();
+        let hash =
+            encode_group_entry_batch(&mut frame, 12, 5, 0x99, Timestamp(777), &body).unwrap();
+        let (hdr, marked) = check_replica_batch(&frame).unwrap();
+        assert!(marked);
+        assert_eq!(header_hash(&hdr, true), hash);
+        assert_ne!(hdr.hash(), hash);
+        let (ph, at, parsed) = parse_marked_batch_body(&frame).unwrap();
+        assert_eq!(ph, hdr);
+        assert_eq!(at, Timestamp(777));
+        assert_eq!(parsed, body);
+
+        // Writer removed: first_view maps to first common member in new list.
+        let removed = Members::from_vec(vec![
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+        ])
+        .unwrap();
+        let fv_rem = compute_first_view(&old, &removed, 10, 4).unwrap();
+        assert_eq!(removed.primary_of(fv_rem), 20);
+        assert_eq!(fv_rem, 6);
+
+        // Replace N by N is refused.
+        let same_node = Members::from_vec(vec![
+            peer_member(10, 99, "127.0.0.1:7010"),
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+        ])
+        .unwrap();
+        let bad_replace = EntryBody {
+            kind: ChangeKind::Replace,
+            epoch: 1,
+            first_view: 7,
+            members: same_node,
+        };
+        assert!(bad_replace.check_one_step(&old, 5).is_err());
+
+        // HealingMark edge checks.
+        let m_primary = HealingMark::from_round(10, 50, true);
+        assert_eq!(
+            m_primary,
+            HealingMark {
+                view: 10,
+                position: 50
+            }
+        );
+        assert!(m_primary.passes(10, 50));
+        assert!(!m_primary.passes(9, 50));
+        assert!(m_primary.passes(1, 51));
+
+        let m_other = HealingMark::from_round(10, 50, false);
+        assert_eq!(
+            m_other,
+            HealingMark {
+                view: 11,
+                position: 50
+            }
+        );
+        assert!(!m_other.passes(10, 50));
+        assert!(m_other.passes(11, 50));
+        assert!(m_other.passes(1, 51));
     }
 }

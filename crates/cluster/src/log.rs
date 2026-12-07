@@ -5,6 +5,8 @@ use std::collections::{BTreeSet, VecDeque};
 use zr_core::Nanos;
 use zr_wal::batch::BatchHeader;
 
+use crate::members::header_hash;
+
 /// One batch of the log.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -19,6 +21,8 @@ pub(crate) struct Entry {
     pub hash: Option<u64>,
     /// Its header, when known.
     pub header: Option<BatchHeader>,
+    /// Whether this batch carries flag bit 0 (membership-change group entry).
+    pub marked: bool,
     /// Whether the batch on disk is whole. A batch that is not is faulty:
     /// never taken for absent (D315, D316).
     pub intact: bool,
@@ -75,6 +79,8 @@ pub(crate) struct Log {
     /// the store holds no batch starting there until the batch before it
     /// is written, or released through it.
     joined: BTreeSet<u64>,
+    /// The first positions of batches carrying the group-entry mark (flag bit 0).
+    marked: BTreeSet<u64>,
     /// Since when the log has held at most a quarter of its room, at every
     /// look [`Log::trim`] took: `None` while it holds more.
     low_since: Option<Nanos>,
@@ -109,6 +115,7 @@ impl Log {
             faulty: BTreeSet::new(),
             unknown: BTreeSet::new(),
             joined: BTreeSet::new(),
+            marked: BTreeSet::new(),
             low_since: None,
             base_total: 0,
             headerless: 0,
@@ -184,6 +191,23 @@ impl Log {
     /// the store holds a batch starting there.
     pub fn is_joined(&self, first: u64) -> bool {
         self.joined.contains(&first)
+    }
+
+    /// The lowest position strictly above `pos` holding a marked group-entry
+    /// batch, if any.
+    #[inline]
+    pub fn first_marked_after(&self, pos: u64) -> Option<u64> {
+        if self.marked.is_empty() {
+            return None;
+        }
+        let next = pos.checked_add(1)?;
+        self.marked.range(next..).next().copied()
+    }
+
+    /// Whether the log holds any marked group-entry batch strictly above `pos`.
+    #[inline]
+    pub fn has_marked_after(&self, pos: u64) -> bool {
+        self.first_marked_after(pos).is_some()
     }
 
     #[cfg(test)]
@@ -310,6 +334,9 @@ impl Log {
         if e.hash.is_none() {
             self.unknown.insert(e.first);
         }
+        if e.marked {
+            self.marked.insert(e.first);
+        }
         self.entries.push_back(e);
     }
 
@@ -321,6 +348,17 @@ impl Log {
             e.header = header;
         }
         self.unknown.remove(&e.first);
+    }
+
+    /// Records whether batch `i` carries the group-entry mark.
+    pub fn set_marked(&mut self, i: usize, marked: bool) {
+        let e = &mut self.entries[i];
+        e.marked = marked;
+        if marked {
+            self.marked.insert(e.first);
+        } else {
+            self.marked.remove(&e.first);
+        }
     }
 
     /// Marks batch `i` faulty. Returns whether it was intact.
@@ -350,7 +388,14 @@ impl Log {
     /// with the chain hash the whole had. Both stay faulty. The first part
     /// counts its header's length, at most what the whole counted, and the
     /// rest what remains.
+    #[cfg(test)]
     pub fn split(&mut self, i: usize, header: BatchHeader) {
+        self.split_marked(i, header, false);
+    }
+
+    /// Splits batch `i` like [`Log::split`], recording whether the first part
+    /// carries the group-entry mark and computing its hash accordingly.
+    pub fn split_marked(&mut self, i: usize, header: BatchHeader, marked: bool) {
         let before = self.total_before(i);
         let e = &mut self.entries[i];
         let at = header.last().0;
@@ -361,14 +406,21 @@ impl Log {
             last: e.last,
             hash: e.hash,
             header: None,
+            marked: false,
             intact: false,
             written: e.written,
             total: e.total,
         };
         e.total = (before + header.len() as u64).min(e.total);
         e.last = at;
-        e.hash = Some(header.hash());
+        e.hash = Some(header_hash(&header, marked));
         e.header = Some(header);
+        e.marked = marked;
+        if marked {
+            self.marked.insert(e.first);
+        } else {
+            self.marked.remove(&e.first);
+        }
         self.unknown.remove(&e.first);
         self.faulty.insert(rest.first);
         self.joined.insert(rest.first);
@@ -396,6 +448,7 @@ impl Log {
             last: e.last,
             hash: e.hash,
             header: None,
+            marked: false,
             intact: false,
             written: e.written,
             total: e.total,
@@ -413,11 +466,24 @@ impl Log {
     }
 
     /// Records that batch `i` was written whole again by operation `seq`.
+    #[cfg(test)]
     pub fn rewritten(&mut self, i: usize, header: BatchHeader, seq: u64) {
+        self.rewritten_marked(i, header, false, seq);
+    }
+
+    /// Records that batch `i` was written whole again by operation `seq`,
+    /// recording whether it carries the group-entry mark.
+    pub fn rewritten_marked(&mut self, i: usize, header: BatchHeader, marked: bool, seq: u64) {
         let e = &mut self.entries[i];
         e.intact = true;
         e.header = Some(header);
+        e.marked = marked;
         e.written = seq;
+        if marked {
+            self.marked.insert(e.first);
+        } else {
+            self.marked.remove(&e.first);
+        }
         self.faulty.remove(&e.first);
         self.joined.remove(&e.first);
         if let Some(next) = header.last().0.checked_add(1) {
@@ -453,6 +519,7 @@ impl Log {
         self.faulty = self.faulty.split_off(&(upto + 1));
         self.unknown = self.unknown.split_off(&(upto + 1));
         self.joined = self.joined.split_off(&(upto + 1));
+        self.marked = self.marked.split_off(&(upto + 1));
         // A release through a headerless run relabels what remains to start
         // right after `upto`, so the store holds a batch there.
         self.joined.remove(&(upto + 1));
@@ -477,6 +544,7 @@ impl Log {
         self.faulty.clear();
         self.unknown.clear();
         self.joined.clear();
+        self.marked.clear();
         self.base = base;
         self.base_hash = Some(hash);
         gone
@@ -494,6 +562,7 @@ impl Log {
         let _ = self.faulty.split_off(&(after + 1));
         let _ = self.unknown.split_off(&(after + 1));
         let _ = self.joined.split_off(&(after + 1));
+        let _ = self.marked.split_off(&(after + 1));
         removed
     }
 
@@ -557,6 +626,7 @@ mod tests {
             last,
             hash,
             header: None,
+            marked: false,
             intact,
             written: 0,
             total: 0,
@@ -824,6 +894,7 @@ mod tests {
                 last: first,
                 hash: Some(parent),
                 header: Some(h),
+                marked: false,
                 intact: true,
                 written: first,
                 total: 0,
@@ -866,6 +937,7 @@ mod tests {
                     last: first,
                     hash: (first == step as u64).then_some(first),
                     header: None,
+                    marked: false,
                     intact: false,
                     written: first,
                     total: 0,
@@ -1192,6 +1264,7 @@ mod tests {
                 last: e.last,
                 hash: e.hash,
                 header: None,
+                marked: false,
                 intact: false,
                 written: e.written,
                 total: 0,
@@ -1217,6 +1290,7 @@ mod tests {
                 last: e.last,
                 hash: e.hash,
                 header: None,
+                marked: false,
                 intact: false,
                 written: e.written,
                 total: 0,
@@ -1443,6 +1517,7 @@ mod tests {
                         last: first + count - 1,
                         hash,
                         header: h,
+                        marked: false,
                         intact,
                         written: step,
                         total: 0,
@@ -1598,6 +1673,7 @@ mod tests {
                 last: first + 1,
                 hash: Some(parent),
                 header: Some(h),
+                marked: false,
                 intact: true,
                 written: i + 1,
                 total: 0,

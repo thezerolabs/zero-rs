@@ -1254,7 +1254,7 @@ impl SegmentStore {
             Err(e) => return Err(e),
         }
         let mut stats = BootStats::default();
-        let mut superblock = match Superblock::open(meta.clone()) {
+        let mut superblock = match Superblock::open_with_area(meta.clone()) {
             Ok(sb) => sb,
             Err(LogError::Io(e)) => return Err(e),
             Err(_) => {
@@ -1689,11 +1689,13 @@ impl SegmentStore {
             first: kept.first,
             header: kept.header,
             intact: kept.intact,
+            marked: false,
         });
         let parked = store.park.entries.iter().map(|(first, parked)| Found {
             first: *first,
             header: parked.header,
             intact: parked.intact,
+            marked: false,
         });
         for found in segments.chain(parked) {
             if !found.intact {
@@ -1708,8 +1710,14 @@ impl SegmentStore {
         }
         // Where the units do not show the last batch to be one batch at its
         // own first position, the superblock is not reported.
+        let sb_trusted = trusted && classed.shown;
+        let area = sb_trusted
+            .then(|| store.superblock.area())
+            .filter(|a| !a.is_empty())
+            .map(Arc::from);
         let boot = Boot {
-            superblock: (trusted && classed.shown).then_some(state),
+            superblock: sb_trusted.then_some(state),
+            area,
             batches,
             repairs: true,
         };
@@ -2027,6 +2035,7 @@ impl SegmentStore {
         match op {
             DiskOp::Read { .. }
             | DiskOp::Superblock(_)
+            | DiskOp::SuperblockWithArea(_, _)
             | DiskOp::SnapRead { .. }
             | DiskOp::SnapWrite { .. }
             | DiskOp::SnapInstall { .. } => false,
@@ -2271,6 +2280,12 @@ impl SegmentStore {
             DiskOp::Read { first } => return Ok(Job::Read { first }),
             DiskOp::Superblock(state) => {
                 self.superblock.begin_write(&state, None).map_err(log_io)?;
+                return Ok(Job::Superblock);
+            }
+            DiskOp::SuperblockWithArea(state, area) => {
+                self.superblock
+                    .begin_write(&state, Some(&area))
+                    .map_err(log_io)?;
                 return Ok(Job::Superblock);
             }
             DiskOp::SnapRead { lsn, offset, len } => {

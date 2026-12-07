@@ -564,6 +564,7 @@ impl Alone {
         };
         let boot = Boot {
             superblock: Some(superblock),
+            area: None,
             batches: Vec::<Found>::new(),
             repairs: true,
         };
@@ -611,7 +612,7 @@ impl Alone {
                 DiskDone::Done
             }
             DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),
-            DiskOp::Superblock(_) => DiskDone::Done,
+            DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _) => DiskDone::Done,
             DiskOp::Release { upto } => {
                 *batches = batches.split_off(&(upto + 1));
                 DiskDone::Done

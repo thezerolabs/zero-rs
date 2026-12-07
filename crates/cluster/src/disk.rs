@@ -13,6 +13,7 @@
 //! newest.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_wal::SuperblockState;
@@ -88,8 +89,11 @@ pub enum DiskOp {
         /// The batch's first position.
         first: u64,
     },
-    /// Write the superblock.
+    /// Write the superblock, preserving any group area already stored.
     Superblock(SuperblockState),
+    /// Write the superblock together with a new canonical [`crate::GroupArea`]
+    /// payload as a two-copy durable pair.
+    SuperblockWithArea(SuperblockState, Arc<[u8]>),
     /// Remove every batch that ends at or before `upto`, which ends a
     /// batch: the log was released there, and the superblock that says so
     /// is durable.
@@ -123,6 +127,18 @@ pub enum DiskOp {
         /// The length of its file.
         len: u64,
     },
+}
+
+impl DiskOp {
+    /// Returns the superblock state carried by a superblock write operation,
+    /// whether or not it updates the group area.
+    #[inline]
+    pub fn superblock_state(&self) -> Option<&SuperblockState> {
+        match self {
+            DiskOp::Superblock(s) | DiskOp::SuperblockWithArea(s, _) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// How an operation ended.
@@ -192,15 +208,20 @@ pub struct Found {
     /// faulty: it was written and completed, and was damaged since. The
     /// store has already dropped an append that never completed.
     pub intact: bool,
+    /// Whether the batch header carries flag bit 0 (membership-change group entry).
+    pub marked: bool,
 }
 
 /// What the store found when it started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Boot {
-    /// The superblock, if it can be trusted: both copies whole, and written
-    /// at least once (D310). `None` if it is missing, damaged or was never
-    /// written. One marked as recovering says only where the log starts.
+    /// The superblock, if it can be trusted: a whole copy above generation 0.
+    /// `None` if it is missing, damaged or was never written. One marked as
+    /// recovering says only where the log starts.
     pub superblock: Option<SuperblockState>,
+    /// The opaque group area carried by the trusted superblock copy, or `None`
+    /// when the superblock is absent/untrusted or has length `0`.
+    pub area: Option<Arc<[u8]>>,
     /// Every batch of the log, in order of position.
     pub batches: Vec<Found>,
     /// Whether the store can remove a range of batches, append before later

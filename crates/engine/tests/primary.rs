@@ -309,6 +309,7 @@ impl Alone {
         };
         let boot = Boot {
             superblock: Some(superblock),
+            area: None,
             batches: Vec::<Found>::new(),
             repairs: true,
         };
@@ -378,7 +379,7 @@ impl Alone {
                 DiskDone::Done
             }
             DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),
-            DiskOp::Superblock(state) => {
+            DiskOp::Superblock(state) | DiskOp::SuperblockWithArea(state, _) => {
                 self.superblock = Some(state);
                 DiskDone::Done
             }

@@ -498,6 +498,7 @@ impl ReplicaStore {
                 let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
                 Some((*next, two_copy))
             }
+            DiskOp::SuperblockWithArea(next, _) => Some((*next, true)),
             _ => None,
         };
         if !self.stopped() {
@@ -1027,9 +1028,11 @@ mod tests {
             first,
             header: with.then(|| headers[first as usize - 1]),
             intact: with,
+            marked: false,
         };
         let boot = |batches: Vec<Found>| Boot {
             superblock: None,
+            area: None,
             batches,
             repairs: true,
         };

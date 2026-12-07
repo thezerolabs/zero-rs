@@ -515,6 +515,7 @@ fn a_log_that_ends_before_its_superblocks_commit_point_is_not_trusted_and_a_repl
  {
     let boot = Boot {
         superblock: Some(superblock(5, 99)),
+        area: None,
         batches: Vec::new(),
         repairs: true,
     };
@@ -528,7 +529,12 @@ fn a_log_that_ends_before_its_superblocks_commit_point_is_not_trusted_and_a_repl
         Output::Disk(op) => Some(op.clone()),
         _ => None,
     });
-    assert!(matches!(first, Some(DiskOp::Superblock(s)) if s.recovering));
+    assert!(
+        first
+            .as_ref()
+            .and_then(DiskOp::superblock_state)
+            .is_some_and(|s| s.recovering)
+    );
     // Alone, it has no peer to recover from.
     let alone = Config::new(CLUSTER, 0, 0, 1, 1);
     assert_eq!(
@@ -543,16 +549,19 @@ fn a_log_that_ends_before_its_superblocks_commit_point_is_not_trusted_and_a_repl
 fn a_log_with_a_gap_or_another_clusters_superblock_is_refused() {
     let gap = Boot {
         superblock: None,
+        area: None,
         batches: vec![
             Found {
                 first: 1,
                 header: None,
                 intact: false,
+                marked: false,
             },
             Found {
                 first: 1,
                 header: None,
                 intact: false,
+                marked: false,
             },
         ],
         repairs: true,
@@ -564,6 +573,7 @@ fn a_log_with_a_gap_or_another_clusters_superblock_is_refused() {
             cluster_id: CLUSTER + 1,
             ..superblock(0, 0)
         }),
+        area: None,
         batches: Vec::new(),
         repairs: true,
     };

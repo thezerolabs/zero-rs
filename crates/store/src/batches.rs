@@ -318,7 +318,7 @@ fn what_of(op: &DiskOp) -> &'static str {
         DiskOp::Truncate { .. } => "the cut of the log",
         DiskOp::Remove { .. } => "the removal of batches from the log",
         DiskOp::Read { .. } => "a read of a batch",
-        DiskOp::Superblock(_) => "a write of the superblock",
+        DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _) => "a write of the superblock",
         DiskOp::Release { .. } => "the release of the log",
         DiskOp::SnapRead { .. } => "a read of a snapshot",
         DiskOp::SnapWrite { .. } => "a write of a snapshot received",
@@ -434,7 +434,7 @@ impl BatchStore {
     ) -> io::Result<(BatchStore, Boot, BootStats)> {
         let listed = list_without_legacy(&*log)?;
         let mut stats = BootStats::default();
-        let mut superblock = match Superblock::open(meta.clone()) {
+        let mut superblock = match Superblock::open_with_area(meta.clone()) {
             Ok(sb) => sb,
             Err(LogError::Io(e)) => return Err(e),
             Err(_) => {
@@ -458,8 +458,13 @@ impl BatchStore {
         };
         let mut files = BatchFiles::new(log, MarkPolicy::BelowHighest);
         let (batches, held) = files.boot(listed, base, &mut stats)?;
+        let area = trusted
+            .then(|| superblock.area())
+            .filter(|a| !a.is_empty())
+            .map(Arc::from);
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
+            area,
             batches,
             repairs: true,
         };
@@ -607,6 +612,12 @@ impl BatchStore {
             DiskOp::Release { upto } => files.release(upto, held)?,
             DiskOp::Superblock(state) => {
                 self.superblock.begin_write(&state, None).map_err(log_io)?;
+                return Ok(Job::Superblock);
+            }
+            DiskOp::SuperblockWithArea(state, area) => {
+                self.superblock
+                    .begin_write(&state, Some(&area))
+                    .map_err(log_io)?;
                 return Ok(Job::Superblock);
             }
             DiskOp::SnapRead { lsn, offset, len } => return Ok(Job::SnapRead { lsn, offset, len }),

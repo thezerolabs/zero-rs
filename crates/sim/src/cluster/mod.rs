@@ -1475,7 +1475,11 @@ impl ClusterWorld {
                 Output::ReadFailed { id, .. } => {
                     self.mix((id << 16) ^ 0xfa);
                 }
-                Output::Role { view, role } => {
+                Output::Role {
+                    epoch: _,
+                    view,
+                    role,
+                } => {
                     self.mix((view << 8) ^ role as u64 ^ ((i as u64) << 4));
                     self.history.left(i);
                     if role == Role::Primary {
@@ -1494,6 +1498,7 @@ impl ClusterWorld {
                         node.restart_at = Some(t + after);
                     }
                 }
+                Output::Members { .. } => {}
                 Output::Installed { lsn } => {
                     self.mix(0x1257 ^ (lsn.0 << 8) ^ i as u64);
                     let base = self.nodes[i].replica.as_ref().map_or(0, |r| r.base().0);

@@ -1180,6 +1180,7 @@ fn run_from(
             | DiskOp::Truncate { .. }
             | DiskOp::Remove { .. }
             | DiskOp::Superblock(_)
+            | DiskOp::SuperblockWithArea(_, _)
             | DiskOp::Release { .. }
     );
     if stamped {
@@ -1951,7 +1952,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         self.last_commit_at = self.shared.clock.now();
                     }
                 }
-                Output::Role { view, role } => {
+                Output::Role {
+                    epoch: _,
+                    view,
+                    role,
+                } => {
                     if let Some(lead) = &self.sink_lead {
                         let next = if role == Role::Primary { view } else { 0 };
                         lead.set_view(next);
@@ -1963,7 +1968,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                 }
-                Output::ReadReady { .. } | Output::ReadFailed { .. } => {}
+                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::Members { .. } => {}
             }
         }
         if self.member.engine().is_none() {

@@ -98,7 +98,7 @@ fn a_replica_releases_behind_its_snapshot_in_bounded_steps_writing_its_superbloc
     let pending: Vec<&DiskOp> = g.nodes[p].store.pending.iter().skip(before).collect();
     let superblock = pending
         .iter()
-        .position(|op| matches!(op, DiskOp::Superblock(s) if s.base == Lsn(3)))
+        .position(|op| op.superblock_state().is_some_and(|s| s.base == Lsn(3)))
         .expect("a superblock with the new start");
     let release = pending
         .iter()
@@ -296,7 +296,10 @@ fn a_recovering_replica_whose_log_fills_before_it_has_followed_its_primary_relea
     let pending: Vec<&DiskOp> = g.nodes[b].store.pending.iter().skip(before).collect();
     let superblock = pending
         .iter()
-        .position(|op| matches!(op, DiskOp::Superblock(s) if s.recovering && s.base == Lsn(3)))
+        .position(|op| {
+            op.superblock_state()
+                .is_some_and(|s| s.recovering && s.base == Lsn(3))
+        })
         .expect("a superblock marked as recovering with the new start");
     let release = pending
         .iter()
@@ -433,11 +436,13 @@ fn a_replica_that_cannot_trust_its_superblock_keeps_its_log_from_where_its_files
     assert_eq!(g.replica(b).base(), Lsn(5));
     assert_eq!(g.replica(b).head(), more[1].0);
     let given: Vec<&DiskOp> = g.nodes[b].store.pending.iter().collect();
-    assert!(matches!(
-        given[..],
-        [DiskOp::Superblock(sb), DiskOp::Release { upto: 5 }, ..]
-            if sb.recovering && sb.base == Lsn(5) && sb.base_chain_hash == committed[4].1
-    ));
+    assert!(
+        given.len() >= 2
+            && given[0].superblock_state().is_some_and(|sb| {
+                sb.recovering && sb.base == Lsn(5) && sb.base_chain_hash == committed[4].1
+            })
+            && matches!(given[1], DiskOp::Release { upto: 5 })
+    );
     g.step();
     assert!(!g.nodes[b].store.batches.contains_key(&2));
     assert!(g.nodes[b].store.truncated.is_empty());
@@ -564,13 +569,12 @@ fn a_replica_that_cannot_trust_its_superblock_keeps_a_first_batch_that_lost_its_
     assert_eq!((first.first, first.intact), (Lsn(6), false));
     assert_eq!(first.hash, Some(committed[5].1));
     // It writes no superblock while it does not know what to write in it.
-    assert!(
-        !g.nodes[b]
-            .store
-            .pending
-            .iter()
-            .any(|op| matches!(op, DiskOp::Superblock(_) | DiskOp::Release { .. }))
-    );
+    assert!(!g.nodes[b].store.pending.iter().any(|op| {
+        matches!(
+            op,
+            DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _) | DiskOp::Release { .. }
+        )
+    }));
     assert!(g.run_until(20_000, |g| g.settled()));
     assert!(g.nodes[b].installed.is_empty(), "it needed no snapshot");
     assert_eq!(g.replica(b).hash_at(Lsn(5)), Some(committed[4].1));

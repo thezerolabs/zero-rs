@@ -47,7 +47,10 @@ fn role(g: &Group, i: usize) -> Option<Role> {
 /// boot-time truncation when `after` is `None`.
 fn marks_itself_recovering_first(g: &Group, i: usize, after: Option<u64>) -> bool {
     let pending = &g.nodes[i].store.pending;
-    let first_is_mark = matches!(pending.front(), Some(DiskOp::Superblock(s)) if s.recovering);
+    let first_is_mark = pending
+        .front()
+        .and_then(DiskOp::superblock_state)
+        .is_some_and(|s| s.recovering);
     let cut = match after {
         Some(a) => pending
             .iter()

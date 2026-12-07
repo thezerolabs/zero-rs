@@ -383,6 +383,7 @@ impl BatchFiles {
                 first,
                 header,
                 intact,
+                marked: false,
             });
             if i + 1 == total {
                 last_bytes = Some(bytes);

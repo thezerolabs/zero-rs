@@ -513,7 +513,8 @@ impl Cluster {
                     Output::Committed { .. }
                     | Output::ReadReady { .. }
                     | Output::ReadFailed { .. }
-                    | Output::Role { .. } => {}
+                    | Output::Role { .. }
+                    | Output::Members { .. } => {}
                 }
             }
             if had && node.member.engine().is_none() {
