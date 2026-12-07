@@ -1002,7 +1002,6 @@ impl<A: App> Hooks<A> for () {}
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
-    use std::io::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::{Publish, PublishBuf};
@@ -1023,7 +1022,7 @@ mod tests {
                 assert!(w.push(b'!'));
             }));
             assert!(out.write(b"acme/c", |w| {
-                assert_eq!(w.write(b"io").unwrap(), 2);
+                assert_eq!(std::io::Write::write(w, b"io").unwrap(), 2);
                 assert!(w.fill(b'.', 3));
             }));
             assert_eq!(out.len(), 3);
@@ -1072,7 +1071,7 @@ mod tests {
             assert!(w.extend_from_slice(b"12"));
             assert!(!w.extend_from_slice(b"34"));
             assert!(w.overflowed());
-            assert!(w.write(b"x").is_err());
+            assert!(std::io::Write::write(w, b"x").is_err());
             assert!(write!(w, "y").is_err());
         }));
         assert_eq!(out.dropped(), 2);
