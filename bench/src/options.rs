@@ -43,6 +43,9 @@ const KNOWN: &[&str] = &[
     "shared-flush",
     "tls",
     "link",
+    "affine",
+    "spin",
+    "idle-seconds",
 ];
 
 /// Transport link used by `zr-bench network`.
@@ -106,6 +109,20 @@ pub struct Options {
     pub bell: bool,
     /// `--link tcp|shm`: transport link used by `network` (default `tcp`).
     pub link: NetworkLink,
+    /// `--affine on|off`: attach native connections directly to partition
+    /// threads and send with warmed `AffineClient` connections (default `off`).
+    pub affine: bool,
+    /// `--spin N`: override `RuntimeConfig::spin`, the idle spin turns a
+    /// partition runs before sleeping. `None` keeps the runtime profile
+    /// default.
+    pub spin: Option<u32>,
+    /// `--tls on|off`: use TLS (`ALPN zr1` on `network`, mutual TLS peer links
+    /// on `cluster`; default `off`).
+    pub tls: bool,
+    /// `--idle-seconds S`: after the timed `network` runs, hold `--clients`
+    /// silent connections open for `S` seconds and report silent server thread
+    /// processor time (default `0.0`, skipped).
+    pub idle_seconds: f64,
 }
 
 impl Options {
@@ -135,6 +152,11 @@ impl Options {
             Some("shm") => NetworkLink::Shm,
             Some(other) => panic!("--link {other}: tcp or shm"),
         };
+        let idle_seconds: f64 = args.num("idle-seconds", 0.0);
+        assert!(
+            idle_seconds.is_finite() && idle_seconds >= 0.0,
+            "--idle-seconds {idle_seconds}: must be a non-negative finite number"
+        );
         Options {
             what: what.to_string(),
             partitions: args.num("partitions", 4),
@@ -154,6 +176,10 @@ impl Options {
             batch: args.num("batch", 0),
             bell: args.switch("bell", true),
             link,
+            affine: args.switch("affine", false),
+            spin: args.get("spin").map(|_| args.num("spin", 0)),
+            tls: args.switch("tls", false),
+            idle_seconds,
         }
     }
 
@@ -289,6 +315,10 @@ mod tests {
                 batch: 0,
                 bell: true,
                 link: NetworkLink::Tcp,
+                affine: false,
+                spin: None,
+                tls: false,
+                idle_seconds: 0.0,
             }
         );
         assert_eq!(defaults.duration(), Duration::from_secs(5));
@@ -366,6 +396,62 @@ mod tests {
     #[should_panic(expected = "--link rdma: tcp or shm")]
     fn unknown_link_option_is_refused() {
         let _ = options(&["network", "--link", "rdma"]);
+    }
+
+    #[test]
+    fn affine_spin_tls_and_idle_options_are_parsed_as_given() {
+        let default = options(&["network"]);
+        assert!(!default.affine);
+        assert_eq!(default.spin, None);
+        assert!(!default.tls);
+        assert_eq!(default.idle_seconds, 0.0);
+
+        let given = options(&[
+            "network",
+            "--affine",
+            "on",
+            "--spin",
+            "0",
+            "--tls",
+            "on",
+            "--idle-seconds",
+            "10",
+        ]);
+        assert!(given.affine);
+        assert_eq!(given.spin, Some(0));
+        assert!(given.tls);
+        assert_eq!(given.idle_seconds, 10.0);
+
+        let off = options(&[
+            "network", "--affine", "off", "--spin", "250", "--tls", "off",
+        ]);
+        assert!(!off.affine);
+        assert_eq!(off.spin, Some(250));
+        assert!(!off.tls);
+
+        // Bare boolean switches without an explicit `on` also work.
+        let bare = options(&["network", "--affine", "--tls", "--spin", "0"]);
+        assert!(bare.affine);
+        assert!(bare.tls);
+        assert_eq!(bare.spin, Some(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "--affine yes: on or off")]
+    fn invalid_affine_switch_is_refused() {
+        let _ = options(&["network", "--affine", "yes"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--spin nope: not a number")]
+    fn invalid_spin_value_is_refused() {
+        let _ = options(&["network", "--spin", "nope"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--idle-seconds")]
+    fn negative_idle_seconds_is_refused() {
+        let _ = options(&["network", "--idle-seconds", "-1"]);
     }
 
     fn placement(words: &[&str]) -> Placement {

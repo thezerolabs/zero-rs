@@ -5,7 +5,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use zero_rs_bench::{Load, LocalGroup, group_loop};
+use zero_rs_bench::{Load, LocalGroup, Wire, group_loop};
 use zr_runtime::Outcome;
 use zr_testkit::ledger::{Answer, Query};
 
@@ -221,4 +221,57 @@ fn a_group_run_over_tls_links_says_so_and_a_plain_one_says_its_links_are_plain_t
     let (text, ok, errors) = bench(&TINY);
     assert!(ok, "{text}\n{errors}");
     assert!(text.contains("links over plain TCP"), "{text}");
+}
+
+#[test]
+fn every_command_the_tls_group_accepted_was_carried_out_once() {
+    const KEYS: u64 = 7;
+    let group =
+        LocalGroup::start_over(Wire::Tls, 2, &[], |_, _| {}).expect("the TLS group did not start");
+    assert_eq!(group.wire(), Wire::Tls);
+    let primaries = group.wait_ready(PATIENCE).expect("the group became ready");
+    assert_eq!(primaries.len(), 2);
+    let (mut accepted, mut unknown) = (0, 0);
+    for (threads, depth) in [(1, 1), (2, 8)] {
+        let run = format!("tls {threads} x {depth}");
+        let load = Load::deposits(KEYS);
+        let report = group_loop(&group, threads, depth, &load, Duration::from_millis(200));
+        assert!(report.ops > report.failed, "{run}: {report}");
+        for (why, n) in &report.refused {
+            assert_eq!(why, "NotLeader", "{run}: {report}");
+            unknown += n;
+        }
+        accepted += report.ops - report.failed;
+    }
+    let deadline = Instant::now() + PATIENCE;
+    let balances: u64 = (0..KEYS)
+        .map(|account| {
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "no primary answered for k{account}"
+                );
+                let answered = group.handles().iter().find_map(|handle| {
+                    match handle.query(format!("k{account}"), Query::Balance).wait() {
+                        Outcome::Answer {
+                            answer: Answer(balance),
+                            ..
+                        } => Some(balance),
+                        _ => None,
+                    }
+                });
+                match answered {
+                    Some(balance) => break balance,
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+        .sum();
+    assert!(
+        accepted <= balances && balances <= accepted + unknown,
+        "{accepted} accepted, {unknown} unknown, {balances} carried out"
+    );
+    let stats = group.link_stats();
+    assert!(stats.sent > 0 && stats.connects > 0, "{stats:?}");
+    group.shutdown();
 }

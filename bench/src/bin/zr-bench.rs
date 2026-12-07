@@ -10,6 +10,7 @@
 //!          [--shared-flush on|off] [--bell on|off]
 //!          [--profile frugal|latency] [--pin-from N] [--edge-pin-from N]
 //!          [--prefault on|off] [--tls on|off] [--link tcp|shm]
+//!          [--affine on|off] [--spin N] [--idle-seconds S]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -115,6 +116,15 @@
 //! node `n`'s partitions from processor `N + n * partitions`; the latency
 //! profile is refused for the replicas of a group. A line that gives none
 //! of these five builds the runtime and the server as it always did.
+//!
+//! `--affine on|off` enables partition-attached native connections on the
+//! server (`attach_to_partitions` and listener routing advertisement) and runs
+//! `network` with warmed `AffineClient` connections. `--spin N` overrides
+//! `RuntimeConfig::spin` (note that `spin 0` runs as `1` on partition threads
+//! without a resident). `--tls on|off` runs `network` over an ephemeral
+//! self-signed TLS (`ALPN zr1`) listener or `cluster` over mutual TLS links.
+//! `--idle-seconds S` holds `--clients` silent connections open for `S` seconds
+//! after the timed `network` phases to measure silent server thread CPU time.
 //!
 //! Each run ends with what the storage did and how the partitions slept,
 //! counted from the start, so that a comparison can see that its options
@@ -292,14 +302,15 @@ use zero_rs_bench::drive::{
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
-    Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, Options, Placement, REPLICAS,
-    ROUTING_SEED, Wire, closed_loop, group_loop, h3, network, network_shm, open_loop,
+    Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, NetworkRun, NetworkTarget,
+    Options, Placement, REPLICAS, ROUTING_SEED, ServerThreadCpu, Wire, closed_loop, group_loop, h3,
+    hold_idle_network, localhost_tls, network, network_measured, open_loop, read_server_thread_cpu,
 };
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
-use zr_runtime::{DirStorage, Durability, Handle, LinkStats, Profile, Runtime, Sleeps};
-use zr_server::{Protocol, Server, TlsSettings};
+use zr_runtime::{DirStorage, Durability, Handle, LinkStats, PathCounts, Profile, Runtime, Sleeps};
+use zr_server::{Protocol, ResidentStats, Server, TlsSettings};
 use zr_testkit::Ledger;
 
 /// Counts allocations for the `allocs` run; otherwise the cost is one load
@@ -396,6 +407,16 @@ fn main() {
         "--profile latency with a server needs its edges pinned too: --edge-pin-from N, on \
          processors that no partition is pinned to"
     );
+    if what == "network" || what == "all" {
+        assert!(
+            !(options.affine && options.link == NetworkLink::Shm),
+            "--affine on is not supported with --link shm; use --link tcp"
+        );
+        assert!(
+            !(options.tls && options.link == NetworkLink::Shm),
+            "--tls on is not supported with --link shm; use --link tcp"
+        );
+    }
     // A run that starts no server has no edges to keep off.
     let edges = if serves { options.edges } else { 0 };
     let builder = Runtime::builder(Ledger)
@@ -406,6 +427,14 @@ fn main() {
     } else {
         builder.configure(|cfg| placement.configure(cfg, 0, edges))
     };
+    let builder = builder.configure(|cfg| {
+        if let Some(spin) = options.spin {
+            cfg.spin = spin;
+        }
+        if options.affine && serves {
+            cfg.max_edges = cfg.max_edges.max(edges + partitions as usize);
+        }
+    });
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
             let options = std_options(&args);
@@ -437,6 +466,23 @@ fn main() {
         );
     }
     print_placement(&placement, edges);
+    if let Some(spin) = options.spin {
+        if spin == 0 {
+            println!("spin 0 (note: spin 0 runs as 1 on a partition thread without a resident)");
+        } else {
+            println!("spin {spin}");
+        }
+    }
+    if what == "network" || what == "all" {
+        if options.affine {
+            println!("network mode: affine (attach_to_partitions on, warmed AffineClient)");
+        }
+        if options.tls {
+            println!(
+                "network transport: TLS (ALPN zr1, ephemeral self-signed localhost certificate)"
+            );
+        }
+    }
     for (setting, why) in runtime.health().refused {
         println!("refused {setting}: {why}");
     }
@@ -493,40 +539,98 @@ fn main() {
         let batch = options.batch;
         match options.link {
             NetworkLink::Tcp => {
-                let server = Server::builder(&runtime)
-                    .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
-                    .configure(|c| {
-                        c.edges = options.edges;
-                        c.pin_from = placement.edge_pin_from;
-                    })
-                    .start()
-                    .expect("the server did not start");
-                let addr = server.addr(Protocol::Native).expect("a native listener");
-                let _ = network(addr, 1, &load, Duration::from_millis(300), depth, batch);
-                #[cfg(feature = "latency-breakdown")]
-                let bd_before_1 = {
-                    std::thread::yield_now();
-                    server.latency_breakdown()
+                let (server, target, tag) = if options.tls {
+                    let (tls, roots) = localhost_tls().expect("could not build localhost TLS");
+                    let roots = Arc::new(roots);
+                    let mut sb = Server::builder(&runtime)
+                        .tls(tls)
+                        .listen(Protocol::Https, "127.0.0.1:0".parse().expect("address"))
+                        .configure(|c| {
+                            c.edges = options.edges;
+                            c.pin_from = placement.edge_pin_from;
+                            c.attach_to_partitions = options.affine;
+                        });
+                    if options.affine {
+                        sb = sb.tell_routing(0);
+                    }
+                    let server = sb.start().expect("the server did not start");
+                    let addr = server.addr(Protocol::Https).expect("an HTTPS listener");
+                    let (target, tag) = if options.affine {
+                        (NetworkTarget::AffineTls(addr, roots), "affine-tls")
+                    } else {
+                        (NetworkTarget::TcpTls(addr, roots), "tls")
+                    };
+                    (server, target, tag)
+                } else {
+                    let mut sb = Server::builder(&runtime)
+                        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+                        .configure(|c| {
+                            c.edges = options.edges;
+                            c.pin_from = placement.edge_pin_from;
+                            c.attach_to_partitions = options.affine;
+                        });
+                    if options.affine {
+                        sb = sb.tell_routing(0);
+                    }
+                    let server = sb.start().expect("the server did not start");
+                    let addr = server.addr(Protocol::Native).expect("a native listener");
+                    let (target, tag) = if options.affine {
+                        (NetworkTarget::Affine(addr), "affine")
+                    } else {
+                        (NetworkTarget::Tcp(addr), "tcp")
+                    };
+                    (server, target, tag)
                 };
-                let began = so_far(Counted::of(&handle), listeners);
-                println!("{}", network(addr, 1, &load, duration, depth, batch));
-                load_in_loop(&load, listeners, began, Counted::of(&handle));
-                #[cfg(feature = "latency-breakdown")]
-                let bd_after_1 = {
-                    std::thread::yield_now();
-                    let after = server.latency_breakdown();
-                    print_latency_breakdown("tcp, 1 client", &bd_before_1, &after);
-                    after
+                let ctx = NetworkContext {
+                    handle: &handle,
+                    server: &server,
+                    listeners,
+                    partitions,
+                    options: &options,
                 };
-                let began = so_far(Counted::of(&handle), listeners);
-                println!("{}", network(addr, clients, &load, duration, depth, batch));
-                load_in_loop(&load, listeners, began, Counted::of(&handle));
-                #[cfg(feature = "latency-breakdown")]
-                {
-                    std::thread::yield_now();
-                    let after = server.latency_breakdown();
-                    let label = format!("tcp, {clients} clients");
-                    print_latency_breakdown(&label, &bd_after_1, &after);
+                let _ = network_measured(
+                    target.clone(),
+                    NetworkRun {
+                        clients: 1,
+                        load: &load,
+                        duration: Duration::from_millis(300),
+                        depth,
+                        batch,
+                    },
+                    || {},
+                    |_| {},
+                );
+                run_network_phase(
+                    &ctx,
+                    &target,
+                    NetworkRun {
+                        clients: 1,
+                        load: &load,
+                        duration,
+                        depth,
+                        batch,
+                    },
+                    &format!("{tag}, 1 client"),
+                );
+                run_network_phase(
+                    &ctx,
+                    &target,
+                    NetworkRun {
+                        clients,
+                        load: &load,
+                        duration,
+                        depth,
+                        batch,
+                    },
+                    &format!("{tag}, {clients} clients"),
+                );
+                if options.idle_seconds > 0.0 {
+                    run_network_idle(
+                        &ctx,
+                        &target,
+                        clients,
+                        Duration::from_secs_f64(options.idle_seconds),
+                    );
                 }
                 server.shutdown();
             }
@@ -548,34 +652,57 @@ fn main() {
                     .shm_path()
                     .expect("a shared-memory listener")
                     .to_path_buf();
-                let _ = network_shm(&path, 1, &load, Duration::from_millis(300), depth, batch);
-                #[cfg(feature = "latency-breakdown")]
-                let bd_before_1 = {
-                    std::thread::yield_now();
-                    server.latency_breakdown()
+                let target = NetworkTarget::Shm(path);
+                let ctx = NetworkContext {
+                    handle: &handle,
+                    server: &server,
+                    listeners,
+                    partitions,
+                    options: &options,
                 };
-                let began = so_far(Counted::of(&handle), listeners);
-                println!("{}", network_shm(&path, 1, &load, duration, depth, batch));
-                load_in_loop(&load, listeners, began, Counted::of(&handle));
-                #[cfg(feature = "latency-breakdown")]
-                let bd_after_1 = {
-                    std::thread::yield_now();
-                    let after = server.latency_breakdown();
-                    print_latency_breakdown("shm, 1 client", &bd_before_1, &after);
-                    after
-                };
-                let began = so_far(Counted::of(&handle), listeners);
-                println!(
-                    "{}",
-                    network_shm(&path, clients, &load, duration, depth, batch)
+                let _ = network_measured(
+                    target.clone(),
+                    NetworkRun {
+                        clients: 1,
+                        load: &load,
+                        duration: Duration::from_millis(300),
+                        depth,
+                        batch,
+                    },
+                    || {},
+                    |_| {},
                 );
-                load_in_loop(&load, listeners, began, Counted::of(&handle));
-                #[cfg(feature = "latency-breakdown")]
-                {
-                    std::thread::yield_now();
-                    let after = server.latency_breakdown();
-                    let label = format!("shm, {clients} clients");
-                    print_latency_breakdown(&label, &bd_after_1, &after);
+                run_network_phase(
+                    &ctx,
+                    &target,
+                    NetworkRun {
+                        clients: 1,
+                        load: &load,
+                        duration,
+                        depth,
+                        batch,
+                    },
+                    "shm, 1 client",
+                );
+                run_network_phase(
+                    &ctx,
+                    &target,
+                    NetworkRun {
+                        clients,
+                        load: &load,
+                        duration,
+                        depth,
+                        batch,
+                    },
+                    &format!("shm, {clients} clients"),
+                );
+                if options.idle_seconds > 0.0 {
+                    run_network_idle(
+                        &ctx,
+                        &target,
+                        clients,
+                        Duration::from_secs_f64(options.idle_seconds),
+                    );
                 }
                 server.shutdown();
             }
@@ -610,18 +737,11 @@ fn main() {
         );
         print_storage("storage", dir, &log);
     }
-    let mut sleeps = Sleeps::default();
-    for p in 0..partitions {
-        let s = handle.sleeps(p);
-        sleeps.parked += s.parked;
-        sleeps.naps += s.naps;
-        sleeps.in_ring += s.in_ring;
-        sleeps.rung += s.rung;
-    }
+    let sleeps = sum_sleeps(&handle, partitions);
     let (waited, ran_out) = waits(&handle);
     println!(
-        "sleeps: {} parked, {} naps while a write was on its way, {} in the log, {} bells rung; {waited} writes held back for more commands, {ran_out} of them until the wait ran out",
-        sleeps.parked, sleeps.naps, sleeps.in_ring, sleeps.rung
+        "sleeps: {} parked, {} naps while a write was on its way, {} in the log, {} in poller, {} bells rung; {waited} writes held back for more commands, {ran_out} of them until the wait ran out",
+        sleeps.parked, sleeps.naps, sleeps.in_ring, sleeps.in_poll, sleeps.rung
     );
     drop(subscribers);
     drop(handle);
@@ -797,18 +917,15 @@ fn cluster(args: &Args, options: &Options) {
     // Node `n`'s partitions are pinned from `--pin-from` plus `n` times the
     // partitions, so that no two nodes share a processor.
     let placement = Placement::from_args(args);
-    let wire = if args.switch("tls", false) {
-        Wire::Tls
-    } else {
-        Wire::Plain
-    };
-    let group = if placement.is_default() {
-        LocalGroup::start_over(wire, partitions, &dirs, |_, _| {})
-    } else {
-        LocalGroup::start_over(wire, partitions, &dirs, |node, cfg| {
-            placement.configure(cfg, node * partitions as usize, 0)
-        })
-    }
+    let wire = if options.tls { Wire::Tls } else { Wire::Plain };
+    let group = LocalGroup::start_over(wire, partitions, &dirs, |node, cfg| {
+        if !placement.is_default() {
+            placement.configure(cfg, node * partitions as usize, 0);
+        }
+        if let Some(spin) = options.spin {
+            cfg.spin = spin;
+        }
+    })
     .expect("the group did not start");
     println!(
         "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, links over {}, storage {storage}",
@@ -827,6 +944,13 @@ fn cluster(args: &Args, options: &Options) {
         );
     }
     print_placement(&placement, 0);
+    if let Some(spin) = options.spin {
+        if spin == 0 {
+            println!("spin 0 (note: spin 0 runs as 1 on a partition thread without a resident)");
+        } else {
+            println!("spin {spin}");
+        }
+    }
     for (node, health) in group.health().into_iter().enumerate() {
         for (setting, why) in health.refused {
             println!("node {node} refused {setting}: {why}");
@@ -1508,4 +1632,341 @@ fn print_latency_breakdown(
             phase.monotone_violations()
         );
     }
+}
+
+struct NetworkContext<'a> {
+    handle: &'a Handle<Ledger>,
+    server: &'a Server,
+    listeners: Option<&'a Listeners>,
+    partitions: u32,
+    options: &'a Options,
+}
+
+struct NetworkPhaseStart {
+    counted: (Counted, u64),
+    path_counts: PathCounts,
+    sleeps: Sleeps,
+    residents: Vec<ResidentStats>,
+    cpu: Option<ServerThreadCpu>,
+    #[cfg(feature = "latency-breakdown")]
+    breakdown: zr_server::LatencyBreakdown,
+}
+
+struct NetworkPhaseEnd {
+    counted: Counted,
+    path_counts: PathCounts,
+    sleeps: Sleeps,
+    residents: Vec<ResidentStats>,
+    cpu: Option<ServerThreadCpu>,
+    #[cfg(feature = "latency-breakdown")]
+    breakdown: zr_server::LatencyBreakdown,
+}
+
+fn sum_path_counts(handle: &Handle<Ledger>, partitions: u32) -> PathCounts {
+    let mut sum = PathCounts::default();
+    for p in 0..partitions {
+        let c = handle.path_counts(p);
+        sum.request_handoffs += c.request_handoffs;
+        sum.answer_handoffs += c.answer_handoffs;
+        sum.partition_wakeups += c.partition_wakeups;
+        sum.edge_wakeups += c.edge_wakeups;
+    }
+    sum
+}
+
+fn diff_path_counts(after: PathCounts, before: PathCounts) -> PathCounts {
+    PathCounts {
+        request_handoffs: after
+            .request_handoffs
+            .saturating_sub(before.request_handoffs),
+        answer_handoffs: after.answer_handoffs.saturating_sub(before.answer_handoffs),
+        partition_wakeups: after
+            .partition_wakeups
+            .saturating_sub(before.partition_wakeups),
+        edge_wakeups: after.edge_wakeups.saturating_sub(before.edge_wakeups),
+    }
+}
+
+fn sum_sleeps(handle: &Handle<Ledger>, partitions: u32) -> Sleeps {
+    let mut sum = Sleeps::default();
+    for p in 0..partitions {
+        let s = handle.sleeps(p);
+        sum.parked += s.parked;
+        sum.naps += s.naps;
+        sum.in_ring += s.in_ring;
+        sum.rung += s.rung;
+        sum.in_poll += s.in_poll;
+    }
+    sum
+}
+
+fn diff_sleeps(after: Sleeps, before: Sleeps) -> Sleeps {
+    Sleeps {
+        parked: after.parked.saturating_sub(before.parked),
+        naps: after.naps.saturating_sub(before.naps),
+        in_ring: after.in_ring.saturating_sub(before.in_ring),
+        rung: after.rung.saturating_sub(before.rung),
+        in_poll: after.in_poll.saturating_sub(before.in_poll),
+    }
+}
+
+fn print_resident_delta(
+    tag: &str,
+    before: &[ResidentStats],
+    after: &[ResidentStats],
+    ops: Option<u64>,
+) {
+    if after.is_empty() {
+        return;
+    }
+    let attached: u64 = after.iter().map(|r| r.attached).sum();
+    let foreign: u64 = after
+        .iter()
+        .zip(before)
+        .map(|(a, b)| a.foreign.saturating_sub(b.foreign))
+        .sum();
+    let ti_turns: u64 = after
+        .iter()
+        .zip(before)
+        .map(|(a, b)| a.take_in_turns.saturating_sub(b.take_in_turns))
+        .sum();
+    let ti_nanos: u64 = after
+        .iter()
+        .zip(before)
+        .map(|(a, b)| a.take_in_nanos.saturating_sub(b.take_in_nanos))
+        .sum();
+    let ti_max_ns: u64 = after.iter().map(|r| r.take_in_max_nanos).max().unwrap_or(0);
+    let ho_turns: u64 = after
+        .iter()
+        .zip(before)
+        .map(|(a, b)| a.hand_out_turns.saturating_sub(b.hand_out_turns))
+        .sum();
+    let ho_nanos: u64 = after
+        .iter()
+        .zip(before)
+        .map(|(a, b)| a.hand_out_nanos.saturating_sub(b.hand_out_nanos))
+        .sum();
+    let ho_max_ns: u64 = after
+        .iter()
+        .map(|r| r.hand_out_max_nanos)
+        .max()
+        .unwrap_or(0);
+    let dead = after.iter().filter(|r| r.dead).count();
+    if let Some(ops) = ops {
+        let foreign_pct = 100.0 * foreign as f64 / ops.max(1) as f64;
+        let ti_avg_us = if ti_turns > 0 {
+            ti_nanos as f64 / 1_000.0 / ti_turns as f64
+        } else {
+            0.0
+        };
+        let ho_avg_us = if ho_turns > 0 {
+            ho_nanos as f64 / 1_000.0 / ho_turns as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  {tag}: {attached} attached, {foreign} foreign ({foreign_pct:.3}%), take_in {ti_turns} turns ({:.3} ms sum, {ti_avg_us:.2} µs/turn, {:.2} µs max), hand_out {ho_turns} turns ({:.3} ms sum, {ho_avg_us:.2} µs/turn, {:.2} µs max)",
+            ti_nanos as f64 / 1_000_000.0,
+            ti_max_ns as f64 / 1_000.0,
+            ho_nanos as f64 / 1_000_000.0,
+            ho_max_ns as f64 / 1_000.0,
+        );
+    } else {
+        println!(
+            "  {tag}: {attached} attached, {foreign} foreign, take_in {ti_turns} turns ({:.3} ms sum, {:.2} µs max), hand_out {ho_turns} turns ({:.3} ms sum, {:.2} µs max)",
+            ti_nanos as f64 / 1_000_000.0,
+            ti_max_ns as f64 / 1_000.0,
+            ho_nanos as f64 / 1_000_000.0,
+            ho_max_ns as f64 / 1_000.0,
+        );
+    }
+    if dead > 0 {
+        println!("  warning: {dead} partition resident(s) died");
+    }
+}
+
+fn run_network_phase(
+    ctx: &NetworkContext<'_>,
+    target: &NetworkTarget,
+    run: NetworkRun<'_>,
+    breakdown_label: &str,
+) {
+    #[cfg(not(feature = "latency-breakdown"))]
+    let _ = breakdown_label;
+    let (report, before, after) = network_measured(
+        target.clone(),
+        run,
+        || {
+            let counted = so_far(Counted::of(ctx.handle), ctx.listeners);
+            std::thread::yield_now();
+            let path_counts = sum_path_counts(ctx.handle, ctx.partitions);
+            let sleeps = sum_sleeps(ctx.handle, ctx.partitions);
+            let residents = ctx.server.resident_stats();
+            #[cfg(feature = "latency-breakdown")]
+            let breakdown = ctx.server.latency_breakdown();
+            let cpu = read_server_thread_cpu();
+            NetworkPhaseStart {
+                counted,
+                path_counts,
+                sleeps,
+                residents,
+                cpu,
+                #[cfg(feature = "latency-breakdown")]
+                breakdown,
+            }
+        },
+        |_| {
+            let cpu = read_server_thread_cpu();
+            std::thread::yield_now();
+            let path_counts = sum_path_counts(ctx.handle, ctx.partitions);
+            let sleeps = sum_sleeps(ctx.handle, ctx.partitions);
+            let residents = ctx.server.resident_stats();
+            #[cfg(feature = "latency-breakdown")]
+            let breakdown = ctx.server.latency_breakdown();
+            let counted = Counted::of(ctx.handle);
+            NetworkPhaseEnd {
+                counted,
+                path_counts,
+                sleeps,
+                residents,
+                cpu,
+                #[cfg(feature = "latency-breakdown")]
+                breakdown,
+            }
+        },
+    );
+    println!("{report}");
+    load_in_loop(run.load, ctx.listeners, before.counted, after.counted);
+
+    let cmds = report.ops.max(1) as f64;
+    let pc = diff_path_counts(after.path_counts, before.path_counts);
+    println!(
+        "  path counts: {} hand-offs ({} req, {} ans; {:.3}/cmd), {} wake-ups ({} partition, {} edge; {:.3}/cmd)",
+        pc.total_handoffs(),
+        pc.request_handoffs,
+        pc.answer_handoffs,
+        pc.total_handoffs() as f64 / cmds,
+        pc.total_wakeups(),
+        pc.partition_wakeups,
+        pc.edge_wakeups,
+        pc.total_wakeups() as f64 / cmds,
+    );
+
+    let sl = diff_sleeps(after.sleeps, before.sleeps);
+    let total_sleeps = sl.parked + sl.naps + sl.in_ring + sl.in_poll;
+    let spin_note = if ctx.options.spin == Some(0) && !ctx.options.affine {
+        "; note: spin 0 runs as 1 without a resident"
+    } else {
+        ""
+    };
+    println!(
+        "  partition sleeps: {} parked, {} naps, {} in log, {} in poller, {} bells rung ({:.3} sleeps/cmd){spin_note}",
+        sl.parked,
+        sl.naps,
+        sl.in_ring,
+        sl.in_poll,
+        sl.rung,
+        total_sleeps as f64 / cmds,
+    );
+
+    print_resident_delta(
+        "resident",
+        &before.residents,
+        &after.residents,
+        Some(report.ops),
+    );
+
+    if let (Some(b_cpu), Some(a_cpu)) = (before.cpu, after.cpu) {
+        let d = a_cpu.delta(&b_cpu);
+        let src = if d.uses_schedstat() {
+            "schedstat"
+        } else {
+            "proc stat"
+        };
+        let us_per_cmd = d.total_ms() * 1_000.0 / cmds;
+        println!(
+            "  server thread cpu: partitions {:.2} ms ({} ms user, {} ms sys, {} threads), edges {:.2} ms ({} ms user, {} ms sys, {} threads), total {:.2} ms ({us_per_cmd:.2} µs/cmd) [{src}]",
+            d.partition_ms(),
+            d.partition_user_ms(),
+            d.partition_system_ms(),
+            d.partition_threads,
+            d.edge_ms(),
+            d.edge_user_ms(),
+            d.edge_system_ms(),
+            d.edge_threads,
+            d.total_ms(),
+        );
+    }
+
+    #[cfg(feature = "latency-breakdown")]
+    print_latency_breakdown(breakdown_label, &before.breakdown, &after.breakdown);
+}
+
+fn run_network_idle(
+    ctx: &NetworkContext<'_>,
+    target: &NetworkTarget,
+    clients: usize,
+    duration: Duration,
+) {
+    struct IdleSnap {
+        at: Instant,
+        sleeps: Sleeps,
+        residents: Vec<ResidentStats>,
+        cpu: Option<ServerThreadCpu>,
+    }
+    let (before, after) = hold_idle_network(
+        target.clone(),
+        clients,
+        duration,
+        || IdleSnap {
+            sleeps: sum_sleeps(ctx.handle, ctx.partitions),
+            residents: ctx.server.resident_stats(),
+            cpu: read_server_thread_cpu(),
+            at: Instant::now(),
+        },
+        |_| IdleSnap {
+            at: Instant::now(),
+            cpu: read_server_thread_cpu(),
+            sleeps: sum_sleeps(ctx.handle, ctx.partitions),
+            residents: ctx.server.resident_stats(),
+        },
+    );
+    let wall = after.at.saturating_duration_since(before.at);
+    let wall_ms = wall.as_secs_f64() * 1_000.0;
+    println!(
+        "network idle: {} silent connections held for {:.2} s",
+        clients.max(1),
+        wall.as_secs_f64(),
+    );
+    if let (Some(b_cpu), Some(a_cpu)) = (before.cpu, after.cpu) {
+        let d = a_cpu.delta(&b_cpu);
+        let src = if d.uses_schedstat() {
+            "schedstat"
+        } else {
+            "proc stat"
+        };
+        let pct = if wall_ms > 0.0 {
+            100.0 * d.total_ms() / wall_ms
+        } else {
+            0.0
+        };
+        println!(
+            "  server thread cpu (idle): partitions {:.2} ms ({} ms user, {} ms sys, {} threads), edges {:.2} ms ({} ms user, {} ms sys, {} threads), total {:.2} ms ({pct:.3}% of wall) [{src}]",
+            d.partition_ms(),
+            d.partition_user_ms(),
+            d.partition_system_ms(),
+            d.partition_threads,
+            d.edge_ms(),
+            d.edge_user_ms(),
+            d.edge_system_ms(),
+            d.edge_threads,
+            d.total_ms(),
+        );
+    }
+    let sl = diff_sleeps(after.sleeps, before.sleeps);
+    println!(
+        "  partition sleeps (idle): {} parked, {} naps, {} in log, {} in poller, {} bells rung",
+        sl.parked, sl.naps, sl.in_ring, sl.in_poll, sl.rung
+    );
+    print_resident_delta("resident (idle)", &before.residents, &after.residents, None);
 }

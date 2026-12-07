@@ -63,16 +63,21 @@ pub mod view;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
-use zr_client::{Client, Reply, RequestId};
+use zr_client::rustls::{RootCertStore, pki_types::CertificateDer};
+use zr_client::{
+    AffineClient, AffinePipeline, Client, Message, Outbound, Pipeline, Reply, RequestId,
+};
 use zr_core::RoutingSeed;
 use zr_runtime::{Call, Handle, Outcome};
+use zr_server::TlsSettings;
 use zr_testkit::Ledger;
 
 use load::IdemKeys;
@@ -644,10 +649,251 @@ pub fn network_shm(
     )
 }
 
+/// Generates a self-signed TLS certificate for `localhost` together with a
+/// client root store that trusts only that certificate, for in-process TLS
+/// benchmark runs.
+pub fn localhost_tls() -> io::Result<(TlsSettings, RootCertStore)> {
+    let settings = TlsSettings::self_signed(&["localhost"])
+        .map_err(|e| io::Error::other(format!("no self-signed certificate: {e}")))?;
+    let cert = settings
+        .cert_chain
+        .first()
+        .ok_or_else(|| io::Error::other("self-signed settings held no certificate"))?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert.as_ref().to_vec()))
+        .map_err(|e| io::Error::other(format!("failed to trust self-signed certificate: {e}")))?;
+    Ok((settings, roots))
+}
+
+/// Milliseconds per Linux `/proc/<pid>/task/<tid>/stat` clock tick (`USER_HZ = 100`).
+const PROC_TICK_MS: u64 = 10;
+
+/// Cumulative user and system processor time of the server's partition and edge
+/// threads (`zr-part-*` and `zr-edge-*`), read per thread from
+/// `/proc/self/task/*/stat` (and `schedstat` when active) on Linux so benchmark
+/// client threads in the same process are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServerThreadCpu {
+    /// Number of `zr-part-*` threads observed.
+    pub partition_threads: usize,
+    /// Summed user-mode ticks (`10 ms` per tick) of `zr-part-*` threads.
+    pub partition_user_ticks: u64,
+    /// Summed kernel-mode ticks (`10 ms` per tick) of `zr-part-*` threads.
+    pub partition_system_ticks: u64,
+    /// Summed `schedstat` CPU execution nanoseconds of `zr-part-*` threads,
+    /// when `/proc/self/task/*/schedstat` is readable and active.
+    pub partition_exec_nanos: Option<u64>,
+    /// Number of `zr-edge-*` threads observed.
+    pub edge_threads: usize,
+    /// Summed user-mode ticks (`10 ms` per tick) of `zr-edge-*` threads.
+    pub edge_user_ticks: u64,
+    /// Summed kernel-mode ticks (`10 ms` per tick) of `zr-edge-*` threads.
+    pub edge_system_ticks: u64,
+    /// Summed `schedstat` CPU execution nanoseconds of `zr-edge-*` threads,
+    /// when `/proc/self/task/*/schedstat` is readable and active.
+    pub edge_exec_nanos: Option<u64>,
+}
+
+impl ServerThreadCpu {
+    /// Returns the processor time accumulated between `before` and `self`.
+    pub fn delta(&self, before: &ServerThreadCpu) -> ServerThreadCpu {
+        ServerThreadCpu {
+            partition_threads: self.partition_threads.max(before.partition_threads),
+            partition_user_ticks: self
+                .partition_user_ticks
+                .saturating_sub(before.partition_user_ticks),
+            partition_system_ticks: self
+                .partition_system_ticks
+                .saturating_sub(before.partition_system_ticks),
+            partition_exec_nanos: self
+                .partition_exec_nanos
+                .zip(before.partition_exec_nanos)
+                .map(|(after, start)| after.saturating_sub(start)),
+            edge_threads: self.edge_threads.max(before.edge_threads),
+            edge_user_ticks: self.edge_user_ticks.saturating_sub(before.edge_user_ticks),
+            edge_system_ticks: self
+                .edge_system_ticks
+                .saturating_sub(before.edge_system_ticks),
+            edge_exec_nanos: self
+                .edge_exec_nanos
+                .zip(before.edge_exec_nanos)
+                .map(|(after, start)| after.saturating_sub(start)),
+        }
+    }
+
+    /// Whether both partition and edge totals carry nanosecond `schedstat`
+    /// measurements instead of 10 ms `stat` ticks.
+    pub fn uses_schedstat(&self) -> bool {
+        self.partition_exec_nanos.is_some() && self.edge_exec_nanos.is_some()
+    }
+
+    /// Partition user-mode processor time in milliseconds from `stat` ticks.
+    pub fn partition_user_ms(&self) -> u64 {
+        self.partition_user_ticks * PROC_TICK_MS
+    }
+
+    /// Partition kernel-mode processor time in milliseconds from `stat` ticks.
+    pub fn partition_system_ms(&self) -> u64 {
+        self.partition_system_ticks * PROC_TICK_MS
+    }
+
+    /// Edge user-mode processor time in milliseconds from `stat` ticks.
+    pub fn edge_user_ms(&self) -> u64 {
+        self.edge_user_ticks * PROC_TICK_MS
+    }
+
+    /// Edge kernel-mode processor time in milliseconds from `stat` ticks.
+    pub fn edge_system_ms(&self) -> u64 {
+        self.edge_system_ticks * PROC_TICK_MS
+    }
+
+    /// Total partition-thread processor time in milliseconds (nanosecond
+    /// `schedstat` when available, otherwise `stat` ticks).
+    pub fn partition_ms(&self) -> f64 {
+        if self.uses_schedstat() {
+            self.partition_exec_nanos.unwrap_or(0) as f64 / 1_000_000.0
+        } else {
+            (self.partition_user_ticks + self.partition_system_ticks) as f64 * PROC_TICK_MS as f64
+        }
+    }
+
+    /// Total edge-thread processor time in milliseconds (nanosecond
+    /// `schedstat` when available, otherwise `stat` ticks).
+    pub fn edge_ms(&self) -> f64 {
+        if self.uses_schedstat() {
+            self.edge_exec_nanos.unwrap_or(0) as f64 / 1_000_000.0
+        } else {
+            (self.edge_user_ticks + self.edge_system_ticks) as f64 * PROC_TICK_MS as f64
+        }
+    }
+
+    /// Combined partition and edge thread processor time in milliseconds.
+    pub fn total_ms(&self) -> f64 {
+        self.partition_ms() + self.edge_ms()
+    }
+}
+
+/// Parses `(comm, utime_ticks, stime_ticks)` from one line of Linux
+/// `/proc/<pid>/task/<tid>/stat`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_task_stat(stat: &str) -> Option<(&str, u64, u64)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close < open + 1 {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let after = stat.get(close + 1..)?;
+    let mut fields = after.split_whitespace();
+    let user = fields.nth(11)?.parse().ok()?;
+    let system = fields.next()?.parse().ok()?;
+    Some((comm, user, system))
+}
+
+/// Parses CPU execution time in nanoseconds (field 0) from Linux
+/// `/proc/<pid>/task/<tid>/schedstat`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_schedstat_nanos(text: &str) -> Option<u64> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// Reads cumulative processor time of this process's `zr-part-*` and
+/// `zr-edge-*` threads on Linux, excluding benchmark client threads. Returns
+/// `None` on non-Linux platforms or if `/proc/self/task` cannot be read.
+pub fn read_server_thread_cpu() -> Option<ServerThreadCpu> {
+    #[cfg(target_os = "linux")]
+    {
+        let entries = std::fs::read_dir("/proc/self/task").ok()?;
+        let mut cpu = ServerThreadCpu::default();
+        let mut part_ns = 0u64;
+        let mut edge_ns = 0u64;
+        let mut schedstat_ok = true;
+        let mut any_schedstat_nonzero = false;
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+                continue;
+            };
+            let Some((comm, user, system)) = parse_task_stat(&stat) else {
+                continue;
+            };
+            let is_part = comm.starts_with("zr-part-");
+            let is_edge = !is_part && comm.starts_with("zr-edge-");
+            if !is_part && !is_edge {
+                continue;
+            }
+            if is_part {
+                cpu.partition_threads += 1;
+                cpu.partition_user_ticks += user;
+                cpu.partition_system_ticks += system;
+            } else {
+                cpu.edge_threads += 1;
+                cpu.edge_user_ticks += user;
+                cpu.edge_system_ticks += system;
+            }
+            if schedstat_ok {
+                match std::fs::read_to_string(path.join("schedstat"))
+                    .ok()
+                    .and_then(|s| parse_schedstat_nanos(&s))
+                {
+                    Some(ns) => {
+                        if ns > 0 {
+                            any_schedstat_nonzero = true;
+                        }
+                        if is_part {
+                            part_ns = part_ns.saturating_add(ns);
+                        } else {
+                            edge_ns = edge_ns.saturating_add(ns);
+                        }
+                    }
+                    None => schedstat_ok = false,
+                }
+            }
+        }
+        if schedstat_ok && any_schedstat_nonzero {
+            cpu.partition_exec_nanos = Some(part_ns);
+            cpu.edge_exec_nanos = Some(edge_ns);
+        }
+        Some(cpu)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Parameters for a native-protocol network benchmark phase.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkRun<'a> {
+    /// Number of concurrent client connections (clamped to at least 1).
+    pub clients: usize,
+    /// Command load specification.
+    pub load: &'a Load,
+    /// Duration each client sends commands.
+    pub duration: Duration,
+    /// Maximum commands in flight per client (clamped to at least 1).
+    pub depth: usize,
+    /// Commands per batch frame, or `0` for one command per frame.
+    pub batch: usize,
+}
+
+/// How benchmark clients connect to a server in [`network_measured`] and
+/// [`hold_idle_network`].
 #[derive(Clone)]
-enum NetworkTarget {
+pub enum NetworkTarget {
+    /// Ordinary native TCP connection (`Client::connect`).
     Tcp(SocketAddr),
+    /// Local Unix-socket shared-memory ring pair (`Client::connect_shm`).
     Shm(PathBuf),
+    /// Ordinary native TLS (`ALPN zr1`) connection (`Client::connect_tls`).
+    TcpTls(SocketAddr, Arc<RootCertStore>),
+    /// Partition-affine native TCP client (`AffineClient::connect` + `warm`).
+    Affine(SocketAddr),
+    /// Partition-affine native TLS (`ALPN zr1`) client
+    /// (`AffineClient::connect_tls` + `warm`).
+    AffineTls(SocketAddr, Arc<RootCertStore>),
 }
 
 impl NetworkTarget {
@@ -655,17 +901,460 @@ impl NetworkTarget {
         match self {
             NetworkTarget::Tcp(_) => "network",
             NetworkTarget::Shm(_) => "network (shm)",
+            NetworkTarget::TcpTls(_, _) => "network (tls)",
+            NetworkTarget::Affine(_) => "network (affine)",
+            NetworkTarget::AffineTls(_, _) => "network (affine, tls)",
         }
     }
 
-    fn connect(&self) -> Client {
+    fn connect(&self) -> BenchClient {
         match self {
-            NetworkTarget::Tcp(addr) => Client::connect(addr).expect("could not connect"),
-            NetworkTarget::Shm(path) => {
-                Client::connect_shm(path).expect("could not connect over shared memory")
+            NetworkTarget::Tcp(addr) => {
+                BenchClient::Ordinary(Box::new(Client::connect(addr).expect("could not connect")))
+            }
+            NetworkTarget::Shm(path) => BenchClient::Ordinary(Box::new(
+                Client::connect_shm(path).expect("could not connect over shared memory"),
+            )),
+            NetworkTarget::TcpTls(addr, roots) => BenchClient::Ordinary(Box::new(
+                Client::connect_tls(addr, "localhost", roots.as_ref().clone())
+                    .expect("could not connect over TLS"),
+            )),
+            NetworkTarget::Affine(addr) => {
+                let mut client = AffineClient::connect(addr).expect("could not connect");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .expect("timeout");
+                assert!(
+                    client.is_affine(),
+                    "server did not advertise partition attachment and routing; enable \
+                     attach_to_partitions and tell_routing"
+                );
+                let _ = client.warm().expect("could not warm affine client");
+                BenchClient::Affine(Box::new(client))
+            }
+            NetworkTarget::AffineTls(addr, roots) => {
+                let mut client =
+                    AffineClient::connect_tls(addr, "localhost", roots.as_ref().clone())
+                        .expect("could not connect over TLS");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .expect("timeout");
+                assert!(
+                    client.is_affine(),
+                    "server did not advertise partition attachment and routing; enable \
+                     attach_to_partitions and tell_routing"
+                );
+                let _ = client.warm().expect("could not warm affine client");
+                BenchClient::Affine(Box::new(client))
             }
         }
     }
+}
+
+enum BenchClient {
+    Ordinary(Box<Client>),
+    Affine(Box<AffineClient>),
+}
+
+impl BenchClient {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            BenchClient::Ordinary(client) => client.set_read_timeout(timeout),
+            BenchClient::Affine(client) => client.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_autoflush(&mut self, on: bool) {
+        match self {
+            BenchClient::Ordinary(client) => client.set_autoflush(on),
+            BenchClient::Affine(client) => client.set_autoflush(on),
+        }
+    }
+
+    fn call(&mut self, message: Message) -> io::Result<Reply> {
+        match self {
+            BenchClient::Ordinary(client) => client.call(message),
+            BenchClient::Affine(client) => client.call(message),
+        }
+    }
+
+    fn pipeline(&mut self, depth: usize) -> BenchPipeline<'_> {
+        match self {
+            BenchClient::Ordinary(client) => BenchPipeline::Ordinary(client.pipeline(depth)),
+            BenchClient::Affine(client) => BenchPipeline::Affine(client.pipeline(depth)),
+        }
+    }
+}
+
+enum BenchPipeline<'a> {
+    Ordinary(Pipeline<'a>),
+    Affine(AffinePipeline<'a>),
+}
+
+impl BenchPipeline<'_> {
+    fn in_flight(&self) -> usize {
+        match self {
+            BenchPipeline::Ordinary(p) => p.in_flight(),
+            BenchPipeline::Affine(p) => p.in_flight(),
+        }
+    }
+
+    fn send(&mut self, message: Message) -> io::Result<RequestId> {
+        match self {
+            BenchPipeline::Ordinary(p) => p.send(message),
+            BenchPipeline::Affine(p) => p.send(message),
+        }
+    }
+
+    fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
+        match self {
+            BenchPipeline::Ordinary(p) => p.send_batch(messages),
+            BenchPipeline::Affine(p) => p.send_batch(messages),
+        }
+    }
+
+    fn recv(&mut self) -> io::Result<Outbound> {
+        match self {
+            BenchPipeline::Ordinary(p) => p.recv(),
+            BenchPipeline::Affine(p) => p.recv(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct GateState {
+    ready: usize,
+    started: bool,
+    done: usize,
+    finished: bool,
+    aborted: bool,
+}
+
+/// Panic-safe two-phase rendezvous between the main benchmark thread and client
+/// worker threads so snapshots bracket pure command traffic (excluding connect,
+/// TLS handshake, `warm()`, and socket teardown).
+struct PhaseGate {
+    total: usize,
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+impl PhaseGate {
+    fn new(total: usize) -> Arc<PhaseGate> {
+        Arc::new(PhaseGate {
+            total,
+            state: Mutex::new(GateState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn abort(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.aborted = true;
+        self.changed.notify_all();
+    }
+
+    fn worker_ready(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.ready += 1;
+        self.changed.notify_all();
+        while !s.started && !s.aborted {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        !s.aborted
+    }
+
+    fn worker_done(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.done += 1;
+        self.changed.notify_all();
+        while !s.finished && !s.aborted {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_all_ready(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.ready < self.total && !s.aborted {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        !s.aborted
+    }
+
+    fn release_start(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.started = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_all_done(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.done < self.total && !s.aborted {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        !s.aborted
+    }
+
+    fn release_finish(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.finished = true;
+        self.changed.notify_all();
+    }
+}
+
+struct GateGuard {
+    gate: Arc<PhaseGate>,
+    active: bool,
+}
+
+impl GateGuard {
+    fn new(gate: &Arc<PhaseGate>) -> GateGuard {
+        GateGuard {
+            gate: Arc::clone(gate),
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.gate.abort();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClientWork {
+    first: u64,
+    load: Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+}
+
+fn network_report_name(
+    label: &str,
+    clients: usize,
+    depth: usize,
+    batch: usize,
+    load: &Load,
+) -> String {
+    if depth == 1 && batch == 0 {
+        format!("{label}: {clients} native clients, one command each on its way, {load}")
+    } else if batch == 0 {
+        format!("{label}: {clients} native clients, {depth} commands each on their way, {load}")
+    } else {
+        format!(
+            "{label}: {clients} native clients, {depth} commands each on their way \
+             in batches of {batch}, {load}"
+        )
+    }
+}
+
+/// Runs `clients` warmed partition-affine native TCP clients against `addr`,
+/// matching [`network`] in load shape and reporting.
+pub fn network_affine(
+    addr: SocketAddr,
+    clients: usize,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    network_measured(
+        NetworkTarget::Affine(addr),
+        NetworkRun {
+            clients,
+            load,
+            duration,
+            depth,
+            batch,
+        },
+        || {},
+        |_| {},
+    )
+    .0
+}
+
+/// Runs `clients` ordinary native TLS (`ALPN zr1`) clients against `addr`,
+/// verifying the server against `roots` for `localhost`.
+pub fn network_tls(
+    addr: SocketAddr,
+    roots: RootCertStore,
+    clients: usize,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    network_measured(
+        NetworkTarget::TcpTls(addr, Arc::new(roots)),
+        NetworkRun {
+            clients,
+            load,
+            duration,
+            depth,
+            batch,
+        },
+        || {},
+        |_| {},
+    )
+    .0
+}
+
+/// Runs `clients` warmed partition-affine native TLS (`ALPN zr1`) clients
+/// against `addr`, verifying the server against `roots` for `localhost`.
+pub fn network_affine_tls(
+    addr: SocketAddr,
+    roots: RootCertStore,
+    clients: usize,
+    load: &Load,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    network_measured(
+        NetworkTarget::AffineTls(addr, Arc::new(roots)),
+        NetworkRun {
+            clients,
+            load,
+            duration,
+            depth,
+            batch,
+        },
+        || {},
+        |_| {},
+    )
+    .0
+}
+
+/// Runs a native-protocol network phase with synchronized `on_ready` and
+/// `on_done` callbacks.
+///
+/// Every client thread connects (and calls [`AffineClient::warm`] for affine
+/// targets) before `on_ready` runs, and holds its connections open until
+/// `on_done` returns, so counter and CPU snapshots cover pure steady-state
+/// command traffic without connect, TLS handshake, attach, or close noise.
+pub fn network_measured<B, A>(
+    target: NetworkTarget,
+    run: NetworkRun<'_>,
+    on_ready: impl FnOnce() -> B,
+    on_done: impl FnOnce(&B) -> A,
+) -> (Report, B, A) {
+    let label = target.label();
+    let load = *run.load;
+    let depth = run.depth.max(1);
+    let batch = run.batch.min(depth);
+    let count = run.clients.max(1);
+    let gate = PhaseGate::new(count);
+    let mut main_guard = GateGuard::new(&gate);
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..count)
+        .map(|c| {
+            let stop = stop.clone();
+            let target = target.clone();
+            let gate = Arc::clone(&gate);
+            let work = ClientWork {
+                first: c as u64 * 1_000_003,
+                load,
+                duration: run.duration,
+                depth,
+                batch,
+            };
+            std::thread::spawn(move || {
+                let mut guard = GateGuard::new(&gate);
+                let share = if work.depth == 1 && work.batch == 0 {
+                    one_at_a_time(&target, work, &stop, Some(&gate))
+                } else {
+                    pipelined(&target, work, &stop, Some(&gate))
+                };
+                guard.disarm();
+                share
+            })
+        })
+        .collect();
+
+    if !gate.wait_all_ready() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a client thread panicked");
+        }
+        panic!("a client thread exited before becoming ready");
+    }
+    let before = on_ready();
+    let started = Instant::now();
+    gate.release_start();
+
+    if !gate.wait_all_done() {
+        main_guard.disarm();
+        for worker in workers {
+            let _ = worker.join().expect("a client thread panicked");
+        }
+        panic!("a client thread exited before completing the run");
+    }
+    let elapsed = started.elapsed();
+    let after = on_done(&before);
+    gate.release_finish();
+    main_guard.disarm();
+
+    let mut report = Report {
+        name: network_report_name(label, run.clients, depth, batch, &load),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed,
+        latency: Histogram::new(),
+        at_most: Some(on_their_way_at_most(run.clients, depth)),
+    };
+    for worker in workers {
+        let (ops, failed, latency, refused) = worker.join().expect("a client thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    (report, before, after)
+}
+
+/// Opens `clients` (at least 1) silent connections against `target`, waits
+/// briefly for the server to settle into its idle state, calls `on_ready`,
+/// holds every connection open without sending for `duration`, calls `on_done`,
+/// and then closes the connections.
+pub fn hold_idle_network<B, A>(
+    target: NetworkTarget,
+    clients: usize,
+    duration: Duration,
+    on_ready: impl FnOnce() -> B,
+    on_done: impl FnOnce(&B) -> A,
+) -> (B, A) {
+    let count = clients.max(1);
+    let mut held = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut client = target.connect();
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("timeout");
+        held.push(client);
+    }
+    let settle = duration.min(Duration::from_millis(50));
+    if !settle.is_zero() {
+        std::thread::sleep(settle);
+    }
+    let before = on_ready();
+    if !duration.is_zero() {
+        std::thread::sleep(duration);
+    }
+    let after = on_done(&before);
+    drop(held);
+    (before, after)
 }
 
 fn network_over(
@@ -686,28 +1375,24 @@ fn network_over(
         .map(|c| {
             let stop = stop.clone();
             let target = target.clone();
-            let first = c as u64 * 1_000_003;
+            let work = ClientWork {
+                first: c as u64 * 1_000_003,
+                load,
+                duration,
+                depth,
+                batch,
+            };
             std::thread::spawn(move || {
-                if depth == 1 && batch == 0 {
-                    one_at_a_time(&target, first, load, duration, &stop)
+                if work.depth == 1 && work.batch == 0 {
+                    one_at_a_time(&target, work, &stop, None)
                 } else {
-                    pipelined(&target, first, load, duration, &stop, depth, batch)
+                    pipelined(&target, work, &stop, None)
                 }
             })
         })
         .collect();
-    let name = if depth == 1 && batch == 0 {
-        format!("{label}: {clients} native clients, one command each on its way, {load}")
-    } else if batch == 0 {
-        format!("{label}: {clients} native clients, {depth} commands each on their way, {load}")
-    } else {
-        format!(
-            "{label}: {clients} native clients, {depth} commands each on their way \
-             in batches of {batch}, {load}"
-        )
-    };
     let mut report = Report {
-        name,
+        name: network_report_name(label, clients, depth, batch, &load),
         ops: 0,
         failed: 0,
         refused: BTreeMap::new(),
@@ -729,30 +1414,48 @@ fn network_over(
     report
 }
 
-/// One client of [`network`] or [`network_shm`] with one command at a time on
-/// its way, for `duration` from when its thread first runs.
+/// One client of [`network`], [`network_shm`], or [`network_measured`] with one
+/// command at a time on its way.
 fn one_at_a_time(
     target: &NetworkTarget,
-    mut next: u64,
-    load: Load,
-    duration: Duration,
+    work: ClientWork,
     stop: &AtomicBool,
+    gate: Option<&PhaseGate>,
 ) -> ClientShare {
-    // The first look at the clock is this one, so that the first command
-    // goes out however late the thread runs or the connection is made.
-    let mut now = Instant::now();
-    let deadline = now + duration;
+    let mut next = work.first;
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
-    let mut idem = load.idem_keys();
-    let mut client = target.connect();
-    client
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("timeout");
+    let mut idem = work.load.idem_keys();
+    let (mut now, deadline, mut client) = match gate {
+        Some(gate) => {
+            let mut client = target.connect();
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("timeout");
+            if !gate.worker_ready() {
+                return (0, 0, latency, BTreeMap::new());
+            }
+            let now = Instant::now();
+            (now, now + work.duration, client)
+        }
+        None => {
+            // The first look at the clock is this one, so that the first
+            // command goes out however late the thread runs or the connection
+            // is made.
+            let now = Instant::now();
+            let mut client = target.connect();
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("timeout");
+            (now, now + work.duration, client)
+        }
+    };
     while now < deadline && !stop.load(Ordering::Relaxed) {
         next += 1;
         let sent = Instant::now();
-        let message = load.message(&KeyBuf::new(next, load.keys), &mut idem);
+        let message = work
+            .load
+            .message(&KeyBuf::new(next, work.load.keys), &mut idem);
         let reply = client.call(message);
         latency.record(sent.elapsed().as_nanos() as u64);
         ops += 1;
@@ -766,97 +1469,121 @@ fn one_at_a_time(
         }
         now = Instant::now();
     }
+    if let Some(gate) = gate {
+        gate.worker_done();
+    }
     (ops, failed, latency, BTreeMap::new())
 }
 
-/// One client of [`network`] or [`network_shm`] that keeps `depth` commands on
-/// their way, in batches of `batch` unless that is 0, for `duration` from when
-/// its thread first runs.
+/// One client of [`network`], [`network_shm`], or [`network_measured`] that
+/// keeps `depth` commands on their way, in batches of `batch` unless that is 0.
 fn pipelined(
     target: &NetworkTarget,
-    mut next: u64,
-    load: Load,
-    duration: Duration,
+    work: ClientWork,
     stop: &AtomicBool,
-    depth: usize,
-    batch: usize,
+    gate: Option<&PhaseGate>,
 ) -> ClientShare {
-    // The first look at the clock is this one, so that the first commands
-    // go out however late the thread runs or the connection is made.
-    let began = Instant::now();
-    let deadline = began + duration;
-    let mut first = Some(began);
+    let mut next = work.first;
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
-    let mut client = target.connect();
-    client
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .expect("timeout");
+    let (began, deadline, mut client) = match gate {
+        Some(gate) => {
+            let mut client = target.connect();
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("timeout");
+            if !gate.worker_ready() {
+                return (0, 0, latency, refused);
+            }
+            let began = Instant::now();
+            (began, began + work.duration, client)
+        }
+        None => {
+            // The first look at the clock is this one, so that the first
+            // commands go out however late the thread runs or the connection is
+            // made.
+            let began = Instant::now();
+            let mut client = target.connect();
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("timeout");
+            (began, began + work.duration, client)
+        }
+    };
+    let mut first = Some(began);
     // What is queued goes out in one write when the client next waits for
     // a reply.
     client.set_autoflush(false);
-    let mut pipeline = client.pipeline(depth);
-    let mut idem = load.idem_keys();
-    let mut command = |n: u64| load.message(&KeyBuf::new(n, load.keys), &mut idem);
-    // When each command on its way was handed to the client.
-    let mut sent: HashMap<RequestId, Instant> = HashMap::with_capacity(depth);
-    let mut messages = Vec::with_capacity(batch);
-    let mut sending = true;
-    'run: loop {
-        sending = sending
-            && first.take().unwrap_or_else(Instant::now) < deadline
-            && !stop.load(Ordering::Relaxed);
-        if sending && batch == 0 {
-            while pipeline.in_flight() < depth {
-                next += 1;
-                let at = Instant::now();
-                match pipeline.send(command(next)) {
-                    Ok(request) => {
-                        sent.insert(request, at);
-                    }
-                    Err(_) => break 'run,
-                }
-            }
-        } else if sending {
-            while pipeline.in_flight() + batch <= depth {
-                messages.clear();
-                for _ in 0..batch {
+    {
+        let mut pipeline = client.pipeline(work.depth);
+        let mut idem = work.load.idem_keys();
+        let mut command = |n: u64| {
+            work.load
+                .message(&KeyBuf::new(n, work.load.keys), &mut idem)
+        };
+        // When each command on its way was handed to the client.
+        let mut sent: HashMap<RequestId, Instant> = HashMap::with_capacity(work.depth);
+        let mut messages = Vec::with_capacity(work.batch);
+        let mut sending = true;
+        'run: loop {
+            sending = sending
+                && first.take().unwrap_or_else(Instant::now) < deadline
+                && !stop.load(Ordering::Relaxed);
+            if sending && work.batch == 0 {
+                while pipeline.in_flight() < work.depth {
                     next += 1;
-                    messages.push(command(next));
+                    let at = Instant::now();
+                    match pipeline.send(command(next)) {
+                        Ok(request) => {
+                            sent.insert(request, at);
+                        }
+                        Err(_) => break 'run,
+                    }
                 }
-                let at = Instant::now();
-                if pipeline.send_batch(&mut messages).is_err() {
-                    break 'run;
-                }
-                for message in &messages {
-                    sent.insert(message.request, at);
+            } else if sending {
+                while pipeline.in_flight() + work.batch <= work.depth {
+                    messages.clear();
+                    for _ in 0..work.batch {
+                        next += 1;
+                        messages.push(command(next));
+                    }
+                    let at = Instant::now();
+                    if pipeline.send_batch(&mut messages).is_err() {
+                        break 'run;
+                    }
+                    for message in &messages {
+                        sent.insert(message.request, at);
+                    }
                 }
             }
+            if sent.is_empty() {
+                break;
+            }
+            let Ok(outbound) = pipeline.recv() else {
+                break;
+            };
+            let Some(at) = sent.remove(&outbound.request) else {
+                continue;
+            };
+            latency.record(at.elapsed().as_nanos() as u64);
+            ops += 1;
+            let why = match outbound.reply {
+                Reply::Accepted { .. } => continue,
+                Reply::Rejected { .. } => "Rejected".to_string(),
+                Reply::Refused(refusal) => format!("{:?}", refusal.code),
+                _ => "Other".to_string(),
+            };
+            failed += 1;
+            *refused.entry(why).or_default() += 1;
         }
-        if sent.is_empty() {
-            break;
+        if !sent.is_empty() {
+            failed += sent.len() as u64;
+            *refused.entry("unanswered".to_string()).or_default() += sent.len() as u64;
         }
-        let Ok(outbound) = pipeline.recv() else {
-            break;
-        };
-        let Some(at) = sent.remove(&outbound.request) else {
-            continue;
-        };
-        latency.record(at.elapsed().as_nanos() as u64);
-        ops += 1;
-        let why = match outbound.reply {
-            Reply::Accepted { .. } => continue,
-            Reply::Rejected { .. } => "Rejected".to_string(),
-            Reply::Refused(refusal) => format!("{:?}", refusal.code),
-            _ => "Other".to_string(),
-        };
-        failed += 1;
-        *refused.entry(why).or_default() += 1;
     }
-    if !sent.is_empty() {
-        failed += sent.len() as u64;
-        *refused.entry("unanswered".to_string()).or_default() += sent.len() as u64;
+    if let Some(gate) = gate {
+        gate.worker_done();
     }
     (ops, failed, latency, refused)
 }
@@ -951,10 +1678,13 @@ impl Args {
     pub fn from_words(args: impl IntoIterator<Item = String>) -> Args {
         let mut pairs = Vec::new();
         let mut words = Vec::new();
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             if let Some(name) = arg.strip_prefix("--") {
-                let value = args.next().unwrap_or_default();
+                let value = match args.peek() {
+                    Some(next) if !next.starts_with("--") => args.next().unwrap_or_default(),
+                    _ => String::new(),
+                };
                 pairs.push((name.to_string(), value));
             } else {
                 words.push(arg);
@@ -1020,13 +1750,13 @@ impl Args {
         }
     }
 
-    /// Whether `--name` is `on`, or `default` when it is not given. Panics
-    /// on any other value, so that a mistyped option does not run another
-    /// benchmark than the one asked for.
+    /// Whether `--name` is `on` (or given bare without a value), or `default`
+    /// when it is not given. Panics on any other value, so that a mistyped
+    /// option does not run another benchmark than the one asked for.
     pub fn switch(&self, name: &str, default: bool) -> bool {
         match self.get(name) {
             None => default,
-            Some("on") => true,
+            Some("on" | "") => true,
             Some("off") => false,
             Some(other) => panic!("--{name} {other}: on or off"),
         }
@@ -1213,5 +1943,73 @@ mod tests {
         drop(caller);
         drop(handle);
         runtime.shutdown();
+    }
+
+    #[test]
+    fn task_stat_and_schedstat_parsers_handle_comm_with_spaces_and_parens() {
+        let line = "4201 (zr-part-0) R 1 4200 4200 0 -1 4194304 12 0 0 0 150 35 0 0 20 0 5 0 99";
+        assert_eq!(parse_task_stat(line), Some(("zr-part-0", 150, 35)));
+
+        let tricky = "9999 (my (weird) thread) S 1 9 9 0 -1 0 0 0 0 0 42 7 0 0 20 0 1 0 1";
+        assert_eq!(parse_task_stat(tricky), Some(("my (weird) thread", 42, 7)));
+
+        assert_eq!(parse_task_stat("bad line without parens"), None);
+        assert_eq!(parse_task_stat("1 )("), None);
+        assert_eq!(parse_task_stat("1 (short) S 1 2"), None);
+
+        assert_eq!(
+            parse_schedstat_nanos("123456789 98765 42\n"),
+            Some(123_456_789)
+        );
+        assert_eq!(parse_schedstat_nanos(""), None);
+        assert_eq!(parse_schedstat_nanos("notanumber 0 0"), None);
+    }
+
+    #[test]
+    fn server_thread_cpu_delta_prefers_schedstat_when_present_and_falls_back_to_ticks() {
+        let before = ServerThreadCpu {
+            partition_threads: 4,
+            partition_user_ticks: 10,
+            partition_system_ticks: 5,
+            partition_exec_nanos: Some(150_000_000),
+            edge_threads: 1,
+            edge_user_ticks: 2,
+            edge_system_ticks: 3,
+            edge_exec_nanos: Some(50_000_000),
+        };
+        let after = ServerThreadCpu {
+            partition_threads: 4,
+            partition_user_ticks: 25,
+            partition_system_ticks: 8,
+            partition_exec_nanos: Some(330_500_000),
+            edge_threads: 1,
+            edge_user_ticks: 4,
+            edge_system_ticks: 4,
+            edge_exec_nanos: Some(80_250_000),
+        };
+        let diff = after.delta(&before);
+        assert!(diff.uses_schedstat());
+        assert_eq!(diff.partition_user_ms(), 150);
+        assert_eq!(diff.partition_system_ms(), 30);
+        assert_eq!(diff.edge_user_ms(), 20);
+        assert_eq!(diff.edge_system_ms(), 10);
+        assert!((diff.partition_ms() - 180.5).abs() < 1e-6);
+        assert!((diff.edge_ms() - 30.25).abs() < 1e-6);
+        assert!((diff.total_ms() - 210.75).abs() < 1e-6);
+
+        let ticks_only = ServerThreadCpu {
+            partition_exec_nanos: None,
+            edge_exec_nanos: None,
+            ..after
+        }
+        .delta(&ServerThreadCpu {
+            partition_exec_nanos: None,
+            edge_exec_nanos: None,
+            ..before
+        });
+        assert!(!ticks_only.uses_schedstat());
+        assert!((ticks_only.partition_ms() - 180.0).abs() < 1e-6);
+        assert!((ticks_only.edge_ms() - 30.0).abs() < 1e-6);
+        assert!((ticks_only.total_ms() - 210.0).abs() < 1e-6);
     }
 }
