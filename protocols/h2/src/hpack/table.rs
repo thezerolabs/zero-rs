@@ -33,15 +33,59 @@ pub(crate) enum StaticMatch {
     None,
 }
 
+const fn bytes_gt(a: &[u8], b: &[u8]) -> bool {
+    let min = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i = 0;
+    while i < min {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+        i += 1;
+    }
+    a.len() > b.len()
+}
+
+const fn sort_static_by_name() -> [u8; STATIC_LEN] {
+    assert!(STATIC_LEN <= u8::MAX as usize);
+    let mut order = [0u8; STATIC_LEN];
+    let mut i = 0;
+    while i < STATIC_LEN {
+        order[i] = i as u8;
+        i += 1;
+    }
+    // Stable insertion sort keeps equal-name entries in ascending static-table
+    // index order so lookups always return the lowest index.
+    let mut i = 1;
+    while i < STATIC_LEN {
+        let key = order[i];
+        let key_name = STATIC_TABLE[key as usize].0;
+        let mut j = i;
+        while j > 0 && bytes_gt(STATIC_TABLE[order[j - 1] as usize].0, key_name) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key;
+        i += 1;
+    }
+    order
+}
+
+/// Zero-based indices into [`STATIC_TABLE`] sorted by field name, breaking
+/// ties by ascending static-table index.
+const STATIC_BY_NAME: [u8; STATIC_LEN] = sort_static_by_name();
+
 /// Looks a field up in the static table. Of several entries with the name,
 /// the one with the lowest index is reported.
 pub(crate) fn static_match(name: &[u8], value: &[u8]) -> StaticMatch {
+    let start = STATIC_BY_NAME.partition_point(|&idx| STATIC_TABLE[idx as usize].0 < name);
     let mut found = StaticMatch::None;
-    for (i, (entry_name, entry_value)) in STATIC_TABLE.iter().enumerate() {
-        if *entry_name != name {
-            continue;
+    for &idx in &STATIC_BY_NAME[start..] {
+        let i = idx as usize;
+        let (entry_name, entry_value) = STATIC_TABLE[i];
+        if entry_name != name {
+            break;
         }
-        if *entry_value == value {
+        if entry_value == value {
             return StaticMatch::Field(i + 1);
         }
         if found == StaticMatch::None {
@@ -225,5 +269,61 @@ mod tests {
         let (name, value) = entry("d", "4");
         table.insert(name, value);
         assert_eq!(table.size(), 34);
+    }
+
+    #[test]
+    fn binary_search_static_match_agrees_with_linear_scan() {
+        fn linear(name: &[u8], value: &[u8]) -> StaticMatch {
+            let mut found = StaticMatch::None;
+            for (i, (n, v)) in STATIC_TABLE.iter().enumerate() {
+                if *n != name {
+                    continue;
+                }
+                if *v == value {
+                    return StaticMatch::Field(i + 1);
+                }
+                if found == StaticMatch::None {
+                    found = StaticMatch::Name(i + 1);
+                }
+            }
+            found
+        }
+
+        // Verify sorted order and ascending index tie-breaking.
+        for pair in STATIC_BY_NAME.windows(2) {
+            let a = pair[0] as usize;
+            let b = pair[1] as usize;
+            assert!(
+                (STATIC_TABLE[a].0, a) < (STATIC_TABLE[b].0, b),
+                "STATIC_BY_NAME out of order at ({a}, {b})"
+            );
+        }
+
+        for &(name, value) in &STATIC_TABLE {
+            assert_eq!(static_match(name, value), linear(name, value));
+            assert_eq!(static_match(name, b""), linear(name, b""));
+            assert_eq!(
+                static_match(name, b"no-such-value"),
+                linear(name, b"no-such-value")
+            );
+        }
+        for probe in [
+            &b""[..],
+            b":",
+            b":authority",
+            b":status",
+            b"accept",
+            b"accept-charset",
+            b"accept-encoding",
+            b"accept-ranges",
+            b"accept-z",
+            b"www-authenticate",
+            b"www-authenticate-extra",
+            b"x-custom",
+            b"zzz",
+        ] {
+            assert_eq!(static_match(probe, b""), linear(probe, b""));
+            assert_eq!(static_match(probe, b"200"), linear(probe, b"200"));
+        }
     }
 }
