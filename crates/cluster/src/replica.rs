@@ -747,6 +747,28 @@ struct Dvc {
     q_rec: u8,
 }
 
+/// Two-member recovery copy in flight while unanchored: fetches the peer's
+/// answered log up to `(head, head_hash)` using read-only requests, then
+/// anchors via a single superblock write either as backup of `view` (when the
+/// peer answered as primary of `view` in normal status) or into `view + 1` in
+/// view-change status without a pre-vote.
+#[derive(Copy, Clone, Debug)]
+struct PairRecovery {
+    peer: u16,
+    view: u64,
+    from_normal_primary: bool,
+    log_view: u64,
+    commit: u64,
+    head: u64,
+    head_hash: u64,
+    anchored_written: bool,
+    last_progress: Nanos,
+}
+
+const PAIR_BOTH_UNANCHORED_REASON: &str =
+    "both members of the two-member group are without an anchor";
+const PAIR_LAST_VIEW_REASON: &str = "two-member recovery cannot raise past the last view";
+
 /// Whether the followed log's chain hash at the recorded commit point has
 /// been checked during this unanchored recovery run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1260,6 +1282,8 @@ pub struct Replica {
     nonce: u64,
     answers: Vec<Option<(u64, u64, u64)>>,
     recovery_sent: Nanos,
+    /// Active two-member recovery copy (only populated when `members.len() == 2`).
+    pair_recovery: Option<PairRecovery>,
     // Fetching, repairing, serving and reading back.
     fetch: BTreeMap<u64, Fetch>,
     arrived: BTreeMap<u64, Bytes>,
@@ -1539,6 +1563,7 @@ impl Replica {
             nonce: 0,
             answers: vec![None; n],
             recovery_sent: now,
+            pair_recovery: None,
             fetch: BTreeMap::new(),
             arrived: BTreeMap::new(),
             repairs: BTreeMap::new(),
@@ -1890,7 +1915,14 @@ impl Replica {
                 self.tick_crossing(now, out);
             }
             Status::Recovering => {
-                if self.member_role != MemberRole::Retired
+                if let Some(pr) = self.pair_recovery {
+                    if !pr.anchored_written
+                        && self.transfer.is_none()
+                        && now >= pr.last_progress.saturating_add(self.cfg.election_timeout)
+                    {
+                        self.begin_recovery(now, out);
+                    }
+                } else if self.member_role != MemberRole::Retired
                     && now >= self.recovery_sent + self.cfg.request_timeout
                 {
                     self.send_all(Body::Recovery { nonce: self.nonce }, out);
@@ -2229,6 +2261,9 @@ impl Replica {
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
             Body::Epoch { .. } => {}
+            Body::Headers { .. } if self.pair_recovery.is_some() => {
+                self.on_headers(now, from, view, body, out)
+            }
             _ if self.status == Status::Recovering => {}
             Body::PreVote { nonce } => self.on_pre_vote(now, from, nonce, out),
             Body::PreVoteAnswer { nonce, yes } => {
@@ -3908,6 +3943,7 @@ impl Replica {
             .retain(|&node| self.members.position_of_node(node).is_some());
         self.asking = None;
         self.sync = None;
+        self.pair_recovery = None;
         self.probe = None;
         self.early.clear();
         self.barred = false;
@@ -4302,6 +4338,7 @@ impl Replica {
         if self.status == Status::Stopped
             || self.status == Status::Crossing
             || self.adopting.is_some()
+            || self.pair_recovery.is_some()
         {
             return;
         }
@@ -5881,6 +5918,7 @@ impl Replica {
             // recovering, and says only where its log starts (D311,
             // D369).
             if self.member_role != MemberRole::Member
+                || self.pair_recovery.is_some()
                 || self.log_view == 0
                 || self.log_view != self.view
             {
@@ -6426,6 +6464,7 @@ impl Replica {
         }
         self.asking = None;
         self.sync = None;
+        self.pair_recovery = None;
         self.probe = None;
         self.early.clear();
         self.install = None;
@@ -6456,7 +6495,14 @@ impl Replica {
                 self.advance_readable();
                 return;
             }
-            Status::Recovering => {}
+            Status::Recovering => {
+                if let Some(pr) = self.pair_recovery {
+                    if !pr.anchored_written {
+                        self.sync_progress(now, out);
+                    }
+                    self.finish_pair_recovery(now, out);
+                }
+            }
             Status::ViewChange => {
                 self.view_change_progress(now, out);
                 if self.install.is_some() {
@@ -7464,7 +7510,9 @@ impl Replica {
             }
             return;
         }
-        if self.record.epoch > 0 && (!self.anchored || self.sb_durable.recovering) {
+        if (self.record.epoch > 0 || self.members.len() == 2)
+            && (!self.anchored || self.sb_durable.recovering)
+        {
             return;
         }
         let Some(s) = &self.sync else {
@@ -8097,6 +8145,9 @@ impl Replica {
     fn begin_recovery(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.counters.recoveries += 1;
         self.pending_mark = None;
+        if self.pair_recovery.is_some() {
+            self.transfer = None;
+        }
         if self.member_role == MemberRole::Member && self.members.len() == 1 {
             // A single member has no peer to recover from and must stay idle.
             self.enter_idle("single member cannot recover without a peer", out);
@@ -8121,7 +8172,21 @@ impl Replica {
     }
 
     fn on_recovery(&mut self, from: u16, is_member: bool, nonce: u64, out: &mut Vec<Output>) {
-        if self.status != Status::Normal
+        let is_pair = self.members.len() == 2 && is_member;
+        if is_pair
+            && self.member_role == MemberRole::Member
+            && !self.anchored
+            && self.status == Status::Recovering
+            && self.pair_recovery.is_none()
+        {
+            self.wait_reason = Some(PAIR_BOTH_UNANCHORED_REASON);
+            return;
+        }
+        let status_ok = self.status == Status::Normal
+            || (is_pair
+                && self.status == Status::ViewChange
+                && !self.install.as_ref().is_some_and(|i| i.written));
+        if !status_ok
             || self.member_role != MemberRole::Member
             || !self.anchored
             || !self.epoch_durable()
@@ -8142,16 +8207,26 @@ impl Replica {
             self.acks_mem[pos] = 0;
             self.recovered[pos] = self.round + 1;
         }
+        if is_pair
+            && (self.sb_durable.view != self.log_view || self.sb_durable.voted_view < self.view)
+        {
+            return;
+        }
         let head = self.log.head();
+        let head_hash = match self.log.hash_at(head) {
+            Some(h) => h,
+            None if is_pair => return,
+            None => 0,
+        };
         let body = Body::RecoveryResponse {
             nonce,
             commit: self.commit,
             head,
             incarnation: 0,
             incarnation_at: 0,
-            normal: true,
+            normal: self.status == Status::Normal,
             log_view: self.log_view,
-            head_hash: self.log.hash_at(head).unwrap_or(0),
+            head_hash,
         };
         self.send(from, body, out);
     }
@@ -8169,6 +8244,8 @@ impl Replica {
             commit,
             head,
             normal,
+            log_view,
+            head_hash,
             ..
         } = body
         else {
@@ -8191,16 +8268,22 @@ impl Replica {
             self.maybe_clear_lost_memory();
             return;
         }
-        if self.status != Status::Recovering
-            || nonce != self.nonce
-            || !normal
-            || view < self.record.first_view
+        if self.status != Status::Recovering || nonce != self.nonce || view < self.record.first_view
         {
             return;
         }
         let Some(pos) = self.members.position_of_node(from) else {
             return;
         };
+        if self.members.len() == 2 && self.member_role == MemberRole::Member {
+            self.on_pair_recovery_response(
+                now, from, view, normal, log_view, commit, head, head_hash,
+            );
+            return;
+        }
+        if !normal {
+            return;
+        }
         if let Some((prev_view, prev_commit, prev_head)) = self.answers[pos]
             && (view, commit, head) < (prev_view, prev_commit, prev_head)
         {
@@ -8248,6 +8331,221 @@ impl Replica {
         self.view_head = self.view_head.min(head);
         if let Some(s) = self.sync.as_mut() {
             s.goal = head;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_pair_recovery_response(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        view: u64,
+        normal: bool,
+        log_view: u64,
+        commit: u64,
+        head: u64,
+        head_hash: u64,
+    ) {
+        if self.pair_recovery.is_some() {
+            return;
+        }
+        let from_normal_primary = normal && from == self.primary_of(view);
+        if log_view < self.record.first_view
+            || log_view > view
+            || (from_normal_primary && log_view != view)
+            || commit > head
+            || (head == 0 && head_hash != 0)
+            || head < self.log.base()
+            || (self.record.epoch > 0 && (head < self.record.q || commit < self.record.q))
+            || (head == self.log.base() && self.log.base_hash().is_some_and(|bh| bh != head_hash))
+        {
+            self.counters.anomalies += 1;
+            return;
+        }
+        if let Some(rec) = self.recorded.as_mut()
+            && view < rec.log_view
+        {
+            if !rec.low_view_noted {
+                rec.low_view_noted = true;
+                self.counters.anomalies += 1;
+            }
+            return;
+        }
+        if !from_normal_primary && view >= LAST_VIEW {
+            self.wait_reason = Some(PAIR_LAST_VIEW_REASON);
+            return;
+        }
+        if matches!(
+            self.wait_reason,
+            Some(PAIR_BOTH_UNANCHORED_REASON | PAIR_LAST_VIEW_REASON)
+        ) {
+            self.wait_reason = None;
+        }
+        if self.mark != AreaMark::None {
+            self.pending_mark = Some(HealingMark::from_round(view, head, from_normal_primary));
+        }
+        self.pair_recovery = Some(PairRecovery {
+            peer: from,
+            view,
+            from_normal_primary,
+            log_view,
+            commit,
+            head,
+            head_hash,
+            anchored_written: false,
+            last_progress: now,
+        });
+        let mut s = self.new_sync(from, true);
+        s.goal = head;
+        self.sync = Some(s);
+        self.primary_commit = commit;
+    }
+
+    fn finish_pair_recovery(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let Some(pr) = self.pair_recovery else {
+            return;
+        };
+        let target_view = if pr.from_normal_primary {
+            pr.view
+        } else {
+            pr.view + 1
+        };
+        if pr.anchored_written {
+            if self.epoch_durable()
+                && !self.sb_durable.recovering
+                && self.sb_durable.view == pr.log_view
+                && self.sb_durable.voted_view == target_view
+            {
+                let Some(pr) = self.pair_recovery.take() else {
+                    return;
+                };
+                if pr.from_normal_primary {
+                    self.clear_view_state(out);
+                    self.become_backup(now, out);
+                    self.primary_commit = pr.commit;
+                    self.view_head = self.view_head.min(pr.head);
+                    if let Some(s) = self.sync.as_mut() {
+                        s.goal = pr.head;
+                        s.matched = pr.head;
+                        s.shown = pr.head;
+                        s.shown_hash = pr.head_hash;
+                    }
+                    if self.lost_memory {
+                        self.start_voted_view = self.start_voted_view.max(pr.view);
+                        self.lost_goal = Some((pr.view, pr.head));
+                        self.maybe_clear_lost_memory();
+                    }
+                    self.ack(now, out);
+                } else {
+                    self.status = Status::ViewChange;
+                    self.clear_view_state(out);
+                    self.counters.view_changes += 1;
+                    self.deadline = now + self.spread();
+                    self.heard_at(now);
+                    if self.lost_memory {
+                        self.start_voted_view = self.start_voted_view.max(pr.view);
+                    }
+                    out.push(Output::Role {
+                        epoch: self.record.epoch,
+                        view: self.view,
+                        role: Role::ViewChange,
+                    });
+                    self.view_change_progress(now, out);
+                }
+            }
+            return;
+        }
+        let Some(s) = &self.sync else {
+            return;
+        };
+        if !s.want.is_empty()
+            || s.matched < pr.head
+            || self.log.base_hash().is_none()
+            || self.writes > 0
+            || self.held < pr.head
+            || self.log.faulty().range(..=pr.head).next().is_some()
+        {
+            return;
+        }
+        self.check_recorded(out);
+        if self
+            .recorded
+            .is_some_and(|rec| rec.check != CommitCheck::Passed)
+        {
+            return;
+        }
+        if self.past.range(..=pr.head).next().is_some() {
+            return;
+        }
+        if self.log.hash_at(pr.head) != Some(pr.head_hash) {
+            self.begin_recovery(now, out);
+            return;
+        }
+        if pr.head < self.commit.max(self.commit_mem) {
+            self.counters.anomalies += 1;
+            return;
+        }
+        if self.log.head() > pr.head {
+            if !self.room() || !self.truncate(pr.head, out) {
+                return;
+            }
+            if !self.past.is_empty() {
+                self.counters.truncated += self.past.len() as u64;
+                self.past.clear();
+            }
+            return;
+        }
+        if !self.past.is_empty() {
+            if !self.room() {
+                return;
+            }
+            self.issue(DiskOp::Truncate { after: pr.head }, Pending::Truncate, out);
+            self.counters.truncated += self.past.len() as u64;
+            self.past.clear();
+            return;
+        }
+        if !self.room() || self.adopting.is_some() {
+            return;
+        }
+        let capped_commit = self.r9_cap(pr.commit.min(pr.head));
+        let next_commit =
+            if capped_commit > self.commit && self.log.hash_at(capped_commit).is_some() {
+                capped_commit
+            } else {
+                self.commit
+            };
+        if self.log.hash_at(next_commit).is_none() || self.log.base_hash().is_none() {
+            self.counters.anomalies += 1;
+            return;
+        }
+        if next_commit > self.commit {
+            self.commit = next_commit;
+            self.commit_mem = self.commit_mem.max(next_commit);
+            self.prune_queued_at();
+            self.blocked_since = None;
+            out.push(Output::Committed {
+                lsn: Lsn(next_commit),
+            });
+        }
+        self.recorded = None;
+        self.log_view = pr.log_view;
+        self.view = target_view;
+        self.sync = None;
+        self.fetch.retain(|_, f| f.kind != Kind::Append);
+        self.arrived.clear();
+        if !self.epoch_durable() || self.pending_mark.is_some() {
+            self.area_dirty = true;
+        }
+        self.anchored = true;
+        self.hint_only = false;
+        self.wait_reason = None;
+        if let Some(m) = self.pending_mark.take() {
+            self.mark = AreaMark::Mark(m);
+            self.area_dirty = true;
+        }
+        let _ = self.write_superblock(out);
+        if let Some(p) = self.pair_recovery.as_mut() {
+            p.anchored_written = true;
         }
     }
 
@@ -9020,21 +9318,37 @@ impl Replica {
         let Some(s) = &self.sync else {
             return;
         };
-        if from != s.source || view != self.view {
-            return;
-        }
-        if s.exact {
-            let Some(inst) = &self.install else {
+        if let Some(pr) = self.pair_recovery {
+            if pr.anchored_written || from != pr.peer || view < pr.view {
                 return;
-            };
-            if (log_view, head, head_hash) != (inst.log_view, inst.head, inst.head_hash) {
+            }
+            let changed = view != pr.view
+                || (pr.from_normal_primary && !normal)
+                || (log_view, head, head_hash) != (pr.log_view, pr.head, pr.head_hash);
+            if changed {
+                self.begin_recovery(now, out);
                 return;
+            }
+            if let Some(p) = self.pair_recovery.as_mut() {
+                p.last_progress = now;
             }
         } else {
-            if !normal || self.status != Status::Normal {
+            if from != s.source || view != self.view {
                 return;
             }
-            self.heard_at(now);
+            if s.exact {
+                let Some(inst) = &self.install else {
+                    return;
+                };
+                if (log_view, head, head_hash) != (inst.log_view, inst.head, inst.head_hash) {
+                    return;
+                }
+            } else {
+                if !normal || self.status != Status::Normal {
+                    return;
+                }
+                self.heard_at(now);
+            }
         }
         let Some(s) = self.sync.as_mut() else {
             return;
@@ -9051,6 +9365,12 @@ impl Replica {
         }
         if base > after {
             let want_empty = s.want.is_empty();
+            if let Some(pr) = self.pair_recovery
+                && (base > pr.head || (base == pr.head && base_hash != pr.head_hash))
+            {
+                self.begin_recovery(now, out);
+                return;
+            }
             // A log that reaches the base with the same chain hash equals
             // the source's up to there; any other needs the source's
             // snapshot (D367), unless that snapshot would be refused: then
@@ -9089,6 +9409,9 @@ impl Replica {
             }
         }
         if after_hash != s.shown_hash {
+            if self.pair_recovery.is_some() {
+                self.begin_recovery(now, out);
+            }
             return;
         }
         for mh in headers {
@@ -9097,9 +9420,28 @@ impl Replica {
             else {
                 return;
             };
-            if h.first.0 != shown + 1 || h.parent != shown_hash || !self.take_header(now, mh, out) {
+            if let Some(pr) = self.pair_recovery {
+                if h.first.0 != shown + 1 || h.parent != shown_hash || h.last().0 > pr.head {
+                    self.begin_recovery(now, out);
+                    return;
+                }
+                if !self.take_header(now, mh, out) {
+                    break;
+                }
+            } else if h.first.0 != shown + 1
+                || h.parent != shown_hash
+                || !self.take_header(now, mh, out)
+            {
                 break;
             }
+        }
+        if let Some(pr) = self.pair_recovery
+            && self.sync.as_ref().is_some_and(|s| {
+                s.shown > pr.head || (s.shown == pr.head && s.shown_hash != pr.head_hash)
+            })
+        {
+            self.begin_recovery(now, out);
+            return;
         }
         self.drain_early(now, out);
     }
@@ -9239,7 +9581,9 @@ impl Replica {
         frame: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
-        let Some(f) = self.fetch.get(&first) else {
+        let Some((f_hash, f_kind, f_peer)) =
+            self.fetch.get(&first).map(|f| (f.hash, f.kind, f.peer))
+        else {
             return;
         };
         // A peer without the batch: the request goes to the next peer when
@@ -9252,7 +9596,16 @@ impl Replica {
         // release past that position, which is what this log waits for
         // (DX15136).
         let Some(frame) = frame else {
-            if base >= first && f.hash == hash && !self.would_refuse(base) {
+            if let Some(pr) = self.pair_recovery {
+                if pr.anchored_written {
+                    return;
+                }
+                if from == pr.peer && f_hash == hash && base < first {
+                    self.begin_recovery(now, out);
+                    return;
+                }
+            }
+            if base >= first && f_hash == hash && !self.would_refuse(base) {
                 // A batch to append that a peer other than the source of the
                 // sync released, while that source has answered within the
                 // hold timeout: the source keeps its log for this replica,
@@ -9268,10 +9621,10 @@ impl Replica {
                         .is_some_and(|at| now < at.saturating_add(self.hold_timeout()));
                     (s.source != from && recent).then_some(s.source)
                 });
-                if f.kind == Kind::Append
+                if f_kind == Kind::Append
                     && let Some(source) = source
                 {
-                    if f.peer == from
+                    if f_peer == from
                         && let Some(f) = self.fetch.get_mut(&first)
                     {
                         f.peer = source;
@@ -9280,7 +9633,7 @@ impl Replica {
                     }
                     return;
                 }
-                let need = match f.kind {
+                let need = match f_kind {
                     Kind::Replace => self.log.starting(first).map(|e| e.last),
                     // The end of a batch that cannot be read is not known:
                     // the peer's snapshot takes its place from the peer's
@@ -9293,10 +9646,10 @@ impl Replica {
             }
             return;
         };
-        if f.hash != hash || frame.len() > self.cfg.max_batch_bytes {
+        if f_hash != hash || frame.len() > self.cfg.max_batch_bytes {
             return;
         }
-        let kind = f.kind;
+        let kind = f_kind;
         let Ok((h, marked)) = check_replica_batch(&frame) else {
             return;
         };
@@ -9313,6 +9666,11 @@ impl Replica {
             && s.source == from
         {
             s.answered = Some(now);
+        }
+        if let Some(pr) = self.pair_recovery.as_mut()
+            && pr.peer == from
+        {
+            pr.last_progress = now;
         }
         match kind {
             Kind::Append => {
@@ -10194,6 +10552,11 @@ impl Replica {
             // work on the view.
             self.wait_on(now);
         }
+        if let Some(pr) = self.pair_recovery.as_mut()
+            && pr.peer == from
+        {
+            pr.last_progress = now;
+        }
     }
 
     /// Answers a peer that asks for a snapshot: the chunks of a window,
@@ -10411,7 +10774,9 @@ impl Replica {
             self.install_cross_epoch(now, id, rec, raw, out);
             return;
         }
-        if self.status == Status::Crossing {
+        if self.status == Status::Crossing
+            || self.pair_recovery.is_some_and(|pr| pr.anchored_written)
+        {
             return;
         }
         self.snapshot = self.snapshot.max(id.lsn);
@@ -10517,6 +10882,16 @@ impl Replica {
         }
         self.base_after = self.next_seq - 1;
         out.push(Output::Installed { lsn: Lsn(id.lsn) });
+        let restart_pair = if let Some(pr) = self.pair_recovery.as_mut() {
+            pr.last_progress = now;
+            !pr.anchored_written
+                && (id.base > pr.head || (id.base == pr.head && id.base_hash != pr.head_hash))
+        } else {
+            false
+        };
+        if restart_pair {
+            self.begin_recovery(now, out);
+        }
     }
 
     /// Handles a snapshot installed under a higher-epoch notice BEFORE rebasing
