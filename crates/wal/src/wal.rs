@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, ScrubDamage};
-use zr_io::{Dir, File, IoBuf, Pending};
+use zr_io::{Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending};
 
 use crate::format::{
     Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD,
     Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
-    batch_after, check_body, encode_frame, formats_read, frame_len, noise, parse_pool_name,
-    parse_segment_name, peek_frame, pool_name, seal_frame_header, sector_split_zero,
-    segment_magic_stem, segment_name, segment_noise, segment_noise_for, unknown_format,
+    batch_after, check_body, encode_frame_with_flight, formats_read, frame_len, hole_is_damage,
+    noise, parse_pool_name, parse_segment_name, peek_frame, pool_name, seal_frame_header,
+    sector_split_zero, segment_magic_stem, segment_name, segment_noise, segment_noise_for,
+    unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -54,6 +55,16 @@ pub struct WalConfig {
     /// field alone, the magic alone, or another live segment's header of either
     /// kind) and all damage after a close in order stay refused.
     pub reuse_segments: usize,
+    /// Maximum number of asynchronous write-and-syncs kept in flight at once,
+    /// from `1` to [`MAX_WRITES_IN_FLIGHT`] (`16`). Defaults to `1`.
+    ///
+    /// At `1`, batch headers carry zero in-flight flag bits and behavior is
+    /// unchanged. Values above `1` are capped at the underlying file's
+    /// [`File::writes_in_flight`] (and at `1` when the write unit is `1`).
+    /// Recovery reads the recorded in-flight counts from each format-5 batch
+    /// header rather than from this setting, so any valid setting opens any
+    /// log.
+    pub writes_in_flight: usize,
 }
 
 impl Default for WalConfig {
@@ -61,6 +72,7 @@ impl Default for WalConfig {
         WalConfig {
             segment_size: 64 << 20,
             reuse_segments: 0,
+            writes_in_flight: 1,
         }
     }
 }
@@ -361,7 +373,11 @@ struct InFlight {
     end: u64,
     /// An append of no records: nothing was written.
     empty: bool,
+    /// Whether this append carries a segment header or is the first non-empty
+    /// append since open and must therefore run alone.
+    header_or_first: bool,
     /// A batch that opens the next segment and waits until it is prepared.
+    /// Present only while this entry is the sole item in `Wal::in_flight`.
     rolling: Option<Rolling>,
     /// The chain hash of the last batch once this append is durable.
     chain: u64,
@@ -421,8 +437,22 @@ pub struct Wal {
     cfg: WalConfig,
     active: Active,
     last: Lsn,
-    buf: IoBuf,
-    in_flight: Option<InFlight>,
+    /// Recycled write buffers (up to `cfg.writes_in_flight`).
+    bufs: Vec<IoBuf>,
+    /// Appends begun and awaiting ordered completion (at most `K`).
+    in_flight: VecDeque<InFlight>,
+    /// Next write offset after the last append begun (equals `active.offset`
+    /// when `in_flight` is empty).
+    head_offset: u64,
+    /// Last record position across appends begun (equals `last` when
+    /// `in_flight` is empty).
+    head_last: Lsn,
+    /// Chain hash of the last append begun (equals `chain` when `in_flight`
+    /// is empty).
+    head_chain: u64,
+    /// True until the first non-empty append since `Wal::open` completes, so
+    /// that batch always runs alone and anchors `max_in_flight` for this life.
+    first_pending: bool,
     spare: Spare,
     stopped: bool,
     /// Closed in order: nothing more is appended.
@@ -533,13 +563,13 @@ fn check_headless(
     let len = file.len()?;
     let seals = match secret {
         Some(secret) if check_reused => {
-            vec![Seal::new(Format::V3, secret), Seal::reused(secret, seq)]
+            vec![Seal::new(Format::V5, secret), Seal::reused(secret, seq)]
         }
-        Some(secret) => vec![Seal::new(Format::V3, secret)],
+        Some(secret) => vec![Seal::new(Format::V5, secret)],
         None => vec![
             Seal::without_secret(Format::V1),
             Seal::without_secret(Format::V2),
-            Seal::without_secret(Format::V3),
+            Seal::without_secret(Format::V5),
         ],
     };
     let check_bound = if secret.is_some() && check_reused {
@@ -885,7 +915,7 @@ fn settle_tail(
     file: &mut dyn File,
     from: u64,
     tail: u64,
-    padding: Option<u64>,
+    paddings: &[(u64, u64)],
     zeros_from: Option<u64>,
     size: u64,
     align: u64,
@@ -893,9 +923,9 @@ fn settle_tail(
     kind: SegKind,
 ) -> io::Result<()> {
     let settled = if kind == SegKind::Reused {
-        settle_in_steps_reused(file, from, tail, padding, size, align)
+        settle_in_steps_reused(file, from, tail, paddings, size, align)
     } else {
-        settle_in_steps(file, from, tail, padding, zeros_from, size, align, header)
+        settle_in_steps(file, from, tail, paddings, zeros_from, size, align, header)
     };
     if settled.is_err() {
         // What the failure is reported for, not this.
@@ -913,7 +943,7 @@ fn settle_in_steps_reused(
     file: &mut dyn File,
     from: u64,
     tail: u64,
-    padding: Option<u64>,
+    paddings: &[(u64, u64)],
     size: u64,
     align: u64,
 ) -> io::Result<()> {
@@ -930,8 +960,9 @@ fn settle_in_steps_reused(
     if read_full(file, rewrite_start, &mut last_bytes)? < last_bytes.len() {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if let Some(at) = padding {
-        last_bytes[(at - rewrite_start) as usize..].fill(0);
+    for &(pad_start, pad_end) in paddings {
+        last_bytes[(pad_start - rewrite_start) as usize..(pad_end - rewrite_start) as usize]
+            .fill(0);
     }
     if unit_start > rewrite_start {
         file.write_at(
@@ -986,7 +1017,7 @@ fn settle_in_steps(
     file: &mut dyn File,
     from: u64,
     tail: u64,
-    padding: Option<u64>,
+    paddings: &[(u64, u64)],
     zeros_from: Option<u64>,
     size: u64,
     align: u64,
@@ -1021,10 +1052,11 @@ fn settle_in_steps(
     let kept_end = size.min(to_unit(torn_end).max(zeros_from.map_or(0, to_unit)));
     // Where the first write starts, and where it ends and the zeros that
     // are writes of their own start.
+    let rewrite_start = if align > 1 { from - from % align } else { from };
     let (start, first_end) = if align > 1 && !tail.is_multiple_of(align) {
-        (from - from % align, kept_end.min((tail / STEP + 1) * STEP))
+        (rewrite_start, kept_end.min((tail / STEP + 1) * STEP))
     } else {
-        (from, tail)
+        (rewrite_start, tail)
     };
     let held = (tail - start) as usize;
     let mut first = vec![0u8; (first_end - start) as usize];
@@ -1036,8 +1068,8 @@ fn settle_in_steps(
         }
         got += n;
     }
-    if let Some(at) = padding {
-        first[(at - start) as usize..held].fill(0);
+    for &(pad_start, pad_end) in paddings {
+        first[(pad_start - start) as usize..(pad_end - start) as usize].fill(0);
     }
     overlay(&mut first, start, &torn, tail);
     file.write_at(start, &first)?;
@@ -1164,7 +1196,37 @@ fn zeros_around_the_unit(
     let block_end = unit_end.min((at / BLOCK + 1) * BLOCK);
     Ok(last_data(file, at, block_end)?.is_none()
         && last_data(file, unit_end, size)?.is_none()
-        && !batch_after(file, at, size, next, &[seal])?)
+        && !hole_is_damage(file, at, size, next, &[seal])?)
+}
+
+/// Start offset of the tail rewrite window `[L - c_L ..= L]` derived from the
+/// recorded start offsets of the last whole batches in the segment and `c_L`
+/// (`last_in_flight`) of the final whole batch `L`.
+fn window_start(starts: &VecDeque<u64>, last_in_flight: u8) -> u64 {
+    if starts.is_empty() {
+        return 0;
+    }
+    let idx = starts.len().saturating_sub(1 + usize::from(last_in_flight));
+    starts[idx]
+}
+
+/// Rejects any earlier whole batch with non-zero padding once a later whole
+/// batch proves it was already durable when that later batch began (or after a
+/// close in order, when nothing remained in flight).
+fn check_window_paddings(
+    format: Format,
+    closed: bool,
+    batch_index: u64,
+    batch_in_flight: u8,
+    paddings: &[(u64, u64, u64, Lsn)],
+) -> Result<(), LogError> {
+    for &(p_idx, _, _, p_first) in paddings {
+        let dist = batch_index.saturating_sub(p_idx);
+        if closed || format != Format::V5 || u64::from(batch_in_flight) < dist {
+            return Err(corrupt(p_first, "batch padding is not zero"));
+        }
+    }
+    Ok(())
 }
 
 /// Where the last segment ends.
@@ -1172,8 +1234,9 @@ struct End {
     file: Box<dyn File>,
     /// Just after the last whole batch: where the next one goes.
     offset: u64,
-    /// Where the last whole batch starts, the segment's header counting as
-    /// part of its first batch.
+    /// Where the tail rewrite window starts (`L - c_L`), the segment's header
+    /// counting as part of its first batch. At `K = 1`, `c_L = 0` so this is
+    /// the start of the last whole batch `L`.
     last_start: u64,
     /// The position after the last record.
     next: Lsn,
@@ -1184,9 +1247,10 @@ struct End {
     /// everything up to here is durable and everything after it is the
     /// durable zeros of a preparation or of an earlier open (D201).
     trusted: bool,
-    /// Where the padding of the last whole batch starts, when it is not
-    /// zero: the open writes it as zeros (D512).
-    padding: Option<u64>,
+    /// Byte ranges `(pad_start, pad_end)` inside the rewrite window whose
+    /// padding is not zero: the open rewrites them as zeros (D512 extended to
+    /// the in-flight window).
+    paddings: Vec<(u64, u64)>,
     /// Where zeros had to start, after what a torn batch left at `offset`,
     /// for it to be the end of the log (D132), when that was the test.
     zeros_from: Option<u64>,
@@ -1270,7 +1334,7 @@ fn check_listed_header(
             ));
         }
     }
-    let plain = Seal::new(Format::V3, secret);
+    let plain = Seal::new(Format::V5, secret);
     if let Peek::Header(h) = peek_frame(raw, plain)
         && h.first >= oldest_first
     {
@@ -1297,9 +1361,11 @@ fn find_end_reused(
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
     let mut chain = info.prev_chain_hash;
-    let mut last_start = 0;
+    let mut starts: VecDeque<u64> = VecDeque::with_capacity(MAX_WRITES_IN_FLIGHT);
+    let mut last_in_flight = 0u8;
+    let mut batch_index = 0u64;
     let mut trusted = false;
-    let mut padding: Option<(u64, Lsn)> = None;
+    let mut paddings: Vec<(u64, u64, u64, Lsn)> = Vec::new();
     loop {
         if offset + FRAME_HEADER as u64 > info.size {
             trusted = closed_matches(closed, info.seq, offset, next);
@@ -1334,9 +1400,13 @@ fn find_end_reused(
                             }
                             let padded = (!data[body_len..].iter().all(|b| *b == 0))
                                 .then_some(body_at + body_len as u64);
-                            if let Some((_, first)) = padding {
-                                return Err(corrupt(first, "batch padding is not zero"));
-                            }
+                            check_window_paddings(
+                                info.format,
+                                closed.is_some(),
+                                batch_index,
+                                hdr.in_flight,
+                                &paddings,
+                            )?;
                             let batch = Batch {
                                 first: hdr.first,
                                 count: hdr.count,
@@ -1350,16 +1420,26 @@ fn find_end_reused(
                                     hdr.body_crc,
                                 ),
                                 end,
+                                in_flight: hdr.in_flight,
+                                max_in_flight: hdr.max_in_flight,
                             };
                             if let Some(why) = batch.out_of_place(info.format, next, chain) {
                                 return Err(corrupt(next, why));
                             }
-                            padding = padded.map(|at| (at, next));
-                            last_start = if offset == SEG_HEADER as u64 {
+                            if let Some(at) = padded {
+                                paddings.push((batch_index, at, batch.end, next));
+                            }
+                            let start = if offset == SEG_HEADER as u64 {
                                 0
                             } else {
                                 offset
                             };
+                            if starts.len() == MAX_WRITES_IN_FLIGHT {
+                                starts.pop_front();
+                            }
+                            starts.push_back(start);
+                            last_in_flight = hdr.in_flight;
+                            batch_index += 1;
                             offset = batch.end;
                             next = Lsn(next.0 + u64::from(batch.count));
                             chain = batch.hash;
@@ -1414,9 +1494,16 @@ fn find_end_reused(
         if !checked_listed {
             check_listed_header(&raw, info.seq, next, secret, listed, oldest_first)?;
         }
-        // Hole at `offset`: at K = 1, any sealed header of this segment's life
-        // after `offset` with `first >= next` is damage.
-        if batch_after(reader.file(), offset + 1, info.size, next, &[seal])? {
+        // Hole at `offset`: after a close in order, nothing was in flight so
+        // any later header is damage; after a crash, damage when any sealed
+        // header of this segment's life after `offset` proves `next` was
+        // already durable (`c_m <= n`).
+        let damaged = if closed.is_some() {
+            batch_after(reader.file(), offset + 1, info.size, next, &[seal])?
+        } else {
+            hole_is_damage(reader.file(), offset + 1, info.size, next, &[seal])?
+        };
+        if damaged {
             return Err(corrupt(
                 next,
                 "a batch is missing, and the log goes on after it",
@@ -1424,17 +1511,17 @@ fn find_end_reused(
         }
         break;
     }
-    if padding.is_some() {
+    if !paddings.is_empty() {
         trusted = false;
     }
     Ok(End {
         file: reader.into_file(),
         offset,
-        last_start,
+        last_start: window_start(&starts, last_in_flight),
         next,
         chain,
         trusted,
-        padding: padding.map(|(at, _)| at),
+        paddings: paddings.into_iter().map(|(_, s, e, _)| (s, e)).collect(),
         zeros_from: None,
     })
 }
@@ -1455,16 +1542,19 @@ fn find_end(
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
     let mut chain = info.prev_chain_hash;
-    // Where the last whole batch starts. The header counts as part of the
-    // segment's first batch: they were one write.
-    let mut last_start = 0;
+    // Start offsets of the last `MAX_WRITES_IN_FLIGHT` whole batches. The
+    // segment header counts as part of its first batch: they were one write.
+    let mut starts: VecDeque<u64> = VecDeque::with_capacity(MAX_WRITES_IN_FLIGHT);
+    let mut last_in_flight = 0u8;
+    let mut last_max_in_flight = 0u8;
+    let mut batch_index = 0u64;
     let mut trusted = false;
     // The write unit, while every batch so far ends on it.
     let unit = unit_of(reader.file())?;
     let mut on_unit = unit > 1;
-    // Where the padding of the last whole batch starts, and the position of
-    // its first record, while that padding is not zero.
-    let mut padding: Option<(u64, Lsn)> = None;
+    // Whole batches in the current in-flight window whose padding is not zero:
+    // `(batch_index, pad_start, pad_end, first_lsn)`.
+    let mut paddings: Vec<(u64, u64, u64, Lsn)> = Vec::new();
     // Where zeros had to start after a torn batch, for it to be the end.
     let mut torn_zeros = None;
     loop {
@@ -1478,19 +1568,21 @@ fn find_end(
                     c.seq == info.seq && c.tail == offset && c.last.0.checked_add(1) == Some(next.0)
                 });
                 // Zeros where the next header would be. They are the end of
-                // the log unless a batch that goes on from it follows them:
-                // a crash leaves at most the one batch it was writing, and
-                // that batch's header is where the zeros are (D132). After a
-                // close in order nothing was being written.
+                // the log unless a later header proves this hole was durable
+                // when that later batch began (at `K = 1`, any later header).
                 let file = reader.file();
-                if !trusted
-                    && last_data(file, offset, info.size)?.is_some()
-                    && batch_after(file, offset, info.size, next, &[seal])?
-                {
-                    return Err(corrupt(
-                        next,
-                        "a batch is missing, and the log goes on after it",
-                    ));
+                if !trusted && last_data(file, offset, info.size)?.is_some() {
+                    let damaged = if closed.is_some() {
+                        batch_after(file, offset, info.size, next, &[seal])?
+                    } else {
+                        hole_is_damage(file, offset, info.size, next, &[seal])?
+                    };
+                    if damaged {
+                        return Err(corrupt(
+                            next,
+                            "a batch is missing, and the log goes on after it",
+                        ));
+                    }
                 }
                 break;
             }
@@ -1503,25 +1595,52 @@ fn find_end(
                     Torn::Maybe {
                         zeros_from,
                         batch_from,
+                        max_in_flight,
                     } => {
                         let file = reader.file();
-                        let zeros = match zeros_from {
-                            Some(at) => {
-                                last_data(file, at, info.size)?.is_none()
-                                    || (on_unit
-                                        && unit > BLOCK
-                                        && closed.is_none()
-                                        && zeros_around_the_unit(
-                                            file, at, offset, unit, info.size, next, seal,
-                                        )?)
+                        // Zeros are required whenever the hole ran alone: its
+                        // own sealed header carries `k = 0`, or (when its
+                        // header is unreadable) it is the segment's first
+                        // batch, the prior whole batch carries `k = 0`, or the
+                        // segment predates format 5. After a close in order,
+                        // nothing was in flight so zeros stay required.
+                        let hole_k = match max_in_flight {
+                            Some(k) => k,
+                            None if info.format == Format::V5 && offset > SEG_HEADER as u64 => {
+                                last_max_in_flight
                             }
+                            None => 0,
+                        };
+                        let require_zeros = hole_k == 0 || closed.is_some();
+                        let zeros = if require_zeros {
+                            match zeros_from {
+                                Some(at) => {
+                                    last_data(file, at, info.size)?.is_none()
+                                        || (on_unit
+                                            && unit > BLOCK
+                                            && closed.is_none()
+                                            && zeros_around_the_unit(
+                                                file, at, offset, unit, info.size, next, seal,
+                                            )?)
+                                }
+                                None => true,
+                            }
+                        } else {
+                            true
+                        };
+                        let search_from = if require_zeros {
+                            batch_from
+                        } else {
+                            batch_from.or(zeros_from).or_else(|| offset.checked_add(1))
+                        };
+                        let no_batch = match search_from {
+                            Some(at) if closed.is_some() => {
+                                !batch_after(file, at, info.size, next, &[seal])?
+                            }
+                            Some(at) => !hole_is_damage(file, at, info.size, next, &[seal])?,
                             None => true,
                         };
-                        let no_batch = match batch_from {
-                            Some(at) => !batch_after(file, at, info.size, next, &[seal])?,
-                            None => true,
-                        };
-                        if zeros && no_batch {
+                        if zeros && no_batch && require_zeros {
                             torn_zeros = zeros_from;
                         }
                         zeros && no_batch
@@ -1533,7 +1652,7 @@ fn find_end(
                         && closed.is_none()
                         && offset.is_multiple_of(unit)
                         && noise_at(file, offset, seal)?
-                        && !batch_after(file, offset, info.size, next, &[seal])?
+                        && !hole_is_damage(file, offset, info.size, next, &[seal])?
                 };
                 if !is_tail {
                     return Err(corrupt(next, why));
@@ -1542,37 +1661,58 @@ fn find_end(
             }
         };
         // A batch whose checksums pass is whole, so no crash left it: one
-        // that is out of place is damage (D296), and so is padding that is
-        // not zero before it (D401).
-        if let Some((_, first)) = padding {
-            return Err(corrupt(first, "batch padding is not zero"));
-        }
+        // that is out of place is damage (D296), and so is non-zero padding on
+        // any earlier batch that was already durable when this batch began.
+        check_window_paddings(
+            info.format,
+            closed.is_some(),
+            batch_index,
+            batch.in_flight,
+            &paddings,
+        )?;
         if let Some(why) = batch.out_of_place(info.format, next, chain) {
             return Err(corrupt(next, why));
         }
-        padding = padded.map(|at| (at, next));
-        last_start = if offset == SEG_HEADER as u64 {
+        if let Some(at) = padded {
+            paddings.push((batch_index, at, batch.end, next));
+        }
+        let start = if offset == SEG_HEADER as u64 {
             0
         } else {
             offset
         };
+        if starts.len() == MAX_WRITES_IN_FLIGHT {
+            starts.pop_front();
+        }
+        starts.push_back(start);
+        last_in_flight = if info.format == Format::V5 {
+            batch.in_flight
+        } else {
+            0
+        };
+        last_max_in_flight = if info.format == Format::V5 {
+            batch.max_in_flight
+        } else {
+            0
+        };
+        batch_index += 1;
         offset = batch.end;
         next = Lsn(next.0 + batch.count as u64);
         chain = batch.hash;
         on_unit &= offset.is_multiple_of(unit);
     }
     // The open writes the padding again only where the log is not trusted.
-    if padding.is_some() {
+    if !paddings.is_empty() {
         trusted = false;
     }
     Ok(End {
         file: reader.into_file(),
         offset,
-        last_start,
+        last_start: window_start(&starts, last_in_flight),
         next,
         chain,
         trusted,
-        padding: padding.map(|(at, _)| at),
+        paddings: paddings.into_iter().map(|(_, s, e, _)| (s, e)).collect(),
         zeros_from: torn_zeros,
     })
 }
@@ -1678,6 +1818,15 @@ impl Wal {
             return Err(LogError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment size out of range",
+            )));
+        }
+        if !(1..=MAX_WRITES_IN_FLIGHT).contains(&cfg.writes_in_flight) {
+            return Err(LogError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "writes_in_flight is {}; must be between 1 and {MAX_WRITES_IN_FLIGHT}",
+                    cfg.writes_in_flight
+                ),
             )));
         }
         let names = dir.list()?;
@@ -2249,7 +2398,7 @@ impl Wal {
                         &mut *file,
                         end.last_start,
                         end.offset,
-                        end.padding,
+                        &end.paddings,
                         end.zeros_from,
                         info.size,
                         align,
@@ -2374,13 +2523,19 @@ impl Wal {
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
         });
+        let head_offset = active.offset;
+        let cap = cfg.writes_in_flight;
         let mut wal = Wal {
             shared,
             cfg,
             active,
             last,
-            buf: IoBuf::new(),
-            in_flight: None,
+            bufs: Vec::with_capacity(cap),
+            in_flight: VecDeque::with_capacity(cap),
+            head_offset,
+            head_last: last,
+            head_chain: chain,
+            first_pending: true,
             spare,
             stopped: false,
             closed: false,
@@ -2442,6 +2597,26 @@ impl Wal {
         self.shared.halted.load(Ordering::Acquire)
     }
 
+    /// How many write-and-syncs this log may currently hold in flight.
+    ///
+    /// Capped at `1` when the active file reports `write_unit() == 1` (so two
+    /// concurrent writes can never share a sector) or when the file's backend
+    /// supports fewer slots than `cfg.writes_in_flight`.
+    fn effective_in_flight(&self) -> usize {
+        if self.active.align <= 1 {
+            return 1;
+        }
+        self.cfg
+            .writes_in_flight
+            .min(self.active.file.writes_in_flight())
+            .clamp(1, MAX_WRITES_IN_FLIGHT)
+    }
+
+    /// Number of write buffers currently retained for reuse (at most `K`).
+    pub fn retained_buffers(&self) -> usize {
+        self.bufs.len()
+    }
+
     fn prepare_spare(&mut self) {
         if self.halted() {
             return;
@@ -2492,7 +2667,7 @@ impl Wal {
     fn roll_on(&mut self) -> Result<(), LogError> {
         let kind = loop {
             self.poll_spare();
-            let retried = match self.in_flight.as_ref().and_then(|f| f.rolling.as_ref()) {
+            let retried = match self.in_flight.front().and_then(|f| f.rolling.as_ref()) {
                 Some(rolling) => rolling.retried,
                 None => return Ok(()),
             };
@@ -2517,7 +2692,8 @@ impl Wal {
                     if retried {
                         return Err(LogError::Io(error));
                     }
-                    if let Some(rolling) = self.in_flight.as_mut().and_then(|f| f.rolling.as_mut())
+                    if let Some(rolling) =
+                        self.in_flight.front_mut().and_then(|f| f.rolling.as_mut())
                     {
                         rolling.retried = true;
                     }
@@ -2526,7 +2702,7 @@ impl Wal {
                 Spare::None => self.prepare_spare(),
             }
         };
-        let Some(mut rolling) = self.in_flight.as_mut().and_then(|f| f.rolling.take()) else {
+        let Some(mut rolling) = self.in_flight.front_mut().and_then(|f| f.rolling.take()) else {
             return Ok(());
         };
         let seq = self.active.seq + 1;
@@ -2598,16 +2774,18 @@ impl Wal {
         if self.stopped || self.closed || self.halted() {
             return Err(LogError::Stopped);
         }
-        if self.in_flight.is_some() {
+        let eff = self.effective_in_flight();
+        if self.in_flight.len() >= eff || self.in_flight.iter().any(|f| f.header_or_first) {
             return Err(LogError::Busy);
         }
         if records.is_empty() {
-            self.in_flight = Some(InFlight {
-                last: self.last,
-                end: self.active.offset,
+            self.in_flight.push_back(InFlight {
+                last: self.head_last,
+                end: self.head_offset,
                 empty: true,
+                header_or_first: false,
                 rolling: None,
-                chain: self.chain,
+                chain: self.head_chain,
             });
             return Ok(());
         }
@@ -2622,7 +2800,7 @@ impl Wal {
         // next position is one there is. No batch runs past the last
         // position there is, so that the position after its last record is
         // one too (D475).
-        let first = self.last.next();
+        let first = self.head_last.next();
         let Some(after) = first.0.checked_add(records.len() as u64) else {
             return Err(LogError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2630,6 +2808,18 @@ impl Wal {
             )));
         };
         let last = Lsn(after - 1);
+        // A segment of an earlier format takes no more batches, nor does one
+        // whose batches end off the unit the log pads to, as the next batch
+        // would go into the unit the last one ends in (D402).
+        let needs_roll = self.active.format != Format::WRITTEN
+            || self.head_offset + frame > self.active.size
+            || (self.active.headed && !self.head_offset.is_multiple_of(self.active.align));
+        let needs_header = needs_roll || !self.active.headed;
+        // Segment-header writes (including rolls) and the first non-empty batch
+        // after open always drain first and run alone.
+        if (needs_header || self.first_pending) && !self.in_flight.is_empty() {
+            return Err(LogError::Busy);
+        }
         if self.marked {
             // The open left the record of the close in order, having written
             // nothing; it goes before the first batch. A failure stops the
@@ -2642,19 +2832,15 @@ impl Wal {
             }
             self.marked = false;
         }
+        let c_flag = self.in_flight.iter().filter(|f| !f.empty).count() as u8;
+        let k_flag = (eff - 1) as u8;
+        let header_or_first = needs_header || self.first_pending;
         // Built where the file writes it from, with room for a segment's
         // header and the most padding there can be.
-        let mut buf = std::mem::take(&mut self.buf);
+        let mut buf = self.bufs.pop().unwrap_or_default();
         let room = SEG_HEADER + frame as usize + self.active.align as usize;
         let from = lead(&mut buf, self.active.file.direct_mem_align(), room);
-        // A segment of an earlier format takes no more batches (D294,
-        // DX11316). Nor does one whose batches end off the unit the log
-        // pads to, as one written before the log padded them to it: the
-        // next batch would go into the unit the last one ends in (D402).
-        if self.active.format != Format::WRITTEN
-            || self.active.offset + frame > self.active.size
-            || (self.active.headed && !self.active.offset.is_multiple_of(self.active.align))
-        {
+        if needs_roll {
             // The batch opens the next segment, whose header goes out with
             // it in the same write. `roll_on` rewrites both headers if a spare
             // retry ends up producing the other segment kind.
@@ -2667,7 +2853,7 @@ impl Wal {
                 first,
                 size: self.cfg.segment_size,
                 cluster_id: self.cluster_id,
-                prev_chain_hash: self.chain,
+                prev_chain_hash: self.head_chain,
                 secret: self.secret,
                 kind: roll_kind,
             }
@@ -2677,19 +2863,22 @@ impl Wal {
             // one would open the segment after it.
             let end = SEG_HEADER as u64 + frame;
             let pad = padding(end, self.active.align, self.cfg.segment_size);
-            let chain = encode_frame(
+            let chain = encode_frame_with_flight(
                 &mut buf,
                 roll_seal,
                 first,
                 view,
-                self.chain,
+                self.head_chain,
                 records,
                 pad as usize,
+                0,
+                k_flag,
             );
-            self.in_flight = Some(InFlight {
+            self.in_flight.push_back(InFlight {
                 last,
                 end: end + pad,
                 empty: false,
+                header_or_first: true,
                 rolling: Some(Rolling {
                     buf,
                     from,
@@ -2699,10 +2888,13 @@ impl Wal {
                 }),
                 chain,
             });
+            self.head_offset = end + pad;
+            self.head_last = last;
+            self.head_chain = chain;
             if let Err(e) = self.roll_on() {
                 self.stopped = true;
                 self.shared.halted.store(true, Ordering::Release);
-                self.in_flight = None;
+                self.in_flight.clear();
                 return Err(e);
             }
             return Ok(());
@@ -2714,7 +2906,7 @@ impl Wal {
             self.active.seq,
         );
         let at = if self.active.headed {
-            self.active.offset
+            self.head_offset
         } else {
             // The header goes out with the first batch, in the same write.
             SegHeader {
@@ -2730,16 +2922,18 @@ impl Wal {
             .encode(&mut buf);
             0
         };
-        let end = self.active.offset + frame;
+        let end = self.head_offset + frame;
         let pad = padding(end, self.active.align, self.active.size);
-        let chain = encode_frame(
+        let chain = encode_frame_with_flight(
             &mut buf,
             seal,
             first,
             view,
-            self.chain,
+            self.head_chain,
             records,
             pad as usize,
+            c_flag,
+            k_flag,
         );
         if let Err(e) = self
             .active
@@ -2748,15 +2942,20 @@ impl Wal {
         {
             self.stopped = true;
             self.shared.halted.store(true, Ordering::Release);
+            self.in_flight.clear();
             return Err(LogError::Io(e));
         }
-        self.in_flight = Some(InFlight {
+        self.in_flight.push_back(InFlight {
             last,
             end: end + pad,
             empty: false,
+            header_or_first,
             rolling: None,
             chain,
         });
+        self.head_offset = end + pad;
+        self.head_last = last;
+        self.head_chain = chain;
         Ok(())
     }
 }
@@ -2778,6 +2977,10 @@ impl Log for Wal {
         (self.cfg.segment_size - (SEG_HEADER + FRAME_HEADER) as u64).min(1 << 30) as usize
     }
 
+    fn appends_in_flight(&self) -> usize {
+        self.effective_in_flight()
+    }
+
     fn last_chain_hash(&self) -> Option<u64> {
         Some(self.last_chain_hash())
     }
@@ -2788,28 +2991,33 @@ impl Log for Wal {
     }
 
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        if self.stopped {
+            return None;
+        }
         let (empty, rolling) = {
-            let flight = self.in_flight.as_ref()?;
+            let flight = self.in_flight.front()?;
             (flight.empty, flight.rolling.is_some())
         };
         if empty {
-            self.in_flight = None;
-            return Some(Ok(self.last));
+            let flight = self.in_flight.pop_front()?;
+            return Some(Ok(flight.last));
         }
         if rolling {
             if let Err(e) = self.roll_on() {
                 self.stopped = true;
                 self.shared.halted.store(true, Ordering::Release);
-                self.in_flight = None;
+                self.in_flight.clear();
                 return Some(Err(e));
             }
-            if self.in_flight.as_ref()?.rolling.is_some() {
+            if self.in_flight.front()?.rolling.is_some() {
                 return None;
             }
         }
         let (buf, result) = self.active.file.poll_write_sync()?;
-        let flight = self.in_flight.take()?;
-        self.buf = buf;
+        let flight = self.in_flight.pop_front()?;
+        if self.bufs.len() < self.cfg.writes_in_flight {
+            self.bufs.push(buf);
+        }
         match result {
             Ok(()) => {
                 self.active.offset = flight.end;
@@ -2817,6 +3025,7 @@ impl Log for Wal {
                     self.active.headed = true;
                     self.shared.headed.store(self.active.seq, Ordering::Release);
                 }
+                self.first_pending = false;
                 self.chain = flight.chain;
                 self.last = flight.last;
                 self.shared.durable.store(self.last.0, Ordering::Release);
@@ -2828,13 +3037,14 @@ impl Log for Wal {
                 // written, and above all nothing is synced again.
                 self.stopped = true;
                 self.shared.halted.store(true, Ordering::Release);
+                self.in_flight.clear();
                 Some(Err(LogError::Io(e)))
             }
         }
     }
 
     fn wait_append(&mut self, timeout: Duration) {
-        match &self.in_flight {
+        match self.in_flight.front() {
             Some(flight) if flight.rolling.is_some() => {
                 // Waiting for the next segment. Once it is prepared, or its
                 // preparation failed, the next poll moves on at once.
@@ -2850,7 +3060,7 @@ impl Log for Wal {
     fn wait_ends_on_bell(&self) -> bool {
         // Only a wait on the segment's write can; one for the next segment
         // to be prepared, or with nothing written, cannot.
-        match &self.in_flight {
+        match self.in_flight.front() {
             Some(flight) if flight.rolling.is_none() && !flight.empty => {
                 self.active.file.wait_ends_on_bell()
             }
@@ -2898,7 +3108,7 @@ impl Log for Wal {
         if self.stopped || self.closed || self.halted() {
             return Err(LogError::Stopped);
         }
-        if self.in_flight.is_some() {
+        if !self.in_flight.is_empty() {
             return Err(LogError::Busy);
         }
         self.closed = true;

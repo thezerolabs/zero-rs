@@ -405,6 +405,7 @@ fn reused_format5_segments_and_pooled_spare_verify_scan_and_catch_damage() {
         WalConfig {
             segment_size: seg_size,
             reuse_segments: 6,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )

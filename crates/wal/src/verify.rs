@@ -12,7 +12,8 @@ use zr_io::{Dir, File};
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, COPY_HEADER, COPY_MAGIC, COPY_NAME, Closed, FRAME_HEADER, Format,
     FrameHeader, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, SegKind, batch_after, formats_read,
-    parse_pool_name, parse_segment_name, peek_frame, segment_name, segment_noise, unknown_format,
+    hole_is_damage, parse_pool_name, parse_segment_name, peek_frame, segment_name, segment_noise,
+    unknown_format,
 };
 use crate::wal::MAX_SEGMENT;
 
@@ -398,14 +399,14 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
             if let Some(nz_at) = first_nz {
                 let (seals, bound) = match keyed {
                     Some((_, secret)) => (
-                        vec![Seal::new(Format::V3, secret), Seal::reused(secret, seq)],
+                        vec![Seal::new(Format::V5, secret), Seal::reused(secret, seq)],
                         prev.map_or(Lsn(1), |p| p.first),
                     ),
                     None => (
                         vec![
                             Seal::without_secret(Format::V1),
                             Seal::without_secret(Format::V2),
-                            Seal::without_secret(Format::V3),
+                            Seal::without_secret(Format::V5),
                         ],
                         Lsn(1),
                     ),
@@ -1177,11 +1178,14 @@ pub fn scan_copied_segment(
                 ReusedSlot::AtEnd => break,
                 ReusedSlot::Valid(info) => {
                     if info.first != next || info.parent != chain {
-                        let has_later = match offset.checked_add(1) {
+                        let damaged = match offset.checked_add(1) {
+                            Some(from) if trim_tail => {
+                                hole_is_damage(file, from, header.size, next, &[seal])?
+                            }
                             Some(from) => batch_after(file, from, header.size, next, &[seal])?,
                             None => false,
                         };
-                        if trim_tail && !has_later {
+                        if trim_tail && !damaged {
                             need_zero_from = Some(offset);
                             break;
                         }
@@ -1216,27 +1220,41 @@ pub fn scan_copied_segment(
                     batches += 1;
                 }
                 ReusedSlot::Hole { needs_trim, .. } => {
-                    if let Some(from) = offset.checked_add(1)
-                        && batch_after(file, from, header.size, next, &[seal])?
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "segment {seq} at offset {offset}: a batch is missing, and the log goes on after it"
-                            ),
-                        ));
-                    }
-                    if trim_tail && needs_trim {
+                    let has_later = match offset.checked_add(1) {
+                        Some(from) => batch_after(file, from, header.size, next, &[seal])?,
+                        None => false,
+                    };
+                    if has_later {
+                        let damaged = !trim_tail
+                            || match offset.checked_add(1) {
+                                Some(from) => {
+                                    hole_is_damage(file, from, header.size, next, &[seal])?
+                                }
+                                None => false,
+                            };
+                        if damaged {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "segment {seq} at offset {offset}: a batch is missing, and the log goes on after it"
+                                ),
+                            ));
+                        }
+                        need_zero_from = Some(offset);
+                    } else if trim_tail && needs_trim {
                         need_zero_from = Some(offset);
                     }
                     break;
                 }
                 ReusedSlot::Bad(why) => {
-                    let has_later = match offset.checked_add(1) {
+                    let damaged = match offset.checked_add(1) {
+                        Some(from) if trim_tail => {
+                            hole_is_damage(file, from, header.size, next, &[seal])?
+                        }
                         Some(from) => batch_after(file, from, header.size, next, &[seal])?,
                         None => false,
                     };
-                    if trim_tail && !has_later {
+                    if trim_tail && !damaged {
                         need_zero_from = Some(offset);
                         break;
                     }
@@ -1417,7 +1435,7 @@ fn check_pooled_spare(
         return Ok(None);
     }
     let seals = [
-        Seal::new(Format::V3, header.secret),
+        Seal::new(Format::V5, header.secret),
         Seal::reused(header.secret, seq),
     ];
     let has_batch = batch_after(file, SEG_HEADER as u64, len, last_first, &seals)?;
@@ -1446,7 +1464,7 @@ fn check_listed_header(
             return Some(format!("found a batch header of segment {other}"));
         }
     }
-    let plain = Seal::new(Format::V3, secret);
+    let plain = Seal::new(Format::V5, secret);
     if let Peek::Header(h) = peek_frame(raw, plain)
         && h.first >= oldest_first
     {

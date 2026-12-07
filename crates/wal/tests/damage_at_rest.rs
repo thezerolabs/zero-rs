@@ -536,6 +536,7 @@ fn open_reused(disk: &SimDisk) -> Result<Wal, LogError> {
         WalConfig {
             segment_size: SEGMENT,
             reuse_segments: 4,
+            ..WalConfig::default()
         },
         LogSecret::new(REUSE_SECRET),
     )

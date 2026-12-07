@@ -999,6 +999,7 @@ fn backup_and_restore_handle_reused_segments_and_pooled_spare() {
         WalConfig {
             segment_size: 8192,
             reuse_segments: 6,
+            ..WalConfig::default()
         },
         LogSecret::new(0x0102_0304_aabb_ccdd),
     )

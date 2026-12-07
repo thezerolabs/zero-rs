@@ -28,6 +28,7 @@ fn open(disk: &SimDisk, reuse: usize) -> Result<Wal, LogError> {
         WalConfig {
             segment_size: SEG,
             reuse_segments: reuse,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )
@@ -334,6 +335,7 @@ fn release_and_prepare_rename_failures_preserve_log_and_rekey_retry() {
         WalConfig {
             segment_size: SEG,
             reuse_segments: 2,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )
@@ -378,6 +380,7 @@ fn release_and_prepare_rename_failures_preserve_log_and_rekey_retry() {
         WalConfig {
             segment_size: SEG,
             reuse_segments: 4,
+            ..WalConfig::default()
         },
         LogSecret::new(SECRET),
     )
