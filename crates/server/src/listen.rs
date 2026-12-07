@@ -11,31 +11,29 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::os::fd::AsFd;
+use std::time::Duration;
 
-use socket2::{Domain, Protocol as IpProtocol, SockAddr, Socket, Type};
+use socket2::{Domain, Protocol as IpProtocol, SockAddr, SockRef, Socket, Type};
+
+use crate::config::TcpKeepalive;
 
 /// Whether the kernel spreads a port's connections over the sockets bound
 /// to it with `SO_REUSEPORT`.
 pub(crate) const SPREADS: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
-/// How many connections a listening socket holds that its edge has not
-/// taken yet, the figure the standard library uses. The system may hold
-/// fewer.
-const BACKLOG: i32 = 128;
-
-/// Binds `addr` for TCP, without blocking: one socket for each of `edges`
-/// edges where the kernel spreads connections, and otherwise one for all
-/// of them.
-pub(crate) fn tcp(addr: SocketAddr, edges: usize) -> io::Result<Vec<TcpListener>> {
+/// Binds `addr` for TCP with listen queue length `backlog`, without blocking:
+/// one socket for each of `edges` edges where the kernel spreads connections,
+/// and otherwise one for all of them.
+pub(crate) fn tcp(addr: SocketAddr, edges: usize, backlog: i32) -> io::Result<Vec<TcpListener>> {
     let copies = if SPREADS { edges } else { 1 };
     if copies <= 1 {
-        let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
+        let listener = single_tcp(addr, backlog)?;
         return Ok(vec![listener]);
     }
     let addr = free_port(addr, Type::STREAM)?;
     (0..copies)
-        .map(|_| shared_socket(addr, Type::STREAM).map(TcpListener::from))
+        .map(|_| shared_socket(addr, Type::STREAM, Some(backlog)).map(TcpListener::from))
         .collect()
 }
 
@@ -49,8 +47,50 @@ pub(crate) fn udp(addr: SocketAddr, edges: usize) -> io::Result<Vec<UdpSocket>> 
     }
     let addr = free_port(addr, Type::DGRAM)?;
     (0..copies)
-        .map(|_| shared_socket(addr, Type::DGRAM).map(UdpSocket::from))
+        .map(|_| shared_socket(addr, Type::DGRAM, None).map(UdpSocket::from))
         .collect()
+}
+
+/// Applies optional TCP keep-alive and Linux/Android `TCP_USER_TIMEOUT`
+/// settings to an accepted client socket. Returns immediately without syscalls
+/// when both options are `None`.
+pub(crate) fn apply_tcp_options(
+    socket: &impl AsFd,
+    keepalive: Option<TcpKeepalive>,
+    user_timeout: Option<Duration>,
+) -> io::Result<()> {
+    if keepalive.is_none() && user_timeout.is_none() {
+        return Ok(());
+    }
+    let sock = SockRef::from(socket);
+    if let Some(ka) = keepalive {
+        sock.set_tcp_keepalive(&ka.to_socket2())?;
+    }
+    if let Some(timeout) = user_timeout {
+        set_user_timeout(&sock, timeout)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_user_timeout(socket: &SockRef<'_>, timeout: Duration) -> io::Result<()> {
+    socket.set_tcp_user_timeout(Some(timeout))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_user_timeout(_socket: &SockRef<'_>, _timeout: Duration) -> io::Result<()> {
+    Ok(())
+}
+
+/// A single non-blocking TCP listener bound to `addr` without `SO_REUSEPORT`,
+/// honoring the caller's `backlog` instead of the standard library's fixed 128.
+fn single_tcp(addr: SocketAddr, backlog: i32) -> io::Result<TcpListener> {
+    let socket = socket(addr, Type::STREAM)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&SockAddr::from(addr))?;
+    socket.listen(backlog)?;
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from(socket))
 }
 
 /// A socket for TCP or UDP, by `ty`.
@@ -64,7 +104,7 @@ fn socket(addr: SocketAddr, ty: Type) -> io::Result<Socket> {
 }
 
 /// One of the sockets bound to `addr` with `SO_REUSEPORT`.
-fn shared_socket(addr: SocketAddr, ty: Type) -> io::Result<Socket> {
+fn shared_socket(addr: SocketAddr, ty: Type, backlog: Option<i32>) -> io::Result<Socket> {
     let socket = socket(addr, ty)?;
     if ty == Type::STREAM {
         // As the standard library does, so that a port whose earlier
@@ -73,8 +113,8 @@ fn shared_socket(addr: SocketAddr, ty: Type) -> io::Result<Socket> {
     }
     reuse_port(&socket)?;
     socket.bind(&SockAddr::from(addr))?;
-    if ty == Type::STREAM {
-        socket.listen(BACKLOG)?;
+    if let Some(backlog) = backlog {
+        socket.listen(backlog)?;
     }
     socket.set_nonblocking(true)?;
     Ok(socket)
@@ -120,7 +160,7 @@ mod tests {
     fn every_socket_of_a_listener_has_the_same_address() {
         for edges in [1, 3] {
             let want = if SPREADS { edges } else { 1 };
-            let tcp = tcp(local(), edges).unwrap();
+            let tcp = tcp(local(), edges, 128).unwrap();
             assert_eq!(tcp.len(), want);
             let first = tcp[0].local_addr().unwrap();
             assert_ne!(first.port(), 0);
@@ -137,11 +177,11 @@ mod tests {
     fn a_port_that_is_taken_is_refused_as_before() {
         for edges in [1, 4] {
             let held = std::net::TcpListener::bind(local()).unwrap();
-            let err = tcp(held.local_addr().unwrap(), edges).unwrap_err();
+            let err = tcp(held.local_addr().unwrap(), edges, 128).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
             // Another server's shared sockets too.
-            let other = tcp(local(), edges).unwrap();
-            let err = tcp(other[0].local_addr().unwrap(), edges).unwrap_err();
+            let other = tcp(local(), edges, 128).unwrap();
+            let err = tcp(other[0].local_addr().unwrap(), edges, 128).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
 
             let held = std::net::UdpSocket::bind(local()).unwrap();
@@ -151,5 +191,60 @@ mod tests {
             let err = udp(other[0].local_addr().unwrap(), edges).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
         }
+    }
+
+    #[test]
+    fn custom_listen_backlog_binds_and_accepts() {
+        for (edges, backlog) in [(1, 1), (1, 1024), (2, 2048)] {
+            let listeners = tcp(local(), edges, backlog).unwrap();
+            let addr = listeners[0].local_addr().unwrap();
+            let _client = std::net::TcpStream::connect(addr).unwrap();
+            let mut accepted = false;
+            for _ in 0..50 {
+                for l in &listeners {
+                    if l.accept().is_ok() {
+                        accepted = true;
+                        break;
+                    }
+                }
+                if accepted {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(accepted, "edges={edges} backlog={backlog}");
+        }
+    }
+
+    #[test]
+    fn apply_tcp_options_sets_keepalive_and_user_timeout() {
+        let listener = std::net::TcpListener::bind(local()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = std::net::TcpStream::connect(addr).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+
+        // Default None/None leaves keepalive untouched and succeeds.
+        apply_tcp_options(&stream, None, None).unwrap();
+        let sock = SockRef::from(&stream);
+        assert!(!sock.keepalive().unwrap());
+
+        let ka = TcpKeepalive::new(Duration::from_secs(45))
+            .with_interval(Duration::from_secs(10))
+            .with_retries(5);
+        let uto = Duration::from_secs(30);
+        apply_tcp_options(&stream, Some(ka), Some(uto)).unwrap();
+
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(45));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(
+                sock.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(10)
+            );
+            assert_eq!(sock.tcp_keepalive_retries().unwrap(), 5);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(sock.tcp_user_timeout().unwrap(), Some(uto));
     }
 }

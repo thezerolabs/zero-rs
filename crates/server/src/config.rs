@@ -15,7 +15,8 @@ use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use zr_transport::{
-    BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, LinkLimits, MAX_BLOCKS, QuicConfig,
+    BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, LinkLimits,
+    MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, QuicConfig,
 };
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
@@ -92,6 +93,9 @@ pub struct TlsSettings {
     /// What the client certificates of the operator's path are checked
     /// against, apart from those of the public listeners.
     admin: Clients,
+    /// Maximum number of TLS sessions retained in memory per server TLS
+    /// configuration (`0` disables session caching).
+    session_cache_size: usize,
 }
 
 /// The authorities that issue the certificates of clients, and their
@@ -141,6 +145,12 @@ impl Clone for Named {
 }
 
 impl TlsSettings {
+    /// Default number of sessions kept per server TLS configuration (4,096).
+    pub const DEFAULT_SESSION_CACHE_SIZE: usize = DEFAULT_SESSION_CACHE_SIZE;
+    /// Maximum allowed value for [`TlsSettings::with_session_cache_size`]
+    /// (1,048,576), bounding eager allocation inside `rustls`'s memory cache.
+    pub const MAX_SESSION_CACHE_SIZE: usize = MAX_SESSION_CACHE_SIZE;
+
     /// Settings that present `cert_chain`, the server's own certificate
     /// first, proved with `key`.
     pub fn new(
@@ -154,7 +164,31 @@ impl TlsSettings {
             names: Vec::new(),
             clients: Clients::default(),
             admin: Clients::default(),
+            session_cache_size: Self::DEFAULT_SESSION_CACHE_SIZE,
         }
+    }
+
+    /// Sets how many sessions each server TLS configuration remembers in memory
+    /// for resumption (default [`TlsSettings::DEFAULT_SESSION_CACHE_SIZE`],
+    /// 4,096).
+    ///
+    /// Setting `0` disables server-side session caching
+    /// (`NoServerSessionStorage`), suppresses TLS 1.3 resumption tickets, and
+    /// leaves early data disabled. Values above
+    /// [`TlsSettings::MAX_SESSION_CACHE_SIZE`] are rejected when the server
+    /// checks limits or starts. Listeners asking for client certificates always
+    /// disable resumption regardless of this setting. This size is applied at
+    /// server start; [`Server::reload_tls`](crate::Server::reload_tls) replaces
+    /// only certificates and trust stores in place.
+    pub fn with_session_cache_size(mut self, size: usize) -> TlsSettings {
+        self.session_cache_size = size;
+        self
+    }
+
+    /// The configured maximum number of TLS sessions cached in memory per
+    /// server TLS configuration (`0` when disabled).
+    pub fn session_cache_size(&self) -> usize {
+        self.session_cache_size
     }
 
     /// Presents `cert_chain` and `key` instead to a client that asks for
@@ -486,6 +520,7 @@ impl Clone for TlsSettings {
             names: self.names.clone(),
             clients: self.clients.clone(),
             admin: self.admin.clone(),
+            session_cache_size: self.session_cache_size,
         }
     }
 }
@@ -500,6 +535,7 @@ impl fmt::Debug for TlsSettings {
             .field("client_crls", &self.clients.crls.len())
             .field("allow_stale_crls", &self.clients.allow_stale)
             .field("admin_roots", &self.admin.roots.len())
+            .field("session_cache_size", &self.session_cache_size)
             .field("from_files", &self.has_files())
             .finish_non_exhaustive()
     }
@@ -599,6 +635,111 @@ pub enum EdgeFailure {
     /// [`Server`]: crate::Server
     /// [`Server::shutdown`]: crate::Server::shutdown
     Stop,
+}
+
+/// TCP keep-alive probe settings applied to accepted client sockets
+/// ([`ServerConfig::tcp_keepalive`]).
+///
+/// Unix kernels accept keep-alive idle and interval timers in whole seconds, so
+/// `idle` and `interval` must be between `1` second and
+/// [`TcpKeepalive::MAX_SECONDS`] seconds (matching Linux's `MAX_TCP_KEEPIDLE`
+/// and `MAX_TCP_KEEPINTVL` of 32,767 s; sub-second fractions are truncated by
+/// `socket2`), and `retries` must be in `1..=TcpKeepalive::MAX_RETRIES`
+/// (matching Linux's `MAX_TCP_KEEPCNT` of 127).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TcpKeepalive {
+    /// Idle time before the kernel sends the first keep-alive probe
+    /// (`TCP_KEEPIDLE` on Linux, `TCP_KEEPALIVE` on macOS).
+    pub idle: Duration,
+    /// Interval between consecutive unacknowledged keep-alive probes
+    /// (`TCP_KEEPINTVL`), or `None` for the operating system default.
+    pub interval: Option<Duration>,
+    /// Maximum unacknowledged probes before dropping the socket
+    /// (`TCP_KEEPCNT`), or `None` for the operating system default.
+    pub retries: Option<u32>,
+}
+
+impl TcpKeepalive {
+    /// Largest accepted `idle` or `interval` duration, in seconds (32,767 s,
+    /// matching Linux's kernel limit for `TCP_KEEPIDLE` and `TCP_KEEPINTVL`).
+    pub const MAX_SECONDS: u64 = 32_767;
+    /// Largest accepted probe count (127, matching Linux's `TCP_KEEPCNT` limit).
+    pub const MAX_RETRIES: u32 = 127;
+
+    /// Keep-alive settings with the given `idle` duration and OS defaults for
+    /// probe interval and retry count.
+    pub const fn new(idle: Duration) -> TcpKeepalive {
+        TcpKeepalive {
+            idle,
+            interval: None,
+            retries: None,
+        }
+    }
+
+    /// Sets the interval between consecutive unacknowledged probes.
+    pub const fn with_interval(mut self, interval: Duration) -> TcpKeepalive {
+        self.interval = Some(interval);
+        self
+    }
+
+    /// Sets the maximum number of unacknowledged probes before closing.
+    pub const fn with_retries(mut self, retries: u32) -> TcpKeepalive {
+        self.retries = Some(retries);
+        self
+    }
+
+    pub(crate) fn check(self) -> Result<(), ServerError> {
+        let min = Duration::from_secs(1);
+        let max = Duration::from_secs(Self::MAX_SECONDS);
+        if self.idle < min || self.idle > max {
+            return Err(ServerError::Config(format!(
+                "tcp_keepalive.idle ({:?}) must be between 1s and {}s",
+                self.idle,
+                Self::MAX_SECONDS
+            )));
+        }
+        if let Some(interval) = self.interval
+            && (interval < min || interval > max)
+        {
+            return Err(ServerError::Config(format!(
+                "tcp_keepalive.interval ({interval:?}) must be between 1s and {}s",
+                Self::MAX_SECONDS
+            )));
+        }
+        if let Some(retries) = self.retries
+            && !(1..=Self::MAX_RETRIES).contains(&retries)
+        {
+            return Err(ServerError::Config(format!(
+                "tcp_keepalive.retries ({retries}) must be between 1 and {}",
+                Self::MAX_RETRIES
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn to_socket2(self) -> socket2::TcpKeepalive {
+        let mut ka = socket2::TcpKeepalive::new().with_time(self.idle);
+        #[cfg(any(
+            target_os = "android",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "netbsd",
+            target_os = "windows",
+        ))]
+        {
+            if let Some(interval) = self.interval {
+                ka = ka.with_interval(interval);
+            }
+            if let Some(retries) = self.retries {
+                ka = ka.with_retries(retries);
+            }
+        }
+        ka
+    }
 }
 
 /// Everything a server is set up with.
@@ -709,6 +850,25 @@ pub struct ServerConfig {
     /// exceeds [`ServerConfig::memory_budget`] is rejected when the server
     /// starts.
     pub buffer_pool: usize,
+    /// How many connections the kernel may queue on each listening TCP socket
+    /// waiting for an edge thread to accept them (default
+    /// [`ServerConfig::DEFAULT_LISTEN_BACKLOG`], 128; valid range
+    /// `1..=ServerConfig::MAX_LISTEN_BACKLOG`). The operating system may cap
+    /// this value (for example Linux `net.core.somaxconn`).
+    pub listen_backlog: u32,
+    /// Optional TCP keep-alive probe settings applied to each accepted client
+    /// socket. `None` (the default) leaves keep-alive off and incurs no extra
+    /// socket option call on accept.
+    pub tcp_keepalive: Option<TcpKeepalive>,
+    /// Optional TCP user timeout (`TCP_USER_TIMEOUT` on Linux/Android): the
+    /// longest unacknowledged transmitted data may remain before the kernel
+    /// forcibly closes the connection. Valid range is `1ms` through
+    /// [`ServerConfig::MAX_TCP_USER_TIMEOUT`] (`u32::MAX` ms, roughly 49.7
+    /// days), validated on every platform. On macOS and other systems without
+    /// `TCP_USER_TIMEOUT`, this setting is accepted after validation and has
+    /// no effect on the socket. `None` (the default) uses the system default
+    /// with no extra socket option call on accept.
+    pub tcp_user_timeout: Option<Duration>,
     /// The most connections one edge thread holds: TCP connections and the
     /// HTTP/3 connections it serves, handshakes included, counted together.
     /// Past it, a new TCP connection is closed as soon as it is accepted and
@@ -982,6 +1142,13 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Default TCP listen backlog per listening socket (128).
+    pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+    /// Maximum accepted [`ServerConfig::listen_backlog`] value (65,535).
+    pub const MAX_LISTEN_BACKLOG: u32 = 65_535;
+    /// Maximum accepted [`ServerConfig::tcp_user_timeout`] value
+    /// (`u32::MAX` milliseconds, matching Linux's 32-bit `c_uint` option).
+    pub const MAX_TCP_USER_TIMEOUT: Duration = Duration::from_millis(u32::MAX as u64);
     /// The fixed size of one block in [`ServerConfig::buffer_pool`]: 16 KiB.
     pub const BUFFER_BLOCK_SIZE: usize = BLOCK_SIZE;
 
@@ -1044,6 +1211,33 @@ impl ServerConfig {
     /// what a connection counts its waiting requests in, and `shutdown_grace`
     /// must be at least `linger`.
     pub fn check_limits(&self) -> Result<(), ServerError> {
+        if !(1..=Self::MAX_LISTEN_BACKLOG).contains(&self.listen_backlog) {
+            return Err(ServerError::Config(format!(
+                "listen_backlog ({}) must be between 1 and {}",
+                self.listen_backlog,
+                Self::MAX_LISTEN_BACKLOG
+            )));
+        }
+        if let Some(keepalive) = self.tcp_keepalive {
+            keepalive.check()?;
+        }
+        if let Some(timeout) = self.tcp_user_timeout
+            && (timeout < Duration::from_millis(1) || timeout > Self::MAX_TCP_USER_TIMEOUT)
+        {
+            return Err(ServerError::Config(format!(
+                "tcp_user_timeout ({timeout:?}) must be between 1ms and {}ms",
+                u32::MAX
+            )));
+        }
+        if let Some(tls) = &self.tls
+            && tls.session_cache_size > TlsSettings::MAX_SESSION_CACHE_SIZE
+        {
+            return Err(ServerError::Config(format!(
+                "tls session_cache_size ({}) exceeds the maximum of {}",
+                tls.session_cache_size,
+                TlsSettings::MAX_SESSION_CACHE_SIZE
+            )));
+        }
         if self.shutdown_grace < self.linger {
             return Err(ServerError::Config(format!(
                 "shutdown_grace ({:?}) is less than linger ({:?}): a closing connection cannot \
@@ -1334,6 +1528,9 @@ impl Default for ServerConfig {
             limits: Limits::default(),
             link: LinkLimits::default(),
             buffer_pool: 0,
+            listen_backlog: Self::DEFAULT_LISTEN_BACKLOG,
+            tcp_keepalive: None,
+            tcp_user_timeout: None,
             max_connections: 100_000,
             max_connections_per_address: None,
             memory_budget: 1 << 30,
@@ -1604,6 +1801,118 @@ mod tests {
         config.edges = 4;
         config.buffer_pool = usize::MAX / 2;
         assert!(config.check_limits().is_err());
+    }
+
+    #[test]
+    fn listen_backlog_keepalive_user_timeout_and_session_cache_are_checked() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.listen_backlog, ServerConfig::DEFAULT_LISTEN_BACKLOG);
+        assert_eq!(config.listen_backlog, 128);
+        assert_eq!(config.tcp_keepalive, None);
+        assert_eq!(config.tcp_user_timeout, None);
+        config.check_limits().unwrap();
+
+        // listen_backlog bounds: 1..=MAX_LISTEN_BACKLOG (65,535).
+        config.listen_backlog = 0;
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("listen_backlog")
+        );
+        config.listen_backlog = ServerConfig::MAX_LISTEN_BACKLOG + 1;
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("listen_backlog")
+        );
+        for ok in [1, 128, ServerConfig::MAX_LISTEN_BACKLOG] {
+            config.listen_backlog = ok;
+            config.check_limits().unwrap();
+        }
+
+        // tcp_keepalive bounds: 1s..=MAX_SECONDS, retries 1..=MAX_RETRIES.
+        for bad in [
+            TcpKeepalive::new(Duration::ZERO),
+            TcpKeepalive::new(Duration::from_millis(999)),
+            TcpKeepalive::new(Duration::from_secs(TcpKeepalive::MAX_SECONDS + 1)),
+            TcpKeepalive::new(Duration::from_secs(TcpKeepalive::MAX_SECONDS))
+                .with_interval(Duration::from_millis(500)),
+            TcpKeepalive::new(Duration::from_secs(10))
+                .with_interval(Duration::from_secs(TcpKeepalive::MAX_SECONDS + 1)),
+            TcpKeepalive::new(Duration::from_secs(10)).with_retries(0),
+            TcpKeepalive::new(Duration::from_secs(10)).with_retries(TcpKeepalive::MAX_RETRIES + 1),
+        ] {
+            config.tcp_keepalive = Some(bad);
+            assert!(
+                config
+                    .check_limits()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("tcp_keepalive"),
+                "expected refusal for {bad:?}"
+            );
+        }
+        config.tcp_keepalive = Some(
+            TcpKeepalive::new(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(15))
+                .with_retries(4),
+        );
+        config.check_limits().unwrap();
+        config.tcp_keepalive = None;
+
+        // tcp_user_timeout bounds: 1ms..=MAX_TCP_USER_TIMEOUT.
+        for bad in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            ServerConfig::MAX_TCP_USER_TIMEOUT + Duration::from_nanos(1),
+            ServerConfig::MAX_TCP_USER_TIMEOUT + Duration::from_millis(1),
+        ] {
+            config.tcp_user_timeout = Some(bad);
+            assert!(
+                config
+                    .check_limits()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("tcp_user_timeout"),
+                "expected refusal for {bad:?}"
+            );
+        }
+        for ok in [
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+            ServerConfig::MAX_TCP_USER_TIMEOUT,
+        ] {
+            config.tcp_user_timeout = Some(ok);
+            config.check_limits().unwrap();
+        }
+        config.tcp_user_timeout = None;
+
+        // TlsSettings session_cache_size: default 4096, 0 disables, > MAX rejected.
+        let base_tls = TlsSettings::self_signed(&["localhost"]).unwrap();
+        assert_eq!(
+            base_tls.session_cache_size(),
+            TlsSettings::DEFAULT_SESSION_CACHE_SIZE
+        );
+        for ok in [0, 1, 4096, TlsSettings::MAX_SESSION_CACHE_SIZE] {
+            let tls = base_tls.clone().with_session_cache_size(ok);
+            assert_eq!(tls.clone().session_cache_size(), ok);
+            assert!(format!("{tls:?}").contains("session_cache_size"));
+            config.tls = Some(tls);
+            config.check_limits().unwrap();
+        }
+        config.tls =
+            Some(base_tls.with_session_cache_size(TlsSettings::MAX_SESSION_CACHE_SIZE + 1));
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("session_cache_size")
+        );
     }
 
     #[test]

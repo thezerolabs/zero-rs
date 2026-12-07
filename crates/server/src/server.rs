@@ -1038,9 +1038,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 udp.push((i, sockets, addr));
                 continue;
             }
-            let sockets = listen::tcp(listener.addr, config.edges).map_err(|e| {
-                ServerError::io(format!("could not listen on {}", listener.addr), e)
-            })?;
+            let sockets = listen::tcp(listener.addr, config.edges, config.listen_backlog as i32)
+                .map_err(|e| {
+                    ServerError::io(format!("could not listen on {}", listener.addr), e)
+                })?;
             let addr = sockets[0]
                 .local_addr()
                 .map_err(|e| ServerError::io("could not read a listener's address", e))?;
@@ -1151,8 +1152,18 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .zip(clients.as_ref())
                     .map(|(auth, clients)| clients.verifier(auth)),
             };
-            let built = zr_transport::server_config_from(certs.clone(), verifier, alpn, early)
-                .map_err(|e| ServerError::Tls(e.to_string()))?;
+            let session_cache_size = config.tls.as_ref().map_or(
+                TlsSettings::DEFAULT_SESSION_CACHE_SIZE,
+                TlsSettings::session_cache_size,
+            );
+            let built = zr_transport::server_config_from_with_session_cache(
+                certs.clone(),
+                verifier,
+                alpn,
+                early,
+                session_cache_size,
+            )
+            .map_err(|e| ServerError::Tls(e.to_string()))?;
             made.push((key, built.clone()));
             tls.push(Some(built));
         }

@@ -33,9 +33,42 @@ use crate::link::{ByteLink, LinkLimits, OVERRUN, Signals};
 /// TLS-over-TCP connection.
 const EARLY_DATA_LIMIT: u32 = 16 * 1024;
 
-/// How many sessions a server built by [`server_config`] remembers for
-/// resumption.
-const SESSION_CACHE_SIZE: usize = 4096;
+/// Default number of sessions a server built by [`server_config`] or
+/// [`server_config_from`] remembers for resumption.
+pub const DEFAULT_SESSION_CACHE_SIZE: usize = 4096;
+
+/// Upper bound on server TLS session cache capacity.
+///
+/// `rustls::server::ServerSessionMemoryCache::new` eagerly reserves backing
+/// hash-map and eviction-queue capacity up front, so rejecting larger values
+/// prevents unbounded startup allocations.
+pub const MAX_SESSION_CACHE_SIZE: usize = 1_048_576;
+
+fn check_session_cache_size(size: usize) -> Result<(), TransportError> {
+    if size > MAX_SESSION_CACHE_SIZE {
+        return Err(TransportError::Config(format!(
+            "TLS session cache size {size} exceeds the maximum of {MAX_SESSION_CACHE_SIZE}"
+        )));
+    }
+    Ok(())
+}
+
+fn apply_session_cache(
+    config: &mut rustls::ServerConfig,
+    session_cache_size: usize,
+    early_data: bool,
+) {
+    if session_cache_size == 0 {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+    } else {
+        config.session_storage = rustls::server::ServerSessionMemoryCache::new(session_cache_size);
+        if early_data {
+            config.max_early_data_size = EARLY_DATA_LIMIT;
+            config.send_half_rtt_data = true;
+        }
+    }
+}
 
 /// The most plaintext one TLS record carries.
 const MAX_FRAGMENT: usize = 16 * 1024;
@@ -102,6 +135,30 @@ pub fn server_config(
     alpn: &[&[u8]],
     early_data: bool,
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    server_config_with_session_cache(
+        cert_chain,
+        key,
+        alpn,
+        early_data,
+        DEFAULT_SESSION_CACHE_SIZE,
+    )
+}
+
+/// Builds a server's TLS configuration like [`server_config`], sizing its
+/// in-memory resumption cache to `session_cache_size` entries.
+///
+/// A size of `0` disables server-side session caching
+/// (`NoServerSessionStorage`), suppresses TLS 1.3 resumption tickets, and
+/// leaves early data disabled. Values above [`MAX_SESSION_CACHE_SIZE`] are
+/// refused with [`TransportError::Config`].
+pub fn server_config_with_session_cache(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+    early_data: bool,
+    session_cache_size: usize,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    check_session_cache_size(session_cache_size)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(config_error)?
@@ -109,11 +166,7 @@ pub fn server_config(
         .with_single_cert(cert_chain, key)
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-    config.session_storage = rustls::server::ServerSessionMemoryCache::new(SESSION_CACHE_SIZE);
-    if early_data {
-        config.max_early_data_size = EARLY_DATA_LIMIT;
-        config.send_half_rtt_data = true;
-    }
+    apply_session_cache(&mut config, session_cache_size, early_data);
     Ok(Arc::new(config))
 }
 
@@ -787,6 +840,33 @@ pub fn server_config_from(
     alpn: &[&[u8]],
     early_data: bool,
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    server_config_from_with_session_cache(
+        certs,
+        clients,
+        alpn,
+        early_data,
+        DEFAULT_SESSION_CACHE_SIZE,
+    )
+}
+
+/// Builds a server's TLS configuration like [`server_config_from`], sizing its
+/// in-memory resumption cache to `session_cache_size` entries when `clients` is
+/// `None`.
+///
+/// A size of `0` disables server-side session caching
+/// (`NoServerSessionStorage`), suppresses TLS 1.3 resumption tickets, and
+/// leaves early data disabled. Values above [`MAX_SESSION_CACHE_SIZE`] are
+/// always refused with [`TransportError::Config`], even when `clients` is
+/// `Some` (where resumption stays disabled so client certificates are checked
+/// on every handshake).
+pub fn server_config_from_with_session_cache(
+    certs: Arc<ServerCerts>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+    alpn: &[&[u8]],
+    early_data: bool,
+    session_cache_size: usize,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    check_session_cache_size(session_cache_size)?;
     let builder = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(config_error)?;
@@ -798,14 +878,9 @@ pub fn server_config_from(
     let mut config = builder.with_cert_resolver(certs);
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     if asks {
-        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        config.send_tls13_tickets = 0;
+        apply_session_cache(&mut config, 0, false);
     } else {
-        config.session_storage = rustls::server::ServerSessionMemoryCache::new(SESSION_CACHE_SIZE);
-        if early_data {
-            config.max_early_data_size = EARLY_DATA_LIMIT;
-            config.send_half_rtt_data = true;
-        }
+        apply_session_cache(&mut config, session_cache_size, early_data);
     }
     Ok(Arc::new(config))
 }
@@ -954,6 +1029,13 @@ impl TlsLink {
     pub fn is_resumed(&self) -> bool {
         self.tls.is_resumed()
     }
+
+    /// Releases idle wrapper queue capacity and shrinks `rustls`'s inbound
+    /// deframer buffer back to its 4 KiB floor when the connection sits at a
+    /// complete TLS record boundary with no unread data buffered.
+    pub fn reclaim_idle(&mut self) {
+        self.tls.reclaim_idle();
+    }
 }
 
 /// The client side of a TLS connection over TCP.
@@ -1028,6 +1110,13 @@ impl TlsClientLink {
             rustls::Connection::Server(_) => false,
         }
     }
+
+    /// Releases idle wrapper queue capacity and shrinks `rustls`'s inbound
+    /// deframer buffer back to its 4 KiB floor when the connection sits at a
+    /// complete TLS record boundary with no unread data buffered.
+    pub fn reclaim_idle(&mut self) {
+        self.tls.reclaim_idle();
+    }
 }
 
 macro_rules! tls_link {
@@ -1071,6 +1160,10 @@ macro_rules! tls_link {
 
             fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
                 self.tls.client_chain()
+            }
+
+            fn reclaim_idle(&mut self) {
+                self.tls.reclaim_idle();
             }
         }
 
@@ -1142,6 +1235,66 @@ macro_rules! tls_link {
 tls_link!(TlsLink);
 tls_link!(TlsClientLink);
 
+/// Tracks 5-byte TLS wire record boundaries across bytes fed to `read_tls`
+/// so idle buffer reclaim knows both whether `rustls`'s internal deframer
+/// buffer may have grown above its 4 KiB read floor and whether the stream is
+/// currently parked at an exact record boundary.
+#[derive(Default)]
+struct RecordTracker {
+    hdr: [u8; RECORD_HEADER],
+    hdr_have: u8,
+    rem: u16,
+    deframer_grown: bool,
+}
+
+impl RecordTracker {
+    fn before_read(&mut self) {
+        if self.hdr_have != 0 || self.rem != 0 {
+            self.deframer_grown = true;
+        }
+    }
+
+    fn mark_grown(&mut self) {
+        self.deframer_grown = true;
+    }
+
+    fn at_record_boundary(&self) -> bool {
+        self.hdr_have == 0 && self.rem == 0
+    }
+
+    fn note(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.rem > 0 {
+                let take = bytes.len().min(usize::from(self.rem));
+                self.rem -= take as u16;
+                bytes = &bytes[take..];
+                continue;
+            }
+            let start = usize::from(self.hdr_have);
+            let need = RECORD_HEADER - start;
+            let take = bytes.len().min(need);
+            self.hdr[start..start + take].copy_from_slice(&bytes[..take]);
+            self.hdr_have += take as u8;
+            bytes = &bytes[take..];
+            if usize::from(self.hdr_have) == RECORD_HEADER {
+                self.rem = u16::from_be_bytes([self.hdr[3], self.hdr[4]]);
+                self.hdr_have = 0;
+            }
+        }
+    }
+}
+
+/// Reader that always yields `WouldBlock` (never `Ok(0)` / EOF) so calling
+/// `rustls::Connection::read_tls` triggers `DeframerVecBuffer::prepare_read`'s
+/// built-in shrink to 4 KiB without marking the TLS stream as having seen EOF.
+struct WouldBlockReader;
+
+impl io::Read for WouldBlockReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
+}
+
 /// One end of a TLS connection: the TLS engine and the state around it that
 /// turns it into a single-stream connection.
 struct Tls {
@@ -1155,6 +1308,8 @@ struct Tls {
     inbox: ByteQueue,
     /// Early data taken out of the engine and not yet read (server).
     early: ByteQueue,
+    /// Wire record boundary state for zero-overhead idle deframer shrinking.
+    wire: RecordTracker,
     /// The engine may hold early data that `early` had no room for (server).
     early_pending: bool,
     /// The engine accepted early data on this connection (server).
@@ -1206,6 +1361,7 @@ impl Tls {
             sig: Signals::new(),
             inbox: ByteQueue::new(),
             early: ByteQueue::new(),
+            wire: RecordTracker::default(),
             early_pending: false,
             early_accepted: false,
             early_state: EarlyOut::Idle,
@@ -1338,12 +1494,17 @@ impl Tls {
     fn pump_slice(&mut self, data: &[u8]) -> usize {
         let mut rest = data;
         while !rest.is_empty() && !self.early_pending {
+            self.wire.before_read();
+            let before = rest;
             match self.conn.read_tls(&mut rest) {
                 Ok(0) => {
                     self.input_refused();
                     return data.len();
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    let used = before.len() - rest.len();
+                    self.wire.note(&before[..used]);
+                }
                 // The engine's buffer of decrypted bytes is full. The reader
                 // has to catch up first.
                 Err(err) if err.kind() == io::ErrorKind::Other => break,
@@ -1364,10 +1525,11 @@ impl Tls {
     fn pump_inbox(&mut self) -> bool {
         let mut moved = false;
         while !self.inbox.is_empty() && !self.early_pending {
+            self.wire.before_read();
             let mut front = self.inbox.front();
-            let before = front.len();
+            let before = front;
             let result = self.conn.read_tls(&mut front);
-            let used = before - front.len();
+            let used = before.len() - front.len();
             match result {
                 Ok(0) => {
                     self.input_refused();
@@ -1375,6 +1537,7 @@ impl Tls {
                     break;
                 }
                 Ok(_) => {
+                    self.wire.note(&before[..used]);
                     self.inbox.consume(used);
                     moved = true;
                 }
@@ -1423,6 +1586,7 @@ impl Tls {
             self.drain_early();
             if !self.conn.is_handshaking() {
                 self.connected = true;
+                self.wire.mark_grown();
                 self.sig.connected();
                 self.settle_early_out();
                 if self.notify_deferred {
@@ -1579,6 +1743,33 @@ impl Tls {
 
     fn read_paused(&self) -> bool {
         self.takes_input() && self.inbox.len() >= self.limits.recv
+    }
+
+    fn reclaim_idle(&mut self) {
+        if self.inbox.is_empty() {
+            self.inbox.clear();
+        }
+        if self.early.is_empty() {
+            self.early.clear();
+        }
+        if self.early_out.is_empty() && self.early_out.capacity() > 0 {
+            self.early_out = Vec::new();
+        }
+        if self.wire.deframer_grown
+            && self.connected
+            && !self.closed
+            && !self.broken
+            && !self.peer_finished
+            && !self.eof
+            && self.inbox.is_empty()
+            && self.early.is_empty()
+            && !self.early_pending
+            && self.wire.at_record_boundary()
+            && self.conn.wants_read()
+        {
+            let _ = self.conn.read_tls(&mut WouldBlockReader);
+            self.wire.deframer_grown = false;
+        }
     }
 
     /// The bytes held in both directions: those kept back from the engine,
@@ -2806,5 +2997,165 @@ mod tests {
         assert_eq!(der::dns_names(&san_exts(None, &space_gn)), None);
         let tab_gn = tlv(0x30, &[0x82, 0x04, b'a', b'\t', b'.', b'b']);
         assert_eq!(der::dns_names(&san_exts(None, &tab_gn)), None);
+    }
+
+    #[test]
+    fn session_cache_size_configures_disables_and_bounds_resumption() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+
+        // Oversized cache is refused on both builders, including when client auth is set.
+        assert!(matches!(
+            server_config_with_session_cache(
+                vec![cert_der.clone()],
+                key_der.clone_key(),
+                &[],
+                false,
+                MAX_SESSION_CACHE_SIZE + 1,
+            ),
+            Err(TransportError::Config(_))
+        ));
+        let table = CertTable::new(vec![cert_der.clone()], key_der.clone_key()).unwrap();
+        let certs = Arc::new(ServerCerts::new(table));
+        let client_certs =
+            Arc::new(ClientCerts::new(vec![cert_der.clone()], Crls::default()).unwrap());
+        assert!(matches!(
+            server_config_from_with_session_cache(
+                certs.clone(),
+                Some(client_certs.verifier(ClientAuth::Required)),
+                &[],
+                false,
+                MAX_SESSION_CACHE_SIZE + 1,
+            ),
+            Err(TransportError::Config(_))
+        ));
+
+        let handshake_pair = |srv_cfg: &Arc<rustls::ServerConfig>,
+                              cli_cfg: &Arc<rustls::ClientConfig>| {
+            let mut s = TlsLink::new(srv_cfg.clone(), ConnInfo::memory(1)).unwrap();
+            let mut c =
+                TlsClientLink::new(cli_cfg.clone(), "localhost", ConnInfo::memory(2)).unwrap();
+            carry(&mut c, &mut s);
+            (c.is_resumed(), s.is_resumed())
+        };
+
+        // Positive cache size enables TLS 1.3 resumption across connections.
+        let cached =
+            server_config_from_with_session_cache(certs.clone(), None, &[], true, 16).unwrap();
+        let cli_cached = insecure_client_config(&[]);
+        assert_eq!(handshake_pair(&cached, &cli_cached), (false, false));
+        assert_eq!(handshake_pair(&cached, &cli_cached), (true, true));
+
+        // Zero cache size disables caching, tickets, and early data.
+        let disabled = server_config_from_with_session_cache(certs, None, &[], true, 0).unwrap();
+        assert_eq!(disabled.send_tls13_tickets, 0);
+        assert_eq!(disabled.max_early_data_size, 0);
+        let cli_disabled = insecure_client_config(&[]);
+        assert_eq!(handshake_pair(&disabled, &cli_disabled), (false, false));
+        assert_eq!(handshake_pair(&disabled, &cli_disabled), (false, false));
+
+        // Direct single-cert helper also disables resumption at size 0.
+        let direct_zero =
+            server_config_with_session_cache(vec![cert_der], key_der, &[], true, 0).unwrap();
+        assert_eq!(direct_zero.send_tls13_tickets, 0);
+        assert_eq!(direct_zero.max_early_data_size, 0);
+        let cli_direct = insecure_client_config(&[]);
+        assert_eq!(handshake_pair(&direct_zero, &cli_direct), (false, false));
+        assert_eq!(handshake_pair(&direct_zero, &cli_direct), (false, false));
+    }
+
+    #[test]
+    fn record_tracker_handles_split_headers_multi_records_and_zero_length() {
+        let mut t = RecordTracker::default();
+        assert!(t.at_record_boundary());
+        assert!(!t.deframer_grown);
+
+        // Zero-length TLS record header arrives split across two reads (2 + 3 bytes).
+        t.before_read();
+        assert!(!t.deframer_grown);
+        t.note(&[23, 3]);
+        assert!(!t.at_record_boundary());
+        t.before_read();
+        assert!(t.deframer_grown);
+        t.note(&[3, 0, 0]);
+        assert!(t.at_record_boundary());
+
+        // Two back-to-back records in one slice: payload 4 bytes + payload 2 bytes.
+        t.deframer_grown = false;
+        t.before_read();
+        assert!(!t.deframer_grown);
+        let two = [23u8, 3, 3, 0, 4, 1, 2, 3, 4, 23, 3, 3, 0, 2, 9];
+        t.note(&two);
+        assert!(!t.at_record_boundary());
+        assert_eq!(t.rem, 1);
+        t.before_read();
+        assert!(t.deframer_grown);
+        t.note(&[10]);
+        assert!(t.at_record_boundary());
+    }
+
+    #[test]
+    fn tls_reclaim_idle_preserves_partial_records_and_large_exchange() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let config = server_config(vec![cert.der().clone()], key, &[], false).unwrap();
+        let mut server = TlsLink::new(config, ConnInfo::memory(1)).unwrap();
+        let mut client = TlsClientLink::new(
+            insecure_client_config(&[]),
+            "localhost",
+            ConnInfo::memory(2),
+        )
+        .unwrap();
+        carry(&mut client, &mut server);
+        server.reclaim_idle();
+        client.reclaim_idle();
+        assert!(!server.tls.wire.deframer_grown);
+        assert!(!client.tls.wire.deframer_grown);
+
+        // Feed half of a 16 KiB+ ciphertext record, invoke reclaim_idle mid-record,
+        // then feed the rest and confirm exact plaintext delivery.
+        let payload: Vec<u8> = (0..65_536).map(|i| (i * 13 + 5) as u8).collect();
+        assert_eq!(client.write(StreamId::SINGLE, &payload), Ok(payload.len()));
+        let mut wire = Vec::new();
+        let sent = client.take_output(&mut wire, usize::MAX);
+        assert!(sent > 65_536);
+
+        let split = 7_000;
+        server.feed(&wire[..split], 0);
+        assert!(!server.tls.wire.at_record_boundary());
+        assert!(server.tls.wire.deframer_grown);
+        server.reclaim_idle();
+        // Mid-record reclaim must stay deferred until the record finishes.
+        assert!(server.tls.wire.deframer_grown);
+
+        server.feed(&wire[split..], 0);
+        let mut received = Vec::with_capacity(payload.len());
+        let mut chunk = [0u8; 8192];
+        while let Ok(Read::Data(n)) = server.read(StreamId::SINGLE, &mut chunk) {
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(received, payload);
+        assert_eq!(server.buffered(), 0);
+        assert!(server.tls.wire.at_record_boundary());
+        assert!(server.tls.wire.deframer_grown);
+
+        server.reclaim_idle();
+        assert!(!server.tls.wire.deframer_grown);
+
+        // Subsequent small record does not re-mark deframer_grown.
+        assert_eq!(client.write(StreamId::SINGLE, b"ping"), Ok(4));
+        carry(&mut client, &mut server);
+        let mut small = [0u8; 16];
+        assert_eq!(server.read(StreamId::SINGLE, &mut small), Ok(Read::Data(4)));
+        assert_eq!(&small[..4], b"ping");
+        assert!(!server.tls.wire.deframer_grown);
     }
 }

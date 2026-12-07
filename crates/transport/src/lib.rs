@@ -64,7 +64,9 @@ pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;
 pub use tls::{
-    CertTable, ClientAuth, ClientCerts, Crls, ServerCerts, TlsClientLink, TlsLink,
-    certificate_dns_names, check_crls, client_config, insecure_client_config, mutual_client_config,
-    mutual_server_config, mutual_verifiers, server_config, server_config_from,
+    CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, MAX_SESSION_CACHE_SIZE,
+    ServerCerts, TlsClientLink, TlsLink, certificate_dns_names, check_crls, client_config,
+    insecure_client_config, mutual_client_config, mutual_server_config, mutual_verifiers,
+    server_config, server_config_from, server_config_from_with_session_cache,
+    server_config_with_session_cache,
 };

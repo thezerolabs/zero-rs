@@ -196,6 +196,10 @@ pub trait ByteLink: Connection {
     fn unpooled_buffered(&mut self) -> usize {
         self.buffered()
     }
+
+    /// Releases idle internal buffer capacity once the link has no unread
+    /// input or pending output waiting to flush.
+    fn reclaim_idle(&mut self) {}
 }
 
 /// Buffer limits of a byte link.

@@ -1088,6 +1088,15 @@ impl<A: App> Edge<A> {
         now: Nanos,
     ) -> Option<Conn> {
         let _ = socket.set_nodelay(true);
+        if self.shared.config.tcp_keepalive.is_some()
+            || self.shared.config.tcp_user_timeout.is_some()
+        {
+            let _ = crate::listen::apply_tcp_options(
+                &socket,
+                self.shared.config.tcp_keepalive,
+                self.shared.config.tcp_user_timeout,
+            );
+        }
         // Checks may trust the port a connection came in on, so a
         // connection whose own address is not known is not taken.
         let local = socket.local_addr().ok()?;
@@ -1620,6 +1629,9 @@ impl<A: App> Edge<A> {
         if conn.is_over(now) {
             self.drop_conn(id, now);
             return;
+        }
+        if !again && conn.flushed() && !conn.readable {
+            conn.link.reclaim_idle();
         }
         // What the link holds now, and what waits for the socket, is
         // charged until the edge next works on the connection.
