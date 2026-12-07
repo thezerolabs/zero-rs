@@ -2240,7 +2240,7 @@ fn peer_version_reupgrade_reemits_early_memory_ack() {
     assert!(
         prepare_oks_from(&net, b1)
             .iter()
-            .any(|&(_, head, _, mem, _)| head == base.0 && mem == l1.0),
+            .any(|&(head, _, _, mem, _)| head == base.0 && mem == l1.0),
         "backup must re-emit early memory PrepareOk for l1 after v1->v2 re-upgrade"
     );
     assert!(net.r(b1).counters().memory_acks_sent > acks_before);
