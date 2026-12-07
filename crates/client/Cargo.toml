@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+autobins = false
+
+[[bin]]
+name = "zr-ctl"
+path = "src/bin/zr-ctl.rs"
 
 [features]
 default = ["tls", "dir"]
@@ -21,6 +26,8 @@ dir = ["dep:zr-runtime"]
 zr-gateway.workspace = true
 zr-wire.workspace = true
 zr-core.workspace = true
+zr-archive.workspace = true
+zr-io.workspace = true
 zr-runtime = { workspace = true, optional = true }
 bytes.workspace = true
 rustls = { workspace = true, optional = true }

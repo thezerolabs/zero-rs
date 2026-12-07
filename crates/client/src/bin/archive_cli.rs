@@ -1,0 +1,1667 @@
+//! Offline `zr-ctl archive` operator commands: `verify`, `head`, `compare`,
+//! and `restore`.
+//!
+//! All source archive reads go strictly through [`zr_io::ReadOnlyDir`] and
+//! [`zr_archive`] decoders/verifiers so inspecting, comparing, or restoring an
+//! archive never creates files, modifies `manifest.zrm`, or removes leftover
+//! `*.part`, `manifest.tmp`, or orphan `seg-*.zra` files.
+//!
+//! Exit codes match `zr-ctl` conventions:
+//! - `0`: clean / healthy / command succeeded (`compare`: `equal`, `ahead`, or `behind`).
+//! - `1`: damaged, missing, corrupt manifest/segment, orphan `.zra`, unfilled
+//!   gaps (unless `--allow-gaps`), identity/policy mismatch, `compare`
+//!   `diverged`, or `restore` refusal (gap, damage, remote-only segment, or
+//!   existing output without `--force`).
+//! - `2`: invalid command line.
+//! - `3`: filesystem I/O error opening directories or writing/syncing output.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zr_archive::{
+    ArchiveError, ArchiveHead, DamageKind, DamageSpan, GENESIS_DIGEST, HeadComparison,
+    MANIFEST_FILE, MANIFEST_TMP, MAX_MANIFEST_BYTES, Manifest, PART_EXT, RECORD_HEADER_LEN,
+    SEGMENT_EXT, SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SegmentMeta, VerifiedSegment, compare_heads,
+    decode_manifest, encode_record_header, hex_digest, read_segment_records_from_file,
+    segment_file_name, verify_segment_file,
+};
+use zr_core::{Lsn, PartitionId};
+use zr_io::{Dir, File, ReadOnlyDir};
+
+/// Clean / healthy / succeeded.
+pub(crate) const EXIT_OK: i32 = 0;
+/// Damaged, corrupt, gapped (without `--allow-gaps`), diverged, or refused.
+pub(crate) const EXIT_UNWELL: i32 = 1;
+/// Invalid command-line flags or arguments.
+pub(crate) const EXIT_USAGE: i32 = 2;
+/// Underlying filesystem I/O error.
+pub(crate) const EXIT_IO: i32 = 3;
+
+const ARCHIVE_USAGE: &str = "\
+usage: zr-ctl [--json] archive verify --dir <PATH>
+              [--partition <N>] [--incarnation <N>]
+              [--max-segment-bytes <N>] [--max-segment-age-ms <N>]
+              [--allow-gaps] [--json]
+       zr-ctl [--json] archive head --dir <PATH> [--json]
+       zr-ctl [--json] archive compare --a <DIR_A> --b <DIR_B> [--json]
+       zr-ctl [--json] archive restore --dir <PATH> --from <LSN> [--to <LSN>]
+              --out <FILE> [--force] [--json]";
+
+const ARCHIVE_HELP: &str = "\
+zr-ctl archive: inspect, verify, compare, and restore a partition archive directory.
+
+All reads open the archive directory strictly read-only and never mutate
+manifest.zrm or delete leftover *.part, manifest.tmp, or orphan seg-*.zra files.
+
+commands:
+  verify   stream-verify every local closed segment SHA-256 and chain link,
+           checking for gaps and orphan seg-*.zra files
+  head     print the manifest chain head, wholeness, log_floor, and local_bytes
+  compare  compare chain heads of two partition archive directories
+  restore  stream verified records in [from, to] to a length-prefixed LE binary
+           file (u64 lsn, u64 timestamp_ns, u32 payload_len, payload)
+
+exit status:
+  0  ok / clean (compare: equal, ahead, or behind)
+  1  damaged, corrupt, gap (without --allow-gaps), orphan .zra, diverged, or refused
+  2  wrong command line
+  3  I/O error
+";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum Command {
+    Help,
+    Verify(VerifyArgs),
+    Head { dir: PathBuf, json: bool },
+    Compare { a: PathBuf, b: PathBuf, json: bool },
+    Restore(RestoreArgs),
+}
+
+struct VerifyArgs {
+    dir: PathBuf,
+    partition: Option<PartitionId>,
+    incarnation: Option<u64>,
+    max_segment_bytes: Option<u64>,
+    max_segment_age_ns: Option<u64>,
+    allow_gaps: bool,
+    json: bool,
+}
+
+struct RestoreArgs {
+    dir: PathBuf,
+    from: Lsn,
+    to: Option<Lsn>,
+    out: PathBuf,
+    force: bool,
+    json: bool,
+}
+
+enum LoadError {
+    Io(String),
+    Corrupt(String),
+}
+
+impl LoadError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            LoadError::Io(_) => EXIT_IO,
+            LoadError::Corrupt(_) => EXIT_UNWELL,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            LoadError::Io(msg) | LoadError::Corrupt(msg) => msg,
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        TempFileGuard { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct VerifySummary {
+    head: ArchiveHead,
+    generation: u64,
+    log_floor: Lsn,
+    local_bytes: u64,
+    segments_checked: usize,
+    bytes_checked: u64,
+    remote_only_unchecked: usize,
+    orphans: Vec<String>,
+    staging_files: Vec<String>,
+    damage: Vec<DamageSpan>,
+    allow_gaps: bool,
+    ok: bool,
+}
+
+/// Entry point for `zr-ctl archive ...`.
+pub(crate) fn run(
+    args: &[OsString],
+    pre_json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    match parse_args(args, pre_json) {
+        Ok(Command::Help) => {
+            let _ = write!(out, "{ARCHIVE_USAGE}\n\n{ARCHIVE_HELP}");
+            EXIT_OK
+        }
+        Ok(Command::Verify(cfg)) => run_verify(&cfg, out, err),
+        Ok(Command::Head { dir, json }) => run_head(&dir, json, out, err),
+        Ok(Command::Compare { a, b, json }) => run_compare(&a, &b, json, out, err),
+        Ok(Command::Restore(cfg)) => run_restore(&cfg, out, err),
+        Err(msg) => {
+            let _ = writeln!(err, "error: {msg}\n{ARCHIVE_USAGE}");
+            EXIT_USAGE
+        }
+    }
+}
+
+fn parse_args(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let Some(first) = args.first() else {
+        return Err("missing archive subcommand".into());
+    };
+    let Some(sub) = first.to_str() else {
+        return Err("archive subcommand must be valid UTF-8".into());
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "verify" => parse_verify(&args[1..], pre_json),
+        "head" => parse_head(&args[1..], pre_json),
+        "compare" => parse_compare(&args[1..], pre_json),
+        "restore" => parse_restore(&args[1..], pre_json),
+        other => Err(format!("unknown archive subcommand '{other}'")),
+    }
+}
+
+fn parse_verify(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut partition: Option<PartitionId> = None;
+    let mut incarnation: Option<u64> = None;
+    let mut max_segment_bytes: Option<u64> = None;
+    let mut max_segment_age_ns: Option<u64> = None;
+    let mut allow_gaps = false;
+    let mut json = pre_json;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--json") => {
+                reject_inline("--json", inline_val)?;
+                json = true;
+            }
+            Some("--allow-gaps") => {
+                reject_inline("--allow-gaps", inline_val)?;
+                allow_gaps = true;
+            }
+            Some("--dir") => {
+                let val = take_value("--dir", inline_val, args, &mut i)?;
+                set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            Some("--partition") => {
+                let val = take_utf8_value("--partition", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u32(val, "--partition")?;
+                set_once(&mut partition, parsed, "--partition")?;
+            }
+            Some("--incarnation") => {
+                let val = take_utf8_value("--incarnation", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u64(val, "--incarnation")?;
+                set_once(&mut incarnation, parsed, "--incarnation")?;
+            }
+            Some("--max-segment-bytes") => {
+                let val = take_utf8_value("--max-segment-bytes", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u64(val, "--max-segment-bytes")?;
+                if parsed == 0 {
+                    return Err("--max-segment-bytes must be non-zero".into());
+                }
+                set_once(&mut max_segment_bytes, parsed, "--max-segment-bytes")?;
+            }
+            Some("--max-segment-age-ms") => {
+                let val = take_utf8_value("--max-segment-age-ms", inline_val, args, &mut i)?;
+                let ms = parse_strict_u64(val, "--max-segment-age-ms")?;
+                let ns = ms
+                    .checked_mul(1_000_000)
+                    .ok_or_else(|| "--max-segment-age-ms overflows u64 nanoseconds".to_string())?;
+                set_once(&mut max_segment_age_ns, ns, "--max-segment-age-ms")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected argument '{}' for 'archive verify'",
+                    args[i].to_string_lossy()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let dir = dir.ok_or_else(|| "missing required --dir <PATH>".to_string())?;
+    Ok(Command::Verify(VerifyArgs {
+        dir,
+        partition,
+        incarnation,
+        max_segment_bytes,
+        max_segment_age_ns,
+        allow_gaps,
+        json,
+    }))
+}
+
+fn parse_head(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut json = pre_json;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--json") => {
+                reject_inline("--json", inline_val)?;
+                json = true;
+            }
+            Some("--dir") => {
+                let val = take_value("--dir", inline_val, args, &mut i)?;
+                set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected argument '{}' for 'archive head'",
+                    args[i].to_string_lossy()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let dir = dir.ok_or_else(|| "missing required --dir <PATH>".to_string())?;
+    Ok(Command::Head { dir, json })
+}
+
+fn parse_compare(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let mut a: Option<PathBuf> = None;
+    let mut b: Option<PathBuf> = None;
+    let mut json = pre_json;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--json") => {
+                reject_inline("--json", inline_val)?;
+                json = true;
+            }
+            Some("--a") => {
+                let val = take_value("--a", inline_val, args, &mut i)?;
+                set_once(&mut a, PathBuf::from(val), "--a")?;
+            }
+            Some("--b") => {
+                let val = take_value("--b", inline_val, args, &mut i)?;
+                set_once(&mut b, PathBuf::from(val), "--b")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected argument '{}' for 'archive compare'",
+                    args[i].to_string_lossy()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let a = a.ok_or_else(|| "missing required --a <DIR_A>".to_string())?;
+    let b = b.ok_or_else(|| "missing required --b <DIR_B>".to_string())?;
+    Ok(Command::Compare { a, b, json })
+}
+
+fn parse_restore(args: &[OsString], pre_json: bool) -> Result<Command, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut from: Option<u64> = None;
+    let mut to: Option<u64> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = pre_json;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("--json") => {
+                reject_inline("--json", inline_val)?;
+                json = true;
+            }
+            Some("--force") => {
+                reject_inline("--force", inline_val)?;
+                force = true;
+            }
+            Some("--dir") => {
+                let val = take_value("--dir", inline_val, args, &mut i)?;
+                set_once(&mut dir, PathBuf::from(val), "--dir")?;
+            }
+            Some("--from") => {
+                let val = take_utf8_value("--from", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u64(val, "--from")?;
+                set_once(&mut from, parsed, "--from")?;
+            }
+            Some("--to") => {
+                let val = take_utf8_value("--to", inline_val, args, &mut i)?;
+                let parsed = parse_strict_u64(val, "--to")?;
+                set_once(&mut to, parsed, "--to")?;
+            }
+            Some("--out") => {
+                let val = take_value("--out", inline_val, args, &mut i)?;
+                set_once(&mut out, PathBuf::from(val), "--out")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected argument '{}' for 'archive restore'",
+                    args[i].to_string_lossy()
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let dir = dir.ok_or_else(|| "missing required --dir <PATH>".to_string())?;
+    let from_raw = from.ok_or_else(|| "missing required --from <LSN>".to_string())?;
+    let out = out.ok_or_else(|| "missing required --out <FILE>".to_string())?;
+    if out.as_os_str().is_empty() || out.file_name().is_none() {
+        return Err("--out must name a file path".into());
+    }
+    let start = if from_raw == 0 { Lsn(1) } else { Lsn(from_raw) };
+    let to_lsn = match to {
+        Some(raw) => {
+            if raw == 0 || Lsn(raw) < start {
+                return Err(format!(
+                    "--to ({raw}) must be greater than or equal to start LSN {}",
+                    start.0
+                ));
+            }
+            Some(Lsn(raw))
+        }
+        None => None,
+    };
+
+    Ok(Command::Restore(RestoreArgs {
+        dir,
+        from: start,
+        to: to_lsn,
+        out,
+        force,
+        json,
+    }))
+}
+
+fn split_flag(arg: &OsStr) -> (Option<&str>, Option<&str>) {
+    let Some(text) = arg.to_str() else {
+        return (None, None);
+    };
+    if let Some((flag, value)) = text.split_once('=')
+        && flag.starts_with("--")
+    {
+        return (Some(flag), Some(value));
+    }
+    (Some(text), None)
+}
+
+fn reject_inline(flag: &str, inline_val: Option<&str>) -> Result<(), String> {
+    if inline_val.is_some() {
+        return Err(format!("{flag} does not take a value"));
+    }
+    Ok(())
+}
+
+fn take_value<'a>(
+    flag: &str,
+    inline_val: Option<&'a str>,
+    args: &'a [OsString],
+    index: &mut usize,
+) -> Result<&'a OsStr, String> {
+    if let Some(val) = inline_val {
+        if val.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        return Ok(OsStr::new(val));
+    }
+    let next = *index + 1;
+    let Some(val) = args.get(next) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.is_empty() {
+        return Err(format!("{flag} requires a non-empty value"));
+    }
+    *index = next;
+    Ok(val.as_os_str())
+}
+
+fn take_utf8_value<'a>(
+    flag: &str,
+    inline_val: Option<&'a str>,
+    args: &'a [OsString],
+    index: &mut usize,
+) -> Result<&'a str, String> {
+    let raw = take_value(flag, inline_val, args, index)?;
+    raw.to_str()
+        .ok_or_else(|| format!("value for {flag} must be valid UTF-8"))
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("duplicate flag {flag}"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_strict_u64(text: &str, flag: &str) -> Result<u64, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid unsigned integer '{text}' for {flag}"));
+    }
+    text.parse::<u64>()
+        .map_err(|_| format!("integer out of range '{text}' for {flag}"))
+}
+
+fn parse_strict_u32(text: &str, flag: &str) -> Result<u32, String> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid unsigned integer '{text}' for {flag}"));
+    }
+    text.parse::<u32>()
+        .map_err(|_| format!("integer out of range '{text}' for {flag}"))
+}
+
+fn open_and_load_manifest(path: &Path) -> Result<(ReadOnlyDirHandle, Manifest), LoadError> {
+    let dir = ReadOnlyDir::open(path).map_err(|e| {
+        LoadError::Io(format!(
+            "cannot open archive directory {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut entries = dir.list().map_err(|e| {
+        LoadError::Io(format!(
+            "cannot list archive directory {}: {e}",
+            path.display()
+        ))
+    })?;
+    entries.sort();
+
+    let has_manifest = dir
+        .exists(MANIFEST_FILE)
+        .map_err(|e| LoadError::Io(format!("cannot probe {MANIFEST_FILE}: {e}")))?;
+    if !has_manifest {
+        let has_segments = entries
+            .iter()
+            .any(|name| parse_segment_file_name(name).is_some());
+        if has_segments {
+            return Err(LoadError::Corrupt(format!(
+                "{MANIFEST_FILE} is missing while closed segment files exist in {}",
+                path.display()
+            )));
+        }
+        return Err(LoadError::Corrupt(format!(
+            "{MANIFEST_FILE} not found in {}",
+            path.display()
+        )));
+    }
+
+    let file = dir
+        .open(MANIFEST_FILE)
+        .map_err(|e| LoadError::Io(format!("cannot open {MANIFEST_FILE}: {e}")))?;
+    let len = file
+        .len()
+        .map_err(|e| LoadError::Io(format!("cannot stat {MANIFEST_FILE}: {e}")))?;
+    if len > MAX_MANIFEST_BYTES {
+        return Err(LoadError::Corrupt(format!(
+            "{MANIFEST_FILE} length {len} exceeds maximum {MAX_MANIFEST_BYTES}"
+        )));
+    }
+    let len_usize = usize::try_from(len)
+        .map_err(|_| LoadError::Corrupt(format!("{MANIFEST_FILE} length {len} exceeds usize")))?;
+    let mut bytes = vec![0u8; len_usize];
+    read_exact_file(file.as_ref(), &mut bytes, MANIFEST_FILE)?;
+    let manifest =
+        decode_manifest(&bytes).map_err(|e| LoadError::Corrupt(format!("{MANIFEST_FILE}: {e}")))?;
+
+    Ok((ReadOnlyDirHandle { dir, entries }, manifest))
+}
+
+struct ReadOnlyDirHandle {
+    dir: std::sync::Arc<ReadOnlyDir>,
+    entries: Vec<String>,
+}
+
+fn read_exact_file(file: &dyn File, mut buf: &mut [u8], label: &str) -> Result<(), LoadError> {
+    let mut offset = 0u64;
+    while !buf.is_empty() {
+        let n = file
+            .read_at(offset, buf)
+            .map_err(|e| LoadError::Io(format!("cannot read {label}: {e}")))?;
+        if n == 0 {
+            return Err(LoadError::Corrupt(format!(
+                "unexpected end of file in {label} at offset {offset}"
+            )));
+        }
+        if n > buf.len() {
+            return Err(LoadError::Corrupt(format!(
+                "{label} read returned more bytes than requested"
+            )));
+        }
+        offset = offset
+            .checked_add(n as u64)
+            .ok_or_else(|| LoadError::Corrupt(format!("{label} read offset overflow")))?;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn parse_segment_file_name(name: &str) -> Option<Lsn> {
+    let rest = name
+        .strip_prefix(SEGMENT_PREFIX)?
+        .strip_suffix(SEGMENT_EXT)?;
+    if rest.len() != 20 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok().map(Lsn)
+}
+
+fn manifest_head(manifest: &Manifest) -> ArchiveHead {
+    let (last_lsn, digest) = manifest
+        .segments
+        .last()
+        .map_or((Lsn::ZERO, GENESIS_DIGEST), |s| (s.last_lsn, s.digest));
+    ArchiveHead {
+        partition: manifest.partition,
+        incarnation: manifest.incarnation,
+        last_lsn,
+        digest,
+        is_whole: manifest.is_whole(),
+        segment_count: manifest.segments.len(),
+        gap_count: manifest.gaps.len(),
+    }
+}
+
+fn manifest_log_floor(manifest: &Manifest) -> Lsn {
+    manifest.segments.last().map_or(Lsn::ZERO, |s| s.last_lsn)
+}
+
+fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (handle, manifest) = match open_and_load_manifest(&cfg.dir) {
+        Ok(loaded) => loaded,
+        Err(load_err) => {
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+
+    if let Some(expected) = cfg.partition
+        && manifest.partition != expected
+    {
+        let _ = writeln!(
+            err,
+            "error: manifest partition {} != expected {expected}",
+            manifest.partition
+        );
+        return EXIT_UNWELL;
+    }
+    if let Some(expected) = cfg.incarnation
+        && manifest.incarnation != expected
+    {
+        let _ = writeln!(
+            err,
+            "error: manifest incarnation {} != expected {expected}",
+            manifest.incarnation
+        );
+        return EXIT_UNWELL;
+    }
+    if let Some(expected) = cfg.max_segment_bytes
+        && manifest.cut_policy.max_segment_bytes != expected
+    {
+        let _ = writeln!(
+            err,
+            "error: manifest max_segment_bytes {} != expected {expected}",
+            manifest.cut_policy.max_segment_bytes
+        );
+        return EXIT_UNWELL;
+    }
+    if let Some(expected) = cfg.max_segment_age_ns
+        && manifest.cut_policy.max_segment_age_ns != expected
+    {
+        let _ = writeln!(
+            err,
+            "error: manifest max_segment_age_ns {} != expected {expected}",
+            manifest.cut_policy.max_segment_age_ns
+        );
+        return EXIT_UNWELL;
+    }
+
+    let mut orphans = Vec::new();
+    let mut staging_files = Vec::new();
+    for name in &handle.entries {
+        if name == MANIFEST_TMP || name.ends_with(PART_EXT) {
+            staging_files.push(name.clone());
+        } else if let Some(first_lsn) = parse_segment_file_name(name) {
+            let referenced_local = manifest
+                .segments
+                .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                .ok()
+                .is_some_and(|idx| manifest.segments[idx].local);
+            if !referenced_local {
+                orphans.push(name.clone());
+            }
+        }
+    }
+
+    let mut damage = Vec::new();
+    for gap in &manifest.gaps {
+        damage.push(DamageSpan {
+            first_lsn: gap.first_lsn,
+            last_lsn: gap.last_lsn,
+            kind: DamageKind::Gap,
+            detail: format!("unfilled gap span {}..={}", gap.first_lsn, gap.last_lsn),
+        });
+    }
+
+    let mut segments_checked = 0usize;
+    let mut bytes_checked = 0u64;
+    let mut remote_only_unchecked = 0usize;
+    let mut prev_seg: Option<SegmentMeta> = None;
+
+    for &meta in &manifest.segments {
+        if meta.first_lsn == Lsn(1) && meta.prev_digest != GENESIS_DIGEST {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::BrokenChain,
+                detail: "genesis segment manifest prev_digest is non-zero".into(),
+            });
+        } else if let Some(prev) = prev_seg
+            && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
+            && meta.prev_digest != prev.digest
+        {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::BrokenChain,
+                detail: format!(
+                    "manifest prev_digest at LSN {} does not equal predecessor digest ending at {}",
+                    meta.first_lsn, prev.last_lsn
+                ),
+            });
+        }
+
+        if meta.local {
+            let name = segment_file_name(meta.first_lsn);
+            match handle.dir.open(&name) {
+                Ok(file) => {
+                    match verify_segment_file(
+                        file.as_ref(),
+                        Some(manifest.partition),
+                        Some(manifest.incarnation),
+                    ) {
+                        Ok(verified) => {
+                            if let Some(span) =
+                                check_verified_against_meta(&meta, prev_seg.as_ref(), &verified)
+                            {
+                                damage.push(span);
+                            } else {
+                                segments_checked += 1;
+                                bytes_checked = bytes_checked.saturating_add(meta.byte_len);
+                            }
+                        }
+                        Err(verify_err) => {
+                            damage.push(classify_verify_error(&meta, verify_err));
+                        }
+                    }
+                }
+                Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::MissingLocal,
+                        detail: format!("local segment file {name} is missing"),
+                    });
+                }
+                Err(open_err) => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::IoError,
+                        detail: format!("failed opening {name}: {open_err}"),
+                    });
+                }
+            }
+        } else if meta.verified_remote {
+            remote_only_unchecked += 1;
+        } else {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::Lost,
+                detail: format!(
+                    "segment {}..={} has neither a local copy nor a verified second copy",
+                    meta.first_lsn, meta.last_lsn
+                ),
+            });
+        }
+
+        prev_seg = Some(meta);
+    }
+
+    damage.sort_by_key(|span| (span.first_lsn, span.last_lsn));
+    let has_non_gap_damage = damage.iter().any(|span| span.kind != DamageKind::Gap);
+    let ok =
+        !has_non_gap_damage && orphans.is_empty() && (cfg.allow_gaps || manifest.gaps.is_empty());
+
+    let summary = VerifySummary {
+        head: manifest_head(&manifest),
+        generation: manifest.generation,
+        log_floor: manifest_log_floor(&manifest),
+        local_bytes: manifest.local_bytes(),
+        segments_checked,
+        bytes_checked,
+        remote_only_unchecked,
+        orphans,
+        staging_files,
+        damage,
+        allow_gaps: cfg.allow_gaps,
+        ok,
+    };
+
+    if cfg.json {
+        let line = render_verify_json(&summary);
+        let _ = writeln!(out, "{line}");
+    } else {
+        let _ = write!(out, "{}", render_verify_text(&summary));
+    }
+
+    if summary.ok { EXIT_OK } else { EXIT_UNWELL }
+}
+
+fn check_verified_against_meta(
+    meta: &SegmentMeta,
+    prev_seg: Option<&SegmentMeta>,
+    verified: &VerifiedSegment,
+) -> Option<DamageSpan> {
+    if let Some(prev) = prev_seg
+        && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
+        && verified.header.prev_digest != prev.digest
+    {
+        return Some(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::BrokenChain,
+            detail: format!(
+                "segment prev_digest at LSN {} does not equal predecessor digest ending at {}",
+                meta.first_lsn, prev.last_lsn
+            ),
+        });
+    }
+    if verified.header.first_lsn == Lsn(1) && verified.header.prev_digest != GENESIS_DIGEST {
+        return Some(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::BrokenChain,
+            detail: "genesis segment on-disk prev_digest is non-zero".into(),
+        });
+    }
+    if verified.trailer.digest != meta.digest {
+        return Some(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::DigestMismatch,
+            detail: format!(
+                "segment at LSN {} on-disk digest differs from manifest",
+                meta.first_lsn
+            ),
+        });
+    }
+    if !meta.matches_verified(verified) {
+        return Some(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::Corrupt,
+            detail: format!(
+                "segment at LSN {} on-disk metadata differs from manifest",
+                meta.first_lsn
+            ),
+        });
+    }
+    None
+}
+
+fn classify_verify_error(meta: &SegmentMeta, err: ArchiveError) -> DamageSpan {
+    let kind = match &err {
+        ArchiveError::DigestMismatch { .. } => DamageKind::DigestMismatch,
+        ArchiveError::Io(_) | ArchiveError::StorageFull(_) => DamageKind::IoError,
+        _ => DamageKind::Corrupt,
+    };
+    DamageSpan {
+        first_lsn: meta.first_lsn,
+        last_lsn: meta.last_lsn,
+        kind,
+        detail: err.to_string(),
+    }
+}
+
+fn damage_kind_str(kind: DamageKind) -> &'static str {
+    match kind {
+        DamageKind::Gap => "gap",
+        DamageKind::MissingLocal => "missing_local",
+        DamageKind::DigestMismatch => "digest_mismatch",
+        DamageKind::Corrupt => "corrupt",
+        DamageKind::BrokenChain => "broken_chain",
+        DamageKind::MissingRemote => "missing_remote",
+        DamageKind::RemoteMismatch => "remote_mismatch",
+        DamageKind::Lost => "lost",
+        DamageKind::IoError => "io_error",
+        _ => "unknown",
+    }
+}
+
+fn render_verify_text(s: &VerifySummary) -> String {
+    let mut out = String::new();
+    let status = if s.ok { "ok" } else { "failed" };
+    let _ = writeln!(
+        out,
+        "status={status} partition={} incarnation={} generation={} whole={} \
+         segments_checked={} bytes_checked={} remote_only_unchecked={} \
+         last_lsn={} digest={} log_floor={} local_bytes={} gaps={} orphans={} staging={} damage={}",
+        s.head.partition,
+        s.head.incarnation,
+        s.generation,
+        s.head.is_whole,
+        s.segments_checked,
+        s.bytes_checked,
+        s.remote_only_unchecked,
+        s.head.last_lsn.0,
+        hex_digest(&s.head.digest),
+        s.log_floor.0,
+        s.local_bytes,
+        s.head.gap_count,
+        s.orphans.len(),
+        s.staging_files.len(),
+        s.damage.len()
+    );
+    for orphan in &s.orphans {
+        let _ = writeln!(out, "orphan file={orphan}");
+    }
+    for span in &s.damage {
+        let _ = writeln!(
+            out,
+            "damage range=[{},{}] kind={} detail={}",
+            span.first_lsn.0,
+            span.last_lsn.0,
+            damage_kind_str(span.kind),
+            span.detail
+        );
+    }
+    out
+}
+
+fn render_verify_json(s: &VerifySummary) -> String {
+    let mut out = String::from("{\"command\":\"archive verify\",");
+    let _ = write!(
+        out,
+        "\"ok\":{},\"allow_gaps\":{},\"whole\":{},\"generation\":{},\"log_floor\":{},\
+         \"local_bytes\":{},\"segments_checked\":{},\"bytes_checked\":{},\
+         \"remote_only_unchecked\":{},\"head\":",
+        s.ok,
+        s.allow_gaps,
+        s.head.is_whole,
+        s.generation,
+        s.log_floor.0,
+        s.local_bytes,
+        s.segments_checked,
+        s.bytes_checked,
+        s.remote_only_unchecked,
+    );
+    push_head_json(&mut out, &s.head);
+    out.push_str(",\"orphans\":[");
+    for (i, name) in s.orphans.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, name);
+    }
+    out.push_str("],\"staging_files\":[");
+    for (i, name) in s.staging_files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, name);
+    }
+    out.push_str("],\"damage\":[");
+    for (i, span) in s.damage.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"first_lsn\":{},\"last_lsn\":{},\"kind\":\"{}\",\"detail\":",
+            span.first_lsn.0,
+            span.last_lsn.0,
+            damage_kind_str(span.kind)
+        );
+        push_json_str(&mut out, &span.detail);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn run_head(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (_, manifest) = match open_and_load_manifest(dir) {
+        Ok(loaded) => loaded,
+        Err(load_err) => {
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+    let head = manifest_head(&manifest);
+    let log_floor = manifest_log_floor(&manifest);
+    let local_bytes = manifest.local_bytes();
+    let digest_hex = hex_digest(&head.digest);
+
+    if json {
+        let mut line = String::from("{\"command\":\"archive head\",");
+        let _ = write!(
+            line,
+            "\"partition\":{},\"incarnation\":{},\"generation\":{},\"last_lsn\":{},\
+             \"digest\":\"{digest_hex}\",\"whole\":{},\"segments\":{},\"gaps\":{},\
+             \"log_floor\":{},\"local_bytes\":{}}}",
+            head.partition,
+            head.incarnation,
+            manifest.generation,
+            head.last_lsn.0,
+            head.is_whole,
+            head.segment_count,
+            head.gap_count,
+            log_floor.0,
+            local_bytes
+        );
+        let _ = writeln!(out, "{line}");
+    } else {
+        let _ = writeln!(
+            out,
+            "partition={} incarnation={} generation={} last_lsn={} digest={digest_hex} \
+             whole={} segments={} gaps={} log_floor={} local_bytes={}",
+            head.partition,
+            head.incarnation,
+            manifest.generation,
+            head.last_lsn.0,
+            head.is_whole,
+            head.segment_count,
+            head.gap_count,
+            log_floor.0,
+            local_bytes
+        );
+    }
+    EXIT_OK
+}
+
+fn run_compare(
+    dir_a: &Path,
+    dir_b: &Path,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (_, manifest_a) = match open_and_load_manifest(dir_a) {
+        Ok(loaded) => loaded,
+        Err(load_err) => {
+            let _ = writeln!(err, "error (--a): {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+    let (_, manifest_b) = match open_and_load_manifest(dir_b) {
+        Ok(loaded) => loaded,
+        Err(load_err) => {
+            let _ = writeln!(err, "error (--b): {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+
+    let head_a = manifest_head(&manifest_a);
+    let head_b = manifest_head(&manifest_b);
+    let cmp = compare_heads(&head_a, &head_b);
+    let (status, delta_lsns, code) = match cmp {
+        HeadComparison::Equal => ("equal", Some(0u64), EXIT_OK),
+        HeadComparison::Ahead { delta_lsns } => ("ahead", Some(delta_lsns), EXIT_OK),
+        HeadComparison::Behind { delta_lsns } => ("behind", Some(delta_lsns), EXIT_OK),
+        HeadComparison::Diverged => ("diverged", None, EXIT_UNWELL),
+    };
+
+    if json {
+        let mut line = String::from("{\"command\":\"archive compare\",");
+        let _ = write!(line, "\"status\":\"{status}\",\"delta_lsns\":");
+        match delta_lsns {
+            Some(delta) => {
+                let _ = write!(line, "{delta}");
+            }
+            None => line.push_str("null"),
+        }
+        line.push_str(",\"a\":");
+        push_head_json(&mut line, &head_a);
+        line.push_str(",\"b\":");
+        push_head_json(&mut line, &head_b);
+        line.push('}');
+        let _ = writeln!(out, "{line}");
+    } else {
+        match delta_lsns {
+            Some(delta) => {
+                let _ = writeln!(out, "status={status} delta_lsns={delta}");
+            }
+            None => {
+                let _ = writeln!(out, "status={status}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "a partition={} incarnation={} last_lsn={} digest={} whole={} segments={} gaps={}",
+            head_a.partition,
+            head_a.incarnation,
+            head_a.last_lsn.0,
+            hex_digest(&head_a.digest),
+            head_a.is_whole,
+            head_a.segment_count,
+            head_a.gap_count
+        );
+        let _ = writeln!(
+            out,
+            "b partition={} incarnation={} last_lsn={} digest={} whole={} segments={} gaps={}",
+            head_b.partition,
+            head_b.incarnation,
+            head_b.last_lsn.0,
+            hex_digest(&head_b.digest),
+            head_b.is_whole,
+            head_b.segment_count,
+            head_b.gap_count
+        );
+    }
+
+    code
+}
+
+fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match fs::symlink_metadata(&cfg.out) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                let _ = writeln!(
+                    err,
+                    "error: output path {} is a directory",
+                    cfg.out.display()
+                );
+                return EXIT_UNWELL;
+            }
+            if !cfg.force {
+                let _ = writeln!(
+                    err,
+                    "error: output file {} already exists; pass --force to overwrite",
+                    cfg.out.display()
+                );
+                return EXIT_UNWELL;
+            }
+        }
+        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
+        Err(meta_err) => {
+            let _ = writeln!(
+                err,
+                "error: cannot inspect output path {}: {meta_err}",
+                cfg.out.display()
+            );
+            return EXIT_IO;
+        }
+    }
+
+    let (handle, manifest) = match open_and_load_manifest(&cfg.dir) {
+        Ok(loaded) => loaded,
+        Err(load_err) => {
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+
+    if let Some(gap) = manifest
+        .gaps
+        .iter()
+        .find(|gap| gap.last_lsn >= cfg.from && cfg.to.is_none_or(|end| gap.first_lsn <= end))
+    {
+        let _ = writeln!(
+            err,
+            "error: cannot restore across unfilled gap {}..={}",
+            gap.first_lsn, gap.last_lsn
+        );
+        return EXIT_UNWELL;
+    }
+
+    let mut selected = Vec::new();
+    let mut prev_chain: Option<(Lsn, [u8; 32])> = None;
+    for &meta in &manifest.segments {
+        if meta.last_lsn < cfg.from {
+            continue;
+        }
+        if let Some(end) = cfg.to
+            && meta.first_lsn > end
+        {
+            break;
+        }
+        if let Some((prev_last, prev_digest)) = prev_chain
+            && (prev_last.0.checked_add(1) != Some(meta.first_lsn.0)
+                || meta.prev_digest != prev_digest)
+        {
+            let _ = writeln!(
+                err,
+                "error: broken archive chain before segment at LSN {}",
+                meta.first_lsn
+            );
+            return EXIT_UNWELL;
+        }
+        if !meta.local {
+            let reason = if meta.verified_remote {
+                "evicted to second copy (unavailable offline)"
+            } else {
+                "neither local nor verified in second copy"
+            };
+            let _ = writeln!(
+                err,
+                "error: segment {}..={} is {reason}",
+                meta.first_lsn, meta.last_lsn
+            );
+            return EXIT_UNWELL;
+        }
+        prev_chain = Some((meta.last_lsn, meta.digest));
+        selected.push(meta);
+    }
+
+    let (parent_dir, tmp_file, mut guard) = match create_temp_output(&cfg.out) {
+        Ok(created) => created,
+        Err(io_err) => {
+            let _ = writeln!(
+                err,
+                "error: cannot create temporary output file for {}: {io_err}",
+                cfg.out.display()
+            );
+            return EXIT_IO;
+        }
+    };
+
+    let mut writer = BufWriter::with_capacity(STREAM_READ_BUF_LEN, tmp_file);
+    let mut records_written = 0u64;
+    let mut bytes_written = 0u64;
+    let mut first_written: Option<Lsn> = None;
+    let mut last_written: Option<Lsn> = None;
+
+    for meta in selected {
+        let name = segment_file_name(meta.first_lsn);
+        let file = match handle.dir.open(&name) {
+            Ok(file) => file,
+            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                let _ = writeln!(err, "error: local segment file {name} is missing");
+                return EXIT_UNWELL;
+            }
+            Err(open_err) => {
+                let _ = writeln!(err, "error: cannot open segment file {name}: {open_err}");
+                return EXIT_IO;
+            }
+        };
+
+        // Pre-verify full segment SHA-256 and match against the manifest entry
+        // so a self-consistent substitute file cannot slip through.
+        let verified = match verify_segment_file(
+            file.as_ref(),
+            Some(manifest.partition),
+            Some(manifest.incarnation),
+        ) {
+            Ok(verified) => verified,
+            Err(verify_err) => {
+                let code = match verify_err {
+                    ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                    _ => EXIT_UNWELL,
+                };
+                let _ = writeln!(err, "error: segment {name}: {verify_err}");
+                return code;
+            }
+        };
+        if verified.trailer.digest != meta.digest || !meta.matches_verified(&verified) {
+            let _ = writeln!(
+                err,
+                "error: segment {name} digest or metadata does not match manifest"
+            );
+            return EXIT_UNWELL;
+        }
+
+        let stream_res = read_segment_records_from_file(
+            file.as_ref(),
+            cfg.from,
+            Some(manifest.partition),
+            Some(manifest.incarnation),
+            |record| {
+                if let Some(end) = cfg.to
+                    && record.position.lsn > end
+                {
+                    return Ok(());
+                }
+                let payload_len_u32 = u32::try_from(record.payload.len()).map_err(|_| {
+                    ArchiveError::Corrupt("restored record payload exceeds u32".into())
+                })?;
+                let rec_hdr =
+                    encode_record_header(record.position.lsn, record.timestamp, payload_len_u32);
+                writer.write_all(&rec_hdr).map_err(ArchiveError::from_io)?;
+                writer
+                    .write_all(&record.payload)
+                    .map_err(ArchiveError::from_io)?;
+                records_written = records_written.saturating_add(1);
+                bytes_written = bytes_written
+                    .saturating_add((RECORD_HEADER_LEN as u64) + u64::from(payload_len_u32));
+                if first_written.is_none() {
+                    first_written = Some(record.position.lsn);
+                }
+                last_written = Some(record.position.lsn);
+                Ok(())
+            },
+        );
+        if let Err(stream_err) = stream_res {
+            let code = match stream_err {
+                ArchiveError::Io(_) | ArchiveError::StorageFull(_) => EXIT_IO,
+                _ => EXIT_UNWELL,
+            };
+            let _ = writeln!(err, "error: restore failed at segment {name}: {stream_err}");
+            return code;
+        }
+    }
+
+    if let Err(flush_err) = writer.flush() {
+        let _ = writeln!(err, "error: failed flushing output file: {flush_err}");
+        return EXIT_IO;
+    }
+    let tmp_file = match writer.into_inner() {
+        Ok(file) => file,
+        Err(into_err) => {
+            let _ = writeln!(
+                err,
+                "error: failed flushing output buffer: {}",
+                into_err.error()
+            );
+            return EXIT_IO;
+        }
+    };
+    if let Err(sync_err) = tmp_file.sync_all() {
+        let _ = writeln!(err, "error: failed syncing output file: {sync_err}");
+        return EXIT_IO;
+    }
+    drop(tmp_file);
+
+    let Some(tmp_path) = guard.path().map(Path::to_path_buf) else {
+        let _ = writeln!(err, "error: internal missing temporary output path");
+        return EXIT_IO;
+    };
+    if let Err((code, msg)) = publish_output(&tmp_path, &cfg.out, cfg.force) {
+        let _ = writeln!(err, "error: {msg}");
+        return code;
+    }
+    guard.defuse();
+
+    if let Err(sync_err) = sync_parent_dir(&parent_dir) {
+        let _ = writeln!(
+            err,
+            "error: failed syncing output directory {}: {sync_err}",
+            parent_dir.display()
+        );
+        return EXIT_IO;
+    }
+
+    if cfg.json {
+        let mut line = String::from("{\"command\":\"archive restore\",");
+        let _ = write!(
+            line,
+            "\"partition\":{},\"incarnation\":{},\"from\":{},\"to\":",
+            manifest.partition, manifest.incarnation, cfg.from.0
+        );
+        push_opt_lsn(&mut line, cfg.to);
+        let _ = write!(
+            line,
+            ",\"records\":{records_written},\"bytes\":{bytes_written},\"first_lsn\":"
+        );
+        push_opt_lsn(&mut line, first_written);
+        line.push_str(",\"last_lsn\":");
+        push_opt_lsn(&mut line, last_written);
+        line.push_str(",\"out\":");
+        push_json_str(&mut line, &cfg.out.to_string_lossy());
+        line.push('}');
+        let _ = writeln!(out, "{line}");
+    } else {
+        let to_disp = cfg
+            .to
+            .map_or_else(|| "end".to_string(), |lsn| lsn.0.to_string());
+        let first_disp = first_written.map_or(0, |lsn| lsn.0);
+        let last_disp = last_written.map_or(0, |lsn| lsn.0);
+        let _ = writeln!(
+            out,
+            "partition={} incarnation={} from={} to={to_disp} records={records_written} \
+             bytes={bytes_written} first_lsn={first_disp} last_lsn={last_disp} out={}",
+            manifest.partition,
+            manifest.incarnation,
+            cfg.from.0,
+            cfg.out.display()
+        );
+    }
+
+    EXIT_OK
+}
+
+fn create_temp_output(out_path: &Path) -> io::Result<(PathBuf, fs::File, TempFileGuard)> {
+    let parent = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".zr-restore-{pid}-{seq}.tmp");
+        let tmp_path = parent.join(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((parent, file, TempFileGuard::new(tmp_path))),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary output file",
+    ))
+}
+
+fn publish_output(tmp_path: &Path, out_path: &Path, force: bool) -> Result<(), (i32, String)> {
+    if force {
+        fs::rename(tmp_path, out_path).map_err(|e| {
+            (
+                EXIT_IO,
+                format!("cannot replace output file {}: {e}", out_path.display()),
+            )
+        })?;
+        return Ok(());
+    }
+
+    match fs::hard_link(tmp_path, out_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err((
+            EXIT_UNWELL,
+            format!(
+                "output file {} already exists; pass --force to overwrite",
+                out_path.display()
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            if fs::symlink_metadata(out_path).is_ok() {
+                return Err((
+                    EXIT_UNWELL,
+                    format!(
+                        "output file {} already exists; pass --force to overwrite",
+                        out_path.display()
+                    ),
+                ));
+            }
+            fs::rename(tmp_path, out_path).map_err(|re| {
+                (
+                    EXIT_IO,
+                    format!("cannot finalize output file {}: {re}", out_path.display()),
+                )
+            })
+        }
+        Err(e) => Err((
+            EXIT_IO,
+            format!("cannot publish output file {}: {e}", out_path.display()),
+        )),
+    }
+}
+
+fn sync_parent_dir(parent: &Path) -> io::Result<()> {
+    let dir = fs::File::open(parent)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn push_head_json(out: &mut String, head: &ArchiveHead) {
+    let _ = write!(
+        out,
+        "{{\"partition\":{},\"incarnation\":{},\"last_lsn\":{},\"digest\":\"{}\",\
+         \"whole\":{},\"segments\":{},\"gaps\":{}}}",
+        head.partition,
+        head.incarnation,
+        head.last_lsn.0,
+        hex_digest(&head.digest),
+        head.is_whole,
+        head.segment_count,
+        head.gap_count
+    );
+}
+
+fn push_opt_lsn(out: &mut String, value: Option<Lsn>) {
+    match value {
+        Some(lsn) => {
+            let _ = write!(out, "{}", lsn.0);
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_str(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_strict_integers_and_flags() {
+        assert_eq!(parse_strict_u64("0", "--from").unwrap(), 0);
+        assert_eq!(parse_strict_u64("42", "--from").unwrap(), 42);
+        assert!(parse_strict_u64("", "--from").is_err());
+        assert!(parse_strict_u64("+42", "--from").is_err());
+        assert!(parse_strict_u64("-1", "--from").is_err());
+        assert!(parse_strict_u64("1_000", "--from").is_err());
+        assert!(parse_strict_u32("4294967296", "--partition").is_err());
+    }
+
+    #[test]
+    fn parse_verify_supports_inline_equals_and_checks_overflow() {
+        let cmd = parse_args(
+            &os(&[
+                "verify",
+                "--dir=/tmp/arch",
+                "--partition=3",
+                "--incarnation",
+                "9",
+                "--max-segment-bytes=4096",
+                "--max-segment-age-ms=250",
+                "--allow-gaps",
+            ]),
+            true,
+        )
+        .unwrap();
+        match cmd {
+            Command::Verify(v) => {
+                assert_eq!(v.dir, PathBuf::from("/tmp/arch"));
+                assert_eq!(v.partition, Some(3));
+                assert_eq!(v.incarnation, Some(9));
+                assert_eq!(v.max_segment_bytes, Some(4096));
+                assert_eq!(v.max_segment_age_ns, Some(250_000_000));
+                assert!(v.allow_gaps);
+                assert!(v.json);
+            }
+            _ => panic!("expected verify command"),
+        }
+
+        // Zero max-segment-bytes rejected.
+        assert!(
+            parse_args(
+                &os(&["verify", "--dir", "/tmp/arch", "--max-segment-bytes", "0"]),
+                false
+            )
+            .is_err()
+        );
+        // Age ms overflow to u64 ns rejected.
+        assert!(
+            parse_args(
+                &os(&[
+                    "verify",
+                    "--dir",
+                    "/tmp/arch",
+                    "--max-segment-age-ms",
+                    "18446744073709551615"
+                ]),
+                false
+            )
+            .is_err()
+        );
+        // Duplicate flag rejected.
+        assert!(parse_args(&os(&["head", "--dir", "/a", "--dir", "/b"]), false).is_err());
+    }
+
+    #[test]
+    fn parse_restore_normalizes_zero_from_and_rejects_inverted_to() {
+        let cmd = parse_args(
+            &os(&[
+                "restore", "--dir", "/a", "--from", "0", "--to", "5", "--out", "out.bin",
+            ]),
+            false,
+        )
+        .unwrap();
+        match cmd {
+            Command::Restore(r) => {
+                assert_eq!(r.from, Lsn(1));
+                assert_eq!(r.to, Some(Lsn(5)));
+                assert!(!r.force);
+            }
+            _ => panic!("expected restore command"),
+        }
+        assert!(
+            parse_args(
+                &os(&[
+                    "restore", "--dir", "/a", "--from", "0", "--to", "0", "--out", "out.bin"
+                ]),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                &os(&[
+                    "restore", "--dir", "/a", "--from", "10", "--to", "9", "--out", "out.bin"
+                ]),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                &os(&["restore", "--dir", "/a", "--from", "1", "--out", "/"]),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn json_string_escaping_handles_control_chars_and_quotes() {
+        let mut s = String::new();
+        push_json_str(&mut s, "a\"b\\c\n\r\t\x01");
+        assert_eq!(s, "\"a\\\"b\\\\c\\n\\r\\t\\u0001\"");
+    }
+
+    #[test]
+    fn parse_segment_file_name_requires_20_ascii_digits() {
+        assert_eq!(
+            parse_segment_file_name("seg-00000000000000000001.zra"),
+            Some(Lsn(1))
+        );
+        assert_eq!(parse_segment_file_name("seg-1.zra"), None);
+        assert_eq!(
+            parse_segment_file_name("seg-00000000000000000001.part"),
+            None
+        );
+        assert_eq!(parse_segment_file_name("manifest.zrm"), None);
+    }
+
+    #[test]
+    fn help_and_usage_exit_codes() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&os(&["--help"]), false, &mut out, &mut err), EXIT_OK);
+        assert!(String::from_utf8_lossy(&out).contains("zr-ctl archive"));
+        assert!(err.is_empty());
+
+        out.clear();
+        err.clear();
+        assert_eq!(run(&os(&["bogus"]), false, &mut out, &mut err), EXIT_USAGE);
+        assert!(String::from_utf8_lossy(&err).contains("unknown archive subcommand"));
+    }
+}
