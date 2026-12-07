@@ -1179,6 +1179,9 @@ fn frames_about_views(log_view: u64) -> [Body; 7] {
             head: 0,
             incarnation: 0,
             incarnation_at: 0,
+            normal: true,
+            log_view: 0,
+            head_hash: 0,
         },
     ]
 }

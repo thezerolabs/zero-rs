@@ -111,6 +111,9 @@ fn frames() -> Vec<Body> {
             head: 0,
             incarnation: 0,
             incarnation_at: 0,
+            normal: true,
+            log_view: 0,
+            head_hash: 0,
         },
     ]
 }
@@ -394,6 +397,9 @@ fn a_frame_that_changes_the_view_counts_only_from_a_member_of_the_group() {
                 head: 0,
                 incarnation: 0,
                 incarnation_at: 0,
+                normal: true,
+                log_view: 0,
+                head_hash: 0,
             },
         ]
     };

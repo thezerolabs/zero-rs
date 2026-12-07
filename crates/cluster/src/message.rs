@@ -29,10 +29,12 @@ use bytes::Bytes;
 use zr_core::Lsn;
 use zr_wal::batch::BatchHeader;
 
+use crate::members::{GroupRecord, header_hash};
+
 /// One message between two replicas of a group.
 ///
 /// A later version of the peer protocol may add to it, so it is built
-/// outside this crate with [`Message::new`].
+/// outside this crate with [`Message::new`] or [`Message::in_epoch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Message {
@@ -40,12 +42,52 @@ pub struct Message {
     pub cluster_id: u64,
     /// The partition whose group the sender belongs to.
     pub partition: u32,
-    /// The sender's replica number.
+    /// The sender's node number.
     pub from: u16,
+    /// The membership epoch the sender acts in (`0` at version 1).
+    pub epoch: u32,
+    /// The sender's membership stint in this partition (`0` at version 1).
+    pub stint: u64,
     /// The sender's view.
     pub view: u64,
     /// What the message says.
     pub body: Body,
+}
+
+/// One batch header carried inside [`Body::Headers`], paired with its
+/// group-entry mark (flag bit 0 of the standalone batch frame).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MarkedHeader {
+    /// The batch header fields.
+    pub header: BatchHeader,
+    /// Whether this batch carries the membership-change group-entry mark.
+    pub marked: bool,
+}
+
+impl MarkedHeader {
+    /// Wraps an ordinary (unmarked) batch header.
+    #[inline]
+    pub const fn plain(header: BatchHeader) -> Self {
+        Self {
+            header,
+            marked: false,
+        }
+    }
+
+    /// Wraps a marked membership-change entry batch header.
+    #[inline]
+    pub const fn marked(header: BatchHeader) -> Self {
+        Self {
+            header,
+            marked: true,
+        }
+    }
+
+    /// Chain hash of this header, including bit 31 of `count` when marked.
+    #[inline]
+    pub fn hash(&self) -> u64 {
+        header_hash(&self.header, self.marked)
+    }
 }
 
 /// A replica's report of its standby store position and newest sealed
@@ -245,9 +287,9 @@ pub enum Body {
         base: u64,
         /// The chain hash at `base`.
         base_hash: u64,
-        /// The headers, in order. Fewer than asked for when the sender
-        /// cannot tell what follows.
-        headers: Vec<BatchHeader>,
+        /// The headers, in order, each paired with its group-entry mark. Fewer
+        /// than asked for when the sender cannot tell what follows.
+        headers: Vec<MarkedHeader>,
     },
     /// Asks for the batch at `first` whose chain hash is `hash`.
     RepairRequest {
@@ -274,7 +316,7 @@ pub enum Body {
         /// A number the answers must repeat.
         nonce: u64,
     },
-    /// The answer of a replica in normal status to a recovery.
+    /// The answer of a replica to a recovery request.
     RecoveryResponse {
         /// The nonce of the recovery.
         nonce: u64,
@@ -287,6 +329,12 @@ pub enum Body {
         /// Decision time of `incarnation`, in milliseconds since the Unix
         /// epoch, or 0 when never changed (0 at version 1).
         incarnation_at: u64,
+        /// Whether the sender is in normal status (`true` at version 1).
+        normal: bool,
+        /// The sender's log view (`0` at version 1).
+        log_view: u64,
+        /// The chain hash at `head`, or `0` if unknown (`0` at version 1).
+        head_hash: u64,
     },
     /// A chunk of the sender's snapshot taken at `snap_lsn`, for a replica
     /// that needs what the sender's log no longer holds. A `total_len` of 0
@@ -332,6 +380,12 @@ pub enum Body {
         /// Whether the sender has not heard from the primary for an
         /// election timeout either, and would take part in a view change.
         yes: bool,
+    },
+    /// Membership notice carrying the canonical wire encoding of a
+    /// [`crate::GroupRecord`] (tag 17, version 2 and later).
+    Epoch {
+        /// Canonical little-endian encoded epoch record.
+        record: Bytes,
     },
 }
 
@@ -599,9 +653,14 @@ const INSTALL_SNAP: u8 = 13;
 const SNAP_REQUEST: u8 = 14;
 const PRE_VOTE: u8 = 15;
 const PRE_VOTE_ANSWER: u8 = 16;
+const EPOCH: u8 = 17;
 
-/// The size of one header in a Headers message.
-const HEADER_BYTES: usize = 36;
+/// The size of one header in a version-1 Headers message.
+const HEADER_BYTES_V1: usize = 36;
+
+/// The size of one header in a version-2 Headers message (36 header bytes plus
+/// one group-entry mark byte).
+const HEADER_BYTES_V2: usize = 37;
 
 fn put_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -618,18 +677,49 @@ fn put_frame(out: &mut Vec<u8>, frame: &Bytes) {
 
 impl Message {
     /// A message of the cluster `cluster_id`, for `partition`'s group, from
-    /// replica `from` in its view `view`, saying `body`. The parameters
-    /// come in that order, the order of the bytes every message begins with:
-    /// `new(cluster_id, partition, from, view, body)`. The cluster and the
-    /// view are both `u64`, so a call that swaps them still compiles.
+    /// node `from` in epoch `0` with stint `0` in its view `view`, saying
+    /// `body`. The parameters come in that order:
+    /// `new(cluster_id, partition, from, view, body)`. Use
+    /// [`Message::in_epoch`] or [`Message::with_epoch`] to set a non-zero
+    /// epoch or stint.
     pub fn new(cluster_id: u64, partition: u32, from: u16, view: u64, body: Body) -> Message {
         Message {
             cluster_id,
             partition,
             from,
+            epoch: 0,
+            stint: 0,
             view,
             body,
         }
+    }
+
+    /// A message carrying an explicit membership `epoch` and sender `stint`.
+    pub fn in_epoch(
+        cluster_id: u64,
+        partition: u32,
+        from: u16,
+        epoch: u32,
+        stint: u64,
+        view: u64,
+        body: Body,
+    ) -> Message {
+        Message {
+            cluster_id,
+            partition,
+            from,
+            epoch,
+            stint,
+            view,
+            body,
+        }
+    }
+
+    /// Returns this message with its header `epoch` and `stint` set.
+    pub fn with_epoch(mut self, epoch: u32, stint: u64) -> Message {
+        self.epoch = epoch;
+        self.stint = stint;
+        self
     }
 
     /// Appends the encoding of the message at `version` of the peer
@@ -654,6 +744,12 @@ impl Message {
     fn check_form(&self, version: u16) -> Result<(), EncodeError> {
         let no_form = |what| Err(EncodeError::NoForm { version, what });
         if version < 2 {
+            if self.epoch != 0 {
+                return no_form("a message in a non-zero epoch");
+            }
+            if self.stint != 0 {
+                return no_form("a message with a non-zero stint");
+            }
             match &self.body {
                 Body::Prepare {
                     commit,
@@ -720,12 +816,32 @@ impl Message {
                 } if *incarnation != 0 || *incarnation_at != 0 => {
                     return no_form("a StartView with an incarnation");
                 }
+                Body::Headers { headers, .. } if headers.iter().any(|h| h.marked) => {
+                    return no_form("a Headers with a marked batch header");
+                }
                 Body::RecoveryResponse {
                     incarnation,
                     incarnation_at,
+                    normal,
+                    log_view,
+                    head_hash,
                     ..
-                } if *incarnation != 0 || *incarnation_at != 0 => {
-                    return no_form("a RecoveryResponse with an incarnation");
+                } => {
+                    if *incarnation != 0 || *incarnation_at != 0 {
+                        return no_form("a RecoveryResponse with an incarnation");
+                    }
+                    if !*normal {
+                        return no_form("a RecoveryResponse from a replica not in normal status");
+                    }
+                    if *log_view != 0 {
+                        return no_form("a RecoveryResponse with a log view");
+                    }
+                    if *head_hash != 0 {
+                        return no_form("a RecoveryResponse with a head hash");
+                    }
+                }
+                Body::Epoch { .. } => {
+                    return no_form("an Epoch notice");
                 }
                 _ => {}
             }
@@ -736,6 +852,11 @@ impl Message {
                 }
                 Body::DoViewChange { flags, .. } if *flags & !Body::DVC_FLAGS_MASK != 0 => {
                     return no_form("a DoViewChange with reserved flag bits");
+                }
+                Body::Epoch { record } => {
+                    if let Err(what) = GroupRecord::check_wire(record) {
+                        return no_form(what);
+                    }
                 }
                 _ => {}
             }
@@ -761,11 +882,16 @@ impl Message {
             Body::SnapRequest { .. } => SNAP_REQUEST,
             Body::PreVote { .. } => PRE_VOTE,
             Body::PreVoteAnswer { .. } => PRE_VOTE_ANSWER,
+            Body::Epoch { .. } => EPOCH,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
         put_u32(out, self.partition);
         out.extend_from_slice(&self.from.to_le_bytes());
+        if version >= 2 {
+            put_u32(out, self.epoch);
+            put_u64(out, self.stint);
+        }
         put_u64(out, self.view);
         match &self.body {
             Body::Prepare {
@@ -882,13 +1008,17 @@ impl Message {
                 put_u64(out, *base_hash);
                 let n = headers.len().min(u16::MAX as usize);
                 out.extend_from_slice(&(n as u16).to_le_bytes());
-                for h in &headers[..n] {
+                for mh in &headers[..n] {
+                    let h = &mh.header;
                     put_u64(out, h.first.0);
                     put_u32(out, h.count);
                     put_u64(out, h.view);
                     put_u64(out, h.parent);
                     put_u32(out, h.body_len);
                     put_u32(out, h.body_crc);
+                    if version >= 2 {
+                        out.push(u8::from(mh.marked));
+                    }
                 }
             }
             Body::RepairRequest { first, hash } => {
@@ -919,6 +1049,9 @@ impl Message {
                 head,
                 incarnation,
                 incarnation_at,
+                normal,
+                log_view,
+                head_hash,
             } => {
                 put_u64(out, *nonce);
                 put_u64(out, *commit);
@@ -926,6 +1059,9 @@ impl Message {
                 if version >= 2 {
                     put_u32(out, *incarnation);
                     put_u64(out, *incarnation_at);
+                    out.push(u8::from(*normal));
+                    put_u64(out, *log_view);
+                    put_u64(out, *head_hash);
                 }
             }
             Body::InstallSnap {
@@ -954,6 +1090,9 @@ impl Message {
                 put_u64(out, *nonce);
                 out.push(u8::from(*yes));
             }
+            Body::Epoch { record } => {
+                out.extend_from_slice(record);
+            }
         }
     }
 
@@ -980,11 +1119,15 @@ impl Message {
         let cluster_id = r.u64()?;
         let partition = r.u32()?;
         let from = r.u16()?;
-        // Every version has the same tags so far; a later one that adds a
-        // tag says so here.
-        if !(PREPARE..=PRE_VOTE_ANSWER).contains(&tag) {
+        let max_tag = if version >= 2 { EPOCH } else { PRE_VOTE_ANSWER };
+        if !(PREPARE..=max_tag).contains(&tag) {
             return Err(DecodeError::UnknownTag(tag));
         }
+        let (epoch, stint) = if version >= 2 {
+            (r.u32()?, r.u64()?)
+        } else {
+            (0, 0)
+        };
         let view = r.u64()?;
         let body = match tag {
             PREPARE => {
@@ -1130,7 +1273,14 @@ impl Message {
                 let base = r.u64()?;
                 let base_hash = r.u64()?;
                 let n = r.u16()? as usize;
-                if n * HEADER_BYTES > r.left() {
+                let header_bytes = if version >= 2 {
+                    HEADER_BYTES_V2
+                } else {
+                    HEADER_BYTES_V1
+                };
+                if n.checked_mul(header_bytes)
+                    .is_none_or(|need| need > r.left())
+                {
                     return Err(DecodeError::Malformed("more headers than bytes"));
                 }
                 let mut headers = Vec::with_capacity(n);
@@ -1143,13 +1293,22 @@ impl Message {
                         body_len: r.u32()?,
                         body_crc: r.u32()?,
                     };
+                    let marked = if version >= 2 {
+                        match r.u8()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                        }
+                    } else {
+                        false
+                    };
                     if h.first.0 == 0
                         || h.count == 0
                         || h.first.0.checked_add(u64::from(h.count)).is_none()
                     {
                         return Err(DecodeError::Malformed("a header names no positions"));
                     }
-                    headers.push(h);
+                    headers.push(MarkedHeader { header: h, marked });
                 }
                 Body::Headers {
                     normal,
@@ -1188,10 +1347,19 @@ impl Message {
                 let nonce = r.u64()?;
                 let commit = r.u64()?;
                 let head = r.u64()?;
-                let (incarnation, incarnation_at) = if version >= 2 {
-                    (r.u32()?, r.u64()?)
+                let (incarnation, incarnation_at, normal, log_view, head_hash) = if version >= 2 {
+                    let incarnation = r.u32()?;
+                    let incarnation_at = r.u64()?;
+                    let normal = match r.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DecodeError::Malformed("a flag is neither 0 nor 1")),
+                    };
+                    let log_view = r.u64()?;
+                    let head_hash = r.u64()?;
+                    (incarnation, incarnation_at, normal, log_view, head_hash)
                 } else {
-                    (0, 0)
+                    (0, 0, true, 0, 0)
                 };
                 Body::RecoveryResponse {
                     nonce,
@@ -1199,6 +1367,9 @@ impl Message {
                     head,
                     incarnation,
                     incarnation_at,
+                    normal,
+                    log_view,
+                    head_hash,
                 }
             }
             INSTALL_SNAP => {
@@ -1244,6 +1415,11 @@ impl Message {
                 };
                 Body::PreVoteAnswer { nonce, yes }
             }
+            EPOCH => {
+                let record = r.rest();
+                GroupRecord::check_wire(&record).map_err(DecodeError::Malformed)?;
+                Body::Epoch { record }
+            }
             _ => return Err(DecodeError::UnknownTag(tag)),
         };
         if r.left() != 0 {
@@ -1253,6 +1429,8 @@ impl Message {
             cluster_id,
             partition,
             from,
+            epoch,
+            stint,
             view,
             body,
         })
@@ -1308,6 +1486,12 @@ impl Reader<'_> {
         self.at += n;
         Ok(frame)
     }
+
+    fn rest(&mut self) -> Bytes {
+        let slice = self.bytes.slice(self.at..);
+        self.at = self.bytes.len();
+        slice
+    }
 }
 
 #[cfg(test)]
@@ -1323,6 +1507,51 @@ mod tests {
         let mut out = Vec::new();
         encode_batch(&mut out, Lsn(5), 2, 77, &r);
         Bytes::from(out)
+    }
+
+    fn sample_epoch_record() -> Bytes {
+        use crate::members::{AddressUse, Member, MemberAddress, Members};
+        let members = Members::from_vec(vec![
+            Member {
+                node: 0,
+                stint: 0,
+                addresses: vec![MemberAddress {
+                    use_kind: AddressUse::Peer,
+                    address: "127.0.0.1:7001".to_owned(),
+                }],
+            },
+            Member {
+                node: 1,
+                stint: 2,
+                addresses: vec![MemberAddress {
+                    use_kind: AddressUse::Peer,
+                    address: "127.0.0.1:7002".to_owned(),
+                }],
+            },
+        ])
+        .unwrap();
+        let rec = GroupRecord {
+            epoch: 3,
+            q: 42,
+            hash: 0x1122_3344_5566_7788,
+            first_view: 5,
+            members,
+        };
+        rec.to_bytes()
+    }
+
+    fn v1_no_form_reason(body: &Body) -> Option<&'static str> {
+        match body {
+            Body::DoViewChange { whole: false, .. } => Some("a DoViewChange that is not whole"),
+            Body::Headers { headers, .. } if headers.iter().any(|h| h.marked) => {
+                Some("a Headers with a marked batch header")
+            }
+            Body::RecoveryResponse { normal: false, .. } => {
+                Some("a RecoveryResponse from a replica not in normal status")
+            }
+            Body::Epoch { .. } => Some("an Epoch notice"),
+            _ => None,
+        }
     }
 
     fn every_body() -> Vec<Body> {
@@ -1389,7 +1618,18 @@ mod tests {
                 after_hash: 77,
                 base: 3,
                 base_hash: 41,
-                headers: vec![h, h],
+                headers: vec![MarkedHeader::plain(h), MarkedHeader::plain(h)],
+            },
+            Body::Headers {
+                normal: true,
+                log_view: 2,
+                head: 6,
+                head_hash: 8,
+                after: 4,
+                after_hash: 77,
+                base: 3,
+                base_hash: 41,
+                headers: vec![MarkedHeader::marked(h)],
             },
             Body::Headers {
                 normal: false,
@@ -1422,6 +1662,19 @@ mod tests {
                 head: 6,
                 incarnation: 0,
                 incarnation_at: 0,
+                normal: true,
+                log_view: 0,
+                head_hash: 0,
+            },
+            Body::RecoveryResponse {
+                nonce: 12,
+                commit: 3,
+                head: 6,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: false,
+                log_view: 4,
+                head_hash: 0xbeef,
             },
             Body::InstallSnap {
                 snap_lsn: 40,
@@ -1454,6 +1707,9 @@ mod tests {
                 nonce: 13,
                 yes: false,
             },
+            Body::Epoch {
+                record: sample_epoch_record(),
+            },
         ]
     }
 
@@ -1472,19 +1728,17 @@ mod tests {
                     cluster_id: 7,
                     partition: 3,
                     from: 2,
+                    epoch: 0,
+                    stint: 0,
                     view: 9,
                     body,
                 };
                 let mut out = Vec::new();
                 let res = m.encode_at(version, &mut out);
-                if version == 1 && matches!(m.body, Body::DoViewChange { whole: false, .. }) {
-                    assert_eq!(
-                        res,
-                        Err(EncodeError::NoForm {
-                            version: 1,
-                            what: "a DoViewChange that is not whole",
-                        })
-                    );
+                if version == 1
+                    && let Some(what) = v1_no_form_reason(&m.body)
+                {
+                    assert_eq!(res, Err(EncodeError::NoForm { version: 1, what }));
                     assert!(out.is_empty());
                     continue;
                 }
@@ -1507,19 +1761,17 @@ mod tests {
                     cluster_id: 7,
                     partition: 3,
                     from: 2,
+                    epoch: 0,
+                    stint: 0,
                     view: 9,
                     body,
                 };
                 let mut out = Vec::new();
                 let res = m.encode_at(version, &mut out);
-                if version == 1 && matches!(m.body, Body::DoViewChange { whole: false, .. }) {
-                    assert_eq!(
-                        res,
-                        Err(EncodeError::NoForm {
-                            version: 1,
-                            what: "a DoViewChange that is not whole",
-                        })
-                    );
+                if version == 1
+                    && let Some(what) = v1_no_form_reason(&m.body)
+                {
+                    assert_eq!(res, Err(EncodeError::NoForm { version: 1, what }));
                     assert!(out.is_empty());
                     continue;
                 }
@@ -1551,6 +1803,8 @@ mod tests {
                 cluster_id: 7,
                 partition: 3,
                 from: 2,
+                epoch: 0,
+                stint: 0,
                 view: 9,
                 body: Body::DoViewChange {
                     log_view: 1,
@@ -1566,8 +1820,8 @@ mod tests {
             };
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(out[55], u8::from(whole), "whole sits right after head_hash");
-            out[55] = 2;
+            assert_eq!(out[67], u8::from(whole), "whole sits right after head_hash");
+            out[67] = 2;
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(out)),
                 Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
@@ -1577,15 +1831,17 @@ mod tests {
 
     #[test]
     fn a_do_view_change_without_its_last_byte_is_refused_as_cut_short() {
-        // Version 2 always carries whole and the version 2 view-change tail,
-        // so a DoViewChange missing its last byte (or its whole flag) is
-        // refused as cut short; at version 1 the 55-byte form without them is
-        // the only one and reads as whole with absent defaults.
+        // Version 2 always carries epoch, stint, whole, and the version 2
+        // view-change tail, so a DoViewChange missing its last byte (or its
+        // whole flag) is refused as cut short; at version 1 the 55-byte form
+        // without them is the only one and reads as whole with absent defaults.
         for whole in [false, true] {
             let m = Message {
                 cluster_id: 7,
                 partition: 3,
                 from: 2,
+                epoch: 0,
+                stint: 0,
                 view: 9,
                 body: Body::DoViewChange {
                     log_view: 1,
@@ -1601,10 +1857,10 @@ mod tests {
             };
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(out.len(), 70);
-            assert_eq!(out[55], u8::from(whole));
+            assert_eq!(out.len(), 82);
+            assert_eq!(out[67], u8::from(whole));
             assert_eq!(
-                Message::decode_at(2, &Bytes::copy_from_slice(&out[..55])),
+                Message::decode_at(2, &Bytes::copy_from_slice(&out[..67])),
                 Err(DecodeError::Malformed("message cut short"))
             );
             out.pop();
@@ -1676,8 +1932,8 @@ mod tests {
         assert!(m.encode_at(1, &mut out).is_err());
         assert!(out.is_empty());
         m.encode_at(2, &mut out).unwrap();
-        assert_eq!(out[55], 0);
-        assert_eq!(out.len(), 23 + 32 + 15);
+        assert_eq!(out[67], 0);
+        assert_eq!(out.len(), 35 + 32 + 15);
         assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
     }
 
@@ -1687,6 +1943,8 @@ mod tests {
             cluster_id: 1,
             partition: 0,
             from: 0,
+            epoch: 0,
+            stint: 0,
             view: 0,
             body: Body::Headers {
                 normal: true,
@@ -1716,6 +1974,8 @@ mod tests {
             cluster_id: 1,
             partition: 0,
             from: 0,
+            epoch: 0,
+            stint: 0,
             view: 0,
             body: Body::InstallSnap {
                 snap_lsn: 10,
@@ -1822,14 +2082,14 @@ mod tests {
                     after_hash: 77,
                     base: 3,
                     base_hash: 41,
-                    headers: vec![BatchHeader {
+                    headers: vec![MarkedHeader::plain(BatchHeader {
                         first: Lsn(5),
                         count: 2,
                         view: 1,
                         parent: 77,
                         body_len: 10,
                         body_crc: 0xdead,
-                    }],
+                    })],
                 },
                 "01020000000000000006000000000000000800000000000000040000000000\
                  00004d0000000000000003000000000000002900000000000000010005000000\
@@ -1856,6 +2116,9 @@ mod tests {
                     head: 6,
                     incarnation: 0,
                     incarnation_at: 0,
+                    normal: true,
+                    log_view: 0,
+                    head_hash: 0,
                 },
                 "0c0000000000000003000000000000000600000000000000",
             ),
@@ -1958,7 +2221,7 @@ mod tests {
 
     #[test]
     fn a_version_two_do_view_change_carries_its_whole_flag() {
-        let base = "0507000000000000000300000002000900000000000000\
+        let base = "0507000000000000000300000002000000000000000000000000000900000000000000\
                     0100000000000000020000000000000006000000000000000500000000000000";
         for (whole, suffix) in [
             (true, "010000000000000000000000000000"),
@@ -2083,7 +2346,7 @@ mod tests {
                     frame: Bytes::from_static(b"frame"),
                 },
                 "0300000000000000050000006672616d65090000000000000003",
-                49,
+                61,
             ),
             (
                 PREPARE_OK,
@@ -2108,7 +2371,7 @@ mod tests {
                  0c00000000000000efbefecacefaedfe0500000000000000\
                  0a00000000000000020000000000000007000000000000000b00000000000000\
                  101112131415161718191a1b1c1d1e1f03",
-                128,
+                140,
             ),
             (
                 COMMIT,
@@ -2119,7 +2382,7 @@ mod tests {
                     round: 2,
                 },
                 "0400000000000000060000000000000002000000000000000800000000000000",
-                55,
+                67,
             ),
             (
                 DO_VIEW_CHANGE,
@@ -2136,7 +2399,7 @@ mod tests {
                 },
                 "0100000000000000020000000000000006000000000000000500000000000000\
                  0007032a0000007b68e5cf8b010000",
-                70,
+                82,
             ),
             (
                 START_VIEW,
@@ -2147,7 +2410,7 @@ mod tests {
                     incarnation_at: 1_700_000_000_123,
                 },
                 "020000000000000006000000000000002a0000007b68e5cf8b010000",
-                51,
+                63,
             ),
             (
                 RECOVERY_RESPONSE,
@@ -2157,14 +2420,20 @@ mod tests {
                     head: 6,
                     incarnation: 42,
                     incarnation_at: 1_700_000_000_123,
+                    normal: false,
+                    log_view: 7,
+                    head_hash: 0x0102_0304_0506_0708,
                 },
-                "0c00000000000000030000000000000006000000000000002a0000007b68e5cf8b010000",
-                59,
+                "0c00000000000000030000000000000006000000000000002a0000007b68e5cf8b010000\
+                 0007000000000000000807060504030201",
+                88,
             ),
         ];
         for (tag, body, expected_body, expected_len) in cases {
             let m = Message::new(7, 3, 2, 9, body);
-            let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
+            let header = format!(
+                "{tag:02x}07000000000000000300000002000000000000000000000000000900000000000000"
+            );
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
             assert_eq!(out.len(), expected_len, "tag {tag}");
@@ -2219,14 +2488,16 @@ mod tests {
             "010000000000000000000000000000",
             // 6: StartView (+12: incarnation=0, incarnation_at=0)
             "000000000000000000000000",
-            // 7..=11 unchanged
+            // 7: HeadersRequest unchanged
+            "",
+            // 8: Headers (+1 mark byte for the single header)
+            "00",
+            // 9..=11 unchanged
             "",
             "",
             "",
-            "",
-            "",
-            // 12: RecoveryResponse (+12: incarnation=0, incarnation_at=0)
-            "000000000000000000000000",
+            // 12: RecoveryResponse (+29: incarnation=0, incarnation_at=0, normal=1, log_view=0, head_hash=0)
+            "0000000000000000000000000100000000000000000000000000000000",
             // 13..=16 unchanged
             "",
             "",
@@ -2237,11 +2508,18 @@ mod tests {
             (PREPARE..=PRE_VOTE_ANSWER).zip(frozen_v1).zip(v2_tails)
         {
             let m = Message::new(7, 3, 2, 9, body);
-            let header = format!("{tag:02x}07000000000000000300000002000900000000000000");
+            let header_v1 = format!("{tag:02x}07000000000000000300000002000900000000000000");
+            let header_v2 = format!(
+                "{tag:02x}07000000000000000300000002000000000000000000000000000900000000000000"
+            );
 
             let mut out_v1 = Vec::new();
             m.encode_at(1, &mut out_v1).unwrap();
-            assert_eq!(hex(&out_v1), format!("{header}{v1_after}"), "v1 tag {tag}");
+            assert_eq!(
+                hex(&out_v1),
+                format!("{header_v1}{v1_after}"),
+                "v1 tag {tag}"
+            );
             let bytes_v1 = Bytes::from(out_v1);
             let decoded_v1 = Message::decode_at(1, &bytes_v1).unwrap();
             assert_eq!(decoded_v1, m, "v1 round-trip tag {tag}");
@@ -2254,11 +2532,11 @@ mod tests {
             m.encode_at(2, &mut out_v2).unwrap();
             assert_eq!(
                 hex(&out_v2),
-                format!("{header}{v1_after}{v2_tail}"),
+                format!("{header_v2}{v1_after}{v2_tail}"),
                 "v2 tag {tag}"
             );
             if tag == PREPARE_OK {
-                assert_eq!(out_v2.len(), 128);
+                assert_eq!(out_v2.len(), 140);
             }
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(out_v2)),
@@ -2741,6 +3019,9 @@ mod tests {
                     head: 6,
                     incarnation: 1,
                     incarnation_at: 0,
+                    normal: true,
+                    log_view: 0,
+                    head_hash: 0,
                 },
             ),
             (
@@ -2751,6 +3032,75 @@ mod tests {
                     head: 6,
                     incarnation: 0,
                     incarnation_at: 1,
+                    normal: true,
+                    log_view: 0,
+                    head_hash: 0,
+                },
+            ),
+            (
+                "RecoveryResponse normal false",
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: false,
+                    log_view: 0,
+                    head_hash: 0,
+                },
+            ),
+            (
+                "RecoveryResponse log_view nonzero",
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: 2,
+                    head_hash: 0,
+                },
+            ),
+            (
+                "RecoveryResponse head_hash nonzero",
+                Body::RecoveryResponse {
+                    nonce: 12,
+                    commit: 3,
+                    head: 6,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: 0,
+                    head_hash: 99,
+                },
+            ),
+            (
+                "Headers marked header",
+                Body::Headers {
+                    normal: true,
+                    log_view: 1,
+                    head: 5,
+                    head_hash: 9,
+                    after: 4,
+                    after_hash: 8,
+                    base: 0,
+                    base_hash: 0,
+                    headers: vec![MarkedHeader::marked(BatchHeader {
+                        first: Lsn(5),
+                        count: 1,
+                        view: 1,
+                        parent: 8,
+                        body_len: 10,
+                        body_crc: 1,
+                    })],
+                },
+            ),
+            (
+                "Epoch notice",
+                Body::Epoch {
+                    record: sample_epoch_record(),
                 },
             ),
         ];
@@ -2821,11 +3171,11 @@ mod tests {
             )
         };
 
-        // All zero writes 49 zero bytes at the end (offsets 79..128).
+        // All zero writes 49 zero bytes at the end (offsets 91..140).
         let mut empty = Vec::new();
         wrap(StorePosition::NONE).encode_at(2, &mut empty).unwrap();
-        assert_eq!(empty.len(), 128);
-        assert_eq!(&empty[79..128], &[0u8; 49]);
+        assert_eq!(empty.len(), 140);
+        assert_eq!(&empty[91..140], &[0u8; 49]);
 
         // Round-trip every field at 0, 1, and its largest valid value and pin each offset.
         for v in [0u64, 1, u64::MAX] {
@@ -2835,28 +3185,28 @@ mod tests {
                         applied: v,
                         ..StorePosition::NONE
                     },
-                    79..87,
+                    91..99,
                 ),
                 (
                     StorePosition {
                         runs_owed: v,
                         ..StorePosition::NONE
                     },
-                    87..95,
+                    99..107,
                 ),
                 (
                     StorePosition {
                         sealed_boundary: v,
                         ..StorePosition::NONE
                     },
-                    95..103,
+                    107..115,
                 ),
                 (
                     StorePosition {
                         sealed_position: v,
                         ..StorePosition::NONE
                     },
-                    103..111,
+                    115..123,
                 ),
             ];
             for (store, range) in samples {
@@ -2864,7 +3214,7 @@ mod tests {
                 let m = wrap(store);
                 let mut out = Vec::new();
                 m.encode_at(2, &mut out).unwrap();
-                assert_eq!(out.len(), 128);
+                assert_eq!(out.len(), 140);
                 assert_eq!(&out[range], &v.to_le_bytes());
                 assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
             }
@@ -2877,7 +3227,7 @@ mod tests {
             let m = wrap(store);
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(&out[111..127], &seal_hash);
+            assert_eq!(&out[123..139], &seal_hash);
             assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
         }
         for flags in 0..=StorePosition::FLAGS_MASK {
@@ -2888,7 +3238,7 @@ mod tests {
             let m = wrap(store);
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(out[127], flags);
+            assert_eq!(out[139], flags);
             assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
         }
 
@@ -2907,7 +3257,7 @@ mod tests {
             assert!(out.is_empty());
 
             let mut wire = empty.clone();
-            wire[127] = bad;
+            wire[139] = bad;
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(wire)),
                 Err(DecodeError::Malformed("reserved flag bits are set"))
@@ -2940,8 +3290,8 @@ mod tests {
             let m = wrap(flags);
             let mut out = Vec::new();
             m.encode_at(2, &mut out).unwrap();
-            assert_eq!(out.len(), 70);
-            assert_eq!(out[56], flags);
+            assert_eq!(out.len(), 82);
+            assert_eq!(out[68], flags);
             assert_eq!(Message::decode_at(2, &Bytes::from(out)), Ok(m));
         }
         let mut base = Vec::new();
@@ -2955,7 +3305,7 @@ mod tests {
             assert!(out.is_empty());
 
             let mut wire = base.clone();
-            wire[56] = bad;
+            wire[68] = bad;
             assert_eq!(
                 Message::decode_at(2, &Bytes::from(wire)),
                 Err(DecodeError::Malformed("reserved flag bits are set"))
@@ -3017,6 +3367,9 @@ mod tests {
                 head: 6,
                 incarnation: 0,
                 incarnation_at: 0,
+                normal: true,
+                log_view: 0,
+                head_hash: 0,
             },
         ];
         for body in revised {
@@ -3054,6 +3407,147 @@ mod tests {
         assert_eq!(
             Message::decode_at(1, &Bytes::from(wire)),
             Err(DecodeError::Malformed("bytes after the message"))
+        );
+    }
+
+    #[test]
+    fn epoch_stint_notice_and_mark_fields_are_enforced_by_version() {
+        // Non-zero epoch and stint round-trip at v2 (with `from` still at bytes 13..15)
+        // and are refused at v1 without writing any bytes.
+        let msg = Message::in_epoch(
+            7,
+            3,
+            0x1234,
+            99,
+            0x0102_0304_0506_0708,
+            42,
+            Body::StartViewChange,
+        );
+        let mut v1 = Vec::new();
+        assert!(matches!(
+            msg.encode_at(1, &mut v1),
+            Err(EncodeError::NoForm { version: 1, .. })
+        ));
+        assert!(v1.is_empty());
+        let stint_only = Message::new(7, 3, 2, 9, Body::StartViewChange).with_epoch(0, 5);
+        assert!(matches!(
+            stint_only.encode_at(1, &mut v1),
+            Err(EncodeError::NoForm { version: 1, .. })
+        ));
+        assert!(v1.is_empty());
+
+        let mut v2 = Vec::new();
+        msg.encode_at(2, &mut v2).unwrap();
+        assert_eq!(v2.len(), 35);
+        assert_eq!(&v2[13..15], &0x1234u16.to_le_bytes());
+        assert_eq!(&v2[15..19], &99u32.to_le_bytes());
+        assert_eq!(&v2[19..27], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&v2[27..35], &42u64.to_le_bytes());
+        assert_eq!(Message::decode_at(2, &Bytes::from(v2)), Ok(msg));
+
+        // Tag 17 (Epoch notice) slices zero-copy at v2 and returns UnknownTag(17) at v1.
+        let notice = Message::in_epoch(
+            7,
+            3,
+            2,
+            3,
+            1,
+            5,
+            Body::Epoch {
+                record: sample_epoch_record(),
+            },
+        );
+        let mut notice_wire = Vec::new();
+        notice.encode_at(2, &mut notice_wire).unwrap();
+        let notice_bytes = Bytes::from(notice_wire);
+        assert_eq!(
+            Message::decode_at(1, &notice_bytes),
+            Err(DecodeError::UnknownTag(EPOCH))
+        );
+        let decoded = Message::decode_at(2, &notice_bytes).unwrap();
+        assert_eq!(decoded, notice);
+        if let Body::Epoch { ref record } = decoded.body {
+            let within = notice_bytes.as_ptr_range();
+            assert!(within.contains(&record.as_ptr()) && record.as_ptr_range().end <= within.end);
+        }
+
+        // Malformed Epoch notice bytes are refused on both encode and decode at v2.
+        let bad_notice = Message::in_epoch(
+            7,
+            3,
+            2,
+            3,
+            1,
+            5,
+            Body::Epoch {
+                record: Bytes::from_static(&[1, 2, 3]),
+            },
+        );
+        let mut bad_out = Vec::new();
+        assert!(matches!(
+            bad_notice.encode_at(2, &mut bad_out),
+            Err(EncodeError::NoForm { version: 2, .. })
+        ));
+        assert!(bad_out.is_empty());
+
+        // Non-boolean marked byte in Headers and normal byte in RecoveryResponse fail at v2.
+        let hdr_msg = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::Headers {
+                normal: true,
+                log_view: 1,
+                head: 5,
+                head_hash: 9,
+                after: 4,
+                after_hash: 8,
+                base: 0,
+                base_hash: 0,
+                headers: vec![MarkedHeader::plain(BatchHeader {
+                    first: Lsn(5),
+                    count: 1,
+                    view: 1,
+                    parent: 8,
+                    body_len: 10,
+                    body_crc: 1,
+                })],
+            },
+        );
+        let mut hdr_wire = Vec::new();
+        hdr_msg.encode_at(2, &mut hdr_wire).unwrap();
+        let last = hdr_wire.len() - 1;
+        hdr_wire[last] = 2;
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(hdr_wire)),
+            Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
+        );
+
+        let rec_msg = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::RecoveryResponse {
+                nonce: 1,
+                commit: 2,
+                head: 3,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 0,
+                head_hash: 0,
+            },
+        );
+        let mut rec_wire = Vec::new();
+        rec_msg.encode_at(2, &mut rec_wire).unwrap();
+        // normal byte sits at 35 + 24 + 12 = 71.
+        assert_eq!(rec_wire[71], 1);
+        rec_wire[71] = 2;
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(rec_wire)),
+            Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
         );
     }
 

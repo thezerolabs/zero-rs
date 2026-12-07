@@ -716,6 +716,8 @@ mod tests {
             cluster_id: 7,
             partition: 3,
             from: 2,
+            epoch: 0,
+            stint: 0,
             view: 9,
             body: Body::Commit {
                 commit: 4,

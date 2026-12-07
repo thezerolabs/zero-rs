@@ -914,7 +914,12 @@ fn a_position_a_peer_names_inside_a_run_without_headers_is_taken_only_once_its_h
         asked(&g, 4),
         "it asks for the headers after the peer's start"
     );
-    answer(&mut g, 4, false_hash, vec![header]);
+    answer(
+        &mut g,
+        4,
+        false_hash,
+        vec![zero_rs_cluster::MarkedHeader::plain(header)],
+    );
     let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
     assert_eq!((run.first, run.last), (Lsn(4), Lsn(5)), "nothing was cut");
     assert_eq!(g.replica(b).hash_at(Lsn(4)), None);

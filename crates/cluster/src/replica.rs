@@ -61,8 +61,8 @@ use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, en
 use crate::config::{Config, MAX_REPLICAS, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
-use crate::members::{AddressUse, Members};
-use crate::message::{Body, Message, StorePosition};
+use crate::members::{AddressUse, GroupRecord, MAX_BODY_ADDRESSES, MemberRole, Members, NO_NODE};
+use crate::message::{Body, MarkedHeader, Message, StorePosition};
 
 /// What a replica is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -200,6 +200,15 @@ pub struct Counters {
     /// Steps taken while the log's base was above 0 without a covering
     /// [`Replica::note_time`] call.
     pub unnoted_base: u64,
+    /// Frames refused because a member node number carried a stint other than
+    /// the one recorded in the current epoch's member list.
+    pub stint_mismatches: u64,
+    /// Marked group-entry batches or post-entry batches refused as invalid or
+    /// disallowed before adoption.
+    pub marked_refused: u64,
+    /// Membership notices dropped as malformed, inconsistent with their header
+    /// epoch, or unprovable against the log chain.
+    pub bad_notices: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -246,9 +255,10 @@ enum Pending {
     /// A range removal of batches starting inside `first..=last`.
     Remove,
     /// A read, to look for damage or to serve the batch to a peer.
+    /// `serve` holds `(to, hash, non_member)`.
     Read {
         first: u64,
-        serve: Option<(u16, u64)>,
+        serve: Option<(u16, u64, bool)>,
     },
     Superblock(SuperblockState),
     /// The removal of released batches.
@@ -258,6 +268,7 @@ enum Pending {
         to: u16,
         lsn: u64,
         offset: u64,
+        non_member: bool,
     },
     /// A chunk of a snapshot received, written.
     SnapWrite,
@@ -272,6 +283,21 @@ const TRANSFER_TRIES: u32 = 4;
 /// The longest an asker's back-off lets it wait between two requests to a
 /// silent peer, in request timeouts.
 const BACK_OFF_CAP: u64 = 16;
+
+/// Maximum distinct peer nodes tracked per notice/probe rate-limit map.
+const MAX_RATE_TRACKED: usize = 64;
+
+/// Maximum distinct non-member nodes with an in-flight disk read at once.
+const MAX_NON_MEMBER_SERVING: usize = 16;
+
+/// Whether a body is a read-only log/snapshot request allowed across epochs
+/// and from non-members without mutating view, timer, ack, or hold state.
+fn is_read_only(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::HeadersRequest { .. } | Body::RepairRequest { .. } | Body::SnapRequest { .. }
+    )
+}
 
 /// What a replica keeps of its log for one peer that catches up from it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -721,6 +747,15 @@ fn load(
 #[derive(Debug)]
 pub struct Replica {
     cfg: Config,
+    record: GroupRecord,
+    /// Canonical wire encoding of `record` reused in outgoing `Body::Epoch` notices.
+    notice_bytes: Bytes,
+    /// This node's membership stint in this partition.
+    stint: u64,
+    /// This node's role with respect to `record` (`Member`, `Learner`, `Retired`).
+    member_role: MemberRole,
+    /// Whether `record` is a whole record safe to send in `Body::Epoch` notices.
+    has_whole_record: bool,
     members: Members,
     /// Position of this replica's node in `members`, if it is a member.
     me_pos: Option<usize>,
@@ -837,6 +872,12 @@ pub struct Replica {
     /// until the preceding part has been given to the store.
     repairs: BTreeMap<u64, (BatchHeader, Bytes)>,
     serving: usize,
+    /// In-flight disk reads currently serving non-member peers, at most one per node.
+    non_member_serving: BTreeMap<u16, usize>,
+    /// Last time a membership notice was sent to each peer node (at most once per heartbeat).
+    last_notice_sent: BTreeMap<u16, Nanos>,
+    /// Last time a higher-epoch probe was sent to each peer node (at most once per heartbeat).
+    last_notice_asked: BTreeMap<u16, Nanos>,
     cache: BTreeMap<u64, (u64, Bytes)>,
     cache_order: VecDeque<u64>,
     next_scrub: Nanos,
@@ -911,11 +952,53 @@ impl Replica {
         now: Nanos,
         out: &mut Vec<Output>,
     ) -> Result<Replica, BootError> {
-        config.check_common().map_err(BootError)?;
-        let me_pos = members.position_of_node(config.replica);
-        if me_pos.is_none() {
+        let Some(pos) = members.position_of_node(config.replica) else {
             return Err(BootError("this node is not in the member list"));
-        }
+        };
+        let stint = members.as_slice()[pos].stint;
+        Self::with_record_and_role(
+            config,
+            GroupRecord::formation(members),
+            stint,
+            MemberRole::Member,
+            boot,
+            now,
+            out,
+        )
+    }
+
+    /// Starts a replica with an explicit group record, local stint, and
+    /// membership role.
+    pub fn with_record_and_role(
+        config: Config,
+        record: GroupRecord,
+        stint: u64,
+        member_role: MemberRole,
+        boot: Boot,
+        now: Nanos,
+        out: &mut Vec<Output>,
+    ) -> Result<Replica, BootError> {
+        config.check_common().map_err(BootError)?;
+        record.check(MAX_BODY_ADDRESSES).map_err(BootError)?;
+        let members = record.members.clone();
+        let me_pos = match member_role {
+            MemberRole::Member => {
+                let pos = members.position_of(config.replica, stint);
+                if pos.is_none() {
+                    return Err(BootError("this node and stint are not in the member list"));
+                }
+                pos
+            }
+            MemberRole::Learner | MemberRole::Retired => {
+                if members.position_of(config.replica, stint).is_some() {
+                    return Err(BootError(
+                        "a learner or retired node cannot appear in the member list with its stint",
+                    ));
+                }
+                None
+            }
+        };
+        let notice_bytes = record.to_bytes();
         if !boot.repairs {
             return Err(BootError("the store cannot repair a log in the middle"));
         }
@@ -952,6 +1035,11 @@ impl Replica {
             ..SuperblockState::default()
         };
         let mut r = Replica {
+            record,
+            notice_bytes,
+            stint,
+            member_role,
+            has_whole_record: true,
             members,
             me_pos,
             rng: Rng::new(config.seed ^ now.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
@@ -1007,6 +1095,9 @@ impl Replica {
             arrived: BTreeMap::new(),
             repairs: BTreeMap::new(),
             serving: 0,
+            non_member_serving: BTreeMap::new(),
+            last_notice_sent: BTreeMap::new(),
+            last_notice_asked: BTreeMap::new(),
             cache: BTreeMap::new(),
             cache_order: VecDeque::new(),
             next_scrub: now + config.scrub_interval,
@@ -1090,14 +1181,24 @@ impl Replica {
                 // log kept, and leading it again would start one view with
                 // two logs: it stays in the view and never leads it
                 // (DX15128). A group of one has no other log.
-                let led = r.primary_of(r.view) == r.cfg.replica;
-                if !(led && r.raise(now, out)) {
-                    r.barred = led && r.members.len() > 1;
-                    r.deadline = now + r.spread();
+                if r.member_role == MemberRole::Learner {
+                    r.become_backup(now, out);
+                } else if r.member_role == MemberRole::Retired {
+                    r.status = Status::Normal;
                     out.push(Output::Role {
                         view: r.view,
-                        role: Role::ViewChange,
+                        role: Role::Backup,
                     });
+                } else {
+                    let led = r.primary_of(r.view) == r.cfg.replica;
+                    if !(led && r.raise(now, out)) {
+                        r.barred = led && r.members.len() > 1;
+                        r.deadline = now + r.spread();
+                        out.push(Output::Role {
+                            view: r.view,
+                            role: Role::ViewChange,
+                        });
+                    }
                 }
             }
             None => {
@@ -1220,29 +1321,35 @@ impl Replica {
         match self.status {
             Status::Stopped => return,
             Status::Recovering => {
-                if now >= self.recovery_sent + self.cfg.request_timeout {
+                if self.member_role != MemberRole::Retired
+                    && now >= self.recovery_sent + self.cfg.request_timeout
+                {
                     self.send_all(Body::Recovery { nonce: self.nonce }, out);
                     self.recovery_sent = now;
                 }
             }
             Status::ViewChange => {
-                if self.overdue(now) && !self.promised(now) {
-                    self.ask(now, out);
-                }
-                // While it asks, the view it is in can still form: it goes
-                // on saying what it said.
-                if self.status == Status::ViewChange {
-                    if self.svc_sent.is_some_and(|t| now >= t + self.cfg.heartbeat) {
-                        self.send_all(Body::StartViewChange, out);
-                        self.svc_sent = Some(now);
+                if self.member_role != MemberRole::Member {
+                    // Learners and retired nodes never participate in view changes.
+                } else {
+                    if self.overdue(now) && !self.promised(now) {
+                        self.ask(now, out);
                     }
-                    let primary = self.primary_of(self.view);
-                    if let Some((t, d)) = self.dvc_sent
-                        && now >= t + self.cfg.heartbeat
-                        && primary != self.cfg.replica
-                    {
-                        self.send_dvc(primary, d, out);
-                        self.dvc_sent = Some((now, d));
+                    // While it asks, the view it is in can still form: it goes
+                    // on saying what it said.
+                    if self.status == Status::ViewChange {
+                        if self.svc_sent.is_some_and(|t| now >= t + self.cfg.heartbeat) {
+                            self.send_all(Body::StartViewChange, out);
+                            self.svc_sent = Some(now);
+                        }
+                        let primary = self.primary_of(self.view);
+                        if let Some((t, d)) = self.dvc_sent
+                            && now >= t + self.cfg.heartbeat
+                            && primary != self.cfg.replica
+                        {
+                            self.send_dvc(primary, d, out);
+                            self.dvc_sent = Some((now, d));
+                        }
                     }
                 }
             }
@@ -1260,8 +1367,10 @@ impl Replica {
                     } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
+                } else if self.member_role == MemberRole::Retired {
+                    // A retired node stays silent unless answering read-only requests.
                 } else if now >= self.last_heard + self.patience && !self.promised(now) {
-                    if self.anchored {
+                    if self.member_role == MemberRole::Member && self.anchored {
                         self.ask(now, out);
                     } else {
                         self.begin_recovery(now, out);
@@ -1304,6 +1413,8 @@ impl Replica {
             cluster_id,
             partition,
             from,
+            epoch,
+            stint,
             view,
             body,
         } = message;
@@ -1311,13 +1422,68 @@ impl Replica {
             || cluster_id != self.cfg.cluster_id
             || partition != self.cfg.partition
             || from == self.cfg.replica
+            || from == NO_NODE
         {
             return;
         }
-        let Some(from_pos) = self.members.position_of_node(from) else {
-            return;
-        };
         self.check_noted_base();
+        if epoch < self.record.epoch {
+            self.send_notice(now, from, out);
+            if is_read_only(&body) {
+                if self.wrong_stint(from, stint) {
+                    self.counters.stint_mismatches += 1;
+                    return;
+                }
+                self.serve_read_only(now, from, view, false, body, out);
+            }
+            return;
+        }
+        if epoch > self.record.epoch {
+            if let Body::Epoch { record } = body {
+                match GroupRecord::decode(&record) {
+                    Ok(rec) if rec.epoch == epoch => {
+                        self.on_epoch_notice(now, from, stint, rec, record, out);
+                    }
+                    _ => {
+                        self.counters.bad_notices += 1;
+                    }
+                }
+                return;
+            }
+            if is_read_only(&body) {
+                if self.wrong_stint(from, stint) {
+                    self.counters.stint_mismatches += 1;
+                    return;
+                }
+                self.probe_higher_epoch(now, from, out);
+                self.serve_read_only(now, from, view, false, body, out);
+                return;
+            }
+            self.probe_higher_epoch(now, from, out);
+            return;
+        }
+        // Same epoch.
+        if matches!(body, Body::Epoch { .. }) {
+            return;
+        }
+        let from_pos = match self.members.position_of_node(from) {
+            Some(pos) if self.members.as_slice()[pos].stint == stint => pos,
+            Some(_) => {
+                self.counters.stint_mismatches += 1;
+                if is_read_only(&body) || matches!(body, Body::Recovery { .. }) {
+                    self.send_notice(now, from, out);
+                }
+                return;
+            }
+            None => {
+                if is_read_only(&body) {
+                    self.serve_read_only(now, from, view, false, body, out);
+                } else if let Body::Recovery { nonce } = body {
+                    self.on_recovery(from, false, nonce, out);
+                }
+                return;
+            }
+        };
         // No replica is ever in the view after the last, and none has a
         // log view after its view: a frame that says so was sent by none,
         // and nothing in it is followed.
@@ -1328,10 +1494,10 @@ impl Replica {
             return;
         }
         match body {
-            Body::Recovery { nonce } => self.on_recovery(from, nonce, out),
+            Body::Recovery { nonce } => self.on_recovery(from, true, nonce, out),
             Body::RecoveryResponse { .. } => self.on_recovery_response(now, from, view, body, out),
             Body::RepairRequest { first, hash } => {
-                self.on_repair_request(now, from, view, first, hash, out)
+                self.on_repair_request(now, from, view, true, first, hash, out)
             }
             Body::Repair {
                 first,
@@ -1340,7 +1506,7 @@ impl Replica {
                 frame,
             } => self.on_repair(now, from, first, hash, base, frame, out),
             Body::SnapRequest { snap_lsn, offset } => {
-                self.on_snap_request(now, from, view, snap_lsn, offset, out)
+                self.on_snap_request(now, from, view, true, snap_lsn, offset, out)
             }
             Body::InstallSnap {
                 snap_lsn,
@@ -1359,12 +1525,15 @@ impl Replica {
                 };
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
+            Body::Epoch { .. } => {}
             _ if self.status == Status::Recovering => {}
             Body::PreVote { nonce } => self.on_pre_vote(now, from, nonce, out),
             Body::PreVoteAnswer { nonce, yes } => {
                 self.on_pre_vote_answer(now, from, nonce, yes, out)
             }
-            Body::HeadersRequest { after } => self.on_headers_request(now, from, view, after, out),
+            Body::HeadersRequest { after } => {
+                self.on_headers_request(now, from, view, true, after, out)
+            }
             Body::Headers { .. } => self.on_headers(now, from, view, body, out),
             Body::StartViewChange => self.on_svc(now, from, view, out),
             Body::DoViewChange {
@@ -1404,6 +1573,123 @@ impl Replica {
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
         }
         self.progress(now, out);
+    }
+
+    fn wrong_stint(&self, from: u16, stint: u64) -> bool {
+        self.members
+            .position_of_node(from)
+            .is_some_and(|pos| self.members.as_slice()[pos].stint != stint)
+    }
+
+    fn allow_rate_limited(
+        map: &mut BTreeMap<u16, Nanos>,
+        node: u16,
+        now: Nanos,
+        window: Nanos,
+    ) -> bool {
+        if let Some(&last) = map.get(&node)
+            && now < last.saturating_add(window)
+        {
+            return false;
+        }
+        if !map.contains_key(&node) && map.len() >= MAX_RATE_TRACKED {
+            map.retain(|_, &mut t| now < t.saturating_add(window));
+            if map.len() >= MAX_RATE_TRACKED {
+                return false;
+            }
+        }
+        map.insert(node, now);
+        true
+    }
+
+    fn send_notice(&mut self, now: Nanos, to: u16, out: &mut Vec<Output>) {
+        if !self.has_whole_record {
+            return;
+        }
+        if !Self::allow_rate_limited(&mut self.last_notice_sent, to, now, self.cfg.heartbeat) {
+            return;
+        }
+        let record = self.notice_bytes.clone();
+        self.send(to, Body::Epoch { record }, out);
+    }
+
+    fn probe_higher_epoch(&mut self, now: Nanos, to: u16, out: &mut Vec<Output>) {
+        if !Self::allow_rate_limited(&mut self.last_notice_asked, to, now, self.cfg.heartbeat) {
+            return;
+        }
+        let after = self.log.head();
+        self.send(to, Body::HeadersRequest { after }, out);
+    }
+
+    fn on_epoch_notice(
+        &mut self,
+        _now: Nanos,
+        _from: u16,
+        _stint: u64,
+        _rec: GroupRecord,
+        _raw: Bytes,
+        _out: &mut Vec<Output>,
+    ) {
+        // Epoch crossing and adoption are wired with the durable superblock area.
+    }
+
+    fn serve_read_only(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        view: u64,
+        is_member: bool,
+        body: Body,
+        out: &mut Vec<Output>,
+    ) {
+        match body {
+            Body::HeadersRequest { after } if self.status != Status::Recovering => {
+                self.on_headers_request(now, from, view, is_member, after, out);
+            }
+            Body::RepairRequest { first, hash } => {
+                self.on_repair_request(now, from, view, is_member, first, hash, out);
+            }
+            Body::SnapRequest { snap_lsn, offset } => {
+                self.on_snap_request(now, from, view, is_member, snap_lsn, offset, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn can_serve_disk(&self, from: u16, is_member: bool) -> bool {
+        let cap = self.cfg.fetch_window * self.members.len();
+        if self.serving >= cap || !self.room() {
+            return false;
+        }
+        if is_member {
+            return true;
+        }
+        let non_member_cap = (cap / 2).max(1);
+        if self.serving >= non_member_cap {
+            return false;
+        }
+        if self.non_member_serving.get(&from).copied().unwrap_or(0) > 0 {
+            return false;
+        }
+        self.non_member_serving.len() < MAX_NON_MEMBER_SERVING
+    }
+
+    fn account_non_member_read(&mut self, from: u16, is_member: bool) {
+        if !is_member {
+            *self.non_member_serving.entry(from).or_insert(0) += 1;
+        }
+    }
+
+    fn release_non_member_read(&mut self, to: u16, non_member: bool) {
+        if !non_member {
+            return;
+        }
+        if let Some(count) = self.non_member_serving.get_mut(&to) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.non_member_serving.remove(&to);
+            }
+        }
     }
 
     /// Takes the report of the oldest disk operation not yet reported.
@@ -1462,12 +1748,17 @@ impl Replica {
                 self.read_done(seq, first, serve, bytes, out);
             }
             Pending::Release => self.releasing = false,
-            Pending::SnapRead { to, lsn, offset } => {
+            Pending::SnapRead {
+                to,
+                lsn,
+                offset,
+                non_member,
+            } => {
                 let (total, bytes) = match done {
                     DiskDone::Chunk { total, bytes } => (total, bytes),
                     _ => (0, Bytes::new()),
                 };
-                self.chunk_read(to, lsn, offset, total, bytes, out);
+                self.chunk_read(to, lsn, offset, non_member, total, bytes, out);
             }
             Pending::SnapWrite => {
                 if done == DiskDone::Refused
@@ -2022,6 +2313,26 @@ impl Replica {
             .max()
     }
 
+    /// The current membership epoch.
+    pub fn epoch(&self) -> u32 {
+        self.record.epoch
+    }
+
+    /// This node's membership stint in this partition.
+    pub fn stint(&self) -> u64 {
+        self.stint
+    }
+
+    /// This node's membership role in the current epoch.
+    pub fn member_role(&self) -> MemberRole {
+        self.member_role
+    }
+
+    /// The current epoch's group record.
+    pub fn group_record(&self) -> &GroupRecord {
+        &self.record
+    }
+
     // ----- Helpers -----
 
     fn primary_of(&self, view: u64) -> u16 {
@@ -2029,7 +2340,9 @@ impl Replica {
     }
 
     fn is_primary(&self) -> bool {
-        self.status == Status::Normal && self.primary_of(self.view) == self.cfg.replica
+        self.member_role == MemberRole::Member
+            && self.status == Status::Normal
+            && self.primary_of(self.view) == self.cfg.replica
     }
 
     /// A timeout between the election timeout and twice that.
@@ -2054,6 +2367,8 @@ impl Replica {
                 cluster_id: self.cfg.cluster_id,
                 partition: self.cfg.partition,
                 from: self.cfg.replica,
+                epoch: self.record.epoch,
+                stint: self.stint,
                 view: self.view,
                 body,
             },
@@ -3155,6 +3470,9 @@ impl Replica {
     }
 
     fn ack(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.member_role != MemberRole::Member {
+            return;
+        }
         let Some(s) = &self.sync else {
             return;
         };
@@ -3244,6 +3562,9 @@ impl Replica {
     }
 
     fn start_view_change(&mut self, now: Nanos, view: u64, out: &mut Vec<Output>) {
+        if self.member_role != MemberRole::Member {
+            return;
+        }
         self.view = view;
         self.status = Status::ViewChange;
         self.clear_view_state(out);
@@ -3304,6 +3625,9 @@ impl Replica {
     /// timeout starts with no answer counted, so that a yes is never used
     /// long after it was given.
     fn ask(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.member_role != MemberRole::Member {
+            return;
+        }
         let Some(next) = self.next_view() else {
             // The last view is never left: there is nothing to ask for.
             return;
@@ -3348,6 +3672,9 @@ impl Replica {
     /// no view yet to lose, and one that cannot finish taking its view up
     /// is let go this way. Answering changes nothing here.
     fn on_pre_vote(&mut self, now: Nanos, from: u16, nonce: u64, out: &mut Vec<Output>) {
+        if self.member_role != MemberRole::Member {
+            return;
+        }
         let quiet = now >= self.last_heard.saturating_add(self.cfg.election_timeout);
         let free = match self.status {
             Status::Normal => !self.is_primary(),
@@ -3369,6 +3696,9 @@ impl Replica {
         yes: bool,
         out: &mut Vec<Output>,
     ) {
+        if self.member_role != MemberRole::Member {
+            return;
+        }
         let Some(pos) = self.members.position_of_node(from) else {
             return;
         };
@@ -3394,7 +3724,7 @@ impl Replica {
     }
 
     fn on_svc(&mut self, now: Nanos, from: u16, view: u64, out: &mut Vec<Output>) {
-        if !self.anchored {
+        if self.member_role != MemberRole::Member || !self.anchored {
             return;
         }
         if view > self.view {
@@ -3429,7 +3759,10 @@ impl Replica {
     }
 
     fn on_dvc(&mut self, now: Nanos, from: u16, view: u64, d: Dvc, out: &mut Vec<Output>) {
-        if !self.anchored || self.primary_of(view) != self.cfg.replica {
+        if self.member_role != MemberRole::Member
+            || !self.anchored
+            || self.primary_of(view) != self.cfg.replica
+        {
             return;
         }
         if view > self.view {
@@ -3470,7 +3803,11 @@ impl Replica {
     fn view_change_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let me = self.cfg.replica;
         let primary = self.primary_of(self.view);
-        if !self.anchored || self.sb_durable.voted_view < self.view || self.barred {
+        if self.member_role != MemberRole::Member
+            || !self.anchored
+            || self.sb_durable.voted_view < self.view
+            || self.barred
+        {
             // A barred replica takes no part in forming its view: it chooses
             // no log, and so never comes to lead it. It still serves its
             // peers' requests for headers, batches and snapshots.
@@ -3681,7 +4018,7 @@ impl Replica {
         self.recovery_sent = now;
     }
 
-    fn on_recovery(&mut self, from: u16, nonce: u64, out: &mut Vec<Output>) {
+    fn on_recovery(&mut self, from: u16, is_member: bool, nonce: u64, out: &mut Vec<Output>) {
         if self.status != Status::Normal {
             return;
         }
@@ -3690,18 +4027,23 @@ impl Replica {
         // on an acknowledgement of its earlier life that arrives late, which
         // cannot carry a round sent after this. It counts again once the
         // sender acknowledges anew, having seen such a round.
-        if self.is_primary()
+        if is_member
+            && self.is_primary()
             && let Some(pos) = self.members.position_of_node(from)
         {
             self.acks[pos] = 0;
             self.recovered[pos] = self.round + 1;
         }
+        let head = self.log.head();
         let body = Body::RecoveryResponse {
             nonce,
             commit: self.commit,
-            head: self.log.head(),
+            head,
             incarnation: 0,
             incarnation_at: 0,
+            normal: true,
+            log_view: self.log_view,
+            head_hash: self.log.hash_at(head).unwrap_or(0),
         };
         self.send(from, body, out);
     }
@@ -3718,12 +4060,13 @@ impl Replica {
             nonce,
             commit,
             head,
+            normal,
             ..
         } = body
         else {
             return;
         };
-        if self.status != Status::Recovering || nonce != self.nonce {
+        if self.status != Status::Recovering || nonce != self.nonce || !normal {
             return;
         }
         let Some(pos) = self.members.position_of_node(from) else {
@@ -4521,7 +4864,12 @@ impl Replica {
         if after_hash != s.shown_hash {
             return;
         }
-        for h in headers {
+        for mh in headers {
+            if mh.marked {
+                self.counters.marked_refused += 1;
+                break;
+            }
+            let h = mh.header;
             let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash))
             else {
                 return;
@@ -4538,14 +4886,17 @@ impl Replica {
         now: Nanos,
         from: u16,
         view: u64,
+        is_member: bool,
         after: u64,
         out: &mut Vec<Output>,
     ) {
-        self.heard_from_new_primary(now, from, view);
-        // The asker has yet to fetch what follows `after`: the log is kept
-        // after a margin below it.
-        if let Some(pos) = self.hold_point(after, self.hold_margin()) {
-            self.hold_for(now, from, pos, Ask::Headers, (after, 0));
+        if is_member {
+            self.heard_from_new_primary(now, from, view);
+            // The asker has yet to fetch what follows `after`: the log is kept
+            // after a margin below it.
+            if let Some(pos) = self.hold_point(after, self.hold_margin()) {
+                self.hold_for(now, from, pos, Ask::Headers, (after, 0));
+            }
         }
         let after_hash = if after < self.log.base() {
             // Released: the asker learns the base, and needs a snapshot
@@ -4570,7 +4921,7 @@ impl Replica {
             let Some(h) = self.log.get(i).header else {
                 break;
             };
-            headers.push(h);
+            headers.push(MarkedHeader::plain(h));
         }
         let head = self.log.head();
         let body = Body::Headers {
@@ -4589,21 +4940,26 @@ impl Replica {
 
     // ----- Repair -----
 
+    #[allow(clippy::too_many_arguments)]
     fn on_repair_request(
         &mut self,
         now: Nanos,
         from: u16,
         view: u64,
+        is_member: bool,
         first: u64,
         hash: u64,
         out: &mut Vec<Output>,
     ) {
-        self.heard_from_new_primary(now, from, view);
+        if is_member {
+            self.heard_from_new_primary(now, from, view);
+        }
         let base = self.log.base();
         // The asker fetches its batches in order, a window at a time: none
         // it has yet to fetch lies a margin below this one, so the log is
         // kept from there, raised or lowered to it.
-        if let Some(before) = first.checked_sub(1)
+        if is_member
+            && let Some(before) = first.checked_sub(1)
             && before < self.log.head()
             && let Some(pos) = self.hold_point(before, self.hold_margin())
         {
@@ -4626,12 +4982,12 @@ impl Replica {
             .log
             .starting(first)
             .is_some_and(|e| e.intact && e.hash == Some(hash));
-        let cap = self.cfg.fetch_window * self.members.len();
-        if have && self.serving < cap && self.room() {
+        if have && self.can_serve_disk(from, is_member) {
             self.serving += 1;
+            self.account_non_member_read(from, is_member);
             let pending = Pending::Read {
                 first,
-                serve: Some((from, hash)),
+                serve: Some((from, hash, !is_member)),
             };
             self.issue(DiskOp::Read { first }, pending, out);
         } else {
@@ -5139,7 +5495,7 @@ impl Replica {
         from: u16,
         after: u64,
         after_hash: u64,
-        headers: Vec<BatchHeader>,
+        headers: Vec<MarkedHeader>,
         out: &mut Vec<Output>,
     ) {
         let Some(p) = self.probe.as_mut() else {
@@ -5151,12 +5507,16 @@ impl Replica {
         }
         let (to, to_hash) = p.end();
         let taken = p.headers.len();
-        for h in headers {
+        for mh in headers {
+            if mh.marked {
+                break;
+            }
+            let h = mh.header;
             if h.first.0 != shown + 1 || h.parent != shown_hash {
                 break;
             }
             shown = h.last().0;
-            shown_hash = h.hash();
+            shown_hash = mh.hash();
             p.headers.push(h);
             if shown >= to {
                 break;
@@ -5285,7 +5645,7 @@ impl Replica {
         &mut self,
         seq: u64,
         first: u64,
-        serve: Option<(u16, u64)>,
+        serve: Option<(u16, u64, bool)>,
         bytes: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
@@ -5306,8 +5666,9 @@ impl Replica {
                 }
             }
         }
-        if let Some((to, hash)) = serve {
+        if let Some((to, hash, non_member)) = serve {
             self.serving -= 1;
+            self.release_non_member_read(to, non_member);
             let frame = found
                 .filter(|(h, _)| h.first.0 == first && h.hash() == hash)
                 .map(|(_, b)| b);
@@ -5584,16 +5945,20 @@ impl Replica {
 
     /// Answers a peer that asks for a snapshot: the chunks of a window,
     /// read from the store.
+    #[allow(clippy::too_many_arguments)]
     fn on_snap_request(
         &mut self,
         now: Nanos,
         from: u16,
         view: u64,
+        is_member: bool,
         snap_lsn: u64,
         offset: u64,
         out: &mut Vec<Output>,
     ) {
-        self.heard_from_new_primary(now, from, view);
+        if is_member {
+            self.heard_from_new_primary(now, from, view);
+        }
         let lsn = if snap_lsn == 0 {
             self.snapshot
         } else {
@@ -5610,12 +5975,13 @@ impl Replica {
         };
         // Once it has the snapshot, the asker fetches what follows its base
         // from here.
-        if let Some(pos) = self.hold_point(base, 0) {
+        if is_member && let Some(pos) = self.hold_point(base, 0) {
             self.hold_for(now, from, pos, Ask::Snapshot, (lsn, offset));
         }
         // A request at the snapshot's length, as the peer sends while it
         // installs it, asks for nothing to be read.
-        if let Some(pos) = self.members.position_of_node(from)
+        if is_member
+            && let Some(pos) = self.members.position_of_node(from)
             && self
                 .snap_sent
                 .get(pos)
@@ -5624,12 +5990,12 @@ impl Replica {
             return;
         }
         let chunk = self.cfg.snapshot_chunk as u64;
-        let cap = self.cfg.fetch_window * self.members.len();
         for k in 0..self.cfg.snapshot_window as u64 {
-            if self.serving >= cap || !self.room() {
+            if !self.can_serve_disk(from, is_member) {
                 break;
             }
             self.serving += 1;
+            self.account_non_member_read(from, is_member);
             let at = offset + k * chunk;
             let op = DiskOp::SnapRead {
                 lsn,
@@ -5640,6 +6006,7 @@ impl Replica {
                 to: from,
                 lsn,
                 offset: at,
+                non_member: !is_member,
             };
             self.issue(op, pending, out);
         }
@@ -5660,17 +6027,21 @@ impl Replica {
     }
 
     /// Sends a chunk of a snapshot the store read for a peer.
+    #[allow(clippy::too_many_arguments)]
     fn chunk_read(
         &mut self,
         to: u16,
         lsn: u64,
         offset: u64,
+        non_member: bool,
         total: u64,
         bytes: Bytes,
         out: &mut Vec<Output>,
     ) {
         self.serving -= 1;
-        if total > 0
+        self.release_non_member_read(to, non_member);
+        if !non_member
+            && total > 0
             && let Some(pos) = self.members.position_of_node(to)
             && let Some(sent) = self.snap_sent.get_mut(pos)
             && sent.is_none_or(|(at, _)| lsn >= at)
@@ -5883,6 +6254,8 @@ mod tests {
             cluster_id: CLUSTER,
             partition: 0,
             from,
+            epoch: 0,
+            stint: 0,
             view,
             body,
         }

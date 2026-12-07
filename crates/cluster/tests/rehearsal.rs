@@ -4,7 +4,7 @@
 //! a build knows unasked runs in another.
 
 use bytes::Bytes;
-use zero_rs_cluster::{Body, DecodeError, Message, StorePosition, Versions};
+use zero_rs_cluster::{Body, DecodeError, GroupRecord, Members, Message, StorePosition, Versions};
 
 /// One message of each tag.
 fn every_tag() -> Vec<Body> {
@@ -87,6 +87,9 @@ fn every_tag() -> Vec<Body> {
             head: 6,
             incarnation: 0,
             incarnation_at: 0,
+            normal: true,
+            log_view: 0,
+            head_hash: 0,
         },
         Body::InstallSnap {
             snap_lsn: 40,
@@ -105,6 +108,16 @@ fn every_tag() -> Vec<Body> {
         Body::PreVoteAnswer {
             nonce: 13,
             yes: true,
+        },
+        Body::Epoch {
+            record: GroupRecord {
+                epoch: 2,
+                q: 10,
+                hash: 0x1234,
+                first_view: 3,
+                members: Members::formation(3).unwrap(),
+            }
+            .to_bytes(),
         },
     ]
 }

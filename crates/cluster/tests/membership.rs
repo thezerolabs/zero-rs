@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::Bytes;
 use support::{CLUSTER, MS, Store, VERSION};
 use zero_rs_cluster::{
-    Body, Config, Member, Members, Message, Output, QueryMode, Replica, Role, quorum,
-    recovery_quorum,
+    Body, Boot, Config, DiskOp, GroupRecord, Member, MemberRole, Members, Message, Output,
+    QueryMode, Replica, Role, StorePosition, quorum, recovery_quorum,
 };
-use zr_core::{Lsn, Records, Refusal};
+use zr_core::{Lsn, Records, Refusal, Timestamp};
 use zr_wal::SuperblockState;
 
 /// In-memory cluster harness keyed by arbitrary `u16` node numbers so tests
@@ -619,4 +619,668 @@ fn four_member_lease_needs_two_backups_and_refuses_one() {
             .iter()
             .any(|&(id, r)| id == 2 && r.is_ok())
     );
+}
+
+fn member_with_stint(node: u16, stint: u64) -> Member {
+    Member {
+        node,
+        stint,
+        addresses: Vec::new(),
+    }
+}
+
+fn record_epoch(
+    epoch: u32,
+    q: u64,
+    hash: u64,
+    first_view: u64,
+    pairs: &[(u16, u64)],
+) -> GroupRecord {
+    let members = Members::from_vec(
+        pairs
+            .iter()
+            .map(|&(node, stint)| member_with_stint(node, stint))
+            .collect(),
+    )
+    .expect("valid member list");
+    GroupRecord {
+        epoch,
+        q,
+        hash,
+        first_view,
+        members,
+    }
+}
+
+fn sent_messages(out: &[Output]) -> Vec<(u16, &Message)> {
+    out.iter()
+        .filter_map(|o| match o {
+            Output::Send { to, message } => Some((*to, message)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Test 12: stale pre-vote gets a membership notice (rate-limited) instead of a
+/// pre-vote answer; a learner never asks or answers pre-votes; wrong-stint
+/// votes, acknowledgements, and recovery answers are refused and counted.
+#[test]
+fn stale_pre_vote_receives_notice_learner_never_pre_votes_and_wrong_stint_votes_are_dropped() {
+    let rec2 = record_epoch(2, 10, 0xaaaa, 3, &[(10, 1), (20, 5), (30, 9)]);
+    let mut cfg = Config::new(CLUSTER, 0, 20, 3, 101);
+    quick(&mut cfg);
+    let hb = cfg.heartbeat;
+    let election = cfg.election_timeout;
+    let boot = Boot {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 3,
+            voted_view: 3,
+            ..SuperblockState::default()
+        }),
+        batches: Vec::new(),
+        repairs: true,
+    };
+    let mut out = Vec::new();
+    let mut r = Replica::with_record_and_role(
+        cfg.clone(),
+        rec2.clone(),
+        5,
+        MemberRole::Member,
+        boot,
+        0,
+        &mut out,
+    )
+    .expect("member starts");
+
+    // Stale PreVote from epoch 1 gets a Body::Epoch notice (never PreVoteAnswer).
+    out.clear();
+    let stale_pv = Message::in_epoch(CLUSTER, 0, 10, 1, 1, 3, Body::PreVote { nonce: 77 });
+    r.receive(10 * MS, stale_pv.clone(), &mut out);
+    let sent = sent_messages(&out);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 10);
+    assert_eq!(sent[0].1.epoch, 2);
+    assert_eq!(sent[0].1.stint, 5);
+    assert_eq!(
+        sent[0].1.body,
+        Body::Epoch {
+            record: rec2.to_bytes()
+        }
+    );
+
+    // Rate-limited within one heartbeat, sent again once heartbeat elapses.
+    out.clear();
+    r.receive(10 * MS + hb - 1, stale_pv.clone(), &mut out);
+    assert!(
+        sent_messages(&out).is_empty(),
+        "notice must be rate-limited"
+    );
+    r.receive(10 * MS + hb, stale_pv, &mut out);
+    assert!(
+        matches!(
+            sent_messages(&out).as_slice(),
+            [(
+                10,
+                Message {
+                    body: Body::Epoch { .. },
+                    ..
+                }
+            )]
+        ),
+        "notice sent again after heartbeat"
+    );
+
+    // Trigger a PreVote round on node 20, then send wrong-stint answers and votes.
+    out.clear();
+    let t_ask = 10 * MS + 3 * election;
+    r.tick(t_ask, &mut out);
+    let nonce = sent_messages(&out)
+        .iter()
+        .find_map(|(_, m)| match m.body {
+            Body::PreVote { nonce } => Some(nonce),
+            _ => None,
+        })
+        .expect("member asks pre-vote");
+    let view_before = r.view();
+    let mismatch_before = r.counters().stint_mismatches;
+    let bad_frames = [
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            10,
+            2,
+            0,
+            view_before,
+            Body::PreVoteAnswer { nonce, yes: true },
+        ),
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            2,
+            8,
+            view_before,
+            Body::PreVoteAnswer { nonce, yes: true },
+        ),
+        Message::in_epoch(CLUSTER, 0, 10, 2, 0, view_before + 1, Body::StartViewChange),
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            2,
+            8,
+            view_before + 1,
+            Body::DoViewChange {
+                log_view: view_before,
+                commit: 0,
+                head: 0,
+                head_hash: 0,
+                whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            10,
+            2,
+            0,
+            view_before,
+            Body::PrepareOk {
+                head: 1,
+                hash: 1,
+                round: 1,
+                lease: 0,
+                memory: 1,
+                memory_hash: 1,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        ),
+    ];
+    for frame in bad_frames {
+        out.clear();
+        r.receive(t_ask + MS, frame, &mut out);
+        assert!(sent_messages(&out).is_empty());
+    }
+    assert_eq!(
+        r.view(),
+        view_before,
+        "wrong-stint votes must not raise view"
+    );
+    assert_eq!(r.counters().stint_mismatches, mismatch_before + 5);
+
+    // Recovering replica ignores wrong-stint RecoveryResponse and normal=false.
+    let mut rec_out = Vec::new();
+    let mut rec = Replica::with_record_and_role(
+        cfg,
+        rec2.clone(),
+        5,
+        MemberRole::Member,
+        Boot {
+            superblock: None,
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut rec_out,
+    )
+    .expect("recovering starts");
+    let rnonce = sent_messages(&rec_out)
+        .iter()
+        .find_map(|(_, m)| match m.body {
+            Body::Recovery { nonce } => Some(nonce),
+            _ => None,
+        })
+        .expect("recovery sent");
+    rec_out.clear();
+    rec.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            10,
+            2,
+            99,
+            3,
+            Body::RecoveryResponse {
+                nonce: rnonce,
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0,
+            },
+        ),
+        &mut rec_out,
+    );
+    assert_eq!(rec.counters().stint_mismatches, 1);
+    rec.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            10,
+            2,
+            1,
+            3,
+            Body::RecoveryResponse {
+                nonce: rnonce,
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: false,
+                log_view: 3,
+                head_hash: 0,
+            },
+        ),
+        &mut rec_out,
+    );
+    rec.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            2,
+            9,
+            3,
+            Body::RecoveryResponse {
+                nonce: rnonce,
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0,
+            },
+        ),
+        &mut rec_out,
+    );
+    assert_eq!(rec.role(), Role::Recovering);
+
+    // Learner (node 40, stint 0) never asks or answers PreVote, SVC, DVC, or PrepareOk.
+    let mut lcfg = Config::new(CLUSTER, 0, 40, 3, 202);
+    quick(&mut lcfg);
+    let mut lout = Vec::new();
+    let mut learner = Replica::with_record_and_role(
+        lcfg,
+        rec2,
+        0,
+        MemberRole::Learner,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 3,
+                voted_view: 3,
+                ..SuperblockState::default()
+            }),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut lout,
+    )
+    .expect("learner starts");
+    lout.clear();
+    learner.receive(
+        3 * election,
+        Message::in_epoch(CLUSTER, 0, 10, 2, 1, 3, Body::PreVote { nonce: 55 }),
+        &mut lout,
+    );
+    assert!(
+        !sent_messages(&lout)
+            .iter()
+            .any(|(_, m)| matches!(m.body, Body::PreVoteAnswer { .. })),
+        "learner must never answer PreVote"
+    );
+    lout.clear();
+    for step in 1..=20u64 {
+        learner.tick(step * election, &mut lout);
+    }
+    assert!(
+        !sent_messages(&lout).iter().any(|(_, m)| matches!(
+            m.body,
+            Body::PreVote { .. }
+                | Body::PreVoteAnswer { .. }
+                | Body::StartViewChange
+                | Body::DoViewChange { .. }
+                | Body::PrepareOk { .. }
+        )),
+        "learner must never send voting or pre-vote frames"
+    );
+}
+
+/// Test 16 (wire half): every message kind from a lower or higher epoch respects
+/// the epoch fence, rate limits, wrong-stint checks, and non-member read caps
+/// without mutating view-change timers or slots.
+#[test]
+fn epoch_fence_handles_every_lower_and_higher_epoch_frame_and_non_member_snap() {
+    let rec2 = record_epoch(2, 10, 0xbbbb, 3, &[(10, 1), (20, 5), (30, 9)]);
+    let rec3 = record_epoch(3, 15, 0xcccc, 4, &[(10, 1), (20, 5), (30, 9)]);
+    let mut cfg = Config::new(CLUSTER, 0, 20, 3, 303);
+    quick(&mut cfg);
+    let hb = cfg.heartbeat;
+    let election = cfg.election_timeout;
+    let mut out = Vec::new();
+    let mut r = Replica::with_record_and_role(
+        cfg,
+        rec2.clone(),
+        5,
+        MemberRole::Member,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 3,
+                voted_view: 3,
+                ..SuperblockState::default()
+            }),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+
+    let all_non_ro = || -> Vec<Body> {
+        vec![
+            Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: Bytes::new(),
+            },
+            Body::PrepareOk {
+                head: 0,
+                hash: 0,
+                round: 1,
+                lease: 0,
+                memory: 0,
+                memory_hash: 0,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+            Body::Commit {
+                commit: 0,
+                commit_mem: 0,
+                head: 0,
+                round: 1,
+            },
+            Body::StartViewChange,
+            Body::DoViewChange {
+                log_view: 3,
+                commit: 0,
+                head: 0,
+                head_hash: 0,
+                whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+            Body::StartView {
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+            Body::Headers {
+                normal: true,
+                log_view: 3,
+                head: 0,
+                head_hash: 0,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: Vec::new(),
+            },
+            Body::Repair {
+                first: 1,
+                hash: 1,
+                base: 0,
+                frame: None,
+            },
+            Body::Recovery { nonce: 1 },
+            Body::RecoveryResponse {
+                nonce: 1,
+                commit: 0,
+                head: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0,
+            },
+            Body::InstallSnap {
+                snap_lsn: 1,
+                total_len: 0,
+                base: 0,
+                base_hash: 0,
+                offset: 0,
+                crc: 0,
+                chunk: Bytes::new(),
+            },
+            Body::PreVote { nonce: 2 },
+            Body::PreVoteAnswer {
+                nonce: 2,
+                yes: true,
+            },
+            Body::Epoch {
+                record: rec2.to_bytes(),
+            },
+        ]
+    };
+
+    // Lower epoch (1) non-read-only frames: all dropped, each after hb gets only a notice.
+    let mut now = hb;
+    for body in all_non_ro() {
+        out.clear();
+        r.receive(
+            now,
+            Message::in_epoch(CLUSTER, 0, 10, 1, 1, 99, body),
+            &mut out,
+        );
+        let sent = sent_messages(&out);
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(sent[0].1.body, Body::Epoch { .. }));
+        assert_eq!(r.view(), 3);
+        assert_eq!(r.role(), Role::ViewChange);
+        now += hb;
+    }
+
+    // Lower epoch read-only requests from matching stint get notice + read-only reply.
+    for body in [
+        Body::HeadersRequest { after: 0 },
+        Body::RepairRequest { first: 1, hash: 9 },
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    ] {
+        out.clear();
+        r.receive(
+            now,
+            Message::in_epoch(CLUSTER, 0, 10, 1, 1, 3, body),
+            &mut out,
+        );
+        let sent = sent_messages(&out);
+        assert_eq!(sent.len(), 2, "expected notice + read-only reply");
+        assert!(matches!(sent[0].1.body, Body::Epoch { .. }));
+        assert_eq!(sent[1].1.epoch, 2);
+        now += hb;
+    }
+
+    // Lower epoch read-only request from member node with WRONG stint gets ONLY notice.
+    let sm_before = r.counters().stint_mismatches;
+    out.clear();
+    r.receive(
+        now,
+        Message::in_epoch(CLUSTER, 0, 10, 1, 999, 3, Body::HeadersRequest { after: 0 }),
+        &mut out,
+    );
+    let sent = sent_messages(&out);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(sent[0].1.body, Body::Epoch { .. }));
+    assert_eq!(r.counters().stint_mismatches, sm_before + 1);
+    now += hb;
+
+    // Higher epoch (3) non-Epoch non-read-only frames: dropped + rate-limited probe.
+    for body in all_non_ro() {
+        if matches!(body, Body::Epoch { .. }) {
+            continue;
+        }
+        out.clear();
+        r.receive(
+            now,
+            Message::in_epoch(CLUSTER, 0, 30, 3, 9, 4, body),
+            &mut out,
+        );
+        let sent = sent_messages(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.epoch, 2);
+        assert!(matches!(sent[0].1.body, Body::HeadersRequest { after: 0 }));
+        assert_eq!(r.view(), 3);
+        now += hb;
+    }
+
+    // Higher epoch Body::Epoch with mismatched header epoch increments bad_notices.
+    let bad_before = r.counters().bad_notices;
+    out.clear();
+    r.receive(
+        now,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            4,
+            9,
+            4,
+            Body::Epoch {
+                record: rec3.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(r.counters().bad_notices, bad_before + 1);
+
+    // Non-member and cross-epoch SnapRequest in ViewChange: capped at 1 in-flight
+    // DiskOp::SnapRead (even with snapshot_window = 4) and never resets the deadline.
+    let mut scfg = Config::new(CLUSTER, 0, 20, 3, 404);
+    quick(&mut scfg);
+    scfg.snapshot_window = 4;
+    let mut sout = Vec::new();
+    let mut sr = Replica::with_record_and_role(
+        scfg,
+        rec2,
+        5,
+        MemberRole::Member,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 3,
+                voted_view: 3,
+                base: Lsn(5),
+                base_chain_hash: 0x55,
+                commit_lsn: Lsn(5),
+                commit_chain_hash: 0x55,
+                ..SuperblockState::default()
+            }),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut sout,
+    )
+    .expect("starts");
+    sr.note_time(Lsn(5), Timestamp(1), &[]);
+    sr.snapshot_saved(Lsn(5));
+
+    sout.clear();
+    sr.receive(
+        election,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            77,
+            2,
+            0,
+            3,
+            Body::SnapRequest {
+                snap_lsn: 5,
+                offset: 0,
+            },
+        ),
+        &mut sout,
+    );
+    let snap_reads = sout
+        .iter()
+        .filter(|o| matches!(o, Output::Disk(DiskOp::SnapRead { .. })))
+        .count();
+    assert_eq!(
+        snap_reads, 1,
+        "non-member gets exactly 1 in-flight snap read"
+    );
+
+    // Second concurrent SnapRequest from same non-member before disk_done queues 0 reads.
+    sout.clear();
+    sr.receive(
+        election + MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            77,
+            2,
+            0,
+            3,
+            Body::SnapRequest {
+                snap_lsn: 5,
+                offset: 4096,
+            },
+        ),
+        &mut sout,
+    );
+    assert_eq!(
+        sout.iter()
+            .filter(|o| matches!(o, Output::Disk(DiskOp::SnapRead { .. })))
+            .count(),
+        0
+    );
+
+    // Lower-epoch SnapRequest even from primary_of(3) (node 10) must NOT delay deadline.
+    sout.clear();
+    sr.receive(
+        2 * election - MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            10,
+            1,
+            1,
+            3,
+            Body::SnapRequest {
+                snap_lsn: 5,
+                offset: 0,
+            },
+        ),
+        &mut sout,
+    );
+    sout.clear();
+    sr.tick(2 * election, &mut sout);
+    assert!(
+        sent_messages(&sout)
+            .iter()
+            .any(|(_, m)| matches!(m.body, Body::PreVote { .. })),
+        "non-member or cross-epoch SnapRequest must not delay view-change deadline"
+    );
+    assert_eq!(sr.counters().unnoted_base, 0);
 }

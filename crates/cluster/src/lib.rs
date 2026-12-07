@@ -77,9 +77,11 @@ pub use blob::{
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use members::{
-    AddressUse, MAX_ADDRESS_LEN, MAX_AREA_ADDRESSES, MAX_BODY_ADDRESSES, Member, MemberAddress,
-    Members, NO_NODE, quorum, recovery_quorum, valid_address,
+    AddressUse, BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION_RESERVED, GROUP_RECORD_WIRE_MAX,
+    GroupRecord, MAX_ADDRESS_LEN, MAX_AREA_ADDRESSES, MAX_BODY_ADDRESSES, Member, MemberAddress,
+    MemberRole, Members, NO_NODE, check_replica_batch, decode_replica_batch_header,
+    encode_marked_batch, header_hash, quorum, recovery_quorum, valid_address,
 };
-pub use message::{Body, DecodeError, EncodeError, Message, StorePosition, Versions};
+pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
 pub use replica::{BatchState, Counters, LAST_VIEW, Output, Replica, Role};
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};

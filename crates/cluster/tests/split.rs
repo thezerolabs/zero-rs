@@ -304,13 +304,25 @@ fn a_primary_takes_no_headers_for_its_run_that_do_not_lead_to_the_chain_hash_it_
             r.receive(now, message, out)
         });
     };
-    answer(&mut g, vec![h1, h2]);
+    answer(
+        &mut g,
+        vec![
+            zero_rs_cluster::MarkedHeader::plain(h1),
+            zero_rs_cluster::MarkedHeader::plain(h2),
+        ],
+    );
     assert_eq!(known(&g, b)[1], (4, 9, true, false), "nothing was taken");
     assert_eq!(g.replica(b).counters().splits, 0);
     assert_eq!(g.replica(b).counters().anomalies, 0);
 
     // The same answer with the peer's own headers is taken at once.
-    answer(&mut g, vec![h1, own]);
+    answer(
+        &mut g,
+        vec![
+            zero_rs_cluster::MarkedHeader::plain(h1),
+            zero_rs_cluster::MarkedHeader::plain(own),
+        ],
+    );
     assert_eq!(known(&g, b)[1], (4, 6, true, false), "the run was split");
     assert_eq!(known(&g, b)[2], (7, 9, true, false));
     assert_eq!(g.replica(b).counters().splits, 1);

@@ -10,9 +10,13 @@
 
 use std::net::IpAddr;
 
-use zr_base::Rng;
+use bytes::Bytes;
+use zr_base::{Rng, batch_chain_hash, crc32c};
+use zr_core::Lsn;
+use zr_wal::batch::{BATCH_HEADER, BatchError, BatchHeader, check_batch, decode_batch_header};
 
 use crate::config::MAX_REPLICAS;
+use crate::replica::LAST_VIEW;
 
 /// Reserved node number meaning "no node".
 pub const NO_NODE: u16 = u16::MAX;
@@ -25,6 +29,467 @@ pub const MAX_BODY_ADDRESSES: usize = 3;
 
 /// Maximum addresses carried for one member in a superblock group area.
 pub const MAX_AREA_ADDRESSES: usize = 4;
+
+/// Maximum wire size in bytes of an encoded [`GroupRecord`] (epoch notice
+/// payload): 29 fixed bytes plus up to 15 members of up to 401 bytes each.
+pub const GROUP_RECORD_WIRE_MAX: usize =
+    29 + (MAX_REPLICAS as usize) * (2 + 8 + 1 + 3 * (2 + MAX_ADDRESS_LEN));
+
+/// Batch header flag bit 0: marks a standalone membership-change entry batch.
+pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
+
+/// Batch header flag bit 1: reserved for incarnation entries and refused here.
+pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = 1 << 1;
+
+/// Magic bytes of a standalone format-2 batch frame header.
+const BATCH_V2_MAGIC: [u8; 4] = *b"ZRB2";
+
+/// Role a node holds for a single partition in its durable superblock group
+/// area.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MemberRole {
+    /// Full voting member listed by `(node, stint)` in the epoch record.
+    #[default]
+    Member = 0,
+    /// Non-voting replica catching up before entering a group.
+    Learner = 1,
+    /// Removed replica kept only to answer lower-epoch peers with its notice.
+    Retired = 2,
+}
+
+impl MemberRole {
+    /// Parses the on-disk role byte (`0` member, `1` learner, `2` retired).
+    pub const fn from_byte(byte: u8) -> Option<MemberRole> {
+        match byte {
+            0 => Some(MemberRole::Member),
+            1 => Some(MemberRole::Learner),
+            2 => Some(MemberRole::Retired),
+            _ => None,
+        }
+    }
+
+    /// Returns the on-disk role byte.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Durable record of a single membership epoch, carried in the superblock
+/// group area and in [`crate::Body::Epoch`] notices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRecord {
+    /// Count of membership changes that produced this list (`0` at formation).
+    pub epoch: u32,
+    /// Log position of the marked entry batch that created this epoch (`0` for
+    /// epoch `0`).
+    pub q: u64,
+    /// Chain hash of the log at `q` (`0` for epoch `0`).
+    pub hash: u64,
+    /// Lowest view number allowed in this epoch.
+    pub first_view: u64,
+    /// Ordered list of voting members in force for this epoch.
+    pub members: Members,
+}
+
+impl GroupRecord {
+    /// Builds the epoch-0 formation record for `members`.
+    pub fn formation(members: Members) -> Self {
+        Self {
+            epoch: 0,
+            q: 0,
+            hash: 0,
+            first_view: 0,
+            members,
+        }
+    }
+
+    /// Validates this record's invariants under `max_addrs` addresses per
+    /// member (`MAX_BODY_ADDRESSES` for notices, `MAX_AREA_ADDRESSES` for
+    /// superblock group areas).
+    pub fn check(&self, max_addrs: usize) -> Result<(), &'static str> {
+        if self.epoch == 0 && (self.q != 0 || self.hash != 0 || self.first_view != 0) {
+            return Err("epoch 0 record has a non-zero entry position, hash, or first view");
+        }
+        if self.epoch > 0 && self.q == 0 {
+            return Err("non-zero epoch record has entry position 0");
+        }
+        if self.first_view > LAST_VIEW {
+            return Err("epoch record first view exceeds the last view");
+        }
+        for m in self.members.iter() {
+            m.check(max_addrs, false)?;
+        }
+        Ok(())
+    }
+
+    /// Appends the canonical little-endian encoding of this record to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.q.to_le_bytes());
+        out.extend_from_slice(&self.hash.to_le_bytes());
+        out.extend_from_slice(&self.first_view.to_le_bytes());
+        encode_members(&self.members, out);
+    }
+
+    /// Encodes this record into a shared [`Bytes`] buffer.
+    pub fn to_bytes(&self) -> Bytes {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        Bytes::from(out)
+    }
+
+    /// Validates a canonical wire-encoded [`GroupRecord`] (notice payload)
+    /// without allocating on the heap.
+    pub fn check_wire(bytes: &[u8]) -> Result<(), &'static str> {
+        if bytes.len() > GROUP_RECORD_WIRE_MAX {
+            return Err("epoch record is longer than the wire maximum");
+        }
+        let mut at = 0usize;
+        let epoch = read_u32(bytes, &mut at)?;
+        let q = read_u64(bytes, &mut at)?;
+        let hash = read_u64(bytes, &mut at)?;
+        let first_view = read_u64(bytes, &mut at)?;
+        if epoch == 0 && (q != 0 || hash != 0 || first_view != 0) {
+            return Err("epoch 0 record has a non-zero entry position, hash, or first view");
+        }
+        if epoch > 0 && q == 0 {
+            return Err("non-zero epoch record has entry position 0");
+        }
+        if first_view > LAST_VIEW {
+            return Err("epoch record first view exceeds the last view");
+        }
+        check_members_wire(bytes, &mut at, MAX_BODY_ADDRESSES, false)?;
+        if at != bytes.len() {
+            return Err("bytes after the epoch record");
+        }
+        Ok(())
+    }
+
+    /// Decodes a canonical wire-encoded [`GroupRecord`] (at most
+    /// [`MAX_BODY_ADDRESSES`] addresses per member).
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > GROUP_RECORD_WIRE_MAX {
+            return Err("epoch record is longer than the wire maximum");
+        }
+        let mut at = 0usize;
+        let rec = decode_record_from(bytes, &mut at, MAX_BODY_ADDRESSES)?;
+        if at != bytes.len() {
+            return Err("bytes after the epoch record");
+        }
+        Ok(rec)
+    }
+}
+
+pub(crate) fn encode_members(members: &Members, out: &mut Vec<u8>) {
+    out.push(members.len() as u8);
+    for m in members.iter() {
+        out.extend_from_slice(&m.node.to_le_bytes());
+        out.extend_from_slice(&m.stint.to_le_bytes());
+        out.push(m.addresses.len() as u8);
+        for a in &m.addresses {
+            out.push(a.use_kind.byte());
+            out.push(a.address.len() as u8);
+            out.extend_from_slice(a.address.as_bytes());
+        }
+    }
+}
+
+pub(crate) fn decode_record_from(
+    bytes: &[u8],
+    at: &mut usize,
+    max_addrs: usize,
+) -> Result<GroupRecord, &'static str> {
+    let epoch = read_u32(bytes, at)?;
+    let q = read_u64(bytes, at)?;
+    let hash = read_u64(bytes, at)?;
+    let first_view = read_u64(bytes, at)?;
+    if epoch == 0 && (q != 0 || hash != 0 || first_view != 0) {
+        return Err("epoch 0 record has a non-zero entry position, hash, or first view");
+    }
+    if epoch > 0 && q == 0 {
+        return Err("non-zero epoch record has entry position 0");
+    }
+    if first_view > LAST_VIEW {
+        return Err("epoch record first view exceeds the last view");
+    }
+    let members = decode_members_from(bytes, at, max_addrs, false)?;
+    Ok(GroupRecord {
+        epoch,
+        q,
+        hash,
+        first_view,
+        members,
+    })
+}
+
+pub(crate) fn check_members_wire(
+    bytes: &[u8],
+    at: &mut usize,
+    max_addrs: usize,
+    require_peer: bool,
+) -> Result<(), &'static str> {
+    let count = usize::from(read_u8(bytes, at)?);
+    if count == 0 {
+        return Err("the member list is empty");
+    }
+    if count > usize::from(MAX_REPLICAS) {
+        return Err("too many replicas");
+    }
+    let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
+    for i in 0..count {
+        let node = read_u16(bytes, at)?;
+        if node == NO_NODE {
+            return Err("a member uses the reserved node number 65535");
+        }
+        if nodes[..i].contains(&node) {
+            return Err("the member list names a node twice");
+        }
+        nodes[i] = node;
+        let _stint = read_u64(bytes, at)?;
+        let addr_count = usize::from(read_u8(bytes, at)?);
+        if addr_count > max_addrs {
+            return Err("a member lists too many addresses");
+        }
+        let mut seen = 0u8;
+        for _ in 0..addr_count {
+            let use_byte = read_u8(bytes, at)?;
+            let Some(use_kind) = AddressUse::from_byte(use_byte) else {
+                return Err("unknown member address use");
+            };
+            let bit = use_kind.bit();
+            if seen & bit != 0 {
+                return Err("a member lists the same address use twice");
+            }
+            seen |= bit;
+            let len = usize::from(read_u8(bytes, at)?);
+            if len == 0 || len > MAX_ADDRESS_LEN {
+                return Err("a member address length is out of bounds");
+            }
+            let slice = read_slice(bytes, at, len)?;
+            let Ok(text) = std::str::from_utf8(slice) else {
+                return Err("a member address is not valid UTF-8");
+            };
+            if !valid_address(text) {
+                return Err("a member address is malformed or longer than 128 bytes");
+            }
+        }
+        if require_peer && seen & AddressUse::Peer.bit() == 0 {
+            return Err("a member is missing its peer link address");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_members_from(
+    bytes: &[u8],
+    at: &mut usize,
+    max_addrs: usize,
+    require_peer: bool,
+) -> Result<Members, &'static str> {
+    let start = *at;
+    check_members_wire(bytes, at, max_addrs, require_peer)?;
+    let end = *at;
+    let mut cur = start;
+    let count = usize::from(read_u8(bytes, &mut cur)?);
+    let mut list = Vec::with_capacity(count);
+    for _ in 0..count {
+        let node = read_u16(bytes, &mut cur)?;
+        let stint = read_u64(bytes, &mut cur)?;
+        let addr_count = usize::from(read_u8(bytes, &mut cur)?);
+        let mut addresses = Vec::with_capacity(addr_count);
+        for _ in 0..addr_count {
+            let use_byte = read_u8(bytes, &mut cur)?;
+            let Some(use_kind) = AddressUse::from_byte(use_byte) else {
+                return Err("unknown member address use");
+            };
+            let len = usize::from(read_u8(bytes, &mut cur)?);
+            let slice = read_slice(bytes, &mut cur, len)?;
+            let Ok(text) = std::str::from_utf8(slice) else {
+                return Err("a member address is not valid UTF-8");
+            };
+            addresses.push(MemberAddress {
+                use_kind,
+                address: text.to_owned(),
+            });
+        }
+        list.push(Member {
+            node,
+            stint,
+            addresses,
+        });
+    }
+    debug_assert_eq!(cur, end);
+    Members::from_vec_with(list, max_addrs, require_peer)
+}
+
+pub(crate) fn read_slice<'a>(
+    bytes: &'a [u8],
+    at: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], &'static str> {
+    let Some(next) = at.checked_add(len) else {
+        return Err("record cut short");
+    };
+    let Some(slice) = bytes.get(*at..next) else {
+        return Err("record cut short");
+    };
+    *at = next;
+    Ok(slice)
+}
+
+pub(crate) fn read_u8(bytes: &[u8], at: &mut usize) -> Result<u8, &'static str> {
+    Ok(read_slice(bytes, at, 1)?[0])
+}
+
+pub(crate) fn read_u16(bytes: &[u8], at: &mut usize) -> Result<u16, &'static str> {
+    let s = read_slice(bytes, at, 2)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+pub(crate) fn read_u32(bytes: &[u8], at: &mut usize) -> Result<u32, &'static str> {
+    let s = read_slice(bytes, at, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+pub(crate) fn read_u64(bytes: &[u8], at: &mut usize) -> Result<u64, &'static str> {
+    let s = read_slice(bytes, at, 8)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(s);
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// Computes the chain hash of `header`, setting bit 31 of `count` in the hash
+/// input when `marked` is `true` so stripping the group-entry flag breaks the
+/// hash chain.
+#[inline]
+pub fn header_hash(header: &BatchHeader, marked: bool) -> u64 {
+    if marked {
+        batch_chain_hash(
+            header.parent,
+            header.view,
+            header.first.0,
+            header.count | (1u32 << 31),
+            header.body_crc,
+        )
+    } else {
+        header.hash()
+    }
+}
+
+/// Encodes a standalone format-2 group-entry batch with flag bit 0 set and
+/// exactly one record payload, returning its marked chain hash.
+pub fn encode_marked_batch(
+    out: &mut Vec<u8>,
+    first: u64,
+    view: u64,
+    parent: u64,
+    record: &[u8],
+) -> u64 {
+    let body_len = (4 + record.len()) as u32;
+    let start = out.len();
+    out.resize(start + BATCH_HEADER, 0);
+    out.extend_from_slice(&(record.len() as u32).to_le_bytes());
+    out.extend_from_slice(record);
+    let body_crc = crc32c(&out[start + BATCH_HEADER..]);
+    let h = &mut out[start..start + BATCH_HEADER];
+    h[0..4].copy_from_slice(&BATCH_V2_MAGIC);
+    h[4..8].copy_from_slice(&1u32.to_le_bytes());
+    h[8..16].copy_from_slice(&first.to_le_bytes());
+    h[16..24].copy_from_slice(&view.to_le_bytes());
+    h[24..32].copy_from_slice(&parent.to_le_bytes());
+    h[32..36].copy_from_slice(&body_len.to_le_bytes());
+    h[36..40].copy_from_slice(&body_crc.to_le_bytes());
+    h[40..44].copy_from_slice(&BATCH_FLAG_GROUP.to_le_bytes());
+    let check = crc32c(&h[..44]);
+    h[44..48].copy_from_slice(&check.to_le_bytes());
+    batch_chain_hash(parent, view, first, 1u32 | (1u32 << 31), body_crc)
+}
+
+/// Decodes the header of a standalone replica batch frame, returning
+/// `(header, marked)` where `marked` indicates flag bit 0 (group entry).
+/// Reserved bit 1 and bits 2..15 remain refused.
+pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    if bytes.len() < BATCH_HEADER {
+        return Err(BatchError("shorter than a batch header"));
+    }
+    let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    let low = flags & 0xffff;
+    if low == 0 {
+        return decode_batch_header(bytes).map(|h| (h, false));
+    }
+    if low != BATCH_FLAG_GROUP {
+        return Err(BatchError(
+            "batch header has flags this version does not know",
+        ));
+    }
+    if bytes[0..4] != BATCH_V2_MAGIC {
+        return Err(BatchError("not a batch header"));
+    }
+    let stored = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
+    if crc32c(&bytes[..44]) != stored {
+        return Err(BatchError("batch header fails its checksum"));
+    }
+    if (flags >> 16) != 0 {
+        return Err(BatchError("a batch on its own names padding"));
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let first = u64::from_le_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    let view = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    let parent = u64::from_le_bytes([
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]);
+    let body_len = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+    let body_crc = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+    if first == 0 {
+        return Err(BatchError("batch at position 0"));
+    }
+    if count != 1 {
+        return Err(BatchError("a marked entry batch must hold one record"));
+    }
+    if first.checked_add(u64::from(count)).is_none() {
+        return Err(BatchError("batch runs past the last position"));
+    }
+    Ok((
+        BatchHeader {
+            first: Lsn(first),
+            count,
+            view,
+            parent,
+            body_len,
+            body_crc,
+        },
+        true,
+    ))
+}
+
+/// Verifies a standalone replica batch frame (header, length, body CRC, and
+/// record framing), returning `(header, marked)`.
+pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    let (h, marked) = decode_replica_batch_header(bytes)?;
+    if !marked {
+        return check_batch(bytes).map(|hdr| (hdr, false));
+    }
+    if bytes.len() != h.len() {
+        return Err(BatchError("batch is not as long as its header says"));
+    }
+    let body = &bytes[BATCH_HEADER..];
+    if crc32c(body) != h.body_crc {
+        return Err(BatchError("batch body fails its checksum"));
+    }
+    if body.len() < 4 {
+        return Err(BatchError("batch body does not hold its records"));
+    }
+    let rec_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    if 4usize.checked_add(rec_len) != Some(body.len()) {
+        return Err(BatchError("batch body does not hold its records"));
+    }
+    Ok((h, true))
+}
 
 /// A simple majority of `n` members: `n / 2 + 1`.
 ///

@@ -10,7 +10,7 @@
 //! lengths it depends on are checked against the bytes there.
 
 use bytes::Bytes;
-use zr_cluster::{Body, Message, StorePosition, Versions};
+use zr_cluster::{Body, GroupRecord, MarkedHeader, Members, Message, StorePosition, Versions};
 use zr_core::{Lsn, Records};
 use zr_wal::batch::{check_batch, encode_batch};
 
@@ -75,6 +75,7 @@ fn carried(message: &Message) -> Vec<&Bytes> {
             frame: Some(frame), ..
         } => vec![frame],
         Body::InstallSnap { chunk, .. } => vec![chunk],
+        Body::Epoch { record } => vec![record],
         _ => Vec::new(),
     }
 }
@@ -144,7 +145,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
             after_hash: 77,
             base: 3,
             base_hash: 41,
-            headers: vec![header, header],
+            headers: vec![MarkedHeader::plain(header), MarkedHeader::plain(header)],
         },
         Body::RepairRequest { first: 5, hash: 9 },
         Body::Repair {
@@ -166,6 +167,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
             head: 6,
             incarnation: 0,
             incarnation_at: 0,
+            normal: true,
+            log_view: 0,
+            head_hash: 0,
         },
         Body::InstallSnap {
             snap_lsn: 40,
@@ -200,11 +204,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // A Headers message with a header that names no positions, an unknown
     // kind, a flag of 2, and a chunk past the end of its snapshot.
     let mut zero_count = seeds[7].clone();
-    let first_header = zero_count.len() - 2 * 36;
+    let first_header = zero_count.len() - 2 * 37;
     zero_count[first_header + 8..first_header + 12].fill(0);
     seeds.push(zero_count);
     let mut unknown = seeds[3].clone();
-    unknown[0] = 17;
+    unknown[0] = 18;
     seeds.push(unknown);
     let mut flag = seeds[16].clone();
     *flag
@@ -212,7 +216,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         .expect("a pre-vote answer ends with its flag") = 2;
     seeds.push(flag);
     let mut past = seeds[13].clone();
-    past[23 + 8..23 + 16].copy_from_slice(&90u64.to_le_bytes());
+    past[35 + 8..35 + 16].copy_from_slice(&90u64.to_le_bytes());
     seeds.push(past);
     seeds.push(Script::new().byte(8).raw(&[0; 22]).byte(1).build());
     // Version 1 encodings of each revised message, with absent defaults.
@@ -278,6 +282,19 @@ pub fn seeds() -> Vec<Vec<u8>> {
             head: 6,
             incarnation: 42,
             incarnation_at: 1_700_000_000_123,
+            normal: false,
+            log_view: 7,
+            head_hash: 0x0102_0304_0506_0708,
+        },
+        Body::Epoch {
+            record: GroupRecord {
+                epoch: 2,
+                q: 15,
+                hash: 0xfeed_face,
+                first_view: 4,
+                members: Members::formation(3).expect("formation of 3 is valid"),
+            }
+            .to_bytes(),
         },
     ];
     for body in v2_populated {
@@ -295,7 +312,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         .expect("a version 2 PrepareOk ends with store flags") = 1 << 2;
     seeds.push(bad_store_flags);
     let mut bad_dvc_flags = seeds[4].clone();
-    bad_dvc_flags[56] = 1 << 3;
+    bad_dvc_flags[68] = 1 << 3;
     seeds.push(bad_dvc_flags);
     seeds
 }
@@ -318,7 +335,7 @@ mod tests {
             refused(17),
             zr_cluster::DecodeError::Malformed("a header names no positions")
         );
-        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(17));
+        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(18));
         assert_eq!(
             refused(19),
             zr_cluster::DecodeError::Malformed("a flag is neither 0 nor 1")
@@ -332,11 +349,11 @@ mod tests {
             zr_cluster::DecodeError::Malformed("message cut short")
         );
         assert_eq!(
-            refused(34),
+            refused(35),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
         assert_eq!(
-            refused(35),
+            refused(36),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
     }
