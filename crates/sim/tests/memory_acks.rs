@@ -71,7 +71,36 @@ fn slow_disk_cfg(
     cfg.max_offset = 0;
     cfg.snapshot_every = u64::MAX;
     cfg.store = store;
-    cfg.tune = |c| c.election_timeout = 500 * MS;
+    cfg.tune = |c| {
+        c.election_timeout = 500 * MS;
+        c.scrub_interval = 0;
+    };
+    cfg.memory_acks = MemoryAcks::with_defaults(quorum);
+    cfg.on_loss = on_loss;
+    cfg
+}
+
+fn slow_disk_pair_cfg(
+    seed: u64,
+    store: LogStore,
+    quorum: MemoryQuorum,
+    on_loss: OnLoss,
+) -> ClusterConfig {
+    let mut cfg = ClusterConfig::with_spares(seed, 3, &[]);
+    cfg.net = NetFaults {
+        latency: (100_000, 300_000),
+        ..NetFaults::none()
+    };
+    cfg.disk = drop_unsynced_faults();
+    cfg.disk_latency = (12 * MS, 15 * MS);
+    cfg.max_drift_ppm = 0;
+    cfg.max_offset = 0;
+    cfg.snapshot_every = u64::MAX;
+    cfg.store = store;
+    cfg.tune = |c| {
+        c.election_timeout = 500 * MS;
+        c.scrub_interval = 0;
+    };
     cfg.memory_acks = MemoryAcks::with_defaults(quorum);
     cfg.on_loss = on_loss;
     cfg
@@ -93,7 +122,11 @@ fn wait_all_exposed(world: &mut ClusterWorld, within: Nanos) {
     while world.now() < until {
         let ready = (0..world.node_count()).all(|i| {
             world.replica(i).is_some_and(|r| {
-                r.exposed() && r.q_rec() > 0 && r.commit() == r.head() && r.held() == r.head()
+                r.exposed()
+                    && r.q_rec() > 0
+                    && r.commit() == r.head()
+                    && r.held() == r.head()
+                    && r.settled()
             })
         });
         if ready {
@@ -428,7 +461,10 @@ fn strict_and_memory_mode_switches_and_clean_shutdown_clear_exposure() {
         cfg.max_offset = 0;
         cfg.snapshot_every = u64::MAX;
         cfg.store = store;
-        cfg.tune = |c| c.election_timeout = 500 * MS;
+        cfg.tune = |c| {
+            c.election_timeout = 500 * MS;
+            c.scrub_interval = 0;
+        };
         cfg.memory_acks = MemoryAcks::Off;
 
         let mut world = ClusterWorld::new(cfg);
@@ -825,7 +861,10 @@ fn slow_disk_backlog_bounds_cap_memory_acknowledgements() {
     cfg.max_drift_ppm = 0;
     cfg.max_offset = 0;
     cfg.snapshot_every = u64::MAX;
-    cfg.tune = |c| c.election_timeout = 500 * MS;
+    cfg.tune = |c| {
+        c.election_timeout = 500 * MS;
+        c.scrub_interval = 0;
+    };
     cfg.memory_acks = MemoryAcks::On {
         quorum: MemoryQuorum::All,
         max_unsynced_bytes: 2 * 1024,
@@ -876,6 +915,7 @@ fn exposure_clear_race_and_crash_preserves_acknowledged_batches() {
     );
     cfg.tune = |c| {
         c.election_timeout = 500 * MS;
+        c.scrub_interval = 0;
         c.memory_clean_after = 30 * MS;
     };
 
@@ -1056,7 +1096,10 @@ fn startview_drops_and_snapshot_installs_across_incarnation_entries() {
         cfg.disk_latency = (3 * MS, 6 * MS);
         cfg.snapshot_every = 6;
         cfg.store = store;
-        cfg.tune = |c| c.election_timeout = 300 * MS;
+        cfg.tune = |c| {
+            c.election_timeout = 300 * MS;
+            c.scrub_interval = 200 * MS;
+        };
         cfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
         cfg.on_loss = OnLoss::Automatic;
 
@@ -1131,7 +1174,7 @@ fn two_member_memory_acks_chaos_batches_and_segments() {
     for (idx, store) in stores(2000).into_iter().enumerate() {
         for served in [false, true] {
             let seed = 2000 + idx as u64 * 100 + u64::from(served) * 10;
-            let cfg = slow_disk_cfg(seed, 3, store, MemoryQuorum::All, OnLoss::Automatic);
+            let cfg = slow_disk_pair_cfg(seed, store, MemoryQuorum::All, OnLoss::Automatic);
             let mut world = if served {
                 ClusterWorld::served(cfg)
             } else {
@@ -1186,6 +1229,22 @@ fn two_member_memory_acks_chaos_batches_and_segments() {
                 let _ = world
                     .write_with_promise(p, Promise::Replicated)
                     .expect("pair warm write");
+            }
+            let until = world.now() + 5_000 * MS;
+            while world.now() < until {
+                let ready = [0, 1].into_iter().all(|i| {
+                    world.replica(i).is_some_and(|r| {
+                        r.exposed()
+                            && r.q_rec() == 2
+                            && r.commit() == r.head()
+                            && r.held() == r.head()
+                            && r.settled()
+                    })
+                });
+                if ready {
+                    break;
+                }
+                world.advance(MS);
             }
             world.settle(SETTLE).expect("pair settles warm exposure");
             for i in [0, 1] {
@@ -1289,6 +1348,7 @@ fn three_member_memory_acks_chaos_batches_and_segments() {
     let plan = ClusterPlan {
         steps: soak_steps(1500),
         lose_disk: (0, 1),
+        damage_superblock: (0, 1),
         ..ClusterPlan::default()
     };
     for (q_idx, quorum) in [MemoryQuorum::All, MemoryQuorum::Majority]
@@ -1312,6 +1372,7 @@ fn five_member_memory_acks_chaos_batches_and_segments() {
     let plan = ClusterPlan {
         steps: soak_steps(1200),
         lose_disk: (0, 1),
+        damage_superblock: (0, 1),
         ..ClusterPlan::default()
     };
     for (q_idx, quorum) in [MemoryQuorum::All, MemoryQuorum::Majority]

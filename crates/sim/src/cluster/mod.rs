@@ -1600,11 +1600,7 @@ impl ClusterWorld {
             let ready = self.nodes[i]
                 .replica
                 .as_ref()
-                .is_none_or(Replica::shutdown_ready)
-                && self.nodes[i]
-                    .store
-                    .as_ref()
-                    .is_none_or(|s| !s.has_pending_ops());
+                .is_none_or(Replica::shutdown_ready);
             if ready {
                 break;
             }
@@ -2373,7 +2369,8 @@ impl ClusterWorld {
                     } else {
                         usize::MAX
                     };
-                    let needed_own = b.last.0 > r.held().0 && other_holders < usize::from(q);
+                    let needed_own =
+                        b.last.0 > c && b.last.0 > r.held().0 && other_holders < usize::from(q);
                     if needed_own {
                         primary_needed_ceiling = primary_needed_ceiling.max(b.last.0);
                     }
