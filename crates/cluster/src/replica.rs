@@ -276,10 +276,18 @@ pub struct Counters {
     /// Times a replica fell back to durable-only behaviour because at least one
     /// peer link negotiated protocol version 1.
     pub memory_fallback_peer_version: u64,
-    /// Times the primary refused `submit` or `submit_with_promise` with
-    /// `Overloaded` because the memory-vs-durable backlog reached
-    /// `max_unsynced_bytes` or `max_unsynced_age`.
+    /// Times the primary refused `submit_with_promise` with `Overloaded`
+    /// because the memory-vs-durable backlog reached `max_unsynced_bytes` or
+    /// `max_unsynced_age`.
     pub memory_backlog_refused: u64,
+    /// Distinct times an early memory acknowledgement or primary own-head count
+    /// waited because the superblock exposure (`exposed` with `q_rec <= want`)
+    /// was not held across every durable, in-flight, and queued state.
+    pub memory_fallback_not_exposed: u64,
+    /// Views in which this replica, as view-change collector, held at least
+    /// `f + 1` `DoViewChange` messages but waited because fewer than
+    /// `k = n - q_min + 1` senders kept their memory.
+    pub memory_view_change_waits: u64,
 }
 
 /// Live snapshot of a replica's unsynced replicated-memory state.
@@ -290,8 +298,8 @@ pub struct MemoryStats {
     /// Durable commit point.
     pub commit: Lsn,
     /// Whether replicated-memory acknowledgements are currently active
-    /// ([`MemoryAcks::On`], voting member, at least two voting members, and no
-    /// peer link below protocol version 2).
+    /// ([`MemoryAcks::On`], voting member, at least two voting members, no
+    /// peer link below protocol version 2, and not shutting down).
     pub active: bool,
     /// Number of batches above `held` whose disk writes have not yet completed.
     pub unsynced_batches: usize,
@@ -304,6 +312,17 @@ pub struct MemoryStats {
     /// number of a voting member with the lowest memory head below the target,
     /// if any.
     pub slowest_member: Option<u16>,
+    /// Whether the durable superblock currently holds `exposed == true`.
+    pub exposed: bool,
+    /// Recorded minimum memory quorum `q_rec` in the durable superblock (`0`
+    /// when not exposed).
+    pub q_rec: u8,
+    /// Whether this replica started with `exposed` set or on the distrusting
+    /// path and has not yet caught up durably to clear `lost_memory`.
+    pub lost_memory: bool,
+    /// Whether this replica is currently waiting as view-change collector for
+    /// `k = n - q_min + 1` senders that kept their memory.
+    pub view_waiting_for_kept: bool,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -721,6 +740,11 @@ struct Dvc {
     /// the first position of its last batch: exact unless that batch lost
     /// its header (D315).
     whole: bool,
+    /// View-change flags (`Body::DVC_FLAG_LOST` when the sender lost memory).
+    flags: u8,
+    /// Least recorded memory quorum on the sender's durable superblock, or `0`
+    /// when not exposed.
+    q_rec: u8,
 }
 
 /// Whether the followed log's chain hash at the recorded commit point has
@@ -1151,6 +1175,9 @@ pub struct Replica {
     /// Highest position in the current view for which an early memory
     /// acknowledgement was requested (as primary or as backup).
     wanted_mem: u64,
+    /// Least positive `want` quorum received in the current view for unsynced
+    /// wanted batches, or `0` when none is pending.
+    wanted_q: u8,
     /// No later than the head of the log its view started with, as far as
     /// it knows: the head a primary started its view with, and for a
     /// backup the least head the primary of its view has shown it, which
@@ -1181,6 +1208,42 @@ pub struct Replica {
     /// Deduplication token `(target, held, age_capped)` for
     /// `Counters::memory_fallback_bound`.
     bound_noted: Option<(u64, u64, bool)>,
+    /// Deduplication token `(target, held)` for
+    /// `Counters::memory_fallback_not_exposed`.
+    not_exposed_noted: Option<(u64, u64)>,
+    /// Target `exposed` bit carried by subsequent anchored superblock writes.
+    desired_exposed: bool,
+    /// Target `q_rec` carried by subsequent anchored superblock writes (`0`
+    /// iff `!desired_exposed`).
+    desired_q_rec: u8,
+    /// Highest batch position acknowledged from memory (or counted from memory
+    /// as primary) since `exposed` was last durably clear.
+    max_sent_mem_ack: u64,
+    /// Monotonic time of the last memory acknowledgement sent (or exposure
+    /// becoming durable), used to gate clearing after `memory_clean_after`.
+    last_mem_ack_at: Option<Nanos>,
+    /// Voted view present on the superblock at startup (or highest recovered
+    /// view on a distrusting start); a `StartView` clears `lost_memory` only
+    /// when its view is strictly greater.
+    start_voted_view: u64,
+    /// Whether this replica may have lost un-synced memory-acknowledged state
+    /// at start and therefore does not count toward `k` in view changes until
+    /// `held >= g && matched >= g`.
+    lost_memory: bool,
+    /// Nonce of this start's `Recovery` announcement while `lost_memory` is
+    /// set.
+    lost_nonce: u64,
+    /// Last monotonic time `Recovery { nonce: lost_nonce }` was sent outside
+    /// `Status::Recovering`.
+    lost_recovery_sent: Nanos,
+    /// `(view, goal_head)` learned from rule (a), (b), or (c) that must be
+    /// matched and durably held to clear `lost_memory`.
+    lost_goal: Option<(u64, u64)>,
+    /// Set by [`Replica::begin_shutdown`]: stops memory acknowledgements and
+    /// clears `exposed` once all queued writes finish (if `!lost_memory`).
+    shutting_down: bool,
+    /// Whether `choose` already counted waiting on the k-rule in this view.
+    k_wait_noted: bool,
     // In a view change.
     /// It started, in a group of more than one, from a superblock that
     /// says it voted in the last view, whose primary it is: it may have led
@@ -1439,6 +1502,7 @@ impl Replica {
             primary_commit: 0,
             primary_commit_mem: 0,
             wanted_mem: 0,
+            wanted_q: 0,
             view_head: u64::MAX,
             seen_round: 0,
             sent_ack: 0,
@@ -1453,6 +1517,18 @@ impl Replica {
             queued_at: VecDeque::new(),
             v1_peers: BTreeSet::new(),
             bound_noted: None,
+            not_exposed_noted: None,
+            desired_exposed: false,
+            desired_q_rec: 0,
+            max_sent_mem_ack: 0,
+            last_mem_ack_at: None,
+            start_voted_view: 0,
+            lost_memory: false,
+            lost_nonce: 0,
+            lost_recovery_sent: now,
+            lost_goal: None,
+            shutting_down: false,
+            k_wait_noted: false,
             barred: false,
             deadline: now,
             svc: 0,
@@ -1488,15 +1564,30 @@ impl Replica {
             counters: Counters::default(),
             cfg: config,
         };
-        if let Some(sb) = boot.superblock
-            && (sb.cluster_id != r.cfg.cluster_id || sb.partition != r.cfg.partition)
-        {
-            return Err(BootError(
-                "the superblock is for another cluster or partition",
-            ));
+        if let Some(sb) = boot.superblock {
+            if sb.cluster_id != r.cfg.cluster_id || sb.partition != r.cfg.partition {
+                return Err(BootError(
+                    "the superblock is for another cluster or partition",
+                ));
+            }
+            if sb.exposed != (sb.q_rec != 0) {
+                return Err(BootError(
+                    "the superblock's exposed bit and recorded quorum disagree",
+                ));
+            }
         }
         let trusted = match boot.superblock {
             Some(sb) if !sb.recovering => {
+                if sb.exposed
+                    && r.member_role == MemberRole::Member
+                    && (r.members.len() < 2
+                        || usize::from(sb.q_rec) < r.members.quorum()
+                        || usize::from(sb.q_rec) > r.members.len())
+                {
+                    return Err(BootError(
+                        "the superblock's recorded memory quorum is outside the group bounds",
+                    ));
+                }
                 if sb.view < r.record.first_view || sb.voted_view < r.record.first_view {
                     return Err(BootError(
                         "the superblock's view is before its epoch's first view",
@@ -1552,6 +1643,17 @@ impl Replica {
                 r.commit_mem = c;
                 r.sb = sb;
                 r.sb_durable = sb;
+                r.start_voted_view = sb.voted_view;
+                r.desired_exposed = sb.exposed;
+                r.desired_q_rec = sb.q_rec;
+                if sb.exposed {
+                    r.last_mem_ack_at = Some(now);
+                    if r.member_role == MemberRole::Member {
+                        r.lost_memory = true;
+                        r.lost_nonce = r.rng.next_u64();
+                        r.lost_recovery_sent = now;
+                    }
+                }
                 // It may have followed a later view than its superblock
                 // says, and promised that view's primary, before it stopped.
                 r.promise_at_start(now);
@@ -1599,6 +1701,17 @@ impl Replica {
             }
             None => {
                 r.anchored = false;
+                r.desired_exposed = false;
+                r.desired_q_rec = 0;
+                r.start_voted_view = boot
+                    .superblock
+                    .filter(|sb| !sb.recovering)
+                    .map_or(0, |sb| sb.voted_view);
+                if r.member_role == MemberRole::Member {
+                    r.lost_memory = true;
+                    r.lost_nonce = r.rng.next_u64();
+                    r.lost_recovery_sent = now;
+                }
                 // Keep `r.sb.recovering` false on a damaged-log reboot so
                 // `write_superblock` sees `state != self.sb` and persists
                 // `recovering: true` even when `area` is clean and `base == 0`.
@@ -1707,6 +1820,15 @@ impl Replica {
             }
         }
         r.progress(now, out);
+        if r.lost_memory && r.status != Status::Recovering && r.status != Status::Stopped {
+            r.send_all(
+                Body::Recovery {
+                    nonce: r.lost_nonce,
+                },
+                out,
+            );
+            r.lost_recovery_sent = now;
+        }
         Ok(r)
     }
 
@@ -1834,7 +1956,25 @@ impl Replica {
         }
         self.retry_fetches(now, out);
         self.scrub(now, out);
+        if self.lost_memory
+            && self.lost_goal.is_none()
+            && self.member_role == MemberRole::Member
+            && !matches!(
+                self.status,
+                Status::Recovering | Status::Crossing | Status::Stopped
+            )
+            && now >= self.lost_recovery_sent.saturating_add(timeout)
+        {
+            self.send_all(
+                Body::Recovery {
+                    nonce: self.lost_nonce,
+                },
+                out,
+            );
+            self.lost_recovery_sent = now;
+        }
         self.progress(now, out);
+        self.maybe_clear_exposure(now, out);
         self.trim(now);
     }
 
@@ -2105,14 +2245,26 @@ impl Replica {
                 head,
                 head_hash,
                 whole,
+                flags,
+                q_rec,
                 ..
             } => {
+                let bad_flags = flags & !Body::DVC_FLAGS_MASK != 0;
+                let bad_q = q_rec > 0
+                    && (usize::from(q_rec) < self.members.quorum()
+                        || usize::from(q_rec) > self.members.len());
+                if bad_flags || bad_q {
+                    self.counters.anomalies += 1;
+                    return;
+                }
                 let d = Dvc {
                     log_view,
                     commit,
                     head,
                     head_hash,
                     whole,
+                    flags: flags & Body::DVC_FLAG_LOST,
+                    q_rec,
                 };
                 self.on_dvc(now, from, view, d, out)
             }
@@ -2792,6 +2944,11 @@ impl Replica {
             .then(|| self.members.position_of(self.cfg.replica, self.stint))
             .flatten();
         self.anchored = false;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        self.max_sent_mem_ack = 0;
+        self.last_mem_ack_at = None;
+        self.not_exposed_noted = None;
         self.reset_tables_for_members(now);
         self.view = 0;
         self.log_view = 0;
@@ -3506,6 +3663,13 @@ impl Replica {
                 role: Role::Recovering,
             });
         }
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        self.max_sent_mem_ack = 0;
+        self.last_mem_ack_at = None;
+        self.not_exposed_noted = None;
+        self.lost_memory = false;
+        self.lost_goal = None;
         let base_at = self.log.base();
         let (state, commit_at, commit_hash, base_hash) = match self.log.base_hash() {
             Some(bh) => {
@@ -3525,6 +3689,8 @@ impl Replica {
                         base: Lsn(base_at),
                         base_chain_hash: bh,
                         recovering: false,
+                        exposed: false,
+                        q_rec: 0,
                     },
                     ca,
                     ch,
@@ -3681,6 +3847,8 @@ impl Replica {
             base: Lsn(ad.base_at),
             base_chain_hash: ad.base_hash,
             recovering: false,
+            exposed: false,
+            q_rec: 0,
         };
         let next_mark = if ad.clear_mark || ad.new_role == MemberRole::Retired {
             AreaMark::None
@@ -3690,6 +3858,11 @@ impl Replica {
         let rec = ad.record.clone();
         let raw = ad.record_bytes.clone();
         let role = ad.new_role;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        self.max_sent_mem_ack = 0;
+        self.last_mem_ack_at = None;
+        self.not_exposed_noted = None;
         let sb_seq = self.write_superblock_with_area(state, rec, raw, next_mark, role, out);
         if let Some(ad) = self.adopting.as_mut() {
             ad.phase = AdoptPhase::Writing { sb_seq };
@@ -3719,11 +3892,18 @@ impl Replica {
         self.kept_until = 0;
         self.primary_commit_mem = 0;
         self.wanted_mem = 0;
+        self.wanted_q = 0;
         self.seen_round = 0;
         self.sent_ack = 0;
         self.sent_mem_ack = 0;
         self.echo = false;
         self.bound_noted = None;
+        self.not_exposed_noted = None;
+        self.lost_goal = None;
+        if self.k_wait_noted {
+            self.k_wait_noted = false;
+            self.wait_reason = None;
+        }
         self.v1_peers
             .retain(|&node| self.members.position_of_node(node).is_some());
         self.asking = None;
@@ -3785,6 +3965,13 @@ impl Replica {
         self.hint_only = false;
         self.wait_reason = None;
         self.anchored = ad.new_role == MemberRole::Member;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        self.max_sent_mem_ack = 0;
+        self.last_mem_ack_at = None;
+        self.lost_memory = false;
+        self.lost_goal = None;
+        self.not_exposed_noted = None;
         self.reset_tables_for_members(now);
         // R8: view belongs to the epoch and may be lower than the old epoch's view.
         self.view = self.record.first_view;
@@ -3974,7 +4161,10 @@ impl Replica {
                     _ => self.counters.anomalies += 1,
                 }
             }
-            Pending::Superblock(state) => self.sb_durable = state,
+            Pending::Superblock(state) => {
+                self.sb_durable = state;
+                self.on_superblock_durable(now, state);
+            }
             Pending::SuperblockWithArea {
                 state,
                 role,
@@ -3982,6 +4172,7 @@ impl Replica {
                 record_bytes,
             } => {
                 self.sb_durable = state;
+                self.on_superblock_durable(now, state);
                 self.durable_role = role;
                 self.durable_record = record;
                 self.durable_notice_bytes = record_bytes;
@@ -4355,6 +4546,12 @@ impl Replica {
             0
         } else if let Some(q) = self.active_memory_quorum() {
             self.wanted_mem = self.wanted_mem.max(h.last().0);
+            self.wanted_q = if self.wanted_q == 0 {
+                q
+            } else {
+                self.wanted_q.min(q)
+            };
+            self.ensure_exposed(q, out);
             q
         } else {
             if self.cfg.memory_acks.is_on() && !self.v1_peers.is_empty() {
@@ -4987,12 +5184,72 @@ impl Replica {
 
     /// Returns whether replicated-memory acknowledgements are currently active
     /// on this replica: [`MemoryAcks::On`], voting member role, at least two
-    /// voting members, and no peer link below protocol version 2.
+    /// voting members, no peer link below protocol version 2, and not shutting
+    /// down.
     pub fn memory_acks_active(&self) -> bool {
         self.cfg.memory_acks.is_on()
             && self.member_role == MemberRole::Member
             && self.members.len() >= 2
             && self.v1_peers.is_empty()
+            && !self.shutting_down
+    }
+
+    /// Returns whether this replica's durable superblock currently holds the
+    /// `exposed` bit set.
+    pub fn exposed(&self) -> bool {
+        self.sb_durable.exposed
+    }
+
+    /// Returns the least recorded memory quorum `q_rec` in this replica's
+    /// durable superblock (`0` when not exposed).
+    pub fn q_rec(&self) -> u8 {
+        self.sb_durable.q_rec
+    }
+
+    /// Returns whether this replica started with `exposed` set or on the
+    /// distrusting path and has not yet caught up durably to clear
+    /// `lost_memory`.
+    pub fn lost_memory(&self) -> bool {
+        self.lost_memory
+    }
+
+    /// Returns whether this replica, as collector of the current view change,
+    /// holds at least `f + 1` `DoViewChange` messages but is waiting for
+    /// `k = n - q_min + 1` senders that kept their memory.
+    pub fn view_waiting_for_kept(&self) -> bool {
+        self.k_wait_noted
+    }
+
+    /// Starts a clean shutdown of this replica: immediately stops requesting or
+    /// sending early memory acknowledgements and counting the primary's own
+    /// unsynced head, waits for all queued disk writes to complete, and then
+    /// clears `exposed` and `q_rec` with a superblock pair write (unless
+    /// `lost_memory` is still set, in which case `exposed` is preserved so the
+    /// next restart still treats memory as lost).
+    pub fn begin_shutdown(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
+        self.shutting_down = true;
+        self.wanted_mem = 0;
+        self.wanted_q = 0;
+        self.bound_noted = None;
+        self.not_exposed_noted = None;
+        self.maybe_clear_exposure_for_shutdown(out);
+    }
+
+    /// Returns whether [`Replica::begin_shutdown`] has been called on this
+    /// replica.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// Returns whether clean shutdown has finished its final sync and (when
+    /// anchored with `!lost_memory`) durably cleared the superblock exposure
+    /// bit.
+    pub fn shutdown_ready(&self) -> bool {
+        self.shutting_down
+            && self.writes == 0
+            && !self.has_pending_superblock()
+            && (self.lost_memory || !self.anchored || !self.sb_durable.exposed)
     }
 
     /// Records the negotiated peer protocol `version` on the link to `peer`.
@@ -5016,8 +5273,10 @@ impl Replica {
             if was_empty {
                 self.acks_mem.copy_from_slice(&self.acks);
                 self.wanted_mem = 0;
+                self.wanted_q = 0;
                 self.sent_mem_ack = self.sent_ack;
                 self.bound_noted = None;
+                self.not_exposed_noted = None;
             }
         }
     }
@@ -5063,6 +5322,10 @@ impl Replica {
             unsynced_bytes,
             oldest_unsynced_age,
             slowest_member,
+            exposed: self.sb_durable.exposed,
+            q_rec: self.sb_durable.q_rec,
+            lost_memory: self.lost_memory,
+            view_waiting_for_kept: self.k_wait_noted,
         }
     }
 
@@ -5389,14 +5652,19 @@ impl Replica {
     }
 
     fn send_dvc(&self, to: u16, d: Dvc, out: &mut Vec<Output>) {
+        let (flags, q_rec) = if self.v1_peers.contains(&to) {
+            (0, 0)
+        } else {
+            (d.flags, d.q_rec)
+        };
         let body = Body::DoViewChange {
             log_view: d.log_view,
             commit: d.commit,
             head: d.head,
             head_hash: d.head_hash,
             whole: d.whole,
-            flags: 0,
-            q_rec: 0,
+            flags,
+            q_rec,
             incarnation: 0,
             incarnation_at: 0,
         };
@@ -5656,6 +5924,11 @@ impl Replica {
                 self.area_dirty = true;
             }
         }
+        let (exposed, q_rec) = if self.desired_exposed && self.desired_q_rec > 0 {
+            (true, self.desired_q_rec)
+        } else {
+            (false, 0)
+        };
         let state = SuperblockState {
             cluster_id: self.cfg.cluster_id,
             partition: self.cfg.partition,
@@ -5666,6 +5939,8 @@ impl Replica {
             base: Lsn(self.log.base()),
             base_chain_hash: base_hash,
             recovering: false,
+            exposed,
+            q_rec,
         };
         if self.area_dirty {
             let rec = self.record.clone();
@@ -6076,6 +6351,9 @@ impl Replica {
             self.held = e.last;
             i += 1;
         }
+        if self.held >= self.wanted_mem {
+            self.wanted_q = 0;
+        }
         self.prune_queued_at();
     }
 
@@ -6128,12 +6406,19 @@ impl Replica {
         self.primary_commit = 0;
         self.primary_commit_mem = 0;
         self.wanted_mem = 0;
+        self.wanted_q = 0;
         self.view_head = u64::MAX;
         self.seen_round = 0;
         self.sent_ack = 0;
         self.sent_mem_ack = 0;
         self.echo = false;
         self.bound_noted = None;
+        self.not_exposed_noted = None;
+        self.lost_goal = None;
+        if self.k_wait_noted {
+            self.k_wait_noted = false;
+            self.wait_reason = None;
+        }
         self.asking = None;
         self.sync = None;
         self.probe = None;
@@ -6176,6 +6461,7 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
+                    self.maybe_clear_lost_memory();
                     self.ensure_open_entry(out);
                     self.update_change_progress(now, out);
                     self.try_commit(now, out);
@@ -6183,6 +6469,7 @@ impl Replica {
                     self.sync_progress(now, out);
                     self.follow_commit(out);
                     self.declare(out);
+                    self.maybe_clear_lost_memory();
                     self.ack(now, out);
                 }
             }
@@ -6192,6 +6479,7 @@ impl Replica {
         self.request_repairs(now, out);
         self.transfer_progress(now, out);
         self.advance_readable();
+        self.maybe_clear_exposure_for_shutdown(out);
     }
 
     /// Moves the readable point over each batch after it that is
@@ -6280,6 +6568,178 @@ impl Replica {
             && !self.sb_durable.recovering
             && self.sb_durable.view == self.view
             && self.sb_durable.voted_view == self.view
+    }
+
+    fn state_exposes(s: &SuperblockState, q: u8) -> bool {
+        !s.recovering && s.exposed && s.q_rec > 0 && s.q_rec <= q
+    }
+
+    fn has_pending_superblock(&self) -> bool {
+        self.ops.iter().any(|(_, op)| {
+            matches!(
+                op,
+                Pending::Superblock(_) | Pending::SuperblockWithArea { .. }
+            )
+        })
+    }
+
+    /// Whether every superblock state that is durable, in flight, or queued
+    /// holds `exposed` with `q_rec <= q`, and shutdown has not begun.
+    fn exposed_for(&self, q: u8) -> bool {
+        if q == 0
+            || self.shutting_down
+            || !self.desired_exposed
+            || self.desired_q_rec == 0
+            || self.desired_q_rec > q
+            || !Self::state_exposes(&self.sb_durable, q)
+            || !Self::state_exposes(&self.sb, q)
+        {
+            return false;
+        }
+        for (_, op) in &self.ops {
+            if let Pending::Superblock(s) | Pending::SuperblockWithArea { state: s, .. } = op
+                && !Self::state_exposes(s, q)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn note_not_exposed(&mut self, target: u64) {
+        let token = (target, self.held);
+        if self.not_exposed_noted != Some(token) {
+            self.not_exposed_noted = Some(token);
+            self.counters.memory_fallback_not_exposed += 1;
+        }
+    }
+
+    fn ensure_exposed(&mut self, q: u8, out: &mut Vec<Output>) {
+        if q == 0 || self.shutting_down || !self.mem_ready() || !self.memory_acks_active() {
+            return;
+        }
+        let need_write = !self.desired_exposed || self.desired_q_rec == 0 || self.desired_q_rec > q;
+        if !need_write {
+            return;
+        }
+        let prev_exposed = self.desired_exposed;
+        let prev_q = self.desired_q_rec;
+        self.desired_exposed = true;
+        self.desired_q_rec = if prev_q == 0 { q } else { prev_q.min(q) };
+        if !self.write_superblock(out) {
+            self.desired_exposed = prev_exposed;
+            self.desired_q_rec = prev_q;
+        }
+    }
+
+    fn on_superblock_durable(&mut self, now: Nanos, state: SuperblockState) {
+        if state.exposed {
+            if self.last_mem_ack_at.is_none() {
+                self.last_mem_ack_at = Some(now);
+            }
+        } else {
+            self.max_sent_mem_ack = 0;
+            self.last_mem_ack_at = None;
+        }
+        self.not_exposed_noted = None;
+    }
+
+    fn maybe_clear_exposure(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if !self.desired_exposed
+            || self.shutting_down
+            || self.lost_memory
+            || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+            || self.adopting.is_some()
+            || matches!(self.status, Status::Stopped | Status::Crossing)
+            || self.max_sent_mem_ack > self.held
+        {
+            return;
+        }
+        let Some(last_at) = self.last_mem_ack_at else {
+            return;
+        };
+        if now < last_at.saturating_add(self.cfg.memory_clean_after) {
+            return;
+        }
+        let prev_q = self.desired_q_rec;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        if !self.write_superblock(out) {
+            self.desired_exposed = true;
+            self.desired_q_rec = prev_q;
+        }
+    }
+
+    fn maybe_clear_exposure_for_shutdown(&mut self, out: &mut Vec<Output>) {
+        if !self.shutting_down
+            || !self.desired_exposed
+            || self.lost_memory
+            || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+            || self.adopting.is_some()
+            || matches!(self.status, Status::Stopped | Status::Crossing)
+            || self.writes > 0
+            || self.max_sent_mem_ack > self.held
+        {
+            return;
+        }
+        let prev_q = self.desired_q_rec;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        if !self.write_superblock(out) {
+            self.desired_exposed = true;
+            self.desired_q_rec = prev_q;
+        }
+    }
+
+    fn maybe_clear_lost_memory(&mut self) {
+        if !self.lost_memory
+            || self.status != Status::Normal
+            || !self.anchored
+            || self.sb_durable.recovering
+        {
+            return;
+        }
+        let Some((goal_view, g)) = self.lost_goal else {
+            return;
+        };
+        if goal_view != self.view {
+            return;
+        }
+        let matched = if self.is_primary() {
+            self.log.head()
+        } else {
+            match &self.sync {
+                Some(s) => s.matched,
+                None => return,
+            }
+        };
+        if self.held >= g && matched >= g {
+            self.lost_memory = false;
+            self.lost_goal = None;
+        }
+    }
+
+    fn required_kept(n: usize, offered: &[(u16, Dvc)]) -> usize {
+        match offered
+            .iter()
+            .filter_map(|(_, d)| (d.q_rec > 0).then_some(usize::from(d.q_rec)))
+            .min()
+        {
+            Some(q_min) => n.saturating_sub(q_min).saturating_add(1).max(1),
+            None => 1,
+        }
+    }
+
+    fn note_waiting_for_kept(&mut self) {
+        if !self.k_wait_noted {
+            self.k_wait_noted = true;
+            self.counters.memory_view_change_waits += 1;
+            self.wait_reason = Some("waiting for replicas that kept their memory");
+        }
     }
 
     fn record_queued_at(&mut self, first: u64, last: u64, seq: u64) {
@@ -6457,24 +6917,43 @@ impl Replica {
         best.map(|(_, node)| node)
     }
 
-    fn try_commit_mem(&mut self, now: Nanos) -> bool {
+    fn try_commit_mem(&mut self, now: Nanos, out: &mut Vec<Output>) -> (bool, bool) {
         self.commit_mem = self.commit_mem.max(self.commit);
         let MemoryAcks::On { quorum, .. } = self.cfg.memory_acks else {
-            return false;
+            return (false, false);
         };
         if !self.memory_acks_active() || self.wanted_mem <= self.commit_mem {
             self.bound_noted = None;
-            return false;
+            self.not_exposed_noted = None;
+            return (false, false);
         }
         let target = self.control_cap(self.log.head().min(self.wanted_mem));
-        let (own_mem, bounded, age_capped) = if self.mem_ready() && target > self.held {
-            self.capped_memory_head(now, target)
+        let n = self.members.len();
+        let q = quorum.count(n);
+        let q_u8 = u8::try_from(q).unwrap_or(0);
+        let (own_mem, bounded, age_capped, not_exposed) = if self.mem_ready() && target > self.held
+        {
+            if q_u8 > 0 && self.exposed_for(q_u8) {
+                self.not_exposed_noted = None;
+                let (head, b, age) = self.capped_memory_head(now, target);
+                (head, b, age, false)
+            } else {
+                if q_u8 > 0 {
+                    self.ensure_exposed(q_u8, out);
+                    self.note_not_exposed(target);
+                }
+                (self.held.min(target), false, false, true)
+            }
         } else {
-            (self.held.min(target), false, false)
+            self.not_exposed_noted = None;
+            (self.held.min(target), false, false, false)
         };
         self.note_bound(target, bounded, age_capped);
+        if own_mem > self.held && own_mem > self.max_sent_mem_ack {
+            self.max_sent_mem_ack = own_mem;
+            self.last_mem_ack_at = Some(now);
+        }
         let me = self.me_pos;
-        let n = self.members.len();
         let mut buf = [0u64; MAX_REPLICAS as usize];
         let points = &mut buf[..n];
         for (j, slot) in points.iter_mut().enumerate() {
@@ -6485,18 +6964,22 @@ impl Replica {
             };
         }
         points.sort_unstable_by(|a, b| b.cmp(a));
-        let q = quorum.count(n);
         let raw = points[q - 1].min(self.wanted_mem);
         let capped = self.control_cap(raw);
         if capped > self.commit_mem && self.log.hash_at(capped).is_some() {
             self.commit_mem = capped;
         }
-        bounded
+        (bounded, not_exposed)
     }
 
     fn note_wanted(&mut self, mh: &MarkedHeader, want: u8) {
         if want > 0 && !mh.marked && self.memory_acks_active() {
             self.wanted_mem = self.wanted_mem.max(mh.header.last().0);
+            self.wanted_q = if self.wanted_q == 0 {
+                want
+            } else {
+                self.wanted_q.min(want)
+            };
         }
     }
 
@@ -6512,10 +6995,14 @@ impl Replica {
         points.sort_unstable_by(|a, b| b.cmp(a));
         let q = self.members.quorum();
         let c = points[q - 1].max(self.snapshot_commit().unwrap_or(0));
-        let own_bounded = self.try_commit_mem(now);
+        let (own_bounded, own_not_exposed) = self.try_commit_mem(now, out);
         if c > self.commit {
             let wanted_target = self.control_cap(c.min(self.wanted_mem));
-            if self.memory_acks_active() && wanted_target > self.commit_mem && !own_bounded {
+            if self.memory_acks_active()
+                && wanted_target > self.commit_mem
+                && !own_bounded
+                && !own_not_exposed
+            {
                 self.counters.memory_fallback_member_behind += 1;
             }
             self.set_commit(c, out);
@@ -6836,6 +7323,14 @@ impl Replica {
         }
         self.primary_commit = self.primary_commit.max(commit);
         self.view_head = self.view_head.min(head);
+        if self.lost_memory
+            && self.member_role == MemberRole::Member
+            && !self.is_primary()
+            && view > self.start_voted_view
+            && self.lost_goal.is_none_or(|(gv, _)| gv != view)
+        {
+            self.lost_goal = Some((view, head));
+        }
         if let Some(s) = self.sync.as_mut() {
             s.goal = s.goal.max(head);
         }
@@ -6974,8 +7469,19 @@ impl Replica {
             point
         };
         let (mem_point, bounded, age_capped) = if mem_target > point {
-            self.capped_memory_head(now, mem_target)
+            let want_q = self.wanted_q;
+            if want_q > 0 && self.exposed_for(want_q) {
+                self.not_exposed_noted = None;
+                self.capped_memory_head(now, mem_target)
+            } else {
+                if want_q > 0 {
+                    self.ensure_exposed(want_q, out);
+                    self.note_not_exposed(mem_target);
+                }
+                (point, false, false)
+            }
         } else {
+            self.not_exposed_noted = None;
             (point, false, false)
         };
         self.note_bound(mem_target, bounded, age_capped);
@@ -7011,6 +7517,8 @@ impl Replica {
             self.sent_mem_ack = self.sent_mem_ack.max(memory);
             if memory > point {
                 self.counters.memory_acks_sent += 1;
+                self.max_sent_mem_ack = self.max_sent_mem_ack.max(memory);
+                self.last_mem_ack_at = Some(now);
             }
             self.echo = false;
         }
@@ -7362,6 +7870,16 @@ impl Replica {
                 head,
                 head_hash: self.log.hash_at(head).unwrap_or(0),
                 whole: self.clean(),
+                flags: if self.lost_memory {
+                    Body::DVC_FLAG_LOST
+                } else {
+                    0
+                },
+                q_rec: if self.sb_durable.exposed {
+                    self.sb_durable.q_rec
+                } else {
+                    0
+                },
             };
             if primary != me {
                 self.send_dvc(primary, d, out);
@@ -7412,6 +7930,18 @@ impl Replica {
         if got.len() < q {
             return;
         }
+        let kept_count = |offered: &[(u16, Dvc)]| {
+            offered
+                .iter()
+                .filter(|(_, d)| d.flags & Body::DVC_FLAG_LOST == 0)
+                .count()
+        };
+        let n = self.members.len();
+        let k = Self::required_kept(n, &got);
+        if kept_count(&got) < k {
+            self.note_waiting_for_kept();
+            return;
+        }
         let greatest = |offered: &[(u16, Dvc)]| {
             let mut best = offered[0];
             for &(node, d) in &offered[1..] {
@@ -7429,7 +7959,16 @@ impl Replica {
             if whole.len() < q {
                 return;
             }
+            let k_whole = Self::required_kept(n, &whole);
+            if kept_count(&whole) < k_whole {
+                self.note_waiting_for_kept();
+                return;
+            }
             best = greatest(&whole);
+        }
+        if self.k_wait_noted {
+            self.k_wait_noted = false;
+            self.wait_reason = None;
         }
         let commit = got.iter().map(|(_, d)| d.commit).max().unwrap_or(0);
         if commit > best.1.head {
@@ -7506,7 +8045,13 @@ impl Replica {
         self.acks.fill(0);
         self.acks_mem.fill(0);
         self.wanted_mem = 0;
+        self.wanted_q = 0;
         self.bound_noted = None;
+        self.not_exposed_noted = None;
+        if self.k_wait_noted {
+            self.k_wait_noted = false;
+            self.wait_reason = None;
+        }
         self.recovered.fill(0);
         self.rounds.fill(0);
         self.leases.fill(0);
@@ -7514,6 +8059,10 @@ impl Replica {
         self.peer_heard.fill(None);
         self.sent.clear();
         self.view_head = self.log.head();
+        if self.lost_memory {
+            self.lost_goal = Some((self.view, self.log.head()));
+            self.maybe_clear_lost_memory();
+        }
         self.counters.views_started += 1;
         out.push(Output::Role {
             epoch: self.record.epoch,
@@ -7545,6 +8094,11 @@ impl Replica {
         self.clear_view_state(out);
         self.status = Status::Recovering;
         self.nonce = self.rng.next_u64();
+        if self.lost_memory {
+            self.lost_nonce = self.nonce;
+            self.lost_recovery_sent = now;
+            self.lost_goal = None;
+        }
         self.answers.fill(None);
         out.push(Output::Role {
             epoch: self.record.epoch,
@@ -7609,6 +8163,23 @@ impl Replica {
         else {
             return;
         };
+        if self.status == Status::Normal
+            && !self.is_primary()
+            && self.member_role == MemberRole::Member
+            && self.lost_memory
+            && self.lost_goal.is_none()
+            && nonce == self.lost_nonce
+            && normal
+            && view == self.view
+            && from == self.primary_of(view)
+        {
+            self.lost_goal = Some((view, head));
+            if let Some(s) = self.sync.as_mut() {
+                s.goal = s.goal.max(head);
+            }
+            self.maybe_clear_lost_memory();
+            return;
+        }
         if self.status != Status::Recovering
             || nonce != self.nonce
             || !normal
@@ -7658,6 +8229,10 @@ impl Replica {
         self.view = top;
         self.clear_view_state(out);
         self.become_backup(now, out);
+        if self.lost_memory {
+            self.start_voted_view = self.start_voted_view.max(top);
+            self.lost_goal = Some((top, head));
+        }
         self.primary_commit = commit;
         self.view_head = self.view_head.min(head);
         if let Some(s) = self.sync.as_mut() {
@@ -10058,6 +10633,11 @@ impl Replica {
             .then(|| self.members.position_of(self.cfg.replica, self.stint))
             .flatten();
         self.anchored = false;
+        self.desired_exposed = false;
+        self.desired_q_rec = 0;
+        self.max_sent_mem_ack = 0;
+        self.last_mem_ack_at = None;
+        self.not_exposed_noted = None;
         self.reset_tables_for_members(now);
         let old_commit = self.commit;
         self.view = 0;

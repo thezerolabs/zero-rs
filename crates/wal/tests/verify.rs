@@ -326,6 +326,8 @@ fn superblock_verify_distinguishes_single_vs_both_and_marks_recovering() {
         base: Lsn(20),
         base_chain_hash: 0x1234_5678,
         recovering: false,
+        exposed: false,
+        q_rec: 0,
     };
     let mut sb = Superblock::format(dir.clone(), &state, StoreKind::BatchFiles).unwrap();
     let area = b"group-membership-payload";

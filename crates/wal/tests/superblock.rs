@@ -45,6 +45,8 @@ fn state(n: u64) -> SuperblockState {
         base: Lsn(n * 5),
         base_chain_hash: n.wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
         recovering: n % 3 == 1,
+        exposed: false,
+        q_rec: 0,
     }
 }
 
@@ -106,7 +108,8 @@ fn v4(generation: u64, s: &SuperblockState) -> Vec<u8> {
     b[8..16].copy_from_slice(&generation.to_le_bytes());
     b[16..24].copy_from_slice(&s.cluster_id.to_le_bytes());
     b[24..28].copy_from_slice(&s.partition.to_le_bytes());
-    b[29] = u8::from(s.recovering);
+    b[29] = u8::from(s.recovering) | (u8::from(s.exposed) << 1);
+    b[30] = s.q_rec;
     b[32..40].copy_from_slice(&s.view.to_le_bytes());
     b[40..48].copy_from_slice(&s.voted_view.to_le_bytes());
     b[48..56].copy_from_slice(&s.commit_lsn.0.to_le_bytes());
@@ -1923,6 +1926,27 @@ fn only_a_write_of_the_commit_point_alone_not_recovering_and_beside_a_whole_copy
             2,
         ),
         ("a commit point again", |s| committed(s, 72), 1),
+        (
+            "setting exposed and q_rec",
+            |s| SuperblockState {
+                exposed: true,
+                q_rec: 3,
+                ..s
+            },
+            2,
+        ),
+        ("a commit point while exposed", |s| committed(s, 73), 1),
+        ("lowering q_rec", |s| SuperblockState { q_rec: 2, ..s }, 2),
+        (
+            "clearing exposed and q_rec",
+            |s| SuperblockState {
+                exposed: false,
+                q_rec: 0,
+                ..s
+            },
+            2,
+        ),
+        ("a commit point after clearing", |s| committed(s, 74), 1),
     ];
     for (what, change, copies) in changes {
         let next = change(s);
@@ -1946,10 +1970,10 @@ fn a_field_this_build_has_no_code_for_or_a_byte_zero_by_rule_set_stops_the_open_
     let cases: Vec<(&str, usize, u8)> = vec![
         ("the store's byte at 2", 28, 2),
         ("the store's byte at 255", 28, 255),
-        ("exposed", 29, 0x02),
+        ("exposed without q_rec", 29, 0x02),
         ("a state bit with no meaning", 29, 0x04),
         ("the last state bit", 29, 0x80),
-        ("q_rec", 30, 1),
+        ("q_rec without exposed", 30, 1),
         ("byte 31", 31, 1),
         ("the incarnation", 84, 1),
         ("the incarnation's last byte", 87, 1),

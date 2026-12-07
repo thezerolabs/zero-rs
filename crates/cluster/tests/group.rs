@@ -507,6 +507,8 @@ fn superblock(commit: u64, hash: u64) -> SuperblockState {
         base: Lsn::ZERO,
         base_chain_hash: 0,
         recovering: false,
+        exposed: false,
+        q_rec: 0,
     }
 }
 

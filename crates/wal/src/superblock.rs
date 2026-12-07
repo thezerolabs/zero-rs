@@ -56,6 +56,12 @@ const CARRIED_LEN: usize = CRC_AT - CARRIED_AT;
 /// starts at half its length, a power of two in this range.
 const OLD_UNITS: std::ops::RangeInclusive<u64> = 512..=65_536;
 
+/// State byte bit 0: replica is recovering.
+const STATE_RECOVERING: u8 = 1 << 0;
+/// State byte bit 1: replica may have acknowledged a batch from memory before
+/// its disk write completed.
+const STATE_EXPOSED: u8 = 1 << 1;
+
 /// What the superblock records. A superblock that was never written holds
 /// zeros throughout.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -85,6 +91,14 @@ pub struct SuperblockState {
     /// says only where the log starts, at `base`; its views and commit point
     /// say nothing, and a replica that starts from it recovers first.
     pub recovering: bool,
+    /// Whether the replica may hold memory-acknowledged batches whose disk
+    /// writes were not yet synced (`byte 29`, bit 1). Always `false` when
+    /// `q_rec` is `0`, and `true` only when `q_rec` is non-zero.
+    pub exposed: bool,
+    /// Least memory-acknowledgement quorum `Q` used since `exposed` was set
+    /// (`byte 30`). `0` when `exposed` is `false`; non-zero when `exposed` is
+    /// `true`.
+    pub q_rec: u8,
 }
 
 impl SuperblockState {
@@ -97,6 +111,19 @@ impl SuperblockState {
             ..*self
         }
     }
+}
+
+fn check_exposure(state: &SuperblockState) -> Result<(), LogError> {
+    if state.exposed != (state.q_rec != 0) {
+        return Err(refused(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "inconsistent superblock exposure: exposed={}, q_rec={}",
+                state.exposed, state.q_rec
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Which store the log directory holds, as the superblock records it.
@@ -158,7 +185,8 @@ fn encode(
     b[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
     b[24..28].copy_from_slice(&state.partition.to_le_bytes());
     b[28] = store.byte();
-    b[29] = u8::from(state.recovering);
+    b[29] = u8::from(state.recovering) | (u8::from(state.exposed) << 1);
+    b[30] = state.q_rec;
     b[32..40].copy_from_slice(&state.view.to_le_bytes());
     b[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
     b[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
@@ -197,7 +225,9 @@ fn decode(b: &[u8]) -> Taken {
             commit_chain_hash: u64_at(b, 56),
             base: Lsn(u64_at(b, 64)),
             base_chain_hash: u64_at(b, 72),
-            recovering: b[29] & 1 == 1,
+            recovering: b[29] & STATE_RECOVERING != 0,
+            exposed: b[29] & STATE_EXPOSED != 0,
+            q_rec: b[30],
         },
         store: if b[28] == 1 {
             StoreKind::Segments
@@ -218,11 +248,18 @@ fn not_understood(b: &[u8], area: bool) -> Option<String> {
     if b[28] > 1 {
         return Some(format!("its store's byte is {}", b[28]));
     }
-    if b[29] & !1 != 0 {
+    if b[29] & !(STATE_RECOVERING | STATE_EXPOSED) != 0 {
         return Some(format!("its state byte is {:#04x}", b[29]));
     }
-    if b[30] != 0 || b[31] != 0 {
-        return Some(format!("its bytes 30 and 31 are {} and {}", b[30], b[31]));
+    let exposed = b[29] & STATE_EXPOSED != 0;
+    if !exposed && b[30] != 0 {
+        return Some(format!("its q_rec is {} with exposed clear", b[30]));
+    }
+    if exposed && b[30] == 0 {
+        return Some("its exposed bit is set with q_rec 0".to_string());
+    }
+    if b[31] != 0 {
+        return Some(format!("its byte 31 is {}", b[31]));
     }
     if len > GROUP_AREA_MAX {
         return Some(format!(
@@ -616,7 +653,8 @@ enum Opening {
 /// parity. A whole copy that holds anything this build does not
 /// understand, in either file, stops the open with [`LogError::Io`] of kind
 /// [`io::ErrorKind::Unsupported`] before anything is written: a store's
-/// byte above 1, a state bit other than bit 0, bytes 30 and 31, the
+/// byte above 1, a state bit other than bits 0 and 1, an exposed bit that
+/// disagrees with `q_rec`, byte 31, the
 /// incarnation, `incarnation_at`, a byte of 96..2048, a group area longer
 /// than 8,192 bytes or
 /// a byte past it, and, under [`Superblock::open`], any group area. So
@@ -750,6 +788,7 @@ impl Superblock {
         state: &SuperblockState,
         store: StoreKind,
     ) -> Result<Superblock, LogError> {
+        check_exposure(state)?;
         if Superblock::formatted(&*dir)? {
             return Err(refused(
                 io::ErrorKind::AlreadyExists,
@@ -1104,6 +1143,7 @@ impl Superblock {
                 "a write of the superblock is already begun".to_string(),
             ));
         }
+        check_exposure(state)?;
         if let Some(a) = area
             && a.len() > GROUP_AREA_MAX
         {
@@ -1594,6 +1634,8 @@ pub fn mark_superblock_recovering(
         base,
         base_chain_hash,
         recovering: true,
+        exposed: false,
+        q_rec: 0,
     };
     sb.write(&next)?;
     dir.sync()?;
@@ -1616,6 +1658,8 @@ mod tests {
             base: Lsn(900),
             base_chain_hash: 0x0dd_ba11,
             recovering: true,
+            exposed: true,
+            q_rec: 3,
         };
         // The carried area set, and a group area of the greatest length.
         let carried: Vec<u8> = (0..CARRIED_LEN).map(|i| i as u8 ^ 0x5a).collect();
@@ -1627,5 +1671,66 @@ mod tests {
             assert_ne!(checksum(&b), u32_at(&b, CRC_AT), "bit {bit}");
             b[bit / 8] ^= 1 << (bit % 8);
         }
+    }
+
+    #[test]
+    fn exposed_and_q_rec_round_trip_and_reject_mismatches() {
+        let carried = vec![0u8; CARRIED_LEN];
+        for (exposed, q_rec) in [(false, 0), (true, 2), (true, 3), (true, 15)] {
+            let state = SuperblockState {
+                cluster_id: 42,
+                partition: 1,
+                view: 3,
+                voted_view: 4,
+                commit_lsn: Lsn(10),
+                commit_chain_hash: 0x1234,
+                base: Lsn(0),
+                base_chain_hash: 0,
+                recovering: false,
+                exposed,
+                q_rec,
+            };
+            assert!(check_exposure(&state).is_ok());
+            let b = encode(2, &state, StoreKind::BatchFiles, &carried, &[], COPY);
+            assert_eq!(b[29], u8::from(exposed) << 1);
+            assert_eq!(b[30], q_rec);
+            assert_eq!(b[31], 0);
+            assert_eq!(not_understood(&b, false), None);
+            let decoded = decode(&b);
+            assert_eq!(decoded.state, state);
+        }
+
+        for bad in [
+            SuperblockState {
+                exposed: true,
+                q_rec: 0,
+                ..SuperblockState::default()
+            },
+            SuperblockState {
+                exposed: false,
+                q_rec: 2,
+                ..SuperblockState::default()
+            },
+        ] {
+            assert!(check_exposure(&bad).is_err());
+            let b = encode(2, &bad, StoreKind::BatchFiles, &carried, &[], COPY);
+            assert!(not_understood(&b, false).is_some());
+        }
+
+        // Incarnation and incarnation_at remain rejected until supported.
+        let base_bytes = encode(
+            2,
+            &SuperblockState::default(),
+            StoreKind::BatchFiles,
+            &carried,
+            &[],
+            COPY,
+        );
+        let mut with_inc = base_bytes.clone();
+        with_inc[INCARNATION_AT] = 1;
+        assert!(not_understood(&with_inc, false).is_some());
+        let mut with_time = base_bytes;
+        with_time[INCARNATION_TIME_AT] = 1;
+        assert!(not_understood(&with_time, false).is_some());
     }
 }

@@ -38,6 +38,8 @@ fn state(n: u64) -> SuperblockState {
         base: Lsn(n * 5),
         base_chain_hash: n.wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
         recovering: false,
+        exposed: false,
+        q_rec: 0,
     }
 }
 

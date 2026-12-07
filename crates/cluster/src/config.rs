@@ -25,6 +25,11 @@ pub const DEFAULT_MAX_UNSYNCED_BYTES: u64 = 8 << 20;
 /// replica caps memory acknowledgements at its durable held point (10 ms).
 pub const DEFAULT_MAX_UNSYNCED_AGE: Nanos = 10_000_000;
 
+/// Default quiet period in nanoseconds without sending a memory acknowledgement
+/// (with every acknowledged memory head durable and memory not lost) before a
+/// replica clears the superblock exposure bit (60 s).
+pub const DEFAULT_MEMORY_CLEAN_AFTER: Nanos = 60_000_000_000;
+
 /// Which voting members must hold a batch in memory before the volatile memory
 /// commit point covers it.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -229,6 +234,11 @@ pub struct Config {
     /// Opt-in replicated-memory acknowledgement mode. Defaults to
     /// [`MemoryAcks::Off`].
     pub memory_acks: MemoryAcks,
+    /// Quiet period in nanoseconds after the last memory acknowledgement (once
+    /// every acknowledged memory head is durably held and memory is not lost)
+    /// before clearing the superblock `exposed` bit and `q_rec`. Defaults to
+    /// [`DEFAULT_MEMORY_CLEAN_AFTER`] (60 s).
+    pub memory_clean_after: Nanos,
     /// Whether the partition's engine runs with relaxed durability (releasing
     /// answers at execution before the log commits). Combining this with
     /// [`MemoryAcks::On`] is refused by [`Config::check`].
@@ -267,6 +277,7 @@ impl Config {
             max_clock_drift: 10_000_000,
             replicates_blobs: false,
             memory_acks: MemoryAcks::Off,
+            memory_clean_after: DEFAULT_MEMORY_CLEAN_AFTER,
             relaxed_durability: false,
         }
     }
@@ -302,7 +313,11 @@ impl Config {
         if self.replica == NO_NODE {
             return Err("the replica uses the reserved node number 65535");
         }
-        if self.heartbeat == 0 || self.election_timeout == 0 || self.request_timeout == 0 {
+        if self.heartbeat == 0
+            || self.election_timeout == 0
+            || self.request_timeout == 0
+            || self.memory_clean_after == 0
+        {
             return Err("a timeout is zero");
         }
         if self.election_timeout <= self.heartbeat {

@@ -74,6 +74,8 @@ fn state(view: u64, commit: u64, commit_hash: u64, base: u64, base_hash: u64) ->
         base: Lsn(base),
         base_chain_hash: base_hash,
         recovering: false,
+        exposed: false,
+        q_rec: 0,
     }
 }
 

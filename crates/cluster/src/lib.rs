@@ -75,8 +75,8 @@ pub use blob::{
     BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat,
 };
 pub use config::{
-    Config, DEFAULT_MAX_UNSYNCED_AGE, DEFAULT_MAX_UNSYNCED_BYTES, MAX_REPLICAS, MemoryAcks,
-    MemoryQuorum, QueryMode,
+    Config, DEFAULT_MAX_UNSYNCED_AGE, DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER,
+    MAX_REPLICAS, MemoryAcks, MemoryQuorum, QueryMode,
 };
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use members::{
