@@ -3,11 +3,14 @@
 //! Compares synchronous durability latency (`p50`, `p99`, `p99.9` in
 //! microseconds) and write rate across three backends:
 //! - **`dsync`**: regular backing file written through [`StdDir`] and
-//!   [`FileBlockDevice`]. With `--direct-io on` (the default), submits aligned
-//!   asynchronous `begin_write_sync` operations which execute as Linux
-//!   `io_uring` `O_DIRECT` + `RWF_DSYNC` where the filesystem supports it (and
-//!   report fallback counters when it falls back to paired write+sync or the
-//!   helper thread). With `--direct-io off`, exercises
+//!   [`FileBlockDevice`]. With `--direct-io on` (the default), aligns the write
+//!   window to `file.direct_mem_align()` and submits asynchronous
+//!   `begin_write_sync_from` (or `begin_write_sync`) operations which execute
+//!   as zero-copy Linux `io_uring` `O_DIRECT` + `RWF_DSYNC` where the
+//!   filesystem supports it (and report measured write counter deltas when it
+//!   falls back to paired write+sync or the helper thread). Newly created
+//!   backing files are pre-populated and synced before warmup so sparse block
+//!   allocation does not skew tail latencies. With `--direct-io off`, exercises
 //!   [`BlockDevice::write_units_fua`] directly.
 //! - **`iopoll`**: NVMe pass-through over `io_uring` with
 //!   `IORING_SETUP_IOPOLL` enabled (requires a dedicated `/dev/ngXnY` namespace
@@ -44,11 +47,23 @@ pub const MIN_UNIT_BYTES: u32 = 4096;
 /// Maximum logical write unit size in bytes (64 KiB).
 pub const MAX_UNIT_BYTES: u32 = 65_536;
 
-/// Default logical write unit size in bytes.
+/// Baseline logical write unit size in bytes on 4 KiB-page hosts.
 pub const DEFAULT_UNIT_BYTES: u32 = 4096;
 
-/// Default single-batch write size in bytes.
+/// Baseline single-batch write size in bytes on 4 KiB-page hosts.
 pub const DEFAULT_SIZE: usize = 4096;
+
+/// Returns the default logical write unit for this host (`zr_io::page_size()`
+/// rounded up to a power of two and clamped to `4096..=65_536`).
+pub fn default_unit_bytes() -> u32 {
+    let ps = zr_io::page_size();
+    let pow2 = if ps.is_power_of_two() {
+        ps
+    } else {
+        ps.next_power_of_two()
+    };
+    pow2.clamp(MIN_UNIT_BYTES as usize, MAX_UNIT_BYTES as usize) as u32
+}
 
 /// Maximum single-batch write size in bytes (64 KiB).
 pub const MAX_SIZE: usize = 65_536;
@@ -75,8 +90,8 @@ usage: zr-bench store-write [OPTIONS]
                                   required before opening --device for destructive writes
   --count N                       measured batch writes (default 500, max 10000000)
   --warmup N                      warmup batch writes (default min(count/10, 50))
-  --size BYTES                    batch size in bytes, multiple of --unit-bytes (default 4096, max 65536)
-  --unit-bytes BYTES              logical write unit, power of two in 4096..=65536 (default 4096)
+  --size BYTES                    batch size in bytes, multiple of --unit-bytes (default --unit-bytes, max 65536)
+  --unit-bytes BYTES              logical write unit, power of two in 4096..=65536 (default host page size)
   --slots N                       rotating batch slots (default 64, 1..=16384)
   --direct-io [on|off]            use O_DIRECT + RWF_DSYNC async write path for dsync (default on)
   --help, -h                      show this message";
@@ -131,12 +146,19 @@ pub struct StoreWriteOptions {
     pub slots: u64,
     /// Whether `dsync` requests `O_DIRECT` + `RWF_DSYNC` via `begin_write_sync`.
     pub direct_io: bool,
+    /// Whether `--unit-bytes` was set explicitly on the CLI (when `false`,
+    /// `dsync` adapts upward to `dir.write_unit()` if larger than the host
+    /// page size).
+    pub explicit_unit_bytes: bool,
+    /// Whether `--size` was set explicitly on the CLI.
+    pub explicit_size: bool,
     /// Set when `--help` / `-h` was requested.
     pub help: bool,
 }
 
 impl Default for StoreWriteOptions {
     fn default() -> Self {
+        let unit_bytes = default_unit_bytes();
         Self {
             backend: Backend::Dsync,
             path: None,
@@ -144,10 +166,12 @@ impl Default for StoreWriteOptions {
             destructive: false,
             count: DEFAULT_COUNT,
             warmup: default_warmup(DEFAULT_COUNT),
-            unit_bytes: DEFAULT_UNIT_BYTES,
-            size: DEFAULT_SIZE,
+            unit_bytes,
+            size: unit_bytes as usize,
             slots: DEFAULT_SLOTS,
             direct_io: true,
+            explicit_unit_bytes: false,
+            explicit_size: false,
             help: false,
         }
     }
@@ -197,7 +221,7 @@ fn next_value(
         return Ok(val.to_owned());
     }
     match iter.next() {
-        Some(val) if !val.starts_with("--") => Ok(val),
+        Some(val) if !val.is_empty() && !val.starts_with("--") => Ok(val),
         _ => Err(format!("--{flag}: missing value")),
     }
 }
@@ -211,7 +235,6 @@ impl StoreWriteOptions {
     {
         let mut opts = Self::default();
         let mut explicit_warmup = false;
-        let mut explicit_size = false;
         let mut iter = args.into_iter().map(Into::into).peekable();
 
         while let Some(arg) = iter.next() {
@@ -270,13 +293,14 @@ impl StoreWriteOptions {
                     opts.unit_bytes = raw
                         .parse()
                         .map_err(|_| format!("--unit-bytes {raw}: not a valid integer"))?;
+                    opts.explicit_unit_bytes = true;
                 }
                 "size" => {
                     let raw = next_value(flag, inline, &mut iter)?;
                     opts.size = raw
                         .parse()
                         .map_err(|_| format!("--size {raw}: not a valid integer"))?;
-                    explicit_size = true;
+                    opts.explicit_size = true;
                 }
                 "slots" => {
                     let raw = next_value(flag, inline, &mut iter)?;
@@ -296,7 +320,7 @@ impl StoreWriteOptions {
         if !explicit_warmup {
             opts.warmup = default_warmup(opts.count);
         }
-        if !explicit_size {
+        if !opts.explicit_size {
             opts.size = opts.unit_bytes as usize;
         }
         opts.validate()?;
@@ -393,13 +417,23 @@ pub struct FileWriteCounters {
 }
 
 impl FileWriteCounters {
-    fn delta(before: &StdStats, after: &StdStats) -> Self {
+    fn delta(before_open: &StdStats, before_measured: &StdStats, after: &StdStats) -> Self {
         Self {
-            direct_writes: after.direct_writes.saturating_sub(before.direct_writes),
-            direct_staged: after.direct_staged.saturating_sub(before.direct_staged),
-            paired_writes: after.paired_writes.saturating_sub(before.paired_writes),
-            thread_writes: after.thread_writes.saturating_sub(before.thread_writes),
-            direct_refused: after.direct_refused.saturating_sub(before.direct_refused),
+            direct_writes: after
+                .direct_writes
+                .saturating_sub(before_measured.direct_writes),
+            direct_staged: after
+                .direct_staged
+                .saturating_sub(before_measured.direct_staged),
+            paired_writes: after
+                .paired_writes
+                .saturating_sub(before_measured.paired_writes),
+            thread_writes: after
+                .thread_writes
+                .saturating_sub(before_measured.thread_writes),
+            direct_refused: after
+                .direct_refused
+                .saturating_sub(before_open.direct_refused),
         }
     }
 }
@@ -533,7 +567,7 @@ fn resolve_dsync_target(path: Option<&Path>) -> Result<DsyncTarget, String> {
     };
 
     match fs::symlink_metadata(p) {
-        Ok(_) => {
+        Ok(lmeta) => {
             let meta = fs::metadata(p).map_err(|e| format!("stat {}: {e}", p.display()))?;
             if meta.is_dir() {
                 let file_name = unique_file_name();
@@ -544,6 +578,12 @@ fn resolve_dsync_target(path: Option<&Path>) -> Result<DsyncTarget, String> {
                     create_new: true,
                     display_path,
                 });
+            }
+            if lmeta.file_type().is_symlink() {
+                return Err(format!(
+                    "{}: refusing to overwrite existing file through a symbolic link",
+                    p.display()
+                ));
             }
             if !meta.is_file() {
                 return Err(format!(
@@ -606,9 +646,56 @@ impl Drop for CleanupGuard {
     }
 }
 
-fn write_one_async_sync(file: &mut dyn File, offset: u64, buf: Vec<u8>) -> Result<Vec<u8>, String> {
-    file.begin_write_sync(offset, buf)
-        .map_err(|e| format!("begin_write_sync at byte {offset}: {e}"))?;
+fn alloc_aligned_window(size: usize, align: usize) -> (Vec<u8>, usize) {
+    if align <= 1 || !align.is_power_of_two() {
+        return (vec![0x5Au8; size], 0);
+    }
+    let mut buf = vec![0x5Au8; size + align];
+    let rem = buf.as_ptr().addr() & (align - 1);
+    let lead = if rem == 0 { 0 } else { align - rem };
+    buf.truncate(lead + size);
+    (buf, lead)
+}
+
+fn ensure_aligned_window(buf: &mut Vec<u8>, lead: &mut usize, size: usize, align: usize) {
+    let aligned = align <= 1
+        || !align.is_power_of_two()
+        || (buf.as_ptr().addr().wrapping_add(*lead) & (align - 1)) == 0;
+    if buf.len() != *lead + size || !aligned {
+        let (fresh, fresh_lead) = alloc_aligned_window(size, align);
+        *buf = fresh;
+        *lead = fresh_lead;
+    }
+}
+
+fn preallocate_file(file: &mut dyn File, total_bytes: u64) -> io::Result<()> {
+    const CHUNK: usize = 256 * 1024;
+    let chunk_len = usize::try_from(total_bytes).unwrap_or(CHUNK).min(CHUNK);
+    let zeros = vec![0u8; chunk_len];
+    let mut offset = 0u64;
+    while offset < total_bytes {
+        let n = usize::try_from(total_bytes - offset)
+            .unwrap_or(chunk_len)
+            .min(chunk_len);
+        file.write_at(offset, &zeros[..n])?;
+        offset += n as u64;
+    }
+    file.sync()
+}
+
+fn write_one_async_sync(
+    file: &mut dyn File,
+    offset: u64,
+    buf: Vec<u8>,
+    lead: usize,
+) -> Result<Vec<u8>, String> {
+    if lead == 0 {
+        file.begin_write_sync(offset, buf)
+            .map_err(|e| format!("begin_write_sync at byte {offset}: {e}"))?;
+    } else {
+        file.begin_write_sync_from(offset, buf, lead, 0)
+            .map_err(|e| format!("begin_write_sync_from at byte {offset}: {e}"))?;
+    }
     loop {
         if let Some((returned, res)) = file.poll_write_sync() {
             res.map_err(|e| format!("write_sync failed at byte {offset}: {e}"))?;
@@ -616,6 +703,32 @@ fn write_one_async_sync(file: &mut dyn File, offset: u64, buf: Vec<u8>) -> Resul
         }
         file.wait_write_sync(Duration::from_millis(50));
     }
+}
+
+fn resolve_dsync_unit_and_size(
+    opts: &StoreWriteOptions,
+    dir: &StdDir,
+) -> Result<(u32, usize), String> {
+    let mut unit_bytes = opts.unit_bytes;
+    let mut size = opts.size;
+    if !opts.explicit_unit_bytes {
+        let dir_unit = dir.write_unit();
+        if dir_unit.is_power_of_two()
+            && (MIN_UNIT_BYTES as usize..=MAX_UNIT_BYTES as usize).contains(&dir_unit)
+            && (dir_unit as u32) > unit_bytes
+        {
+            unit_bytes = dir_unit as u32;
+            if !opts.explicit_size {
+                size = unit_bytes as usize;
+            } else if size < unit_bytes as usize || !size.is_multiple_of(unit_bytes as usize) {
+                return Err(format!(
+                    "--size {size} is not a multiple of directory write unit {unit_bytes}; \
+                     pass a larger --size or explicit --unit-bytes"
+                ));
+            }
+        }
+    }
+    Ok((unit_bytes, size))
 }
 
 fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
@@ -631,9 +744,16 @@ fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
     let dir = StdDir::open(&target.parent, std_opts)
         .map_err(|e| format!("open directory {}: {e}", target.parent.display()))?;
 
-    let required_units = opts.required_units();
-    let units_per_batch = opts.units_per_batch();
-    let before = dir.stats();
+    let (unit_bytes, size) = resolve_dsync_unit_and_size(opts, &dir)?;
+    let units_per_batch = (size / unit_bytes as usize) as u64;
+    let required_units = opts
+        .slots
+        .checked_mul(units_per_batch)
+        .ok_or_else(|| "slot capacity overflows u64".to_owned())?;
+    let total_bytes = required_units
+        .checked_mul(u64::from(unit_bytes))
+        .ok_or_else(|| "backing byte size overflows u64".to_owned())?;
+    let before_open = dir.stats();
 
     // Declare guard before opening/creating the file handle so the descriptor
     // closes before the guard removes a newly created benchmark file.
@@ -642,14 +762,29 @@ fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
         name: target.file_name.clone(),
         active: false,
     };
-    let mut dev = if target.create_new {
+    let dev = if target.create_new {
         let created =
-            FileBlockDevice::create(&*dir, &target.file_name, opts.unit_bytes, required_units)
-                .map_err(|e| format!("create {}: {e}", target.display_path))?;
+            match FileBlockDevice::create(&*dir, &target.file_name, unit_bytes, required_units) {
+                Ok(dev) => dev,
+                Err(e) => {
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput
+                    ) {
+                        let _ = dir.remove(&target.file_name);
+                    }
+                    return Err(format!("create {}: {e}", target.display_path));
+                }
+            };
         cleanup.active = true;
-        created
+        // Pre-populate all rotating slots once so sparse allocation does not skew tail latencies.
+        let mut file = created.into_inner();
+        preallocate_file(&mut *file, total_bytes)
+            .map_err(|e| format!("preallocate {}: {e}", target.display_path))?;
+        FileBlockDevice::from_file(file, unit_bytes, required_units)
+            .map_err(|e| format!("wrap {}: {e}", target.display_path))?
     } else {
-        let opened = FileBlockDevice::open(&*dir, &target.file_name, opts.unit_bytes)
+        let opened = FileBlockDevice::open(&*dir, &target.file_name, unit_bytes)
             .map_err(|e| format!("open {}: {e}", target.display_path))?;
         if opened.total_units() < required_units {
             return Err(format!(
@@ -665,34 +800,38 @@ fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
     };
 
     let total_units = dev.total_units();
-    let mut buf = vec![0x5Au8; opts.size];
     let mut latency = Histogram::new();
     let mut seq = 0u64;
 
     let (elapsed, detail, file_counters) = if opts.direct_io {
         let mut file = dev.into_inner();
+        let mem_align = file.direct_mem_align();
+        let (mut buf, mut lead) = alloc_aligned_window(size, mem_align);
         for _ in 0..opts.warmup {
             let lba = (seq % opts.slots) * units_per_batch;
-            let (offset, _) = check_block_range(opts.unit_bytes, total_units, lba, buf.len())
+            let (offset, _) = check_block_range(unit_bytes, total_units, lba, size)
                 .map_err(|e| format!("range check failed: {e}"))?;
-            stamp_batch(&mut buf, seq);
-            buf = write_one_async_sync(&mut *file, offset, buf)?;
+            ensure_aligned_window(&mut buf, &mut lead, size, mem_align);
+            stamp_batch(&mut buf[lead..lead + size], seq);
+            buf = write_one_async_sync(&mut *file, offset, buf, lead)?;
             seq += 1;
         }
+        let before_measured = dir.stats();
         let started = Instant::now();
         for _ in 0..opts.count {
             let lba = (seq % opts.slots) * units_per_batch;
-            let (offset, _) = check_block_range(opts.unit_bytes, total_units, lba, buf.len())
+            let (offset, _) = check_block_range(unit_bytes, total_units, lba, size)
                 .map_err(|e| format!("range check failed: {e}"))?;
-            stamp_batch(&mut buf, seq);
+            ensure_aligned_window(&mut buf, &mut lead, size, mem_align);
+            stamp_batch(&mut buf[lead..lead + size], seq);
             let t0 = Instant::now();
-            buf = write_one_async_sync(&mut *file, offset, buf)?;
+            buf = write_one_async_sync(&mut *file, offset, buf, lead)?;
             latency.record(elapsed_ns(t0.elapsed()));
             seq += 1;
         }
         let elapsed = started.elapsed();
         drop(file);
-        let delta = FileWriteCounters::delta(&before, &dir.stats());
+        let delta = FileWriteCounters::delta(&before_open, &before_measured, &dir.stats());
         let label =
             if delta.direct_writes > 0 && delta.paired_writes == 0 && delta.thread_writes == 0 {
                 "O_DIRECT+RWF_DSYNC"
@@ -705,6 +844,8 @@ fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
             };
         (elapsed, label.to_owned(), Some(delta))
     } else {
+        let mut dev = dev;
+        let mut buf = vec![0x5Au8; size];
         for _ in 0..opts.warmup {
             let lba = (seq % opts.slots) * units_per_batch;
             stamp_batch(&mut buf, seq);
@@ -732,8 +873,8 @@ fn run_dsync(opts: &StoreWriteOptions) -> Result<BackendResult, String> {
         backend: "dsync",
         detail,
         target: target.display_path,
-        unit_bytes: opts.unit_bytes,
-        size: opts.size,
+        unit_bytes,
+        size,
         count: opts.count,
         elapsed,
         latency,
@@ -1008,25 +1149,39 @@ where
 mod tests {
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "zr-bench-sw-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "zr-bench-sw-test-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 
     #[test]
     fn options_parse_defaults_and_flags() {
+        let host_unit = default_unit_bytes();
         let def = StoreWriteOptions::parse(Vec::<String>::new()).unwrap();
         assert_eq!(def.backend, Backend::Dsync);
         assert_eq!(def.count, DEFAULT_COUNT);
         assert_eq!(def.warmup, 50);
-        assert_eq!(def.unit_bytes, 4096);
-        assert_eq!(def.size, 4096);
+        assert_eq!(def.unit_bytes, host_unit);
+        assert_eq!(def.size, host_unit as usize);
+        assert!(!def.explicit_unit_bytes && !def.explicit_size);
         assert_eq!(def.slots, DEFAULT_SLOTS);
         assert!(def.direct_io);
         assert!(!def.destructive);
@@ -1055,6 +1210,7 @@ mod tests {
         assert_eq!(parsed.warmup, 5);
         assert_eq!(parsed.unit_bytes, 8192);
         assert_eq!(parsed.size, 16_384);
+        assert!(parsed.explicit_unit_bytes && parsed.explicit_size);
         assert_eq!(parsed.slots, 16);
         assert!(!parsed.direct_io);
         assert!(parsed.destructive);
@@ -1063,12 +1219,16 @@ mod tests {
         // Default --size tracks --unit-bytes when omitted.
         let unit_only = StoreWriteOptions::parse(["--unit-bytes", "16384"]).unwrap();
         assert_eq!(unit_only.size, 16_384);
+        assert!(unit_only.explicit_unit_bytes && !unit_only.explicit_size);
     }
 
     #[test]
     fn options_reject_invalid_values_and_unconfirmed_device() {
         assert!(StoreWriteOptions::parse(["--unknown"]).is_err());
         assert!(StoreWriteOptions::parse(["--backend", "bogus"]).is_err());
+        assert!(StoreWriteOptions::parse(["--path", ""]).is_err());
+        assert!(StoreWriteOptions::parse(["--device", ""]).is_err());
+        assert!(StoreWriteOptions::parse(["--count", ""]).is_err());
         assert!(StoreWriteOptions::parse(["--count", "0"]).is_err());
         assert!(StoreWriteOptions::parse(["--unit-bytes", "3000"]).is_err());
         assert!(StoreWriteOptions::parse(["--unit-bytes", "2048"]).is_err());
@@ -1124,8 +1284,12 @@ mod tests {
 
     #[test]
     fn dsync_direct_and_buffered_measure_and_clean_up() {
-        let dir = temp_dir("dsync");
-        let dir_str = dir.to_string_lossy().into_owned();
+        let dir = TempDir::new("dsync");
+        let dir_str = dir.path.to_string_lossy().into_owned();
+        let unit = default_unit_bytes();
+        let unit_str = unit.to_string();
+        let buffered_size = ((unit as usize) * 2).min(MAX_SIZE);
+        let buffered_str = buffered_size.to_string();
 
         let direct_opts = StoreWriteOptions::parse([
             "--backend",
@@ -1136,8 +1300,10 @@ mod tests {
             "8",
             "--warmup",
             "2",
+            "--unit-bytes",
+            &unit_str,
             "--size",
-            "4096",
+            &unit_str,
             "--slots",
             "4",
         ])
@@ -1150,15 +1316,20 @@ mod tests {
             panic!("expected measured dsync result");
         };
         assert_eq!(rep.count, 8);
-        assert_eq!(rep.size, 4096);
-        assert!(rep.file_counters.is_some());
+        assert_eq!(rep.unit_bytes, unit);
+        assert_eq!(rep.size, unit as usize);
+        let counters = rep.file_counters.unwrap();
+        assert_eq!(
+            counters.direct_writes + counters.paired_writes + counters.thread_writes,
+            8
+        );
         let lat = rep.latency.summary();
         assert!(lat.p50 <= lat.p99 && lat.p99 <= lat.p999);
         let text = rep.to_string();
         assert!(text.contains("store-write dsync:"));
         assert!(text.contains("p99.9="));
         assert!(text.contains("io:"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
 
         let buffered_opts = StoreWriteOptions::parse([
             "--backend",
@@ -1171,8 +1342,10 @@ mod tests {
             "6",
             "--warmup",
             "1",
+            "--unit-bytes",
+            &unit_str,
             "--size",
-            "8192",
+            &buffered_str,
             "--slots",
             "2",
         ])
@@ -1184,17 +1357,44 @@ mod tests {
             panic!("expected measured buffered dsync result");
         };
         assert_eq!(rep.count, 6);
-        assert_eq!(rep.size, 8192);
+        assert_eq!(rep.size, buffered_size);
         assert!(rep.file_counters.is_none());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    #[test]
+    fn dsync_rejects_symlink_to_regular_file() {
+        let dir = TempDir::new("symlink");
+        let real = dir.path.join("real.img");
+        let link = dir.path.join("link.img");
+        let unit = default_unit_bytes() as usize;
+        fs::write(&real, vec![0xABu8; unit * 2]).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let link_str = link.to_string_lossy().into_owned();
+        let opts = StoreWriteOptions::parse([
+            "--backend",
+            "dsync",
+            "--path",
+            &link_str,
+            "--count",
+            "2",
+            "--warmup",
+            "0",
+            "--slots",
+            "2",
+        ])
+        .unwrap();
+        let err = run(&opts).err().unwrap();
+        assert!(err.contains("symbolic link"), "unexpected err: {err}");
+        assert!(fs::read(&real).unwrap().iter().all(|&b| b == 0xAB));
     }
 
     #[test]
     fn all_without_device_runs_dsync_and_skips_nvme_backends() {
-        let dir = temp_dir("all");
-        let dir_str = dir.to_string_lossy().into_owned();
+        let dir = TempDir::new("all");
+        let dir_str = dir.path.to_string_lossy().into_owned();
 
         let opts = StoreWriteOptions::parse([
             "--backend",
@@ -1228,8 +1428,6 @@ mod tests {
             }
             BackendResult::Measured(_) => panic!("passthrough should skip without --device"),
         }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
 }

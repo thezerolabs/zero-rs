@@ -31,7 +31,8 @@ pub const MIN_LINK_SIZE: usize = 24;
 pub const DEFAULT_SIZE: usize = 64;
 
 /// Maximum payload size matching a single sealed 32 KiB RDMA fragment
-/// (`32_768 - 32 - 16`).
+/// (`32_768 - 32 - 16`). Link ping-pong prepends a 4-byte message length
+/// prefix on the wire, so a 32,720-byte link message spans two RDMA fragments.
 pub const MAX_SIZE: usize = 32_720;
 
 /// Default number of measured round trips (or CPU sealing iterations).
@@ -170,7 +171,7 @@ fn next_value(
         return Ok(val.to_owned());
     }
     match iter.next() {
-        Some(val) if !val.starts_with("--") => Ok(val),
+        Some(val) if !val.is_empty() && !val.starts_with("--") => Ok(val),
         _ => Err(format!("--{flag}: missing value")),
     }
 }
@@ -566,6 +567,7 @@ mod linux {
     const KIND_ASK: u32 = 0x5049_4E47;
     const KIND_ECHO: u32 = 0x4543_484F;
     const KIND_QUIT: u32 = 0x5155_4954;
+    const QUIT_ACK_SEQ: u64 = u64::MAX;
     const HEADER_BYTES: usize = 23;
     const PAIR_NAMES: [&str; 2] = ["node-0.pingpong.local", "node-1.pingpong.local"];
 
@@ -600,9 +602,6 @@ mod linux {
                 continue;
             }
             let is_sw = net::software_signs(&sysfs, &name, facts.vendor_id).is_software();
-            if is_sw {
-                saw_software = true;
-            }
             let mut found_ip: Option<IpAddr> = None;
             for port in 1..=facts.ports {
                 let Ok(pf) = verbs.query_port(&ctx, port) else {
@@ -635,6 +634,9 @@ mod linux {
             }
             let _ = verbs.close(ctx);
             if let Some(bind_ip) = found_ip {
+                if is_sw {
+                    saw_software = true;
+                }
                 let dev = DiscoveredDevice {
                     name,
                     bind_ip,
@@ -667,13 +669,19 @@ mod linux {
         }
         let verbs = LibVerbs::load().map_err(|why| format!("no RDMA library: {why}"))?;
         let sysfs = Sysfs::system();
-        let iface = net::interface_of(ip).map_err(|e| format!("lookup interface for {ip}: {e}"))?;
+        let Some(iface) =
+            net::interface_of(ip).map_err(|e| format!("lookup interface for {ip}: {e}"))?
+        else {
+            return Err(format!(
+                "--bind {ip}: no local network interface owns this address"
+            ));
+        };
         let cfg = RdmaConfig {
             mode: RdmaMode::Auto,
             software: allow_software,
             ..RdmaConfig::default()
         };
-        let chosen = select_device(&verbs, &sysfs, cfg, None, iface.as_ref(), Some(ip))
+        let chosen = select_device(&verbs, &sysfs, cfg, None, Some(&iface), Some(ip))
             .map_err(|rej| rej.reason)?;
         Ok(DiscoveredDevice {
             name: chosen.name,
@@ -918,6 +926,10 @@ mod linux {
                     }
                 }
                 KIND_QUIT => {
+                    if let Some(links) = self.links.get() {
+                        let ack = encode_msg(KIND_ECHO, self.me, QUIT_ACK_SEQ, HEADER_BYTES + 1);
+                        let _ = links.send(from, version, ack);
+                    }
                     self.quit.store(true, Ordering::Release);
                 }
                 _ => {}
@@ -1113,31 +1125,34 @@ mod linux {
                 .map_err(|e| format!("RDMA start failed: {e}"))?;
 
             let kick = encode_msg(KIND_KICK, me, 0, opts.size);
+            let mut last_kick: Option<Instant> = None;
             let res = (|| -> Result<PingPongOutcome, String> {
                 wait_for("RDMA session promotion with peer", opts.timeout, || {
-                    if echo.kicks.load(Ordering::Acquire) == 0 {
+                    let s = ep.stats();
+                    if s.rdma_peers == 1 && s.rdma_switches >= 3 {
+                        return true;
+                    }
+                    let due = last_kick.is_none_or(|t| t.elapsed() >= Duration::from_millis(50));
+                    if (s.connects == 0 || s.rdma_peers == 0) && due {
                         let ver = ep.version_for(to);
                         let _ = ep.as_peer_links().send(to, ver, kick.clone());
+                        last_kick = Some(Instant::now());
                     }
-                    let s = ep.stats();
-                    s.rdma_peers == 1 && s.rdma_switches >= 3
+                    false
                 })?;
 
                 if me == 0 {
                     let report =
                         measure_round_trips(&ep, &echo, &rx, opts, dev.name, dev.software)?;
-                    let before_quit = ep.stats().sent;
                     if ep
                         .send_checked(
                             1,
-                            encode_msg(KIND_QUIT, 0, 0, opts.size),
+                            encode_msg(KIND_QUIT, 0, QUIT_ACK_SEQ, HEADER_BYTES + 1),
                             Duration::from_secs(1),
                         )
                         .is_ok()
                     {
-                        let _ = wait_for("quit frame flush", Duration::from_millis(200), || {
-                            ep.stats().sent > before_quit
-                        });
+                        let _ = echo.wait_echo(&rx, QUIT_ACK_SEQ, Duration::from_millis(500));
                     }
                     Ok(PingPongOutcome::PingPong(report))
                 } else {
@@ -1213,10 +1228,29 @@ mod linux {
         }
 
         let res = (|| -> Result<PingPongOutcome, String> {
-            ep0.send_checked(1, encode_msg(KIND_KICK, 0, 0, opts.size), opts.timeout)?;
-            ep1.send_checked(0, encode_msg(KIND_KICK, 1, 0, opts.size), opts.timeout)?;
+            let kick0 = encode_msg(KIND_KICK, 0, 0, opts.size);
+            let kick1 = encode_msg(KIND_KICK, 1, 0, opts.size);
+            ep0.send_checked(1, kick0.clone(), opts.timeout)?;
+            ep1.send_checked(0, kick1.clone(), opts.timeout)?;
+            let mut last_retry = Instant::now();
             wait_for("initial link proof messages", opts.timeout, || {
-                echo0.kicks.load(Ordering::Acquire) >= 1 && echo1.kicks.load(Ordering::Acquire) >= 1
+                if echo0.kicks.load(Ordering::Acquire) >= 1
+                    && echo1.kicks.load(Ordering::Acquire) >= 1
+                {
+                    return true;
+                }
+                if last_retry.elapsed() >= Duration::from_millis(50) {
+                    if ep0.stats().connects == 0 {
+                        let ver = ep0.version_for(1);
+                        let _ = ep0.as_peer_links().send(1, ver, kick0.clone());
+                    }
+                    if ep1.stats().connects == 0 {
+                        let ver = ep1.version_for(0);
+                        let _ = ep1.as_peer_links().send(0, ver, kick1.clone());
+                    }
+                    last_retry = Instant::now();
+                }
+                false
             })?;
             wait_for(
                 "RDMA session promotion on all traffic classes",
@@ -1311,6 +1345,8 @@ mod tests {
         );
         assert!(PingPongOptions::parse(["--id", "0"]).is_err());
         assert!(PingPongOptions::parse(["--timeout-secs", "0"]).is_err());
+        assert!(PingPongOptions::parse(["--bind", ""]).is_err());
+        assert!(PingPongOptions::parse(["--count", ""]).is_err());
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

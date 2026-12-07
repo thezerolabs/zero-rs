@@ -59,6 +59,7 @@ fn cli_help_exits_zero_for_both_subcommands() {
 fn cli_store_write_runs_dsync_skips_nvme_and_refuses_unconfirmed_device() {
     let tmp = TempDir::new("store-write");
     let dir_arg = tmp.path.to_string_lossy().into_owned();
+    let unit_arg = zero_rs_bench::store_write::default_unit_bytes().to_string();
 
     let dsync = Command::new(bench_bin())
         .args([
@@ -71,8 +72,10 @@ fn cli_store_write_runs_dsync_skips_nvme_and_refuses_unconfirmed_device() {
             "4",
             "--warmup",
             "1",
+            "--unit-bytes",
+            &unit_arg,
             "--size",
-            "4096",
+            &unit_arg,
             "--slots",
             "2",
         ])
