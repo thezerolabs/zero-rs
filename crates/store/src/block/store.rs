@@ -1290,6 +1290,7 @@ impl<D: BlockDevice> BlockStore<D> {
             vec![HeaderCopy {
                 unit: frame_at,
                 header,
+                marked: false,
             }],
         )?;
         let mut w2 = Vec::new();
@@ -2361,7 +2362,9 @@ pub fn dump_device_summary_with<D: BlockDevice + ?Sized>(
                         closed_by_mark = true;
                     }
                 }
-                ItemKind::Frame { header: fh, whole } => {
+                ItemKind::Frame {
+                    header: fh, whole, ..
+                } => {
                     total_frames = total_frames.saturating_add(1);
                     total_records = total_records.saturating_add(u64::from(fh.count));
                     if *whole {
