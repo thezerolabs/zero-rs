@@ -44,7 +44,7 @@ pub(crate) fn same_placement_key(
 ) -> bool {
     match rule {
         PartitionRule::WholeKey => topic == key,
-        PartitionRule::Prefix { .. } => {
+        _ => {
             matches!((key_pk, rule.placement_key(topic)), (Ok(a), Ok(b)) if a == b)
         }
     }
