@@ -90,7 +90,7 @@ fn oracle_single_ring(
     max_frames: usize,
 ) -> Option<(bool, Vec<Vec<u8>>)> {
     let cap = ring.len();
-    if cap < FRAME_HEADER_LEN || cap > MAX_RING_CAP || !cap.is_power_of_two() {
+    if !(FRAME_HEADER_LEN..=MAX_RING_CAP).contains(&cap) || !cap.is_power_of_two() {
         return None;
     }
     let ceiling = cap - FRAME_HEADER_LEN;
@@ -144,7 +144,7 @@ fn fuzz_full_image(bytes: &[u8]) {
     };
     let h = decoded.header;
     assert!(h.cap.is_power_of_two() && (MIN_RING_CAP..=MAX_RING_CAP).contains(&h.cap));
-    assert!(h.max_frame >= 1 && h.max_frame <= h.cap - FRAME_HEADER_LEN);
+    assert!((1..=h.cap - FRAME_HEADER_LEN).contains(&h.max_frame));
     assert_eq!(mapping_size(h.cap), Some(bytes.len()));
 
     for ring in [&decoded.c2s, &decoded.s2c] {
@@ -411,7 +411,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
             .build(),
     );
 
-    // 10. Mode 1: u64::MAX monotonic overflow edge.
+    // 10. Mode 1: truncated 2-byte header right at the u64::MAX index ceiling.
     seeds.push(
         Script::new()
             .byte(1)

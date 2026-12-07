@@ -43,7 +43,7 @@ use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Magic bytes at offset 0 of every shared-memory mapping header.
 pub const MAGIC: [u8; 8] = *b"ZRSHM001";
@@ -98,6 +98,10 @@ pub const OFFSET_RESERVED_START: usize = CACHE_LINE * 7;
 
 /// Maximum number of file descriptors sent or received in one `SCM_RIGHTS` call.
 pub const MAX_PASS_FDS: usize = 4;
+
+/// Maximum bytes drained per [`ShmWake::drain`] call on pipe-backed wakeups,
+/// preventing a hostile writer from pinning the reader thread indefinitely.
+pub const MAX_PIPE_DRAIN: usize = 64 * 1024;
 
 /// Stack control-message buffer size in bytes (comfortably exceeds
 /// `CMSG_SPACE(MAX_PASS_FDS * size_of::<RawFd>())` on 64-bit Unix).
@@ -389,7 +393,7 @@ pub fn decode_single_ring(
     max_frames: usize,
 ) -> Result<DecodedRing, ShmError> {
     let cap = ring.len();
-    if cap < FRAME_HEADER_LEN || cap > MAX_RING_CAP || !cap.is_power_of_two() {
+    if !(FRAME_HEADER_LEN..=MAX_RING_CAP).contains(&cap) || !cap.is_power_of_two() {
         return Err(ShmError::Protocol("invalid single-ring capacity"));
     }
     let ceiling = cap - FRAME_HEADER_LEN;
@@ -516,7 +520,7 @@ unsafe impl Send for RawMap {}
 unsafe impl Sync for RawMap {}
 
 impl RawMap {
-    fn map_fd(fd: RawFd, len: usize) -> io::Result<RawMap> {
+    fn map_fd(fd: BorrowedFd<'_>, len: usize) -> io::Result<RawMap> {
         if len == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -533,7 +537,7 @@ impl RawMap {
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                fd,
+                fd.as_raw_fd(),
                 0,
             )
         };
@@ -545,23 +549,29 @@ impl RawMap {
         Ok(RawMap { base, len })
     }
 
+    /// Loads an 8-byte aligned atomic word at `offset`.
+    ///
+    /// # Safety
+    /// `offset` must be a multiple of 8 and satisfy `offset + 8 <= self.len`.
     #[inline]
-    fn load_u64(&self, offset: usize, order: Ordering) -> u64 {
+    unsafe fn load_u64(&self, offset: usize, order: Ordering) -> u64 {
         debug_assert!(offset.is_multiple_of(8) && offset + 8 <= self.len);
-        // SAFETY: `self.base` is page-aligned (`>= 4096`), all callers pass a
-        // constant 64-byte-aligned header offset (`64..=384`) strictly inside
-        // `HEADER_SIZE <= self.len`, and the slot is valid for 8-byte atomic
-        // access for the entire lifetime of `self`.
+        // SAFETY: `self.base` is page-aligned (`>= 4096`); caller guarantees
+        // `offset` is 8-byte aligned and `offset + 8 <= self.len`.
         unsafe {
             let slot = self.base.as_ptr().add(offset).cast::<u64>();
             AtomicU64::from_ptr(slot).load(order)
         }
     }
 
+    /// Stores an 8-byte aligned atomic word at `offset`.
+    ///
+    /// # Safety
+    /// `offset` must be a multiple of 8 and satisfy `offset + 8 <= self.len`.
     #[inline]
-    fn store_u64(&self, offset: usize, val: u64, order: Ordering) {
+    unsafe fn store_u64(&self, offset: usize, val: u64, order: Ordering) {
         debug_assert!(offset.is_multiple_of(8) && offset + 8 <= self.len);
-        // SAFETY: same alignment, bounds, and lifetime proof as `load_u64`.
+        // SAFETY: same alignment, bounds, and lifetime guarantee as `load_u64`.
         unsafe {
             let slot = self.base.as_ptr().add(offset).cast::<u64>();
             AtomicU64::from_ptr(slot).store(val, order);
@@ -570,7 +580,10 @@ impl RawMap {
 
     /// Copies `dst.len()` bytes starting at `offset` into process-owned memory
     /// using per-byte relaxed atomic loads (zero `&[u8]` into mapped memory).
-    fn read_bytes(&self, offset: usize, dst: &mut [u8]) {
+    ///
+    /// # Safety
+    /// Caller must guarantee `offset + dst.len() <= self.len`.
+    unsafe fn read_bytes(&self, offset: usize, dst: &mut [u8]) {
         debug_assert!(offset.checked_add(dst.len()).is_some_and(|e| e <= self.len));
         let base = self.base.as_ptr();
         for (i, slot) in dst.iter_mut().enumerate() {
@@ -583,7 +596,10 @@ impl RawMap {
 
     /// Copies `src` into shared memory starting at `offset` using per-byte
     /// relaxed atomic stores (zero `&mut [u8]` into mapped memory).
-    fn write_bytes(&self, offset: usize, src: &[u8]) {
+    ///
+    /// # Safety
+    /// Caller must guarantee `offset + src.len() <= self.len`.
+    unsafe fn write_bytes(&self, offset: usize, src: &[u8]) {
         debug_assert!(offset.checked_add(src.len()).is_some_and(|e| e <= self.len));
         let base = self.base.as_ptr();
         for (i, &byte) in src.iter().enumerate() {
@@ -596,27 +612,41 @@ impl RawMap {
         }
     }
 
-    fn read_ring_wrap(&self, data_offset: usize, cap: usize, pos: u64, dst: &mut [u8]) {
-        debug_assert!(cap.is_power_of_two() && dst.len() <= cap);
+    /// Copies `dst.len()` bytes out of a power-of-two ring starting at `pos`.
+    ///
+    /// # Safety
+    /// `cap` must be a power of two, `dst.len() <= cap`, and
+    /// `data_offset + cap <= self.len`.
+    unsafe fn read_ring_wrap(&self, data_offset: usize, cap: usize, pos: u64, dst: &mut [u8]) {
+        debug_assert!(cap.is_power_of_two() && dst.len() <= cap && data_offset + cap <= self.len);
         let mask = (cap - 1) as u64;
         let start = (pos & mask) as usize;
         let first = dst.len().min(cap - start);
-        self.read_bytes(data_offset + start, &mut dst[..first]);
+        // SAFETY: `start + first <= cap` and `data_offset + cap <= self.len`.
+        unsafe { self.read_bytes(data_offset + start, &mut dst[..first]) };
         let second = dst.len() - first;
         if second > 0 {
-            self.read_bytes(data_offset, &mut dst[first..]);
+            // SAFETY: `second <= start < cap` and `data_offset + cap <= self.len`.
+            unsafe { self.read_bytes(data_offset, &mut dst[first..]) };
         }
     }
 
-    fn write_ring_wrap(&self, data_offset: usize, cap: usize, pos: u64, src: &[u8]) {
-        debug_assert!(cap.is_power_of_two() && src.len() <= cap);
+    /// Copies `src` into a power-of-two ring starting at `pos`.
+    ///
+    /// # Safety
+    /// `cap` must be a power of two, `src.len() <= cap`, and
+    /// `data_offset + cap <= self.len`.
+    unsafe fn write_ring_wrap(&self, data_offset: usize, cap: usize, pos: u64, src: &[u8]) {
+        debug_assert!(cap.is_power_of_two() && src.len() <= cap && data_offset + cap <= self.len);
         let mask = (cap - 1) as u64;
         let start = (pos & mask) as usize;
         let first = src.len().min(cap - start);
-        self.write_bytes(data_offset + start, &src[..first]);
+        // SAFETY: `start + first <= cap` and `data_offset + cap <= self.len`.
+        unsafe { self.write_bytes(data_offset + start, &src[..first]) };
         let second = src.len() - first;
         if second > 0 {
-            self.write_bytes(data_offset, &src[first..]);
+            // SAFETY: `second <= start < cap` and `data_offset + cap <= self.len`.
+            unsafe { self.write_bytes(data_offset, &src[first..]) };
         }
     }
 }
@@ -665,6 +695,11 @@ impl RingLayout {
 }
 
 /// Single-producer write half of one shared-memory ring.
+///
+/// Dropping a `ShmSender` does **not** automatically mark the ring closed;
+/// callers that want the peer to observe [`ReadStatus::Closed`] must invoke
+/// [`ShmSender::close`] explicitly (followed by [`ShmWake::notify`] when using
+/// a wakeup handle).
 pub struct ShmSender {
     map: Arc<RawMap>,
     layout: RingLayout,
@@ -725,23 +760,30 @@ impl ShmSender {
                 max: self.layout.max_frame,
             });
         }
-        match self
-            .map
-            .load_u64(self.layout.closed_offset, Ordering::Acquire)
-        {
+        // SAFETY: `closed_offset`, `tail_offset`, and `head_offset` are constant
+        // 64-byte-aligned header slots strictly inside `HEADER_SIZE <= map.len`.
+        let closed_raw = unsafe {
+            self.map
+                .load_u64(self.layout.closed_offset, Ordering::Acquire)
+        };
+        match closed_raw {
             0 => {}
-            1 => return Err(ShmError::Closed),
+            1 => return Err(self.fail("peer modified producer closed flag")),
             _ => return Err(self.fail("invalid closed flag")),
         }
-        let shm_tail = self
-            .map
-            .load_u64(self.layout.tail_offset, Ordering::Relaxed);
+        // SAFETY: `tail_offset` is a 64-byte-aligned header slot inside `map.len`.
+        let shm_tail = unsafe {
+            self.map
+                .load_u64(self.layout.tail_offset, Ordering::Relaxed)
+        };
         if shm_tail != self.local_tail {
             return Err(self.fail("peer modified producer tail index"));
         }
-        let peer_head = self
-            .map
-            .load_u64(self.layout.head_offset, Ordering::Acquire);
+        // SAFETY: `head_offset` is a 64-byte-aligned header slot inside `map.len`.
+        let peer_head = unsafe {
+            self.map
+                .load_u64(self.layout.head_offset, Ordering::Acquire)
+        };
         if peer_head < self.last_seen_head {
             return Err(self.fail("peer moved consumer head backwards"));
         }
@@ -760,33 +802,49 @@ impl ShmSender {
             .ok_or_else(|| self.fail("ring index overflow"))?;
 
         let hdr = (payload.len() as u32).to_le_bytes();
-        self.map.write_ring_wrap(
-            self.layout.data_offset,
-            self.layout.cap,
-            self.local_tail,
-            &hdr,
-        );
-        if !payload.is_empty() {
+        // SAFETY: `layout.cap` is validated power of two with
+        // `data_offset + cap <= map.len`, and `hdr.len() == 4 <= cap`.
+        unsafe {
             self.map.write_ring_wrap(
                 self.layout.data_offset,
                 self.layout.cap,
-                self.local_tail + FRAME_HEADER_LEN as u64,
-                payload,
+                self.local_tail,
+                &hdr,
             );
         }
+        if !payload.is_empty() {
+            // SAFETY: `payload.len() <= max_frame < cap` and `data_offset + cap <= map.len`.
+            unsafe {
+                self.map.write_ring_wrap(
+                    self.layout.data_offset,
+                    self.layout.cap,
+                    self.local_tail + FRAME_HEADER_LEN as u64,
+                    payload,
+                );
+            }
+        }
         self.local_tail = new_tail;
-        self.map
-            .store_u64(self.layout.tail_offset, new_tail, Ordering::Release);
+        // SAFETY: `tail_offset` is a 64-byte-aligned header slot inside `map.len`.
+        unsafe {
+            self.map
+                .store_u64(self.layout.tail_offset, new_tail, Ordering::Release);
+        }
         Ok(true)
     }
 
     /// Marks this directional ring closed so the peer observes
     /// [`ReadStatus::Closed`] once it drains all previously written frames.
+    ///
+    /// Not called automatically by `Drop`. When using [`ShmWake`], call
+    /// [`ShmWake::notify`] *after* `close()`.
     pub fn close(&mut self) {
         if !self.closed_local {
             self.closed_local = true;
-            self.map
-                .store_u64(self.layout.closed_offset, 1, Ordering::Release);
+            // SAFETY: `closed_offset` is a 64-byte-aligned header slot inside `map.len`.
+            unsafe {
+                self.map
+                    .store_u64(self.layout.closed_offset, 1, Ordering::Release);
+            }
         }
     }
 }
@@ -796,6 +854,8 @@ pub struct ShmReceiver {
     map: Arc<RawMap>,
     layout: RingLayout,
     local_head: u64,
+    last_seen_tail: u64,
+    closed_seen: bool,
     faulted: bool,
 }
 
@@ -805,6 +865,8 @@ impl fmt::Debug for ShmReceiver {
             .field("cap", &self.layout.cap)
             .field("max_frame", &self.layout.max_frame)
             .field("local_head", &self.local_head)
+            .field("last_seen_tail", &self.last_seen_tail)
+            .field("closed_seen", &self.closed_seen)
             .field("faulted", &self.faulted)
             .finish()
     }
@@ -834,31 +896,59 @@ impl ShmReceiver {
     /// Attempts to read one complete frame into caller-owned `out` without blocking.
     ///
     /// Copies header and payload bytes out of shared memory before validating
-    /// or returning them; `out` is cleared before writing. Any peer lie
-    /// (backwards `tail`, `tail - head > cap`, tampered `head`, bad `closed`,
-    /// truncated frame header, `frame_len > max_frame`, or `frame_len` past
-    /// unread bytes) latches the receiver faulted and returns
-    /// [`ShmError::Protocol`].
+    /// or returning them; `out` is cleared before writing. Loads `closed`
+    /// (`Acquire`) *before* `tail` (`Acquire`) to pair with the producer's
+    /// `tail` (`Release`) then `closed` (`Release`) ordering so the final frame
+    /// before a graceful close is never lost. Any peer lie (backwards `tail`,
+    /// `tail - head > cap`, tampered `head`, bad or reverted `closed`, `tail`
+    /// advancing after `closed == 1`, truncated frame header,
+    /// `frame_len > max_frame`, or `frame_len` past unread bytes) latches the
+    /// receiver faulted and returns [`ShmError::Protocol`].
     pub fn try_read(&mut self, out: &mut Vec<u8>) -> Result<ReadStatus, ShmError> {
         out.clear();
         if self.faulted {
             return Err(ShmError::Protocol("link already faulted"));
         }
-        let shm_head = self
-            .map
-            .load_u64(self.layout.head_offset, Ordering::Relaxed);
+        // SAFETY: `head_offset` is a 64-byte-aligned header slot inside `map.len`.
+        let shm_head = unsafe {
+            self.map
+                .load_u64(self.layout.head_offset, Ordering::Relaxed)
+        };
         if shm_head != self.local_head {
             return Err(self.fail("peer modified consumer head index"));
         }
-        let peer_tail = self
-            .map
-            .load_u64(self.layout.tail_offset, Ordering::Acquire);
-        let closed_raw = self
-            .map
-            .load_u64(self.layout.closed_offset, Ordering::Acquire);
+        // Load `closed` BEFORE `tail` (both Acquire): if we observe `closed == 1`,
+        // it synchronizes-with the producer's `closed.store(1, Release)`, so the
+        // subsequent `tail` load is guaranteed to observe every frame published
+        // prior to `close()`.
+        // SAFETY: `closed_offset` is a 64-byte-aligned header slot inside `map.len`.
+        let closed_raw = unsafe {
+            self.map
+                .load_u64(self.layout.closed_offset, Ordering::Acquire)
+        };
+        // SAFETY: `tail_offset` is a 64-byte-aligned header slot inside `map.len`.
+        let peer_tail = unsafe {
+            self.map
+                .load_u64(self.layout.tail_offset, Ordering::Acquire)
+        };
         let (avail, is_closed) =
             validate_ring_indices(self.local_head, peer_tail, closed_raw, self.layout.cap)
                 .inspect_err(|_| self.faulted = true)?;
+        if peer_tail < self.last_seen_tail {
+            return Err(self.fail("peer moved producer tail backwards"));
+        }
+        if self.closed_seen {
+            if !is_closed {
+                return Err(self.fail("peer cleared closed flag"));
+            }
+            if peer_tail != self.last_seen_tail {
+                return Err(self.fail("peer advanced tail after close"));
+            }
+        }
+        self.last_seen_tail = peer_tail;
+        if is_closed {
+            self.closed_seen = true;
+        }
         if avail == 0 {
             return Ok(if is_closed {
                 ReadStatus::Closed
@@ -870,12 +960,16 @@ impl ShmReceiver {
             return Err(self.fail("truncated frame header"));
         }
         let mut hdr = [0u8; FRAME_HEADER_LEN];
-        self.map.read_ring_wrap(
-            self.layout.data_offset,
-            self.layout.cap,
-            self.local_head,
-            &mut hdr,
-        );
+        // SAFETY: `layout.cap` is validated power of two with
+        // `data_offset + cap <= map.len`, and `hdr.len() == 4 <= cap`.
+        unsafe {
+            self.map.read_ring_wrap(
+                self.layout.data_offset,
+                self.layout.cap,
+                self.local_head,
+                &mut hdr,
+            );
+        }
         let len = validate_frame_len(hdr, avail, self.layout.max_frame)
             .inspect_err(|_| self.faulted = true)?;
         let payload_pos = self
@@ -888,12 +982,18 @@ impl ShmReceiver {
 
         if len > 0 {
             out.resize(len, 0);
-            self.map
-                .read_ring_wrap(self.layout.data_offset, self.layout.cap, payload_pos, out);
+            // SAFETY: `len <= max_frame < cap` and `data_offset + cap <= map.len`.
+            unsafe {
+                self.map
+                    .read_ring_wrap(self.layout.data_offset, self.layout.cap, payload_pos, out);
+            }
         }
         self.local_head = new_head;
-        self.map
-            .store_u64(self.layout.head_offset, new_head, Ordering::Release);
+        // SAFETY: `head_offset` is a 64-byte-aligned header slot inside `map.len`.
+        unsafe {
+            self.map
+                .store_u64(self.layout.head_offset, new_head, Ordering::Release);
+        }
         Ok(ReadStatus::Frame)
     }
 }
@@ -909,23 +1009,38 @@ pub struct ShmMapping {
 }
 
 impl ShmMapping {
-    /// Creates a new server-side owner-only (`0600`) mapping backed by a sealed
-    /// `memfd` on Linux (falling back to an unlinked temp file if `memfd_create`
-    /// is unavailable) or an unlinked temp file on macOS.
+    /// Creates a new server-side owner-only (`0600`) mapping backed by a
+    /// pre-allocated, size-sealed `memfd` on Linux (`F_SEAL_SHRINK |
+    /// F_SEAL_GROW | F_SEAL_SEAL`, never silently falling back to an unsealed
+    /// file), or an immediately unlinked temp file on non-Linux platforms.
+    ///
+    /// Callers on Linux that explicitly want an unsealed directory-backed file
+    /// must call [`ShmMapping::create_in`] together with
+    /// [`ShmMapping::attach_unsealed`].
     ///
     /// Returns the server's [`ShmMapping`] alongside the [`OwnedFd`] to hand to
-    /// the client over a Unix socket (`SCM_RIGHTS`).
+    /// the client over a Unix socket (`SCM_RIGHTS`). The caller must transfer
+    /// `fd` through a synchronizing handoff (such as `send_fds`/`recv_fds`) so
+    /// header initialization happens-before the peer's `attach`.
     pub fn create(config: ShmConfig) -> Result<(ShmMapping, OwnedFd), ShmError> {
         let total = config.validate()?;
         #[cfg(target_os = "linux")]
-        if let Some(fd) = try_create_sealed_memfd(total)? {
-            return init_server_mapping(fd, config, total);
+        {
+            let fd = create_sealed_memfd(total)?;
+            init_server_mapping(fd, config, total)
         }
-        ShmMapping::create_in(&std::env::temp_dir(), config)
+        #[cfg(not(target_os = "linux"))]
+        {
+            ShmMapping::create_in(&std::env::temp_dir(), config)
+        }
     }
 
     /// Creates a new server-side owner-only (`0600`) mapping backed by an
-    /// immediately unlinked file inside `dir`.
+    /// immediately unlinked regular file inside `dir`.
+    ///
+    /// Regular files cannot carry `memfd` size seals (`F_SEAL_SHRINK`); peers
+    /// attaching to a descriptor from `create_in` on Linux must opt in via
+    /// [`ShmMapping::attach_unsealed`] and trust the peer not to truncate it.
     pub fn create_in(dir: &Path, config: ShmConfig) -> Result<(ShmMapping, OwnedFd), ShmError> {
         let total = config.validate()?;
         let file = create_unlinked_file(dir, total)?;
@@ -934,111 +1049,35 @@ impl ShmMapping {
     }
 
     /// Attaches to an existing shared-memory mapping descriptor received from a
-    /// peer, checking regular-file type, owner-only permissions (`mode & 0o077 == 0`),
+    /// peer.
+    ///
+    /// On Linux, verifies `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` via
+    /// `F_GET_SEALS` **strictly before** `fstat` so a hostile peer cannot
+    /// truncate the backing file and trigger `SIGBUS`. Also checks regular-file
+    /// type, strict owner-only non-executable permissions (`mode & 0o7177 == 0`),
     /// file size bounds, header validity, reserved zero padding, and initial
-    /// ring indices before exposing the endpoint.
+    /// ring indices.
+    ///
+    /// Callers accepting descriptors across security boundaries should also
+    /// verify [`ShmMapping::owner_uid`] matches the expected peer UID from
+    /// [`peer_credentials`]. Assumes the descriptor was transferred via a
+    /// synchronizing handoff (such as `SCM_RIGHTS`) after header creation.
     pub fn attach(fd: BorrowedFd<'_>, role: Role) -> Result<ShmMapping, ShmError> {
-        let stat = fstat_fd(fd.as_raw_fd())?;
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "st_mode is u32 on Linux and u16 on macOS"
-        )]
-        let mode = stat.st_mode as u32;
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "S_IFMT and S_IFREG match st_mode width per platform"
-        )]
-        if (mode & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
-            return Err(ShmError::Permissions("mapping fd is not a regular file"));
-        }
-        if (mode & 0o077) != 0 {
-            return Err(ShmError::Permissions(
-                "mapping file must not be accessible to group or others",
-            ));
-        }
-        if stat.st_size < HEADER_SIZE as libc::off_t {
-            return Err(ShmError::Protocol("mapping file shorter than header"));
-        }
-        let max_total =
-            mapping_size(MAX_RING_CAP).ok_or(ShmError::Protocol("mapping size overflow"))?;
-        let file_size = usize::try_from(stat.st_size)
-            .map_err(|_| ShmError::Protocol("mapping size overflow"))?;
-        if file_size > max_total {
-            return Err(ShmError::Protocol("mapping file exceeds maximum size"));
-        }
+        attach_inner(fd, role, true)
+    }
 
-        let map = Arc::new(RawMap::map_fd(fd.as_raw_fd(), file_size)?);
-        fence(Ordering::Acquire);
-
-        let mut meta = [0u8; META_SIZE];
-        map.read_bytes(0, &mut meta);
-        let header = parse_header(&meta)?;
-        let expected =
-            mapping_size(header.cap).ok_or(ShmError::Protocol("mapping size overflow"))?;
-        if file_size != expected {
-            return Err(ShmError::Protocol(
-                "mapping file size does not match header capacity",
-            ));
-        }
-
-        // Verify reserved padding bytes 448..4096 via stack chunks (zero shm slices).
-        let mut pad = [0u8; 256];
-        let mut off = OFFSET_RESERVED_START;
-        while off < HEADER_SIZE {
-            let chunk = pad.len().min(HEADER_SIZE - off);
-            map.read_bytes(off, &mut pad[..chunk]);
-            if pad[..chunk].iter().any(|&b| b != 0) {
-                return Err(ShmError::Protocol("nonzero reserved header padding"));
-            }
-            off += chunk;
-        }
-
-        let (tx_layout, rx_layout) = match role {
-            Role::Server => (
-                RingLayout::s2c(header.cap, header.max_frame),
-                RingLayout::c2s(header.cap, header.max_frame),
-            ),
-            Role::Client => (
-                RingLayout::c2s(header.cap, header.max_frame),
-                RingLayout::s2c(header.cap, header.max_frame),
-            ),
-        };
-
-        let tx_head = map.load_u64(tx_layout.head_offset, Ordering::Acquire);
-        let tx_tail = map.load_u64(tx_layout.tail_offset, Ordering::Acquire);
-        let tx_closed = map.load_u64(tx_layout.closed_offset, Ordering::Acquire);
-        let (_, tx_is_closed) = validate_ring_indices(tx_head, tx_tail, tx_closed, header.cap)?;
-
-        let rx_head = map.load_u64(rx_layout.head_offset, Ordering::Acquire);
-        let rx_tail = map.load_u64(rx_layout.tail_offset, Ordering::Acquire);
-        let rx_closed = map.load_u64(rx_layout.closed_offset, Ordering::Acquire);
-        validate_ring_indices(rx_head, rx_tail, rx_closed, header.cap)?;
-
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "st_uid width may vary across Unix platforms"
-        )]
-        let owner_uid = stat.st_uid as u32;
-
-        Ok(ShmMapping {
-            role,
-            header,
-            owner_uid,
-            tx: ShmSender {
-                map: Arc::clone(&map),
-                layout: tx_layout,
-                local_tail: tx_tail,
-                last_seen_head: tx_head,
-                closed_local: tx_is_closed,
-                faulted: false,
-            },
-            rx: ShmReceiver {
-                map,
-                layout: rx_layout,
-                local_head: rx_head,
-                faulted: false,
-            },
-        })
+    /// Attaches to an existing shared-memory mapping descriptor **without**
+    /// requiring Linux `memfd` size seals (`F_SEAL_SHRINK | F_SEAL_GROW |
+    /// F_SEAL_SEAL`).
+    ///
+    /// Use only for mappings created with [`ShmMapping::create_in`] (or on
+    /// non-Linux platforms without `memfd` sealing) where the peer is trusted
+    /// not to truncate the backing file (truncating a `MAP_SHARED` file can
+    /// raise `SIGBUS`). All permission (`mode & 0o7177 == 0`), size, header,
+    /// and index checks still apply; verify [`ShmMapping::owner_uid`] against
+    /// [`peer_credentials`] as with [`ShmMapping::attach`].
+    pub fn attach_unsealed(fd: BorrowedFd<'_>, role: Role) -> Result<ShmMapping, ShmError> {
+        attach_inner(fd, role, false)
     }
 
     /// Which role this endpoint holds.
@@ -1052,6 +1091,10 @@ impl ShmMapping {
     }
 
     /// Owner user ID reported by `fstat` when creating or attaching.
+    ///
+    /// Callers receiving a mapping from another process should check this value
+    /// against the UID returned by [`peer_credentials`] (or the expected server
+    /// UID) before reading or writing frames.
     pub fn owner_uid(&self) -> u32 {
         self.owner_uid
     }
@@ -1082,21 +1125,153 @@ impl ShmMapping {
     }
 }
 
+fn attach_inner(
+    fd: BorrowedFd<'_>,
+    role: Role,
+    require_seals: bool,
+) -> Result<ShmMapping, ShmError> {
+    #[cfg(target_os = "linux")]
+    if require_seals {
+        verify_size_seals(fd)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = require_seals;
+
+    let stat = fstat_fd(fd)?;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "st_mode is u32 on Linux and u16 on macOS"
+    )]
+    let mode = stat.st_mode as u32;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "S_IFMT and S_IFREG match st_mode width per platform"
+    )]
+    if (mode & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        return Err(ShmError::Permissions("mapping fd is not a regular file"));
+    }
+    if (mode & 0o7177) != 0 {
+        return Err(ShmError::Permissions(
+            "mapping file must be owner-only and non-executable without special bits",
+        ));
+    }
+    if stat.st_size < HEADER_SIZE as libc::off_t {
+        return Err(ShmError::Protocol("mapping file shorter than header"));
+    }
+    let max_total =
+        mapping_size(MAX_RING_CAP).ok_or(ShmError::Protocol("mapping size overflow"))?;
+    let file_size =
+        usize::try_from(stat.st_size).map_err(|_| ShmError::Protocol("mapping size overflow"))?;
+    if file_size > max_total {
+        return Err(ShmError::Protocol("mapping file exceeds maximum size"));
+    }
+
+    let map = Arc::new(RawMap::map_fd(fd, file_size)?);
+    // Ordering contract: external fd handoff (e.g. `SCM_RIGHTS` send/recv)
+    // provides the happens-before edge from `init_server_mapping` to `attach`;
+    // this acquire fence adds local hardware/compiler ordering before header loads.
+    fence(Ordering::Acquire);
+
+    let mut meta = [0u8; META_SIZE];
+    // SAFETY: `file_size >= HEADER_SIZE > META_SIZE`.
+    unsafe { map.read_bytes(0, &mut meta) };
+    let header = parse_header(&meta)?;
+    let expected = mapping_size(header.cap).ok_or(ShmError::Protocol("mapping size overflow"))?;
+    if file_size != expected {
+        return Err(ShmError::Protocol(
+            "mapping file size does not match header capacity",
+        ));
+    }
+
+    // Verify reserved padding bytes 448..4096 via stack chunks (zero shm slices).
+    let mut pad = [0u8; 256];
+    let mut off = OFFSET_RESERVED_START;
+    while off < HEADER_SIZE {
+        let chunk = pad.len().min(HEADER_SIZE - off);
+        // SAFETY: `off + chunk <= HEADER_SIZE <= file_size`.
+        unsafe { map.read_bytes(off, &mut pad[..chunk]) };
+        if pad[..chunk].iter().any(|&b| b != 0) {
+            return Err(ShmError::Protocol("nonzero reserved header padding"));
+        }
+        off += chunk;
+    }
+
+    let (tx_layout, rx_layout) = match role {
+        Role::Server => (
+            RingLayout::s2c(header.cap, header.max_frame),
+            RingLayout::c2s(header.cap, header.max_frame),
+        ),
+        Role::Client => (
+            RingLayout::c2s(header.cap, header.max_frame),
+            RingLayout::s2c(header.cap, header.max_frame),
+        ),
+    };
+
+    // SAFETY: all ring layout offsets are 64-byte-aligned constants inside `HEADER_SIZE`.
+    let (tx_closed, tx_tail, tx_head, rx_closed, rx_tail, rx_head) = unsafe {
+        (
+            map.load_u64(tx_layout.closed_offset, Ordering::Acquire),
+            map.load_u64(tx_layout.tail_offset, Ordering::Acquire),
+            map.load_u64(tx_layout.head_offset, Ordering::Acquire),
+            map.load_u64(rx_layout.closed_offset, Ordering::Acquire),
+            map.load_u64(rx_layout.tail_offset, Ordering::Acquire),
+            map.load_u64(rx_layout.head_offset, Ordering::Acquire),
+        )
+    };
+    let (_, tx_is_closed) = validate_ring_indices(tx_head, tx_tail, tx_closed, header.cap)?;
+    let (_, rx_is_closed) = validate_ring_indices(rx_head, rx_tail, rx_closed, header.cap)?;
+
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "st_uid width may vary across Unix platforms"
+    )]
+    let owner_uid = stat.st_uid as u32;
+
+    Ok(ShmMapping {
+        role,
+        header,
+        owner_uid,
+        tx: ShmSender {
+            map: Arc::clone(&map),
+            layout: tx_layout,
+            local_tail: tx_tail,
+            last_seen_head: tx_head,
+            closed_local: tx_is_closed,
+            faulted: false,
+        },
+        rx: ShmReceiver {
+            map,
+            layout: rx_layout,
+            local_head: rx_head,
+            last_seen_tail: rx_tail,
+            closed_seen: rx_is_closed,
+            faulted: false,
+        },
+    })
+}
+
 fn init_server_mapping(
     fd: OwnedFd,
     config: ShmConfig,
     total: usize,
 ) -> Result<(ShmMapping, OwnedFd), ShmError> {
-    let stat = fstat_fd(fd.as_raw_fd())?;
+    let stat = fstat_fd(fd.as_fd())?;
     let meta = encode_header(config.ring_cap, config.max_frame)?;
-    let map = Arc::new(RawMap::map_fd(fd.as_raw_fd(), total)?);
-    map.write_bytes(0, &meta);
-    map.store_u64(OFFSET_C2S_TAIL, 0, Ordering::Relaxed);
-    map.store_u64(OFFSET_C2S_HEAD, 0, Ordering::Relaxed);
-    map.store_u64(OFFSET_C2S_CLOSED, 0, Ordering::Relaxed);
-    map.store_u64(OFFSET_S2C_TAIL, 0, Ordering::Relaxed);
-    map.store_u64(OFFSET_S2C_HEAD, 0, Ordering::Relaxed);
-    map.store_u64(OFFSET_S2C_CLOSED, 0, Ordering::Relaxed);
+    let map = Arc::new(RawMap::map_fd(fd.as_fd(), total)?);
+    // SAFETY: `total >= HEADER_SIZE > META_SIZE` and every index offset is a
+    // 64-byte-aligned constant inside `HEADER_SIZE`.
+    unsafe {
+        map.write_bytes(0, &meta);
+        map.store_u64(OFFSET_C2S_TAIL, 0, Ordering::Relaxed);
+        map.store_u64(OFFSET_C2S_HEAD, 0, Ordering::Relaxed);
+        map.store_u64(OFFSET_C2S_CLOSED, 0, Ordering::Relaxed);
+        map.store_u64(OFFSET_S2C_TAIL, 0, Ordering::Relaxed);
+        map.store_u64(OFFSET_S2C_HEAD, 0, Ordering::Relaxed);
+        map.store_u64(OFFSET_S2C_CLOSED, 0, Ordering::Relaxed);
+    }
+    // External fd handoff (e.g. `SCM_RIGHTS` send/recv) establishes the
+    // cross-process happens-before edge; this release fence orders header
+    // stores before returning `fd` to the caller.
     fence(Ordering::Release);
 
     #[allow(
@@ -1126,6 +1301,8 @@ fn init_server_mapping(
             map,
             layout: RingLayout::c2s(config.ring_cap, config.max_frame),
             local_head: 0,
+            last_seen_tail: 0,
+            closed_seen: false,
             faulted: false,
         },
     };
@@ -1133,18 +1310,55 @@ fn init_server_mapping(
 }
 
 #[cfg(target_os = "linux")]
-fn try_create_sealed_memfd(total: usize) -> io::Result<Option<OwnedFd>> {
+fn verify_size_seals(fd: BorrowedFd<'_>) -> Result<(), ShmError> {
+    // SAFETY: `F_GET_SEALS` queries immutable kernel inode seals on an open fd.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::EINVAL | libc::EBADF | libc::EOPNOTSUPP) => Err(ShmError::Permissions(
+                "mapping fd lacks required memfd seals",
+            )),
+            _ => Err(ShmError::Io(err)),
+        };
+    }
+    let required = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    if (seals & required) != required {
+        return Err(ShmError::Permissions(
+            "mapping fd missing F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn preallocate_fd(fd: BorrowedFd<'_>, size: libc::off_t) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is an open writable regular file descriptor; mode `0`
+        // pre-allocates backing storage for `[0, size)` to surface `ENOSPC` at
+        // creation time rather than via `SIGBUS` on a later page fault.
+        let rc = unsafe { libc::fallocate(fd.as_raw_fd(), 0, 0, size) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(()),
+            _ => return Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_sealed_memfd(total: usize) -> io::Result<OwnedFd> {
     let name = c"zr-shm";
     // SAFETY: `name` is a static NUL-terminated C string; `memfd_create`
     // returns a fresh unshared descriptor with `CLOEXEC` and sealing enabled.
     let raw =
         unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if raw < 0 {
-        let err = io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ENOSYS | libc::EINVAL | libc::EPERM) => Ok(None),
-            _ => Err(err),
-        };
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `raw` is a newly created descriptor owned exclusively here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -1155,6 +1369,7 @@ fn try_create_sealed_memfd(total: usize) -> io::Result<Option<OwnedFd>> {
     if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    preallocate_fd(fd.as_fd(), size)?;
     // SAFETY: `fd` is owned here; `0o600` restricts access to the owner.
     if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1165,14 +1380,27 @@ fn try_create_sealed_memfd(total: usize) -> io::Result<Option<OwnedFd>> {
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(Some(fd))
+    Ok(fd)
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 fn create_unlinked_file(dir: &Path, total: usize) -> io::Result<File> {
-    let pid = std::process::id();
-    for _ in 0..32 {
+    let pid = u64::from(std::process::id());
+    let stack_salt = (&raw const pid) as u64;
+    for attempt in 0u64..32 {
         let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("zr-shm-{pid}-{seq}.tmp"));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let lo = splitmix64(nanos ^ stack_salt.rotate_left(17) ^ seq.wrapping_mul(0x517c_c1b7));
+        let hi = splitmix64(lo ^ pid.rotate_left(32) ^ attempt);
+        let path = dir.join(format!("zr-shm-{hi:016x}{lo:016x}.tmp"));
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -1186,6 +1414,13 @@ fn create_unlinked_file(dir: &Path, total: usize) -> io::Result<File> {
                 fs::remove_file(&path)?;
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 file.set_len(total as u64)?;
+                #[cfg(target_os = "linux")]
+                {
+                    let size = libc::off_t::try_from(total).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "mapping size overflow")
+                    })?;
+                    preallocate_fd(file.as_fd(), size)?;
+                }
                 return Ok(file);
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1198,11 +1433,11 @@ fn create_unlinked_file(dir: &Path, total: usize) -> io::Result<File> {
     ))
 }
 
-fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+fn fstat_fd(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
     // SAFETY: `libc::stat` is a plain C struct where all-zero is valid prior to `fstat`.
     let mut stat: libc::stat = unsafe { zeroed() };
     // SAFETY: `stat` lives across the call and `fstat` writes to it on success.
-    if unsafe { libc::fstat(fd, &raw mut stat) } != 0 {
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut stat) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(stat)
@@ -1274,6 +1509,12 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCred> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected SO_PEERCRED length",
+            ));
+        }
+        if cred.uid == u32::MAX || cred.gid == u32::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unmapped peer credentials",
             ));
         }
         Ok(PeerCred {
@@ -1462,19 +1703,21 @@ pub fn recv_fds(
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    if max_fds > 0 {
-        let cap_bytes = (max_fds * size_of::<RawFd>()) as u32;
+    let space = if max_fds > 0 {
+        let cap_bytes = u32::try_from(max_fds * size_of::<RawFd>())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max_fds overflow"))?;
         // SAFETY: pure size arithmetic.
-        let space = (unsafe { libc::CMSG_SPACE(cap_bytes) } as usize).min(CMSG_BUF_LEN);
-        msg.msg_control = (&raw mut cmsg_buf.bytes).cast();
-        #[allow(
-            clippy::unnecessary_cast,
-            reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
-        )]
-        {
-            msg.msg_controllen = space as _;
+        let s = unsafe { libc::CMSG_SPACE(cap_bytes) } as usize;
+        if s > CMSG_BUF_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "control message buffer too small for max_fds",
+            ));
         }
-    }
+        s
+    } else {
+        0
+    };
 
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_CMSG_CLOEXEC;
@@ -1482,6 +1725,20 @@ pub fn recv_fds(
     let flags = 0;
 
     let n = loop {
+        msg.msg_flags = 0;
+        if space > 0 {
+            msg.msg_control = (&raw mut cmsg_buf.bytes).cast();
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
+            )]
+            {
+                msg.msg_controllen = space as _;
+            }
+        } else {
+            msg.msg_control = ptr::null_mut();
+            msg.msg_controllen = 0;
+        }
         // SAFETY: `msg`, `iov`, `payload`, and `cmsg_buf` all remain valid for
         // the duration of `recvmsg`; `stream` owns a valid socket descriptor.
         let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, flags) };
@@ -1495,67 +1752,87 @@ pub fn recv_fds(
     };
 
     let mut received = Vec::new();
+    let mut first_err: Option<io::Error> = None;
+    let record_err = |slot: &mut Option<io::Error>, why: &'static str| {
+        if slot.is_none() {
+            *slot = Some(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+    };
+
     #[allow(
         clippy::unnecessary_cast,
         reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
     )]
-    let ctrl_len = (msg.msg_controllen as usize).min(CMSG_BUF_LEN);
+    let raw_ctrl_len = msg.msg_controllen as usize;
+    if raw_ctrl_len > space {
+        record_err(&mut first_err, "returned control length exceeds buffer");
+    }
+    let ctrl_len = raw_ctrl_len.min(space);
     if !msg.msg_control.is_null() && ctrl_len > 0 {
         let ctrl_start = (&raw const cmsg_buf.bytes) as usize;
         let ctrl_end = ctrl_start + ctrl_len;
         // SAFETY: pure size arithmetic.
         let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
         // SAFETY: `msg` was just populated by the kernel pointing into `cmsg_buf`.
-        // Every extracted descriptor is immediately wrapped in `OwnedFd` so
-        // early error returns never leak file descriptors.
+        // Every non-negative descriptor across all `SCM_RIGHTS` control headers
+        // is wrapped into `OwnedFd` *before* returning any error or running
+        // non-Linux `fcntl(FD_CLOEXEC)`, so `Drop` closes every fd with zero leaks.
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
             while !cmsg.is_null() {
+                let cmsg_addr = cmsg as usize;
+                let Some(cmsg_hdr_end) = cmsg_addr.checked_add(size_of::<libc::cmsghdr>()) else {
+                    record_err(&mut first_err, "control header address overflow");
+                    break;
+                };
+                if cmsg_addr < ctrl_start || cmsg_hdr_end > ctrl_end {
+                    record_err(&mut first_err, "control header out of buffer bounds");
+                    break;
+                }
+                #[allow(
+                    clippy::unnecessary_cast,
+                    reason = "cmsg_len is usize on glibc and socklen_t on macOS/musl"
+                )]
+                let clen = (*cmsg).cmsg_len as usize;
+                // Guard against macOS `CMSG_NXTHDR` looping forever on zero/short `cmsg_len`.
+                if clen < size_of::<libc::cmsghdr>() {
+                    record_err(&mut first_err, "control header shorter than cmsghdr");
+                    break;
+                }
                 if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                    #[allow(
-                        clippy::unnecessary_cast,
-                        reason = "cmsg_len is usize on glibc and socklen_t on macOS/musl"
-                    )]
-                    let clen = (*cmsg).cmsg_len as usize;
                     if clen < hdr_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "short SCM_RIGHTS control header",
-                        ));
-                    }
-                    let payload_bytes = clen - hdr_len;
-                    if !payload_bytes.is_multiple_of(size_of::<RawFd>()) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "misaligned SCM_RIGHTS payload",
-                        ));
-                    }
-                    let data_ptr = libc::CMSG_DATA(cmsg);
-                    let data_start = data_ptr as usize;
-                    let data_end = data_start.checked_add(payload_bytes).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "control message overflow")
-                    })?;
-                    if data_start < ctrl_start || data_end > ctrl_end {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "SCM_RIGHTS payload out of control buffer bounds",
-                        ));
-                    }
-                    let count = payload_bytes / size_of::<RawFd>();
-                    for i in 0..count {
-                        let raw = ptr::read_unaligned(
-                            data_ptr.add(i * size_of::<RawFd>()).cast::<RawFd>(),
-                        );
-                        if raw < 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "negative descriptor in SCM_RIGHTS",
-                            ));
+                        record_err(&mut first_err, "short SCM_RIGHTS control header");
+                    } else {
+                        let payload_bytes = clen - hdr_len;
+                        if !payload_bytes.is_multiple_of(size_of::<RawFd>()) {
+                            record_err(&mut first_err, "misaligned SCM_RIGHTS payload");
                         }
-                        let owned = OwnedFd::from_raw_fd(raw);
-                        #[cfg(not(target_os = "linux"))]
-                        set_cloexec(owned.as_raw_fd())?;
-                        received.push(owned);
+                        let data_ptr = libc::CMSG_DATA(cmsg);
+                        let data_start = data_ptr as usize;
+                        match data_start.checked_add(payload_bytes) {
+                            Some(data_end) if data_start >= ctrl_start && data_end <= ctrl_end => {
+                                let count = payload_bytes / size_of::<RawFd>();
+                                for i in 0..count {
+                                    let raw = ptr::read_unaligned(
+                                        data_ptr.add(i * size_of::<RawFd>()).cast::<RawFd>(),
+                                    );
+                                    if raw < 0 {
+                                        record_err(
+                                            &mut first_err,
+                                            "negative descriptor in SCM_RIGHTS",
+                                        );
+                                        continue;
+                                    }
+                                    received.push(OwnedFd::from_raw_fd(raw));
+                                }
+                            }
+                            _ => {
+                                record_err(
+                                    &mut first_err,
+                                    "SCM_RIGHTS payload out of control buffer bounds",
+                                );
+                            }
+                        }
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg.cast_const());
@@ -1563,6 +1840,18 @@ pub fn recv_fds(
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    for owned in &received {
+        if let Err(err) = set_cloexec(owned.as_raw_fd())
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1578,11 +1867,26 @@ pub fn recv_fds(
     Ok((n, received))
 }
 
-/// Optional non-blocking cross-process wakeup handle for a shared-memory ring.
+/// Optional non-blocking cross-process wakeup handle for one directional
+/// shared-memory ring (use one handle per direction; omit in busy-poll latency
+/// mode).
 ///
-/// Backed by a single `eventfd` (`EFD_NONBLOCK | EFD_CLOEXEC`) on Linux and by
-/// a non-blocking `pipe` pair elsewhere (macOS). In busy-poll latency mode,
-/// callers omit the wakeup handle (`None`).
+/// # Ordering contract
+///
+/// The producer must complete [`ShmSender::try_write`] or [`ShmSender::close`]
+/// (`Release`) **before** calling [`ShmWake::notify`]. The consumer must always
+/// re-check [`ShmReceiver::try_read`] after [`ShmWake::wait`] returns and treat
+/// wakeups as hints that may coalesce or fire spuriously.
+///
+/// # Shared open file description note (`O_NONBLOCK`)
+///
+/// On Linux, `ShmWake::new()` uses a single `eventfd` (`EFD_NONBLOCK |
+/// EFD_CLOEXEC`). Passing an `eventfd` (or both ends of a pipe) over
+/// `SCM_RIGHTS` shares the underlying kernel open file description
+/// (`struct file`), so an untrusted peer could clear `O_NONBLOCK` via
+/// `fcntl(F_SETFL, 0)`. Against untrusted peers, prefer unidirectional split
+/// pipes from [`ShmWake::pipe_pair`] where each side holds only its own end
+/// (distinct kernel open file descriptions).
 pub struct ShmWake {
     #[cfg(target_os = "linux")]
     fd: OwnedFd,
@@ -1599,6 +1903,47 @@ impl fmt::Debug for ShmWake {
 }
 
 impl ShmWake {
+    /// Creates a unidirectional non-blocking, close-on-exec pipe
+    /// `(read_end, write_end)` whose two ends have distinct kernel open file
+    /// descriptions (preventing a peer holding only one end from clearing
+    /// `O_NONBLOCK` on the other end). Sets `F_SETNOSIGPIPE` on macOS.
+    pub fn pipe_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds: [RawFd; 2] = [-1; 2];
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` has space for two descriptors written by `pipe2`.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fds[0]` is a fresh descriptor owned exclusively here.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: `fds[1]` is a fresh descriptor distinct from `fds[0]`.
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            Ok((read_fd, write_fd))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` has room for 2 file descriptors written by `pipe`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fds[0]` was just returned by `pipe` and is owned here.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: `fds[1]` was just returned by `pipe`, distinct from `fds[0]`.
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            set_nonblock_and_cloexec(read_fd.as_raw_fd())?;
+            set_nonblock_and_cloexec(write_fd.as_raw_fd())?;
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: disables `SIGPIPE` on our owned pipe write end.
+                if unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok((read_fd, write_fd))
+        }
+    }
+
     /// Creates a new non-blocking, close-on-exec wakeup handle.
     pub fn new() -> io::Result<ShmWake> {
         #[cfg(target_os = "linux")]
@@ -1614,23 +1959,16 @@ impl ShmWake {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let mut fds: [RawFd; 2] = [-1; 2];
-            // SAFETY: `fds` has room for 2 file descriptors written by `pipe`.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: both descriptors were just returned by `pipe` and are owned here.
-            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            // SAFETY: second descriptor returned by `pipe`, distinct from `fds[0]`.
-            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            set_nonblock_and_cloexec(read_fd.as_raw_fd())?;
-            set_nonblock_and_cloexec(write_fd.as_raw_fd())?;
+            let (read_fd, write_fd) = ShmWake::pipe_pair()?;
             Ok(ShmWake { read_fd, write_fd })
         }
     }
 
     /// Wraps an `eventfd` descriptor received over `SCM_RIGHTS`, ensuring
     /// `O_NONBLOCK` and `FD_CLOEXEC` are set.
+    ///
+    /// Note that `eventfd` descriptors transferred via `SCM_RIGHTS` share the
+    /// same kernel open file description (`O_NONBLOCK` flag); see [`ShmWake`].
     #[cfg(target_os = "linux")]
     pub fn from_fd(fd: OwnedFd) -> io::Result<ShmWake> {
         set_nonblock_and_cloexec(fd.as_raw_fd())?;
@@ -1643,12 +1981,38 @@ impl ShmWake {
         self.fd.as_fd()
     }
 
-    /// Wraps a `(read_fd, write_fd)` pipe pair received over `SCM_RIGHTS`,
-    /// ensuring `O_NONBLOCK` and `FD_CLOEXEC` are set.
+    /// Wraps a `(read_fd, write_fd)` FIFO pipe pair received over `SCM_RIGHTS`,
+    /// verifying both descriptors are FIFOs (`S_IFIFO`) and ensuring
+    /// `O_NONBLOCK` and `FD_CLOEXEC` (and `F_SETNOSIGPIPE` on macOS) are set.
     #[cfg(not(target_os = "linux"))]
     pub fn from_pipe(read_fd: OwnedFd, write_fd: OwnedFd) -> io::Result<ShmWake> {
+        for fd in [read_fd.as_fd(), write_fd.as_fd()] {
+            let st = fstat_fd(fd)?;
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "st_mode is u16 on macOS and u32 on other Unix platforms"
+            )]
+            let mode = st.st_mode as u32;
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "S_IFMT and S_IFIFO match st_mode width per platform"
+            )]
+            if (mode & libc::S_IFMT as u32) != libc::S_IFIFO as u32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "wake descriptor is not a pipe",
+                ));
+            }
+        }
         set_nonblock_and_cloexec(read_fd.as_raw_fd())?;
         set_nonblock_and_cloexec(write_fd.as_raw_fd())?;
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: disables `SIGPIPE` on our owned pipe write end.
+            if unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         Ok(ShmWake { read_fd, write_fd })
     }
 
@@ -1665,88 +2029,124 @@ impl ShmWake {
     }
 
     /// Signals the peer without blocking. Saturated wakes (`EAGAIN`) succeed
-    /// because a pending notification is already queued.
+    /// because a pending notification is already queued. Retries `EINTR`.
     pub fn notify(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             let one: u64 = 1;
-            // SAFETY: writes 8 bytes of stack `one` to an open `eventfd` owned by `self`.
-            let n = unsafe { libc::write(self.fd.as_raw_fd(), (&raw const one).cast(), 8) };
-            if n == 8 {
-                return Ok(());
+            loop {
+                // SAFETY: writes 8 bytes of stack `one` to an open `eventfd` owned by `self`.
+                let n = unsafe { libc::write(self.fd.as_raw_fd(), (&raw const one).cast(), 8) };
+                if n == 8 {
+                    return Ok(());
+                }
+                if n >= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short eventfd write",
+                    ));
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(());
+                }
+                return Err(err);
             }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(());
-            }
-            Err(err)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let byte: u8 = 1;
-            // SAFETY: writes 1 byte of stack `byte` to an open pipe owned by `self`.
-            let n = unsafe { libc::write(self.write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
-            if n == 1 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(());
-            }
-            Err(err)
-        }
-    }
-
-    /// Drains all pending notifications without blocking, returning how many
-    /// wakes were consumed (`0` if none were pending).
-    pub fn drain(&self) -> io::Result<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut count: u64 = 0;
-            // SAFETY: reads 8 bytes into stack `count` from a non-blocking `eventfd`.
-            let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) };
-            if n == 8 {
-                return Ok(count);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(0);
-            }
-            Err(err)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut total = 0u64;
-            let mut buf = [0u8; 64];
             loop {
-                // SAFETY: reads into `buf` from a non-blocking pipe owned by `self`.
-                let n = unsafe {
-                    libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                };
-                if n > 0 {
-                    total = total.saturating_add(n as u64);
-                    if (n as usize) < buf.len() {
-                        return Ok(total);
-                    }
-                    continue;
+                // SAFETY: writes 1 byte of stack `byte` to an open pipe owned by `self`.
+                let n =
+                    unsafe { libc::write(self.write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
+                if n == 1 {
+                    return Ok(());
                 }
-                if n == 0 {
-                    return Ok(total);
+                if n >= 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short pipe write"));
                 }
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(total);
-                }
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(());
                 }
                 return Err(err);
             }
         }
     }
 
-    /// Waits up to `timeout` for a notification and drains it, returning `true`
-    /// if a notification arrived.
+    /// Drains pending notifications without blocking, returning how many wakes
+    /// were consumed (`0` if none were pending). Pipe-backed wakeups drain at
+    /// most [`MAX_PIPE_DRAIN`] bytes per call.
+    pub fn drain(&self) -> io::Result<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut count: u64 = 0;
+            loop {
+                // SAFETY: reads 8 bytes into stack `count` from a non-blocking `eventfd`.
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) };
+                if n == 8 {
+                    return Ok(count);
+                }
+                if n >= 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short eventfd read",
+                    ));
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut total = 0usize;
+            let mut buf = [0u8; 4096];
+            while total < MAX_PIPE_DRAIN {
+                let want = buf.len().min(MAX_PIPE_DRAIN - total);
+                // SAFETY: reads up to `want <= buf.len()` bytes from a non-blocking pipe.
+                let n =
+                    unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), want) };
+                if n > 0 {
+                    let got = n as usize;
+                    total = total.saturating_add(got);
+                    if got < want {
+                        break;
+                    }
+                    continue;
+                }
+                if n == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(total as u64)
+        }
+    }
+
+    /// Waits up to `timeout` for a notification and drains it, returning
+    /// `Ok(true)` only when at least one wake was drained, `Ok(false)` on
+    /// timeout, or `Err` on `POLLERR`, `POLLNVAL`, or `POLLHUP` with no pending
+    /// notifications.
     pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
         if self.drain()? > 0 {
             return Ok(true);
@@ -1778,11 +2178,37 @@ impl ShmWake {
             // SAFETY: `pfd` lives across `poll` with `nfds == 1`.
             let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
             if rc > 0 {
-                let _ = self.drain()?;
-                return Ok(true);
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "wake descriptor is invalid",
+                    ));
+                }
+                if (pfd.revents & libc::POLLERR) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "wake descriptor reported POLLERR",
+                    ));
+                }
+                if self.drain()? > 0 {
+                    return Ok(true);
+                }
+                if (pfd.revents & libc::POLLHUP) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "wake peer closed (POLLHUP)",
+                    ));
+                }
+                continue;
             }
             if rc == 0 {
-                return Ok(self.drain()? > 0);
+                if self.drain()? > 0 {
+                    return Ok(true);
+                }
+                if deadline.is_none_or(|dl| Instant::now() < dl) {
+                    continue;
+                }
+                return Ok(false);
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EINTR) {
@@ -1892,11 +2318,82 @@ mod tests {
             decode_single_ring(0, 3, 0, 12, &bad, 16),
             Err(ShmError::Protocol(_))
         ));
-        // u64 overflow on head + 4
+        // truncated 2-byte header right at the u64::MAX index ceiling
         assert!(matches!(
             decode_single_ring(u64::MAX - 2, u64::MAX, 0, 12, &bad, 16),
             Err(ShmError::Protocol(_))
         ));
+        // exact 4-byte empty frame landing at u64::MAX (u64::MAX - 4 + 4 == u64::MAX)
+        let zeros = [0u8; 16];
+        let at_max = decode_single_ring(u64::MAX - 4, u64::MAX, 0, 12, &zeros, 16).unwrap();
+        assert_eq!(at_max.frames, vec![Vec::<u8>::new()]);
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn linux_attach_rejects_unsealed_and_partially_sealed_memfd() {
+        let total = mapping_size(MIN_RING_CAP).unwrap();
+        let meta = encode_header(MIN_RING_CAP, 512).unwrap();
+        let make_memfd = |flags: libc::c_uint, seals: Option<libc::c_int>| -> OwnedFd {
+            let name = c"zr-shm-test-unsealed";
+            // SAFETY: static C string; creates a fresh test-only memfd.
+            let raw = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+            assert!(raw >= 0);
+            // SAFETY: `raw` is a newly created descriptor owned exclusively here.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: extends our owned writable memfd to `total` bytes.
+            assert_eq!(
+                unsafe { libc::ftruncate(fd.as_raw_fd(), total as libc::off_t) },
+                0
+            );
+            // SAFETY: restricts permissions to owner-only `0o600`.
+            assert_eq!(unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) }, 0);
+            // SAFETY: writes the valid 64-byte header at offset 0.
+            assert_eq!(
+                unsafe { libc::pwrite(fd.as_raw_fd(), meta.as_ptr().cast(), meta.len(), 0) },
+                meta.len() as isize
+            );
+            if let Some(s) = seals {
+                // SAFETY: applies test seal subset to our owned memfd.
+                assert_eq!(
+                    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, s) },
+                    0
+                );
+            }
+            fd
+        };
+
+        // 1. Created without MFD_ALLOW_SEALING (unsealable -> lacks shrink/grow).
+        let unsealable = make_memfd(libc::MFD_CLOEXEC, None);
+        assert!(matches!(
+            ShmMapping::attach(unsealable.as_fd(), Role::Client),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(ShmMapping::attach_unsealed(unsealable.as_fd(), Role::Client).is_ok());
+
+        // 2. Created with MFD_ALLOW_SEALING but zero seals applied.
+        let unsealed = make_memfd(libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING, None);
+        assert!(matches!(
+            ShmMapping::attach(unsealed.as_fd(), Role::Client),
+            Err(ShmError::Permissions(_))
+        ));
+
+        // 3. Partially sealed (missing F_SEAL_GROW and F_SEAL_SEAL).
+        let partial = make_memfd(
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            Some(libc::F_SEAL_SHRINK),
+        );
+        assert!(matches!(
+            ShmMapping::attach(partial.as_fd(), Role::Client),
+            Err(ShmError::Permissions(_))
+        ));
+
+        // 4. Fully sealed with F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL succeeds.
+        let sealed = make_memfd(
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            Some(libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL),
+        );
+        assert!(ShmMapping::attach(sealed.as_fd(), Role::Client).is_ok());
     }
 
     #[test]

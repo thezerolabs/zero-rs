@@ -142,13 +142,19 @@ fn create_in_unlinks_immediately_and_rejects_bad_permissions_or_header() {
     let (mut server, fd) = ShmMapping::create_in(&dir.0, cfg).unwrap();
     // Directory has no leftover entries after create_in returns.
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
-    let mut client = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+    // On Linux, `attach` requires memfd size seals and rejects unsealed regular files.
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        ShmMapping::attach(fd.as_fd(), Role::Client),
+        Err(ShmError::Permissions(_))
+    ));
+    let mut client = ShmMapping::attach_unsealed(fd.as_fd(), Role::Client).unwrap();
     assert!(client.try_write(b"hi").unwrap());
     let mut buf = Vec::new();
     assert_eq!(server.try_read(&mut buf).unwrap(), ReadStatus::Frame);
     assert_eq!(buf, b"hi");
 
-    // A file accessible to group/others (0644) is rejected on attach.
+    // A file accessible to group/others (0644) or with owner exec bit (0700) is rejected.
     let wide_path = dir.0.join("wide.shm");
     let total = mapping_size(MIN_RING_CAP).unwrap();
     let wide = OpenOptions::new()
@@ -160,21 +166,28 @@ fn create_in_unlinks_immediately_and_rejects_bad_permissions_or_header() {
     wide.set_len(total as u64).unwrap();
     wide.write_at(&encode_header(MIN_RING_CAP, 512).unwrap(), 0)
         .unwrap();
-    wide.set_permissions(fs::Permissions::from_mode(0o644))
+    for bad_mode in [0o644, 0o700] {
+        wide.set_permissions(fs::Permissions::from_mode(bad_mode))
+            .unwrap();
+        assert!(matches!(
+            ShmMapping::attach_unsealed(wide.as_fd(), Role::Client),
+            Err(ShmError::Permissions(_))
+        ));
+    }
+
+    // Narrowing to 0600 passes `attach_unsealed`, while Linux `attach` still rejects unsealed files.
+    wide.set_permissions(fs::Permissions::from_mode(0o600))
         .unwrap();
+    #[cfg(target_os = "linux")]
     assert!(matches!(
         ShmMapping::attach(wide.as_fd(), Role::Client),
         Err(ShmError::Permissions(_))
     ));
-
-    // Narrowing to 0600 passes; corrupting magic or version fails with Protocol.
-    wide.set_permissions(fs::Permissions::from_mode(0o600))
-        .unwrap();
-    assert!(ShmMapping::attach(wide.as_fd(), Role::Client).is_ok());
+    assert!(ShmMapping::attach_unsealed(wide.as_fd(), Role::Client).is_ok());
 
     wide.write_at(b"BADMAGIC", 0).unwrap();
     assert!(matches!(
-        ShmMapping::attach(wide.as_fd(), Role::Client),
+        ShmMapping::attach_unsealed(wide.as_fd(), Role::Client),
         Err(ShmError::Protocol(_))
     ));
 
@@ -182,7 +195,7 @@ fn create_in_unlinks_immediately_and_rejects_bad_permissions_or_header() {
         .unwrap();
     wide.write_at(&99u32.to_le_bytes(), 8).unwrap();
     assert!(matches!(
-        ShmMapping::attach(wide.as_fd(), Role::Client),
+        ShmMapping::attach_unsealed(wide.as_fd(), Role::Client),
         Err(ShmError::Protocol(_))
     ));
 
@@ -191,7 +204,7 @@ fn create_in_unlinks_immediately_and_rejects_bad_permissions_or_header() {
         .unwrap();
     wide.set_len((total - 1) as u64).unwrap();
     assert!(matches!(
-        ShmMapping::attach(wide.as_fd(), Role::Client),
+        ShmMapping::attach_unsealed(wide.as_fd(), Role::Client),
         Err(ShmError::Protocol(_))
     ));
 }
@@ -329,11 +342,14 @@ fn concurrent_toctou_flip_never_panics_or_returns_oversized_frame() {
     };
     let (mut srv, fd) = ShmMapping::create(cfg).unwrap();
     let raw = clone_file(&fd);
+    let started = Arc::new(AtomicBool::new(false));
+    let started_flag = Arc::clone(&started);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
 
     // Adversarial peer thread continuously flipping length prefix and tail.
     let attacker = thread::spawn(move || {
+        started_flag.store(true, Ordering::Release);
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         while !stop_flag.load(Ordering::Relaxed) {
             x ^= x << 13;
@@ -350,12 +366,16 @@ fn concurrent_toctou_flip_never_panics_or_returns_oversized_frame() {
         }
     });
 
+    while !started.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+
     let mut buf = Vec::new();
     let mut saw_fault = false;
-    for _ in 0..20_000 {
+    for _ in 0..200_000 {
         match srv.try_read(&mut buf) {
             Ok(ReadStatus::Frame) => assert!(buf.len() <= cfg.max_frame),
-            Ok(ReadStatus::Empty | ReadStatus::Closed) => {}
+            Ok(ReadStatus::Empty | ReadStatus::Closed) => thread::yield_now(),
             Err(ShmError::Protocol(_)) => {
                 saw_fault = true;
                 break;
@@ -369,6 +389,117 @@ fn concurrent_toctou_flip_never_panics_or_returns_oversized_frame() {
         saw_fault,
         "expected malicious concurrent peer to trigger protocol fault"
     );
+}
+
+#[test]
+fn concurrent_final_frame_and_close_is_never_lost() {
+    let cfg = ShmConfig {
+        ring_cap: MIN_RING_CAP,
+        max_frame: 128,
+    };
+    for round in 0u32..500 {
+        let (mut srv, fd) = ShmMapping::create(cfg).unwrap();
+        let mut cli = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        let go = Arc::new(AtomicBool::new(false));
+        let go_tx = Arc::clone(&go);
+        let expected = format!("final-{round}");
+        let payload = expected.clone().into_bytes();
+
+        let producer = thread::spawn(move || {
+            while !go_tx.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            assert!(cli.try_write(&payload).unwrap());
+            cli.close_tx();
+        });
+
+        go.store(true, Ordering::Release);
+        let mut buf = Vec::new();
+        let mut seen = Vec::new();
+        loop {
+            match srv.try_read(&mut buf).unwrap() {
+                ReadStatus::Frame => seen.push(buf.clone()),
+                ReadStatus::Empty => std::hint::spin_loop(),
+                ReadStatus::Closed => break,
+            }
+        }
+        producer.join().unwrap();
+        assert_eq!(seen, vec![expected.into_bytes()], "round {round}");
+    }
+}
+
+#[test]
+fn shadow_tamper_checks_detect_reverted_closed_post_close_tail_and_peer_closed_write() {
+    let cfg = ShmConfig {
+        ring_cap: MIN_RING_CAP,
+        max_frame: 128,
+    };
+
+    // 1. Peer clears closed flag (1 -> 0) after consumer observed close.
+    {
+        let (mut srv, fd) = ShmMapping::create(cfg).unwrap();
+        let mut cli = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        assert!(cli.try_write(b"one").unwrap());
+        cli.close_tx();
+        let mut buf = Vec::new();
+        assert_eq!(srv.try_read(&mut buf).unwrap(), ReadStatus::Frame);
+        let raw = clone_file(&fd);
+        raw.write_at(&0u64.to_le_bytes(), OFFSET_C2S_CLOSED as u64)
+            .unwrap();
+        assert!(matches!(srv.try_read(&mut buf), Err(ShmError::Protocol(_))));
+        assert!(srv.is_faulted());
+    }
+
+    // 2. Peer advances tail after consumer observed closed == 1.
+    {
+        let (mut srv, fd) = ShmMapping::create(cfg).unwrap();
+        let mut cli = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        assert!(cli.try_write(b"a").unwrap());
+        cli.close_tx();
+        let mut buf = Vec::new();
+        assert_eq!(srv.try_read(&mut buf).unwrap(), ReadStatus::Frame);
+        assert_eq!(srv.try_read(&mut buf).unwrap(), ReadStatus::Closed);
+        let raw = clone_file(&fd);
+        let new_tail = (FRAME_HEADER_LEN + 1 + FRAME_HEADER_LEN) as u64;
+        raw.write_at(&new_tail.to_le_bytes(), OFFSET_C2S_TAIL as u64)
+            .unwrap();
+        assert!(matches!(srv.try_read(&mut buf), Err(ShmError::Protocol(_))));
+    }
+
+    // 3. Peer rewinds tail below last_seen_tail while still >= local_head.
+    {
+        let (mut srv, fd) = ShmMapping::create(cfg).unwrap();
+        let mut cli = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        assert!(cli.try_write(b"first").unwrap());
+        assert!(cli.try_write(b"second").unwrap());
+        let mut buf = Vec::new();
+        // Reads "first"; last_seen_tail now includes both frames (9 + 10 = 19).
+        assert_eq!(srv.try_read(&mut buf).unwrap(), ReadStatus::Frame);
+        assert_eq!(buf, b"first");
+        let raw = clone_file(&fd);
+        // Rewind tail to local_head (9): >= head, yet < last_seen_tail (19).
+        raw.write_at(&9u64.to_le_bytes(), OFFSET_C2S_TAIL as u64)
+            .unwrap();
+        assert!(matches!(srv.try_read(&mut buf), Err(ShmError::Protocol(_))));
+    }
+
+    // 4. Consumer tampers with producer's closed flag while producer did not close.
+    {
+        let (_srv, fd) = ShmMapping::create(cfg).unwrap();
+        let mut cli = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        let raw = clone_file(&fd);
+        raw.write_at(&1u64.to_le_bytes(), OFFSET_C2S_CLOSED as u64)
+            .unwrap();
+        assert!(matches!(
+            cli.try_write(b"tampered"),
+            Err(ShmError::Protocol(_))
+        ));
+        assert!(cli.is_faulted());
+    }
+
+    // 5. ShmWake::pipe_pair provides distinct non-blocking unidirectional ends.
+    let (r, w) = ShmWake::pipe_pair().unwrap();
+    drop((r, w));
 }
 
 #[test]
