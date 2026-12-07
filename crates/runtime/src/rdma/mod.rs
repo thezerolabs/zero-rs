@@ -16,7 +16,6 @@
 //!   receive lock and lane gates, [`Inbound`](crate::Inbound) gate-closing
 //!   wrapper, three bounded class queues (with per-partition round-robin on
 //!   bulk), single-poster [`PeerSender`], and [`Node`] completion poller.
-
 //! - [`layer`]: runtime coordinator spawning the optional `zr-rdma` poller
 //!   thread, running startup selection and self-test, driving the offerer-only
 //!   latency guard, and bridging [`Node`] and [`PeerSender`] into `TcpLinks`.

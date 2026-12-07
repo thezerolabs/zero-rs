@@ -1997,8 +1997,36 @@ impl PeerShared {
 
     /// Queues a kind-5 control frame to be written strictly on this peer's
     /// dialled outbound TCP connection, and rings the sender.
+    ///
+    /// Bounded at `MAX_OUTBOUND_CONTROL` (`64`) frames so a hostile kind-5
+    /// flood cannot grow memory without limit: best-effort frames (`Ping`,
+    /// `Pong`, `No`, `Offer`, `Accept`) are dropped when full, while critical
+    /// lifecycle frames (`Down`, `Switch`) deduplicate identical entries and
+    /// evict the oldest non-critical frame first.
     pub fn queue_control(&self, frame: ControlFrame) {
-        lock_unpoisoned(&self.outbound_control).push_back(frame);
+        const MAX_OUTBOUND_CONTROL: usize = 64;
+        fn is_critical(f: &ControlFrame) -> bool {
+            matches!(f, ControlFrame::Down { .. } | ControlFrame::Switch { .. })
+        }
+
+        let mut q = lock_unpoisoned(&self.outbound_control);
+        if q.len() >= MAX_OUTBOUND_CONTROL {
+            if !is_critical(&frame) {
+                return;
+            }
+            if q.contains(&frame) {
+                drop(q);
+                self.ask.set(AskWord::CONTROL_TCP);
+                return;
+            }
+            if let Some(pos) = q.iter().position(|f| !is_critical(f)) {
+                q.remove(pos);
+            } else {
+                q.pop_front();
+            }
+        }
+        q.push_back(frame);
+        drop(q);
         self.ask.set(AskWord::CONTROL_TCP);
     }
 
@@ -2141,6 +2169,7 @@ fn lock_lane<'a, V: Verbs>(
             lane_lock.clear_poison();
             let session = guard.active_session.take();
             guard.partial = None;
+            guard.sender_holding = false;
             drop(guard);
             if let Some(session) = session {
                 fail_session_unlocked(owner_lock, shared, &session, Cause::Panic, now);
@@ -2713,6 +2742,15 @@ impl LaneSendState {
     }
 }
 
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Non-blocking direct RDMA poster handle for one peer lane (`S(L)`).
 ///
 /// Holds only a [`Weak`] reference to the buffer owner so `Node::stop` can
@@ -2724,15 +2762,31 @@ pub struct DirectLanePoster<V: Verbs> {
     shared: Arc<PeerShared>,
     owner: Weak<Mutex<Owner<V>>>,
     disarmed: AtomicBool,
+    in_flight: AtomicUsize,
 }
 
 impl<V: Verbs> DirectLanePoster<V> {
     /// Attempts to post `messages` (all belonging to `self.lane`) directly as a
-    /// single RDMA SEND without ever blocking the caller thread.
+    /// single RDMA SEND.
+    ///
+    /// On the normal path this never blocks the caller thread (both `S(L)` and
+    /// the buffer owner lock are acquired strictly via `try_lock`). On rare
+    /// terminal session errors (poisoned lock, invalid credit jump, exhausted
+    /// seal key generation, or a failed verbs post), `S(L)` and `O` are dropped
+    /// first and the session is closed immediately via `fail_session_unlocked`
+    /// (which briefly acquires `R` and `O` to emit `Down` and move queue pairs
+    /// into the error state).
     pub fn try_post(&self, messages: &[(u16, Bytes)], now: Instant) -> DirectPostOutcome {
         if messages.is_empty() {
             return DirectPostOutcome::Accepted;
         }
+        // Dekker pair with `disarm()`: declare in-flight BEFORE reading
+        // `disarmed`, and keep `_in_flight` as the outermost local so every
+        // upgraded `Arc<Mutex<Owner<V>>>` (including on error/unwind paths)
+        // drops strictly before `in_flight` returns to 0.
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let _in_flight = InFlightGuard(&self.in_flight);
+        core::sync::atomic::fence(Ordering::SeqCst);
         if self.disarmed.load(Ordering::Acquire) {
             return DirectPostOutcome::Fallback;
         }
@@ -2744,6 +2798,7 @@ impl<V: Verbs> DirectLanePoster<V> {
                 self.lane_state.clear_poison();
                 let session = guard.active_session.take();
                 guard.partial = None;
+                guard.sender_holding = false;
                 drop(guard);
                 if let (Some(session), Some(owner_arc)) = (session, self.owner.upgrade()) {
                     fail_session_unlocked(&owner_arc, &self.shared, &session, Cause::Panic, now);
@@ -2956,12 +3011,19 @@ impl<V: Verbs> DirectLanePoster<V> {
         DirectPostOutcome::Accepted
     }
 
-    /// Disarms this poster and synchronizes on `S(L)` so no direct post remains
-    /// inside its buffer-owner critical section when `Node::stop` runs.
+    /// Disarms this poster, clears `active_session` under `S(L)`, and waits
+    /// until every in-flight [`Self::try_post`] call (including error paths)
+    /// has dropped its upgraded buffer-owner reference before `Node::stop` runs.
     pub fn disarm(&self) {
         self.disarmed.store(true, Ordering::Release);
-        let mut guard = lock_unpoisoned(&self.lane_state);
-        guard.active_session = None;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        {
+            let mut guard = lock_unpoisoned(&self.lane_state);
+            guard.active_session = None;
+        }
+        while self.in_flight.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -3029,6 +3091,7 @@ impl<V: Verbs> PeerSender<V> {
             shared: Arc::clone(&self.shared),
             owner: Arc::downgrade(&self.owner),
             disarmed: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -4512,11 +4575,16 @@ impl<V: Verbs> Node<V> {
                 self.peer_gates.len()
             ));
         }
-        let (slots, existing_closing) = if let Some(existing) = self.peers.remove(&peer) {
+        if let Some(existing) = self.peers.get(&peer) {
             if existing.dead {
-                self.peers.insert(peer, existing);
                 return Err(format!("peer {peer} RDMA slot is permanently disabled"));
             }
+            if existing.active.is_some() {
+                let _ = self.close_active(peer, Cause::MembershipRemoved, Instant::now());
+            }
+            self.peer_gates.set(peer, None);
+        }
+        let (slots, existing_closing) = if let Some(existing) = self.peers.remove(&peer) {
             (existing.slots, existing.closing)
         } else {
             let mut allocated = [0u16; 3];
@@ -4699,30 +4767,38 @@ impl<V: Verbs> Node<V> {
 
     /// Sets the latest latency guard measurement for `peer` and sends either
     /// `"go"` (`Ping { go: true }`) or `"stay"` (`No { SlowerThanTcp }`) when
-    /// this node is the offerer.
-    pub fn apply_guard_outcome(&mut self, peer: u16, measurement: GuardMeasurement, now: Instant) {
+    /// this node is the offerer. Returns `true` if an outcome was emitted.
+    pub fn apply_guard_outcome(
+        &mut self,
+        peer: u16,
+        measurement: GuardMeasurement,
+        now: Instant,
+    ) -> bool {
         let (is_offerer, sid, go) = match self.peers.get_mut(&peer) {
             Some(entry) => {
                 entry.guard = Some(measurement);
                 let Some(rx) = entry.active.as_ref() else {
-                    return;
+                    return false;
                 };
-                if !rx.session.is_offerer || rx.offerer_sent_go {
-                    return;
+                if !rx.session.is_offerer
+                    || rx.offerer_sent_go
+                    || rx.session.state.load() != HandoverState::SettingUp
+                {
+                    return false;
                 }
                 let go = measurement.passed || self.cfg.rdma.mode == RdmaMode::On;
                 if go && (!rx.all_own_probes_proven() || !rx.all_peer_probes_answered()) {
-                    return;
+                    return false;
                 }
                 (true, rx.session.session_id, go)
             }
-            None => return,
+            None => return false,
         };
         if !is_offerer {
-            return;
+            return false;
         }
         if go {
-            self.offerer_announce_go(peer, now);
+            self.offerer_announce_go(peer, now)
         } else {
             if let Some(entry) = self.peers.get_mut(&peer) {
                 entry.last_reason = Some(measurement.slower_reason(peer));
@@ -4732,16 +4808,23 @@ impl<V: Verbs> Node<V> {
                 });
             }
             self.close_active(peer, Cause::SlowerThanTcp, now);
+            true
         }
     }
 
     /// Records `measurement` for `peer` and promotes the session unconditionally
     /// when this node is the offerer and all setup probes have succeeded.
+    /// Returns `true` if `"go"` (`Ping { go: true }`) was emitted.
     ///
     /// Used when an operator explicitly opts into a software RDMA device under
     /// `RdmaMode::Auto`, where the latency guard measurement is still collected
     /// and exposed in [`PeerStats::guard`] without rejecting the software path.
-    pub fn force_guard_go(&mut self, peer: u16, measurement: GuardMeasurement, now: Instant) {
+    pub fn force_guard_go(
+        &mut self,
+        peer: u16,
+        measurement: GuardMeasurement,
+        now: Instant,
+    ) -> bool {
         let ready = match self.peers.get_mut(&peer) {
             Some(entry) => {
                 entry.guard = Some(measurement);
@@ -4756,7 +4839,9 @@ impl<V: Verbs> Node<V> {
             None => false,
         };
         if ready {
-            self.offerer_announce_go(peer, now);
+            self.offerer_announce_go(peer, now)
+        } else {
+            false
         }
     }
 
@@ -5208,15 +5293,16 @@ impl<V: Verbs> Node<V> {
                 seq,
                 payload,
             } => {
-                if payload.len() > MAX_PING_PAYLOAD {
+                if payload.len() > MAX_PING_PAYLOAD || seq >= (GUARD_SAMPLES * 2) as u32 {
                     return;
                 }
                 if let Some(entry) = self.peers.get_mut(&from_peer)
-                    && entry
-                        .active
-                        .as_ref()
-                        .is_some_and(|rx| rx.session.session_id == session_id)
+                    && entry.active.as_ref().is_some_and(|rx| {
+                        rx.session.session_id == session_id
+                            && rx.session.state.load() == HandoverState::SettingUp
+                    })
                     && entry.guard_pongs.len() < GUARD_SAMPLES * 2
+                    && !entry.guard_pongs.contains(&seq)
                 {
                     entry.guard_pongs.push(seq);
                 }
@@ -5757,16 +5843,19 @@ impl<V: Verbs> Node<V> {
             let Some(entry) = self.peers.get_mut(&from_peer) else {
                 return;
             };
-            let Some(rx) = entry
-                .active
-                .as_mut()
-                .filter(|rx| rx.session.session_id == session_id)
-            else {
+            let Some(rx) = entry.active.as_mut().filter(|rx| {
+                rx.session.session_id == session_id
+                    && rx.session.state.load() == HandoverState::SettingUp
+            }) else {
                 return;
             };
-            if go && !rx.session.is_offerer {
-                rx.acceptor_got_go = true;
-                rx.all_own_probes_proven() && rx.all_peer_probes_answered()
+            if go {
+                if !rx.session.is_offerer {
+                    rx.acceptor_got_go = true;
+                    rx.all_own_probes_proven() && rx.all_peer_probes_answered()
+                } else {
+                    false
+                }
             } else {
                 entry.shared.queue_control(ControlFrame::Pong {
                     session_id,
@@ -5781,14 +5870,14 @@ impl<V: Verbs> Node<V> {
         }
     }
 
-    fn offerer_announce_go(&mut self, peer: u16, now: Instant) {
+    fn offerer_announce_go(&mut self, peer: u16, now: Instant) -> bool {
         let announced = match self.peers.get_mut(&peer) {
             Some(entry) => {
                 let Some(rx) = entry.active.as_mut() else {
-                    return;
+                    return false;
                 };
                 if rx.offerer_sent_go {
-                    return;
+                    return false;
                 }
                 rx.offerer_sent_go = true;
                 entry.shared.queue_control(ControlFrame::Ping {
@@ -5804,6 +5893,7 @@ impl<V: Verbs> Node<V> {
         if announced {
             self.promote_session_up(peer, now);
         }
+        announced
     }
 
     fn promote_session_up(&mut self, peer: u16, now: Instant) {

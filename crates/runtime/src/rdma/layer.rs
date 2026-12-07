@@ -416,8 +416,68 @@ enum LayerEvent {
     },
 }
 
+/// Soft cap on pending inbound kind-5 `Control` events queued for `zr-rdma`.
+/// Lifecycle events (`TcpOut`, `TcpIn`, `AddPeer`, `RemovePeer`, `FailLaneQp`,
+/// `Snapshot`) are never dropped.
+const MAX_CONTROL_EVENTS: usize = 256;
+
+#[derive(Default)]
+struct EventQueue {
+    items: VecDeque<LayerEvent>,
+    control_count: usize,
+}
+
+impl EventQueue {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn is_critical_control(event: &LayerEvent) -> bool {
+        matches!(
+            event,
+            LayerEvent::Control {
+                decoded: Decoded::Frame(ControlFrame::Down { .. } | ControlFrame::Switch { .. }),
+                ..
+            }
+        )
+    }
+
+    fn push(&mut self, event: LayerEvent) -> bool {
+        if matches!(event, LayerEvent::Control { .. }) {
+            let critical = Self::is_critical_control(&event);
+            if self.control_count >= MAX_CONTROL_EVENTS {
+                if !critical {
+                    return false;
+                }
+                if let Some(pos) = self.items.iter().position(|ev| {
+                    matches!(ev, LayerEvent::Control { .. }) && !Self::is_critical_control(ev)
+                }) {
+                    self.items.remove(pos);
+                    self.control_count -= 1;
+                } else if self.control_count >= MAX_CONTROL_EVENTS * 2
+                    && let Some(pos) = self
+                        .items
+                        .iter()
+                        .position(|ev| matches!(ev, LayerEvent::Control { .. }))
+                {
+                    self.items.remove(pos);
+                    self.control_count -= 1;
+                }
+            }
+            self.control_count += 1;
+        }
+        self.items.push_back(event);
+        true
+    }
+
+    fn swap_into(&mut self, dst: &mut VecDeque<LayerEvent>) {
+        core::mem::swap(&mut self.items, dst);
+        self.control_count = 0;
+    }
+}
+
 struct ActiveLayer {
-    events: Arc<Mutex<VecDeque<LayerEvent>>>,
+    events: Arc<Mutex<EventQueue>>,
     wake: Arc<Wake>,
     stopped: Arc<AtomicBool>,
     gates: Arc<PeerGates>,
@@ -675,15 +735,12 @@ impl Layer {
         ));
         let (tx, rx) = mpsc::sync_channel(1);
         self.push_event(LayerEvent::AddPeer {
-            shared: Arc::clone(&shared),
+            shared,
             tcp_version,
             reply: tx,
         });
         match rx.recv_timeout(RPC_TIMEOUT) {
-            Ok(Ok(handles)) => {
-                write_unpoisoned(&active.shared_peers).insert(peer, shared);
-                Some(handles)
-            }
+            Ok(Ok(handles)) => Some(handles),
             _ => None,
         }
     }
@@ -737,8 +794,9 @@ impl Layer {
         if active.stopped.load(Ordering::Acquire) {
             return;
         }
-        lock_unpoisoned(&active.events).push_back(event);
-        active.wake.ring();
+        if lock_unpoisoned(&active.events).push(event) {
+            active.wake.ring();
+        }
     }
 }
 
@@ -1125,7 +1183,7 @@ fn open_with_verbs<V: Verbs + Clone + Send + Sync + 'static>(
         Arc::new(InboundWrap::new(params.inbound, Arc::clone(&gates), hook));
 
     // 11. Spawn the node's single `zr-rdma` poller thread.
-    let events = Arc::new(Mutex::new(VecDeque::new()));
+    let events = Arc::new(Mutex::new(EventQueue::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let rdma_peers = Arc::new(AtomicU64::new(0));
     let guard_go_sent = Arc::new(AtomicU64::new(0));
@@ -1137,6 +1195,7 @@ fn open_with_verbs<V: Verbs + Clone + Send + Sync + 'static>(
         events: Arc::clone(&events),
         wake: Arc::clone(&wake),
         stopped: Arc::clone(&stopped),
+        shared_peers: Arc::clone(&shared_peers),
         rdma_peers: Arc::clone(&rdma_peers),
         final_stats: Arc::clone(&final_stats),
         policy,
@@ -1215,9 +1274,10 @@ fn open_with_verbs<V: Verbs + Clone + Send + Sync + 'static>(
 }
 
 struct PollerCtx {
-    events: Arc<Mutex<VecDeque<LayerEvent>>>,
+    events: Arc<Mutex<EventQueue>>,
     wake: Arc<Wake>,
     stopped: Arc<AtomicBool>,
+    shared_peers: Arc<RwLock<BTreeMap<u16, Arc<PeerShared>>>>,
     rdma_peers: Arc<AtomicU64>,
     final_stats: Arc<Mutex<Option<RdmaStats>>>,
     policy: WaitPolicy,
@@ -1234,8 +1294,7 @@ fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: Pol
             || {
                 let now = Instant::now();
                 {
-                    let mut q = lock_unpoisoned(&ctx.events);
-                    core::mem::swap(&mut *q, &mut local_events);
+                    lock_unpoisoned(&ctx.events).swap_into(&mut local_events);
                 }
                 while let Some(ev) = local_events.pop_front() {
                     made_progress = true;
@@ -1254,23 +1313,26 @@ fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: Pol
                             tcp_version,
                             reply,
                         } => {
-                            let res =
-                                node.add_peer_with_shared(shared, tcp_version)
-                                    .map(|sender| {
-                                        let direct: [Arc<dyn DirectLane>; 3] = [
-                                            Arc::new(sender.lane_poster(Lane::Protocol)),
-                                            Arc::new(sender.lane_poster(Lane::Control)),
-                                            Arc::new(sender.lane_poster(Lane::Bulk)),
-                                        ];
-                                        PeerHandles {
-                                            driver: Box::new(sender),
-                                            direct,
-                                        }
-                                    });
+                            let peer = shared.peer();
+                            let res = node
+                                .add_peer_with_shared(Arc::clone(&shared), tcp_version)
+                                .map(|sender| {
+                                    write_unpoisoned(&ctx.shared_peers).insert(peer, shared);
+                                    let direct: [Arc<dyn DirectLane>; 3] = [
+                                        Arc::new(sender.lane_poster(Lane::Protocol)),
+                                        Arc::new(sender.lane_poster(Lane::Control)),
+                                        Arc::new(sender.lane_poster(Lane::Bulk)),
+                                    ];
+                                    PeerHandles {
+                                        driver: Box::new(sender),
+                                        direct,
+                                    }
+                                });
                             let _ = reply.send(res);
                         }
                         LayerEvent::RemovePeer { peer } => {
                             ctx.guard.remove(peer);
+                            write_unpoisoned(&ctx.shared_peers).remove(&peer);
                             node.remove_peer(peer, now);
                         }
                         LayerEvent::FailLaneQp { peer, lane, reply } => {
@@ -1326,16 +1388,27 @@ fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: Pol
                 .checked_add(spin_for)
                 .unwrap_or_else(Instant::now);
             let mut woke = false;
-            while Instant::now() < until {
-                if ctx.stopped.load(Ordering::Acquire) || ctx.wake.take() {
-                    woke = true;
-                    break;
-                }
-                if node.poll_batch(Instant::now()) > 0 {
-                    woke = true;
-                    break;
-                }
-                core::hint::spin_loop();
+            let spin_ok = run_guarded(
+                || {
+                    while Instant::now() < until {
+                        if ctx.stopped.load(Ordering::Acquire) || ctx.wake.take() {
+                            woke = true;
+                            break;
+                        }
+                        if node.poll_batch(Instant::now()) > 0 {
+                            woke = true;
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
+                },
+                || {},
+            );
+            if !spin_ok {
+                ctx.guard.clear();
+                node.on_panic_end_all(Instant::now());
+                ctx.rdma_peers.store(0, Ordering::Relaxed);
+                break;
             }
             if woke {
                 continue;
@@ -1359,11 +1432,26 @@ fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: Pol
 
         // Standard arm -> poll -> wait -> take_cq_event cycle without holding
         // `owner` while sleeping so senders and direct posters never block.
-        {
-            let owner = lock_unpoisoned(node.owner());
-            let _ = owner.verbs().arm(owner.cq());
+        let mut polled_before_wait = false;
+        let arm_ok = run_guarded(
+            || {
+                {
+                    let owner = lock_unpoisoned(node.owner());
+                    let _ = owner.verbs().arm(owner.cq());
+                }
+                if node.poll_batch(Instant::now()) > 0 {
+                    polled_before_wait = true;
+                }
+            },
+            || {},
+        );
+        if !arm_ok {
+            ctx.guard.clear();
+            node.on_panic_end_all(Instant::now());
+            ctx.rdma_peers.store(0, Ordering::Relaxed);
+            break;
         }
-        if node.poll_batch(Instant::now()) > 0 {
+        if polled_before_wait {
             quiet_loops = 0;
             continue;
         }
@@ -1371,9 +1459,18 @@ fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: Pol
             continue;
         }
         let _ = ctx.wake.wait_timeout(wait);
-        {
-            let owner = lock_unpoisoned(node.owner());
-            while matches!(owner.verbs().take_cq_event(owner.cq()), Ok(true)) {}
+        let ack_ok = run_guarded(
+            || {
+                let owner = lock_unpoisoned(node.owner());
+                while matches!(owner.verbs().take_cq_event(owner.cq()), Ok(true)) {}
+            },
+            || {},
+        );
+        if !ack_ok {
+            ctx.guard.clear();
+            node.on_panic_end_all(Instant::now());
+            ctx.rdma_peers.store(0, Ordering::Relaxed);
+            break;
         }
     }
 
@@ -1612,10 +1709,10 @@ impl GuardRunner {
             self.active.remove(&peer);
             if let Some((measurement, force_go)) = outcome {
                 if force_go {
-                    node.force_guard_go(peer, measurement, now);
-                    self.go_sent.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    node.apply_guard_outcome(peer, measurement, now);
+                    if node.force_guard_go(peer, measurement, now) {
+                        self.go_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if node.apply_guard_outcome(peer, measurement, now) {
                     if measurement.passed || self.rdma.mode == RdmaMode::On {
                         self.go_sent.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -1626,5 +1723,65 @@ impl GuardRunner {
         }
 
         progress
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_queue_caps_best_effort_control_while_preserving_lifecycle_and_down() {
+        let mut q = EventQueue::default();
+        for seq in 0..(MAX_CONTROL_EVENTS as u32 + 50) {
+            let accepted = q.push(LayerEvent::Control {
+                peer: 1,
+                decoded: Decoded::Frame(ControlFrame::Ping {
+                    session_id: 1,
+                    seq,
+                    go: false,
+                    payload: Vec::new(),
+                }),
+            });
+            assert_eq!(accepted, (seq as usize) < MAX_CONTROL_EVENTS);
+        }
+        assert_eq!(q.control_count, MAX_CONTROL_EVENTS);
+
+        // Critical Down evicts oldest best-effort Ping rather than dropping.
+        assert!(q.push(LayerEvent::Control {
+            peer: 1,
+            decoded: Decoded::Frame(ControlFrame::Down {
+                session_id: 1,
+                unknown: false,
+                delivered: [1, 2, 3],
+            }),
+        }));
+        assert_eq!(q.control_count, MAX_CONTROL_EVENTS);
+
+        // Lifecycle events are never dropped even while control is saturated.
+        assert!(q.push(LayerEvent::TcpOut {
+            peer: 1,
+            up: false,
+            version: 1,
+        }));
+        assert!(q.push(LayerEvent::RemovePeer { peer: 1 }));
+        assert_eq!(q.items.len(), MAX_CONTROL_EVENTS + 2);
+
+        let mut drained = VecDeque::new();
+        q.swap_into(&mut drained);
+        assert_eq!(q.control_count, 0);
+        assert!(q.is_empty());
+        assert!(drained.iter().any(|ev| matches!(
+            ev,
+            LayerEvent::Control {
+                decoded: Decoded::Frame(ControlFrame::Down { session_id: 1, .. }),
+                ..
+            }
+        )));
+        assert!(
+            drained
+                .iter()
+                .any(|ev| matches!(ev, LayerEvent::RemovePeer { peer: 1 }))
+        );
     }
 }

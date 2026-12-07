@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zero_rs_runtime::rdma::control::{class_of, message_lane, message_partition};
+use zero_rs_runtime::rdma::control::{ControlFrame, class_of, message_lane, message_partition};
 use zero_rs_runtime::rdma::layer::{RdmaProvider, RdmaTestConfig};
-use zero_rs_runtime::rdma::select::{Cause, PeerState, RdmaMode};
+use zero_rs_runtime::rdma::select::{Cause, GUARD_SAMPLES, PeerState, RdmaMode};
 use zero_rs_runtime::rdma::session::{
     AskWord, ClassLimits, DEFAULT_MAX_MESSAGE, DirectPostOutcome, Entropy, Node, NodeConfig,
     PeerSender, TcpWriteBatch, Transport, WireItem, parse_tcp_wire,
@@ -1301,4 +1301,153 @@ fn stop_joins_senders_before_stopping_rdma_owner() {
     assert_eq!(fabric.posted_receive_count(), 0);
     assert_eq!(a.stats().rdma_peers, 0);
     assert_eq!(b.stats().rdma_peers, 0);
+}
+
+#[test]
+fn control_queue_cap_and_ping_pong_guards_reject_floods_and_duplicates() {
+    let shapes = [
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+    ];
+    let fabric = Fabric::new(22);
+    let now = Instant::now();
+    let mut cfg_a = NodeConfig::with_defaults(0, CLUSTER, 2, "sim0");
+    cfg_a.shapes = shapes;
+    cfg_a.entropy = Entropy::seeded(220);
+    let mut na = Node::open(fabric.stand_in(), cfg_a, Collector::new(), 2).unwrap();
+    let (sa, ta) = na.add_peer(1, 1, Arc::new(Wake::new())).unwrap();
+    na.set_tcp_out(1, true, 1, now);
+    na.set_tcp_in(1, true, 1, now);
+
+    // 1. Outbound control queue stays capped at 64, drops excess best-effort
+    //    Ping/Pong frames, and preserves critical Down/Switch frames.
+    for seq in 0..100u32 {
+        sa.queue_control(ControlFrame::Ping {
+            session_id: 7,
+            seq,
+            go: false,
+            payload: Vec::new(),
+        });
+    }
+    let down = ControlFrame::Down {
+        session_id: 7,
+        unknown: false,
+        delivered: [3, 2, 1],
+    };
+    sa.queue_control(down.clone());
+    sa.queue_control(down.clone());
+    let mut drained = Vec::new();
+    sa.drain_control(&mut drained);
+    assert_eq!(drained.len(), 64);
+    assert_eq!(drained.iter().filter(|f| **f == down).count(), 1);
+
+    // 2. During SettingUp: offerer ignores Ping { go: true } without echoing Pong,
+    //    and guard_pongs deduplicates and rejects seq >= GUARD_SAMPLES * 2.
+    let sid = na.try_offer(1, now).unwrap();
+    drained.clear();
+    sa.drain_control(&mut drained);
+    na.on_control_frame(
+        1,
+        ControlFrame::Ping {
+            session_id: sid,
+            seq: 5,
+            go: true,
+            payload: Vec::new(),
+        },
+        now,
+    );
+    drained.clear();
+    sa.drain_control(&mut drained);
+    assert!(drained.is_empty(), "offerer must not echo Ping(go=true)");
+
+    for _ in 0..5 {
+        na.on_control_frame(
+            1,
+            ControlFrame::Pong {
+                session_id: sid,
+                seq: 12,
+                payload: Vec::new(),
+            },
+            now,
+        );
+    }
+    na.on_control_frame(
+        1,
+        ControlFrame::Pong {
+            session_id: sid,
+            seq: (GUARD_SAMPLES * 2) as u32,
+            payload: Vec::new(),
+        },
+        now,
+    );
+    assert_eq!(na.guard_pongs(1), &[12]);
+
+    drop(ta);
+    let _ = na.stop(now);
+    assert_eq!(fabric.mapped_regions(), 0);
+
+    // 3. Once Up, Ping is ignored (no Pong echoed) and Pong is ignored.
+    let (fabric2, mut na2, mut nb2, ta2, tb2, _ga, _gb, now2) = setup_connected_nodes(23, shapes);
+    let sid2 = na2.active_session(1).unwrap().session_id;
+    let mut drain_up = Vec::new();
+    ta2.shared().drain_control(&mut drain_up);
+    tb2.shared().drain_control(&mut drain_up);
+    na2.on_control_frame(
+        1,
+        ControlFrame::Ping {
+            session_id: sid2,
+            seq: 1,
+            go: false,
+            payload: vec![0u8; 8],
+        },
+        now2,
+    );
+    nb2.on_control_frame(
+        0,
+        ControlFrame::Ping {
+            session_id: sid2,
+            seq: 1,
+            go: false,
+            payload: vec![0u8; 8],
+        },
+        now2,
+    );
+    na2.on_control_frame(
+        1,
+        ControlFrame::Pong {
+            session_id: sid2,
+            seq: 1,
+            payload: Vec::new(),
+        },
+        now2,
+    );
+    drain_up.clear();
+    ta2.shared().drain_control(&mut drain_up);
+    assert!(drain_up.is_empty(), "must not echo Ping after SettingUp");
+    drain_up.clear();
+    tb2.shared().drain_control(&mut drain_up);
+    assert!(drain_up.is_empty(), "must not echo Ping after SettingUp");
+    assert!(
+        na2.guard_pongs(1).is_empty(),
+        "must ignore Pong after SettingUp"
+    );
+
+    drop(ta2);
+    drop(tb2);
+    let _ = na2.stop(now2);
+    let _ = nb2.stop(now2);
+    assert_eq!(fabric2.mapped_regions(), 0);
 }

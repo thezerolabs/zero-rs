@@ -122,9 +122,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 use std::sync::Condvar;
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -2977,6 +2975,11 @@ struct State {
     in_conn_seq: AtomicU64,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     in_conn_latest: Mutex<HashMap<u16, u64>>,
+    /// Dynamic peer RDMA-attach + sender-spawn calls currently executing,
+    /// awaited by [`TcpLinks::stop`] before draining senders and stopping the
+    /// RDMA poller so no `PeerHandles` survive teardown.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    in_flight_spawns: AtomicUsize,
 }
 
 impl State {
@@ -3406,7 +3409,7 @@ impl Drop for Slot {
             if removed.is_some() {
                 self.state.reset_fast_version(node);
             }
-            removed
+            removed.map(|r| (node, r))
         });
         let socket = {
             let mut gate = lock(&self.state.inbound);
@@ -3415,8 +3418,14 @@ impl Drop for Slot {
                 .and_then(|replica| gate.held.forget(replica, self.number))
         };
         drop(socket);
-        if let Some(removed) = removed {
+        if let Some((node, removed)) = removed {
             removed.shutdown();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if let Some(layer) = self.state.rdma_layer() {
+                layer.remove_peer(node);
+            }
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+            let _ = node;
         }
     }
 }
@@ -3898,6 +3907,17 @@ fn spawn_sender(state: &Arc<State>, spec: SpawnSpec) -> io::Result<()> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct SpawnGuard<'a>(&'a AtomicUsize);
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for SpawnGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn attach_dynamic_rdma(state: &State, spec: &mut SpawnSpec) {
     let Some(layer) = state.rdma_layer() else {
         return;
@@ -3909,6 +3929,38 @@ fn attach_dynamic_rdma(state: &State, spec: &mut SpawnSpec) {
     if let Some(handles) = layer.add_peer(spec.to, spec.out.queue.raw_queues(), version) {
         spec.out.install_direct_rdma(handles.direct);
         spec.rdma_driver = Some(handles.driver);
+    }
+}
+
+/// Attaches RDMA handles (when active on Linux-gnu) and spawns a dynamic peer
+/// sender thread, serialized against [`TcpLinks::stop`] via a Dekker fence on
+/// `state.in_flight_spawns` so no `PeerHandles` survive teardown.
+fn spawn_dynamic_peer(state: &Arc<State>, spec: Box<SpawnSpec>) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        state.in_flight_spawns.fetch_add(1, Ordering::AcqRel);
+        let _guard = SpawnGuard(&state.in_flight_spawns);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if state.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut spec = spec;
+        let peer = spec.to;
+        let out = spec.out.clone();
+        attach_dynamic_rdma(state, &mut spec);
+        if spawn_sender(state, *spec).is_ok() {
+            true
+        } else {
+            out.disarm_direct_rdma();
+            if let Some(layer) = state.rdma_layer() {
+                layer.remove_peer(peer);
+            }
+            false
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        spawn_sender(state, *spec).is_ok()
     }
 }
 
@@ -3956,19 +4008,9 @@ fn install_said(
         }
         SaidOutcome::Stored(Some(spec)) => {
             let id = spec.id;
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            let spec = {
-                let mut spec = spec;
-                attach_dynamic_rdma(state, &mut spec);
-                spec
-            };
-            if spawn_sender(state, *spec).is_ok() {
+            if spawn_dynamic_peer(state, spec) {
                 slot.said = Some(peer);
             } else {
-                #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                if let Some(layer) = state.rdma_layer() {
-                    layer.remove_peer(peer);
-                }
                 state.rollback_failed_spawn(peer, id);
             }
         }
@@ -4389,17 +4431,7 @@ impl PeerLinks for TcpLinks {
                 };
                 if let Some(spec) = spawn {
                     let id = spec.id;
-                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    let spec = {
-                        let mut spec = spec;
-                        attach_dynamic_rdma(&self.state, &mut spec);
-                        spec
-                    };
-                    if spawn_sender(&self.state, *spec).is_err() {
-                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                        if let Some(layer) = self.state.rdma_layer() {
-                            layer.remove_peer(node);
-                        }
+                    if !spawn_dynamic_peer(&self.state, spec) {
                         self.state.rollback_failed_spawn(node, id);
                     }
                 }
@@ -4427,6 +4459,17 @@ impl PeerLinks for TcpLinks {
 
     fn stop(&self) {
         self.state.stop.store(true, Ordering::SeqCst);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            // Dekker pair with `spawn_dynamic_peer`: wait for any concurrent
+            // `peer(Some)` or `install_said` to either push its sender thread
+            // or drop its `PeerHandles` before draining senders and stopping
+            // the RDMA poller.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            while self.state.in_flight_spawns.load(Ordering::Acquire) != 0 {
+                std::thread::yield_now();
+            }
+        }
         let outs: Vec<Arc<PeerOut>> = read_lock(&self.state.peers)
             .entries
             .values()
@@ -4440,13 +4483,29 @@ impl PeerLinks for TcpLinks {
         }
         // Join every peer sender thread BEFORE stopping the RDMA poller so
         // every poster hands over and drops its buffer-owner reference first.
-        let senders: Vec<SenderThread> = lock(&self.state.senders).drain(..).collect();
-        for sender in senders {
-            let _ = sender.handle.join();
+        loop {
+            let senders: Vec<SenderThread> = lock(&self.state.senders).drain(..).collect();
+            if senders.is_empty() {
+                break;
+            }
+            for sender in senders {
+                let _ = sender.handle.join();
+            }
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             for out in &outs {
+                out.disarm_direct_rdma();
+            }
+            // Re-snapshot peers in case a dynamic entry was inserted right
+            // before `stop` settled.
+            let current_outs: Vec<Arc<PeerOut>> = read_lock(&self.state.peers)
+                .entries
+                .values()
+                .map(|entry| entry.out.clone())
+                .collect();
+            for out in &current_outs {
+                out.queue.close();
                 out.disarm_direct_rdma();
             }
             if let Some(layer) = self.state.rdma_layer() {
@@ -5804,8 +5863,11 @@ fn write_rdma_tcp_batch(
         Ok(true)
     } else {
         slot.clear_pending();
-        if fresh > 0 {
-            state.dropped.fetch_add(fresh, Ordering::Relaxed);
+        // Count every message dropped on this failed TCP write (both fresh and
+        // resent). Resent messages are already outside `rdma_lost`, so
+        // `TcpLinks::stats().dropped` does not double-count them.
+        if batch.messages > 0 {
+            state.dropped.fetch_add(batch.messages, Ordering::Relaxed);
         }
         Err(slot.conn.take())
     }
@@ -5900,11 +5962,14 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
             }
             let now = Instant::now();
             driver.step_tcp_and_transitions(now, &mut batch);
-            sync_slot_routes(&out, &mut slot, &*driver);
             if !batch.is_empty() && slot.conn.is_some() {
                 match write_rdma_tcp_batch(state, &mut slot, &batch, &is_stopping, link_spin) {
-                    Ok(wrote) => did_work |= wrote,
+                    Ok(wrote) => {
+                        sync_slot_routes(&out, &mut slot, &*driver);
+                        did_work |= wrote;
+                    }
                     Err(dead) => {
+                        sync_slot_routes(&out, &mut slot, &*driver);
                         drop(slot);
                         drop(dead);
                         notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
@@ -5913,6 +5978,8 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                         continue;
                     }
                 }
+            } else {
+                sync_slot_routes(&out, &mut slot, &*driver);
             }
             let tr = slot.transport;
             let has_conn = slot.conn.is_some();
