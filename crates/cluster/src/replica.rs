@@ -2858,17 +2858,7 @@ impl Replica {
         let Some(source) = self.pick_crossing_source(&rec, Some((from, stint)), None) else {
             return;
         };
-        let (mut floor_pos, _) = self.sync_floor();
-        if let Some(&first_faulty) = self.log.faulty().iter().next()
-            && first_faulty <= rec.q
-        {
-            floor_pos = floor_pos.min(first_faulty - 1);
-        }
-        let (anchor_pos, anchor_hash) = if floor_pos <= rec.q {
-            (floor_pos, self.log.hash_at(floor_pos).unwrap_or(0))
-        } else {
-            (self.log.base(), self.log.base_hash().unwrap_or(0))
-        };
+        let (anchor_pos, anchor_hash) = self.crossing_anchor(rec.q);
         self.stop_acting_in_old_epoch(out);
         self.status = Status::Crossing;
         out.push(Output::Role {
@@ -2928,8 +2918,56 @@ impl Replica {
         }
     }
 
+    fn crossing_anchor(&self, target_q: u64) -> (u64, u64) {
+        let (mut floor_pos, _) = self.sync_floor();
+        if let Some(&first_faulty) = self.log.faulty().iter().next()
+            && first_faulty <= target_q
+        {
+            floor_pos = floor_pos.min(first_faulty - 1);
+        }
+        if floor_pos <= target_q {
+            (floor_pos, self.log.hash_at(floor_pos).unwrap_or(0))
+        } else {
+            (self.log.base(), self.log.base_hash().unwrap_or(0))
+        }
+    }
+
+    fn restart_crossing_headers(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let Some((rec, prev)) = self
+            .crossing
+            .as_ref()
+            .map(|c| (c.record.clone(), c.source.0))
+        else {
+            return;
+        };
+        let Some(next_src) = self.pick_crossing_source(&rec, None, Some(prev)) else {
+            return;
+        };
+        let (anchor_pos, anchor_hash) = self.crossing_anchor(rec.q);
+        self.arrived.clear();
+        if let Some(c) = self.crossing.as_mut() {
+            c.source = next_src;
+            c.anchor_pos = anchor_pos;
+            c.anchor_hash = anchor_hash;
+            c.shown = anchor_pos;
+            c.shown_hash = anchor_hash;
+            c.headers.clear();
+            c.verified = false;
+            c.body_verified = false;
+            c.want.clear();
+            c.fetching.clear();
+            c.asked = Some((anchor_pos, now));
+        }
+        self.send(next_src.0, Body::HeadersRequest { after: anchor_pos }, out);
+    }
+
     fn tick_crossing(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.adopting.is_some() {
+        let cross_transfer = |r: &Self| r.transfer.as_ref().is_some_and(|t| t.notice.is_some());
+        if self.adopting.is_some() || cross_transfer(self) || self.verifying_notice.is_some() {
+            return;
+        }
+        self.crossing_progress(now, out);
+        if self.adopting.is_some() || cross_transfer(self) || self.verifying_notice.is_some() {
             return;
         }
         let timeout = self.cfg.request_timeout;
@@ -2937,21 +2975,11 @@ impl Replica {
             return;
         };
         if !c.verified {
-            let timed_out = c.asked.is_some_and(|(_, at)| now >= at + timeout);
-            if timed_out {
-                let rec = c.record.clone();
-                let prev = c.source.0;
-                if let Some(next_src) = self.pick_crossing_source(&rec, None, Some(prev))
-                    && let Some(c) = self.crossing.as_mut()
-                {
-                    c.source = next_src;
-                    c.shown = c.anchor_pos;
-                    c.shown_hash = c.anchor_hash;
-                    c.headers.clear();
-                    c.asked = Some((c.anchor_pos, now));
-                    let after = c.anchor_pos;
-                    self.send(next_src.0, Body::HeadersRequest { after }, out);
-                }
+            // Also re-ask if `c.asked` is `None` (for example after a cross-epoch
+            // snapshot transfer gave up and cleared `self.transfer`).
+            let due = c.asked.is_none_or(|(_, at)| now >= at + timeout);
+            if due {
+                self.restart_crossing_headers(now, out);
             }
             return;
         }
@@ -2973,6 +3001,40 @@ impl Replica {
                 for (first, hash) in resend {
                     self.send(next_src.0, Body::RepairRequest { first, hash }, out);
                 }
+            }
+            return;
+        }
+        if c.fetching.is_empty() && self.writes == 0 && self.room() {
+            let q = c.record.q;
+            let q_hash = c.record.hash;
+            let missing_q = c.want.is_empty()
+                && (self.held < q
+                    || !self
+                        .log
+                        .starting(q)
+                        .is_some_and(|e| e.marked && e.hash == Some(q_hash)));
+            let stuck_front = c
+                .want
+                .front()
+                .copied()
+                .filter(|mh| self.arrived.contains_key(&mh.header.first.0));
+            if let Some(mh) = stuck_front
+                && self.log.index_starting(mh.header.first.0).is_none()
+                && self.log.len() >= self.cfg.max_batches
+            {
+                let rec = c.record.clone();
+                let raw = c.record_bytes.clone();
+                let prev = c.source;
+                let next_src = self
+                    .pick_crossing_source(&rec, None, Some(prev.0))
+                    .unwrap_or(prev);
+                if let Some(c) = self.crossing.as_mut() {
+                    c.source = next_src;
+                }
+                self.want_cross_epoch_snapshot(now, next_src.0, q, rec, raw);
+            } else if missing_q || stuck_front.is_some() {
+                // Re-verify from below any newly-scrubbed or joined faulty batch.
+                self.restart_crossing_headers(now, out);
             }
         }
     }
@@ -3131,20 +3193,27 @@ impl Replica {
                 let h = mh.hash();
                 if let Some(i) = self.log.index_starting(first) {
                     let e = self.log.get(i);
-                    let (e_last, e_hash, e_intact) = (e.last, e.hash, e.intact);
+                    let (e_last, e_hash, e_intact, e_headerless) =
+                        (e.last, e.hash, e.intact, e.header.is_none());
                     if e_last == last && e_hash == Some(h) {
                         if !e_intact {
                             first_need = first_need.min(idx);
                         }
                         continue;
                     }
-                    if e_last <= self.commit {
+                    if first <= self.commit {
                         if e_hash.is_none() && e_last == last {
                             self.log.learn(i, h, Some(mh.header));
                             self.log.set_marked(i, mh.marked);
                             if !e_intact {
                                 first_need = first_need.min(idx);
                             }
+                            continue;
+                        }
+                        if e_headerless && !e_intact && last < e_last {
+                            self.log.split_marked(i, mh.header, mh.marked);
+                            self.counters.splits += 1;
+                            first_need = first_need.min(idx);
                             continue;
                         }
                         self.counters.anomalies += 1;
@@ -4035,7 +4104,10 @@ impl Replica {
     /// for; a release that passes a hold over does not count it.
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
         self.last_now = self.last_now.max(now);
-        if self.status == Status::Stopped {
+        if self.status == Status::Stopped
+            || self.status == Status::Crossing
+            || self.adopting.is_some()
+        {
             return;
         }
         let mut limit = upto.0.min(self.commit).min(self.readable);
@@ -5525,6 +5597,9 @@ impl Replica {
     /// Gives the store a superblock with the replica's state. Returns
     /// whether it did, or had given the same state already.
     fn write_superblock(&mut self, out: &mut Vec<Output>) -> bool {
+        if self.adopting.is_some() {
+            return false;
+        }
         if !self.anchored {
             // Only the write that takes the view as the log view anchors
             // the replica. Until then, its superblock is marked as
@@ -9739,6 +9814,9 @@ impl Replica {
             && rec.epoch > self.record.epoch
         {
             self.install_cross_epoch(now, id, rec, raw, out);
+            return;
+        }
+        if self.status == Status::Crossing {
             return;
         }
         self.snapshot = self.snapshot.max(id.lsn);

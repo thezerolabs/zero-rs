@@ -279,10 +279,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
         self.reads(out);
         self.hand_outs(replica, out);
+        let mut appended = false;
         if let Some(seat) = self.seat.as_mut() {
             seat.feed.settle(replica);
             seat.engine.tick();
+            let before = out.len();
             seat.feed.submit(replica, out, written);
+            appended = out.len() > before;
+        }
+        if appended {
+            self.reads(out);
         }
     }
 
