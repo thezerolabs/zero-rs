@@ -69,7 +69,8 @@ use super::block::is_valid_unit;
 use super::check::{self, CheckReport};
 use super::manifest::{
     MANIFEST_TMP, Manifest, ManifestHeader, ManifestRun, is_zero_manifest_name, manifest_file_name,
-    parse_manifest_name, read_manifest, read_manifest_header,
+    manifest_unsynced_name, parse_manifest_name, parse_manifest_unsynced_name, read_manifest,
+    read_manifest_header, write_manifest_durable,
 };
 use super::reader::Shared;
 use super::run::{parse_run_name, parse_run_tmp_name, run_file_name, run_tmp_name};
@@ -681,7 +682,7 @@ pub fn is_complete_backup(
         ));
     }
     let mname = manifest_file_name(generation);
-    if !bk_dir.exists(&mname)? {
+    if !bk_dir.exists(&mname)? || bk_dir.exists(&manifest_unsynced_name(generation))? {
         return Ok(None);
     }
     let manifest = match read_manifest(bk_dir, generation, FoundBy::Check) {
@@ -798,6 +799,19 @@ pub(crate) fn probe_latest_pin(
                 );
             }
         }
+        let mark = manifest_unsynced_name(g);
+        match bk_dir.exists(&mark) {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                return (
+                    None,
+                    Some(format!(
+                        "newest backup {name} could not be checked and gives no pin ({e})"
+                    )),
+                );
+            }
+        }
         let header = match read_manifest_header(&*bk_dir, g) {
             Ok(h) => h,
             Err(e) => {
@@ -882,18 +896,21 @@ fn run_backup_damage(entry: &ManifestRun, unit: u64) -> Damage {
     }
 }
 
-/// Checks whether `bk_dir` holds no stray temporary files left by an earlier
-/// interrupted attempt.
+/// Checks whether `bk_dir` holds no stray temporary files or unsynced doubt
+/// marks left by an earlier interrupted attempt.
 fn has_stray_backup_temps(bk_dir: &dyn Dir) -> io::Result<bool> {
     Ok(bk_dir.list()?.iter().any(|name| {
-        name == MANIFEST_TMP || name == BACKUP_RECORD_TMP || parse_run_tmp_name(name).is_some()
+        name == MANIFEST_TMP
+            || name == BACKUP_RECORD_TMP
+            || parse_run_tmp_name(name).is_some()
+            || parse_manifest_unsynced_name(name).is_some()
     }))
 }
 
-/// Returns `Some(old_gen)` when `to` already holds an intact manifest (with all
-/// named runs present) that differs from `(gen_num, header_crc, body_crc)`.
-/// Corrupt or manifest-less partial targets return `Ok(None)` so retries over
-/// failed/stale targets continue to succeed.
+/// Returns `Some(old_gen)` when `to` already holds an intact, durably synced
+/// manifest (with all named runs present) that differs from `(gen_num,
+/// header_crc, body_crc)`. Corrupt, unsynced, or manifest-less partial targets
+/// return `Ok(None)` so retries over failed/stale targets continue to succeed.
 fn conflicting_complete_backup(
     to: &dyn Dir,
     gen_num: u64,
@@ -901,6 +918,10 @@ fn conflicting_complete_backup(
     body_crc: u32,
 ) -> Result<Option<u64>, StoreError> {
     let names = to.list()?;
+    let unsynced: BTreeSet<u64> = names
+        .iter()
+        .filter_map(|n| parse_manifest_unsynced_name(n))
+        .collect();
     let mut manifests: Vec<u64> = names
         .iter()
         .filter_map(|n| parse_manifest_name(n))
@@ -911,6 +932,9 @@ fn conflicting_complete_backup(
     manifests.sort_unstable();
     let present_runs: BTreeSet<u64> = names.iter().filter_map(|n| parse_run_name(n)).collect();
     for g in manifests.into_iter().rev() {
+        if unsynced.contains(&g) {
+            continue;
+        }
         let existing = match read_manifest(to, g, FoundBy::Check) {
             Ok(m) => m,
             Err(BackError::Store(e)) => return Err(e),
@@ -1075,10 +1099,16 @@ pub(crate) fn link_backup(
         // 2. Write and sync the BACKUP metadata record before linking the manifest.
         record.write_to(&*bk_dir, unit_bytes)?;
 
-        // 3. Link the manifest and sync — atomic commit point of the backup.
+        // 3. Link the manifest guarded by its `.unsynced` doubt mark and sync
+        //    — atomic commit point of the backup.
+        let mark = manifest_unsynced_name(gen_num);
+        if !bk_dir.exists(&mark)? {
+            drop(bk_dir.create(&mark)?);
+        }
         match dir.link_into(&mname, &bk_name, &mname) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = remove_if_present(&*bk_dir, &mark);
                 return Err(BackError::Damage(Damage {
                     found_by: FoundBy::Check,
                     file: gen_num,
@@ -1089,8 +1119,13 @@ pub(crate) fn link_backup(
                     found: 0,
                 }));
             }
-            Err(e) => return Err(BackError::Store(StoreError::Io(e))),
+            Err(e) => {
+                let _ = remove_if_present(&*bk_dir, &mark);
+                return Err(BackError::Store(StoreError::Io(e)));
+            }
         }
+        bk_dir.sync()?;
+        remove_if_present(&*bk_dir, &mark)?;
         bk_dir.sync()?;
     }
 
@@ -1248,24 +1283,15 @@ pub(crate) fn copy_backup_dir(
     // Write and sync BACKUP before renaming the manifest into place.
     record.write_to(to, unit_bytes)?;
 
-    if to.exists(MANIFEST_TMP)? {
-        remove_if_present(to, MANIFEST_TMP)?;
-    }
-    let mut mf = to.create(MANIFEST_TMP)?;
-    if let Err(e) = mf.write_at(0, &encoded).and_then(|()| mf.sync()) {
-        drop(mf);
-        let _ = remove_if_present(to, MANIFEST_TMP);
-        return Err(BackError::Store(StoreError::Io(e)));
-    }
-    drop(mf);
-    to.rename(MANIFEST_TMP, &manifest_file_name(gen_num))?;
-    to.sync()?;
+    write_manifest_durable(to, gen_num, &encoded)
+        .map_err(|e| BackError::Store(StoreError::Io(e)))?;
 
-    // Clean up superseded manifests, runs, and temps highest number first.
+    // Clean up superseded manifests, runs, temps, and stale doubt marks highest number first.
     let mut old_manifests = Vec::new();
     let mut old_runs = Vec::new();
     let mut old_tmps = Vec::new();
     let mut zero_names = Vec::new();
+    let mut unsynced_marks = Vec::new();
     let mut has_manifest_tmp = false;
     let mut has_backup_tmp = false;
     for name in to.list()? {
@@ -1275,6 +1301,8 @@ pub(crate) fn copy_backup_dir(
             has_backup_tmp = true;
         } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
             zero_names.push(name);
+        } else if parse_manifest_unsynced_name(&name).is_some() {
+            unsynced_marks.push(name);
         } else if let Some(g) = parse_manifest_name(&name)
             && g != gen_num
         {
@@ -1291,6 +1319,7 @@ pub(crate) fn copy_backup_dir(
     old_runs.sort_unstable();
     old_tmps.sort_unstable();
     zero_names.sort();
+    unsynced_marks.sort();
 
     let mut removed = false;
     if has_manifest_tmp {
@@ -1314,6 +1343,10 @@ pub(crate) fn copy_backup_dir(
         removed = true;
     }
     for name in zero_names {
+        remove_if_present(to, &name)?;
+        removed = true;
+    }
+    for name in unsynced_marks {
         remove_if_present(to, &name)?;
         removed = true;
     }
@@ -1798,5 +1831,120 @@ mod tests {
             !kept.contains(&2),
             "oldest incomplete generation 2 should be pruned first"
         );
+    }
+
+    #[test]
+    fn backup_manifest_unsynced_marks_guard_dir_sync_failures_and_are_swept_on_retry() {
+        use super::super::manifest::ManifestIdentity;
+        use zr_io::{Faults, SimClock, SimDisk};
+
+        let make_manifest = |generation: u64| -> Manifest {
+            let mut m = Manifest::initial(
+                4096,
+                4096,
+                [1u8; 16],
+                [2u8; 16],
+                ManifestIdentity {
+                    partition: 0,
+                    name: "balances".to_string(),
+                    app_version: "1".to_string(),
+                    cluster: 0,
+                    declared: 0,
+                },
+            );
+            m.header.generation = generation;
+            let _ = m.encode().expect("encode manifest");
+            m
+        };
+
+        let m1 = make_manifest(1);
+        let m2 = make_manifest(2);
+        let m1_name = manifest_file_name(1);
+        let m1_mark = manifest_unsynced_name(1);
+        let m2_name = manifest_file_name(2);
+
+        // 1. Copy backup: failed post-rename dir.sync() leaves MANIFEST-1.unsynced,
+        //    which hides the incomplete backup until retry re-persists and clears it.
+        let mut saw_unsynced_copy = false;
+        for seed in 1u64..=64 {
+            let disk = SimDisk::new(seed, SimClock::new(0));
+            let src = disk.dir("src");
+            let to = disk.dir("dst");
+            disk.set_faults(Faults {
+                dir_sync_fail: (1, 2),
+                ..Faults::default()
+            });
+            let res = copy_backup_dir(&*src, &*to, &m1, 1, None);
+            if res.is_err() && to.exists(&m1_name).expect("m1") && to.exists(&m1_mark).expect("mk")
+            {
+                saw_unsynced_copy = true;
+                disk.set_faults(Faults::default());
+                assert!(
+                    is_complete_backup(&*to, 1).expect("complete").is_none(),
+                    "unsynced manifest must not report complete"
+                );
+                assert!(
+                    has_stray_backup_temps(&*to).expect("stray"),
+                    "unsynced doubt mark must count as a stray temp"
+                );
+                assert!(
+                    conflicting_complete_backup(&*to, 2, 0, 0)
+                        .expect("conflict")
+                        .is_none(),
+                    "unsynced manifest must not block a retry or newer backup copy"
+                );
+
+                // Also drop a stale orphan doubt mark and verify retry sweeps everything.
+                let stale_mark = manifest_unsynced_name(99);
+                drop(to.create(&stale_mark).expect("create stale mark"));
+                let info = copy_backup_dir(&*src, &*to, &m2, 1, None).expect("retry copy");
+                assert_eq!(info.generation, 2);
+                assert!(disk.durable_names("dst").contains(&m2_name));
+                assert!(!to.exists(&m1_name).expect("m1 swept"));
+                assert!(!to.exists(&m1_mark).expect("m1 mark swept"));
+                assert!(!to.exists(&stale_mark).expect("stale mark swept"));
+                assert!(is_complete_backup(&*to, 2).expect("complete 2").is_some());
+                assert!(!has_stray_backup_temps(&*to).expect("no temps"));
+
+                disk.crash();
+                assert!(
+                    is_complete_backup(&*to, 2)
+                        .expect("complete after crash")
+                        .is_some()
+                );
+                break;
+            }
+        }
+        assert!(
+            saw_unsynced_copy,
+            "expected at least one seed to fail post-rename dir.sync() in copy_backup_dir"
+        );
+
+        // 2. Hard-linked backup: a leftover `.unsynced` mark hides the backup from
+        //    `is_complete_backup` and `probe_latest_pin`, and forces `link_backup`
+        //    to rebuild and durably re-sync on retry.
+        let disk = SimDisk::new(99, SimClock::new(0));
+        let root = disk.dir("view");
+        let mut m1_encoded_src = m1.clone();
+        let encoded_m1 = m1_encoded_src.encode().expect("encode m1");
+        write_manifest_durable(&*root, 1, &encoded_m1).expect("seed root manifest");
+
+        link_backup(&*root, &m1, 1, None).expect("initial link_backup");
+        let bk1 = root
+            .open_subdir(&backup_dir_name(1))
+            .expect("open bk1")
+            .expect("bk1 exists");
+        assert!(is_complete_backup(&*bk1, 1).expect("complete").is_some());
+        assert_eq!(probe_latest_pin(&*root, Some(1)), (Some(Lsn(0)), None));
+
+        drop(bk1.create(&m1_mark).expect("plant doubt mark"));
+        assert!(is_complete_backup(&*bk1, 1).expect("unsynced").is_none());
+        assert!(has_stray_backup_temps(&*bk1).expect("stray mark"));
+        assert_eq!(probe_latest_pin(&*root, Some(1)), (None, None));
+
+        link_backup(&*root, &m1, 1, None).expect("rebuild link_backup");
+        assert!(!bk1.exists(&m1_mark).expect("mark cleared"));
+        assert!(is_complete_backup(&*bk1, 1).expect("recovered").is_some());
+        assert_eq!(probe_latest_pin(&*root, Some(1)), (Some(Lsn(0)), None));
     }
 }
