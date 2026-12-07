@@ -1137,11 +1137,12 @@ fn resolve_primary(
         {
             match client.get_node(leader_admin, deadline) {
                 Ok(_) => {
-                    if !known_admins.iter().any(|a| a == leader_admin) {
-                        known_admins.push(leader_admin.to_string());
+                    let next_addr = leader_admin.to_string();
+                    if !known_admins.iter().any(|a| a == &next_addr) {
+                        known_admins.push(next_addr.clone());
                     }
                     last_snap = Some((current_addr, snap));
-                    current_addr = leader_admin.to_string();
+                    current_addr = next_addr;
                     hops = hops.saturating_add(1);
                     if hops > 4 {
                         std::thread::sleep(Duration::from_millis(25));
