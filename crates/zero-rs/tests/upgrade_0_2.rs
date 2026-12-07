@@ -866,8 +866,10 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
     }
 
     // A runtime of this build answers what 0.2.0 answered. Stopped with
-    // nothing appended, it leaves every file as it found it, the logs with
-    // their records of a close in order and the snapshots among them.
+    // nothing appended, it leaves every file as it found it aside from the
+    // sink header, its lock files, and the run book written once on open
+    // (which 0.2.0, opening its files by name, never reads), with the logs'
+    // records of a close in order and the snapshots among them.
     let mut holds = x.holds.clone();
     let before = tree(&data);
     let open = Open::start(&data, &x, Snapshots::Never)
@@ -875,7 +877,37 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
     open.check(&holds, "opened");
     open.stop();
     let unit = std_dir(&data.join("sink")).write_unit();
-    assert_unchanged_but_the_sink(&before, &tree(&data), unit, "opened and stopped");
+    let mut after = tree(&data);
+    let runs = after
+        .remove(Path::new("runs"))
+        .flatten()
+        .expect("opened and stopped: the runtime wrote no run book");
+    let want_len = 16 + (8 + 17 * x.partitions as usize) + 4;
+    assert_eq!(runs.len(), want_len, "opened and stopped: run book length");
+    let (body, trailer) = runs.split_at(runs.len() - 4);
+    assert_eq!(&body[0..4], b"ZRUN", "opened and stopped: run book magic");
+    assert_eq!(body[4], 1, "opened and stopped: run book version");
+    assert_eq!(
+        &body[5..8],
+        &[0, 0, 0],
+        "opened and stopped: run book reserved bytes"
+    );
+    assert_eq!(
+        u32::from_le_bytes(body[8..12].try_into().unwrap()),
+        x.partitions,
+        "opened and stopped: run book partition count"
+    );
+    assert_eq!(
+        u32::from_le_bytes(body[12..16].try_into().unwrap()),
+        1,
+        "opened and stopped: run book entry count"
+    );
+    assert_eq!(
+        u32::from_le_bytes(trailer.try_into().unwrap()),
+        crc32c(body),
+        "opened and stopped: run book checksum"
+    );
+    assert_unchanged_but_the_sink(&before, &after, unit, "opened and stopped");
     let open = Open::start(&data, &x, Snapshots::Never)
         .unwrap_or_else(|e| panic!("this build does not open the directory again: {e}"));
     open.check(&holds, "opened and stopped, then opened again");

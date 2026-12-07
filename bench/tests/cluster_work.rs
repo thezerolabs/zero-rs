@@ -14,16 +14,15 @@ use zero_rs_bench::{Load, LocalGroup, group_loop};
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The steps of an append on a store that keeps a file for each batch, in
-/// the order it makes them: the file, its body and the sync of it, the
-/// record that says the body is durable and the sync of it, and the sync
-/// of the directory for the file's name.
-const STEPS: [&str; 7] = [
+/// the order it makes them: the part file, its record sector, its body, the
+/// sync of both before renaming to the final frame file, and the sync of the
+/// directory for the file's name.
+const STEPS: [&str; 6] = [
     "an append, start to end",
     "1st creation",
     "1st write",
-    "1st file sync",
     "2nd write",
-    "2nd file sync",
+    "1st file sync",
     "1st directory sync",
 ];
 
