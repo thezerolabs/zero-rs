@@ -87,10 +87,10 @@
 //! With `--storm T` the run ends with a storm: T threads end every held
 //! connection at once and make as many again, each with one small request
 //! answered, and the holder prints how long it took until all were back
-//! (DX14012). With `--storm-retries N` each connection attempt during the
-//! storm retries transient refusals or resets up to N times and reports how
-//! many attempts were refused, for measuring storms larger than the listen
-//! backlog.
+//! (DX14012).
+//! With `--storm-retries N` each connection attempt during the storm retries
+//! transient refusals or resets up to N times and reports how many attempts
+//! were refused, for measuring storms larger than the listen backlog.
 //!
 //! # Protocol kinds, subscriber delivery, probes and idle sweeps
 //!
