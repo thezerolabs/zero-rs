@@ -262,7 +262,8 @@ fn parse_view_args(args: &[String], json_before: bool) -> Result<ParsedView, Str
             _ => (arg.as_str(), None),
         };
         match name {
-            "-h" | "--help" | "help" if inline.is_none() => return Ok(ParsedView::Help),
+            "-h" | "--help" if inline.is_none() => return Ok(ParsedView::Help),
+            "help" if sub.is_none() && inline.is_none() => return Ok(ParsedView::Help),
             "--json" if inline.is_none() => json = true,
             "status" if sub.is_none() && inline.is_none() => sub = Some(Subcommand::Status),
             "check" if sub.is_none() && inline.is_none() => sub = Some(Subcommand::Check),

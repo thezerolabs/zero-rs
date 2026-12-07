@@ -22,7 +22,8 @@ use zr_core::{
     IdemKey, Lsn, Projection, RefusalCode, RoutingSeed, Timestamp, ViewBatch, ViewStore,
 };
 use zr_runtime::view_tools::{
-    Dir, DiskViewConfig, DiskViewHandle, DiskViewStore, PEER_AHEAD_GUIDANCE, StdDir, StdOptions,
+    Dir, DiskViewConfig, DiskViewHandle, DiskViewStore, LogSource, PEER_AHEAD_GUIDANCE, StdDir,
+    StdOptions, ViewStatusOptions, view_status,
 };
 use zr_runtime::{
     Call, DirStorage, GroupConfig, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
@@ -602,12 +603,12 @@ fn ctl_view_test15_all_local_paths_a_b_bprime_d_and_refusals() {
     assert!(view.join("DAMAGE").is_file());
 
     for bad_args in [
-        vec!["--replica", "9"],
-        vec!["--projection", "wrong_name"],
-        vec!["--cluster", "99"],
-        vec!["--app-version", "2"],
-        vec!["--filter-key", "00000000000000000000000000000000"],
-        vec!["--journal-secret", "0xdeadbeef"],
+        ["--replica", "9"],
+        ["--projection", "wrong_name"],
+        ["--cluster", "99"],
+        ["--app-version", "2"],
+        ["--filter-key", "00000000000000000000000000000000"],
+        ["--journal-secret", "0xdeadbeef"],
     ] {
         let mut args = vec![
             "view",
@@ -703,6 +704,13 @@ fn ctl_view_test15_all_local_paths_a_b_bprime_d_and_refusals() {
     // 5. Path (d) `rebuild`: refuses unknown file, succeeds when log starts at 1,
     // and refuses leaving directory byte-identical once log releases its start.
     fs::write(view.join("notes.txt"), b"keep me").unwrap();
+    let st_unknown = run_ctl(&["view", "status", s(&view), "--data", s(&data)]);
+    assert!(
+        text(&st_unknown.stdout).contains("(d)")
+            && text(&st_unknown.stdout).contains("unrecognized file"),
+        "status path (d) should match rebuild refusal:\n{}",
+        text(&st_unknown.stdout)
+    );
     let ref_unknown = run_ctl(&["view", "rebuild", s(&view), "--data", s(&data)]);
     assert_eq!(ref_unknown.status.code(), Some(1));
     assert!(
@@ -907,9 +915,14 @@ fn ctl_view_test17_status_read_only_and_all_refusal_reasons() {
     ]);
     assert_eq!(st_marked.status.code(), Some(1));
     let marked_txt = text(&st_marked.stdout);
+    let expected_mark =
+        DiskViewStore::damage_at(&*StdDir::open(&view, StdOptions::default()).unwrap(), &cfg)
+            .unwrap()
+            .expect("DAMAGE mark present");
     assert!(
-        marked_txt.contains("damage_mark: ") && marked_txt.contains(&run_name),
-        "{marked_txt}"
+        marked_txt.contains(&format!("damage_mark: {expected_mark}"))
+            && marked_txt.contains(&run_name),
+        "expected exact damage mark {expected_mark:?} in:\n{marked_txt}"
     );
     assert!(marked_txt.contains("UTC"), "{marked_txt}");
     assert!(marked_txt.contains("no chain hash"), "{marked_txt}");
@@ -1253,6 +1266,10 @@ impl PeerLinks for NetLinks {
         Ok(())
     }
 
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         let inbound = {
             let mut nodes = lock(&self.net.nodes);
@@ -1278,7 +1295,24 @@ fn quick_tune(c: &mut ReplicaConfig) {
     c.heartbeat = 20 * MS;
     c.election_timeout = 300 * MS;
     c.request_timeout = 50 * MS;
+    c.commit_every = 1;
     c.catch_up_room = Some(0);
+}
+
+fn wait_for_sb_commit(label: &str, view_dir: &Path, data_dir: &Path, expected: Lsn) {
+    let opts = ViewStatusOptions {
+        log: LogSource {
+            data_dir: Some(data_dir.to_path_buf()),
+            ..LogSource::default()
+        },
+        ..ViewStatusOptions::default()
+    };
+    wait_for(label, || {
+        view_status(view_dir, &opts)
+            .ok()
+            .and_then(|r| r.log)
+            .is_some_and(|l| !l.recovering && l.commit_lsn >= expected)
+    });
 }
 
 fn answered<T>(call: Call<T>) -> T {
@@ -1317,7 +1351,7 @@ fn group_remind(nodes: &[&Runtime<Ledger>], key: &str, idem: u128, id: u64, note
                     at = (at + 1) % nodes.len();
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                other => panic!("unexpected group refusal: {other:?} ({})", r.message),
+                other => panic!("unexpected group refusal: {other:?} ({:?})", r.detail),
             },
             other => panic!("unexpected outcome: {other:?}"),
         }
@@ -1348,7 +1382,7 @@ fn group_deposit(nodes: &[&Runtime<Ledger>], key: &str, idem: u128, amount: u64)
                     at = (at + 1) % nodes.len();
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                other => panic!("unexpected group refusal: {other:?} ({})", r.message),
+                other => panic!("unexpected group refusal: {other:?} ({:?})", r.detail),
             },
             other => panic!("unexpected outcome: {other:?}"),
         }
@@ -1465,7 +1499,14 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
     assert_eq!(online_bk.position, base_lsn);
     assert!(online_bk.anchor.is_some());
 
-    // Stop node 1 while nodes 0 and 2 continue committing (putting peer ahead of node 1!).
+    // Stop node 1 once its durable superblock reaches `base_lsn`, while nodes 0
+    // and 2 continue committing (putting peer ahead of node 1!).
+    wait_for_sb_commit(
+        "node 1 superblock at base_lsn",
+        &decl_dirs[1],
+        &data_dirs[1],
+        base_lsn,
+    );
     nodes[1].take().unwrap().shutdown();
 
     let mut ahead_lsn = base_lsn;
@@ -1491,7 +1532,13 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
     assert_eq!(ahead_bk.position, ahead_lsn);
     drop(h0);
 
-    // Stop nodes 0 and 2 cleanly.
+    // Wait for node 0's superblock commit position to hit disk, then stop cleanly.
+    wait_for_sb_commit(
+        "node 0 superblock at ahead_lsn",
+        &decl_dirs[0],
+        &data_dirs[0],
+        ahead_lsn,
+    );
     nodes[0].take().unwrap().shutdown();
     nodes[2].take().unwrap().shutdown();
 
@@ -1589,6 +1636,7 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
             .unwrap()
             == flsn
     });
+    wait_for_sb_commit("fork superblock at flsn", &fork_view, &fork_data, flsn);
     frt.shutdown();
     let peer_wrong_hash = tmp.path.join("peer_wrong_hash");
     assert_eq!(
@@ -1871,44 +1919,70 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
     );
     assert_eq!(fs::read_dir(&undecl_dirs[1]).unwrap().count(), 0);
 
-    // Restart 3-node group with snapshot_every = 4 to release batch 1 (`base >= 1`).
-    let net2 = Net::new(3);
-    let nodes2: Vec<Runtime<Ledger>> = (0..3u16)
-        .map(|me| {
-            let idx = usize::from(me);
-            let mut gcfg = GroupConfig::new(CLUSTER_ID, me, 3, GROUP_SEED);
-            gcfg.tune = quick_tune;
-            let dd = StdDir::open(&data_dirs[idx], StdOptions::default()).unwrap();
-            let vd = StdDir::open(&decl_dirs[idx], StdOptions::default()).unwrap();
-            let cfg_d = small_cfg(
-                unit,
-                CLUSTER_ID,
-                "accounts",
-                "1",
-                true,
-                100 + u64::from(me),
-                fk,
-            );
-            Runtime::builder(Ledger)
-                .partitions(1)
-                .configure(|c| {
-                    c.snapshot_every = 4;
-                    c.follower_idle = Duration::from_millis(1);
-                    c.scrub_rate = 0;
-                    c.view_pin_bytes = 0;
-                })
-                .storage(DirStorage::new(dd))
-                .view(move |_| {
-                    Ok((
-                        Box::new(NamedAccounts { name: "accounts" }),
-                        Box::new(DiskViewStore::open_runs(vd.clone(), cfg_d.clone())?),
-                    ))
-                })
-                .group(gcfg, net2.links(me))
-                .start()
-                .expect("restart replica")
-        })
-        .collect();
+    let start_group_decl = |snapshot_every: u64, view_pin_bytes: Option<u64>| {
+        let net = Net::new(3);
+        let runtimes: Vec<Runtime<Ledger>> = (0..3u16)
+            .map(|me| {
+                let idx = usize::from(me);
+                let mut gcfg = GroupConfig::new(CLUSTER_ID, me, 3, GROUP_SEED);
+                gcfg.tune = quick_tune;
+                let dd = StdDir::open(&data_dirs[idx], StdOptions::default()).unwrap();
+                let vd = StdDir::open(&decl_dirs[idx], StdOptions::default()).unwrap();
+                let cfg_d = small_cfg(
+                    unit,
+                    CLUSTER_ID,
+                    "accounts",
+                    "1",
+                    true,
+                    100 + u64::from(me),
+                    fk,
+                );
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c| {
+                        c.snapshot_every = snapshot_every;
+                        c.follower_idle = Duration::from_millis(1);
+                        c.scrub_rate = 0;
+                        if let Some(pin) = view_pin_bytes {
+                            c.view_pin_bytes = pin;
+                        }
+                    })
+                    .storage(DirStorage::new(dd))
+                    .view(move |_| {
+                        Ok((
+                            Box::new(NamedAccounts { name: "accounts" }),
+                            Box::new(DiskViewStore::open_runs(vd.clone(), cfg_d.clone())?),
+                        ))
+                    })
+                    .group(gcfg, net.links(me))
+                    .start()
+                    .expect("restart replica")
+            })
+            .collect();
+        (net, runtimes)
+    };
+
+    // First restart with snapshot_every = 0 so node 1's peer-restored view at
+    // `base_lsn` replays `27..=34` (`ahead_lsn`) before any peer snapshots and
+    // releases batches `27..=34`.
+    let (_net_catchup, nodes_catchup) = start_group_decl(0, Some(0));
+    wait_for("node 1 peer-restored view catches up to ahead_lsn", || {
+        nodes_catchup[1]
+            .handle()
+            .view("accounts")
+            .unwrap()
+            .checkpoint(0)
+            .unwrap()
+            == ahead_lsn
+    });
+    for n in nodes_catchup {
+        n.shutdown();
+    }
+
+    // Now restart with snapshot_every = 4 (keeping default view pinning so node 1's
+    // backup at `base_lsn = 26` and live checkpoint `>= 34` release `1..=25`
+    // including batch 1 without out-of-ranging `35..=50`).
+    let (_net2, nodes2) = start_group_decl(4, None);
     let refs2: Vec<&Runtime<Ledger>> = nodes2.iter().collect();
     let mut tip = ahead_lsn;
     for id in 35..=50u64 {
@@ -1926,6 +2000,12 @@ fn ctl_view_group_peer_restore_s4_ahead_and_test19_declaration() {
                 .join("p0000/replica/batches/00000000000000000001.frame")
                 .exists()
     });
+    wait_for_sb_commit(
+        "node 1 superblock at tip",
+        &decl_dirs[1],
+        &data_dirs[1],
+        tip,
+    );
     for n in nodes2 {
         n.shutdown();
     }
@@ -1964,9 +2044,9 @@ fn ctl_view_live_node_lock_symlinks_help_and_usage_errors() {
 
     // While `rt` holds `<data>/lock`, mutating view commands MUST refuse with exit 1.
     for args in [
-        vec!["view", "check", s(&view), "--data", s(&data)],
-        vec!["view", "backup", s(&view), "--data", s(&data)],
-        vec!["view", "rebuild", s(&view), "--data", s(&data)],
+        ["view", "check", s(&view), "--data", s(&data)],
+        ["view", "backup", s(&view), "--data", s(&data)],
+        ["view", "rebuild", s(&view), "--data", s(&data)],
     ] {
         let out = run_ctl(&args);
         assert_eq!(out.status.code(), Some(1), "args={args:?}");

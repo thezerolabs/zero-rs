@@ -17,9 +17,11 @@ use std::sync::Arc;
 use zr_base::chain::siphash24;
 use zr_base::crc::crc32c_append;
 use zr_base::{batch_chain_hash, crc32c};
-use zr_core::{Log, LogError, LogReader, Lsn, PartitionId, StoreError};
+use zr_core::{Log, LogError, LogReader, Lsn, PartitionId, StoreError, ViewStore};
 use zr_io::{DirLock, File, ReadOnlyDir};
-use zr_store::batches::{BatchReader, batch_of, inspect_batch_file};
+use zr_store::batches::{
+    BatchReader, DOUBT_MARK, batch_of, inspect_batch_file, legacy_batch_of, verify_batches,
+};
 use zr_store::dview::backup::{
     BACKUP_INDEX_NAME, BACKUP_INDEX_TMP, BACKUP_RECORD_NAME, BACKUP_RECORD_TMP, backup_dir_name,
     list_complete_backups, parse_backup_dir_name,
@@ -32,11 +34,13 @@ use zr_store::dview::run::{
     RunError, RunReader, parse_run_name, parse_run_tmp_name, run_file_name, unit_for_dir,
 };
 use zr_store::segments::{PARK_DIR, segment_of};
-use zr_wal::batch::{BATCH_FLAG_GROUP, batch_header_hash};
-use zr_wal::segments::{ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, scan_segment};
+use zr_wal::batch::batch_header_hash;
+use zr_wal::segments::{
+    Anchor, ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, class_log_with, scan_segment,
+};
 use zr_wal::{
-    LogSecret, StoreKind, SuperblockState, Wal, WalConfig, list_headed_segments, list_segments,
-    verify_superblock, verify_wal,
+    BatchHeader, CopyStatus, LogSecret, StoreKind, SuperblockState, Wal, WalConfig,
+    list_headed_segments, list_segments, verify_superblock, verify_wal,
 };
 
 pub use zr_io::{Dir, StdDir, StdOptions};
@@ -605,9 +609,24 @@ pub fn view_check(
                         format_anchor_diff(bk_anchor, log_anchor)
                     )));
                 }
-                AnchorLookup::Anchor(_)
-                | AnchorLookup::UnchainedFormat1
-                | AnchorLookup::Unavailable => {}
+                AnchorLookup::Anchor(_) => {}
+                AnchorLookup::UnchainedFormat1 => {
+                    return Err(ViewToolError::Refused(format!(
+                        "cannot clear damage mark: local backup {} carries a chain hash at \
+                         position {}, but the partition log segment there is unchained format 1 \
+                         (damage mark kept)",
+                        backup_dir_name(bk.generation),
+                        bk.position
+                    )));
+                }
+                AnchorLookup::Unavailable => {
+                    return Err(ViewToolError::Refused(format!(
+                        "cannot clear damage mark: local backup {} anchor at position {} cannot \
+                         be confirmed in the partition log (damage mark kept)",
+                        backup_dir_name(bk.generation),
+                        bk.position
+                    )));
+                }
             }
         }
     }
@@ -714,6 +733,15 @@ pub fn view_backup(
     }
     if let Some(dst) = &opts.copy_to {
         ensure_distinct_paths(view_path, dst)?;
+        if let Some(data) = &opts.log.data_dir {
+            ensure_distinct_paths(data, dst)?;
+        }
+        if let Some(log_dir) = &opts.log.log_dir {
+            ensure_distinct_paths(log_dir, dst)?;
+        }
+        if let Some(meta) = &opts.log.replica_meta {
+            ensure_distinct_paths(meta, dst)?;
+        }
         prepare_empty_copy_target(dst)?;
     }
 
@@ -763,61 +791,83 @@ pub fn view_backup(
         Some(opened)
     };
 
-    let mut anchor_err: Option<ViewToolError> = None;
-    let mut anchor_note: Option<String> = None;
-    let result = DiskViewStore::backup_offline(view_dir.clone(), &config, opts.replica, |pos| {
-        let Some(log_ref) = log.as_mut() else {
-            anchor_note = Some(format!(
-                "backup carries no chain hash at position {pos} (--no-log was given; repairs only \
-                 replica {} and is refused for peer restore)",
+    // Open the view first to learn the post-journal effective checkpoint so we
+    // can validate `checkpoint <= commit_lsn` and pre-resolve the log anchor
+    // BEFORE `backup_offline` creates a new backup or prunes any prior anchored
+    // backup.
+    let effective_pos = {
+        let store = DiskViewStore::open_runs(view_dir.clone(), config.clone())?;
+        if let Some(mark) = store.damage() {
+            return Err(ViewToolError::Corrupt(mark));
+        }
+        store.checkpoint()
+    };
+
+    let (resolved_anchor, anchor_note) = match log.as_mut() {
+        None => (
+            None,
+            Some(format!(
+                "backup carries no chain hash at position {effective_pos} (--no-log was given; \
+                 repairs only replica {} and is refused for peer restore)",
                 opts.replica
-            ));
-            return None;
-        };
-        if pos == Lsn::ZERO {
-            anchor_note = Some(format!(
+            )),
+        ),
+        Some(_) if effective_pos == Lsn::ZERO => (
+            None,
+            Some(format!(
                 "backup carries no chain hash at position 0 (empty view; repairs only replica {} \
                  and is refused for peer restore)",
                 opts.replica
-            ));
-            return None;
+            )),
+        ),
+        Some(log_ref) => {
+            let summary = log_ref.summary();
+            if effective_pos > summary.commit_lsn {
+                return Err(ViewToolError::Refused(format!(
+                    "view checkpoint {effective_pos} is ahead of the partition log's committed \
+                     position {}",
+                    summary.commit_lsn
+                )));
+            }
+            match log_ref.lookup_anchor(effective_pos)? {
+                AnchorLookup::Anchor(anchor) => (Some(anchor), None),
+                AnchorLookup::UnchainedFormat1 => (
+                    None,
+                    Some(format!(
+                        "backup carries no chain hash at position {effective_pos} (format-1 WAL \
+                         segment has no chain hash; repairs only replica {} and is refused for \
+                         peer restore)",
+                        opts.replica
+                    )),
+                ),
+                AnchorLookup::Unavailable => (
+                    None,
+                    Some(format!(
+                        "backup carries no chain hash at position {effective_pos} (batch is no \
+                         longer in the local log starting at {}; repairs only replica {} and is \
+                         refused for peer restore)",
+                        summary.log_start, opts.replica
+                    )),
+                ),
+            }
         }
-        let summary = log_ref.summary();
-        if pos > summary.commit_lsn {
-            anchor_err = Some(ViewToolError::Refused(format!(
-                "view checkpoint {pos} is ahead of the partition log's committed position {}",
-                summary.commit_lsn
-            )));
-            return None;
-        }
-        match log_ref.lookup_anchor(pos) {
-            Ok(AnchorLookup::Anchor(anchor)) => Some(anchor),
-            Ok(AnchorLookup::UnchainedFormat1) => {
-                anchor_note = Some(format!(
-                    "backup carries no chain hash at position {pos} (format-1 WAL segment has no \
-                     chain hash; repairs only replica {} and is refused for peer restore)",
-                    opts.replica
-                ));
-                None
-            }
-            Ok(AnchorLookup::Unavailable) => {
-                anchor_note = Some(format!(
-                    "backup carries no chain hash at position {pos} (batch is no longer in the \
-                     local log starting at {}; repairs only replica {} and is refused for peer \
-                     restore)",
-                    summary.log_start, opts.replica
-                ));
-                None
-            }
-            Err(err) => {
-                anchor_err = Some(err);
-                None
-            }
+    };
+
+    let mut pos_mismatch: Option<Lsn> = None;
+    let result = DiskViewStore::backup_offline(view_dir.clone(), &config, opts.replica, |pos| {
+        if pos == effective_pos {
+            resolved_anchor
+        } else {
+            pos_mismatch = Some(pos);
+            None
         }
     })?;
 
-    if let Some(err) = anchor_err {
-        return Err(err);
+    if let Some(pos) = pos_mismatch {
+        return Err(ViewToolError::Refused(format!(
+            "view checkpoint changed unexpectedly during offline backup (expected \
+             {effective_pos}, observed {pos})"
+        )));
     }
 
     let copied_to = if let Some(dst) = &opts.copy_to {
@@ -861,7 +911,11 @@ pub fn view_restore(
         ));
     }
 
-    let _locks = acquire_related_locks(view_path, &opts.log, None)?;
+    let extra_lock = match &opts.source {
+        RestoreSource::OwnBackup(_) => None,
+        RestoreSource::OffDeviceCopy(from) | RestoreSource::PeerCopy(from) => Some(from.as_path()),
+    };
+    let _locks = acquire_related_locks(view_path, &opts.log, extra_lock)?;
     let view_dir = StdDir::open(view_path, StdOptions::default())?;
     let unit_bytes = unit_for_dir(&*view_dir)?;
 
@@ -987,6 +1041,9 @@ pub fn view_rebuild(
     if let Some(log_dir) = &opts.log.log_dir {
         ensure_distinct_paths(view_path, log_dir)?;
     }
+    if let Some(meta) = &opts.log.replica_meta {
+        ensure_distinct_paths(view_path, meta)?;
+    }
 
     let _locks = acquire_related_locks(view_path, &opts.log, None)?;
 
@@ -1018,11 +1075,21 @@ pub fn view_rebuild(
         )));
     }
 
-    // Empty subdirectories first, syncing each directory before removing it,
-    // then remove view files, keeping DAMAGE.tmp and DAMAGE until the very end
-    // so an interrupted rebuild leaves any existing mark intact.
+    // Remove manifests highest-first and sync the view directory BEFORE
+    // deleting journal/ and backup-*/ subdirectories so an interrupted rebuild
+    // never leaves a live manifest pointing at missing journal or backup files.
+    // Keep DAMAGE.tmp and DAMAGE until the very end so an interrupted rebuild
+    // leaves any existing mark intact.
     let mut files_removed = 0u64;
     let mut dirs_removed = 0u64;
+
+    if !plan.manifests_desc.is_empty() {
+        for file_name in &plan.manifests_desc {
+            remove_file_if_present(&view_path.join(file_name))?;
+            files_removed = files_removed.saturating_add(1);
+        }
+        sync_os_dir(view_path)?;
+    }
 
     for (subdir_name, entries) in &plan.subdirs {
         let sub_path = view_path.join(subdir_name);
@@ -1035,16 +1102,11 @@ pub fn view_rebuild(
         dirs_removed = dirs_removed.saturating_add(1);
     }
 
-    // Remove manifests highest-first, then remaining non-mark files.
-    for file_name in &plan.manifests_desc {
-        remove_file_if_present(&view_path.join(file_name))?;
-        files_removed = files_removed.saturating_add(1);
-    }
     for file_name in &plan.other_files {
         remove_file_if_present(&view_path.join(file_name))?;
         files_removed = files_removed.saturating_add(1);
     }
-    if files_removed > 0 || dirs_removed > 0 {
+    if dirs_removed > 0 || !plan.other_files.is_empty() {
         sync_os_dir(view_path)?;
     }
 
@@ -1192,7 +1254,7 @@ pub fn view_status(
         log.as_mut(),
         log_error.as_deref(),
     );
-    let path_d = evaluate_path_d(log_summary.as_ref(), log_error.as_deref());
+    let path_d = evaluate_path_d(view_path, log_summary.as_ref(), log_error.as_deref());
 
     let clear_mark_applicable =
         damage_mark.is_some() || damage_mark_error.is_some() || has_damage_tmp;
@@ -1708,46 +1770,52 @@ fn evaluate_path_c(
 }
 
 /// Evaluates repair path `(d)` (rebuild from start of log) strictly read-only.
-fn evaluate_path_d(log_summary: Option<&LogSummary>, log_err: Option<&str>) -> PathStatus {
+fn evaluate_path_d(
+    view_path: &Path,
+    log_summary: Option<&LogSummary>,
+    log_err: Option<&str>,
+) -> PathStatus {
+    let mut reasons = Vec::new();
+    if let Err(err) = plan_view_dir_empty(view_path) {
+        reasons.push(err.to_string());
+    }
     match log_summary {
         None => {
             let reason = match log_err {
                 Some(err) => format!("partition log unreadable ({err})"),
                 None => "no partition log supplied (pass --data or --log to check)".to_string(),
             };
-            PathStatus {
-                code: "d",
-                label: "rebuild from start of log",
-                open: false,
-                reasons: vec![reason],
-            }
+            reasons.push(reason);
         }
-        Some(summary) if summary.recovering => PathStatus {
-            code: "d",
-            label: "rebuild from start of log",
-            open: false,
-            reasons: vec![
+        Some(summary) if summary.recovering => {
+            reasons.push(
                 "replica superblock is marked recovering; restart and catch up first".to_string(),
-            ],
-        },
-        Some(summary) if !summary.retains_start => PathStatus {
-            code: "d",
-            label: "rebuild from start of log",
-            open: false,
-            reasons: vec![format!(
+            );
+        }
+        Some(summary) if !summary.retains_start => {
+            reasons.push(format!(
                 "the log has released its start (earliest retained position is {})",
                 summary.log_start
-            )],
-        },
-        Some(summary) => PathStatus {
-            code: "d",
-            label: "rebuild from start of log",
-            open: true,
-            reasons: vec![format!(
-                "log retains position 1 (commit position {})",
-                summary.commit_lsn
-            )],
-        },
+            ));
+        }
+        Some(summary) if reasons.is_empty() => {
+            return PathStatus {
+                code: "d",
+                label: "rebuild from start of log",
+                open: true,
+                reasons: vec![format!(
+                    "log retains position 1 (commit position {})",
+                    summary.commit_lsn
+                )],
+            };
+        }
+        Some(_) => {}
+    }
+    PathStatus {
+        code: "d",
+        label: "rebuild from start of log",
+        open: false,
+        reasons,
     }
 }
 
@@ -2159,7 +2227,7 @@ fn plan_view_dir_empty(view_path: &Path) -> Result<RebuildPlan, ViewToolError> {
         }
     }
 
-    manifests.sort_by(|a, b| b.0.cmp(&a.0));
+    manifests.sort_by_key(|a| std::cmp::Reverse(a.0));
     let manifests_desc = manifests.into_iter().map(|(_, n)| n).collect();
     other_files.sort();
 
@@ -2232,13 +2300,14 @@ fn is_backup_entry(name: &str) -> bool {
         || parse_run_tmp_name(name).is_some()
 }
 
-/// Ensures `dst` does not traverse a symlink and is either absent or empty.
+/// Ensures `dst` does not traverse a symlink at itself or its deepest existing
+/// ancestor, and is either absent or an empty real directory.
 fn prepare_empty_copy_target(dst: &Path) -> Result<(), ViewToolError> {
     match fs::symlink_metadata(dst) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
                 return Err(ViewToolError::Refused(format!(
-                    "backup copy target {} is not a real directory",
+                    "backup copy target {} is not a real directory (symbolic links are refused)",
                     dst.display()
                 )));
             }
@@ -2250,7 +2319,33 @@ fn prepare_empty_copy_target(dst: &Path) -> Result<(), ViewToolError> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut cur = dst.parent();
+            while let Some(p) = cur {
+                if p.as_os_str().is_empty() {
+                    break;
+                }
+                match fs::symlink_metadata(p) {
+                    Ok(meta) if meta.file_type().is_dir() => break,
+                    Ok(_) => {
+                        return Err(ViewToolError::Refused(format!(
+                            "backup copy target ancestor {} is not a real directory (symbolic \
+                             links are refused)",
+                            p.display()
+                        )));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        cur = p.parent();
+                    }
+                    Err(err) => return Err(ViewToolError::Io(err)),
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => Err(ViewToolError::Refused(format!(
+            "backup copy target {} has a non-directory ancestor",
+            dst.display()
+        ))),
         Err(e) => Err(ViewToolError::Io(e)),
     }
 }
@@ -2315,17 +2410,17 @@ fn copy_complete_backup_dir(src: &Path, dst: &Path, generation: u64) -> Result<(
     Ok(())
 }
 
-fn create_dir_all_tracking(dst: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
+fn create_dir_all_tracking(dst: &Path, created: &mut Vec<PathBuf>) -> Result<(), ViewToolError> {
     let mut missing = Vec::new();
     let mut cur = dst.to_path_buf();
     loop {
         match fs::symlink_metadata(&cur) {
             Ok(meta) if meta.file_type().is_dir() => break,
             Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} is not a real directory", cur.display()),
-                ));
+                return Err(ViewToolError::Refused(format!(
+                    "{} is not a real directory (symbolic links are refused)",
+                    cur.display()
+                )));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 missing.push(cur.clone());
@@ -2337,7 +2432,13 @@ fn create_dir_all_tracking(dst: &Path, created: &mut Vec<PathBuf>) -> io::Result
                 }
                 cur = parent.to_path_buf();
             }
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                return Err(ViewToolError::Refused(format!(
+                    "{} has a non-directory ancestor",
+                    cur.display()
+                )));
+            }
+            Err(e) => return Err(ViewToolError::Io(e)),
         }
     }
     for dir in missing.into_iter().rev() {
@@ -2408,8 +2509,10 @@ fn ensure_real_dir(path: &Path) -> Result<(), ViewToolError> {
     Ok(())
 }
 
-/// Resolves `path` up to its deepest existing ancestor so non-existent targets
-/// are still caught when overlapping an existing source directory.
+/// Resolves existing prefixes canonically and normalizes lexical `.` and `..`
+/// components across any non-existent tail so non-existent targets (including
+/// paths like `missing/../view`) are still caught when overlapping an existing
+/// directory.
 fn resolve_with_tail(path: &Path) -> io::Result<PathBuf> {
     let abs = if path.as_os_str().is_empty() {
         std::env::current_dir()?
@@ -2418,33 +2521,47 @@ fn resolve_with_tail(path: &Path) -> io::Result<PathBuf> {
     } else {
         path.to_path_buf()
     };
-    let mut tail = Vec::new();
-    let mut cur = abs.as_path();
-    loop {
-        match fs::canonicalize(cur) {
-            Ok(mut canon) => {
-                for comp in tail.into_iter().rev() {
-                    canon.push(comp);
-                }
-                return Ok(canon);
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some(name) = cur.file_name() {
-                    tail.push(name.to_os_string());
-                }
-                match cur.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => cur = p,
-                    _ => return Ok(abs),
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+            std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+                if missing && let Ok(c) = fs::canonicalize(&resolved) {
+                    resolved = c;
+                    missing = false;
                 }
             }
-            Err(e) => return Err(e),
+            std::path::Component::Normal(seg) => {
+                resolved.push(seg);
+                if !missing {
+                    match fs::canonicalize(&resolved) {
+                        Ok(c) => resolved = c,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
     }
+    Ok(resolved)
 }
 
 fn ensure_distinct_paths(a: &Path, b: &Path) -> Result<(), ViewToolError> {
-    let ca = resolve_with_tail(a)?;
-    let cb = resolve_with_tail(b)?;
+    let map_err = |p: &Path, e: io::Error| {
+        if e.kind() == io::ErrorKind::NotADirectory {
+            ViewToolError::Refused(format!("{} has a non-directory ancestor", p.display()))
+        } else {
+            ViewToolError::Io(e)
+        }
+    };
+    let ca = resolve_with_tail(a).map_err(|e| map_err(a, e))?;
+    let cb = resolve_with_tail(b).map_err(|e| map_err(b, e))?;
     if ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca) {
         return Err(ViewToolError::Refused(format!(
             "paths {} and {} must be distinct non-overlapping directories",
@@ -3128,7 +3245,7 @@ fn scan_wal_segment_for_anchor(
             }
         }
 
-        let (count, first, view, parent, body_len, body_crc, pad, marked) = if format == 1 {
+        let (count, first, view, parent, body_len, body_crc, pad) = if format == 1 {
             (
                 le_u32(&h, 4),
                 Lsn(le_u64(&h, 8)),
@@ -3137,20 +3254,15 @@ fn scan_wal_segment_for_anchor(
                 le_u32(&h, 16),
                 le_u32(&h, 20),
                 0u32,
-                false,
             )
         } else {
             let flags = le_u32(&h, 40);
             let low = flags & ((1u32 << WAL_PAD_SHIFT) - 1);
-            let marked = if low == 0 {
-                false
-            } else if low == BATCH_FLAG_GROUP {
-                true
-            } else {
+            if low != 0 {
                 return Err(ViewToolError::Corrupt(format!(
                     "WAL segment {name} unknown batch flags {low:#x} at offset {offset}"
                 )));
-            };
+            }
             (
                 le_u32(&h, 4),
                 Lsn(le_u64(&h, 8)),
@@ -3159,7 +3271,6 @@ fn scan_wal_segment_for_anchor(
                 le_u32(&h, 32),
                 le_u32(&h, 36),
                 flags >> WAL_PAD_SHIFT,
-                marked,
             )
         };
 
@@ -3205,8 +3316,7 @@ fn scan_wal_segment_for_anchor(
         let chain_hash = if format == 1 {
             0
         } else {
-            let count_word = if marked { count | (1u32 << 31) } else { count };
-            batch_chain_hash(parent, view, first.0, count_word, body_crc)
+            batch_chain_hash(parent, view, first.0, count, body_crc)
         };
 
         if at >= first && at.0 <= last_lsn_raw {
@@ -3280,11 +3390,64 @@ fn stream_crc32c(
     Ok(crc)
 }
 
+fn superblock_relied_fields(state: &SuperblockState) -> SuperblockState {
+    SuperblockState {
+        commit_lsn: Lsn::ZERO,
+        commit_chain_hash: 0,
+        ..*state
+    }
+}
+
+fn is_replica_part_file(name: &str) -> bool {
+    name.strip_suffix(".part")
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn file_is_all_zero(file: &dyn File, len: u64, buf: &mut [u8]) -> Result<bool, ViewToolError> {
+    let mut offset = 0u64;
+    while offset < len {
+        let take = usize::try_from((len - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+        if !read_exact_file(file, offset, &mut buf[..take])? {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment ended unexpectedly at offset {offset}"
+            )));
+        }
+        if buf[..take].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        offset = offset.saturating_add(take as u64);
+    }
+    Ok(true)
+}
+
 /// Opens a replicated group partition log (`meta/` + `batches/`) strictly read-only.
 fn open_replica_log(meta_dir: &Path, batches_dir: &Path) -> Result<PartitionLog, ViewToolError> {
     let meta_ro = ReadOnlyDir::open(meta_dir)?;
     let sbr = verify_superblock(&*meta_ro)?;
-    let Some((_, _, state, store_kind)) = sbr.active else {
+    for copy in &sbr.copies {
+        match copy {
+            CopyStatus::OldFormat(v) => {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica superblock in {} uses unsupported legacy format {v}",
+                    meta_dir.display()
+                )));
+            }
+            CopyStatus::LaterVersion(v) => {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica superblock in {} uses newer unsupported format {v}",
+                    meta_dir.display()
+                )));
+            }
+            CopyStatus::Unsupported(why) => {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica superblock in {} holds unsupported fields: {why}",
+                    meta_dir.display()
+                )));
+            }
+            CopyStatus::Whole { .. } | CopyStatus::Damaged { .. } | CopyStatus::Missing => {}
+        }
+    }
+    let Some((_, generation, state, store_kind)) = sbr.active else {
         let detail = sbr.findings.first().map_or_else(
             || "no valid superblock copy found".to_string(),
             |f| f.detail.clone(),
@@ -3294,6 +3457,44 @@ fn open_replica_log(meta_dir: &Path, batches_dir: &Path) -> Result<PartitionLog,
             meta_dir.display()
         )));
     };
+    if generation == 0 {
+        return Err(ViewToolError::Corrupt(format!(
+            "replica superblock in {} is at generation 0 (untrusted)",
+            meta_dir.display()
+        )));
+    }
+    if !sbr.mark_present {
+        let copies_diverge = match (&sbr.copies[0], &sbr.copies[1]) {
+            (
+                CopyStatus::Whole {
+                    state: s0,
+                    store: k0,
+                    area_len: a0,
+                    ..
+                },
+                CopyStatus::Whole {
+                    state: s1,
+                    store: k1,
+                    area_len: a1,
+                    ..
+                },
+            ) => {
+                superblock_relied_fields(s0) != superblock_relied_fields(s1) || k0 != k1 || a0 != a1
+            }
+            _ => false,
+        };
+        let finding_diverges = sbr
+            .findings
+            .iter()
+            .any(|f| f.detail.contains("disagree on relied-on fields"));
+        if copies_diverge || finding_diverges {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica superblock copies in {} disagree on relied-on fields without an active \
+                 write mark",
+                meta_dir.display()
+            )));
+        }
+    }
     let batches_ro = ReadOnlyDir::open(batches_dir)?;
     let has_rseg = batches_ro.list()?.iter().any(|n| segment_of(n).is_some());
     match store_kind {
@@ -3310,50 +3511,41 @@ fn open_replica_batch_log(
     batches_ro: Arc<ReadOnlyDir>,
     state: SuperblockState,
 ) -> Result<PartitionLog, ViewToolError> {
-    let mut firsts: Vec<u64> = batches_ro
-        .list()?
-        .iter()
-        .filter_map(|name| batch_of(name))
-        .collect();
-    firsts.sort_unstable();
-
-    let min_wanted = state.base.next().0;
-    let mut first_lsn: Option<Lsn> = None;
-    for &first in &firsts {
-        if first > state.commit_lsn.0 {
-            break;
-        }
-        let fname = format!("{first:020}.frame");
-        let file = match batches_ro.open(&fname) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(ViewToolError::Io(e)),
+    if state.recovering {
+        let summary = LogSummary {
+            kind: LogKind::ReplicaBatches,
+            first_lsn: None,
+            log_start: state.base.next(),
+            commit_lsn: state.commit_lsn,
+            base_lsn: state.base,
+            recovering: true,
+            retains_start: false,
         };
-        if first >= min_wanted {
-            first_lsn = Some(Lsn(first));
-            break;
-        }
-        // A leftover batch starting below `base + 1` counts only if it actually
-        // covers `base + 1`.
-        if let Ok(hdr) = inspect_batch_file(&*file, first)?
-            && hdr.last().0 >= min_wanted
-        {
-            first_lsn = Some(Lsn(min_wanted));
-            break;
-        }
+        return Ok(PartitionLog::ReplicaBatches {
+            summary,
+            reader: BatchReader::new(batches_ro),
+        });
     }
 
+    let report = verify_batches(&*batches_ro, Some(&state))?;
+    if let Some(finding) = report.findings.first() {
+        return Err(ViewToolError::Corrupt(format!(
+            "replica batch log failed verification ({}: {})",
+            finding.file, finding.detail
+        )));
+    }
+
+    let first_lsn = report.first_lsn.filter(|&f| f <= state.commit_lsn);
     let log_start = first_lsn.unwrap_or_else(|| state.base.next());
-    let retains_start = !state.recovering
-        && state.base == Lsn::ZERO
-        && (state.commit_lsn == Lsn::ZERO || first_lsn == Some(Lsn(1)));
+    let retains_start =
+        state.base == Lsn::ZERO && (state.commit_lsn == Lsn::ZERO || first_lsn == Some(Lsn(1)));
     let summary = LogSummary {
         kind: LogKind::ReplicaBatches,
         first_lsn,
         log_start,
         commit_lsn: state.commit_lsn,
         base_lsn: state.base,
-        recovering: state.recovering,
+        recovering: false,
         retains_start,
     };
     Ok(PartitionLog::ReplicaBatches {
@@ -3362,20 +3554,20 @@ fn open_replica_batch_log(
     })
 }
 
-fn open_replica_segment_log(
-    batches_ro: Arc<ReadOnlyDir>,
-    state: SuperblockState,
-) -> Result<PartitionLog, ViewToolError> {
-    let mut anchors: BTreeMap<u64, LogAnchor> = BTreeMap::new();
-    let mut seqs: Vec<(u64, String)> = batches_ro
-        .list()?
-        .into_iter()
-        .filter_map(|name| segment_of(&name).map(|seq| (seq, name)))
-        .collect();
-    seqs.sort_unstable();
+#[derive(Clone, Copy)]
+struct ReplicaSegmentLayout {
+    layout: Layout,
+    seg_units: u32,
+    seg_bytes: u64,
+    cluster_id: u64,
+}
 
-    let mut layout: Option<(Layout, u32)> = None;
-    for &(seq, ref name) in &seqs {
+fn discover_replica_segment_layout(
+    batches_ro: &dyn Dir,
+    seqs: &[(u64, String)],
+    expected_cluster_id: u64,
+) -> Result<Option<ReplicaSegmentLayout>, ViewToolError> {
+    for &(seq, ref name) in seqs {
         let file = batches_ro.open(name)?;
         let len = file.len()?;
         if len < WAL_SEG_HEADER as u64 {
@@ -3393,22 +3585,159 @@ fn open_replica_segment_log(
         if !read_exact_file(&*file, 0, &mut first_unit)? {
             continue;
         }
-        if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit)
-            && seg_hdr.seq == seq
-            && let Some(l) = Layout::new(u, secret)
-        {
-            let seg_units = (seg_hdr.size / u64::from(u)) as u32;
-            layout = Some((l, seg_units));
-            break;
+        if let Some((seg_hdr, u, secret)) = ReplicaSegment::inspect(&first_unit) {
+            if seg_hdr.seq != seq {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} header sequence {} does not match filename sequence \
+                     {seq}",
+                    seg_hdr.seq
+                )));
+            }
+            let Some(layout) = Layout::new(u, secret) else {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} has unsupported unit size {u}"
+                )));
+            };
+            if !seg_hdr.size.is_multiple_of(u64::from(u)) {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} size {} is not a multiple of unit size {u}",
+                    seg_hdr.size
+                )));
+            }
+            let seg_units = u32::try_from(seg_hdr.size / u64::from(u)).map_err(|_| {
+                ViewToolError::Corrupt(format!(
+                    "replica segment {name} size {} overflows segment unit count",
+                    seg_hdr.size
+                ))
+            })?;
+            if seg_units < MIN_SEGMENT_UNITS {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} unit count {seg_units} is below minimum \
+                     {MIN_SEGMENT_UNITS}"
+                )));
+            }
+            if seg_hdr.cluster_id != expected_cluster_id {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} belongs to cluster {}, expected superblock cluster \
+                     {expected_cluster_id}",
+                    seg_hdr.cluster_id
+                )));
+            }
+            return Ok(Some(ReplicaSegmentLayout {
+                layout,
+                seg_units,
+                seg_bytes: seg_hdr.size,
+                cluster_id: seg_hdr.cluster_id,
+            }));
         }
     }
+    Ok(None)
+}
 
-    if let Some((layout, seg_units)) = layout {
+struct ReplicaParkDir {
+    dir: Arc<dyn Dir>,
+    firsts: Vec<u64>,
+}
+
+fn inspect_replica_park_dir(batches_ro: &dyn Dir) -> Result<Option<ReplicaParkDir>, ViewToolError> {
+    let Some(park_dir) = batches_ro.open_subdir(PARK_DIR)? else {
+        return Ok(None);
+    };
+    let mut entries = park_dir.list()?;
+    entries.sort_unstable();
+    let mut firsts = Vec::new();
+    let mut has_doubt_mark = false;
+    for name in &entries {
+        if legacy_batch_of(name).is_some() {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica park directory contains unsupported legacy batch file {name}"
+            )));
+        }
+        if is_replica_part_file(name) {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica park directory contains leftover temporary staging file {name}"
+            )));
+        }
+        if name == DOUBT_MARK {
+            has_doubt_mark = true;
+        } else if let Some(first) = batch_of(name) {
+            firsts.push(first);
+        }
+    }
+    if has_doubt_mark {
+        let report = verify_batches(&*park_dir, None)?;
+        if let Some(finding) = report.findings.iter().find(|f| f.file == DOUBT_MARK) {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica park directory {DOUBT_MARK}: {}",
+                finding.detail
+            )));
+        }
+    }
+    firsts.sort_unstable();
+    Ok(Some(ReplicaParkDir {
+        dir: park_dir,
+        firsts,
+    }))
+}
+
+fn open_replica_segment_log(
+    batches_ro: Arc<ReadOnlyDir>,
+    state: SuperblockState,
+) -> Result<PartitionLog, ViewToolError> {
+    if state.recovering {
+        let summary = LogSummary {
+            kind: LogKind::ReplicaSegments,
+            first_lsn: None,
+            log_start: state.base.next(),
+            commit_lsn: state.commit_lsn,
+            base_lsn: state.base,
+            recovering: true,
+            retains_start: false,
+        };
+        return Ok(PartitionLog::ReplicaSegments {
+            summary,
+            anchors: BTreeMap::new(),
+        });
+    }
+    if state.commit_lsn < state.base {
+        return Err(ViewToolError::Corrupt(format!(
+            "replica superblock commit position {} is below base {}",
+            state.commit_lsn, state.base
+        )));
+    }
+
+    let listed = batches_ro.list()?;
+    for name in &listed {
+        if legacy_batch_of(name).is_some() {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment directory contains unsupported legacy batch file {name}"
+            )));
+        }
+    }
+    let mut seqs: Vec<(u64, String)> = listed
+        .into_iter()
+        .filter_map(|name| segment_of(&name).map(|seq| (seq, name)))
+        .collect();
+    seqs.sort_unstable();
+
+    let park_info = inspect_replica_park_dir(&*batches_ro)?;
+    let park_has_files = park_info.as_ref().is_some_and(|p| !p.firsts.is_empty());
+    let seg_layout = discover_replica_segment_layout(&*batches_ro, &seqs, state.cluster_id)?;
+
+    let (classed_batches, classed_last, classed_open) = if let Some(sl) = seg_layout {
+        let unit = sl.layout.unit();
+        let mut scans = Vec::with_capacity(seqs.len());
         for &(seq, ref name) in &seqs {
             let file = batches_ro.open(name)?;
             let len = file.len()?;
+            if len > sl.seg_bytes {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} is {len} bytes, longer than expected {}",
+                    sl.seg_bytes
+                )));
+            }
             let mut short = false;
-            let scanned = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
+            let scan = scan_segment(sl.layout, sl.seg_units, seq, len, 0, |at, dst| {
                 if !read_exact_file(&*file, at, dst)? {
                     short = true;
                     dst.fill(0);
@@ -3420,78 +3749,361 @@ fn open_replica_segment_log(
                     "replica segment {name} ended unexpectedly while scanning"
                 )));
             }
-            for item in scanned.items {
-                if let ItemKind::Frame {
-                    header,
-                    marked,
-                    whole: true,
-                } = item.kind
-                {
-                    let Some(last) = header
-                        .count
-                        .checked_sub(1)
-                        .and_then(|d| header.first.0.checked_add(u64::from(d)))
-                    else {
-                        continue;
-                    };
-                    if last <= state.commit_lsn.0 && last > state.base.0 {
-                        anchors.insert(
-                            header.first.0,
-                            LogAnchor {
-                                first: header.first,
-                                count: header.count,
-                                chain_hash: batch_header_hash(&header, marked),
-                            },
-                        );
+            match scan.header {
+                Some(h) if h.size != sl.seg_bytes || h.cluster_id != sl.cluster_id => {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica segment {name} has mismatched size {} or cluster id {} \
+                         (expected size {}, cluster {})",
+                        h.size, h.cluster_id, sl.seg_bytes, sl.cluster_id
+                    )));
+                }
+                None if !scan.blank && len >= unit as u64 => {
+                    let mut head = vec![0u8; unit];
+                    if read_exact_file(&*file, 0, &mut head)?
+                        && ReplicaSegment::foreign(&head, sl.layout)
+                    {
+                        return Err(ViewToolError::Corrupt(format!(
+                            "replica segment {name} belongs to another replica log"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+            scans.push(scan);
+        }
+
+        // Empty files before the first non-empty segment are released files
+        // awaiting unlink.
+        let empty = scans.iter().take_while(|s| s.units == 0).count();
+        scans.drain(..empty);
+
+        let anchor = Anchor {
+            base: state.base.0,
+            base_hash: Some(state.base_chain_hash),
+            commit: Some((state.commit_lsn.0, state.commit_chain_hash)),
+        };
+        let mut classed = class_log_with(sl.layout, sl.seg_units, &scans, &anchor)
+            .map_err(|u| ViewToolError::Corrupt(u.to_string()))?;
+
+        // Mirror `SegmentStore` phantom-tail guard when `base` advanced past a
+        // headed parked batch that hid an open headerless segment tail.
+        if let Some(ref park) = park_info
+            && park_has_files
+            && state.base.0 > 0
+            && classed.open
+            && let Some(last) = classed.batches.last_mut()
+            && last.header.is_none()
+            && last.first == state.base.0.saturating_add(1)
+        {
+            let raw = class_log_with(sl.layout, sl.seg_units, &scans, &Anchor::default())
+                .map_err(|u| ViewToolError::Corrupt(u.to_string()))?;
+            if raw.open
+                && let Some(raw_last) = raw.batches.last()
+                && raw_last.header.is_none()
+                && raw_last.seg == last.seg
+                && raw_last.at == last.at
+                && raw_last.first <= state.base.0
+            {
+                let fixed = scans[..=last.seg].iter().enumerate().any(|(si, scan)| {
+                    scan.header.is_some()
+                        || scan.items.iter().any(|it| {
+                            (si < last.seg || it.at < last.at)
+                                && (matches!(&it.kind, ItemKind::Mark(m) if !m.open)
+                                    || matches!(it.kind, ItemKind::Frame { .. }))
+                        })
+                });
+                if fixed {
+                    let pname = format!("{:020}.frame", raw_last.first);
+                    match park.dir.open(&pname) {
+                        Ok(pfile) if pfile.len()? > 0 => {
+                            if let Ok(hdr) = inspect_batch_file(&*pfile, raw_last.first)? {
+                                last.first = raw_last.first;
+                                classed.open = false;
+                                classed.last = Some(hdr.last().0.min(state.base.0));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(ViewToolError::Io(e)),
                     }
                 }
             }
         }
+
+        if !classed.shown {
+            return Err(ViewToolError::Corrupt(
+                "replica segment log units do not confirm the last kept batch against the \
+                 superblock"
+                    .into(),
+            ));
+        }
+        if !classed.beyond.is_empty() {
+            return Err(ViewToolError::Corrupt(
+                "replica segment log contains unexamined segments beyond an open tail".into(),
+            ));
+        }
+
+        (classed.batches, classed.last, classed.open)
+    } else {
+        let mut buf = vec![0u8; STREAM_BUF];
+        for (_, name) in &seqs {
+            let file = batches_ro.open(name)?;
+            let len = file.len()?;
+            if !file_is_all_zero(&*file, len, &mut buf)? {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment {name} contains non-zero bytes without a valid format-4 \
+                     header"
+                )));
+            }
+        }
+        (Vec::new(), None, false)
+    };
+
+    let base = state.base.0;
+    for kept in &classed_batches {
+        if kept.first <= base
+            && let Some(hdr) = kept.header
+            && hdr.count > 0
+            && hdr.first.0.saturating_add(u64::from(hdr.count - 1)) > base
+        {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch at position {} straddles superblock base {base}",
+                kept.first
+            )));
+        }
     }
 
-    // Also include any whole committed batch files parked in `batches/park/`.
-    if let Some(park_dir) = batches_ro.open_subdir(PARK_DIR)? {
+    let seg_closed = match (classed_last, classed_open) {
+        (Some(last), false) => last,
+        (Some(last), true) => last.saturating_sub(1),
+        (None, _) => 0,
+    };
+    let seg_open_at = classed_last.filter(|_| classed_open);
+    let tail_faulty = classed_batches
+        .iter()
+        .rev()
+        .find(|kept| kept.first > base)
+        .filter(|kept| !kept.intact)
+        .map(|kept| kept.first);
+    let held = base.max(seg_closed);
+    let seg_firsts: BTreeSet<u64> = classed_batches
+        .iter()
+        .filter(|kept| kept.first > base)
+        .map(|kept| kept.first)
+        .collect();
+
+    // Inspect parked `.frame` files strictly read-only, propagating every error
+    // and applying `SegmentStore` precedence (an intact parked batch hides an
+    // open headerless or faulty tail batch at the same `first`, while copies at
+    // or below `held` yield to the segments).
+    let mut hidden: Option<u64> = None;
+    let mut parked_kept: Vec<(u64, BatchHeader, u64)> = Vec::new();
+    if let Some(ReplicaParkDir {
+        dir: park_dir,
+        firsts: park_firsts,
+    }) = park_info
+    {
         let mut park_reader = BatchReader::new(park_dir.clone());
-        let mut park_firsts: Vec<u64> = park_dir
-            .list()?
-            .iter()
-            .filter_map(|name| batch_of(name))
-            .collect();
-        park_firsts.sort_unstable();
         for first in park_firsts {
-            if first > state.commit_lsn.0 {
-                break;
+            let pname = format!("{first:020}.frame");
+            let file = park_dir.open(&pname)?;
+            if file.len()? == 0 {
+                continue;
             }
-            if let Ok(Some(anchor)) = park_reader.anchor(Lsn(first))
-                && let Some(last) = anchor
-                    .count
-                    .checked_sub(1)
-                    .and_then(|d| anchor.first.0.checked_add(u64::from(d)))
-                && last <= state.commit_lsn.0
-                && last > state.base.0
-            {
-                anchors.entry(anchor.first.0).or_insert(anchor);
+            let hdr = match inspect_batch_file(&*file, first)? {
+                Ok(h) => h,
+                Err((off, detail)) => {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica parked batch {pname} corrupt at offset {off}: {detail}"
+                    )));
+                }
+            };
+            let Some(end) = hdr
+                .count
+                .checked_sub(1)
+                .and_then(|d| hdr.first.0.checked_add(u64::from(d)))
+            else {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica parked batch {pname} position overflows"
+                )));
+            };
+            if hdr.first.0 != first {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica parked batch {pname} starts at {}, expected {first}",
+                    hdr.first
+                )));
+            }
+            let anchor = match park_reader.anchor(Lsn(first)) {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica parked batch {pname} yielded no log anchor"
+                    )));
+                }
+                Err(LogError::Io(e)) => return Err(ViewToolError::Io(e)),
+                Err(LogError::Corrupt { lsn, detail }) => {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica parked batch {pname} corrupt at {lsn}: {detail}"
+                    )));
+                }
+                Err(other) => {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica parked batch {pname} unreadable: {other}"
+                    )));
+                }
+            };
+            if anchor.first != hdr.first || anchor.count != hdr.count {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica parked batch {pname} anchor header mismatch"
+                )));
+            }
+            let is_copy = if first <= base {
+                if end > base {
+                    return Err(ViewToolError::Corrupt(format!(
+                        "replica parked batch {pname} straddles superblock base {base}"
+                    )));
+                }
+                true
+            } else if seg_open_at == Some(first) || tail_faulty == Some(first) {
+                hidden = Some(first);
+                false
+            } else if end <= held {
+                true
+            } else if first <= held {
+                if !seg_firsts.contains(&first) {
+                    return Err(ViewToolError::Corrupt(
+                        "a parked batch starts inside a batch the segments hold and ends past them"
+                            .into(),
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            if !is_copy {
+                parked_kept.push((first, hdr, anchor.chain_hash));
             }
         }
     }
 
-    let min_wanted = state.base.next().0;
-    let first_lsn = anchors
-        .keys()
-        .next()
-        .copied()
-        .map(|f| Lsn(f.max(min_wanted)));
+    let mut reported: BTreeMap<u64, (BatchHeader, u64)> = BTreeMap::new();
+    for kept in classed_batches
+        .into_iter()
+        .filter(|kept| kept.first > base && Some(kept.first) != hidden)
+    {
+        if !kept.intact {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch at position {} failed integrity checks",
+                kept.first
+            )));
+        }
+        let Some(hdr) = kept.header else {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch at position {} is missing its header",
+                kept.first
+            )));
+        };
+        if hdr.count == 0 || hdr.first.0 != kept.first {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch header at position {} is invalid",
+                kept.first
+            )));
+        }
+        let hash = batch_header_hash(&hdr, kept.marked);
+        if reported.insert(kept.first, (hdr, hash)).is_some() {
+            return Err(ViewToolError::Corrupt(format!(
+                "duplicate kept replica segment batch at position {}",
+                kept.first
+            )));
+        }
+    }
+    for (first, hdr, hash) in parked_kept {
+        if reported.insert(first, (hdr, hash)).is_some() {
+            return Err(ViewToolError::Corrupt(format!(
+                "conflicting parked batch at position {first}"
+            )));
+        }
+    }
+
+    // Build committed anchor table verifying contiguous position and parent
+    // chain continuity from `(base, base_chain_hash)` through
+    // `(commit_lsn, commit_chain_hash)`.
+    let mut anchors: BTreeMap<u64, LogAnchor> = BTreeMap::new();
+    let mut expected_next = base.checked_add(1);
+    let mut expected_parent = state.base_chain_hash;
+    let mut commit_matched = state.commit_lsn == state.base;
+    for (first, (hdr, hash)) in reported {
+        if first > state.commit_lsn.0 {
+            break;
+        }
+        if expected_next != Some(first) {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment log gap before committed batch at position {first} \
+                 (expected {})",
+                expected_next.map_or_else(|| "overflow".to_string(), |n| n.to_string())
+            )));
+        }
+        if hdr.parent != expected_parent {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment log chain discontinuity at position {first} \
+                 (expected parent {expected_parent:016x}, found {:016x})",
+                hdr.parent
+            )));
+        }
+        let Some(last) = hdr
+            .count
+            .checked_sub(1)
+            .and_then(|d| hdr.first.0.checked_add(u64::from(d)))
+        else {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch at position {first} overflows position space"
+            )));
+        };
+        if last > state.commit_lsn.0 {
+            return Err(ViewToolError::Corrupt(format!(
+                "replica segment batch {first}..={last} crosses superblock commit position {}",
+                state.commit_lsn
+            )));
+        }
+        if last == state.commit_lsn.0 {
+            if hash != state.commit_chain_hash {
+                return Err(ViewToolError::Corrupt(format!(
+                    "replica segment chain hash at commit position {} is {hash:016x}, \
+                     superblock says {:016x}",
+                    state.commit_lsn, state.commit_chain_hash
+                )));
+            }
+            commit_matched = true;
+        }
+        anchors.insert(
+            first,
+            LogAnchor {
+                first: hdr.first,
+                count: hdr.count,
+                chain_hash: hash,
+            },
+        );
+        expected_next = last.checked_add(1);
+        expected_parent = hash;
+    }
+    if !commit_matched {
+        return Err(ViewToolError::Corrupt(format!(
+            "replica segment log does not reach superblock commit position {}",
+            state.commit_lsn
+        )));
+    }
+
+    let first_lsn = anchors.keys().next().copied().map(Lsn);
     let log_start = first_lsn.unwrap_or_else(|| state.base.next());
-    let retains_start = !state.recovering
-        && state.base == Lsn::ZERO
-        && (state.commit_lsn == Lsn::ZERO || first_lsn == Some(Lsn(1)));
+    let retains_start =
+        state.base == Lsn::ZERO && (state.commit_lsn == Lsn::ZERO || first_lsn == Some(Lsn(1)));
     let summary = LogSummary {
         kind: LogKind::ReplicaSegments,
         first_lsn,
         log_start,
         commit_lsn: state.commit_lsn,
         base_lsn: state.base,
-        recovering: state.recovering,
+        recovering: false,
         retains_start,
     };
     Ok(PartitionLog::ReplicaSegments { summary, anchors })
@@ -3549,9 +4161,11 @@ mod tests {
 
     use bytes::Bytes;
     use zr_cluster::{DiskDone, DiskOp};
-    use zr_core::{Records, ViewBatch, ViewStore};
-    use zr_store::segments::{SegmentStore, Shape};
+    use zr_core::{Records, ViewBatch};
+    use zr_store::batches::BatchStore;
+    use zr_store::segments::{SegmentStore, Shape, segment_file};
     use zr_wal::batch::{encode_batch, encode_marked_batch};
+    use zr_wal::segments::encode_replica_frame;
     use zr_wal::{LogSecret, SuperblockState};
 
     use super::*;
@@ -3753,7 +4367,8 @@ mod tests {
         seg[8..16].copy_from_slice(&1u64.to_le_bytes());
         seg[16..24].copy_from_slice(&1u64.to_le_bytes());
         seg[24..32].copy_from_slice(&(seg_len as u64).to_le_bytes());
-        seg[60..64].copy_from_slice(&crc32c(&seg[..60]).to_le_bytes());
+        let seg_crc = crc32c(&seg[..60]);
+        seg[60..64].copy_from_slice(&seg_crc.to_le_bytes());
         let payload = b"legacy";
         let mut body = Vec::new();
         body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -3764,7 +4379,8 @@ mod tests {
         bh[8..16].copy_from_slice(&1u64.to_le_bytes());
         bh[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
         bh[20..24].copy_from_slice(&crc32c(&body).to_le_bytes());
-        bh[28..32].copy_from_slice(&crc32c(&bh[..28]).to_le_bytes());
+        let bh_crc = crc32c(&bh[..28]);
+        bh[28..32].copy_from_slice(&bh_crc.to_le_bytes());
         seg[96..96 + body.len()].copy_from_slice(&body);
         fs::write(wal_path.join("0000000001.seg"), &seg).unwrap();
 
@@ -3851,5 +4467,553 @@ mod tests {
             before, after,
             "read-only WAL inspection must not mutate disk"
         );
+    }
+
+    fn append_wal_sync(wal: &mut Wal, items: &[&[u8]]) {
+        let mut recs = Records::new();
+        for item in items {
+            recs.push(item);
+        }
+        wal.begin_append(&recs).unwrap();
+        loop {
+            if let Some(res) = wal.poll_append() {
+                res.unwrap();
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn replica_segment_store_oracle_drops_superseded_fork_frame_and_validates_park() {
+        let tmp = TempDir::new("rseg-fork");
+        let rep = tmp.0.join("replica");
+        let meta_path = rep.join("meta");
+        let batches_path = rep.join("batches");
+        fs::create_dir_all(&meta_path).unwrap();
+        fs::create_dir_all(&batches_path).unwrap();
+
+        let meta_dir = StdDir::open(&meta_path, StdOptions::default()).unwrap();
+        let batches_dir = StdDir::open(&batches_path, StdOptions::default()).unwrap();
+        let unit = batches_dir.write_unit() as u32;
+        let seg_units = 24u32;
+        let secret = LogSecret::new(0xabcd);
+        let layout = Layout::new(unit, secret).unwrap();
+        let seg_bytes = u64::from(seg_units) * u64::from(unit);
+        let shape = Shape::new(unit, seg_units, secret, 9).unwrap();
+
+        SegmentStore::format(&*batches_dir, meta_dir.clone(), 9, 0).unwrap();
+        let (mut store, _, _) = SegmentStore::boot(batches_dir, meta_dir, shape).unwrap();
+
+        let mut r1 = Records::new();
+        r1.push(b"one");
+        r1.push(b"two");
+        let mut f1 = Vec::new();
+        let h1 = encode_batch(&mut f1, Lsn(1), 1, 0, &r1);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: Bytes::from(f1),
+            }),
+            DiskDone::Done
+        );
+
+        let mut r_win = Records::new();
+        r_win.push(b"winning-3-payload");
+        let mut f_win = Vec::new();
+        let h_win = encode_batch(&mut f_win, Lsn(3), 2, h1, &r_win);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 3,
+                frame: Bytes::from(f_win.clone()),
+            }),
+            DiskDone::Done
+        );
+
+        let sb = SuperblockState {
+            cluster_id: 9,
+            partition: 0,
+            view: 2,
+            voted_view: 2,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h_win,
+            base: Lsn::ZERO,
+            base_chain_hash: 0,
+            recovering: false,
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
+        drop(store);
+
+        let seg1_path = batches_path.join(segment_file(1));
+        let seg2_path = batches_path.join(segment_file(2));
+        let clean_seg1 = fs::read(&seg1_path).unwrap();
+        let scan1 = scan_segment(
+            layout,
+            seg_units,
+            1,
+            clean_seg1.len() as u64,
+            0,
+            |at, dst| {
+                let start = at as usize;
+                dst.copy_from_slice(&clean_seg1[start..start + dst.len()]);
+                Ok::<(), io::Error>(())
+            },
+        )
+        .unwrap();
+        let sealed_end = scan1
+            .items
+            .iter()
+            .rev()
+            .find(|it| matches!(it.kind, ItemKind::Frame { .. } | ItemKind::Mark(_)))
+            .map(|it| it.at + it.units)
+            .expect("segment 1 must hold sealed items");
+
+        // Build rolled-back view-1 fork frames with conflicting hashes and batch split.
+        let mut r_stale_2 = Records::new();
+        r_stale_2.push(b"stale-fork-at-2");
+        let mut raw_stale_2 = Vec::new();
+        let h_stale_2 = encode_batch(&mut raw_stale_2, Lsn(2), 1, 0x1234, &r_stale_2);
+        let mut framed_stale_2 = Vec::new();
+        encode_replica_frame(&mut framed_stale_2, layout, &raw_stale_2).unwrap();
+
+        let mut r_stale_3 = Records::new();
+        r_stale_3.push(b"stale-fork-at-3");
+        let mut raw_stale_3 = Vec::new();
+        let h_stale_3 = encode_batch(&mut raw_stale_3, Lsn(3), 1, h1, &r_stale_3);
+        assert_ne!(h_stale_3, h_win);
+        let mut framed_stale_3 = Vec::new();
+        encode_replica_frame(&mut framed_stale_3, layout, &raw_stale_3).unwrap();
+
+        let src = LogSource {
+            log_dir: Some(rep.clone()),
+            ..LogSource::default()
+        };
+
+        // Case A: crash-interrupted cut shortened segment 1 before unlinking segment 2,
+        // leaving rolled-back fork frames at LSN 2 and LSN 3 inside segment 2.
+        let mut seg2 = Vec::with_capacity(seg_bytes as usize);
+        ReplicaSegment {
+            seq: 2,
+            first: Lsn(2),
+            size: seg_bytes,
+            cluster_id: 9,
+            prev_chain_hash: 0,
+        }
+        .encode(layout, &mut seg2);
+        seg2.extend_from_slice(&framed_stale_2);
+        seg2.extend_from_slice(&framed_stale_3);
+        seg2.resize(seg_bytes as usize, 0);
+        fs::write(&seg2_path, &seg2).unwrap();
+        fs::write(&seg1_path, &clean_seg1[..(sealed_end * unit) as usize]).unwrap();
+
+        let mut log = open_partition_log(&src, Some(0)).unwrap();
+        let a2 = log.lookup_anchor(Lsn(2)).unwrap();
+        let a3 = log.lookup_anchor(Lsn(3)).unwrap();
+        assert_eq!(
+            a2,
+            AnchorLookup::Anchor(LogAnchor {
+                first: Lsn(1),
+                count: 2,
+                chain_hash: h1,
+            })
+        );
+        assert_ne!(
+            a2,
+            AnchorLookup::Anchor(LogAnchor {
+                first: Lsn(2),
+                count: 1,
+                chain_hash: h_stale_2,
+            })
+        );
+        assert_eq!(
+            a3,
+            AnchorLookup::Anchor(LogAnchor {
+                first: Lsn(3),
+                count: 1,
+                chain_hash: h_win,
+            })
+        );
+
+        // Case B: stray rolled-back fork frame sitting past the zero `U` unit in a
+        // full-length segment 1 must fail closed (`classed.shown == false`).
+        fs::remove_file(&seg2_path).unwrap();
+        let mut stray_seg1 = clean_seg1.clone();
+        let stray_off = ((sealed_end + 1) * unit) as usize;
+        stray_seg1[stray_off..stray_off + framed_stale_3.len()].copy_from_slice(&framed_stale_3);
+        fs::write(&seg1_path, &stray_seg1).unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+
+        // Case C: oversized segment and mismatched cluster id fail closed.
+        let mut oversized = clean_seg1.clone();
+        oversized.resize(clean_seg1.len() + unit as usize, 0);
+        fs::write(&seg1_path, &oversized).unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+
+        let mut wrong_cluster = clean_seg1.clone();
+        let mut bad_hdr = Vec::new();
+        ReplicaSegment {
+            seq: 1,
+            first: Lsn(1),
+            size: seg_bytes,
+            cluster_id: 77,
+            prev_chain_hash: 0,
+        }
+        .encode(layout, &mut bad_hdr);
+        wrong_cluster[..unit as usize].copy_from_slice(&bad_hdr);
+        fs::write(&seg1_path, &wrong_cluster).unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+
+        // Case D: intact parked `.frame` hides a damaged tail segment batch
+        // (`segments.rs` precedence), while a corrupt parked `.frame` or an
+        // unparked faulty tail fails closed.
+        let scratch_batches = tmp.0.join("scratch-batches");
+        let scratch_meta = tmp.0.join("scratch-meta");
+        fs::create_dir_all(&scratch_batches).unwrap();
+        fs::create_dir_all(&scratch_meta).unwrap();
+        let sb_dir = StdDir::open(&scratch_batches, StdOptions::default()).unwrap();
+        let sm_dir = StdDir::open(&scratch_meta, StdOptions::default()).unwrap();
+        BatchStore::format(&*sb_dir, sm_dir.clone(), 9, 0).unwrap();
+        let (mut bstore, _, _) = BatchStore::boot(sb_dir, sm_dir).unwrap();
+        assert_eq!(
+            bstore.run(DiskOp::Append {
+                first: 3,
+                frame: Bytes::from(f_win),
+            }),
+            DiskDone::Done
+        );
+        drop(bstore);
+
+        let mut damaged_seg1 = clean_seg1.clone();
+        let needle = b"winning-3-payload";
+        let pos = damaged_seg1
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("find winning-3 payload in segment 1");
+        damaged_seg1[pos] ^= 0xff;
+        fs::write(&seg1_path, &damaged_seg1).unwrap();
+
+        // Faulty tail with no park copy fails closed.
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+
+        // Intact park copy at LSN 3 hides the faulty tail and serves `h_win`.
+        let park_path = batches_path.join(PARK_DIR);
+        fs::create_dir_all(&park_path).unwrap();
+        let parked_frame = park_path.join("00000000000000000003.frame");
+        let good_park_bytes = fs::read(scratch_batches.join("00000000000000000003.frame")).unwrap();
+        fs::write(&parked_frame, &good_park_bytes).unwrap();
+
+        let mut log_park = open_partition_log(&src, Some(0)).unwrap();
+        assert_eq!(
+            log_park.lookup_anchor(Lsn(3)).unwrap(),
+            AnchorLookup::Anchor(LogAnchor {
+                first: Lsn(3),
+                count: 1,
+                chain_hash: h_win,
+            })
+        );
+
+        // Corrupt park file is propagated as `Corrupt` (even when seg1 is clean).
+        fs::write(&seg1_path, &clean_seg1).unwrap();
+        let mut bad_park = good_park_bytes;
+        let last_idx = bad_park.len() - 1;
+        bad_park[last_idx] ^= 0x55;
+        fs::write(&parked_frame, &bad_park).unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn view_backup_preserves_prior_anchored_backup_when_checkpoint_ahead_or_anchor_fails() {
+        let tmp = TempDir::new("backup-preserve");
+        let wal_path = tmp.0.join("log");
+        let view_path = tmp.0.join("view");
+        fs::create_dir_all(&wal_path).unwrap();
+        fs::create_dir_all(&view_path).unwrap();
+
+        let wdir = StdDir::open(&wal_path, StdOptions::default()).unwrap();
+        let unit = wdir.write_unit();
+        let seg_size = 4 * unit as u64;
+        let mut wal = Wal::open(
+            wdir,
+            WalConfig {
+                segment_size: seg_size,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
+        append_wal_sync(&mut wal, &[b"alpha", b"beta"]);
+        let expected_a2 = wal.reader().unwrap().anchor(Lsn(2)).unwrap().unwrap();
+        wal.close().unwrap();
+        drop(wal);
+
+        let vdir = StdDir::open(&view_path, StdOptions::default()).unwrap();
+        let mut cfg = small_cfg(unit, 0, "accounts");
+        cfg.table_bytes = 64 << 10;
+        let mut view = DiskViewStore::open_runs(vdir, cfg.clone()).unwrap();
+        let mut b2 = ViewBatch::new();
+        b2.put("k1", "v1");
+        view.commit(&b2, Lsn(2)).unwrap();
+        drop(view);
+
+        let src = LogSource {
+            log_dir: Some(wal_path.clone()),
+            ..LogSource::default()
+        };
+        let first_bk = view_backup(
+            &view_path,
+            &ViewBackupOptions {
+                log: src.clone(),
+                replica: 1,
+                ..ViewBackupOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first_bk.result.position, Lsn(2));
+        assert_eq!(first_bk.result.anchor, Some(expected_a2));
+
+        // Commit LSN 3 into the view journal ONLY (manifest stays at position 2),
+        // ahead of the WAL's commit position 2.
+        let vdir = StdDir::open(&view_path, StdOptions::default()).unwrap();
+        let mut view = DiskViewStore::open_runs(vdir, cfg).unwrap();
+        let mut b3 = ViewBatch::new();
+        b3.put("k2", "v2");
+        view.commit(&b3, Lsn(3)).unwrap();
+        drop(view);
+
+        let ro_view = ReadOnlyDir::open(&view_path).unwrap();
+        let (_, mf) = read_highest_manifest_opt(&*ro_view).unwrap().unwrap();
+        assert_eq!(mf.header.position, Lsn(2), "LSN 3 should stay in journal");
+
+        let ahead_err = view_backup(
+            &view_path,
+            &ViewBackupOptions {
+                log: src.clone(),
+                replica: 1,
+                ..ViewBackupOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(ahead_err, ViewToolError::Refused(ref m) if m.contains("ahead")),
+            "{ahead_err:?}"
+        );
+        let kept_after_ahead = list_complete_backups(&*ro_view).unwrap();
+        assert_eq!(kept_after_ahead.len(), 1);
+        assert_eq!(kept_after_ahead[0].generation, first_bk.result.generation);
+        assert_eq!(kept_after_ahead[0].anchor, Some(expected_a2));
+
+        // Now advance the WAL to LSN 3, close cleanly so `Wal::open(ReadOnlyDir)`
+        // skips body scanning, and corrupt the body of batch 3 so
+        // `lookup_anchor(Lsn(3))` fails with `Corrupt`.
+        let wdir = StdDir::open(&wal_path, StdOptions::default()).unwrap();
+        let mut wal = Wal::open(
+            wdir,
+            WalConfig {
+                segment_size: seg_size,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
+        let marker = b"gamma-unique-anchor-fail";
+        append_wal_sync(&mut wal, &[marker]);
+        wal.close().unwrap();
+        drop(wal);
+
+        let mut flipped = false;
+        for entry in fs::read_dir(&wal_path).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("seg") {
+                let mut bytes = fs::read(&p).unwrap();
+                if let Some(idx) = bytes.windows(marker.len()).position(|w| w == marker) {
+                    bytes[idx] ^= 0xff;
+                    fs::write(&p, &bytes).unwrap();
+                    flipped = true;
+                    break;
+                }
+            }
+        }
+        assert!(flipped, "must locate batch 3 payload in closed WAL segment");
+
+        let corrupt_err = view_backup(
+            &view_path,
+            &ViewBackupOptions {
+                log: src,
+                replica: 1,
+                ..ViewBackupOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(corrupt_err, ViewToolError::Corrupt(_)),
+            "{corrupt_err:?}"
+        );
+        let kept_after_corrupt = list_complete_backups(&*ro_view).unwrap();
+        assert_eq!(kept_after_corrupt.len(), 1);
+        assert_eq!(kept_after_corrupt[0].generation, first_bk.result.generation);
+        assert_eq!(kept_after_corrupt[0].anchor, Some(expected_a2));
+    }
+
+    #[test]
+    fn replica_batch_log_refuses_staging_and_doubt_mark_and_superblock_split() {
+        let tmp = TempDir::new("rbatch-check");
+        let rep = tmp.0.join("replica");
+        let meta_path = rep.join("meta");
+        let batches_path = rep.join("batches");
+        fs::create_dir_all(&meta_path).unwrap();
+        fs::create_dir_all(&batches_path).unwrap();
+
+        let bdir = StdDir::open(&batches_path, StdOptions::default()).unwrap();
+        let mdir = StdDir::open(&meta_path, StdOptions::default()).unwrap();
+        BatchStore::format(&*bdir, mdir.clone(), 7, 0).unwrap();
+        let (mut store, _, _) = BatchStore::boot(bdir, mdir).unwrap();
+
+        let mut recs = Records::new();
+        recs.push(b"first");
+        let mut frame = Vec::new();
+        let h1 = encode_batch(&mut frame, Lsn(1), 1, 0, &recs);
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 1,
+                frame: Bytes::from(frame),
+            }),
+            DiskDone::Done
+        );
+        let sb1 = SuperblockState {
+            cluster_id: 7,
+            partition: 0,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            base: Lsn::ZERO,
+            base_chain_hash: 0,
+            recovering: false,
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb1)), DiskDone::Done);
+        let old_twin = fs::read(meta_path.join("superblock.1")).unwrap();
+
+        let sb2 = SuperblockState {
+            view: 2,
+            voted_view: 2,
+            ..sb1
+        };
+        assert_eq!(store.run(DiskOp::Superblock(sb2)), DiskDone::Done);
+        drop(store);
+
+        let src = LogSource {
+            log_dir: Some(rep.clone()),
+            ..LogSource::default()
+        };
+        assert!(open_partition_log(&src, Some(0)).is_ok());
+
+        // Leftover `.part` staging file refused.
+        let part = batches_path.join("00000000000000000002.part");
+        fs::write(&part, b"partial").unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+        fs::remove_file(&part).unwrap();
+
+        // Corrupt `doubt.mark` refused.
+        let mark = batches_path.join(DOUBT_MARK);
+        fs::write(&mark, b"corrupt-doubt-mark").unwrap();
+        assert!(matches!(
+            open_partition_log(&src, Some(0)),
+            Err(ViewToolError::Corrupt(_))
+        ));
+        fs::remove_file(&mark).unwrap();
+
+        // Diverging superblock relied-on fields (`view` 2 vs 1) without write mark refused.
+        fs::write(meta_path.join("superblock.1"), &old_twin).unwrap();
+        let split_err = open_partition_log(&src, Some(0))
+            .err()
+            .expect("split superblock must be refused");
+        assert!(
+            matches!(split_err, ViewToolError::Corrupt(ref m) if m.contains("disagree")),
+            "{split_err:?}"
+        );
+    }
+
+    #[test]
+    fn single_node_wal_rejects_nonzero_low_flags_and_resolve_with_tail_normalizes_dotdot() {
+        let tmp = TempDir::new("wal-flags-path");
+        let wal_path = tmp.0.join("log");
+        fs::create_dir_all(&wal_path).unwrap();
+
+        // Craft a CRC-valid format-2 single-node WAL segment carrying low flag bit 0.
+        let seg_len = 4096usize;
+        let mut seg = vec![0u8; seg_len];
+        seg[0..8].copy_from_slice(b"ZRWAL\0\0\x02");
+        seg[8..16].copy_from_slice(&1u64.to_le_bytes());
+        seg[16..24].copy_from_slice(&1u64.to_le_bytes());
+        seg[24..32].copy_from_slice(&(seg_len as u64).to_le_bytes());
+        let seg_crc = crc32c(&seg[..60]);
+        seg[60..64].copy_from_slice(&seg_crc.to_le_bytes());
+        let payload = b"flag-test";
+        let mut body = Vec::new();
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(payload);
+        let bh = &mut seg[64..112];
+        bh[0..4].copy_from_slice(b"ZRB2");
+        bh[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bh[8..16].copy_from_slice(&1u64.to_le_bytes());
+        bh[32..36].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        bh[36..40].copy_from_slice(&crc32c(&body).to_le_bytes());
+        bh[40..44].copy_from_slice(&1u32.to_le_bytes()); // disallowed low flag bit 0
+        let bh_crc = crc32c(&bh[..44]);
+        bh[44..48].copy_from_slice(&bh_crc.to_le_bytes());
+        seg[112..112 + body.len()].copy_from_slice(&body);
+        fs::write(wal_path.join("0000000001.seg"), &seg).unwrap();
+
+        let ro = ReadOnlyDir::open(&wal_path).unwrap();
+        let err =
+            scan_wal_segment_for_anchor(&*ro, 1, "0000000001.seg", Lsn(1), Lsn(1)).unwrap_err();
+        assert!(
+            matches!(err, ViewToolError::Corrupt(ref m) if m.contains("unknown batch flags")),
+            "{err:?}"
+        );
+
+        // Lexical `..` across a non-existent segment must still resolve to `view`.
+        let view_dir = tmp.0.join("view");
+        fs::create_dir_all(&view_dir).unwrap();
+        let alias = tmp.0.join("nonexistent").join("..").join("view");
+        assert!(matches!(
+            ensure_distinct_paths(&view_dir, &alias),
+            Err(ViewToolError::Refused(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.0.join("real-target");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = tmp.0.join("link-target");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let nested = link_dir.join("new-sub");
+            assert!(matches!(
+                prepare_empty_copy_target(&nested),
+                Err(ViewToolError::Refused(_))
+            ));
+            let mut created = Vec::new();
+            assert!(matches!(
+                create_dir_all_tracking(&nested, &mut created),
+                Err(ViewToolError::Refused(_))
+            ));
+            assert!(created.is_empty());
+        }
     }
 }
