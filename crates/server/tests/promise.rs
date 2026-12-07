@@ -3,16 +3,24 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use zero_rs_server::{Protocol, Server};
-use zr_core::{Lsn, Position, Promise, RefusalCode};
-use zr_gateway::{Kind, Message, Outbound, Reply};
-use zr_runtime::Runtime;
+use zr_core::{Lsn, Position, Promise, RefusalCode, RoutingSeed};
+use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
+use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_runtime::{
+    DirStorage, GroupConfig, Inbound, MemoryAcks, MemoryQuorum, Origin, Outcome, PeerLinks,
+    ReplicaConfig, Runtime, RuntimeConfig,
+};
 use zr_testkit::Ledger;
-use zr_wire::frame::{CAP_PROMISE, CAPABILITIES};
+use zr_testkit::ledger::{Balance, Command};
+use zr_wire::frame::CAP_PROMISE;
 use zr_wire::{ClientCodec, ClientConfig, ClientEvent};
 
 struct RawConn {
@@ -42,6 +50,20 @@ impl RawConn {
             let _ = conn.next_event();
         }
         conn
+    }
+
+    fn connect_v1(addr: SocketAddr) -> RawConn {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.set_nodelay(true).unwrap();
+        RawConn {
+            stream,
+            codec: ClientCodec::new(ClientConfig::default()),
+            buf: Vec::new(),
+            pos: 0,
+        }
     }
 
     fn flush(&mut self) {
@@ -74,9 +96,13 @@ impl RawConn {
         }
     }
 
-    fn call(&mut self, message: Message) -> Outbound {
+    fn send(&mut self, message: Message) -> RequestId {
         let id = self.codec.request(message).unwrap();
         self.flush();
+        id
+    }
+
+    fn recv(&mut self, id: RequestId) -> Outbound {
         loop {
             if let Some(ClientEvent::Outbound(out)) = self.next_event()
                 && out.request == id
@@ -84,6 +110,29 @@ impl RawConn {
                 return out;
             }
         }
+    }
+
+    fn call(&mut self, message: Message) -> Outbound {
+        let id = self.send(message);
+        self.recv(id)
+    }
+
+    fn expect_no_reply(&mut self, wait: Duration) {
+        assert_eq!(self.pos, self.buf.len(), "unexpected buffered bytes");
+        self.stream.set_read_timeout(Some(wait)).unwrap();
+        let mut byte = [0u8; 1];
+        match self.stream.read(&mut byte) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Ok(n) => panic!("expected no reply while disk sync is paused, read {n} byte(s)"),
+            Err(e) => panic!("unexpected read error while waiting: {e}"),
+        }
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
     }
 }
 
@@ -99,22 +148,8 @@ fn the_promise_and_read_point_reach_the_engine_and_the_promise_reached_comes_bac
         .start()
         .unwrap();
 
-    // Default server configuration does not advertise CAP_PROMISE yet.
-    let default_server = Server::builder(&runtime)
-        .listen(Protocol::Native, local())
-        .start()
-        .unwrap();
-    let default_conn =
-        RawConn::connect(default_server.addr(Protocol::Native).unwrap(), CAP_PROMISE);
-    assert_eq!(default_conn.codec.capabilities() & CAP_PROMISE, 0);
-    drop(default_conn);
-    default_server.shutdown();
-
-    // Enable CAP_PROMISE via WireConfig's test seam to exercise the full path.
+    // Default server configuration advertises CAP_PROMISE.
     let server = Server::builder(&runtime)
-        .configure(|cfg| {
-            cfg.wire.capabilities = CAPABILITIES | CAP_PROMISE;
-        })
         .listen(Protocol::Native, local())
         .start()
         .unwrap();
@@ -247,4 +282,499 @@ fn the_promise_and_read_point_reach_the_engine_and_the_promise_reached_comes_bac
     drop(conn);
     server.shutdown();
     runtime.shutdown();
+}
+
+const MS: u64 = 1_000_000;
+const GROUP_SEED: RoutingSeed = RoutingSeed::from_bytes([11; 16]);
+const PATIENCE: Duration = Duration::from_secs(20);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct SyncGate {
+    paused: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl SyncGate {
+    fn new() -> Arc<SyncGate> {
+        Arc::new(SyncGate {
+            paused: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn pause(&self) {
+        *lock(&self.paused) = true;
+    }
+
+    fn resume(&self) {
+        *lock(&self.paused) = false;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut paused = lock(&self.paused);
+        while *paused {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            paused = match self.cv.wait_timeout(paused, deadline - now) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+}
+
+struct ResumeOnDrop(Arc<SyncGate>);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        self.0.resume();
+    }
+}
+
+struct GateDir {
+    inner: Arc<dyn Dir>,
+    gate: Arc<SyncGate>,
+}
+
+impl GateDir {
+    fn over(inner: Arc<dyn Dir>, gate: &Arc<SyncGate>) -> Arc<dyn Dir> {
+        Arc::new(GateDir {
+            inner,
+            gate: gate.clone(),
+        })
+    }
+
+    fn file(&self, inner: Box<dyn File>) -> Box<dyn File> {
+        Box::new(GateFile {
+            inner,
+            gate: self.gate.clone(),
+        })
+    }
+}
+
+impl Dir for GateDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(self.file(self.inner.open(name)?))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(self.file(self.inner.create(name)?))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.gate.wait();
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(GateDir::over(self.inner.subdir(name)?, &self.gate))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|dir| GateDir::over(dir, &self.gate)))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct GateFile {
+    inner: Box<dyn File>,
+    gate: Arc<SyncGate>,
+}
+
+impl File for GateFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.gate.wait();
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.gate.wait();
+        self.inner.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+enum NetNode {
+    Waiting(VecDeque<(u16, Bytes)>),
+    Running(Arc<dyn Inbound>),
+    Stopped,
+}
+
+struct Net {
+    nodes: Mutex<Vec<NetNode>>,
+}
+
+impl Net {
+    fn new(n: usize) -> Arc<Net> {
+        Arc::new(Net {
+            nodes: Mutex::new((0..n).map(|_| NetNode::Waiting(VecDeque::new())).collect()),
+        })
+    }
+
+    fn links(self: &Arc<Net>, me: u16) -> Arc<dyn PeerLinks> {
+        Arc::new(NetLinks {
+            me,
+            net: self.clone(),
+        })
+    }
+}
+
+struct NetLinks {
+    me: u16,
+    net: Arc<Net>,
+}
+
+impl PeerLinks for NetLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        let waiting = {
+            let mut nodes = lock(&self.net.nodes);
+            let slot = &mut nodes[usize::from(self.me)];
+            let NetNode::Waiting(waiting) =
+                std::mem::replace(slot, NetNode::Running(inbound.clone()))
+            else {
+                return Err(io::Error::other("started twice"));
+            };
+            waiting
+        };
+        for (version, message) in waiting {
+            inbound.deliver(version, message);
+        }
+        Ok(())
+    }
+
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        let inbound = {
+            let mut nodes = lock(&self.net.nodes);
+            match nodes.get_mut(usize::from(to)) {
+                Some(NetNode::Running(inbound)) => inbound.clone(),
+                Some(NetNode::Waiting(waiting)) if waiting.len() < 4096 => {
+                    waiting.push_back((version, message));
+                    return true;
+                }
+                _ => return false,
+            }
+        };
+        inbound.deliver(version, message);
+        true
+    }
+
+    fn stop(&self) {
+        lock(&self.net.nodes)[usize::from(self.me)] = NetNode::Stopped;
+    }
+}
+
+fn fast_tuning(c: &mut ReplicaConfig) {
+    c.heartbeat = 25 * MS;
+    c.election_timeout = 500 * MS;
+    c.request_timeout = 50 * MS;
+    c.max_batches = 64;
+    c.release_step = 4;
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn warm_leader(nodes: &[Runtime<Ledger>]) -> usize {
+    let deadline = Instant::now() + PATIENCE;
+    let mut at = 0usize;
+    loop {
+        assert!(Instant::now() < deadline, "no primary answered warm-up");
+        match nodes[at]
+            .handle()
+            .command_with(
+                Origin::key("alice"),
+                None,
+                Command::Deposit(1),
+                Some(Promise::Replicated),
+            )
+            .wait_timeout(PATIENCE)
+            .expect("warm-up call timed out")
+        {
+            Outcome::Accepted {
+                reply: Balance(_), ..
+            } => return at,
+            Outcome::Refused(r)
+                if matches!(
+                    r.code,
+                    RefusalCode::NotLeader | RefusalCode::Overloaded | RefusalCode::Stopped
+                ) =>
+            {
+                if r.code == RefusalCode::NotLeader
+                    && let Some(leader) = r.leader
+                    && usize::from(leader) != at
+                    && usize::from(leader) < nodes.len()
+                {
+                    at = usize::from(leader);
+                } else {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            other => panic!("unexpected warm-up outcome: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_and_the_default_reaches_only_a_capable_client()
+ {
+    let gate = SyncGate::new();
+    let _resume = ResumeOnDrop(gate.clone());
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3)
+        .map(|i| {
+            let d = SimDisk::new(100 + i as u64, SimClock::new(0));
+            d.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            d
+        })
+        .collect();
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(41, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = fast_tuning;
+            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+            gcfg.default_promise = Promise::Replicated;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|c: &mut RuntimeConfig| {
+                    c.snapshot_every = 0;
+                })
+                .storage(DirStorage::new(GateDir::over(
+                    disks[usize::from(me)].dir("node"),
+                    &gate,
+                )))
+                .group(gcfg, net.links(me))
+                .start()
+                .expect("start memory-acks replica")
+        })
+        .collect();
+
+    // Warm up exposure on every member while disk syncs are open so no
+    // superblock write is pending when we pause disk syncs below.
+    let leader = warm_leader(&nodes);
+    wait_until("all three replicas exposed and durably caught up", || {
+        let all_exposed = nodes
+            .iter()
+            .all(|n| n.memory_stats(0).is_some_and(|s| s.exposed));
+        if !all_exposed {
+            let _ = nodes[leader]
+                .handle()
+                .command_with(
+                    Origin::key("alice"),
+                    None,
+                    Command::Deposit(1),
+                    Some(Promise::Replicated),
+                )
+                .wait_timeout(PATIENCE);
+        }
+        nodes.iter().all(|n| {
+            n.memory_stats(0).is_some_and(|s| {
+                s.active
+                    && s.exposed
+                    && s.commit >= Lsn(1)
+                    && s.commit == s.commit_mem
+                    && s.unsynced_batches == 0
+            })
+        })
+    });
+
+    // Start the native server on the leader with default configuration (CAP_PROMISE on).
+    let server = Server::builder(&nodes[leader])
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+
+    let mut capable = RawConn::connect(addr, CAP_PROMISE);
+    assert_ne!(capable.codec.capabilities() & CAP_PROMISE, 0);
+    let mut no_promise_v2 = RawConn::connect(addr, 0);
+    assert_eq!(no_promise_v2.codec.capabilities() & CAP_PROMISE, 0);
+    let mut v1 = RawConn::connect_v1(addr);
+
+    // Pause disk syncs across all three replicas so memory commit advances
+    // ahead of durable commit deterministically.
+    gate.pause();
+
+    // 1. Capable client with explicit Promise::Replicated resolves ahead of durable commit.
+    let mut cmd_explicit = Message::command(0, "deposit", "alice", "5");
+    cmd_explicit.promise = Some(Promise::Replicated);
+    let out_exp = capable.call(cmd_explicit);
+    let pos_exp = match &out_exp.reply {
+        Reply::Accepted { position, .. } => *position,
+        other => panic!("expected Accepted for explicit replicated command, got {other:?}"),
+    };
+    let prom_exp = out_exp
+        .promised
+        .expect("capable client reply must be wrapped");
+    assert_eq!(prom_exp.incarnation, 0);
+    assert!(
+        prom_exp.durable_through < pos_exp.lsn,
+        "expected durable_through < pos.lsn while disks are paused, got {prom_exp:?} vs {pos_exp:?}"
+    );
+    assert_eq!(out_exp.promise(), Some(Promise::Replicated));
+
+    // 2. Capable client leaving the promise bit clear takes the group's
+    //    default_promise (Replicated) while disks are still paused.
+    let mut cmd_default = Message::command(0, "deposit", "alice", "7");
+    cmd_default.promise = None;
+    let out_def = capable.call(cmd_default);
+    let pos_def = match &out_def.reply {
+        Reply::Accepted { position, .. } => *position,
+        other => panic!("expected Accepted for default replicated command, got {other:?}"),
+    };
+    let prom_def = out_def
+        .promised
+        .expect("capable client default reply must be wrapped");
+    assert_eq!(prom_def.incarnation, 0);
+    assert!(
+        prom_def.durable_through < pos_def.lsn,
+        "expected default promise to resolve Replicated for capable client, got {prom_def:?} vs {pos_def:?}"
+    );
+    assert_eq!(out_def.promise(), Some(Promise::Replicated));
+
+    // 3. Non-capable v2 (no CAP_PROMISE) and v1 (no hello) clients sending
+    //    default commands MUST NOT receive the group's Replicated default:
+    //    their commands reach memory commit, yet both clients wait for durable.
+    let v2_id = no_promise_v2.send(Message::command(0, "deposit", "alice", "3"));
+    let v1_id = v1.send(Message::command(0, "deposit", "alice", "4"));
+    wait_until(
+        "v2 and v1 commands committed in memory while durable stays behind",
+        || {
+            nodes[leader]
+                .memory_stats(0)
+                .is_some_and(|s| s.commit_mem.0 >= pos_def.lsn.0 + 2 && s.commit < pos_def.lsn)
+        },
+    );
+    no_promise_v2.expect_no_reply(Duration::from_millis(25));
+    v1.expect_no_reply(Duration::from_millis(25));
+
+    // 4. wait_durable for pos_def also stays blocked while disks are paused.
+    let mut wait_req = Message::new(Kind::WaitDurable, 0).with_after(pos_def);
+    wait_req.after_incarnation = Some(0);
+    let wait_id = capable.send(wait_req);
+    capable.expect_no_reply(Duration::from_millis(25));
+
+    // Release disk syncs: durable commit catches up, releasing v2, v1, and wait_durable.
+    gate.resume();
+
+    let out_v2 = no_promise_v2.recv(v2_id);
+    assert!(matches!(out_v2.reply, Reply::Accepted { .. }), "{out_v2:?}");
+    assert_eq!(
+        out_v2.promised, None,
+        "non-capable v2 reply must stay unwrapped"
+    );
+
+    let out_v1 = v1.recv(v1_id);
+    assert!(matches!(out_v1.reply, Reply::Accepted { .. }), "{out_v1:?}");
+    assert_eq!(out_v1.promised, None, "v1 reply must stay unwrapped");
+
+    let out_wait = capable.recv(wait_id);
+    assert_eq!(
+        out_wait.reply,
+        Reply::Durable {
+            incarnation: 0,
+            position: pos_def,
+        }
+    );
+
+    // Follow-up reply on capable client now reports durable_through >= pos_def.lsn.
+    let mut q_after = Message::query(0, "balance", "alice", "").with_after(pos_def);
+    q_after.after_incarnation = Some(0);
+    let out_q = capable.call(q_after);
+    let prom_q = out_q.promised.expect("capable query reply must be wrapped");
+    assert_eq!(prom_q.incarnation, 0);
+    assert!(prom_q.durable_through >= pos_def.lsn);
+    assert_eq!(out_q.promise(), Some(Promise::Durable));
+
+    drop(v1);
+    drop(no_promise_v2);
+    drop(capable);
+    server.shutdown();
+    for node in nodes {
+        node.shutdown();
+    }
 }

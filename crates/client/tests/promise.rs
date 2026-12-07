@@ -127,7 +127,7 @@ fn client_hello_advertises_cap_promise() {
         assert_ne!(h1.capabilities & CAP_PROMISE, 0);
 
         let (mut s2, _) = listener.accept().unwrap();
-        let h2 = accept_hello(&mut s2, CAPABILITIES);
+        let h2 = accept_hello(&mut s2, CAPABILITIES & !CAP_PROMISE);
         assert_ne!(h2.capabilities & CAP_PROMISE, 0);
     });
 

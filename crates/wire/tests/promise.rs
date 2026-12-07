@@ -28,7 +28,7 @@ struct Opening {
 
 /// A connection on which both sides name the promise capability.
 const CAPABLE: Opening = Opening {
-    server: CAPABILITIES | CAP_PROMISE,
+    server: CAPABILITIES,
     hello: Some(CAP_PROMISE),
 };
 
@@ -37,15 +37,15 @@ const CAPABLE: Opening = Opening {
 /// server that does not.
 const NOT_CAPABLE: [Opening; 3] = [
     Opening {
-        server: CAPABILITIES | CAP_PROMISE,
+        server: CAPABILITIES,
         hello: None,
     },
     Opening {
-        server: CAPABILITIES | CAP_PROMISE,
+        server: CAPABILITIES,
         hello: Some(0),
     },
     Opening {
-        server: CAPABILITIES,
+        server: CAPABILITIES & !CAP_PROMISE,
         hello: Some(CAP_PROMISE),
     },
 ];
@@ -303,8 +303,9 @@ fn with_the_capability_every_positioned_reply_is_wrapped_and_without_it_tags_one
     // The server names only the capabilities this crate knows, whatever
     // its configuration says, and the capability only where it is set to.
     for (server, named) in [
-        (u32::MAX, CAPABILITIES | CAP_PROMISE | CAP_AFFINE),
+        (u32::MAX, CAPABILITIES | CAP_AFFINE),
         (CAPABILITIES, CAPABILITIES),
+        (CAPABILITIES & !CAP_PROMISE, CAPABILITIES & !CAP_PROMISE),
         (0, 0),
     ] {
         let rig = Rig::open(Opening {

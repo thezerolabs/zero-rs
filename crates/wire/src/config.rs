@@ -112,13 +112,9 @@ pub struct WireConfig {
     /// DX11803).
     pub min_rate: u32,
     /// The capabilities the server names in its hello, of those this crate
-    /// knows: [`CAPABILITIES`] and [`CAP_PROMISE`](crate::frame::CAP_PROMISE).
+    /// knows: [`CAPABILITIES`] and [`CAP_AFFINE`](crate::frame::CAP_AFFINE).
     /// A bit it does not know is not named. A capability is in use where the
     /// client names it too.
-    ///
-    /// Hidden until `CAP_PROMISE` is among [`CAPABILITIES`]: until then it
-    /// lets a test name it.
-    #[doc(hidden)]
     pub capabilities: u32,
 }
 

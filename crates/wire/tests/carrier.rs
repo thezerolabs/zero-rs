@@ -4754,6 +4754,7 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
                 version: VERSION,
                 capabilities: frame::CAP_BATCHES
                     | frame::CAP_NOT_LEADER
+                    | frame::CAP_PROMISE
                     | frame::CAP_MARKS
                     | frame::CAP_WITHHELD
                     | frame::CAP_MOVED,

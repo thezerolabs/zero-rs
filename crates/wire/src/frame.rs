@@ -168,8 +168,7 @@ pub const CAP_AFFINE: u32 = 4;
 /// position wrapped with the incarnation of the partition's log and its
 /// durable point, the replies `Durable` and `Boundaries`, and the refusal
 /// codes `PositionLost` and `NotCaughtUp`. A client names it only where its
-/// caller asks ([`ClientCodec::asking`](crate::ClientCodec::asking)). It is
-/// not among [`CAPABILITIES`]: a server of this version does not name it.
+/// caller asks ([`ClientCodec::asking`](crate::ClientCodec::asking)).
 pub const CAP_PROMISE: u32 = 8;
 
 /// A capability: a client that names it reads pushes with their fact index
@@ -191,11 +190,11 @@ pub const CAP_WITHHELD: u32 = 32;
 pub const CAP_MOVED: u32 = 64;
 
 /// The capabilities this crate has.
-pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_MARKS | CAP_WITHHELD | CAP_MOVED;
+pub const CAPABILITIES: u32 =
+    CAP_BATCHES | CAP_NOT_LEADER | CAP_PROMISE | CAP_MARKS | CAP_WITHHELD | CAP_MOVED;
 
-/// Every capability this crate knows: [`CAPABILITIES`], [`CAP_AFFINE`], and
-/// [`CAP_PROMISE`].
-pub(crate) const KNOWN_CAPABILITIES: u32 = CAPABILITIES | CAP_PROMISE | CAP_AFFINE;
+/// Every capability this crate knows: [`CAPABILITIES`] and [`CAP_AFFINE`].
+pub(crate) const KNOWN_CAPABILITIES: u32 = CAPABILITIES | CAP_AFFINE;
 
 /// The most the wrapper of a reply that names a position adds to it where
 /// [`CAP_PROMISE`] is in use: an incarnation of at most 5 bytes, a durable
@@ -472,8 +471,8 @@ pub struct ClientHello {
     /// The version the client speaks, 1 or more.
     pub version: u8,
     /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`],
-    /// [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and bits a later
-    /// version defines, which a server ignores.
+    /// [`CAP_PROMISE`], [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and
+    /// bits a later version defines, which a server ignores.
     pub capabilities: u32,
     /// The largest frame it takes, as a frame's length field.
     pub max_frame: u32,
@@ -537,8 +536,8 @@ pub struct ServerHello {
     /// The version the server speaks, 2 or more.
     pub version: u8,
     /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`],
-    /// [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and bits a later
-    /// version defines, which a client ignores.
+    /// [`CAP_PROMISE`], [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and
+    /// bits a later version defines, which a client ignores.
     pub capabilities: u32,
     /// The largest `MESSAGE` frame it takes.
     pub max_frame: Option<u64>,
