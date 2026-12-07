@@ -63,8 +63,8 @@ fn note_time_derives_base_incarnation_and_tracks_unnoted_base_before_first_step(
     let snap_time = Timestamp(42_000_000_000);
     release_all(&mut g, snap_lsn, snap_time, &[]);
 
-    for i in 0..3 {
-        let r = g.nodes[i].replica.as_ref().unwrap();
+    for node in &g.nodes {
+        let r = node.replica.as_ref().unwrap();
         assert_eq!(r.base(), Lsn(snap_lsn));
         assert_eq!(r.noted_time(), Some((Lsn(snap_lsn), snap_time)));
         assert_eq!(r.base_incarnation(), (0, 0));
