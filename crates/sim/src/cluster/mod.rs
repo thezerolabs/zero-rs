@@ -845,6 +845,9 @@ struct Node {
     /// Last durably persisted [`GroupArea`] on disk (preserved across crashes
     /// so `join_learner` and `drop_partition` stay fail-closed while down).
     last_durable_area: Option<GroupArea>,
+    /// Whether the last durably observed superblock on disk had `recovering`
+    /// set (or no trusted superblock has been observed yet).
+    last_durable_recovering: bool,
     /// Highest commit point scanned on this replica instance for
     /// [`ClusterRule::QuorumHeld`].
     last_commit_seen: u64,
@@ -1090,6 +1093,7 @@ impl ClusterWorld {
                     sb_damaged: false,
                     last_durable_epoch: None,
                     last_durable_area: None,
+                    last_durable_recovering: true,
                     last_commit_seen: 0,
                     pending_hand_out: None,
                     retired_at_commit: None,
@@ -1745,6 +1749,7 @@ impl ClusterWorld {
                 recovering: state.recovering,
                 generation,
             });
+            self.nodes[i].last_durable_recovering = state.recovering;
             self.history.observe_superblock(
                 node_id,
                 sb_epoch,
@@ -2480,11 +2485,13 @@ impl ClusterWorld {
                 node.sb_relied = None;
                 node.last_durable_epoch = None;
                 node.last_durable_area = None;
+                node.last_durable_recovering = true;
             }
             Some(_) if stats.untrusted > 0 => {
                 node.sb_relied = None;
                 node.last_durable_epoch = None;
                 node.last_durable_area = None;
+                node.last_durable_recovering = true;
             }
             Some(sb) => {
                 if let Some(relied) = node.sb_relied.as_mut() {
@@ -2532,6 +2539,7 @@ impl ClusterWorld {
                     }
                 }
                 let prev_epoch = node.last_durable_epoch;
+                node.last_durable_recovering = sb.recovering;
                 self.history.observe_superblock(
                     node_id,
                     boot_epoch,
@@ -2674,6 +2682,7 @@ impl ClusterWorld {
         self.nodes[i].sb_damaged = false;
         self.nodes[i].last_durable_epoch = None;
         self.nodes[i].last_durable_area = None;
+        self.nodes[i].last_durable_recovering = true;
         self.nodes[i].last_commit_seen = 0;
         self.nodes[i].retired_at_commit = None;
         self.nodes[i].r4_write_in_flight = None;
@@ -3829,7 +3838,9 @@ impl ClusterWorld {
             let copy = self.rng.below(2);
             let at = self.rng.below(4096 + zr_wal::GROUP_AREA_MAX as u64);
             let mask = 1u8 << self.rng.below(8);
-            self.corrupt_superblock(i, copy, at, mask);
+            if plan.reconfigure.0 == 0 || self.can_lose_anchor(i) {
+                self.corrupt_superblock(i, copy, at, mask);
+            }
         }
         if self.rng.chance(plan.fail_write.0, plan.fail_write.1)
             && let Some(i) = self.pick(&damaged)
@@ -3856,10 +3867,14 @@ impl ClusterWorld {
         if self.rng.chance(plan.lose_disk.0, plan.lose_disk.1)
             && let Some(i) = self.pick(&damaged)
         {
-            let sole_active = self.active_record.as_ref().is_some_and(|rec| {
-                rec.members.len() <= 1 && rec.members.contains_node(self.nodes[i].node_id)
-            });
-            if !sole_active {
+            let allowed = if plan.reconfigure.0 > 0 {
+                self.can_lose_anchor(i)
+            } else {
+                !self.active_record.as_ref().is_some_and(|rec| {
+                    rec.members.len() <= 1 && rec.members.contains_node(self.nodes[i].node_id)
+                })
+            };
+            if allowed {
                 self.lose_disk(i);
                 let after = self.rng.range(plan.down_for.0, plan.down_for.1);
                 self.restart_after(i, after);
@@ -4499,6 +4514,7 @@ impl ClusterWorld {
         n.sb_damaged = false;
         n.last_durable_epoch = None;
         n.last_durable_area = None;
+        n.last_durable_recovering = true;
         n.last_commit_seen = 0;
         n.retired_at_commit = None;
         n.r4_write_in_flight = None;
@@ -4615,6 +4631,7 @@ impl ClusterWorld {
         n.sb_damaged = false;
         n.last_durable_epoch = None;
         n.last_durable_area = None;
+        n.last_durable_recovering = true;
         n.last_commit_seen = 0;
         n.retired_at_commit = None;
         n.r4_write_in_flight = None;
@@ -4671,6 +4688,53 @@ impl ClusterWorld {
         {
             *flag = silent;
         }
+    }
+
+    /// Whether slot `i` may lose its superblock anchor during a chaotic
+    /// reconfiguration run while leaving at least `quorum(n)` other active
+    /// members durably anchored in the active epoch.
+    ///
+    /// Under the cross-epoch snapshot rule, a lagging healthy member that must
+    /// install a snapshot taken before the active epoch's entry enters the
+    /// epoch without an anchor and runs a recovery round. Wiping another
+    /// member's superblock at the same time would leave fewer than `quorum(n)`
+    /// anchored members in the active epoch.
+    fn can_lose_anchor(&self, i: usize) -> bool {
+        let Some(rec) = self.active_record.as_ref() else {
+            return true;
+        };
+        let target = self.nodes[i].node_id;
+        if !rec.members.contains_node(target) {
+            return true;
+        }
+        let n = rec.members.len();
+        if n <= 1 {
+            return false;
+        }
+        let need = zr_cluster::quorum(n);
+        let anchored_others = rec
+            .members
+            .iter()
+            .filter(|m| m.node != target)
+            .filter(|m| {
+                self.slot_of.get(&m.node).is_some_and(|&slot| {
+                    let node = &self.nodes[slot];
+                    matches!(node.slot_state, PartitionSlot::Running)
+                        && node.stint == m.stint
+                        && node.last_durable_epoch == Some(rec.epoch)
+                        && !node.last_durable_recovering
+                        && !node.sb_damaged
+                        && node.last_durable_area.as_ref().is_none_or(|a| {
+                            a.role == MemberRole::Member && a.record.epoch == rec.epoch
+                        })
+                        && node
+                            .replica
+                            .as_ref()
+                            .is_none_or(|r| r.role() != Role::Recovering)
+                })
+            })
+            .count();
+        anchored_others >= need
     }
 
     /// Whether a quorum of [`Self::active_record`] currently reports durable
