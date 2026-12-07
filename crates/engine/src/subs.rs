@@ -2,12 +2,12 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash};
 
 use bytes::Bytes;
-use zr_core::Lsn;
+use zr_core::{Lsn, PartitionRule};
 
 /// Sentinel for an absent slot or bucket index.
 const NONE: u32 = u32::MAX;
@@ -22,6 +22,7 @@ const COMPACT_FLOOR: usize = 64;
 /// slot into the free list.
 struct Slot<T> {
     token: Option<T>,
+    caller: Option<Bytes>,
     gate: Lsn,
     hash: u64,
     prev: u32,
@@ -80,10 +81,21 @@ fn insert_bucket(buckets: &mut [u32], slot_idx: u32, hash: u64) {
 }
 
 impl<T: Eq> Many<T> {
-    fn from_two(t1: T, g1: Lsn, h1: u64, t2: T, g2: Lsn, h2: u64) -> Many<T> {
+    #[allow(clippy::too_many_arguments)]
+    fn from_two(
+        t1: T,
+        g1: Lsn,
+        c1: Option<Bytes>,
+        h1: u64,
+        t2: T,
+        g2: Lsn,
+        c2: Option<Bytes>,
+        h2: u64,
+    ) -> Many<T> {
         let slots = vec![
             Slot {
                 token: Some(t1),
+                caller: c1,
                 gate: g1,
                 hash: h1,
                 prev: NONE,
@@ -91,6 +103,7 @@ impl<T: Eq> Many<T> {
             },
             Slot {
                 token: Some(t2),
+                caller: c2,
                 gate: g2,
                 hash: h2,
                 prev: 0,
@@ -154,6 +167,7 @@ impl<T: Eq> Many<T> {
         &mut self,
         token: T,
         gate: Lsn,
+        caller: Option<Bytes>,
         hash: u64,
         #[cfg(test)] stats: &CompareStats,
     ) -> bool {
@@ -169,6 +183,7 @@ impl<T: Eq> Many<T> {
             self.free_head = self.slots[idx as usize].next;
             self.slots[idx as usize] = Slot {
                 token: Some(token),
+                caller,
                 gate,
                 hash,
                 prev: self.tail,
@@ -180,6 +195,7 @@ impl<T: Eq> Many<T> {
             assert!(idx < NONE, "subscriber index overflow");
             self.slots.push(Slot {
                 token: Some(token),
+                caller,
                 gate,
                 hash,
                 prev: self.tail,
@@ -203,17 +219,9 @@ impl<T: Eq> Many<T> {
         true
     }
 
-    fn remove(&mut self, token: &T, hash: u64, #[cfg(test)] stats: &CompareStats) -> bool {
-        #[cfg(test)]
-        let found = self.find_bucket(token, hash, stats);
-        #[cfg(not(test))]
-        let found = self.find_bucket(token, hash);
-        let Ok(pos) = found else {
-            return false;
-        };
-        let idx = self.buckets[pos];
-
-        // Backward-shift deletion keeps probe chains contiguous without tombstones.
+    /// Removes the bucket at `pos` via backward-shift deletion so probe chains
+    /// stay contiguous without tombstones.
+    fn remove_bucket_pos(&mut self, pos: usize) {
         let mask = self.buckets.len() - 1;
         let mut hole = pos;
         let mut cur = (hole + 1) & mask;
@@ -232,7 +240,9 @@ impl<T: Eq> Many<T> {
             }
             cur = (cur + 1) & mask;
         }
+    }
 
+    fn unlink_slot(&mut self, idx: u32) -> Option<(T, Lsn)> {
         let prev = self.slots[idx as usize].prev;
         let next = self.slots[idx as usize].next;
         if prev != NONE {
@@ -246,19 +256,79 @@ impl<T: Eq> Many<T> {
             self.tail = prev;
         }
         let slot = &mut self.slots[idx as usize];
-        slot.token = None;
+        let token = slot.token.take();
+        let gate = slot.gate;
+        slot.caller = None;
         slot.prev = NONE;
         slot.next = self.free_head;
         self.free_head = idx;
         self.len -= 1;
+        token.map(|t| (t, gate))
+    }
 
+    fn maybe_compact(&mut self) {
         if self.len >= 2
             && self.slots.len() > COMPACT_FLOOR
             && (self.len as usize) * 4 < self.slots.len()
         {
             self.compact();
         }
+    }
+
+    fn remove(&mut self, token: &T, hash: u64, #[cfg(test)] stats: &CompareStats) -> bool {
+        #[cfg(test)]
+        let found = self.find_bucket(token, hash, stats);
+        #[cfg(not(test))]
+        let found = self.find_bucket(token, hash);
+        let Ok(pos) = found else {
+            return false;
+        };
+        let idx = self.buckets[pos];
+        self.remove_bucket_pos(pos);
+        let _ = self.unlink_slot(idx);
+        self.maybe_compact();
         true
+    }
+
+    /// Removes every entry whose recorded caller equals `Some(caller)` in FIFO
+    /// subscription order and appends `(key, token, gate)` to `out`.
+    fn remove_by_caller(
+        &mut self,
+        key: &[u8],
+        caller: &[u8],
+        out: &mut Vec<(Bytes, T, Lsn)>,
+    ) -> usize {
+        let mut removed = 0usize;
+        let mut cached_key: Option<Bytes> = None;
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.head;
+        while cur != NONE {
+            let slot = &self.slots[cur as usize];
+            let next = slot.next;
+            let matches = slot.caller.as_deref() == Some(caller);
+            let hash = slot.hash;
+            if matches {
+                let mut pos = (hash as usize) & mask;
+                while self.buckets[pos] != cur && self.buckets[pos] != NONE {
+                    pos = (pos + 1) & mask;
+                }
+                if self.buckets[pos] == cur {
+                    self.remove_bucket_pos(pos);
+                }
+                if let Some((token, gate)) = self.unlink_slot(cur) {
+                    let shared = cached_key
+                        .get_or_insert_with(|| Bytes::copy_from_slice(key))
+                        .clone();
+                    out.push((shared, token, gate));
+                    removed += 1;
+                }
+            }
+            cur = next;
+        }
+        if removed > 0 {
+            self.maybe_compact();
+        }
+        removed
     }
 
     fn compact(&mut self) {
@@ -272,10 +342,12 @@ impl<T: Eq> Many<T> {
             let slot = &mut self.slots[cur as usize];
             let next = slot.next;
             let token = slot.token.take();
+            let caller = slot.caller.take();
             let gate = slot.gate;
             let hash = slot.hash;
             new_slots.push(Slot {
                 token,
+                caller,
                 gate,
                 hash,
                 prev: if i == 0 { NONE } else { i - 1 },
@@ -292,10 +364,11 @@ impl<T: Eq> Many<T> {
         self.free_head = NONE;
     }
 
-    fn take_only(mut self) -> (T, Lsn) {
+    fn take_only(mut self) -> Option<(T, Lsn, Option<Bytes>)> {
         debug_assert_eq!(self.len, 1);
-        let slot = &mut self.slots[self.head as usize];
-        (slot.token.take().expect("occupied head slot"), slot.gate)
+        let slot = self.slots.get_mut(self.head as usize)?;
+        let token = slot.token.take()?;
+        Some((token, slot.gate, slot.caller.take()))
     }
 
     fn drain_into(mut self, key: &Bytes, out: &mut Vec<(Bytes, T, Lsn)>) {
@@ -315,7 +388,7 @@ impl<T: Eq> Many<T> {
 /// table once a second subscriber joins the same key.
 enum Entries<T> {
     Empty,
-    One(T, Lsn),
+    One(T, Lsn, Option<Bytes>),
     Many(Box<Many<T>>),
 }
 
@@ -328,7 +401,7 @@ impl<T> Sub<T> {
     pub(crate) fn len(&self) -> usize {
         match &self.entries {
             Entries::Empty => 0,
-            Entries::One(_, _) => 1,
+            Entries::One(_, _, _) => 1,
             Entries::Many(many) => many.len as usize,
         }
     }
@@ -337,7 +410,7 @@ impl<T> Sub<T> {
     pub(crate) fn iter(&self) -> SubIter<'_, T> {
         let inner = match &self.entries {
             Entries::Empty => SubIterInner::Done,
-            Entries::One(token, gate) => SubIterInner::One(Some((token, *gate))),
+            Entries::One(token, gate, _) => SubIterInner::One(Some((token, *gate))),
             Entries::Many(many) => SubIterInner::Many {
                 slots: &many.slots,
                 cur: many.head,
@@ -378,7 +451,11 @@ impl<'a, T> Iterator for SubIter<'a, T> {
 
 /// Subscriptions by routing key.
 pub(crate) struct Subs<T> {
+    rule: PartitionRule,
     by_key: HashMap<Bytes, Sub<T>>,
+    /// Secondary placement-key index populated only when `rule` is not
+    /// [`PartitionRule::WholeKey`].
+    by_placement: HashMap<Bytes, BTreeSet<Bytes>>,
     hasher: RandomState,
     count: usize,
     #[cfg(test)]
@@ -386,13 +463,43 @@ pub(crate) struct Subs<T> {
 }
 
 impl<T: Clone + Eq + Hash> Subs<T> {
+    #[cfg(test)]
     pub(crate) fn new() -> Subs<T> {
+        Subs::with_rule(PartitionRule::WholeKey)
+    }
+
+    pub(crate) fn with_rule(rule: PartitionRule) -> Subs<T> {
         Subs {
+            rule,
             by_key: HashMap::new(),
+            by_placement: HashMap::new(),
             hasher: RandomState::new(),
             count: 0,
             #[cfg(test)]
             stats: CompareStats::default(),
+        }
+    }
+
+    fn index_key(&mut self, key: &Bytes) {
+        if self.rule != PartitionRule::WholeKey
+            && let Ok(pk) = self.rule.placement_key(key)
+        {
+            self.by_placement
+                .entry(Bytes::copy_from_slice(pk))
+                .or_default()
+                .insert(key.clone());
+        }
+    }
+
+    fn unindex_key(&mut self, key: &[u8]) {
+        if self.rule != PartitionRule::WholeKey
+            && let Ok(pk) = self.rule.placement_key(key)
+            && let Some(keys) = self.by_placement.get_mut(pk)
+        {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.by_placement.remove(pk);
+            }
         }
     }
 
@@ -423,7 +530,7 @@ impl<T: Clone + Eq + Hash> Subs<T> {
         };
         match &sub.entries {
             Entries::Empty => false,
-            Entries::One(existing, _) => {
+            Entries::One(existing, _, _) => {
                 #[cfg(test)]
                 self.stats.eq();
                 existing == token
@@ -439,26 +546,43 @@ impl<T: Clone + Eq + Hash> Subs<T> {
         }
     }
 
-    /// Adds a subscriber in amortized O(1) time. Returns false if it was
-    /// subscribed already.
+    /// Adds an anonymous subscriber in amortized O(1) time. Returns false if
+    /// it was subscribed already.
+    #[cfg(test)]
     pub(crate) fn add(&mut self, key: &[u8], token: T, gate: Lsn) -> bool {
+        self.add_with_caller(key, token, gate, None)
+    }
+
+    /// Adds a subscriber (with optional authenticated caller bytes) in
+    /// amortized O(1) time. Returns false if it was subscribed already.
+    pub(crate) fn add_with_caller(
+        &mut self,
+        key: &[u8],
+        token: T,
+        gate: Lsn,
+        caller: Option<Bytes>,
+    ) -> bool {
         let Some(sub) = self.by_key.get_mut(key) else {
+            let key_bytes = Bytes::copy_from_slice(key);
             self.by_key.insert(
-                Bytes::copy_from_slice(key),
+                key_bytes.clone(),
                 Sub {
-                    entries: Entries::One(token, gate),
+                    entries: Entries::One(token, gate, caller),
                 },
             );
+            self.index_key(&key_bytes);
             self.count += 1;
             return true;
         };
         match &mut sub.entries {
             Entries::Empty => {
-                sub.entries = Entries::One(token, gate);
+                sub.entries = Entries::One(token, gate, caller);
+                let key_bytes = Bytes::copy_from_slice(key);
+                self.index_key(&key_bytes);
                 self.count += 1;
                 true
             }
-            Entries::One(existing, _) => {
+            Entries::One(existing, _, _) => {
                 #[cfg(test)]
                 self.stats.eq();
                 if *existing == token {
@@ -466,20 +590,22 @@ impl<T: Clone + Eq + Hash> Subs<T> {
                 }
                 let h1 = self.hasher.hash_one(&*existing);
                 let h2 = self.hasher.hash_one(&token);
-                let Entries::One(t1, g1) = std::mem::replace(&mut sub.entries, Entries::Empty)
+                let Entries::One(t1, g1, c1) = std::mem::replace(&mut sub.entries, Entries::Empty)
                 else {
                     return false;
                 };
-                sub.entries = Entries::Many(Box::new(Many::from_two(t1, g1, h1, token, gate, h2)));
+                sub.entries = Entries::Many(Box::new(Many::from_two(
+                    t1, g1, c1, h1, token, gate, caller, h2,
+                )));
                 self.count += 1;
                 true
             }
             Entries::Many(many) => {
                 let hash = self.hasher.hash_one(&token);
                 #[cfg(test)]
-                let added = many.insert(token, gate, hash, &self.stats);
+                let added = many.insert(token, gate, caller, hash, &self.stats);
                 #[cfg(not(test))]
-                let added = many.insert(token, gate, hash);
+                let added = many.insert(token, gate, caller, hash);
                 if added {
                     self.count += 1;
                 }
@@ -499,7 +625,7 @@ impl<T: Clone + Eq + Hash> Subs<T> {
         };
         match &mut sub.entries {
             Entries::Empty => return false,
-            Entries::One(existing, _) => {
+            Entries::One(existing, _, _) => {
                 #[cfg(test)]
                 self.stats.eq();
                 if existing != token {
@@ -507,6 +633,7 @@ impl<T: Clone + Eq + Hash> Subs<T> {
                 }
                 self.count -= 1;
                 self.by_key.remove(key);
+                self.unindex_key(key);
                 return true;
             }
             Entries::Many(many) => {
@@ -523,13 +650,131 @@ impl<T: Clone + Eq + Hash> Subs<T> {
                     else {
                         return false;
                     };
-                    let (only_token, only_gate) = boxed.take_only();
-                    sub.entries = Entries::One(only_token, only_gate);
+                    if let Some((only_token, only_gate, only_caller)) = boxed.take_only() {
+                        sub.entries = Entries::One(only_token, only_gate, only_caller);
+                    } else {
+                        self.by_key.remove(key);
+                        self.unindex_key(key);
+                    }
                 }
             }
         }
         self.count -= 1;
         true
+    }
+
+    /// Removes subscribers of `key` matching `caller` (or every subscriber of
+    /// `key` when `caller` is `None`), appending `(key, token, gate)` in FIFO
+    /// subscription order. Returns `true` if `key` became empty and was removed
+    /// from `by_key`.
+    fn remove_from_key(
+        &mut self,
+        key: &[u8],
+        caller: Option<&[u8]>,
+        out: &mut Vec<(Bytes, T, Lsn)>,
+    ) -> bool {
+        let Some(want) = caller else {
+            let Some((key_bytes, sub)) = self.by_key.remove_entry(key) else {
+                return false;
+            };
+            match sub.entries {
+                Entries::Empty => {}
+                Entries::One(token, gate, _) => {
+                    self.count -= 1;
+                    out.push((key_bytes, token, gate));
+                }
+                Entries::Many(many) => {
+                    self.count -= many.len as usize;
+                    many.drain_into(&key_bytes, out);
+                }
+            }
+            return true;
+        };
+        let Some(sub) = self.by_key.get_mut(key) else {
+            return false;
+        };
+        match &mut sub.entries {
+            Entries::Empty => {
+                self.by_key.remove(key);
+                true
+            }
+            Entries::One(_, _, existing_caller) => {
+                if existing_caller.as_deref() != Some(want) {
+                    return false;
+                }
+                let Some((key_bytes, removed_sub)) = self.by_key.remove_entry(key) else {
+                    return false;
+                };
+                if let Entries::One(token, gate, _) = removed_sub.entries {
+                    self.count -= 1;
+                    out.push((key_bytes, token, gate));
+                }
+                true
+            }
+            Entries::Many(many) => {
+                let removed = many.remove_by_caller(key, want, out);
+                if removed == 0 {
+                    return false;
+                }
+                self.count -= removed;
+                if many.len == 0 {
+                    self.by_key.remove(key);
+                    return true;
+                }
+                if many.len == 1 {
+                    let Entries::Many(boxed) = std::mem::replace(&mut sub.entries, Entries::Empty)
+                    else {
+                        return false;
+                    };
+                    if let Some((only_token, only_gate, only_caller)) = boxed.take_only() {
+                        sub.entries = Entries::One(only_token, only_gate, only_caller);
+                    } else {
+                        self.by_key.remove(key);
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Removes every subscriber under `placement_key` matching `caller` (or
+    /// every subscriber under `placement_key` when `caller` is `None`).
+    ///
+    /// Anonymous subscribers (`caller == None`) are never matched when `caller`
+    /// is `Some(_)`, even for an empty byte slice. Returns removed entries
+    /// ordered deterministically by topic key and FIFO subscription order.
+    pub(crate) fn remove_matching(
+        &mut self,
+        placement_key: &[u8],
+        caller: Option<&[u8]>,
+    ) -> Vec<(Bytes, T, Lsn)> {
+        let mut out = Vec::new();
+        if self.count == 0 {
+            return out;
+        }
+        if self.rule == PartitionRule::WholeKey {
+            let _ = self.remove_from_key(placement_key, caller, &mut out);
+            return out;
+        }
+        if caller.is_none() {
+            if let Some(keys) = self.by_placement.remove(placement_key) {
+                for key in keys {
+                    let _ = self.remove_from_key(&key, None, &mut out);
+                }
+            }
+            return out;
+        }
+        let Some(keys) = self.by_placement.get(placement_key) else {
+            return out;
+        };
+        let keys: Vec<Bytes> = keys.iter().cloned().collect();
+        for key in keys {
+            if self.remove_from_key(&key, caller, &mut out) {
+                self.unindex_key(&key);
+            }
+        }
+        out
     }
 
     /// Removes everyone and returns them, each with its key and gate. They
@@ -539,13 +784,14 @@ impl<T: Clone + Eq + Hash> Subs<T> {
     pub(crate) fn drain(&mut self) -> Vec<(Bytes, T, Lsn)> {
         let total = self.count;
         self.count = 0;
+        self.by_placement.clear();
         let mut entries: Vec<(Bytes, Sub<T>)> = self.by_key.drain().collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut all = Vec::with_capacity(total);
         for (key, sub) in entries {
             match sub.entries {
                 Entries::Empty => {}
-                Entries::One(token, gate) => all.push((key, token, gate)),
+                Entries::One(token, gate, _) => all.push((key, token, gate)),
                 Entries::Many(many) => many.drain_into(&key, &mut all),
             }
         }
@@ -610,7 +856,10 @@ mod tests {
             .collect();
         assert_eq!(tokens, vec![(1, Lsn(5)), (2, Lsn(6))]);
         assert!(s.remove(b"a", &1));
-        assert!(matches!(s.get(b"a").unwrap().1.entries, Entries::One(2, _)));
+        assert!(matches!(
+            s.get(b"a").unwrap().1.entries,
+            Entries::One(2, _, _)
+        ));
         assert!(!s.remove(b"a", &1));
         assert!(!s.remove(b"zz", &1));
         assert!(s.remove(b"a", &2));
@@ -718,5 +967,95 @@ mod tests {
             last_win_remove_probes <= first_win_probes.saturating_mul(2),
             "last window probes {last_win_remove_probes} vs first window {first_win_probes}"
         );
+    }
+
+    #[test]
+    fn remove_matching_separates_callers_from_anonymous_and_preserves_order() {
+        let mut s: Subs<u32> = Subs::new();
+        assert!(s.add(b"room", 1, Lsn(1))); // anonymous (None)
+        assert!(s.add_with_caller(b"room", 2, Lsn(2), Some(Bytes::from_static(b""))));
+        assert!(s.add_with_caller(b"room", 3, Lsn(3), Some(Bytes::from_static(b"alice"))));
+        assert!(s.add_with_caller(b"room", 4, Lsn(4), Some(Bytes::from_static(b"bob"))));
+        assert!(s.add_with_caller(b"room", 5, Lsn(5), Some(Bytes::from_static(b"alice"))));
+        assert_eq!(s.len(), 5);
+
+        // Empty caller slice matches ONLY explicit empty caller, never anonymous `None`.
+        let empty = s.remove_matching(b"room", Some(b""));
+        assert_eq!(empty, vec![(Bytes::from_static(b"room"), 2, Lsn(2))]);
+        assert!(s.contains(b"room", &1));
+        assert_eq!(s.len(), 4);
+
+        // Removing alice returns her two subscriptions in FIFO order.
+        let alice = s.remove_matching(b"room", Some(b"alice"));
+        assert_eq!(
+            alice,
+            vec![
+                (Bytes::from_static(b"room"), 3, Lsn(3)),
+                (Bytes::from_static(b"room"), 5, Lsn(5)),
+            ]
+        );
+        assert_eq!(s.len(), 2);
+
+        // Removing bob demotes Many -> One with anonymous token 1 preserved.
+        let bob = s.remove_matching(b"room", Some(b"bob"));
+        assert_eq!(bob, vec![(Bytes::from_static(b"room"), 4, Lsn(4))]);
+        assert_eq!(s.len(), 1);
+        assert!(s.contains(b"room", &1));
+        assert!(s.remove_matching(b"room", Some(b"")).is_empty());
+
+        // Ending all removes the remaining anonymous subscription.
+        let rest = s.remove_matching(b"room", None);
+        assert_eq!(rest, vec![(Bytes::from_static(b"room"), 1, Lsn(1))]);
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn remove_matching_under_prefix_rule_spans_topics_deterministically() {
+        let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+        let mut s: Subs<u32> = Subs::with_rule(rule);
+        assert!(s.add_with_caller(
+            b"acme\x1Fr1\x1Fpresence",
+            10,
+            Lsn(1),
+            Some(Bytes::from_static(b"alice")),
+        ));
+        assert!(s.add_with_caller(
+            b"acme\x1Fr1\x1Fmsgs",
+            11,
+            Lsn(2),
+            Some(Bytes::from_static(b"alice")),
+        ));
+        assert!(s.add_with_caller(
+            b"acme\x1Fr1\x1Fmsgs",
+            12,
+            Lsn(3),
+            Some(Bytes::from_static(b"bob")),
+        ));
+        assert!(s.add_with_caller(
+            b"acme\x1Fr2\x1Fmsgs",
+            13,
+            Lsn(4),
+            Some(Bytes::from_static(b"alice")),
+        ));
+
+        let alice_r1 = s.remove_matching(b"acme\x1Fr1", Some(b"alice"));
+        assert_eq!(
+            alice_r1,
+            vec![
+                (Bytes::from_static(b"acme\x1Fr1\x1Fmsgs"), 11, Lsn(2)),
+                (Bytes::from_static(b"acme\x1Fr1\x1Fpresence"), 10, Lsn(1)),
+            ]
+        );
+        assert_eq!(s.len(), 2);
+        assert!(s.contains(b"acme\x1Fr1\x1Fmsgs", &12));
+        assert!(s.contains(b"acme\x1Fr2\x1Fmsgs", &13));
+
+        let all_r1 = s.remove_matching(b"acme\x1Fr1", None);
+        assert_eq!(
+            all_r1,
+            vec![(Bytes::from_static(b"acme\x1Fr1\x1Fmsgs"), 12, Lsn(3))]
+        );
+        assert_eq!(s.len(), 1);
+        assert!(s.contains(b"acme\x1Fr2\x1Fmsgs", &13));
     }
 }

@@ -9,8 +9,8 @@ use zr_base::crc32c;
 use zr_core::record::{RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var};
 use zr_core::{
     App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
-    StateStore, StateVersion, StateWrite, TableId, TableSpec, Timer, TimerOps, Timestamp,
-    check_tables, hash64, limits,
+    StateStore, StateVersion, StateWrite, SubscriptionEnd, TableId, TableSpec, Timer, TimerOps,
+    Timestamp, check_tables, hash64, limits,
 };
 use zr_state::MemStore;
 
@@ -515,7 +515,7 @@ impl<A: App> Core<A> {
         if let Some(watched) = &mut self.watched {
             watched.push(SystemTable::applied(lsn, at, body));
         }
-        self.commit(lsn, at, b"", None, None, b"", &[], replay, None, None);
+        self.commit(lsn, at, b"", None, None, b"", &[], replay, None, None, None);
     }
 
     /// The one place a record changes the partition. A command with an
@@ -545,6 +545,7 @@ impl<A: App> Core<A> {
         replay: bool,
         writing: Option<Writing<'_>>,
         timer_limits: Option<TimerLimits>,
+        mut sub_ends: Option<&mut Vec<SubscriptionEnd>>,
     ) -> Option<Breach> {
         debug_assert_eq!(lsn, self.applied.next());
         let was_poisoned = self.poisoned;
@@ -567,6 +568,9 @@ impl<A: App> Core<A> {
                             breach: None,
                         };
                         let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+                        if let Some(ends) = &mut sub_ends {
+                            ctx = ctx.with_subscription_ends(ends);
+                        }
                         self.app.apply(&mut self.state, fact, &mut ctx);
                     }
                 }
@@ -590,6 +594,9 @@ impl<A: App> Core<A> {
                             breach: &mut timer_err,
                         };
                         let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut timers);
+                        if let Some(ends) = &mut sub_ends {
+                            ctx = ctx.with_subscription_ends(ends);
+                        }
                         self.app.apply(&mut self.state, fact, &mut ctx);
                         if let Some(err) = timer_err {
                             staged.clear();
@@ -666,6 +673,9 @@ impl<A: App> Core<A> {
                     };
                     let mut ctx =
                         ApplyCtx::new(lsn, at, key, replay, timers).with_store(&mut counted);
+                    if let Some(ends) = &mut sub_ends {
+                        ctx = ctx.with_subscription_ends(ends);
+                    }
                     self.app.apply(&mut self.state, fact, &mut ctx);
                     if let Some(breach) = self.tally.breach {
                         return Some(breach);
@@ -868,10 +878,12 @@ impl<A: App> Core<A> {
                         named: None,
                     }),
                     None,
+                    None,
                 ),
             },
             None => self.commit(
                 lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true, None, None,
+                None,
             ),
         };
         facts.clear();

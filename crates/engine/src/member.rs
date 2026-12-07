@@ -740,6 +740,52 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
     }
 
+    /// Subscribes `caller` to `key` on the engine (live when `after` is `None`,
+    /// or resuming after `after` when `Some`), checking [`App::admit`] in
+    /// command order on the partition thread, or refuses.
+    pub fn subscribe_as(
+        &mut self,
+        replica: &Replica,
+        token: T,
+        caller: &[u8],
+        key: &[u8],
+        after: Option<Mark>,
+    ) {
+        self.subscribe_as_with(replica, token, caller, key, after, None, Promise::Durable);
+    }
+
+    /// Subscribes `caller` to `key` after `after` in `after_incarnation` at
+    /// the read point `promise` names, checking [`App::admit`] in command order
+    /// on the partition thread, or refuses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn subscribe_as_with(
+        &mut self,
+        replica: &Replica,
+        token: T,
+        caller: &[u8],
+        key: &[u8],
+        after: Option<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+    ) {
+        match self.seat.as_mut() {
+            Some(seat) => {
+                let judgement =
+                    after.map(|mark| judge_group(replica, seat.engine.current_run(), mark));
+                seat.engine.subscribe_as_judged(
+                    token,
+                    caller,
+                    key,
+                    after,
+                    after_incarnation,
+                    promise,
+                    judgement,
+                );
+            }
+            None => self.refuse(token),
+        }
+    }
+
     /// Answers `token` once `lsn` in `incarnation` is durable on the active
     /// engine, or refuses.
     pub fn wait_durable(&mut self, token: T, incarnation: u32, lsn: Lsn) {

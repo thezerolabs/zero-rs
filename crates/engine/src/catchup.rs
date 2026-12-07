@@ -25,7 +25,7 @@ use bytes::Bytes;
 use zr_core::record::RecordView;
 use zr_core::{
     App, CodecError, Fact, LogError, LogReader, Lsn, Mark, PartitionId, PartitionRule, Place,
-    PlacementKeyError, Position, Publish, PublishBuf,
+    PlacementKeyError, Position, Publish, PublishBuf, Refusal,
 };
 
 /// Returns whether `topic` shares the byte-for-byte placement key of `key`
@@ -179,10 +179,24 @@ pub(crate) struct Parked {
 /// empty ones included.
 const PARKED_COST: usize = std::mem::size_of::<Parked>();
 
+/// Application-requested end awaiting drain of every item up to and including
+/// `lsn`.
+pub(crate) struct EndAt {
+    /// Inclusive last record whose items belong to this subscription.
+    pub(crate) lsn: Lsn,
+    /// Durability gate for the trailing `Outcome::Ended` notice.
+    pub(crate) gate: Lsn,
+    /// Refusal delivered in `Outcome::Ended`.
+    pub(crate) refusal: Refusal,
+}
+
 /// One subscription catching up, on the engine's side.
 pub(crate) struct Job<T> {
     pub(crate) token: T,
     pub(crate) key: Bytes,
+    /// Authenticated caller supplied via `subscribe_as`, or `None` for
+    /// anonymous subscriptions.
+    pub(crate) caller: Option<Bytes>,
     /// The position the log read starts after (`asked - 1` when `skip` is set,
     /// otherwise `asked`).
     pub(crate) after: Lsn,
@@ -223,12 +237,17 @@ pub(crate) struct Job<T> {
     /// mark (including its asked run). `None` once `Subscribed` has entered a
     /// held queue.
     pub(crate) check: Option<Box<Mark>>,
+    /// When set, the application ended this subscription at `EndAt::lsn`; all
+    /// items through that record drain out before `Outcome::Ended` is emitted,
+    /// and nothing decided after is parked.
+    pub(crate) end_refusal: Option<EndAt>,
 }
 
 impl<T> Job<T> {
     pub(crate) fn new(
         token: T,
         key: Bytes,
+        caller: Option<Bytes>,
         asked: Lsn,
         skip: Option<Fact>,
         mark: Lsn,
@@ -243,6 +262,7 @@ impl<T> Job<T> {
         Job {
             token,
             key,
+            caller,
             after,
             skip,
             mark,
@@ -259,13 +279,19 @@ impl<T> Job<T> {
             dropped: false,
             unsubscribes: 0,
             check: None,
+            end_refusal: None,
         }
     }
 
-    /// Whether it is to end, whatever the follower reports. Nothing more is
-    /// parked for it.
-    pub(crate) fn is_ending(&self) -> bool {
+    /// Whether it is aborting immediately without draining further parts.
+    pub(crate) fn is_aborting(&self) -> bool {
         self.lagged || self.dropped || self.unsubscribes > 0
+    }
+
+    /// Whether nothing more should be parked for this catch-up (either
+    /// aborting or sealed at an application-requested end).
+    pub(crate) fn is_ending(&self) -> bool {
+        self.is_aborting() || self.end_refusal.is_some()
     }
 
     /// Asks the follower to stop as soon as it can.
@@ -335,6 +361,23 @@ impl<T: PartialEq> Jobs<T> {
     /// Every job's number, in the order they were made.
     pub(crate) fn ids(&self) -> Vec<u64> {
         self.by_id.keys().copied().collect()
+    }
+
+    /// Job numbers whose subscribed key maps to `placement_key` under `rule`,
+    /// in ascending creation order.
+    pub(crate) fn matching_ids(&self, rule: PartitionRule, placement_key: &[u8]) -> Vec<u64> {
+        if self.by_id.is_empty() {
+            return Vec::new();
+        }
+        if rule == PartitionRule::WholeKey {
+            return self.by_key.get(placement_key).cloned().unwrap_or_default();
+        }
+        self.by_id
+            .iter()
+            .filter_map(|(&id, job)| {
+                (rule.placement_key(&job.key).ok() == Some(placement_key)).then_some(id)
+            })
+            .collect()
     }
 
     pub(crate) fn remove(&mut self, id: u64) -> Option<Job<T>> {

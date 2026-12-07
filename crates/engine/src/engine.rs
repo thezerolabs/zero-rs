@@ -15,14 +15,15 @@ use zr_core::record::{
     GROUP_RECORD_MAX, RecordView, RecordWriter, put_group_record, put_system_record, put_var,
 };
 use zr_core::{
-    App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
+    Admit, App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
     PartitionId, PartitionRule, Place, Position, Promise, Publish, PublishBuf, QueryCtx, ReadSet,
-    Records, Refusal, RefusalCode, Release, Run, RunKind, StateVersion, TableId, TableSpec, Timer,
-    TimerPlan, Timestamp, limits,
+    Records, Refusal, RefusalCode, Release, Run, RunKind, StateRead, StateVersion, SubscriptionEnd,
+    TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 
 use crate::catchup::{
-    CHECK_BIT, CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX, same_placement_key,
+    CHECK_BIT, CatchUp, CaughtUp, EndAt, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX,
+    same_placement_key,
 };
 use crate::error::EngineError;
 use crate::gather::Gather;
@@ -420,10 +421,11 @@ pub enum Outcome<A: App> {
     /// The subscription was ended by the engine because the partition
     /// stopped, or because its replica stopped being the primary of the
     /// partition's replication group, which the refusal says with
-    /// `NotLeader`, or because the log is damaged where the history of a
+    /// `NotLeader`, because the log is damaged where the history of a
     /// subscription that resumed from a position is, which the refusal says
-    /// with `Damaged` and the position of the damage. Nothing more follows
-    /// for it.
+    /// with `Damaged` and the position of the damage, or because the
+    /// application requested ending it from [`App::apply`]. Nothing more
+    /// follows for it.
     ///
     /// Like `Lagged`, this can reach a subscriber whose `Subscribed` never
     /// did, if the partition stopped before that was durable. A notice for a
@@ -805,6 +807,10 @@ enum Class {
     /// A notice to a subscriber that it was dropped. At most one per
     /// subscription, so bounded by the subscriptions.
     Notice,
+    /// An application-requested end notice whose subscription's `Subscribed`
+    /// carried gate `Lsn`; suppressed on stop when that `Subscribed` was itself
+    /// turned into a refusal.
+    EndNotice(Lsn),
     /// The `Subscribed` of the catch-up this numbers. Counted against
     /// `max_waiting`. Once it comes out, the catch-up starts.
     CatchUp(u64),
@@ -1302,6 +1308,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     pending_checks: VecDeque<PendingCheck<T>>,
     /// Catch-ups that could not park an item, while one is being parked.
     over: Vec<u64>,
+    /// Primary-only subscription end requests collected while applying the
+    /// current record. Keeps zero capacity until an application uses them.
+    sub_ends: Vec<SubscriptionEnd>,
     /// Durable position recorded when the engine opened, before any append.
     open_floor: Lsn,
     /// Chain hash recorded when the engine opened (0 if empty or unchained).
@@ -1523,13 +1532,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             system_out: VecDeque::new(),
-            subs: Subs::new(),
-            mem_subs: Subs::new(),
+            subs: Subs::with_rule(cfg.partition_rule),
+            mem_subs: Subs::with_rule(cfg.partition_rule),
             jobs: Jobs::new(),
             mem_jobs: Vec::new(),
             starting: VecDeque::new(),
             pending_checks: VecDeque::new(),
             over: Vec::new(),
+            sub_ends: Vec::new(),
             open_floor: durable,
             open_hash,
             has_chain,
@@ -2202,6 +2212,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             },
         );
         self.publish(caller.key, position);
+        self.apply_subscription_ends(lsn);
         self.keep_for_hooks(lsn, caller.key);
         None
     }
@@ -2403,10 +2414,232 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 }
                 let at = Point::of(promise);
                 let gate = self.gate();
-                self.subs_at(at).add(key, token.clone(), gate);
+                self.subs_at(at)
+                    .add_with_caller(key, token.clone(), gate, None);
                 at
             }
         };
+        let position = self.position();
+        let mark = Mark::new(Place::whole(position), self.run);
+        self.hold_at(at, token, Outcome::Subscribed { mark });
+    }
+
+    /// Subscribes `caller` to `key` (live when `after` is `None`, or resuming
+    /// after `after` when `Some`), consulting [`App::admit`] on the partition
+    /// thread in order with commands.
+    ///
+    /// An admitted subscription is registered immediately at admission (not
+    /// when `Subscribed` is released after durability), so a removal applied
+    /// between admission and durability finds and ends it cleanly. Both
+    /// `Subscribed` and application refusals from [`App::admit`] are held
+    /// until every record decided before them is durable.
+    ///
+    /// For an application that declares kernel tables ([`App::tables`]), a
+    /// subscribe runs behind any requests parked for `key` and is parked and
+    /// retried if [`App::admit`] reads data not yet in memory.
+    ///
+    /// Subscriptions opened here record `caller` verbatim so
+    /// [`ApplyCtx::end_subscriptions_for`](zr_core::ApplyCtx::end_subscriptions_for)
+    /// matches only exact-byte principals and never ends anonymous
+    /// subscriptions created through [`Engine::subscribe`] or
+    /// [`Engine::subscribe_after`].
+    pub fn subscribe_as(&mut self, token: T, caller: &[u8], key: &[u8], after: Option<Mark>) {
+        self.subscribe_as_with(token, caller, key, after, None, Promise::Durable);
+    }
+
+    /// Subscribes `caller` to `key`, as [`Engine::subscribe_as`] does, using
+    /// `after_incarnation` when `after` is `Some` and releasing admitted
+    /// outcomes at the point `promise` names.
+    ///
+    /// Application refusals from [`App::admit`] are always held until the
+    /// durable point because they depend on state that may include undurable
+    /// records.
+    pub fn subscribe_as_with(
+        &mut self,
+        token: T,
+        caller: &[u8],
+        key: &[u8],
+        after: Option<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+    ) {
+        self.subscribe_as_judged(token, caller, key, after, after_incarnation, promise, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn subscribe_as_judged(
+        &mut self,
+        token: T,
+        caller: &[u8],
+        key: &[u8],
+        after: Option<Mark>,
+        after_incarnation: Option<u32>,
+        promise: Promise,
+        override_judgement: Option<Judgement>,
+    ) {
+        self.check();
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        if let Some(mark) = after {
+            if mark.fact().is_untold() {
+                return self.refuse(
+                    token,
+                    Refusal::new(
+                        RefusalCode::BadMessage,
+                        "a mark must name a fact or the whole record",
+                    ),
+                );
+            }
+            if mark.lsn() == Lsn::ZERO && !mark.fact().is_whole() {
+                return self.refuse(
+                    token,
+                    Refusal::new(
+                        RefusalCode::BadMessage,
+                        "a mark with a fact at position zero names no record",
+                    ),
+                );
+            }
+            if mark.partition() != self.cfg.partition {
+                return self.refuse_held(token, Refusal::no_such_position());
+            }
+            if let Err(refusal) =
+                self.core
+                    .check_position(after_incarnation, mark.lsn(), self.cfg.retry_after_ms)
+            {
+                return self.refuse(token, refusal);
+            }
+        }
+        let req_caller = Caller::new(key, caller, b"");
+        if self.tables.is_some() {
+            self.offer(
+                &req_caller,
+                Request::Subscribe {
+                    token,
+                    after,
+                    promise,
+                    override_judgement,
+                },
+            );
+            return;
+        }
+        let _ = self.run_admit(token, &req_caller, after, promise, override_judgement);
+    }
+
+    fn run_admit(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Mark>,
+        promise: Promise,
+        override_judgement: Option<Judgement>,
+    ) -> Option<Request<A, T>> {
+        if self.is_subscribed(&token, caller.key) || self.jobs.find(&token, caller.key).is_some() {
+            self.refuse(
+                token,
+                Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+            );
+            return None;
+        }
+        let reads = self.tables.as_deref().map(Tables::reads);
+        let empty_ctx = QueryCtx::new(
+            self.cfg.partition,
+            self.assigned,
+            caller.key,
+            caller.principal,
+            caller.tenant,
+        );
+        let store: &dyn StateRead = match &reads {
+            Some(reads) => reads,
+            None => empty_ctx.store,
+        };
+        let asked_lsn = after.map(Mark::lsn);
+        let (app, state) = (&self.core.app, &self.core.state);
+        let decision = catch_unwind(AssertUnwindSafe(|| {
+            app.admit(state, caller.key, caller.principal, asked_lsn, store)
+        }));
+        if reads.as_ref().is_some_and(Reads::missed) {
+            return Some(Request::Subscribe {
+                token,
+                after,
+                promise,
+                override_judgement,
+            });
+        }
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(payload) => {
+                let refusal = Refusal::new(
+                    RefusalCode::Internal,
+                    format!(
+                        "the application panicked while admitting a subscription: {}",
+                        panic_text(&*payload)
+                    ),
+                );
+                // What the panic said came from reading the state.
+                self.refuse_held(token, refusal);
+                return None;
+            }
+        };
+        let principal = Some(Bytes::copy_from_slice(caller.principal));
+        match decision {
+            Admit::Yes => match after {
+                None => self.register_live_new(token, caller.key, promise, principal),
+                Some(mark) => self.register_after(
+                    token,
+                    caller.key,
+                    mark,
+                    promise,
+                    override_judgement,
+                    principal,
+                ),
+            },
+            Admit::From(lsn) => {
+                let mark = Mark::new(
+                    Place::whole(Position {
+                        partition: self.cfg.partition,
+                        lsn,
+                    }),
+                    self.run,
+                );
+                // Chosen from current state on this run, so judge as exact.
+                self.register_after(
+                    token,
+                    caller.key,
+                    mark,
+                    promise,
+                    Some(Judgement::Exact),
+                    principal,
+                );
+            }
+            Admit::Refuse(refusal) => {
+                self.refuse_held(token, refusal);
+            }
+            _ => {
+                self.refuse_held(
+                    token,
+                    Refusal::new(
+                        RefusalCode::Unsupported,
+                        "unknown subscription admission decision",
+                    ),
+                );
+            }
+        }
+        None
+    }
+
+    fn register_live_new(&mut self, token: T, key: &[u8], promise: Promise, caller: Option<Bytes>) {
+        if self.subscriptions() >= self.cfg.max_subscriptions {
+            return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        if self.key_subscriptions(key) >= self.cfg.max_subscriptions_per_key {
+            self.stats.key_subscription_refusals += 1;
+            return self.refuse(token, self.key_sub_limit_refusal());
+        }
+        let at = Point::of(promise);
+        let gate = self.gate();
+        self.subs_at(at)
+            .add_with_caller(key, token.clone(), gate, caller);
         let position = self.position();
         let mark = Mark::new(Place::whole(position), self.run);
         self.hold_at(at, token, Outcome::Subscribed { mark });
@@ -2645,6 +2878,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         {
             return self.refuse(token, refusal);
         }
+        self.register_after(token, key, mark, promise, override_judgement, None);
+    }
+
+    fn register_after(
+        &mut self,
+        token: T,
+        key: &[u8],
+        mark: Mark,
+        promise: Promise,
+        override_judgement: Option<Judgement>,
+        caller: Option<Bytes>,
+    ) {
+        let partition = self.cfg.partition;
         let at = Point::of(promise);
         let gate = self.gate();
         let judgement = override_judgement.unwrap_or_else(|| self.judge_single_node(mark));
@@ -2717,6 +2963,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 let mut job = Job::new(
                     token.clone(),
                     key_bytes.clone(),
+                    caller,
                     mark.lsn(),
                     skip,
                     self.assigned,
@@ -2747,6 +2994,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse_held(token, Refusal::no_such_position());
         }
         if mark.lsn() == self.assigned && mark.fact().is_whole() {
+            if caller.is_some() {
+                if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
+                    return self.refuse(
+                        token,
+                        Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+                    );
+                }
+                return self.register_live_new(token, key, promise, caller);
+            }
             return self.subscribe_with(token, key, promise);
         }
         if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
@@ -2835,7 +3091,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     );
                 }
             }
-            self.subs_at(at).add(key, token, gate);
+            self.subs_at(at).add_with_caller(key, token, gate, caller);
             return;
         }
         if self.subscriptions() >= self.cfg.max_subscriptions
@@ -2851,6 +3107,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let id = self.jobs.add(Job::new(
             token.clone(),
             key,
+            caller,
             mark.lsn(),
             skip,
             self.assigned,
@@ -2969,14 +3226,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             if job.running {
                 continue;
             }
-            if job.is_ending() {
+            if job.is_aborting() {
                 self.end_catch_up(id, CaughtUp::Stopped);
                 continue;
             }
             job.running = true;
             job.parts += 1;
             let history = job.parts == 1;
-            job.part_mark = if history { job.mark } else { assigned };
+            job.part_mark = match (history, &job.end_refusal) {
+                (true, Some(end)) => job.mark.min(end.lsn),
+                (true, None) => job.mark,
+                (false, Some(end)) => end.lsn,
+                (false, None) => assigned,
+            };
             let token = job.token.clone();
             let key = job.key.clone();
             let stop = job.stop.clone();
@@ -3025,10 +3287,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
         job.running = false;
         job.sent = job.sent.max(through);
-        if how != CaughtUp::Done || job.is_ending() {
+        if how != CaughtUp::Done || job.is_aborting() {
             return self.end_catch_up(id, how);
         }
         job.sent = job.part_mark;
+        if job.end_refusal.is_some() {
+            return self.finish_ended_catch_up(id);
+        }
         if job.parked.len() <= SPLICE_MAX {
             return self.splice(id);
         }
@@ -3149,8 +3414,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // holds the positions below it, and what is decided next gets those
         // above it.
         let at = self.assigned.next();
-        self.core
-            .commit(at, self.now, b"", None, None, b"", &[], false, None, None);
+        self.core.commit(
+            at,
+            self.now,
+            b"",
+            None,
+            None,
+            b"",
+            &[],
+            false,
+            None,
+            None,
+            None,
+        );
         self.assigned = at;
         self.stats.records += 1;
         if H::AFTER_COMMIT {
@@ -3288,8 +3564,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return Err(Refusal::overloaded(self.cfg.retry_after_ms));
         }
         let lsn = self.assigned.next();
-        self.core
-            .commit(lsn, self.now, b"", None, None, b"", &[], false, None, None);
+        self.core.commit(
+            lsn,
+            self.now,
+            b"",
+            None,
+            None,
+            b"",
+            &[],
+            false,
+            None,
+            None,
+            None,
+        );
         self.building.push(&record);
         self.assigned = lsn;
         self.stats.records += 1;
@@ -3609,7 +3896,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         match held.class {
             Class::Request => self.waiting -= 1,
             Class::Push => self.pushes -= 1,
-            Class::Notice => {}
+            Class::Notice | Class::EndNotice(_) => {}
             Class::CatchUp(id) => {
                 self.waiting -= 1;
                 if let Some(job) = self.jobs.get_mut(id) {
@@ -4167,6 +4454,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return Err((Cause::Room, Refusal::overloaded(self.cfg.retry_after_ms)));
         }
         let lsn = self.assigned.next();
+        self.sub_ends.clear();
         if self.tables.is_none() {
             let scoped = idem.map(|place| (place, self.cfg.idem_scope.then_some(&self.scope[..])));
             if let Some(breach) = self.core.commit(
@@ -4180,13 +4468,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 false,
                 None,
                 Some(timer_limits),
+                Some(&mut self.sub_ends),
             ) {
+                self.sub_ends.clear();
                 self.building.pop();
                 self.stats.timer_refusals += 1;
                 return Err((Cause::Limit, breach.refusal(self.cfg.retry_after_ms)));
             }
         } else if let Err(refused) = self.apply_tables(lsn, key, idem, timer, (from, to), tenant) {
             // Nothing of the record is kept.
+            self.sub_ends.clear();
             self.building.pop();
             return Err(refused);
         }
@@ -4238,6 +4529,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // misses, just before this.
         let named = named.borrow();
         let core = &mut self.core;
+        let sub_ends = &mut self.sub_ends;
         let (reply, facts_of) = (&self.reply, &self.facts);
         let timer_limits = TimerLimits {
             max_timers: self.cfg.max_timers,
@@ -4267,6 +4559,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     false,
                     Some(writing),
                     Some(timer_limits),
+                    Some(sub_ends),
                 )
             } else {
                 let mut writes = Writes {
@@ -4290,6 +4583,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     false,
                     Some(writing),
                     Some(timer_limits),
+                    Some(sub_ends),
                 );
                 count = writes.count;
                 breach
@@ -4303,7 +4597,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             // they expected missing (DX28219, step 2).
             Err(panic) => match self.core.tally.breach {
                 Some(breach) => Some(breach),
-                None => resume_unwind(panic),
+                None => {
+                    self.sub_ends.clear();
+                    resume_unwind(panic);
+                }
             },
         };
         let t = self.tables.as_deref_mut().expect(TABLES);
@@ -4661,7 +4958,108 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 },
             );
         }
-        self.subs_at(at).add(&job.key, job.token, job.gate);
+        self.subs_at(at)
+            .add_with_caller(&job.key, job.token, job.gate, job.caller);
+    }
+
+    /// Finishes a catch-up sealed by an application-requested end: drains every
+    /// parked item up to `EndAt::lsn` inline when small enough and push budget
+    /// allows, otherwise schedules one final `Part::Items` drain pass before
+    /// emitting `Outcome::Ended` (without ever joining live `Subs`).
+    fn finish_ended_catch_up(&mut self, id: u64) {
+        let Some(parked_len) = self.jobs.get_mut(id).map(|job| job.parked.len()) else {
+            return;
+        };
+        let can_inline = parked_len == 0
+            || (parked_len <= SPLICE_MAX && self.pushes + parked_len <= self.cfg.max_pushes);
+        if !can_inline {
+            // `job.is_ending()` prevents any new item from being parked, so one
+            // `Part::Items` pass empties `job.parked` completely.
+            self.starting.push_back(id);
+            return;
+        }
+        let at = self.point_of_job(id);
+        let Some(job) = self.remove_job(id) else {
+            return;
+        };
+        for parked in job.parked {
+            self.pushes += 1;
+            self.stats.pushes += 1;
+            self.push_held(
+                at,
+                parked.gate,
+                Class::Push,
+                job.token.clone(),
+                Outcome::Push {
+                    key: job.key.clone(),
+                    place: parked.place,
+                    body: parked.body,
+                },
+            );
+        }
+        if let Some(end) = job.end_refusal {
+            self.push_held(
+                at,
+                end.gate,
+                Class::EndNotice(job.gate),
+                job.token,
+                Outcome::Ended {
+                    key: job.key,
+                    refusal: Box::new(end.refusal),
+                },
+            );
+        }
+    }
+
+    /// Applies primary-only subscription end requests collected while applying
+    /// `lsn`, immediately after `publish` emits all items of record `lsn`.
+    fn apply_subscription_ends(&mut self, lsn: Lsn) {
+        if self.sub_ends.is_empty() {
+            return;
+        }
+        let mut ends = std::mem::take(&mut self.sub_ends);
+        let gate = self.gate();
+        let rule = self.cfg.partition_rule;
+        for end in ends.drain(..) {
+            let caller = end.caller.as_deref();
+            for at in [Point::Settled, Point::Durable] {
+                let removed = self.subs_at(at).remove_matching(&end.placement_key, caller);
+                for (key, token, sub_gate) in removed {
+                    self.push_held(
+                        at,
+                        gate,
+                        Class::EndNotice(sub_gate),
+                        token,
+                        Outcome::Ended {
+                            key,
+                            refusal: Box::new(end.refusal.clone()),
+                        },
+                    );
+                }
+            }
+            for id in self.jobs.matching_ids(rule, &end.placement_key) {
+                let Some(job) = self.jobs.get_mut(id) else {
+                    continue;
+                };
+                if job.is_aborting() || job.end_refusal.is_some() {
+                    continue;
+                }
+                if let Some(want) = caller
+                    && job.caller.as_deref() != Some(want)
+                {
+                    continue;
+                }
+                job.end_refusal = Some(EndAt {
+                    lsn,
+                    gate,
+                    refusal: end.refusal.clone(),
+                });
+            }
+        }
+        if ends.capacity() > 64 {
+            ends.shrink_to(64);
+        }
+        self.sub_ends = ends;
     }
 
     fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
@@ -4798,6 +5196,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             lsn,
         };
         self.publish(key, position);
+        self.apply_subscription_ends(lsn);
         self.keep_for_hooks(lsn, key);
         true
     }
@@ -4884,6 +5283,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         {
                             continue;
                         }
+                        // An application-requested end for a subscription whose
+                        // `Subscribed` was itself turned into a refusal above:
+                        // the subscription was never in place, so emit nothing.
+                        Outcome::Ended { .. } if matches!(h.class, Class::EndNotice(sub_gate) if sub_gate > point) =>
+                        {
+                            continue;
+                        }
                         // A notice stays a notice: its subscriber has no request
                         // waiting, and must not be sent an answer.
                         Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => {
@@ -4905,7 +5311,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 match h.class {
                     Class::Request | Class::CatchUp(_) => self.waiting += 1,
                     Class::Push => self.pushes += 1,
-                    Class::Notice => {}
+                    Class::Notice | Class::EndNotice(_) => {}
                 }
                 match at {
                     Point::Settled => self.at_settled.push_back(h),
@@ -4980,6 +5386,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             );
         }
         self.starting.clear();
+        self.sub_ends.clear();
         self.building.clear();
         self.buf_trim.reset_batch();
         self.buf_trim.reset_window();
@@ -6072,6 +6479,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             Some(Request::Query { query, .. }) => {
                 app.prefetch_query(query, caller.key, &mut t.hinted);
             }
+            Some(Request::Subscribe { .. }) => {
+                app.prefetch_admit(caller.key, caller.principal, &mut t.hinted);
+            }
             _ => {}
         }));
         if named.is_err() {
@@ -6133,6 +6543,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.pass_on(token, caller.key, payload);
                 None
             }
+            Request::Subscribe {
+                token,
+                after,
+                promise,
+                override_judgement,
+            } => self
+                .run_admit(token, caller, after, promise, override_judgement)
+                .map(|sub| (Aside::Missed, sub)),
             Request::Timer { id, stamp, command } => self.run_timer(caller.key, id, stamp, command),
         }
     }

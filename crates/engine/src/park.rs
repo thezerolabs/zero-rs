@@ -10,9 +10,9 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use zr_core::{App, IdemKey, Lsn, Promise, Timestamp, hash64};
+use zr_core::{App, IdemKey, Lsn, Mark, Promise, Timestamp, hash64};
 
-use crate::engine::Caller;
+use crate::engine::{Caller, Judgement};
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -39,6 +39,14 @@ pub(crate) enum Request<A: App, T> {
         token: T,
         payload: Bytes,
     },
+    /// An authenticated subscribe decided by `App::admit`, ordered behind any
+    /// parked requests for its key.
+    Subscribe {
+        token: T,
+        after: Option<Mark>,
+        promise: Promise,
+        override_judgement: Option<Judgement>,
+    },
     /// A timer's command: nobody waits for it, so it is never refused, but
     /// dropped with its timer left due.
     Timer {
@@ -54,7 +62,8 @@ impl<A: App, T> Request<A, T> {
         match self {
             Request::Command { token, .. }
             | Request::Query { token, .. }
-            | Request::Signal { token, .. } => Some(token),
+            | Request::Signal { token, .. }
+            | Request::Subscribe { token, .. } => Some(token),
             Request::Timer { .. } => None,
         }
     }
@@ -69,7 +78,8 @@ impl<A: App, T> Request<A, T> {
         match self {
             Request::Command { token, .. }
             | Request::Query { token, .. }
-            | Request::Signal { token, .. } => Some(token),
+            | Request::Signal { token, .. }
+            | Request::Subscribe { token, .. } => Some(token),
             Request::Timer { .. } => None,
         }
     }
