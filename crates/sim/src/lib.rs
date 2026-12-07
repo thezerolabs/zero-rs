@@ -104,6 +104,7 @@ use zr_core::{LogError, Nanos, StoreError};
 use zr_engine::{EngineConfig, EngineError};
 use zr_io::Faults;
 
+pub use cluster::fleet;
 pub use cluster::{
     BATCH_AT, BlobChunkDamage, BlobWorldConfig, BootStats, CLUSTER_BLOB_DIR, CLUSTER_LOG_DIR,
     CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport,

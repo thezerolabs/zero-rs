@@ -28,6 +28,7 @@
 //! its own starts (D374).
 
 mod blobs;
+pub mod fleet;
 mod history;
 mod keeper;
 mod operator;
