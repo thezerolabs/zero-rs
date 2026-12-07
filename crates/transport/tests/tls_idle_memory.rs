@@ -12,7 +12,7 @@
 use zero_rs_transport::pki_types::PrivateKeyDer;
 use zero_rs_transport::{ByteLink, TlsClientLink, TlsLink, insecure_client_config, server_config};
 use zr_base::alloc::Counting;
-use zr_gateway::{ConnInfo, Connection, Read, StreamId};
+use zr_gateway::{ConnInfo, Read, StreamId};
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting::keeping_bytes();
