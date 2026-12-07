@@ -274,7 +274,7 @@ fn startup_enforces_loopback_or_client_certificate_on_every_admin_listener() {
         match b.start() {
             Ok(server) => server.shutdown(),
             // Skip bind only on hosts without IPv6 loopback; never accept a config refusal.
-            Err(ServerError::Io(_)) => {}
+            Err(ServerError::Io { .. }) => {}
             Err(other) => panic!("unexpected IPv6 loopback error for {proto:?}: {other}"),
         }
     }
