@@ -380,8 +380,12 @@ pub(crate) struct Served {
     /// A standby saves a snapshot once it has applied this many records
     /// since its last one.
     every: u64,
-    /// f + 1.
-    quorum: usize,
+    /// Node number for each slot index in `hosts`.
+    node_ids: Vec<u16>,
+    /// Slot index for each node number.
+    slot_of: BTreeMap<u16, usize>,
+    /// Last known membership stint for each slot index.
+    stints: Vec<u64>,
     hosts: Vec<Option<Host>>,
     clients: Vec<Client>,
     asked: BTreeMap<u64, Asked>,
@@ -394,14 +398,19 @@ pub(crate) struct Served {
     got: Vec<Got>,
     resumes: Vec<ResumedCheck>,
     copies: Vec<Copy>,
-    /// For each replica, the batches its store has made durable and holds:
-    /// first position and chain hash.
-    held: Vec<BTreeMap<u64, u64>>,
-    /// For each replica, the batches it held when it lost its disk.
-    lost: Vec<BTreeSet<(u64, u64)>>,
-    /// The batches found durable on f + 1 replicas: first position and
-    /// chain hash.
-    durable: BTreeSet<(u64, u64)>,
+    /// For each `(node_id, stint)`, the batches its store has made durable and
+    /// holds: first position and chain hash.
+    held: BTreeMap<(u16, u64), BTreeMap<u64, u64>>,
+    /// For each `(node_id, stint)`, the batches it held when it lost its disk.
+    lost: BTreeMap<(u16, u64), BTreeSet<(u64, u64)>>,
+    /// For each `(node_id, stint)`, the highest durable snapshot/release base.
+    durable_base: BTreeMap<(u16, u64), u64>,
+    /// For each `(node_id, stint)`, the highest durable base when its disk was
+    /// lost whole.
+    lost_base: BTreeMap<(u16, u64), u64>,
+    /// The batches found durable on a quorum of `epoch`'s member list:
+    /// `(epoch, first, chain_hash)`.
+    durable: BTreeSet<(u32, u64, u64)>,
     /// The time, as the group's clock reads it.
     now: Nanos,
     counts: ServedCounts,
@@ -441,7 +450,8 @@ fn is_record_of(
     reply: &[u8],
 ) -> bool {
     RecordView::parse(record).is_ok_and(|view| {
-        view.key == key
+        view.body.is_none()
+            && view.key == key
             && view.idem == idem
             && (idem.is_none()
                 || (view.reply == reply && view.scope.is_none_or(|actual| actual == scope)))
@@ -449,11 +459,18 @@ fn is_record_of(
 }
 
 impl Served {
-    /// The engine side of a group on `disks`, one per replica, with choices
-    /// drawn from `seed`, whose standbys save a snapshot every `every`
-    /// records.
-    pub(crate) fn new(seed: u64, disks: Vec<SimDisk>, every: u64) -> Served {
+    /// The engine side of a group on `disks`, one per slot in `node_ids`
+    /// (`initial_active` leading slots are the formation members), with choices
+    /// drawn from `seed`, whose standbys save a snapshot every `every` records.
+    pub(crate) fn new(
+        seed: u64,
+        disks: Vec<SimDisk>,
+        node_ids: Vec<u16>,
+        initial_active: usize,
+        every: u64,
+    ) -> Served {
         let n = disks.len();
+        let active = initial_active.max(1).min(n);
         let mut rng = Rng::new(seed);
         let roles = (0..WRITERS)
             .map(|_| Does::Writes)
@@ -462,7 +479,7 @@ impl Served {
         let clients = roles
             .map(|does| Client {
                 does,
-                target: rng.below(n as u64) as usize,
+                target: rng.below(active as u64) as usize,
                 open: None,
                 wait: 0,
                 again: None,
@@ -480,11 +497,18 @@ impl Served {
             .iter()
             .map(|d| SnapshotFiles::new(d.clone(), CLUSTER_SNAP_DIR.to_string()))
             .collect();
+        let slot_of: BTreeMap<u16, usize> = node_ids
+            .iter()
+            .enumerate()
+            .map(|(slot, &id)| (id, slot))
+            .collect();
         Served {
             app: Arc::new(ServedLedger(Ledger)),
             cfg: EngineConfig::default(),
             rng,
-            quorum: zr_cluster::quorum(n),
+            node_ids,
+            slot_of,
+            stints: vec![0; n],
             hosts: (0..n).map(|_| None).collect(),
             files,
             every,
@@ -498,14 +522,33 @@ impl Served {
             got: Vec::new(),
             resumes: Vec::new(),
             copies: Vec::new(),
-            held: vec![BTreeMap::new(); n],
-            lost: vec![BTreeSet::new(); n],
+            held: BTreeMap::new(),
+            lost: BTreeMap::new(),
+            durable_base: BTreeMap::new(),
+            lost_base: BTreeMap::new(),
             durable: BTreeSet::new(),
             now: 0,
             counts: ServedCounts::default(),
             notes: Vec::new(),
             digest: 0,
         }
+    }
+
+    /// Updates the membership stint tracked for slot `i`.
+    pub(crate) fn set_stint(&mut self, i: usize, stint: u64) {
+        if let Some(slot) = self.stints.get_mut(i) {
+            *slot = stint;
+        }
+    }
+
+    /// Records a durable snapshot/release `base` for slot `i`'s current stint.
+    pub(crate) fn note_base(&mut self, i: usize, base: u64) {
+        if base == 0 {
+            return;
+        }
+        let key = (self.node_ids[i], self.stints[i]);
+        let slot = self.durable_base.entry(key).or_insert(0);
+        *slot = (*slot).max(base);
     }
 
     fn mix(&mut self, x: u64) {
@@ -626,8 +669,14 @@ impl Served {
     /// losing a disk is one of the f failures the group bears, and the
     /// replica comes back only through its peers (D311, D375).
     pub(crate) fn lost_disk(&mut self, i: usize) {
-        let held = std::mem::take(&mut self.held[i]);
-        self.lost[i].extend(held);
+        let key = (self.node_ids[i], self.stints[i]);
+        if let Some(held) = self.held.remove(&key) {
+            self.lost.entry(key).or_default().extend(held);
+        }
+        if let Some(base) = self.durable_base.remove(&key) {
+            let slot = self.lost_base.entry(key).or_insert(0);
+            *slot = (*slot).max(base);
+        }
     }
 
     /// Has replica `i`'s log released behind its standby's snapshots, at
@@ -953,7 +1002,8 @@ impl Served {
 
     /// Replica `i`'s store made a batch durable, or stopped holding some.
     pub(crate) fn held(&mut self, i: usize, h: Held) {
-        let held = &mut self.held[i];
+        let key = (self.node_ids[i], self.stints[i]);
+        let held = self.held.entry(key).or_default();
         match h {
             Held::Durable { first, hash } => {
                 held.insert(first, hash);
@@ -976,11 +1026,12 @@ impl Served {
     }
 
     /// Why position `p`, which an outcome of `replica` rests on, is not in
-    /// a batch durable on f + 1 replicas, if it is not. The stores are the
-    /// ground truth: a batch is durable on a replica once its store has
-    /// synced it, its persist record and its name, until the store writes
-    /// another over it or removes it. Damage done since does not undo that
-    /// it was made durable (D345), nor does losing the disk (D375).
+    /// a batch durable on `n / 2 + 1` members of the active epoch's list (by
+    /// exact `(node, stint)`), if it is not. The stores are the ground truth:
+    /// a batch is durable on a replica once its store has synced it, its
+    /// persist record and its name, until the store writes another over it or
+    /// removes it. Damage done since does not undo that it was made durable
+    /// (D345), nor does losing the disk (D375).
     fn early(&mut self, replica: &Replica, p: Lsn) -> Option<String> {
         let base = replica.base();
         if p <= base || (p == base.next() && p > replica.head()) {
@@ -993,18 +1044,33 @@ impl Served {
         let Some(b) = replica.batch_holding(p) else {
             return Some(format!("its replica holds no batch at {p}"));
         };
+        let epoch = replica.epoch();
+        let members = replica.member_list();
+        let need = zr_cluster::quorum(members.len());
         if let Some(hash) = b.hash
-            && self.durable.contains(&(b.first.0, hash))
+            && self.durable.contains(&(epoch, b.first.0, hash))
         {
             return None;
         }
-        // The chain hashes held at its first position, with how many
-        // replicas hold each, or held it when they lost their disks.
+        // The chain hashes held at its first position across members of the
+        // list in force, counted strictly by `(node, stint)`, plus members
+        // whose durable snapshot base already covers `p`.
         let mut holders: BTreeMap<u64, usize> = BTreeMap::new();
-        for (held, lost) in self.held.iter().zip(&self.lost) {
-            let now = held.get(&b.first.0).copied();
-            let before = lost
-                .range((b.first.0, 0)..=(b.first.0, u64::MAX))
+        let mut base_holders: usize = 0;
+        for m in members.iter() {
+            let key = (m.node, m.stint);
+            let covered_by_base = self.durable_base.get(&key).is_some_and(|&at| at >= p.0)
+                || self.lost_base.get(&key).is_some_and(|&at| at >= p.0);
+            if covered_by_base {
+                base_holders += 1;
+                continue;
+            }
+            let now = self.held.get(&key).and_then(|h| h.get(&b.first.0).copied());
+            let before = self
+                .lost
+                .get(&key)
+                .into_iter()
+                .flat_map(|l| l.range((b.first.0, 0)..=(b.first.0, u64::MAX)))
                 .map(|&(_, hash)| hash);
             let hashes: BTreeSet<u64> = now.into_iter().chain(before).collect();
             for hash in hashes {
@@ -1013,21 +1079,28 @@ impl Served {
         }
         // A replica that does not know the chain hash of its batch, as after
         // a start that did not trust its superblock, is held to the batch
-        // most replicas hold.
+        // most members hold.
         let (hash, count) = match b.hash {
-            Some(hash) => (hash, holders.get(&hash).copied().unwrap_or(0)),
+            Some(hash) => (
+                hash,
+                holders.get(&hash).copied().unwrap_or(0) + base_holders,
+            ),
             None => holders
                 .iter()
                 .max_by_key(|(_, count)| **count)
-                .map_or((0, 0), |(&hash, &count)| (hash, count)),
+                .map_or((0, base_holders), |(&hash, &count)| {
+                    (hash, count + base_holders)
+                }),
         };
-        if count >= self.quorum {
-            self.durable.insert((b.first.0, hash));
+        if count >= need {
+            if b.hash.is_some() || hash != 0 {
+                self.durable.insert((epoch, b.first.0, hash));
+            }
             return None;
         }
         Some(format!(
-            "the batch at {} is durable on {count} replica(s), of the {} it must be",
-            b.first, self.quorum
+            "the batch at {} is durable on {count} member(s) of epoch {epoch}, of the {need} it must be",
+            b.first
         ))
     }
 
@@ -1121,7 +1194,7 @@ impl Served {
             RefusalCode::NotLeader => {
                 client.target = r
                     .leader
-                    .map(usize::from)
+                    .and_then(|id| self.slot_of.get(&id).copied())
                     .filter(|&j| j < n)
                     .unwrap_or(random);
             }
@@ -1684,27 +1757,48 @@ impl Served {
         };
 
         // Every record is an engine's, and each idempotency key is decided
-        // once per routing key and caller scope.
+        // once per routing key and caller scope. A group record carries a body,
+        // must stand alone in a marked batch, and is matched to no command.
         type DecidedKey<'a> = (u128, &'a [u8], Option<&'a [u8]>);
         let mut decided: BTreeMap<DecidedKey<'_>, Lsn> = BTreeMap::new();
-        for (k, record) in records.iter().enumerate() {
-            let p = Lsn(k as u64 + 1);
-            match RecordView::parse(record) {
-                Err(e) => protocol.broke(
-                    ClusterRule::Engine(Rule::Invented),
-                    format!("the record at {p} is not one an engine writes: {e}"),
-                ),
-                Ok(view) => {
-                    if let Some(idem) = view.idem
-                        && let Some(q) = decided.insert((idem.0, view.key, view.scope), p)
-                    {
-                        protocol.broke(
-                            ClusterRule::Engine(Rule::Duplicate),
-                            format!(
-                                "idempotency key {} was decided at {q} and again at {p}",
-                                idem.0
-                            ),
-                        );
+        let mut lsn_cursor = 0u64;
+        for b in log {
+            for record in batch_records(&b.bytes) {
+                lsn_cursor += 1;
+                let p = Lsn(lsn_cursor);
+                match RecordView::parse(record) {
+                    Err(e) => protocol.broke(
+                        ClusterRule::Engine(Rule::Invented),
+                        format!("the record at {p} is not one an engine writes: {e}"),
+                    ),
+                    Ok(view) if view.body.is_some() => {
+                        if !b.marked || b.header.count != 1 {
+                            protocol.broke(
+                                ClusterRule::Engine(Rule::Invented),
+                                format!("the group record at {p} is not alone in a marked batch"),
+                            );
+                        }
+                    }
+                    Ok(view) => {
+                        if b.marked {
+                            protocol.broke(
+                                ClusterRule::Engine(Rule::Invented),
+                                format!(
+                                    "the marked batch at {p} holds a record with no group body"
+                                ),
+                            );
+                        }
+                        if let Some(idem) = view.idem
+                            && let Some(q) = decided.insert((idem.0, view.key, view.scope), p)
+                        {
+                            protocol.broke(
+                                ClusterRule::Engine(Rule::Duplicate),
+                                format!(
+                                    "idempotency key {} was decided at {q} and again at {p}",
+                                    idem.0
+                                ),
+                            );
+                        }
                     }
                 }
             }

@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use zr_base::crc::crc32c_append;
-use zr_wal::batch::{BatchHeader, batch_records};
+use zr_cluster::{ChangeKind, EntryBody, GroupRecord, MemberChange, MemberRole, Members, Role};
+use zr_core::record::RecordView;
+use zr_wal::batch::{BatchHeader, batch_header_hash, batch_records};
 
+use super::store::Held;
 use crate::history::Rule;
 use crate::linear::{Op, OpKind, check_linearizable};
 
@@ -89,6 +92,27 @@ pub enum ClusterRule {
     /// acknowledged upload named by a committed fact before expiry reads back
     /// intact from every whole replica.
     Blobs,
+    /// Every replica's record of an epoch is the same record, every epoch
+    /// entry in the settled log is a standalone marked batch whose body matches
+    /// that record, no superblock commits at or past an entry its record does
+    /// not cover, and no anchored superblock has a base at or past such an
+    /// entry.
+    Members,
+    /// Whenever a commit is reported, every committed position is held durably
+    /// by a quorum (`n / 2 + 1`) of the list in force (the highest epoch any
+    /// replica has durably adopted), counted by node number and stint.
+    QuorumHeld,
+    /// Every primary reported for an epoch and view matches the member that the
+    /// epoch's list maps that view to with the listed stint, learners and
+    /// retired replicas never report primary or view-change roles, and
+    /// same-epoch messages carrying a wrong stint are never acted on.
+    Counted,
+    /// In the settled log, no batch that follows a group-entry batch carries a
+    /// view below the first view that entry names.
+    Stretch,
+    /// A node enters each epoch above 0 by R4 adoption at most once across its
+    /// lifetime, restarts and lost disks included.
+    OneEntry,
 }
 
 /// One broken rule, and what broke it.
@@ -152,7 +176,62 @@ pub(crate) struct Read {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Batch {
     pub header: BatchHeader,
+    pub marked: bool,
     pub bytes: Vec<u8>,
+}
+
+impl Batch {
+    /// The batch's chain hash, setting bit 31 of `count` when marked.
+    pub(crate) fn hash(&self) -> u64 {
+        batch_header_hash(&self.header, self.marked)
+    }
+}
+
+/// Computes the expected `(ChangeKind, Members)` resulting from applying
+/// `change` to `current`, for checking settled entries against operator
+/// requests ([`ClusterRule::Invented`]).
+pub(crate) fn expected_change_result(
+    current: &Members,
+    change: &MemberChange,
+) -> Option<(ChangeKind, Members)> {
+    let mut list = current.as_slice().to_vec();
+    let kind = match change {
+        MemberChange::Add(member) => {
+            if current.contains_node(member.node) {
+                return None;
+            }
+            list.push(member.clone());
+            ChangeKind::Add
+        }
+        MemberChange::Remove { node, stint } => {
+            let pos = current.position_of(*node, *stint)?;
+            list.remove(pos);
+            ChangeKind::Remove
+        }
+        MemberChange::Replace {
+            old_node,
+            old_stint,
+            new,
+        } => {
+            let pos = current.position_of(*old_node, *old_stint)?;
+            if current.contains_node(new.node) {
+                return None;
+            }
+            list[pos] = new.clone();
+            ChangeKind::Replace
+        }
+        MemberChange::NewAddress {
+            node,
+            stint,
+            addresses,
+        } => {
+            let pos = current.position_of(*node, *stint)?;
+            list[pos].addresses = addresses.clone();
+            ChangeKind::NewAddress
+        }
+    };
+    let next = Members::from_vec(list).ok()?;
+    Some((kind, next))
 }
 
 /// Everything the clients saw, in the order it happened.
@@ -163,21 +242,21 @@ pub(crate) struct History {
     pub seq: u64,
     pub writes: Vec<Write>,
     pub refused: BTreeSet<u64>,
-    /// Writes not yet acknowledged, by replica: indexes into `writes`.
+    /// Writes not yet acknowledged, by replica slot: indexes into `writes`.
     pub pending: Vec<Vec<usize>>,
     pub reads: BTreeMap<u64, Read>,
     /// Every commit point seen, at any replica: the chain hash there.
     pub committed: BTreeMap<u64, u64>,
-    /// The primary of each view, as replicas reported it.
-    pub primaries: BTreeMap<u64, usize>,
-    /// The writes an engine made, by their first position and their chain
-    /// hash: an engine's records are its own, not the payloads of
+    /// The primary of each `(epoch, view)`, as replicas reported it (node id).
+    pub primaries: BTreeMap<(u32, u64), u16>,
+    /// The writes an engine (or raw hand-out) made, by their first position and
+    /// their chain hash: an engine's records are its own, not the payloads of
     /// [`payload`]. Two engines can write the same records at the same
     /// position, as when both decide a command sent to one and then, with
     /// its idempotency key, to the other; their batches differ in their
     /// view, and so in their chain hash (D349).
     pub engine: BTreeMap<(u64, u64), u64>,
-    /// What each replica's store was given and has not answered, oldest
+    /// What each replica slot's store was given and has not answered, oldest
     /// first: the first position of a batch to append or to write again,
     /// and nothing for any other operation. A store answers in the order
     /// it was given.
@@ -185,6 +264,33 @@ pub(crate) struct History {
     /// How many acknowledgements of batches the replicas sent their
     /// primaries, each held to [`ClusterRule::OwnWrite`].
     pub acks: u64,
+    /// Canonical [`GroupRecord`] observed per epoch across all nodes.
+    pub epoch_records: BTreeMap<u32, GroupRecord>,
+    /// Operator-requested membership changes `(kind, resulting_members)` that
+    /// may legally appear as marked entries in the settled log.
+    pub allowed_changes: Vec<(ChangeKind, Members)>,
+    /// Maximum `(commit_lsn, base_lsn)` ever durably stored by
+    /// `(node_id, epoch, recovering)` on a trusted boot or answered superblock.
+    pub observed_superblocks: BTreeMap<(u16, u32, bool), (u64, u64)>,
+    /// `(node_id, epoch)` pairs entered by R4 adoption over the run's lifetime
+    /// (never cleared on crash, kill, or lost disk).
+    pub r4_entered: BTreeSet<(u16, u32)>,
+    /// Ground-truth durable batches currently held by `(node_id, stint)`:
+    /// `first -> chain_hash`.
+    pub durable_held: BTreeMap<(u16, u64), BTreeMap<u64, u64>>,
+    /// Ground-truth durable batches held by `(node_id, stint)` when its disk
+    /// was lost whole.
+    pub durable_lost: BTreeMap<(u16, u64), BTreeSet<(u64, u64)>>,
+    /// Highest durable snapshot/release base held by `(node_id, stint)`.
+    pub durable_base: BTreeMap<(u16, u64), u64>,
+    /// Highest durable snapshot/release base held by `(node_id, stint)` when
+    /// its disk was lost whole.
+    pub durable_lost_base: BTreeMap<(u16, u64), u64>,
+    /// Committed batches checked by [`ClusterRule::QuorumHeld`]:
+    /// `last -> (first, chain_hash)`.
+    pub committed_batches: BTreeMap<u64, (u64, u64)>,
+    /// Deduplication set for `(epoch, last)` quorum-held violations.
+    quorum_violated: BTreeSet<(u32, u64)>,
     pub violations: Vec<ClusterViolation>,
 }
 
@@ -320,28 +426,252 @@ impl History {
         self.pending[node].clear();
     }
 
-    /// A replica reported that it is the primary of `view`.
-    pub fn primary(&mut self, node: usize, view: u64) {
-        let seen = self.primaries.get(&view).copied();
+    /// A replica reported that it is the primary of `(epoch, view)`. Each
+    /// `(epoch, view)` may have at most one primary, reported at most once
+    /// across restarts (L5).
+    pub fn primary(&mut self, epoch: u32, node_id: u16, view: u64) {
+        let seen = self.primaries.get(&(epoch, view)).copied();
         match seen {
-            Some(other) if other != node => self.broke(
+            Some(other) if other != node_id => self.broke(
                 ClusterRule::OnePrimary,
-                format!("replicas {other} and {node} were both primary of view {view}"),
+                format!(
+                    "nodes {other} and {node_id} were both primary of epoch {epoch} view {view}"
+                ),
             ),
-            Some(_) => {}
+            Some(_) => self.broke(
+                ClusterRule::OnePrimary,
+                format!(
+                    "node {node_id} reported primary more than once for epoch {epoch} view {view}"
+                ),
+            ),
             None => {
-                self.primaries.insert(view, node);
+                self.primaries.insert((epoch, view), node_id);
             }
         }
     }
 
-    /// Checks the history against the log the group settled on.
-    pub fn check(&mut self, log: &[Batch]) {
-        // Where each position ends a batch, and the chain hash there.
-        let ends: BTreeMap<u64, u64> = log
+    /// Checks a role transition against the node's membership role and the
+    /// epoch's record ([`ClusterRule::Counted`]).
+    pub fn check_role(
+        &mut self,
+        epoch: u32,
+        view: u64,
+        node_id: u16,
+        stint: u64,
+        member_role: MemberRole,
+        role: Role,
+        record: &GroupRecord,
+    ) {
+        if matches!(member_role, MemberRole::Learner | MemberRole::Retired)
+            && matches!(role, Role::Primary | Role::ViewChange)
+        {
+            self.broke(
+                ClusterRule::Counted,
+                format!(
+                    "node {node_id} ({member_role:?}, stint {stint}) reported {role:?} in epoch {epoch} view {view}"
+                ),
+            );
+        }
+        if role == Role::Primary {
+            let expected = record.members.primary_of(view);
+            if expected != node_id {
+                self.broke(
+                    ClusterRule::Counted,
+                    format!(
+                        "node {node_id} reported primary of epoch {epoch} view {view}, where the list maps to node {expected}"
+                    ),
+                );
+            }
+            if record.members.position_of(node_id, stint).is_none() {
+                self.broke(
+                    ClusterRule::Counted,
+                    format!(
+                        "node {node_id} (stint {stint}) reported primary of epoch {epoch} view {view} without matching the epoch list"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Records a durable [`GroupRecord`] observed for an epoch and enforces
+    /// agreement across all replicas ([`ClusterRule::Members`]).
+    pub fn observe_record(&mut self, node_id: u16, record: &GroupRecord) {
+        match self.epoch_records.get(&record.epoch) {
+            Some(existing) if existing != record => self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {node_id} holds a different record for epoch {} (q={}, hash={:#x}) than previously seen (q={}, hash={:#x})",
+                    record.epoch, record.q, record.hash, existing.q, existing.hash
+                ),
+            ),
+            Some(_) => {}
+            None => {
+                self.epoch_records.insert(record.epoch, record.clone());
+            }
+        }
+    }
+
+    /// Authorizes an operator-requested membership change result for
+    /// [`ClusterRule::Invented`].
+    pub fn allow_change(&mut self, kind: ChangeKind, members: Members) {
+        let entry = (kind, members);
+        if !self.allowed_changes.contains(&entry) {
+            self.allowed_changes.push(entry);
+        }
+    }
+
+    /// Records a durable superblock's `(commit_lsn, base_lsn)` under
+    /// `(node_id, epoch, recovering)` for R9 checking ([`ClusterRule::Members`]).
+    pub fn observe_superblock(
+        &mut self,
+        node_id: u16,
+        epoch: u32,
+        recovering: bool,
+        commit_lsn: u64,
+        base_lsn: u64,
+    ) {
+        let slot = self
+            .observed_superblocks
+            .entry((node_id, epoch, recovering))
+            .or_insert((0, 0));
+        slot.0 = slot.0.max(commit_lsn);
+        slot.1 = slot.1.max(base_lsn);
+    }
+
+    /// Records that `node_id` completed an R4 adoption into `epoch` (`> 0`),
+    /// enforcing [`ClusterRule::OneEntry`] across restarts and lost disks.
+    pub fn note_r4_entry(&mut self, node_id: u16, epoch: u32) {
+        if epoch == 0 {
+            return;
+        }
+        if !self.r4_entered.insert((node_id, epoch)) {
+            self.broke(
+                ClusterRule::OneEntry,
+                format!("node {node_id} entered epoch {epoch} by R4 adoption more than once"),
+            );
+        }
+    }
+
+    /// Applies one ground-truth store durability change for `(node_id, stint)`.
+    pub fn note_held(&mut self, node_id: u16, stint: u64, h: Held) {
+        let held = self.durable_held.entry((node_id, stint)).or_default();
+        match h {
+            Held::Durable { first, hash } => {
+                held.insert(first, hash);
+            }
+            Held::Writing { first, hash } => {
+                if held.get(&first) != Some(&hash) {
+                    held.remove(&first);
+                }
+            }
+            Held::Above { after } => {
+                let _ = held.split_off(&(after + 1));
+            }
+            Held::Between { first, last } => {
+                held.retain(|at, _| !(first..=last).contains(at));
+            }
+            Held::Below { .. } => {}
+        }
+    }
+
+    /// Records a durable snapshot/release `base` for `(node_id, stint)`.
+    pub fn note_base(&mut self, node_id: u16, stint: u64, base: u64) {
+        if base == 0 {
+            return;
+        }
+        let slot = self.durable_base.entry((node_id, stint)).or_insert(0);
+        *slot = (*slot).max(base);
+    }
+
+    /// Moves durable batches/base for `(node_id, stint)` to the lost-disk set
+    /// when its disk is wiped whole.
+    pub fn note_lost_disk(&mut self, node_id: u16, stint: u64) {
+        if let Some(held) = self.durable_held.remove(&(node_id, stint)) {
+            self.durable_lost
+                .entry((node_id, stint))
+                .or_default()
+                .extend(held);
+        }
+        if let Some(base) = self.durable_base.remove(&(node_id, stint)) {
+            let slot = self.durable_lost_base.entry((node_id, stint)).or_insert(0);
+            *slot = (*slot).max(base);
+        }
+    }
+
+    /// Counts how many members of `members` (by exact `(node, stint)`) durably
+    /// hold `(first..=last, hash)` directly, via snapshot base `>= last`, or
+    /// held it prior to losing their disk.
+    pub fn count_holders(&self, members: &Members, first: u64, last: u64, hash: u64) -> usize {
+        members
             .iter()
-            .map(|b| (b.header.last().0, b.header.hash()))
+            .filter(|m| {
+                let key = (m.node, m.stint);
+                self.durable_held
+                    .get(&key)
+                    .is_some_and(|h| h.get(&first) == Some(&hash))
+                    || self
+                        .durable_lost
+                        .get(&key)
+                        .is_some_and(|l| l.contains(&(first, hash)))
+                    || self.durable_base.get(&key).is_some_and(|&b| b >= last)
+                    || self.durable_lost_base.get(&key).is_some_and(|&b| b >= last)
+            })
+            .count()
+    }
+
+    /// Records committed batch `(first..=last, hash)` and verifies it is held
+    /// by `quorum(active.members)` counted by `(node, stint)`
+    /// ([`ClusterRule::QuorumHeld`]).
+    pub fn note_committed_batch(
+        &mut self,
+        active: &GroupRecord,
+        first: u64,
+        last: u64,
+        hash: u64,
+        reporter: u16,
+    ) {
+        self.committed_batches.entry(last).or_insert((first, hash));
+        let need = zr_cluster::quorum(active.members.len());
+        let have = self.count_holders(&active.members, first, last, hash);
+        if have < need && self.quorum_violated.insert((active.epoch, last)) {
+            self.broke(
+                ClusterRule::QuorumHeld,
+                format!(
+                    "node {reporter} reported commit covering batch {first}..={last} ({hash:#x}) held by {have} of {} required members in epoch {}",
+                    need, active.epoch
+                ),
+            );
+        }
+    }
+
+    /// Re-verifies every previously committed batch against a newly adopted
+    /// `active` record ([`ClusterRule::QuorumHeld`]).
+    pub fn check_all_committed_quorum(&mut self, active: &GroupRecord) {
+        let need = zr_cluster::quorum(active.members.len());
+        let batches: Vec<(u64, u64, u64)> = self
+            .committed_batches
+            .iter()
+            .map(|(&last, &(first, hash))| (first, last, hash))
             .collect();
+        for (first, last, hash) in batches {
+            let have = self.count_holders(&active.members, first, last, hash);
+            if have < need && self.quorum_violated.insert((active.epoch, last)) {
+                self.broke(
+                    ClusterRule::QuorumHeld,
+                    format!(
+                        "on adoption of epoch {}, committed batch {first}..={last} ({hash:#x}) is held by {have} of {need} required members",
+                        active.epoch
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Checks the history against the log the group settled on and the final
+    /// active group record, if available.
+    pub fn check(&mut self, log: &[Batch], active_record: Option<&GroupRecord>) {
+        // Where each position ends a batch, and the chain hash there.
+        let ends: BTreeMap<u64, u64> = log.iter().map(|b| (b.header.last().0, b.hash())).collect();
         let committed: Vec<(u64, u64)> = self.committed.iter().map(|(&l, &h)| (l, h)).collect();
         for (lsn, hash) in committed {
             if ends.get(&lsn) != Some(&hash) {
@@ -349,6 +679,181 @@ impl History {
                     ClusterRule::Agreement,
                     format!("chain hash {hash:#x} was committed at position {lsn}, and the settled log does not have it there"),
                 );
+            }
+        }
+
+        // Check `Stretch` and `Members` across every batch in the settled log.
+        let mut min_view = 0u64;
+        let mut expected_epoch = 1u32;
+        let mut settled_entries: Vec<(u32, u64)> = Vec::new();
+        for b in log {
+            let first = b.header.first.0;
+            if b.header.view < min_view {
+                self.broke(
+                    ClusterRule::Stretch,
+                    format!(
+                        "settled batch at position {first} has view {} below preceding entry first_view {min_view}",
+                        b.header.view
+                    ),
+                );
+            }
+            if !b.marked {
+                continue;
+            }
+            let records: Vec<&[u8]> = batch_records(&b.bytes).collect();
+            if b.header.count != 1 || records.len() != 1 {
+                self.broke(
+                    ClusterRule::Members,
+                    format!(
+                        "marked batch at position {first} holds {} record(s), expected 1",
+                        records.len()
+                    ),
+                );
+                continue;
+            }
+            let body_bytes = match RecordView::parse(records[0]) {
+                Ok(view) => match view.body {
+                    Some(body) => body,
+                    None => {
+                        self.broke(
+                            ClusterRule::Members,
+                            format!("marked batch at position {first} holds no group record body"),
+                        );
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    self.broke(
+                        ClusterRule::Members,
+                        format!("marked batch at position {first} failed record parse: {e}"),
+                    );
+                    continue;
+                }
+            };
+            let entry = match EntryBody::decode(body_bytes) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    self.broke(
+                        ClusterRule::Members,
+                        format!("marked batch at position {first} failed entry decode: {e}"),
+                    );
+                    continue;
+                }
+            };
+            if entry.first_view <= b.header.view {
+                self.broke(
+                    ClusterRule::Stretch,
+                    format!(
+                        "marked entry at position {first} names first_view {} not above batch view {}",
+                        entry.first_view, b.header.view
+                    ),
+                );
+            }
+            min_view = entry.first_view;
+            if entry.epoch != expected_epoch {
+                self.broke(
+                    ClusterRule::Members,
+                    format!(
+                        "marked entry at position {first} has epoch {}, expected {expected_epoch}",
+                        entry.epoch
+                    ),
+                );
+            }
+            expected_epoch = entry.epoch.saturating_add(1);
+            if !self
+                .allowed_changes
+                .iter()
+                .any(|(k, m)| *k == entry.kind && *m == entry.members)
+            {
+                self.broke(
+                    ClusterRule::Invented,
+                    format!(
+                        "marked entry for epoch {} at position {first} ({:?}) was not requested by the operator",
+                        entry.epoch, entry.kind
+                    ),
+                );
+            }
+            settled_entries.push((entry.epoch, first));
+            let rec = entry.into_record(first, b.hash());
+            match self.epoch_records.get(&rec.epoch) {
+                Some(seen) if seen != &rec => self.broke(
+                    ClusterRule::Members,
+                    format!(
+                        "settled entry for epoch {} at position {first} differs from observed replica record",
+                        rec.epoch
+                    ),
+                ),
+                Some(_) => {}
+                None => {
+                    self.epoch_records.insert(rec.epoch, rec);
+                }
+            }
+        }
+        if let Some(active) = active_record {
+            if active.epoch != expected_epoch.saturating_sub(1) {
+                self.broke(
+                    ClusterRule::Members,
+                    format!(
+                        "active epoch is {}, but settled log contains entries through epoch {}",
+                        active.epoch,
+                        expected_epoch.saturating_sub(1)
+                    ),
+                );
+            }
+            if let Some(seen) = self.epoch_records.get(&active.epoch)
+                && seen != active
+            {
+                self.broke(
+                    ClusterRule::Members,
+                    format!(
+                        "active record for epoch {} differs from settled epoch record",
+                        active.epoch
+                    ),
+                );
+            }
+            let need = zr_cluster::quorum(active.members.len());
+            for b in log {
+                let first = b.header.first.0;
+                let last = b.header.last().0;
+                let hash = b.hash();
+                let have = self.count_holders(&active.members, first, last, hash);
+                if have < need && self.quorum_violated.insert((active.epoch, last)) {
+                    self.broke(
+                        ClusterRule::QuorumHeld,
+                        format!(
+                            "settled batch {first}..={last} ({hash:#x}) is held by {have} of {need} required members in final epoch {}",
+                            active.epoch
+                        ),
+                    );
+                }
+            }
+        }
+        // R9 (and B1): no durable superblock may commit at or past an entry its
+        // record does not cover, and no anchored superblock may hold a base at
+        // or past such an entry.
+        let sbs: Vec<((u16, u32, bool), (u64, u64))> = self
+            .observed_superblocks
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        for ((node_id, sb_epoch, recovering), (max_commit, max_base)) in sbs {
+            for &(entry_epoch, entry_q) in &settled_entries {
+                if sb_epoch < entry_epoch && max_commit >= entry_q {
+                    self.broke(
+                        ClusterRule::Members,
+                        format!(
+                            "node {node_id} persisted commit {max_commit} at or past epoch {entry_epoch} entry {entry_q} while still in epoch {sb_epoch}"
+                        ),
+                    );
+                }
+                if !recovering && sb_epoch < entry_epoch && max_base >= entry_q {
+                    self.broke(
+                        ClusterRule::Members,
+                        format!(
+                            "node {node_id} persisted anchored base {max_base} at or past epoch {entry_epoch} entry {entry_q} while still in epoch {sb_epoch}"
+                        ),
+                    );
+                }
             }
         }
 
@@ -366,24 +871,33 @@ impl History {
             let mut op = None;
             let mut digest = 0u32;
             let mut whole = records.len() == b.header.count as usize;
-            for (j, record) in records.iter().enumerate() {
-                match parse(record) {
-                    Some((o, k)) if usize::from(k) == j && op.is_none_or(|x| x == o) => {
-                        op = Some(o);
-                        digest = crc32c_append(digest, record);
+            if !b.marked {
+                for (j, record) in records.iter().enumerate() {
+                    match parse(record) {
+                        Some((o, k)) if usize::from(k) == j && op.is_none_or(|x| x == o) => {
+                            op = Some(o);
+                            digest = crc32c_append(digest, record);
+                        }
+                        _ => whole = false,
                     }
-                    _ => whole = false,
                 }
+            } else {
+                whole = false;
             }
-            // A batch an engine wrote holds records of its own, known by
-            // where it starts and its chain hash.
+            // A batch an engine (or raw hand-out) wrote holds records of its
+            // own, known by where it starts and its chain hash.
             if (!whole || op.is_none()) && records.len() == b.header.count as usize {
                 let all = records.iter().fold(0, |d, r| crc32c_append(d, r));
-                if let Some(&o) = self.engine.get(&(first, b.header.hash())) {
+                if let Some(&o) = self.engine.get(&(first, b.hash())) {
                     op = Some(o);
                     digest = all;
                     whole = true;
                 }
+            }
+            if b.marked && op.is_none() {
+                // Already validated against `allowed_changes` above (e.g. a
+                // pre-populated marked entry in a directed scenario).
+                continue;
             }
             let Some(op) = op.filter(|_| whole) else {
                 self.broke(
@@ -551,5 +1065,136 @@ mod tests {
         );
         assert!(h.violations[1].detail.contains("its own copy"));
         assert!(h.violations[1].detail.contains("the batch at 6"));
+    }
+
+    #[test]
+    fn membership_rules_catch_violations() {
+        use zr_cluster::{AddressUse, Member, MemberAddress, encode_group_entry_batch};
+        use zr_core::{Lsn, Records, Timestamp};
+        use zr_wal::batch::{decode_replica_batch_header, encode_batch};
+
+        let mk = |n: u16, s: u64| Member {
+            node: n,
+            stint: s,
+            addresses: vec![
+                MemberAddress::new(AddressUse::Peer, format!("127.0.0.1:{}", 7000 + n)).unwrap(),
+            ],
+        };
+        let m3 = Members::from_vec(vec![mk(0, 0), mk(1, 0), mk(2, 0)]).unwrap();
+        let m4 = Members::from_vec(vec![mk(0, 0), mk(1, 0), mk(2, 0), mk(3, 11)]).unwrap();
+        let rec0 = GroupRecord::formation(m3.clone());
+
+        // OnePrimary: same view in different epochs is allowed (R8); same (epoch, view) twice fails (L5).
+        let mut h = History::new(4);
+        h.primary(0, 1, 4);
+        h.primary(1, 2, 4);
+        assert!(h.violations.is_empty());
+        h.primary(0, 1, 4);
+        assert!(
+            h.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::OnePrimary)
+        );
+
+        // OneEntry: entering epoch 1 via R4 twice fails.
+        let mut h = History::new(4);
+        h.note_r4_entry(0, 1);
+        assert!(h.violations.is_empty());
+        h.note_r4_entry(0, 1);
+        assert!(h.violations.iter().any(|v| v.rule == ClusterRule::OneEntry));
+
+        // Counted: learner reporting Primary or wrong node reporting Primary fails.
+        let mut h = History::new(4);
+        h.check_role(0, 1, 3, 11, MemberRole::Learner, Role::Primary, &rec0);
+        h.check_role(0, 1, 0, 0, MemberRole::Member, Role::Primary, &rec0);
+        assert_eq!(
+            h.violations
+                .iter()
+                .filter(|v| v.rule == ClusterRule::Counted)
+                .count(),
+            4
+        );
+
+        // QuorumHeld: 2 of 4 (plus wrong stint 99 on node 3) fails quorum(4) = 3; adding (3, 11) passes.
+        let entry = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 1,
+            first_view: 5,
+            members: m4.clone(),
+        };
+        let mut e_buf = Vec::new();
+        let eh = encode_group_entry_batch(&mut e_buf, 1, 2, 0, Timestamp(10), &entry).unwrap();
+        let (ehdr, emarked) = decode_replica_batch_header(&e_buf).unwrap();
+        assert!(emarked);
+        let rec1 = entry.clone().into_record(1, eh);
+
+        let mut h = History::new(4);
+        h.note_held(0, 0, Held::Durable { first: 1, hash: eh });
+        h.note_held(1, 0, Held::Durable { first: 1, hash: eh });
+        h.note_held(3, 99, Held::Durable { first: 1, hash: eh });
+        h.note_committed_batch(&rec1, 1, 1, eh, 0);
+        assert!(
+            h.violations
+                .iter()
+                .any(|v| v.rule == ClusterRule::QuorumHeld)
+        );
+        assert_eq!(h.count_holders(&m4, 1, 1, eh), 2);
+        h.note_held(3, 11, Held::Durable { first: 1, hash: eh });
+        assert_eq!(h.count_holders(&m4, 1, 1, eh), 3);
+
+        // Stretch, Invented (unrequested entry), and Members (R9 commit + B1 anchored base).
+        let mut b2_recs = Records::new();
+        let p = payload(1, 0, 4);
+        b2_recs.push(&p);
+        let mut b2_buf = Vec::new();
+        let b2h = encode_batch(&mut b2_buf, Lsn(2), 4, eh, &b2_recs); // view 4 < first_view 5!
+        let (b2hdr, b2marked) = decode_replica_batch_header(&b2_buf).unwrap();
+        let log = vec![
+            Batch {
+                header: ehdr,
+                marked: true,
+                bytes: e_buf,
+            },
+            Batch {
+                header: b2hdr,
+                marked: b2marked,
+                bytes: b2_buf,
+            },
+        ];
+        let mut h = History::new(4);
+        h.writes.push(Write {
+            op: 1,
+            node: 0,
+            first: 2,
+            last: 2,
+            hash: b2h,
+            count: 1,
+            digest: crc32c_append(0, &p),
+            invoked: 1,
+            acked: Some(2),
+        });
+        for (n, s) in [(0, 0), (1, 0), (2, 0)] {
+            h.note_held(n, s, Held::Durable { first: 1, hash: eh });
+            h.note_held(
+                n,
+                s,
+                Held::Durable {
+                    first: 2,
+                    hash: b2h,
+                },
+            );
+        }
+        // Uncovered epoch-0 superblock with commit 1 (R9) and anchored base 1 (B1).
+        h.observe_superblock(2, 0, false, 1, 1);
+        h.check(&log, Some(&rec1));
+        assert!(h.violations.iter().any(|v| v.rule == ClusterRule::Stretch));
+        assert!(h.violations.iter().any(|v| v.rule == ClusterRule::Invented));
+        assert_eq!(
+            h.violations
+                .iter()
+                .filter(|v| v.rule == ClusterRule::Members)
+                .count(),
+            2
+        );
     }
 }
