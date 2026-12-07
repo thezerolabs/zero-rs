@@ -121,6 +121,8 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `last_dropped` | `Vec<DroppedMessage>` | No | No | Newest dropped peer message per replica slot plus one unattributed slot (up to 16; `DroppedMessage`: `from`, `version`, `error`). |
 | `follower_lag` | `Vec<FollowerLag>` | Yes (when any `slow` is `true`) | Yes (`follower_lag`) | Active follower lag entries (`FollowerLag`: `partition`, `kind` [`FollowerKind`: `Snapshot`, `View`, `Sink`, `BlobPins`], `follower`, `records`, `bytes`, `since_progress`, `slow`, `cut`). |
 | `command_latency` | `Latency` | No | No (on `/metrics`) | Merged nanosecond command latency summary across all partitions (`Latency`: `count`, `p50`, `p99`, `p999`, `max`). |
+| `blobs_whole` | `bool` | No | No | `true` when no blob store is configured, on a single node, with a group-shared store, or once a group replica has finished merging covering name lists from a quorum of other whole replicas; `false` while catching up after a lost disk or skipped pin checkpoint. |
+| `blobs_wanted` | `usize` | No | No | Distinct blobs named by committed facts that group pin followers are currently waiting on peers to supply or confirm absent. Stays elevated if fewer than a quorum of whole replicas are reachable for an unknown blob. |
 
 ### Server `ServerHealth` fields (`Server::health`)
 

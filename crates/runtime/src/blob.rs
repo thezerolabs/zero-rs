@@ -33,7 +33,7 @@
 //! workers go on with theirs. Once none is left, the workers refuse every
 //! job, so that no caller waits (DX11214).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -42,9 +42,17 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_base::mpsc;
-use zr_core::{App, BlobRef, BlobStore, Nanos, Refusal, RefusalCode, StoreError, Timestamp};
+use zr_cluster::{
+    BlobCopier, BlobDone, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead,
+    BlobStat as ClusterBlobStat, MAX_REPLICAS, Versions,
+};
+use zr_core::{
+    App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, StoreError, Timestamp,
+};
+use zr_engine::Wanted;
 
 use crate::edge::EdgeEvent;
+use crate::links::PeerLinks;
 use crate::partition::panic_text;
 use crate::scrub::{Paced, ScrubCounts};
 use crate::shared::Shared;
@@ -141,9 +149,369 @@ pub(crate) enum EmbeddedBlobs {
     Waiting,
 }
 
+/// Thread name of a group replica's peer blob copier worker.
+pub(crate) const COPIER_THREAD: &str = "zr-blob-copy";
+
+/// Highest peer message tag decoded as a [`BlobMessage`] (`64..=70`).
+/// Higher tags stay in the unknown-tag path for forward compatibility during
+/// rolling upgrades.
+pub(crate) const LAST_BLOB_TAG: u8 = 70;
+
+/// Maximum incoming peer blob frames drained per copier turn so local store
+/// operations and timers are never starved.
+const COPIER_PEER_BURST: usize = 64;
+
+/// Maximum store operations executed per copier turn before checking for new
+/// peer frames, shutdown, or timers.
+const COPIER_OP_BURST: usize = 16;
+
+/// Shortest tick interval for the peer blob copier thread (1 ms).
+const MIN_COPIER_TICK: Nanos = 1_000_000;
+
+/// Longest tick interval for the peer blob copier thread (10 ms).
+const MAX_COPIER_TICK: Nanos = 10_000_000;
+
 /// The most staged blobs one sweep removes. A sweep that removes this many
 /// is run again at once, between jobs.
 const SWEEP_BATCH: usize = 1024;
+
+struct PendingOffer {
+    id: u64,
+    blob: BlobRef,
+    sha256: [u8; 32],
+    expires: u64,
+}
+
+struct PendingLoad {
+    id: u64,
+    blob: BlobRef,
+}
+
+struct GroupBlobState {
+    next_offer_id: u64,
+    next_load_id: u64,
+    pending_offers: VecDeque<PendingOffer>,
+    offer_waiters: HashMap<u64, StoreTo>,
+    pending_loads: VecDeque<PendingLoad>,
+    load_waiters: HashMap<u64, (LoadTo, Bytes, BlobRef)>,
+    closed: bool,
+    stop_refusal: Option<Refusal>,
+}
+
+impl Default for GroupBlobState {
+    fn default() -> GroupBlobState {
+        GroupBlobState {
+            next_offer_id: 1,
+            next_load_id: 1,
+            pending_offers: VecDeque::new(),
+            offer_waiters: HashMap::new(),
+            pending_loads: VecDeque::new(),
+            load_waiters: HashMap::new(),
+            closed: false,
+            stop_refusal: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BlobPeerQueue {
+    messages: VecDeque<(BlobMessage, usize)>,
+    bytes: usize,
+    delivered: u64,
+    dropped: u64,
+}
+
+/// Shared bounded queues and status between blob worker threads, pin
+/// followers, peer link inbound routing, and the `zr-blob-copy` thread.
+pub(crate) struct GroupBlobs {
+    offers_cap: usize,
+    loads_cap: usize,
+    inbox_cap: usize,
+    inbox_bytes_cap: usize,
+    max_blob: u64,
+    retry_after_ms: u32,
+    state: Mutex<GroupBlobState>,
+    inbox: Mutex<BlobPeerQueue>,
+    has_work: AtomicBool,
+    sleeping: AtomicBool,
+    thread: OnceLock<Thread>,
+    left: AtomicBool,
+    stopped: AtomicBool,
+    reported_stop: AtomicBool,
+    whole: AtomicBool,
+    wanted: Option<Arc<Wanted>>,
+    sync_io: Arc<Mutex<()>>,
+}
+
+impl GroupBlobs {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "bounded capacities and handles configured once at group startup"
+    )]
+    pub(crate) fn new(
+        offers_cap: usize,
+        loads_cap: usize,
+        inbox_cap: usize,
+        inbox_bytes_cap: usize,
+        max_blob: u64,
+        retry_after_ms: u32,
+        initially_whole: bool,
+        wanted: Option<Arc<Wanted>>,
+        sync_io: Arc<Mutex<()>>,
+    ) -> GroupBlobs {
+        GroupBlobs {
+            offers_cap: offers_cap.max(1),
+            loads_cap: loads_cap.max(1),
+            inbox_cap: inbox_cap.max(1),
+            inbox_bytes_cap: inbox_bytes_cap.max(1),
+            max_blob,
+            retry_after_ms,
+            state: Mutex::new(GroupBlobState::default()),
+            inbox: Mutex::new(BlobPeerQueue::default()),
+            has_work: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            thread: OnceLock::new(),
+            left: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            reported_stop: AtomicBool::new(false),
+            whole: AtomicBool::new(initially_whole),
+            wanted,
+            sync_io,
+        }
+    }
+
+    /// Whether this replica's blob store is currently whole.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.whole.load(Ordering::Acquire)
+    }
+
+    /// Distinct missing blobs currently awaited by pin followers.
+    pub(crate) fn wanted_count(&self) -> usize {
+        self.wanted.as_ref().map_or(0, |w| w.len())
+    }
+
+    /// Whether the copier or store has stopped after a storage failure.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Whether pin followers added new wanted blobs or sync targets for the copier.
+    pub(crate) fn has_follower_news(&self) -> bool {
+        self.wanted.as_ref().is_some_and(|w| w.has_news())
+    }
+
+    fn stop_refusal(&self) -> Option<Refusal> {
+        if !self.is_stopped() {
+            return None;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_refusal
+            .clone()
+            .or_else(|| {
+                Some(Refusal::new(
+                    RefusalCode::Unavailable,
+                    "the blob store stopped after a storage failure",
+                ))
+            })
+    }
+
+    /// Stops the copier permanently without retrying failed writes/syncs and
+    /// records the failure once in `Health::blob_workers`.
+    fn trip_stop(&self, refusal: Refusal, reason: String, pool: &BlobShared) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stop_refusal.is_none() {
+                state.stop_refusal = Some(refusal);
+            }
+        }
+        self.stopped.store(true, Ordering::SeqCst);
+        if !self.reported_stop.swap(true, Ordering::SeqCst) {
+            pool.copier_failed(reason);
+        }
+        self.has_work.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// Pushes a decoded peer blob frame onto the bounded blob inbox, dropping
+    /// and counting cleanly when full so consensus messages are never blocked.
+    pub(crate) fn push_peer(&self, message: BlobMessage, len: usize) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let accepted = {
+            let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            let fits_count = q.messages.len() < self.inbox_cap;
+            let fits_bytes =
+                q.messages.is_empty() || q.bytes.saturating_add(len) <= self.inbox_bytes_cap;
+            if fits_count && fits_bytes {
+                q.messages.push_back((message, len));
+                q.bytes = q.bytes.saturating_add(len);
+                q.delivered = q.delivered.saturating_add(1);
+                true
+            } else {
+                q.dropped = q.dropped.saturating_add(1);
+                false
+            }
+        };
+        if accepted {
+            self.has_work.store(true, Ordering::Release);
+            self.wake();
+        }
+        accepted
+    }
+
+    /// Number of peer blob frames admitted and dropped because the blob inbox was full.
+    #[allow(
+        dead_code,
+        reason = "counted for blob inbox drop diagnostics and tests"
+    )]
+    pub(crate) fn inbox_counts(&self) -> (u64, u64) {
+        let q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        (q.delivered, q.dropped)
+    }
+
+    fn take_peers(&self, out: &mut Vec<BlobMessage>, max: usize) -> bool {
+        let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0;
+        while count < max {
+            let Some((msg, len)) = q.messages.pop_front() else {
+                break;
+            };
+            q.bytes = q.bytes.saturating_sub(len);
+            out.push(msg);
+            count += 1;
+        }
+        !q.messages.is_empty()
+    }
+
+    fn submit_offer(
+        &self,
+        to: StoreTo,
+        blob: BlobRef,
+        sha256: [u8; 32],
+        expires: u64,
+    ) -> Result<(), (StoreTo, Refusal)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err((
+                to,
+                Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down"),
+            ));
+        }
+        if let Some(refusal) = &state.stop_refusal {
+            return Err((to, refusal.clone()));
+        }
+        if state.offer_waiters.len() >= self.offers_cap {
+            return Err((to, Refusal::overloaded(self.retry_after_ms)));
+        }
+        let id = state.next_offer_id;
+        state.next_offer_id = state.next_offer_id.wrapping_add(1).max(1);
+        state.offer_waiters.insert(id, to);
+        state.pending_offers.push_back(PendingOffer {
+            id,
+            blob,
+            sha256,
+            expires,
+        });
+        drop(state);
+        self.has_work.store(true, Ordering::Release);
+        self.wake();
+        Ok(())
+    }
+
+    fn submit_load(
+        &self,
+        to: LoadTo,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), (LoadTo, Refusal)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err((
+                to,
+                Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down"),
+            ));
+        }
+        if let Some(refusal) = &state.stop_refusal {
+            return Err((to, refusal.clone()));
+        }
+        if state.load_waiters.len() >= self.loads_cap {
+            return Err((to, Refusal::overloaded(self.retry_after_ms)));
+        }
+        let id = state.next_load_id;
+        state.next_load_id = state.next_load_id.wrapping_add(1).max(1);
+        state.load_waiters.insert(id, (to, tenant, blob));
+        state.pending_loads.push_back(PendingLoad { id, blob });
+        drop(state);
+        self.has_work.store(true, Ordering::Release);
+        self.wake();
+        Ok(())
+    }
+
+    fn take_requests(&self, offers: &mut Vec<PendingOffer>, loads: &mut Vec<PendingLoad>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        offers.extend(state.pending_offers.drain(..));
+        loads.extend(state.pending_loads.drain(..));
+    }
+
+    fn take_offer_waiter(&self, id: u64) -> Option<StoreTo> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offer_waiters
+            .remove(&id)
+    }
+
+    fn take_load_waiter(&self, id: u64) -> Option<(LoadTo, Bytes, BlobRef)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_waiters
+            .remove(&id)
+    }
+
+    fn drain_all<A: App>(&self, shared: &Shared<A>, close: bool, refusal: &Refusal) {
+        let (offers, loads) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if close {
+                state.closed = true;
+            }
+            state.pending_offers.clear();
+            state.pending_loads.clear();
+            let offers: Vec<StoreTo> = state.offer_waiters.drain().map(|(_, to)| to).collect();
+            let loads: Vec<(LoadTo, BlobRef)> = state
+                .load_waiters
+                .drain()
+                .map(|(_, (to, _, blob))| (to, blob))
+                .collect();
+            (offers, loads)
+        };
+        {
+            let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            q.messages.clear();
+            q.bytes = 0;
+        }
+        for to in offers {
+            answer_store(shared, to, Err(refusal.clone()));
+        }
+        for (to, blob) in loads {
+            answer_load(shared, to, blob, Err(refusal.clone()));
+        }
+    }
+
+    /// Wakes the copier thread if it is currently sleeping.
+    pub(crate) fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Relaxed)
+            && self.sleeping.swap(false, Ordering::SeqCst)
+            && let Some(thread) = self.thread.get()
+        {
+            thread.unpark();
+        }
+    }
+}
 
 /// Where one worker sleeps.
 #[derive(Default)]
@@ -199,6 +567,9 @@ pub(crate) struct BlobShared {
     /// What the scrub of the store has done and found. The first worker
     /// writes it.
     pub(crate) scrub: ScrubCounts,
+    /// Present for a group replica whose store replicates bodies over peer
+    /// links (`!store.shared_by_group()`).
+    pub(crate) group: Option<Arc<GroupBlobs>>,
 }
 
 /// The bytes of the edge ports' blobs that name a tenant and wait, by
@@ -252,7 +623,33 @@ impl BlobShared {
             #[cfg(test)]
             locks: AtomicUsize::new(0),
             scrub: ScrubCounts::default(),
+            group: None,
         }
+    }
+
+    /// Attaches peer blob replication queues for a replication group node.
+    pub(crate) fn with_group(mut self, group: Arc<GroupBlobs>) -> BlobShared {
+        self.group = Some(group);
+        self
+    }
+
+    /// Whether the node's blob store is whole (`true` outside peer replication).
+    pub(crate) fn blobs_whole(&self) -> bool {
+        self.group.as_ref().is_none_or(|g| g.is_whole())
+    }
+
+    /// Distinct missing blobs currently awaited by pin followers.
+    pub(crate) fn blobs_wanted(&self) -> usize {
+        self.group.as_ref().map_or(0, |g| g.wanted_count())
+    }
+
+    /// Records a copier failure once under index `self.workers.len()`.
+    pub(crate) fn copier_failed(&self, text: String) {
+        let index = self.workers.len();
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((index, format!("blob copier stopped: {text}")));
     }
 
     /// The bytes that wait by tenant, locked.
@@ -602,22 +999,83 @@ fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
 }
 
 /// Stores `data` for `tenant`. Once it is written, `expiry` says until when
-/// it is staged, or that it is kept for good.
+/// it is staged, or that it is kept for good. Returns the blob name and the
+/// requested staging expiry (if staged).
 fn store(
     blobs: &mut dyn BlobStore,
     tenant: &[u8],
     data: &[u8],
     expiry: impl FnOnce() -> Option<Timestamp>,
-) -> Result<BlobRef, StoreError> {
+) -> Result<(BlobRef, Option<Timestamp>), StoreError> {
     let id = blobs.begin_for(tenant)?;
     if let Err(error) = blobs.write(id, data) {
         blobs.abort(id);
         return Err(error);
     }
     match expiry() {
-        Some(expires) => blobs.finish_staged(id, expires),
-        None => blobs.finish(id),
+        Some(expires) => blobs.finish_staged(id, expires).map(|r| (r, Some(expires))),
+        None => blobs.finish(id).map(|r| (r, None)),
     }
+}
+
+/// Refusal reported to group callers when the local blob store hits a storage
+/// or corruption failure (which stops both the store and the copier).
+fn group_store_refusal(error: &StoreError) -> Refusal {
+    match error {
+        StoreError::Corrupt(msg) => Refusal::new(RefusalCode::Damaged, msg.clone()),
+        _ => Refusal::new(RefusalCode::Unavailable, error.to_string()),
+    }
+}
+
+fn is_fatal_store_error(error: &StoreError) -> bool {
+    matches!(error, StoreError::Io(_) | StoreError::Corrupt(_))
+}
+
+enum LocalLoad {
+    Hit(Bytes),
+    Missing,
+    RejectedTenant,
+}
+
+fn load_local_group(
+    blobs: &dyn BlobStore,
+    tenant: &[u8],
+    blob: &BlobRef,
+) -> Result<LocalLoad, StoreError> {
+    if !blobs.admits_for(tenant, blob) {
+        return Ok(LocalLoad::RejectedTenant);
+    }
+    if !blobs.contains_for(tenant, blob)? {
+        return Ok(LocalLoad::Missing);
+    }
+    let mut data = vec![0u8; blob.len as usize];
+    let mut at = 0;
+    while at < data.len() {
+        match blobs.read_for(tenant, blob, at as u64, &mut data[at..]) {
+            Ok(0) => {
+                return Err(StoreError::Corrupt(
+                    "the blob is shorter than its name".to_string(),
+                ));
+            }
+            Ok(n) => at += n,
+            Err(StoreError::NotFound) => return Ok(LocalLoad::Missing),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(LocalLoad::Hit(Bytes::from(data)))
+}
+
+fn store_local_group(
+    blobs: &mut dyn BlobStore,
+    tenant: &[u8],
+    data: &[u8],
+    expiry: impl FnOnce() -> Option<Timestamp>,
+) -> Result<Option<(BlobRef, [u8; 32], Option<Timestamp>)>, StoreError> {
+    let (blob, expires) = store(blobs, tenant, data, expiry)?;
+    let Some(stat) = blobs.stat(&blob)? else {
+        return Ok(None);
+    };
+    Ok(Some((blob, stat.sha256, expires)))
 }
 
 fn load(
@@ -669,21 +1127,41 @@ fn expiry<A: App>(shared: &Shared<A>) -> Option<Timestamp> {
     Some(Timestamp(base.0.saturating_add(nanos(shared.cfg.blob_ttl))))
 }
 
+/// Expiry for a staged group upload, clamped to at least `1` because `0` on
+/// the wire marks a blob kept permanently.
+fn group_expiry<A: App>(shared: &Shared<A>) -> Option<Timestamp> {
+    expiry(shared).map(|t| Timestamp(t.0.max(1)))
+}
+
 /// Sweeps the staged blobs that expired before the horizon, if a sweep is
 /// due, and says when the next one is.
-fn sweep<A: App>(shared: &Shared<A>, blobs: &mut dyn BlobStore, due: &mut Nanos) {
+fn sweep<A: App>(
+    shared: &Shared<A>,
+    pool: &BlobShared,
+    blobs: &mut dyn BlobStore,
+    due: &mut Nanos,
+) {
     let Some(pins) = &shared.pins else {
         return;
     };
+    if pool.group.as_ref().is_some_and(|g| g.is_stopped()) {
+        return;
+    }
     let now = shared.clock.now();
     if now < *due {
         return;
     }
     let result = blobs.sweep(pins.horizon(), SWEEP_BATCH);
-    *due = match result {
-        Ok(removed) if removed >= SWEEP_BATCH => now,
+    *due = match &result {
+        Ok(removed) if *removed >= SWEEP_BATCH => now,
         _ => now.saturating_add(nanos(shared.cfg.sweep_every)),
     };
+    if let Err(err) = &result
+        && is_fatal_store_error(err)
+        && let Some(group) = &pool.group
+    {
+        group.trip_stop(group_store_refusal(err), err.to_string(), pool);
+    }
     *shared
         .sweep_error
         .lock()
@@ -775,24 +1253,27 @@ impl Answer {
     }
 }
 
-/// Does one job with the worker's handle onto the store. Returns the answer
-/// for its caller and, if the store panicked, what the panic said: the
-/// answer then says so too.
+/// Does one job with the worker's handle onto the store. Returns an immediate
+/// answer when ready (or `None` when handed off asynchronously to the group
+/// blob copier) and, if the store panicked, what the panic said.
 fn work<A: App>(
     shared: &Shared<A>,
     pool: &BlobShared,
     blobs: &mut dyn BlobStore,
     job: BlobJob,
-) -> (Answer, Option<String>) {
+) -> (Option<Answer>, Option<String>) {
     let retry = shared.cfg.engine.retry_after_ms;
+    if let Some(group) = &pool.group {
+        return work_group(shared, pool, group, blobs, job, retry);
+    }
     match job {
         BlobJob::Store { to, tenant, data } => {
             let stored = guarded(|| store(&mut *blobs, &tenant, &data, || expiry(shared)));
             let (result, said) = match stored {
-                Ok(result) => (result.map_err(|e| refusal(e, retry)), None),
+                Ok(result) => (result.map(|(r, _)| r).map_err(|e| refusal(e, retry)), None),
                 Err(text) => (Err(panicked(&text)), Some(text)),
             };
-            (Answer::Stored(to, result), said)
+            (Some(Answer::Stored(to, result)), said)
         }
         BlobJob::Load { to, tenant, blob } => {
             let loaded = guarded(|| load(&*blobs, &tenant, &blob, pool.max_blob, retry));
@@ -800,9 +1281,110 @@ fn work<A: App>(
                 Ok(result) => (result, None),
                 Err(text) => (Err(panicked(&text)), Some(text)),
             };
-            (Answer::Loaded(to, blob, result), said)
+            (Some(Answer::Loaded(to, blob, result)), said)
         }
     }
+}
+
+fn work_group<A: App>(
+    shared: &Shared<A>,
+    pool: &BlobShared,
+    group: &GroupBlobs,
+    blobs: &mut dyn BlobStore,
+    job: BlobJob,
+    retry: u32,
+) -> (Option<Answer>, Option<String>) {
+    match job {
+        BlobJob::Store { to, tenant, data } => {
+            if let Some(r) = group.stop_refusal() {
+                return (Some(Answer::Stored(to, Err(r))), None);
+            }
+            match guarded(|| {
+                store_local_group(&mut *blobs, &tenant, &data, || group_expiry(shared))
+            }) {
+                Ok(Ok(Some((blob, sha256, expires_opt)))) => {
+                    let required = expires_opt.map_or(0, |t| t.0.max(1));
+                    match group.submit_offer(to, blob, sha256, required) {
+                        Ok(()) => (None, None),
+                        Err((to, r)) => (Some(Answer::Stored(to, Err(r))), None),
+                    }
+                }
+                Ok(Ok(None)) => (
+                    Some(Answer::Stored(to, Err(Refusal::overloaded(retry)))),
+                    None,
+                ),
+                Ok(Err(e)) if is_fatal_store_error(&e) => {
+                    let r = group_store_refusal(&e);
+                    group.trip_stop(r.clone(), e.to_string(), pool);
+                    (Some(Answer::Stored(to, Err(r))), None)
+                }
+                Ok(Err(e)) => (Some(Answer::Stored(to, Err(refusal(e, retry)))), None),
+                Err(text) => {
+                    group.trip_stop(
+                        Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("the blob store panicked: {text}"),
+                        ),
+                        text.clone(),
+                        pool,
+                    );
+                    (Some(Answer::Stored(to, Err(panicked(&text)))), Some(text))
+                }
+            }
+        }
+        BlobJob::Load { to, tenant, blob } => {
+            if blob.len > pool.max_blob {
+                return (Some(Answer::Loaded(to, blob, Err(too_large()))), None);
+            }
+            if let Some(r) = group.stop_refusal() {
+                return (Some(Answer::Loaded(to, blob, Err(r))), None);
+            }
+            match guarded(|| load_local_group(&*blobs, &tenant, &blob)) {
+                Ok(Ok(LocalLoad::Hit(data))) => (Some(Answer::Loaded(to, blob, Ok(data))), None),
+                Ok(Ok(LocalLoad::RejectedTenant)) => {
+                    (Some(Answer::Loaded(to, blob, Err(not_found()))), None)
+                }
+                Ok(Ok(LocalLoad::Missing)) => match group.submit_load(to, tenant, blob) {
+                    Ok(()) => (None, None),
+                    Err((to, r)) => (Some(Answer::Loaded(to, blob, Err(r))), None),
+                },
+                Ok(Err(e)) if is_fatal_store_error(&e) => {
+                    let r = group_store_refusal(&e);
+                    group.trip_stop(r.clone(), e.to_string(), pool);
+                    (Some(Answer::Loaded(to, blob, Err(r))), None)
+                }
+                Ok(Err(e)) => (Some(Answer::Loaded(to, blob, Err(refusal(e, retry)))), None),
+                Err(text) => {
+                    group.trip_stop(
+                        Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("the blob store panicked: {text}"),
+                        ),
+                        text.clone(),
+                        pool,
+                    );
+                    (
+                        Some(Answer::Loaded(to, blob, Err(panicked(&text)))),
+                        Some(text),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Tells the group blob copier thread that shutdown left it running and
+/// refuses all pending upload offers and remote fetch loads.
+pub(crate) fn leave_copier<A: App>(shared: &Shared<A>) {
+    let Some(pool) = shared.blobs.as_ref() else {
+        return;
+    };
+    let Some(group) = pool.group.as_ref() else {
+        return;
+    };
+    group.left.store(true, Ordering::SeqCst);
+    let shutting_down = Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
+    group.drain_all(shared, true, &shutting_down);
 }
 
 /// Tells worker `index` that a shutdown has left it running, and refuses
@@ -894,14 +1476,29 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
                 // Written where health reads it before the caller hears of
                 // it: whoever looks once it has heard sees why.
                 give_up(&mut failed, text);
-                answer.give(&shared);
+                if let Some(answer) = answer {
+                    answer.give(&shared);
+                }
                 continue;
             }
-            answer.give(&shared);
+            if let Some(answer) = answer {
+                answer.give(&shared);
+            }
             if left() {
                 break;
             }
-            if sweeps && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due)) {
+            if sweeps && let Err(text) = guarded(|| sweep(&shared, pool, blobs.as_mut(), &mut due))
+            {
+                if let Some(group) = &pool.group {
+                    group.trip_stop(
+                        Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("the blob store panicked: {text}"),
+                        ),
+                        text.clone(),
+                        pool,
+                    );
+                }
                 give_up(&mut failed, text);
             }
             if failed.is_none() {
@@ -913,8 +1510,18 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         }
         if sweeps
             && failed.is_none()
-            && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due))
+            && let Err(text) = guarded(|| sweep(&shared, pool, blobs.as_mut(), &mut due))
         {
+            if let Some(group) = &pool.group {
+                group.trip_stop(
+                    Refusal::new(
+                        RefusalCode::Unavailable,
+                        format!("the blob store panicked: {text}"),
+                    ),
+                    text.clone(),
+                    pool,
+                );
+            }
             give_up(&mut failed, text);
         }
         // A store that panicked is not read again.
@@ -945,6 +1552,516 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     // The first worker to stop closes the queue. Whatever is still queued is
     // answered, not dropped; the other workers finish the job in hand.
     close(&shared, pool);
+}
+
+/// Executes one [`BlobOp`] requested by [`BlobCopier`] against the local
+/// [`BlobStore`]. Returns the matching [`BlobDone`] plus the fatal
+/// [`StoreError`] when returning [`BlobDone::Failed`].
+fn exec_op(store: &mut dyn BlobStore, op: BlobOp) -> (BlobDone, Option<StoreError>) {
+    match op {
+        BlobOp::Stat { blob } => match store.stat(&blob) {
+            Ok(st) => (
+                BlobDone::Stat(st.map(|s| ClusterBlobStat {
+                    sha256: s.sha256,
+                    expires: s.staged.map_or(0, |t| t.0.max(1)),
+                })),
+                None,
+            ),
+            Err(e) => (BlobDone::Failed, Some(e)),
+        },
+        BlobOp::ReadRaw { blob, offset, len } => match store.stat(&blob) {
+            Ok(None) => (BlobDone::ReadRaw(None), None),
+            Ok(Some(st)) => {
+                let want = blob.len.saturating_sub(offset).min(len as u64) as usize;
+                let mut buf = vec![0u8; want];
+                let mut at = 0usize;
+                while at < want {
+                    match store.read_raw(&blob, offset + at as u64, &mut buf[at..]) {
+                        Ok(0) => {
+                            return (
+                                BlobDone::Failed,
+                                Some(StoreError::Corrupt(format!(
+                                    "blob {blob} ended before offset {}",
+                                    offset + at as u64
+                                ))),
+                            );
+                        }
+                        Ok(n) => at += n,
+                        Err(StoreError::NotFound) => return (BlobDone::ReadRaw(None), None),
+                        Err(e) => return (BlobDone::Failed, Some(e)),
+                    }
+                }
+                (
+                    BlobDone::ReadRaw(Some(BlobRead {
+                        stat: ClusterBlobStat {
+                            sha256: st.sha256,
+                            expires: st.staged.map_or(0, |t| t.0.max(1)),
+                        },
+                        data: Bytes::from(buf),
+                    })),
+                    None,
+                )
+            }
+            Err(e) => (BlobDone::Failed, Some(e)),
+        },
+        BlobOp::Begin => match store.begin() {
+            Ok(id) => (BlobDone::Begun(id), None),
+            Err(StoreError::Full(_) | StoreError::Invalid(_)) => (BlobDone::Full, None),
+            Err(e) => (BlobDone::Failed, Some(e)),
+        },
+        BlobOp::Write { id, data } => match store.write(id, &data) {
+            Ok(()) => (BlobDone::Done, None),
+            Err(e) => (BlobDone::Failed, Some(e)),
+        },
+        BlobOp::FinishCopy {
+            id,
+            blob,
+            sha256,
+            expires,
+        } => {
+            let exp = (expires != 0).then_some(Timestamp(expires));
+            match store.finish_copy(id, blob, sha256, exp) {
+                Ok(effective) => (
+                    BlobDone::Finished {
+                        expires: effective.map_or(0, |t| t.0.max(1)),
+                    },
+                    None,
+                ),
+                Err(StoreError::Invalid(_)) => (BlobDone::Mismatch, None),
+                Err(StoreError::Full(_)) => (BlobDone::Full, None),
+                Err(e) => (BlobDone::Failed, Some(e)),
+            }
+        }
+        BlobOp::Abort { id } => {
+            store.abort(id);
+            (BlobDone::Done, None)
+        }
+        BlobOp::Names { after, max } => {
+            let mut listed = Vec::with_capacity(max.min(256));
+            match store.names(after.as_ref(), max, &mut listed) {
+                Ok(end) => {
+                    let entries = listed
+                        .into_iter()
+                        .map(|(blob, staged)| BlobName {
+                            blob,
+                            expires: staged.map_or(0, |t| t.0.max(1)),
+                        })
+                        .collect();
+                    (BlobDone::Names { entries, end }, None)
+                }
+                Err(e) => (BlobDone::Failed, Some(e)),
+            }
+        }
+    }
+}
+
+fn wake_followers<A: App>(shared: &Shared<A>) {
+    for part in &shared.parts {
+        if let Some(thread) = part.catch_up.follower.get() {
+            thread.unpark();
+        }
+    }
+}
+
+fn note_scope_mismatch<A: App>(shared: &Shared<A>, peer: u16, scope: u64) {
+    const KEPT: usize = 16;
+    let why = format!("peer {peer}: blob naming scope check value {scope:#x} differs from local");
+    let mut listed = shared
+        .peers_refused
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if listed.contains(&why) {
+        return;
+    }
+    if listed.len() == KEPT {
+        listed.remove(0);
+    }
+    listed.push(why);
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "carries out all copier outputs using caller-owned reusable buffers"
+)]
+fn handle_outputs<A: App>(
+    shared: &Shared<A>,
+    pool: &BlobShared,
+    group: &GroupBlobs,
+    blobs: &mut dyn BlobStore,
+    links: &dyn PeerLinks,
+    out: &mut Vec<BlobOutput>,
+    pending_ops: &mut VecDeque<(BlobOpId, BlobOp)>,
+    synced_targets: &mut BTreeMap<PartitionId, Lsn>,
+    encode_buf: &mut Vec<u8>,
+) {
+    let mut versions = [0u16; MAX_REPLICAS as usize];
+    let mut read_versions = false;
+    let mut woke_followers = false;
+    for item in out.drain(..) {
+        match item {
+            BlobOutput::Send { to, message } => {
+                if !read_versions {
+                    links.versions(&mut versions);
+                    read_versions = true;
+                }
+                let version = versions
+                    .get(usize::from(to))
+                    .copied()
+                    .unwrap_or(Versions::RELEASED.highest());
+                encode_buf.clear();
+                message.encode(encode_buf);
+                let _ = links.send(to, version, Bytes::copy_from_slice(encode_buf));
+            }
+            BlobOutput::Store { id, op } => {
+                pending_ops.push_back((id, op));
+            }
+            BlobOutput::Held { id, blob, .. } => {
+                if let Some(to) = group.take_offer_waiter(id) {
+                    answer_store(shared, to, Ok(blob));
+                }
+            }
+            BlobOutput::TimedOut { id, refusal, .. } => {
+                if let Some(to) = group.take_offer_waiter(id) {
+                    answer_store(shared, to, Err(refusal));
+                }
+            }
+            BlobOutput::Fetched { blob, .. } => {
+                if let Some(wanted) = &group.wanted {
+                    wanted.mark_fetched(&blob);
+                    woke_followers = true;
+                }
+            }
+            BlobOutput::Absent { blob } => {
+                if let Some(wanted) = &group.wanted {
+                    wanted.mark_absent(&blob);
+                    woke_followers = true;
+                }
+            }
+            BlobOutput::LoadReady { id, blob, .. } => {
+                if let Some((to, tenant, expected)) = group.take_load_waiter(id) {
+                    let result = if blob.len > group.max_blob {
+                        Err(too_large())
+                    } else {
+                        match guarded(|| load_local_group(blobs, &tenant, &expected)) {
+                            Ok(Ok(LocalLoad::Hit(data))) => Ok(data),
+                            Ok(Ok(LocalLoad::RejectedTenant)) => Err(not_found()),
+                            Ok(Ok(LocalLoad::Missing)) => {
+                                // Swept between fetch completion and read; do
+                                // not return NotFound on local word alone.
+                                Err(Refusal::overloaded(group.retry_after_ms))
+                            }
+                            Ok(Err(e)) if is_fatal_store_error(&e) => {
+                                let r = group_store_refusal(&e);
+                                group.trip_stop(r.clone(), e.to_string(), pool);
+                                Err(r)
+                            }
+                            Ok(Err(e)) => Err(refusal(e, group.retry_after_ms)),
+                            Err(text) => {
+                                group.trip_stop(
+                                    Refusal::new(
+                                        RefusalCode::Unavailable,
+                                        format!("the blob store panicked: {text}"),
+                                    ),
+                                    text.clone(),
+                                    pool,
+                                );
+                                Err(panicked(&text))
+                            }
+                        }
+                    };
+                    answer_load(shared, to, expected, result);
+                }
+            }
+            BlobOutput::LoadFailed { id, blob, refusal } => {
+                if let Some((to, _, expected)) = group.take_load_waiter(id) {
+                    let _ = blob;
+                    let answer = if refusal.code == RefusalCode::NotFound {
+                        not_found()
+                    } else {
+                        refusal
+                    };
+                    answer_load(shared, to, expected, Err(answer));
+                }
+            }
+            BlobOutput::Whole => {
+                let mark_result = guarded(|| {
+                    let _io = group.sync_io.lock().unwrap_or_else(|e| e.into_inner());
+                    let clearable: Vec<PartitionId> = match &group.wanted {
+                        Some(wanted) => wanted.take_clearable_sync(synced_targets),
+                        None => synced_targets.keys().copied().collect(),
+                    };
+                    for p in clearable {
+                        blobs.clear_sync_mark(p)?;
+                        synced_targets.remove(&p);
+                    }
+                    let all_clear = synced_targets.is_empty()
+                        && group.wanted.as_ref().is_none_or(|w| !w.has_pending_sync());
+                    if all_clear {
+                        blobs.mark_joined()?;
+                    }
+                    Ok::<bool, StoreError>(all_clear)
+                });
+                match mark_result {
+                    Ok(Ok(true)) => {
+                        group.whole.store(true, Ordering::Release);
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => {
+                        let r = group_store_refusal(&e);
+                        group.trip_stop(r, e.to_string(), pool);
+                    }
+                    Err(text) => {
+                        group.trip_stop(
+                            Refusal::new(
+                                RefusalCode::Unavailable,
+                                format!("the blob store panicked: {text}"),
+                            ),
+                            text,
+                            pool,
+                        );
+                    }
+                }
+            }
+            BlobOutput::ScopeMismatch { peer, scope } => {
+                note_scope_mismatch(shared, peer, scope);
+            }
+            BlobOutput::Stopped => {
+                let r = group.stop_refusal().unwrap_or_else(|| {
+                    Refusal::new(
+                        RefusalCode::Unavailable,
+                        "the blob copier stopped after a storage failure",
+                    )
+                });
+                group.trip_stop(r.clone(), r.detail.clone(), pool);
+                pending_ops.clear();
+            }
+        }
+    }
+    if woke_followers {
+        wake_followers(shared);
+    }
+}
+
+/// Runs the peer blob replication worker thread (`zr-blob-copy`) driving one
+/// node-wide [`BlobCopier`] over `links` and its dedicated `BlobStore` handle.
+pub(crate) fn run_copier<A: App>(
+    shared: Arc<Shared<A>>,
+    mut blobs: Box<dyn BlobStore>,
+    mut copier: BlobCopier,
+    links: Arc<dyn PeerLinks>,
+    initial_sync: Vec<(u32, u64)>,
+) {
+    let Some(pool) = shared.blobs.as_ref() else {
+        return;
+    };
+    let Some(group) = pool.group.as_ref() else {
+        return;
+    };
+    let _ = group.thread.set(std::thread::current());
+    let tick_every = (copier.config().retry / 2).clamp(MIN_COPIER_TICK, MAX_COPIER_TICK);
+    let mut next_tick = shared.clock.now().saturating_add(tick_every);
+    let mut synced_targets: BTreeMap<PartitionId, Lsn> = initial_sync
+        .into_iter()
+        .map(|(p, lsn)| (p, Lsn(lsn)))
+        .collect();
+    let mut out: Vec<BlobOutput> = Vec::new();
+    let mut pending_ops: VecDeque<(BlobOpId, BlobOp)> = VecDeque::new();
+    let mut peers_buf: Vec<BlobMessage> = Vec::new();
+    let mut offers_buf: Vec<PendingOffer> = Vec::new();
+    let mut loads_buf: Vec<PendingLoad> = Vec::new();
+    let mut wants_buf: Vec<BlobRef> = Vec::new();
+    let mut encode_buf: Vec<u8> = Vec::new();
+    let left = || group.left.load(Ordering::SeqCst);
+
+    if !copier.is_whole() {
+        copier.tick(shared.clock.now(), &mut out);
+        handle_outputs(
+            &shared,
+            pool,
+            group,
+            blobs.as_mut(),
+            &*links,
+            &mut out,
+            &mut pending_ops,
+            &mut synced_targets,
+            &mut encode_buf,
+        );
+    }
+
+    loop {
+        if shared.workers_stop.load(Ordering::SeqCst) || left() {
+            break;
+        }
+        if group.is_stopped() || copier.is_stopped() {
+            let r = group.stop_refusal().unwrap_or_else(|| {
+                Refusal::new(
+                    RefusalCode::Unavailable,
+                    "the blob copier stopped after a storage failure",
+                )
+            });
+            pending_ops.clear();
+            group.drain_all(&shared, false, &r);
+            group.sleeping.store(true, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if !shared.workers_stop.load(Ordering::SeqCst) && !left() {
+                std::thread::park_timeout(Duration::from_millis(100));
+            }
+            group.sleeping.store(false, Ordering::SeqCst);
+            continue;
+        }
+
+        let now = shared.clock.now();
+        let mut worked = false;
+        let mut requeued = false;
+
+        if let Some(wanted) = &group.wanted {
+            for p in 0..wanted.partitions() {
+                let _ = copier.set_pin(p, wanted.pin(p).0);
+            }
+            // Drain unsubmitted wants before pending sync targets so clearing
+            // `dirty` inside `drain_unsubmitted` precedes inspecting both maps.
+            wanted.drain_unsubmitted(&mut wants_buf);
+            let sync_pins = wanted.take_pending_sync();
+            if !sync_pins.is_empty() {
+                for &(p, lsn) in &sync_pins {
+                    let slot = synced_targets.entry(p).or_insert(Lsn::ZERO);
+                    if Lsn(lsn) > *slot {
+                        *slot = Lsn(lsn);
+                    }
+                }
+                group.whole.store(false, Ordering::Release);
+                if let Err(why) = copier.enter_not_whole(now, sync_pins, &mut out) {
+                    let r = Refusal::new(RefusalCode::Unavailable, why);
+                    group.trip_stop(r, why.to_string(), pool);
+                }
+                worked = true;
+            }
+            for blob in wants_buf.drain(..) {
+                match copier.want(now, blob, &mut out) {
+                    Ok(()) => worked = true,
+                    Err(r) if r.code == RefusalCode::Overloaded => {
+                        wanted.requeue(&blob);
+                        requeued = true;
+                    }
+                    Err(r) if r.code == RefusalCode::Stopped => break,
+                    Err(_) => {}
+                }
+            }
+        }
+
+        group.take_requests(&mut offers_buf, &mut loads_buf);
+        for offer in offers_buf.drain(..) {
+            worked = true;
+            if let Err(r) = copier.offer(
+                now,
+                offer.id,
+                offer.blob,
+                offer.sha256,
+                offer.expires,
+                &mut out,
+            ) && let Some(to) = group.take_offer_waiter(offer.id)
+            {
+                answer_store(&shared, to, Err(r));
+            }
+        }
+        for req in loads_buf.drain(..) {
+            worked = true;
+            if let Err(r) = copier.load(now, req.id, req.blob, &mut out)
+                && let Some((to, _, blob)) = group.take_load_waiter(req.id)
+            {
+                answer_load(&shared, to, blob, Err(r));
+            }
+        }
+
+        let more_peers = group.take_peers(&mut peers_buf, COPIER_PEER_BURST);
+        for msg in peers_buf.drain(..) {
+            worked = true;
+            copier.receive(now, msg, &mut out);
+        }
+
+        if now >= next_tick {
+            next_tick = now.saturating_add(tick_every);
+            copier.tick(now, &mut out);
+        }
+
+        if !out.is_empty() {
+            handle_outputs(
+                &shared,
+                pool,
+                group,
+                blobs.as_mut(),
+                &*links,
+                &mut out,
+                &mut pending_ops,
+                &mut synced_targets,
+                &mut encode_buf,
+            );
+        }
+
+        let mut ops_done = 0usize;
+        while ops_done < COPIER_OP_BURST
+            && !group.is_stopped()
+            && !copier.is_stopped()
+            && !shared.workers_stop.load(Ordering::SeqCst)
+            && !left()
+        {
+            let Some((op_id, op)) = pending_ops.pop_front() else {
+                break;
+            };
+            worked = true;
+            ops_done += 1;
+            let (done, fatal) = match guarded(|| exec_op(blobs.as_mut(), op)) {
+                Ok((done, err)) => (done, err.map(|e| (group_store_refusal(&e), e.to_string()))),
+                Err(text) => (
+                    BlobDone::Failed,
+                    Some((
+                        Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("the blob store panicked: {text}"),
+                        ),
+                        format!("the blob store panicked: {text}"),
+                    )),
+                ),
+            };
+            if let Some((refusal, reason)) = fatal {
+                group.trip_stop(refusal, reason, pool);
+            }
+            copier.store_done(shared.clock.now(), op_id, done, &mut out);
+            if !out.is_empty() {
+                handle_outputs(
+                    &shared,
+                    pool,
+                    group,
+                    blobs.as_mut(),
+                    &*links,
+                    &mut out,
+                    &mut pending_ops,
+                    &mut synced_targets,
+                    &mut encode_buf,
+                );
+            }
+        }
+
+        if worked || more_peers || !pending_ops.is_empty() {
+            continue;
+        }
+
+        group.sleeping.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let wake_now = group.has_work.swap(false, Ordering::AcqRel)
+            || (!requeued && group.has_follower_news())
+            || shared.workers_stop.load(Ordering::SeqCst)
+            || left();
+        if !wake_now {
+            let nap = Duration::from_nanos(next_tick.saturating_sub(shared.clock.now()))
+                .min(Duration::from_millis(50));
+            std::thread::park_timeout(nap);
+        }
+        group.sleeping.store(false, Ordering::SeqCst);
+    }
+
+    let shutting_down = Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
+    group.drain_all(&shared, true, &shutting_down);
 }
 
 #[cfg(test)]
@@ -1143,6 +2260,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn group_blob_peer_inbox_bounds_count_and_bytes_and_counts_drops() {
+        let g = GroupBlobs::new(4, 4, 2, 100, 1024, 10, true, None, Arc::new(Mutex::new(())));
+        let msg = BlobMessage {
+            cluster_id: 1,
+            partition: 0,
+            from: 1,
+            ask: 1,
+            body: zr_cluster::BlobBody::Have {
+                scope: 0,
+                blob: BlobRef {
+                    hash: [1; 32],
+                    len: 10,
+                },
+                sha256: [1; 32],
+                expires: 0,
+            },
+        };
+        // First oversized frame is admitted when inbox is empty, second drops on bytes.
+        assert!(g.push_peer(msg.clone(), 150));
+        assert!(!g.push_peer(msg.clone(), 10));
+        let mut drained = Vec::new();
+        assert!(!g.take_peers(&mut drained, 8));
+        assert_eq!(drained.len(), 1);
+
+        // Count cap of 2 drops the third frame even when bytes fit.
+        assert!(g.push_peer(msg.clone(), 20));
+        assert!(g.push_peer(msg.clone(), 20));
+        assert!(!g.push_peer(msg, 20));
+        assert_eq!(g.inbox_counts(), (3, 2));
     }
 }
 

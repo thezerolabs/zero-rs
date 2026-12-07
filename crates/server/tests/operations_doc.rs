@@ -378,12 +378,14 @@ fn every_health_entry_and_field_is_documented() {
         &health.last_dropped,
         &health.follower_lag,
         &health.command_latency,
+        &health.blobs_whole,
+        &health.blobs_wanted,
     );
     let runtime_rs = read_workspace(root, "crates/runtime/src/runtime.rs");
     let health_fields = extract_pub_struct_fields(production_source(&runtime_rs), "Health");
     assert!(
-        health_fields.len() >= 24,
-        "expected at least 24 Health fields, parsed {}",
+        health_fields.len() >= 26,
+        "expected at least 26 Health fields, parsed {}",
         health_fields.len()
     );
     for field in &health_fields {

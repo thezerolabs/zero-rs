@@ -174,8 +174,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     ///
     /// Each engine a replica builds gets a clone of its partition's hooks,
     /// so call this after [`Builder::hooks`]. A replica keeps its log in
-    /// the storage's [`Storage::replica`] directories, and cannot use a
-    /// blob store yet (D357).
+    /// the storage's [`Storage::replica`] directories. When a blob store is
+    /// configured, bodies are replicated to a quorum over `links` unless
+    /// [`BlobStore::shared_by_group`] is `true`.
     pub fn group(mut self, cfg: GroupConfig, links: Arc<dyn PeerLinks>) -> Self
     where
         H: Clone,
@@ -364,9 +365,6 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             threads => threads,
         };
         if let Some(setup) = group {
-            if blobs.is_some() {
-                return bad("a replica of a group cannot use a blob store yet");
-            }
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
             };
@@ -378,6 +376,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 clone_hooks,
                 views,
                 sinks,
+                blobs,
                 clock,
                 group: setup.cfg,
                 placement,
@@ -1511,6 +1510,8 @@ fn leave<A: App>(shared: &Shared<A>, thread: Thread) {
         }
     } else if let Some(worker) = number("zr-blobs-") {
         blob::leave(shared, worker);
+    } else if name == blob::COPIER_THREAD {
+        blob::leave_copier(shared);
     }
     if thread.leave() {
         report_left(shared, &name);
@@ -1572,6 +1573,10 @@ fn report_left<A: App>(shared: &Shared<A>, name: &str) {
         && let Some(blobs) = &shared.blobs
     {
         blobs.left_running(worker);
+    } else if name == blob::COPIER_THREAD
+        && let Some(blobs) = &shared.blobs
+    {
+        blobs.copier_failed(LEFT.to_string());
     } else if name == crate::watch::THREAD {
         *shared
             .watch_error
@@ -1769,12 +1774,14 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             part.scrub.recent().into_iter().map(move |d| (partition, d))
         })
         .collect();
-    let (blob_damage, last_blob_damage) = match &shared.blobs {
+    let (blob_damage, last_blob_damage, blobs_whole, blobs_wanted) = match &shared.blobs {
         Some(blobs) => (
             blobs.scrub.damage.load(Ordering::Relaxed),
             blobs.scrub.recent(),
+            blobs.blobs_whole(),
+            blobs.blobs_wanted(),
         ),
-        None => (0, Vec::new()),
+        None => (0, Vec::new(), true, 0),
     };
     let now = Instant::now();
     let stalled = shared
@@ -1833,6 +1840,8 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         log_damage,
         blob_damage,
         last_blob_damage,
+        blobs_whole,
+        blobs_wanted,
         stalled,
         left_running: shared.left_running.load(Ordering::SeqCst),
         windows,
@@ -2033,6 +2042,17 @@ pub struct Health {
     /// answer, in nanoseconds: sample count, p50, p99, p99.9 and maximum.
     /// Does not affect [`Health::is_ok`].
     pub command_latency: Latency,
+    /// Whether this node's blob store is whole (`true` when no blob store is
+    /// configured, on a single node, with a group-shared store, or once a
+    /// group replica has finished merging covering name lists from a quorum of
+    /// other whole replicas; `false` while catching up after a lost disk or
+    /// skipped pin checkpoint). Does not affect [`Health::is_ok`].
+    pub blobs_whole: bool,
+    /// Number of distinct blobs referenced by committed facts that group pin
+    /// followers are currently waiting on peers to supply or confirm absent.
+    /// Zero when staging or peer blob replication is inactive. Does not affect
+    /// [`Health::is_ok`].
+    pub blobs_wanted: usize,
 }
 
 impl Health {

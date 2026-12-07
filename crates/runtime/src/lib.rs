@@ -145,8 +145,9 @@
 //!
 //! `zero-rs-server` documents its `TlsLinks`. Another transport can be
 //! given as [`PeerLinks`], or as a [`LinkSecurity`] that sets up the
-//! connections of [`TcpLinks`]. A replica of a group cannot use a blob
-//! store yet (D357), and a group keeps its whole log (D355).
+//! connections of [`TcpLinks`]. When a blob store is attached to a group
+//! replica, bodies are replicated to a quorum over the peer links unless the
+//! store is shared by the group.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

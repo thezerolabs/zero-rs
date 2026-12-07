@@ -62,20 +62,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use zr_base::mpsc;
 use zr_cluster::{
-    Bounded, Config as ReplicaConfig, DiskDone, DiskOp, MAX_REPLICAS, Message, OpenReader, Output,
+    BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage, BlobStart, Bounded,
+    Config as ReplicaConfig, DiskDone, DiskOp, MAX_REPLICAS, Message, OpenReader, Output,
     ReadPoint, Replica, Role, Versions,
 };
 use zr_core::{
-    App, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal,
-    RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
+    App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
+    Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
 };
 use zr_engine::{
-    Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
-    Outcome, Replica as Standby, SharedView, SinkLead, ViewFollower,
+    BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, EngineConfig, EngineError,
+    EngineStats, Follower, Member, Outcome, Replica as Standby, SharedBlobStore, SharedView,
+    SinkLead, ViewFollower, Wanted,
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore};
+
+use crate::blob::{self, BlobShared, GroupBlobs};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
@@ -148,6 +152,27 @@ pub struct GroupConfig {
     /// waits for a fresh copy allows for a revocation it has not heard of.
     /// `None`, the default: four of partition 0's heartbeats.
     pub fresh_within: Option<Duration>,
+    /// Maximum upload offers waiting for peer blob durability quorum at once
+    /// before further uploads are refused as overloaded. Default `256`.
+    pub blob_offers: usize,
+    /// Maximum incoming blob bodies copied from peers concurrently. Default `4`.
+    pub blob_transfers: usize,
+    /// Maximum chunks requested ahead per incoming blob transfer. Default `4`.
+    pub blob_window: usize,
+    /// How long a group blob upload offer or remote load waits without peer
+    /// progress before timing out as overloaded. Default `5 s`.
+    pub blob_copy_timeout: Duration,
+    /// Maximum client blob loads waiting on a remote peer fetch at once before
+    /// further remote loads are refused as overloaded. Default `64`.
+    pub blob_fetch_waiting: usize,
+    /// Maximum peer blob messages queued in the copier inbox before excess
+    /// frames are dropped and counted without blocking consensus messages.
+    /// Default `4096`.
+    pub blob_inbox: usize,
+    /// Maximum total wire bytes queued in the copier inbox before excess
+    /// frames are dropped and counted. A single frame longer than this is
+    /// accepted only when the inbox is empty. Default `16 MiB`.
+    pub blob_inbox_bytes: usize,
 }
 
 fn as_is(_: &mut ReplicaConfig) {}
@@ -167,6 +192,13 @@ impl GroupConfig {
             disk_queue: 1 << 14,
             tune: as_is,
             fresh_within: None,
+            blob_offers: 256,
+            blob_transfers: 4,
+            blob_window: 4,
+            blob_copy_timeout: Duration::from_secs(5),
+            blob_fetch_waiting: 64,
+            blob_inbox: 4096,
+            blob_inbox_bytes: 16 << 20,
         }
     }
 
@@ -1260,12 +1292,15 @@ fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogR
     Ok(Box::new(Bounded::new(open()?, point.clone())))
 }
 
-/// Takes what arrives over the links and hands it to its partition.
+/// Takes what arrives over the links and hands it to its partition (or to the
+/// bounded peer blob inbox for blob frames).
 struct GroupInbound<A: App> {
     shared: Arc<Shared<A>>,
     cluster_id: u64,
     /// How this replica places keys.
     told: KeyPlacement,
+    /// Bounded peer blob inbox when this node replicates blobs over links.
+    blobs: Option<Arc<GroupBlobs>>,
 }
 
 /// How many of the peers refused for placing keys otherwise a runtime
@@ -1289,6 +1324,22 @@ impl<A: App> Inbound for GroupInbound<A> {
     }
 
     fn deliver(&self, version: u16, bytes: Bytes) {
+        if BlobMessage::is_blob(&bytes)
+            && bytes.first().is_some_and(|&tag| tag <= blob::LAST_BLOB_TAG)
+            && let Some(group_blobs) = self.blobs.as_ref()
+        {
+            match BlobMessage::decode(&bytes) {
+                Ok(message) => {
+                    if message.cluster_id == self.cluster_id {
+                        let _ = group_blobs.push_peer(message, bytes.len());
+                    }
+                }
+                Err(error) => {
+                    self.shared.peer_drops.dropped(version, &bytes, error);
+                }
+            }
+            return;
+        }
         // A message that cannot be read at the version of its link is
         // dropped, counted and kept for the health: one of a tag this node
         // does not know is what a newer node added, which this one does
@@ -1387,6 +1438,15 @@ struct GroupPart<A: App, H: Hooks<A>> {
     note_calls: u64,
     /// Last `unnoted_base` counter value published to `inbox`.
     last_unnoted: u64,
+    /// Latest timestamp a staged-blob sweep removed blobs before at open; no
+    /// record is stamped earlier than this.
+    swept: Timestamp,
+    /// Highest committed position observed for idle-partition stamping while
+    /// blob staging is enabled.
+    last_commit: Lsn,
+    /// Monotonic time when `last_commit` last advanced or an idle stamp record
+    /// was appended.
+    last_commit_at: Nanos,
 }
 
 /// Why a system record written by a primary that left its view is not
@@ -1555,6 +1615,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if self.catch_up.as_ref().is_some_and(|f| !f.is_empty()) {
             wait = wait.min(self.shared.cfg.follower_idle);
         }
+        if self.shared.pins.is_some() && self.member.engine().is_some() {
+            let every = u64::try_from(self.shared.cfg.sweep_every.as_nanos())
+                .unwrap_or(u64::MAX)
+                .max(MIN_TICK);
+            let due = self.last_commit_at.saturating_add(every);
+            wait = wait.min(Duration::from_nanos(due.saturating_sub(self.now())));
+        }
         wait
     }
 
@@ -1570,7 +1637,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// before it was sent.
     fn read_time(&mut self) {
         self.sent_by_time = self.shared.parts[self.id as usize].sent();
-        let wall = self.shared.clock.wall();
+        let wall = self.shared.clock.wall().max(self.swept);
         self.member.set_time(wall);
         self.replica.set_wall(wall.0 / 1_000_000);
     }
@@ -1660,12 +1727,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         // The system records written meanwhile go into the batch too.
         let wrote = self.system.is_some() && self.take_system_writes();
-        if taken > 0 || wrote || self.member.engine().is_some() {
+        let stamped = self.shared.pins.is_some() && self.maybe_stamp(now);
+        if taken > 0 || wrote || stamped || self.member.engine().is_some() {
             // The engine decides what it was given and what its timers
             // asked for, and its batch goes to the replica.
             self.after();
         }
-        worked |= taken > 0 || wrote;
+        worked |= taken > 0 || wrote || stamped;
         if worked || self.tables.is_some() {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
@@ -1691,6 +1759,33 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked |= self.settle_system();
         }
         worked
+    }
+
+    /// On an idle primary while staged-blob sweeping is active, appends one
+    /// empty record stamped with the engine's current time every `sweep_every`
+    /// so every replica's pin horizon moves forward even with no client writes.
+    fn maybe_stamp(&mut self, now: Nanos) -> bool {
+        if self.member.engine().is_none() {
+            self.last_commit_at = now;
+            return false;
+        }
+        let commit = self.replica.commit();
+        if commit > self.last_commit {
+            self.last_commit = commit;
+            self.last_commit_at = now;
+            return false;
+        }
+        if self.replica.head() > commit {
+            return false;
+        }
+        let every = u64::try_from(self.shared.cfg.sweep_every.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(MIN_TICK);
+        if now.saturating_sub(self.last_commit_at) < every {
+            return false;
+        }
+        self.last_commit_at = now;
+        self.member.stamp().is_ok()
     }
 
     /// Partition 0: writes the system records waiting in their slot, if
@@ -1845,11 +1940,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         follower.unpark();
                     }
                 }
-                Output::Committed { .. } => {
+                Output::Committed { lsn } => {
                     // A round: the commit point moved on the replica that
                     // leads. One move can cover several batches (DX22014).
                     if self.replica.role() == Role::Primary {
                         bump(&counts.rounds, 1);
+                    }
+                    if self.shared.pins.is_some() && lsn > self.last_commit {
+                        self.last_commit = lsn;
+                        self.last_commit_at = self.shared.clock.now();
                     }
                 }
                 Output::Role { view, role } => {
@@ -2566,6 +2665,7 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) clone_hooks: fn(&H) -> H,
     pub(crate) views: Vec<MakeView<A>>,
     pub(crate) sinks: Vec<MakeSink>,
+    pub(crate) blobs: Option<Box<dyn BlobStore>>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) group: GroupConfig,
     /// Where the group's keys go: its seed, which the storage keeps.
@@ -2665,6 +2765,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         clone_hooks,
         mut views,
         mut sinks,
+        mut blobs,
         clock,
         group,
         placement,
@@ -2686,6 +2787,85 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 .to_string(),
         ));
     }
+    if group.blob_offers == 0
+        || group.blob_transfers == 0
+        || group.blob_window == 0
+        || group.blob_fetch_waiting == 0
+        || group.blob_inbox == 0
+        || group.blob_inbox_bytes == 0
+        || group.blob_copy_timeout.is_zero()
+    {
+        return Err(RuntimeError::Config(
+            "the group: blob replication bounds and timeout must be greater than zero".to_string(),
+        ));
+    }
+    let shared_blob_store = blobs.as_ref().is_some_and(|store| store.shared_by_group());
+    let replicate_blobs = blobs.is_some() && !shared_blob_store;
+    let blob_cfg = if let Some(store) = blobs.as_ref().filter(|_| replicate_blobs) {
+        let timeout_ns = u64::try_from(group.blob_copy_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let retry_ns = 100_000_000u64.min((timeout_ns / 4).max(1));
+        let pause_ns = 1_000_000_000u64.min((timeout_ns / 2).max(retry_ns));
+        let mut bc = ClusterBlobConfig::new(group.cluster_id, group.me, seed(group.me, u32::MAX));
+        bc.scope = store.scope_check();
+        bc.offers = group.blob_offers;
+        bc.incoming = group.blob_transfers;
+        bc.window = group.blob_window;
+        bc.loads = group.blob_fetch_waiting;
+        bc.partitions = (cfg.partitions as usize).max(1);
+        bc.retry = retry_ns;
+        bc.pause = pause_ns;
+        bc.offer_timeout = timeout_ns;
+        bc.load_timeout = timeout_ns;
+        bc.validate()
+            .map_err(|why| RuntimeError::Config(format!("the group blobs: {why}")))?;
+        Some(bc)
+    } else {
+        None
+    };
+    let blob_members = if replicate_blobs {
+        Some(
+            BlobMembers::group(group.replicas)
+                .map_err(|why| RuntimeError::Config(format!("the group blobs: {why}")))?,
+        )
+    } else {
+        None
+    };
+    let swept = match &blobs {
+        Some(store) => store.swept().map_err(RuntimeError::Storage)?,
+        None => Timestamp(0),
+    };
+    let staging = A::TRACKS_BLOBS && blobs.as_ref().is_some_and(|store| store.stages());
+    let pins = staging.then(|| Arc::new(BlobPins::new(cfg.partitions)));
+    let wanted = (staging && replicate_blobs).then(|| {
+        let cap = blob_cfg.as_ref().map_or(1024, |c| c.wanted);
+        Arc::new(Wanted::new(cfg.partitions, cap, group.replicas > 1))
+    });
+    let sync_io = Arc::new(Mutex::new(()));
+    let copier_store = if let Some(store) = blobs.as_ref().filter(|_| replicate_blobs) {
+        let Some(handle) = store.share() else {
+            return Err(RuntimeError::Config(
+                "the group blob store gives no shared handle for peer replication".to_string(),
+            ));
+        };
+        Some(handle)
+    } else {
+        None
+    };
+    let mut pin_stores: Vec<SharedBlobStore> = Vec::new();
+    if let Some(store) = blobs.as_ref().filter(|_| staging) {
+        for _ in 0..threads.min(cfg.partitions as usize) {
+            let Some(handle) = store.share() else {
+                return Err(RuntimeError::Config(
+                    "the blob store stages, but gives no handle for pinning blobs: \
+                     that takes one for each follower thread besides the copier and blob workers'"
+                        .to_string(),
+                ));
+            };
+            pin_stores.push(Arc::new(Mutex::new(handle)));
+        }
+    }
+    let mut any_has_data = false;
+    let mut blob_parts: Vec<(PartitionId, Lsn, bool, Option<Lsn>)> = Vec::new();
     // The links say the group's cluster in their hello, unless they name
     // another, and then the node does not start.
     links
@@ -2746,6 +2926,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             CountedDir::over(dirs.meta.clone(), &tally),
         )
         .map_err(io)?;
+        let has_batches = !boot.batches.is_empty();
         tally.started(&found);
         // Without a standby that takes snapshots, the replica keeps its
         // whole log, and has no snapshot to send or to start from.
@@ -2796,6 +2977,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         })?;
                         let base = replica.base();
                         let point = ReadPoint::new();
+                        point.set_first(base.next());
+                        point.set(replica.readable());
                         let member = Member::new(engine_cfg, point.clone(), open_for_part.clone());
                         let (tx, rx) = mpsc::channel(request_queue);
                         let inbox =
@@ -2838,6 +3021,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     if let Some(t) = shared.parts[partition as usize].tables.get() {
                         member.set_residency(t.residency());
                     }
+                    let last_commit = replica.commit();
                     let part = GroupPart {
                         id: partition,
                         shared,
@@ -2871,6 +3055,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         sink_lead,
                         note_calls: 0,
                         last_unnoted: 0,
+                        swept,
+                        last_commit,
+                        last_commit_at: started,
                     };
                     part.run();
                 })
@@ -2905,6 +3092,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
             let base = replica.base();
             let point = ReadPoint::new();
+            point.set_first(base.next());
+            point.set(replica.readable());
             let member = Member::new(engine_cfg, point.clone(), open.clone());
             let (tx, rx) = mpsc::channel(cfg.request_queue);
             let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
@@ -3029,6 +3218,62 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             part.push_other(FollowerKind::Sink, Box::new(follower), cap);
         }
         part.sink_lead = sink_lead.clone();
+        let existing_sync = if replicate_blobs && group.replicas > 1 {
+            match blobs.as_ref() {
+                Some(store) => store.sync_mark(partition).map_err(RuntimeError::Storage)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let log_last = reader()?.last();
+        any_has_data |=
+            has_batches || base > Lsn::ZERO || log_last > Lsn::ZERO || newest > Lsn::ZERO;
+        let pin_slack = if cfg.snapshot_every > 0 {
+            cfg.snapshot_every.min(4096)
+        } else {
+            4096
+        };
+        let (start_pin, skipped) = if let Some(pins_ref) = &pins {
+            let store_handle = pin_stores[partition as usize % pin_stores.len()].clone();
+            if let Some(wanted_ref) = &wanted {
+                let (mut follower, skipped) = BlobPinFollower::new_group(
+                    app.clone(),
+                    partition,
+                    store_handle,
+                    reader()?,
+                    pins_ref.clone(),
+                    wanted_ref.clone(),
+                    first,
+                )
+                .map_err(failed)?;
+                follower = follower.with_sync_io(sync_io.clone());
+                follower.set_limits(1024, 4096, pin_slack);
+                let pin_at = follower.pinned_to();
+                part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+                (pin_at, skipped)
+            } else {
+                let mut follower = BlobPinFollower::new(
+                    app.clone(),
+                    partition,
+                    store_handle,
+                    reader()?,
+                    pins_ref.clone(),
+                    first,
+                )
+                .map_err(failed)?
+                .with_commit_horizon();
+                follower.set_limits(1024, 4096, pin_slack);
+                let pin_at = follower.pinned_to();
+                part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+                (pin_at, false)
+            }
+        } else {
+            (Lsn(first.0.saturating_sub(1)), false)
+        };
+        if replicate_blobs {
+            blob_parts.push((partition, start_pin, skipped, existing_sync));
+        }
         // Use the uncounted log directory for observability snapshots so
         // polling health or metrics does not inflate replica reader listings.
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(
@@ -3082,6 +3327,93 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         stores.push(o.store);
         followers.push(o.followers);
     }
+    let (group_blobs, copier_state) = if let (Some(bc), Some(members), Some(copier_store)) =
+        (blob_cfg, blob_members, copier_store)
+    {
+        let mut initial_sync: Vec<(u32, u64)> = Vec::new();
+        let start = if let Some(main_store) = blobs.as_mut() {
+            if group.replicas == 1 {
+                if !main_store.joined().map_err(RuntimeError::Storage)? {
+                    main_store.mark_joined().map_err(RuntimeError::Storage)?;
+                }
+                BlobStart::Whole
+            } else {
+                let joined = main_store.joined().map_err(RuntimeError::Storage)?;
+                let need_full_sync = !joined && (!group.new_group || any_has_data);
+                for &(partition, start_pin, skipped, existing_sync) in &blob_parts {
+                    if need_full_sync || skipped || existing_sync.is_some() {
+                        let target = start_pin.max(existing_sync.unwrap_or(Lsn::ZERO));
+                        main_store
+                            .save_sync_mark(partition, target)
+                            .map_err(RuntimeError::Storage)?;
+                        if let Some(w) = &wanted {
+                            w.record_initial_sync(partition, target);
+                        }
+                        initial_sync.push((partition, target.0));
+                    }
+                }
+                if initial_sync.is_empty() {
+                    if !joined {
+                        main_store.mark_joined().map_err(RuntimeError::Storage)?;
+                    }
+                    BlobStart::Whole
+                } else {
+                    let pins_for_list = if staging {
+                        initial_sync.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    BlobStart::NotWhole {
+                        pins: pins_for_list,
+                    }
+                }
+            }
+        } else {
+            BlobStart::Whole
+        };
+        let mut copier = BlobCopier::new(bc, 0, members, start)
+            .map_err(|why| RuntimeError::Config(format!("the group blobs: {why}")))?;
+        if let Some(w) = &wanted {
+            for p in 0..cfg.partitions {
+                let _ = copier.set_pin(p, w.pin(p).0);
+            }
+        }
+        let shared_group = Arc::new(GroupBlobs::new(
+            group.blob_offers,
+            group.blob_fetch_waiting,
+            group.blob_inbox,
+            group.blob_inbox_bytes,
+            cfg.max_blob,
+            cfg.engine.retry_after_ms,
+            copier.is_whole(),
+            wanted.clone(),
+            sync_io,
+        ));
+        (
+            Some(shared_group),
+            Some((copier_store, copier, initial_sync)),
+        )
+    } else {
+        (None, None)
+    };
+    let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
+    while blob_stores.len() < cfg.blob_workers {
+        match blob_stores.first().and_then(|first| first.share()) {
+            Some(more) => blob_stores.push(more),
+            None => break,
+        }
+    }
+    let blob_shared = (!blob_stores.is_empty()).then(|| {
+        let bs = BlobShared::new(
+            mpsc::channel(cfg.blob_queue),
+            blob_stores.len(),
+            cfg.max_blob,
+        );
+        match &group_blobs {
+            Some(gb) => bs.with_group(gb.clone()),
+            None => bs,
+        }
+    });
     let shared = Arc::new(Shared {
         app,
         clock,
@@ -3091,8 +3423,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
         next_edge: AtomicU32::new(0),
         embedded_share: EmbeddedShare::default(),
-        blobs: None,
-        pins: None,
+        blobs: blob_shared,
+        pins,
         sweep_error: Mutex::new(None),
         watch_error: Mutex::new(None),
         storage_not_local: storage.not_local(),
@@ -3150,6 +3482,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             if let Some(t) = shared.parts[partition].tables.get() {
                 u.member.set_residency(t.residency());
             }
+            let last_commit = u.replica.commit();
             let part = GroupPart {
                 id,
                 shared: shared.clone(),
@@ -3183,6 +3516,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 sink_lead,
                 note_calls: 0,
                 last_unnoted: 0,
+                swept,
+                last_commit,
+                last_commit_at: u.started,
             };
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let handle = runtime
@@ -3210,10 +3546,32 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         runtime.workers.push(handle);
     }
     load::spawn(&runtime.lease, &shared, loader_parts, &mut runtime.workers).map_err(thread)?;
+    for (index, store) in blob_stores.into_iter().enumerate() {
+        let shared = shared.clone();
+        let handle = runtime
+            .lease
+            .spawn(&format!("zr-blobs-{index}"), None, move || {
+                blob::run(shared, index, store)
+            })
+            .map_err(thread)?;
+        runtime.workers.push(handle);
+    }
+    if let Some((copier_store, copier, initial_sync)) = copier_state {
+        let shared = shared.clone();
+        let links = links.clone();
+        let handle = runtime
+            .lease
+            .spawn(blob::COPIER_THREAD, None, move || {
+                blob::run_copier(shared, copier_store, copier, links, initial_sync)
+            })
+            .map_err(thread)?;
+        runtime.workers.push(handle);
+    }
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
         told,
+        blobs: group_blobs,
     });
     links.start(inbound).map_err(thread)?;
     Ok(runtime)

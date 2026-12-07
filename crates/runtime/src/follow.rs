@@ -1299,6 +1299,11 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
         if progress {
             quick = false;
         }
+        if let Some(group_blobs) = shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+            && group_blobs.has_follower_news()
+        {
+            group_blobs.wake();
+        }
         if stopping {
             // The partitions have left. Read what they wrote last, but do
             // not hold the shutdown up for long: for the grace at most, and
