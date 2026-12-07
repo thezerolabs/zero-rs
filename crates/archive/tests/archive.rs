@@ -1,0 +1,1585 @@
+//! Integration tests for `zero-rs-archive`: golden formats, cross-replica
+//! byte determinism, deterministic cuts, local quota boundaries, second-copy
+//! read-back verification and safe eviction, damage detection, gap spans and
+//! peer repair, fail-stop without retries on `SimDisk`, crash cleanup, and
+//! restore/head tools.
+
+use std::sync::Arc;
+
+use sha2::{Digest as _, Sha256};
+use zero_rs_archive::{
+    Archive, ArchiveConfig, ArchiveError, ArchiveHealth, ArchiveQuota, CutPolicy, DamageKind,
+    Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, HeadComparison,
+    MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SEGMENT_LEN,
+    MANIFEST_TMP, MANIFEST_TRAILER_LEN, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, Manifest,
+    MemSecondCopy, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_OVERHEAD_LEN,
+    SEGMENT_TRAILER_LEN, SEGMENT_TRAILER_MAGIC, STREAM_READ_BUF_LEN, SecondCopy, SecondCopyKey,
+    SegmentHeader, SegmentMeta, compare_heads, decode_manifest, encode_manifest,
+    encode_record_header, encode_segment_header, encode_segment_trailer, hex_digest,
+    part_file_name, segment_file_name, verify_segment_bytes,
+};
+use zr_core::record::{RecordView, RecordWriter};
+use zr_core::{IdemKey, Lsn, Position, Timestamp};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
+
+fn encode_app_record(ts: Timestamp, seq: u64, body_len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let key = format!("tenant-a:acct-{}", seq % 7);
+    let reply = format!("ok-{seq}");
+    let idem = Some((
+        IdemKey(u128::from(seq) + 100),
+        b"tenant-a/user-1".as_slice(),
+    ));
+    let timer = seq.is_multiple_of(3).then_some(seq * 10);
+    let mut writer =
+        RecordWriter::begin_scoped(&mut out, ts, idem, timer, key.as_bytes(), reply.as_bytes());
+    writer.fact(|buf| {
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.resize(buf.len() + body_len, (seq as u8).wrapping_mul(31));
+    });
+    writer.fact(|buf| {
+        buf.extend_from_slice(b"audit-fact");
+    });
+    writer.finish();
+    out
+}
+
+fn read_raw_file(dir: &dyn Dir, name: &str) -> Vec<u8> {
+    let file = dir.open(name).expect("open raw file");
+    let len = usize::try_from(file.len().expect("file len")).expect("fits usize");
+    let mut buf = vec![0u8; len];
+    let n = file.read_at(0, &mut buf).expect("read raw file");
+    assert_eq!(n, len);
+    buf
+}
+
+fn overwrite_raw_file(dir: &dyn Dir, name: &str, bytes: &[u8]) {
+    let mut file = dir.open(name).expect("open raw file for overwrite");
+    file.set_len(bytes.len() as u64).expect("set_len");
+    file.write_at(0, bytes).expect("write raw bytes");
+    file.sync().expect("sync overwritten file");
+}
+
+fn flip_file_bit(dir: &dyn Dir, name: &str, offset: usize, mask: u8) {
+    let mut bytes = read_raw_file(dir, name);
+    bytes[offset] ^= mask;
+    overwrite_raw_file(dir, name, &bytes);
+}
+
+fn build_valid_segment(
+    partition: u32,
+    incarnation: u64,
+    prev_digest: Digest,
+    records: &[(Lsn, Timestamp, &[u8])],
+) -> Vec<u8> {
+    assert!(!records.is_empty());
+    let first_lsn = records[0].0;
+    let last_lsn = records[records.len() - 1].0;
+    let first_ts = records[0].1;
+    let last_ts = records[records.len() - 1].1;
+    let hdr = encode_segment_header(&SegmentHeader {
+        partition,
+        incarnation,
+        first_lsn,
+        prev_digest,
+    });
+    let mut out = Vec::new();
+    out.extend_from_slice(&hdr);
+    for &(lsn, ts, payload) in records {
+        let len_u32 = u32::try_from(payload.len()).expect("payload fits u32");
+        out.extend_from_slice(&encode_record_header(lsn, ts, len_u32));
+        out.extend_from_slice(payload);
+    }
+    let mut trailer_prefix = [0u8; SEGMENT_TRAILER_LEN - 32];
+    trailer_prefix[0..4].copy_from_slice(&SEGMENT_TRAILER_MAGIC);
+    trailer_prefix[4..12].copy_from_slice(&(records.len() as u64).to_le_bytes());
+    trailer_prefix[12..20].copy_from_slice(&last_lsn.0.to_le_bytes());
+    trailer_prefix[20..28].copy_from_slice(&first_ts.0.to_le_bytes());
+    trailer_prefix[28..36].copy_from_slice(&last_ts.0.to_le_bytes());
+    out.extend_from_slice(&trailer_prefix);
+    let digest: Digest = Sha256::digest(&out).into();
+    out.extend_from_slice(&digest);
+    out
+}
+
+#[derive(Copy, Clone)]
+enum ForgeMode {
+    FlipLastPayloadByte,
+    TruncateOneByte,
+    ReturnDifferentValidSegment,
+}
+
+struct ForgingSecondCopy {
+    inner: MemSecondCopy,
+    mode: ForgeMode,
+    alternate: Vec<u8>,
+}
+
+impl SecondCopy for ForgingSecondCopy {
+    fn put(&self, key: &SecondCopyKey, bytes: &[u8]) -> Result<(), ArchiveError> {
+        self.inner.put(key, bytes)
+    }
+
+    fn get(&self, key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+        let mut bytes = self.inner.get(key)?;
+        match self.mode {
+            ForgeMode::FlipLastPayloadByte => {
+                let idx = SEGMENT_HEADER_LEN + RECORD_HEADER_LEN;
+                bytes[idx] ^= 0x01;
+                Ok(bytes)
+            }
+            ForgeMode::TruncateOneByte => {
+                bytes.pop();
+                Ok(bytes)
+            }
+            ForgeMode::ReturnDifferentValidSegment => Ok(self.alternate.clone()),
+        }
+    }
+
+    fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+        self.inner.exists(key)
+    }
+}
+
+#[test]
+fn golden_segment_and_manifest_layout_and_sha256() {
+    let disk = SimDisk::new(1, SimClock::new(0));
+    let dir = disk.dir("golden");
+    let cfg = ArchiveConfig::new(
+        7,
+        42,
+        CutPolicy {
+            max_segment_bytes: 4096,
+            max_segment_age_ns: 60_000_000_000,
+        },
+        1024 * 1024,
+    );
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open");
+    let ts = Timestamp(1_700_000_000_000_000_000);
+    let payload = b"golden-payload";
+    assert_eq!(archive.append(Lsn(1), ts, payload).expect("append"), 0);
+    let meta = archive
+        .flush_segment()
+        .expect("flush")
+        .expect("closed segment");
+
+    let seg_bytes = read_raw_file(dir.as_ref(), &segment_file_name(Lsn(1)));
+    assert_eq!(seg_bytes.len(), 166);
+    assert_eq!(&seg_bytes[0..8], &SEGMENT_MAGIC);
+    assert_eq!(&seg_bytes[8..12], &1u32.to_le_bytes());
+    assert_eq!(&seg_bytes[12..16], &7u32.to_le_bytes());
+    assert_eq!(&seg_bytes[16..24], &42u64.to_le_bytes());
+    assert_eq!(&seg_bytes[24..32], &1u64.to_le_bytes());
+    assert_eq!(&seg_bytes[32..64], &GENESIS_DIGEST);
+    assert_eq!(&seg_bytes[64..72], &1u64.to_le_bytes());
+    assert_eq!(&seg_bytes[72..80], &ts.0.to_le_bytes());
+    assert_eq!(&seg_bytes[80..84], &14u32.to_le_bytes());
+    assert_eq!(&seg_bytes[84..98], payload);
+    assert_eq!(&seg_bytes[98..102], &SEGMENT_TRAILER_MAGIC);
+    assert_eq!(&seg_bytes[102..110], &1u64.to_le_bytes());
+    assert_eq!(&seg_bytes[110..118], &1u64.to_le_bytes());
+    assert_eq!(&seg_bytes[118..126], &ts.0.to_le_bytes());
+    assert_eq!(&seg_bytes[126..134], &ts.0.to_le_bytes());
+
+    let expected_seg_hex = "11f7c52d804b084c61de0428274bbf3421ad4c0f661bbf602f87191588a4103c";
+    assert_eq!(hex_digest(&meta.digest), expected_seg_hex);
+    assert_eq!(
+        hex_digest(&seg_bytes[134..166].try_into().expect("32 bytes")),
+        expected_seg_hex
+    );
+
+    let key = SecondCopyKey {
+        partition: 7,
+        first_lsn: Lsn(1),
+        digest: meta.digest,
+    };
+    assert_eq!(
+        key.object_name(),
+        format!("p000007/seg-00000000000000000001-{expected_seg_hex}.zra")
+    );
+
+    let man_bytes = read_raw_file(dir.as_ref(), MANIFEST_FILE);
+    assert_eq!(man_bytes.len(), 201);
+    assert_eq!(
+        man_bytes.len(),
+        MANIFEST_HEADER_LEN + MANIFEST_SEGMENT_LEN + MANIFEST_TRAILER_LEN
+    );
+    assert_eq!(&man_bytes[0..8], &MANIFEST_MAGIC);
+    assert_eq!(man_bytes[MANIFEST_HEADER_LEN + 112], FLAG_LOCAL);
+    let expected_man_hex = "57d0c07fe98f39e8a6f7a39123b1c6046ffb08edc51245f422c441c906e547f0";
+    assert_eq!(
+        hex_digest(&man_bytes[169..201].try_into().expect("32 bytes")),
+        expected_man_hex
+    );
+
+    // Round-trip helper encode_segment_trailer parity.
+    let verified = verify_segment_bytes(&seg_bytes, Some(7), Some(42)).expect("verify");
+    assert_eq!(
+        encode_segment_trailer(&verified.trailer),
+        seg_bytes[98..166]
+    );
+}
+
+#[test]
+fn two_replicas_different_batching_and_wall_clocks_write_identical_bytes() {
+    let clock_a = SimClock::new(1_000);
+    let clock_b = SimClock::new(9_000_000_000_000_000_000);
+    let disk_a = SimDisk::new(11, clock_a);
+    let disk_b = SimDisk::new(99, clock_b);
+    let dir_a = disk_a.dir("replica-a");
+    let dir_b = disk_b.dir("replica-b");
+
+    let cfg = ArchiveConfig::new(
+        3,
+        9,
+        CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 5_000_000,
+        },
+        1024 * 1024,
+    );
+    let mut rep_a = Archive::open(Arc::clone(&dir_a), cfg).expect("open a");
+    let mut rep_b = Archive::open(Arc::clone(&dir_b), cfg).expect("open b");
+
+    let records: Vec<(Lsn, Timestamp, Vec<u8>)> = (1..=35u64)
+        .map(|i| {
+            let ts = Timestamp(10_000_000 + i * 700_000);
+            let payload = encode_app_record(ts, i, (i as usize % 5) * 23);
+            (Lsn(i), ts, payload)
+        })
+        .collect();
+
+    // Replica A appends one by one.
+    for (lsn, ts, payload) in &records {
+        rep_a.append(*lsn, *ts, payload).expect("append a");
+    }
+
+    // Replica B appends in uneven bursts with a different reopen point.
+    let mut idx = 0usize;
+    let chunks = [5usize, 2, 9, 1, 7, 11];
+    for &step in &chunks {
+        let end = (idx + step).min(records.len());
+        for (lsn, ts, payload) in &records[idx..end] {
+            rep_b.append(*lsn, *ts, payload).expect("append b");
+        }
+        idx = end;
+    }
+    assert_eq!(idx, records.len());
+
+    assert!(rep_a.manifest().segments.len() >= 5);
+    assert_eq!(rep_a.manifest().segments, rep_b.manifest().segments);
+    assert_eq!(
+        compare_heads(&rep_a.head(), &rep_b.head()),
+        HeadComparison::Equal
+    );
+
+    for seg in &rep_a.manifest().segments {
+        let name = segment_file_name(seg.first_lsn);
+        let bytes_a = read_raw_file(dir_a.as_ref(), &name);
+        let bytes_b = read_raw_file(dir_b.as_ref(), &name);
+        assert_eq!(bytes_a, bytes_b, "segment {name} must match byte for byte");
+    }
+
+    // Restored payloads still parse as valid RecordView values.
+    let restored = rep_a
+        .restore_records(Lsn(1), None::<&MemSecondCopy>)
+        .expect("restore");
+    assert_eq!(restored.len(), rep_a.log_floor().0 as usize);
+    for (rec, (lsn, ts, raw)) in restored.iter().zip(records.iter()) {
+        assert_eq!(
+            rec.position,
+            Position {
+                partition: 3,
+                lsn: *lsn
+            }
+        );
+        assert_eq!(rec.timestamp, *ts);
+        assert_eq!(&rec.payload, raw);
+        let view = RecordView::parse(&rec.payload).expect("valid RecordView");
+        assert_eq!(view.at, *ts);
+        assert_eq!(view.facts().count(), 2);
+    }
+}
+
+#[test]
+fn deterministic_size_cuts_exact_overflow_and_single_oversized_record() {
+    let disk = SimDisk::new(2, SimClock::new(0));
+    // Overhead = 132 B. Each record adds 20 + payload.len().
+    let cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut archive = Archive::open(disk.dir("size"), cfg).expect("open");
+
+    // 132 + (20 + 10) = 162 < 200 -> stays open.
+    assert_eq!(
+        archive
+            .append(Lsn(1), Timestamp(1), &[1u8; 10])
+            .expect("r1"),
+        0
+    );
+    assert_eq!(archive.log_floor(), Lsn::ZERO);
+    assert_eq!(archive.open_record_count(), 1);
+
+    // 162 + (20 + 18) = 200 == 200 -> exact hit closes segment 1 immediately.
+    assert_eq!(
+        archive
+            .append(Lsn(2), Timestamp(2), &[2u8; 18])
+            .expect("r2"),
+        1
+    );
+    assert_eq!(archive.log_floor(), Lsn(2));
+    assert_eq!(archive.open_record_count(), 0);
+    assert_eq!(archive.manifest().segments[0].byte_len, 200);
+
+    // Empty payload record: 132 + 20 = 152 < 200 -> stays open.
+    assert_eq!(archive.append(Lsn(3), Timestamp(3), &[]).expect("r3"), 0);
+    // Overflow pre-cut + oversized single record: 132 + (20 + 100) = 252 > 200.
+    // Closes [3..=3] BEFORE writing 4, then closes [4..=4] immediately AFTER.
+    assert_eq!(
+        archive
+            .append(Lsn(4), Timestamp(4), &[4u8; 100])
+            .expect("r4"),
+        2
+    );
+    assert_eq!(archive.open_record_count(), 0);
+    assert_eq!(archive.manifest().segments.len(), 3);
+    assert_eq!(archive.manifest().segments[1].first_lsn, Lsn(3));
+    assert_eq!(archive.manifest().segments[1].last_lsn, Lsn(3));
+    assert_eq!(archive.manifest().segments[1].byte_len, 152);
+    assert_eq!(archive.manifest().segments[2].first_lsn, Lsn(4));
+    assert_eq!(archive.manifest().segments[2].last_lsn, Lsn(4));
+    assert_eq!(
+        archive.manifest().segments[2].byte_len,
+        (SEGMENT_OVERHEAD_LEN + RECORD_HEADER_LEN + 100) as u64
+    );
+    assert!(archive.verify_archive(None::<&MemSecondCopy>).is_ok());
+}
+
+#[test]
+fn deterministic_record_age_cuts_and_flat_or_out_of_order_timestamps() {
+    let disk = SimDisk::new(3, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 1024 * 1024,
+            max_segment_age_ns: 1_000,
+        },
+        1024 * 1024,
+    );
+    let mut archive = Archive::open(disk.dir("age"), cfg).expect("open");
+
+    assert_eq!(
+        archive.append(Lsn(1), Timestamp(5_000), b"a").expect("r1"),
+        0
+    );
+    // Out-of-order backwards timestamp: saturating_sub -> 0 < 1_000.
+    assert_eq!(
+        archive.append(Lsn(2), Timestamp(4_200), b"b").expect("r2"),
+        0
+    );
+    // Flat timestamp equal to first_ts.
+    assert_eq!(
+        archive.append(Lsn(3), Timestamp(5_000), b"c").expect("r3"),
+        0
+    );
+    // Just below threshold (999 ns).
+    assert_eq!(
+        archive.append(Lsn(4), Timestamp(5_999), b"d").expect("r4"),
+        0
+    );
+    assert_eq!(archive.log_floor(), Lsn::ZERO);
+
+    // Exact threshold (6_000 - 5_000 == 1_000) cuts [1..=4] before writing 5.
+    assert_eq!(
+        archive.append(Lsn(5), Timestamp(6_000), b"e").expect("r5"),
+        1
+    );
+    assert_eq!(archive.log_floor(), Lsn(4));
+    let seg = archive.manifest().segments[0];
+    assert_eq!(seg.first_timestamp, Timestamp(5_000));
+    assert_eq!(seg.last_timestamp, Timestamp(5_999));
+    assert_eq!(seg.record_count, 4);
+
+    // Second cut far ahead, with u64::MAX timestamp handled safely.
+    assert_eq!(
+        archive
+            .append(Lsn(6), Timestamp(u64::MAX), b"f")
+            .expect("r6"),
+        1
+    );
+    assert_eq!(archive.log_floor(), Lsn(5));
+    archive.flush_segment().expect("flush");
+    assert!(archive.verify_archive(None::<&MemSecondCopy>).is_ok());
+}
+
+#[test]
+fn reopen_rejects_mismatched_policy_partition_and_incarnation() {
+    let disk = SimDisk::new(4, SimClock::new(0));
+    let dir = disk.dir("cfg");
+
+    // Zero policy or zero local max rejected.
+    let bad_cut = ArchiveConfig::new(
+        1,
+        2,
+        CutPolicy {
+            max_segment_bytes: 0,
+            max_segment_age_ns: 0,
+        },
+        1024,
+    );
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), bad_cut),
+        Err(ArchiveError::Config(_))
+    ));
+    let bad_cap = ArchiveConfig::new(
+        1,
+        2,
+        CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 0,
+        },
+        0,
+    );
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), bad_cap),
+        Err(ArchiveError::Config(_))
+    ));
+
+    let good = ArchiveConfig::new(
+        1,
+        2,
+        CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 100,
+        },
+        4096,
+    );
+    let archive = Archive::open(Arc::clone(&dir), good).expect("initial open");
+    drop(archive);
+
+    let wrong_part = ArchiveConfig {
+        partition: 9,
+        ..good
+    };
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), wrong_part),
+        Err(ArchiveError::Config(_))
+    ));
+    let wrong_inc = ArchiveConfig {
+        incarnation: 3,
+        ..good
+    };
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), wrong_inc),
+        Err(ArchiveError::Config(_))
+    ));
+    let wrong_bytes = ArchiveConfig {
+        cut_policy: CutPolicy {
+            max_segment_bytes: 1024,
+            max_segment_age_ns: 100,
+        },
+        ..good
+    };
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), wrong_bytes),
+        Err(ArchiveError::Config(_))
+    ));
+    let wrong_age = ArchiveConfig {
+        cut_policy: CutPolicy {
+            max_segment_bytes: 512,
+            max_segment_age_ns: 0,
+        },
+        ..good
+    };
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), wrong_age),
+        Err(ArchiveError::Config(_))
+    ));
+
+    // Reopening with identical identity/policy and expanded local_max_bytes is allowed.
+    let expanded = ArchiveConfig {
+        local_max_bytes: 8192,
+        ..good
+    };
+    Archive::open(dir, expanded).expect("reopen with expanded quota");
+}
+
+#[test]
+fn out_of_order_append_rejected_without_latching_stopped() {
+    let disk = SimDisk::new(5, SimClock::new(0));
+    let cfg = ArchiveConfig::new(0, 0, CutPolicy::default(), 1024 * 1024);
+    let mut archive = Archive::open(disk.dir("ooo"), cfg).expect("open");
+
+    assert!(matches!(
+        archive.append(Lsn(0), Timestamp(1), b"x"),
+        Err(ArchiveError::OutOfOrder {
+            expected: Lsn(1),
+            found: Lsn(0)
+        })
+    ));
+    assert!(matches!(
+        archive.append(Lsn(2), Timestamp(1), b"x"),
+        Err(ArchiveError::OutOfOrder {
+            expected: Lsn(1),
+            found: Lsn(2)
+        })
+    ));
+    assert!(!archive.is_stopped());
+
+    archive.append(Lsn(1), Timestamp(1), b"ok").expect("r1");
+    assert!(matches!(
+        archive.append(Lsn(1), Timestamp(2), b"dup"),
+        Err(ArchiveError::OutOfOrder {
+            expected: Lsn(2),
+            found: Lsn(1)
+        })
+    ));
+    assert!(!archive.is_stopped());
+    archive.append(Lsn(2), Timestamp(2), b"ok2").expect("r2");
+}
+
+#[test]
+fn quota_exact_u128_boundaries_and_log_floor_pin() {
+    assert_eq!(ArchiveQuota::health_for(0, 0), ArchiveHealth::Full);
+    assert_eq!(ArchiveQuota::health_for(799, 1000), ArchiveHealth::Ok);
+    assert_eq!(ArchiveQuota::health_for(800, 1000), ArchiveHealth::Degraded);
+    assert_eq!(ArchiveQuota::health_for(949, 1000), ArchiveHealth::Degraded);
+    assert_eq!(ArchiveQuota::health_for(950, 1000), ArchiveHealth::Full);
+    assert_eq!(ArchiveQuota::health_for(1500, 1000), ArchiveHealth::Full);
+    assert_eq!(
+        ArchiveQuota::health_for(u64::MAX, u64::MAX),
+        ArchiveHealth::Full
+    );
+    assert_eq!(ArchiveQuota::new(799, 1000).used_percent_floor(), 79);
+    assert_eq!(ArchiveQuota::new(950, 1000).remaining_bytes(), 50);
+    assert!(ArchiveHealth::Full.blocks_primary_writes());
+    assert!(!ArchiveHealth::Degraded.blocks_primary_writes());
+    assert!(!ArchiveHealth::Ok.blocks_primary_writes());
+
+    // Live archive quota transitions: 5 segments of exactly 200 B each, cap = 1000 B.
+    let disk = SimDisk::new(6, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1000,
+    );
+    let mut archive = Archive::open(disk.dir("quota"), cfg).expect("open");
+
+    // Payload of 48 B -> 132 + 20 + 48 = 200 B exact single-record segment.
+    for i in 1..=3u64 {
+        assert_eq!(
+            archive
+                .append(Lsn(i), Timestamp(i), &[0xAA; 48])
+                .expect("append"),
+            1
+        );
+        assert_eq!(archive.log_floor(), Lsn(i));
+    }
+    assert_eq!(archive.local_bytes(), 600);
+    assert_eq!(archive.health(), ArchiveHealth::Ok);
+
+    // 4th segment reaches 800 / 1000 = 80% -> Degraded.
+    assert_eq!(
+        archive
+            .append(Lsn(4), Timestamp(4), &[0xAA; 48])
+            .expect("append 4"),
+        1
+    );
+    assert_eq!(archive.local_bytes(), 800);
+    assert_eq!(archive.health(), ArchiveHealth::Degraded);
+
+    // Open unclosed staging record does NOT advance log_floor or local_bytes.
+    assert_eq!(
+        archive
+            .append(Lsn(5), Timestamp(5), &[0xBB; 10])
+            .expect("append 5"),
+        0
+    );
+    assert_eq!(archive.log_floor(), Lsn(4));
+    assert_eq!(archive.local_bytes(), 800);
+    assert_eq!(archive.health(), ArchiveHealth::Degraded);
+
+    // Closing [5..=5] adds 162 B -> 962 / 1000 >= 95% -> Full.
+    archive.flush_segment().expect("flush");
+    assert_eq!(archive.log_floor(), Lsn(5));
+    assert_eq!(archive.local_bytes(), 962);
+    assert_eq!(archive.health(), ArchiveHealth::Full);
+    assert_eq!(archive.quota().health_with_extra(0), ArchiveHealth::Full);
+}
+
+#[test]
+fn second_copy_upload_forged_readback_refused_and_safe_eviction() {
+    let disk = SimDisk::new(7, SimClock::new(0));
+    let dir = disk.dir("remote");
+    let cfg = ArchiveConfig::new(
+        2,
+        1,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        200,
+    );
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open");
+    assert_eq!(
+        archive
+            .append(Lsn(1), Timestamp(10), &[0x55; 48])
+            .expect("append"),
+        1
+    );
+    assert_eq!(archive.health(), ArchiveHealth::Full);
+
+    // Eviction forbidden before verified upload.
+    assert!(matches!(
+        archive.evict_local(Lsn(1)),
+        Err(ArchiveError::EvictionForbidden {
+            first_lsn: Lsn(1),
+            ..
+        })
+    ));
+
+    // Forged bit-flip on read-back must fail and keep verified_remote = false.
+    let flip_store = ForgingSecondCopy {
+        inner: MemSecondCopy::new(),
+        mode: ForgeMode::FlipLastPayloadByte,
+        alternate: Vec::new(),
+    };
+    assert!(matches!(
+        archive.copy_and_verify(Lsn(1), &flip_store),
+        Err(ArchiveError::DigestMismatch {
+            first_lsn: Lsn(1),
+            ..
+        })
+    ));
+    assert!(!archive.manifest().segments[0].verified_remote);
+
+    // Truncated read-back must fail and keep verified_remote = false.
+    let trunc_store = ForgingSecondCopy {
+        inner: MemSecondCopy::new(),
+        mode: ForgeMode::TruncateOneByte,
+        alternate: Vec::new(),
+    };
+    assert!(matches!(
+        archive.copy_and_verify(Lsn(1), &trunc_store),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    assert!(!archive.manifest().segments[0].verified_remote);
+
+    // Different self-consistent segment returned on read-back must fail.
+    let alt_seg = build_valid_segment(
+        2,
+        1,
+        GENESIS_DIGEST,
+        &[(Lsn(1), Timestamp(10), &[0x77; 48])],
+    );
+    let swap_store = ForgingSecondCopy {
+        inner: MemSecondCopy::new(),
+        mode: ForgeMode::ReturnDifferentValidSegment,
+        alternate: alt_seg,
+    };
+    assert!(matches!(
+        archive.copy_and_verify(Lsn(1), &swap_store),
+        Err(ArchiveError::DigestMismatch {
+            first_lsn: Lsn(1),
+            ..
+        })
+    ));
+    assert!(!archive.manifest().segments[0].verified_remote);
+    assert!(!archive.is_stopped());
+
+    // Valid upload and full read-back verification.
+    let remote = MemSecondCopy::new();
+    let key = archive.copy_and_verify(Lsn(1), &remote).expect("copy");
+    assert_eq!(remote.len(), 1);
+    assert_eq!(remote.total_bytes(), 200);
+    assert!(remote.exists(&key).expect("exists"));
+    assert!(archive.manifest().segments[0].verified_remote);
+    assert_eq!(
+        archive.manifest().segments[0].flags(),
+        FLAG_LOCAL | FLAG_VERIFIED_REMOTE
+    );
+
+    // Reopen preserves verified_remote flag.
+    drop(archive);
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("reopen");
+    assert!(archive.manifest().segments[0].verified_remote);
+
+    // Evict local copy safely.
+    let freed = archive.evict_local(Lsn(1)).expect("evict");
+    assert_eq!(freed, 200);
+    assert_eq!(archive.local_bytes(), 0);
+    assert_eq!(archive.health(), ArchiveHealth::Ok);
+    assert!(archive.is_whole());
+    assert!(!dir.exists(&segment_file_name(Lsn(1))).expect("exists"));
+
+    // Double eviction refused.
+    assert!(matches!(
+        archive.evict_local(Lsn(1)),
+        Err(ArchiveError::EvictionForbidden {
+            first_lsn: Lsn(1),
+            ..
+        })
+    ));
+
+    // Verify without remote counts unchecked remote-only segment.
+    let rep_no_remote = archive.verify_archive(None::<&MemSecondCopy>);
+    assert!(rep_no_remote.is_ok());
+    assert_eq!(rep_no_remote.segments_checked, 0);
+    assert_eq!(rep_no_remote.remote_only_unchecked, 1);
+
+    // Verify with remote checks full remote bytes.
+    let rep_remote = archive.verify_archive(Some(&remote));
+    assert!(rep_remote.is_ok());
+    assert_eq!(rep_remote.segments_checked, 1);
+    assert_eq!(rep_remote.bytes_checked, 200);
+    assert_eq!(rep_remote.remote_only_unchecked, 0);
+
+    // Restore works through remote, and fails if remote is omitted.
+    assert!(matches!(
+        archive.restore_records(Lsn(1), None::<&MemSecondCopy>),
+        Err(ArchiveError::SecondCopy(_))
+    ));
+    let restored = archive
+        .restore_records(Lsn(1), Some(&remote))
+        .expect("restore remote");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].payload, vec![0x55; 48]);
+
+    // Tampered remote object caught by verify_archive.
+    let mut bad_remote_bytes = remote.get(&key).expect("get");
+    bad_remote_bytes[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN] ^= 0x80;
+    remote.put(&key, &bad_remote_bytes).expect("overwrite");
+    let bad_rep = archive.verify_archive(Some(&remote));
+    assert!(!bad_rep.is_ok());
+    assert_eq!(bad_rep.damage.len(), 1);
+    assert_eq!(bad_rep.damage[0].kind, DamageKind::RemoteMismatch);
+    assert_eq!(bad_rep.damage[0].first_lsn, Lsn(1));
+    assert_eq!(bad_rep.damage[0].last_lsn, Lsn(1));
+
+    // Missing remote object caught by verify_archive.
+    assert!(remote.remove(&key));
+    let miss_rep = archive.verify_archive(Some(&remote));
+    assert_eq!(miss_rep.damage.len(), 1);
+    assert_eq!(miss_rep.damage[0].kind, DamageKind::MissingRemote);
+
+    // Corrupted local file must never be uploaded to remote.
+    let dir2 = disk.dir("corrupt-upload");
+    let mut arch2 = Archive::open(Arc::clone(&dir2), cfg).expect("open 2");
+    arch2
+        .append(Lsn(1), Timestamp(1), &[0x11; 48])
+        .expect("append");
+    flip_file_bit(dir2.as_ref(), &segment_file_name(Lsn(1)), 90, 0x01);
+    let clean_remote = MemSecondCopy::new();
+    assert!(matches!(
+        arch2.copy_and_verify(Lsn(1), &clean_remote),
+        Err(ArchiveError::DigestMismatch { .. })
+    ));
+    assert!(clean_remote.is_empty());
+}
+
+#[test]
+fn damage_detection_header_payload_trailer_manifest_missing_and_broken_chain() {
+    let disk = SimDisk::new(8, SimClock::new(0));
+    let dir = disk.dir("damage");
+    let cfg = ArchiveConfig::new(
+        1,
+        5,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open");
+    for i in 1..=3u64 {
+        archive
+            .append(Lsn(i), Timestamp(i * 10), &[i as u8; 48])
+            .expect("append");
+    }
+    assert_eq!(archive.manifest().segments.len(), 3);
+    let seg1_name = segment_file_name(Lsn(1));
+    let seg2_name = segment_file_name(Lsn(2));
+    let seg1_good = read_raw_file(dir.as_ref(), &seg1_name);
+    let seg2_good = read_raw_file(dir.as_ref(), &seg2_name);
+
+    // 1. Header magic bit flip.
+    flip_file_bit(dir.as_ref(), &seg1_name, 0, 0x01);
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].first_lsn, Lsn(1));
+    assert_eq!(rep.damage[0].last_lsn, Lsn(1));
+    assert_eq!(rep.damage[0].kind, DamageKind::Corrupt);
+
+    // 2. Payload bit flip.
+    overwrite_raw_file(dir.as_ref(), &seg1_name, &seg1_good);
+    flip_file_bit(
+        dir.as_ref(),
+        &seg1_name,
+        SEGMENT_HEADER_LEN + RECORD_HEADER_LEN + 5,
+        0x40,
+    );
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].kind, DamageKind::DigestMismatch);
+
+    // 3. Trailer digest bit flip.
+    overwrite_raw_file(dir.as_ref(), &seg1_name, &seg1_good);
+    let last_byte = seg1_good.len() - 1;
+    flip_file_bit(dir.as_ref(), &seg1_name, last_byte, 0x02);
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].kind, DamageKind::DigestMismatch);
+
+    // 4. Trailer magic bit flip.
+    overwrite_raw_file(dir.as_ref(), &seg1_name, &seg1_good);
+    flip_file_bit(
+        dir.as_ref(),
+        &seg1_name,
+        seg1_good.len() - SEGMENT_TRAILER_LEN,
+        0x10,
+    );
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].kind, DamageKind::Corrupt);
+
+    // 5. Self-consistent segment 2 with wrong prev_digest -> BrokenChain!
+    overwrite_raw_file(dir.as_ref(), &seg1_name, &seg1_good);
+    let forged_seg2 = build_valid_segment(1, 5, [0xFF; 32], &[(Lsn(2), Timestamp(20), &[2u8; 48])]);
+    overwrite_raw_file(dir.as_ref(), &seg2_name, &forged_seg2);
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].first_lsn, Lsn(2));
+    assert_eq!(rep.damage[0].last_lsn, Lsn(2));
+    assert_eq!(rep.damage[0].kind, DamageKind::BrokenChain);
+
+    // 6. Missing local file -> MissingLocal.
+    overwrite_raw_file(dir.as_ref(), &seg2_name, &seg2_good);
+    dir.remove(&seg2_name).expect("remove seg2");
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].first_lsn, Lsn(2));
+    assert_eq!(rep.damage[0].last_lsn, Lsn(2));
+    assert_eq!(rep.damage[0].kind, DamageKind::MissingLocal);
+
+    // 7. Manifest bit flip rejected on reopen.
+    flip_file_bit(dir.as_ref(), MANIFEST_FILE, 12, 0x01);
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), cfg),
+        Err(ArchiveError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn untrusted_manifest_and_segment_decoders_reject_malformed_and_oom_inputs() {
+    // Empty and short slices.
+    assert!(matches!(
+        decode_manifest(&[]),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    assert!(matches!(
+        verify_segment_bytes(&[0u8; 100], None, None),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // OOM segment_count and gap_count rejected before allocation.
+    let mut oom = vec![0u8; MANIFEST_HEADER_LEN + MANIFEST_TRAILER_LEN];
+    oom[0..8].copy_from_slice(&MANIFEST_MAGIC);
+    oom[8..12].copy_from_slice(&1u32.to_le_bytes());
+    oom[24..32].copy_from_slice(&4096u64.to_le_bytes());
+    oom[40..44].copy_from_slice(&((MAX_MANIFEST_SEGMENTS as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        decode_manifest(&oom),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    oom[40..44].copy_from_slice(&0u32.to_le_bytes());
+    oom[44..48].copy_from_slice(&((MAX_MANIFEST_GAPS as u32) + 1).to_le_bytes());
+    assert!(matches!(
+        decode_manifest(&oom),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    oom[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    oom[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        decode_manifest(&oom),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Reserved flag bit rejected even with a freshly recomputed SHA-256.
+    let valid_seg = build_valid_segment(0, 0, GENESIS_DIGEST, &[(Lsn(1), Timestamp(1), b"a")]);
+    let verified = verify_segment_bytes(&valid_seg, Some(0), Some(0)).expect("verify");
+    let manifest = Manifest {
+        partition: 0,
+        incarnation: 0,
+        cut_policy: CutPolicy::default(),
+        generation: 1,
+        segments: vec![verified.to_meta(true, false)],
+        gaps: Vec::new(),
+    };
+    let mut encoded = encode_manifest(&manifest).expect("encode");
+    let flag_pos = MANIFEST_HEADER_LEN + 112;
+    encoded[flag_pos] = FLAG_LOCAL | 0x04;
+    let body_end = encoded.len() - MANIFEST_TRAILER_LEN;
+    let new_digest: Digest = Sha256::digest(&encoded[..body_end]).into();
+    encoded[body_end..].copy_from_slice(&new_digest);
+    assert!(matches!(
+        decode_manifest(&encoded),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Trailing byte rejected.
+    let mut trailing = encode_manifest(&manifest).expect("encode");
+    trailing.push(0);
+    assert!(matches!(
+        decode_manifest(&trailing),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Unrecorded hole between segments rejected.
+    let seg3_meta = SegmentMeta {
+        first_lsn: Lsn(3),
+        last_lsn: Lsn(3),
+        record_count: 1,
+        byte_len: verified.byte_len,
+        first_timestamp: Timestamp(3),
+        last_timestamp: Timestamp(3),
+        prev_digest: verified.trailer.digest,
+        digest: [0x33; 32],
+        local: true,
+        verified_remote: false,
+    };
+    let hole_manifest = Manifest {
+        segments: vec![verified.to_meta(true, false), seg3_meta],
+        ..manifest.clone()
+    };
+    assert!(matches!(
+        encode_manifest(&hole_manifest),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Overlapping gap and segment rejected.
+    let overlap_manifest = Manifest {
+        gaps: vec![GapSpan {
+            first_lsn: Lsn(1),
+            last_lsn: Lsn(2),
+            end_digest: GENESIS_DIGEST,
+        }],
+        ..manifest
+    };
+    assert!(matches!(
+        encode_manifest(&overlap_manifest),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Gap manifest encoded size check (56 + 48 + 32 = 136 bytes).
+    let gap_only = Manifest {
+        partition: 0,
+        incarnation: 0,
+        cut_policy: CutPolicy::default(),
+        generation: 1,
+        segments: Vec::new(),
+        gaps: vec![GapSpan {
+            first_lsn: Lsn(1),
+            last_lsn: Lsn(10),
+            end_digest: [0xAB; 32],
+        }],
+    };
+    let gap_bytes = encode_manifest(&gap_only).expect("encode gap manifest");
+    assert_eq!(
+        gap_bytes.len(),
+        MANIFEST_HEADER_LEN + MANIFEST_GAP_LEN + MANIFEST_TRAILER_LEN
+    );
+    assert_eq!(decode_manifest(&gap_bytes).expect("decode"), gap_only);
+
+    // Missing manifest.zrm while a closed .zra exists fails as Corrupt on open.
+    let disk = SimDisk::new(9, SimClock::new(0));
+    let dir = disk.dir("no-man");
+    let mut f = dir.create(&segment_file_name(Lsn(1))).expect("create");
+    f.write_at(0, &valid_seg).expect("write");
+    f.sync().expect("sync");
+    drop(f);
+    dir.sync().expect("dir sync");
+    let cfg = ArchiveConfig::new(0, 0, CutPolicy::default(), 1024 * 1024);
+    assert!(matches!(
+        Archive::open(dir, cfg),
+        Err(ArchiveError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn gap_spans_checkpoint_member_and_peer_repair_forward_reverse_and_middle() {
+    let disk = SimDisk::new(10, SimClock::new(0));
+    let dir_a = disk.dir("peer-a");
+    let dir_b = disk.dir("peer-b");
+
+    // 3 records of 10 B payload each -> 132 + 3*(20+10) = 222 B exact segment!
+    let cfg = ArchiveConfig::new(
+        4,
+        12,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut peer_a = Archive::open(Arc::clone(&dir_a), cfg).expect("open a");
+    for i in 1..=12u64 {
+        peer_a
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append a");
+    }
+    assert_eq!(peer_a.manifest().segments.len(), 4);
+    let seg1_bytes = peer_a.read_segment_bytes(Lsn(1)).expect("seg1");
+    let seg2_bytes = peer_a.read_segment_bytes(Lsn(4)).expect("seg2");
+    let seg3_bytes = peer_a.read_segment_bytes(Lsn(7)).expect("seg3");
+    let seg2_meta = peer_a.manifest().segments[1];
+    let seg3_meta = peer_a.manifest().segments[2];
+
+    // Peer B starts from a checkpoint at LSN 9 carrying seg3's ending digest.
+    let mut peer_b = Archive::open(Arc::clone(&dir_b), cfg).expect("open b");
+    peer_b
+        .record_gap_with_head(Lsn(1), Lsn(9), Some(seg3_meta.digest))
+        .expect("record gap");
+    assert!(!peer_b.is_whole());
+    assert_eq!(peer_b.expected_next_lsn(), Some(Lsn(10)));
+
+    // Continuing from LSN 10 produces byte-identical segment 4 and equal head!
+    for i in 10..=12u64 {
+        peer_b
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append b");
+    }
+    assert_eq!(
+        peer_b.read_segment_bytes(Lsn(10)).expect("b seg4"),
+        peer_a.read_segment_bytes(Lsn(10)).expect("a seg4")
+    );
+    assert_eq!(
+        compare_heads(&peer_a.head(), &peer_b.head()),
+        HeadComparison::Equal
+    );
+    assert!(!peer_b.head().is_whole);
+
+    // verify_archive reports exact gap 1..=9; restore refuses to cross gap.
+    let rep = peer_b.verify_archive(None::<&MemSecondCopy>);
+    assert!(!rep.is_ok());
+    assert_eq!(rep.damage.len(), 1);
+    assert_eq!(rep.damage[0].kind, DamageKind::Gap);
+    assert_eq!(rep.damage[0].first_lsn, Lsn(1));
+    assert_eq!(rep.damage[0].last_lsn, Lsn(9));
+    assert!(matches!(
+        peer_b.restore_records(Lsn(1), None::<&MemSecondCopy>),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    // Restoring strictly after the gap succeeds.
+    assert_eq!(
+        peer_b
+            .restore_records(Lsn(10), None::<&MemSecondCopy>)
+            .expect("restore tail")
+            .len(),
+        3
+    );
+
+    // Reject tampered bytes, wrong partition, wrong incarnation, wrong digest,
+    // wrong end_digest, and unanchored middle segment without modifying disk.
+    let mut tampered = seg3_bytes.clone();
+    tampered[90] ^= 0x01;
+    assert!(matches!(
+        peer_b.install_repaired_segment(&tampered, None),
+        Err(ArchiveError::DigestMismatch { .. })
+    ));
+    let wrong_part = build_valid_segment(
+        99,
+        12,
+        seg2_meta.digest,
+        &[
+            (Lsn(7), Timestamp(107), &[7u8; 10]),
+            (Lsn(8), Timestamp(108), &[8u8; 10]),
+            (Lsn(9), Timestamp(109), &[9u8; 10]),
+        ],
+    );
+    assert!(matches!(
+        peer_b.install_repaired_segment(&wrong_part, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    let wrong_chain_seg3 = build_valid_segment(
+        4,
+        12,
+        seg2_meta.digest,
+        &[
+            (Lsn(7), Timestamp(107), &[99u8; 10]),
+            (Lsn(8), Timestamp(108), &[8u8; 10]),
+            (Lsn(9), Timestamp(109), &[9u8; 10]),
+        ],
+    );
+    assert!(matches!(
+        peer_b.install_repaired_segment(&wrong_chain_seg3, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(matches!(
+        peer_b.install_repaired_segment(&seg2_bytes, Some([0xEE; 32])),
+        Err(ArchiveError::DigestMismatch { .. })
+    ));
+    assert!(matches!(
+        peer_b.install_repaired_segment(&seg2_bytes, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    assert!(!peer_b.is_stopped());
+    assert_eq!(peer_b.manifest().gaps.len(), 1);
+    assert!(
+        !dir_b
+            .exists(&segment_file_name(Lsn(4)))
+            .expect("not written")
+    );
+
+    // Middle repair WITH expected_digest splits [1..=9] into [1..=3] (pinned to seg1)
+    // and [7..=9] (pinned to seg3).
+    peer_b
+        .install_repaired_segment(&seg2_bytes, Some(seg2_meta.digest))
+        .expect("install seg2");
+    assert_eq!(peer_b.manifest().gaps.len(), 2);
+    assert_eq!(
+        peer_b.manifest().gaps[0].end_digest,
+        peer_a.manifest().segments[0].digest
+    );
+
+    // Forged seg1 is rejected automatically against the pinned left_gap.end_digest!
+    let forged_seg1 = build_valid_segment(
+        4,
+        12,
+        GENESIS_DIGEST,
+        &[
+            (Lsn(1), Timestamp(101), &[0xFF; 10]),
+            (Lsn(2), Timestamp(102), &[2u8; 10]),
+            (Lsn(3), Timestamp(103), &[3u8; 10]),
+        ],
+    );
+    assert!(matches!(
+        peer_b.install_repaired_segment(&forged_seg1, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+
+    // Finish gap healing in reverse order (seg3 then seg1) without expected_digest.
+    peer_b
+        .install_repaired_segment(&seg3_bytes, None)
+        .expect("install seg3");
+    assert!(!peer_b.is_whole());
+    peer_b
+        .install_repaired_segment(&seg1_bytes, None)
+        .expect("install seg1");
+    assert!(peer_b.is_whole());
+    assert!(peer_b.verify_archive(None::<&MemSecondCopy>).is_ok());
+    assert_eq!(
+        peer_b
+            .restore_records(Lsn(1), None::<&MemSecondCopy>)
+            .expect("b"),
+        peer_a
+            .restore_records(Lsn(1), None::<&MemSecondCopy>)
+            .expect("a")
+    );
+
+    // Corrupt a closed segment locally and heal it in place, preserving local_bytes.
+    let bytes_before = peer_b.local_bytes();
+    flip_file_bit(dir_b.as_ref(), &segment_file_name(Lsn(4)), 90, 0x04);
+    assert!(!peer_b.verify_archive(None::<&MemSecondCopy>).is_ok());
+    peer_b
+        .install_repaired_segment(&seg2_bytes, None)
+        .expect("heal seg2");
+    assert_eq!(peer_b.local_bytes(), bytes_before);
+    assert!(peer_b.verify_archive(None::<&MemSecondCopy>).is_ok());
+
+    // Evict seg1 to remote, then re-hydrate via install_repaired_segment:
+    // verified_remote must stay true.
+    let remote = MemSecondCopy::new();
+    peer_b.copy_and_verify(Lsn(1), &remote).expect("copy seg1");
+    peer_b.evict_local(Lsn(1)).expect("evict seg1");
+    assert_eq!(peer_b.local_bytes(), bytes_before - seg1_bytes.len() as u64);
+    let hydrated = peer_b
+        .install_repaired_segment(&seg1_bytes, None)
+        .expect("rehydrate seg1");
+    assert!(hydrated.local);
+    assert!(hydrated.verified_remote);
+    assert_eq!(peer_b.local_bytes(), bytes_before);
+}
+
+#[test]
+fn simdisk_fail_stop_write_sync_dir_sync_and_storage_full_no_retry() {
+    let base_cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 200,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+
+    // 1. write_fail -> latches stopped, zero retry.
+    let disk_w = SimDisk::new(21, SimClock::new(0));
+    let mut arch_w = Archive::open(disk_w.dir("w"), base_cfg).expect("open w");
+    disk_w.set_faults(Faults {
+        write_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let err = arch_w
+        .append(Lsn(1), Timestamp(1), b"hello")
+        .expect_err("write must fail");
+    assert!(matches!(err, ArchiveError::Io(_)));
+    assert!(arch_w.is_stopped());
+    assert!(arch_w.stop_reason().is_some());
+    let failed_writes = disk_w.stats().failed_writes;
+    assert_eq!(failed_writes, 1);
+    assert!(
+        arch_w
+            .append(Lsn(1), Timestamp(1), b"retry")
+            .expect_err("must stay stopped")
+            .is_stopped()
+    );
+    assert_eq!(disk_w.stats().failed_writes, failed_writes);
+
+    // 2. sync_fail -> latches stopped, zero retry.
+    let disk_s = SimDisk::new(22, SimClock::new(0));
+    let mut arch_s = Archive::open(disk_s.dir("s"), base_cfg).expect("open s");
+    arch_s
+        .append(Lsn(1), Timestamp(1), b"hello")
+        .expect("stage");
+    disk_s.set_faults(Faults {
+        sync_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let err = arch_s.flush_segment().expect_err("sync must fail");
+    assert!(matches!(err, ArchiveError::Io(_)));
+    assert!(arch_s.is_stopped());
+    assert_eq!(disk_s.stats().failed_syncs, 1);
+    assert!(arch_s.flush_segment().expect_err("stopped").is_stopped());
+    assert_eq!(disk_s.stats().failed_syncs, 1);
+
+    // 3. dir_sync_fail -> latches stopped, zero retry.
+    let disk_d = SimDisk::new(23, SimClock::new(0));
+    let mut arch_d = Archive::open(disk_d.dir("d"), base_cfg).expect("open d");
+    arch_d
+        .append(Lsn(1), Timestamp(1), b"hello")
+        .expect("stage");
+    disk_d.set_faults(Faults {
+        dir_sync_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let err = arch_d.flush_segment().expect_err("dir sync must fail");
+    assert!(matches!(err, ArchiveError::Io(_)));
+    assert!(arch_d.is_stopped());
+    assert_eq!(disk_d.stats().failed_dir_syncs, 1);
+    assert!(
+        arch_d
+            .append(Lsn(2), Timestamp(2), b"after")
+            .expect_err("stopped")
+            .is_stopped()
+    );
+    assert_eq!(disk_d.stats().failed_dir_syncs, 1);
+
+    // 4. StorageFull via SimDisk::set_room -> ArchiveError::StorageFull + stopped, zero retry.
+    let disk_f = SimDisk::new(24, SimClock::new(0));
+    let mut arch_f = Archive::open(disk_f.dir("f"), base_cfg).expect("open f");
+    disk_f.set_room(Some(10));
+    let err = arch_f
+        .append(Lsn(1), Timestamp(1), &[0x99; 48])
+        .expect_err("out of space");
+    assert!(err.is_storage_full());
+    assert!(arch_f.is_stopped());
+    assert_eq!(disk_f.stats().no_room, 1);
+    assert!(
+        arch_f
+            .append(Lsn(1), Timestamp(1), b"x")
+            .expect_err("stopped")
+            .is_stopped()
+    );
+    assert_eq!(disk_f.stats().no_room, 1);
+}
+
+#[test]
+fn simdisk_crash_cleanup_orphan_files_and_deterministic_replay() {
+    let cfg = ArchiveConfig::new(
+        0,
+        1,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+
+    // Reference uncrashed replica.
+    let ref_disk = SimDisk::new(30, SimClock::new(0));
+    let mut reference = Archive::open(ref_disk.dir("ref"), cfg).expect("open ref");
+    for i in 1..=6u64 {
+        reference
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("ref append");
+    }
+
+    // Crashing replica: closes [1..=3], stages [4..=5] unclosed in .part, plus
+    // leaves durable manifest.tmp and orphan seg-00000000000000000099.zra.
+    let disk = SimDisk::new(31, SimClock::new(0));
+    let dir = disk.dir("crash");
+    let mut crashed = Archive::open(Arc::clone(&dir), cfg).expect("open crash");
+    for i in 1..=5u64 {
+        crashed
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("append");
+    }
+    assert_eq!(crashed.log_floor(), Lsn(3));
+    assert_eq!(crashed.open_record_count(), 2);
+
+    let mut tmp = dir.create(MANIFEST_TMP).expect("create manifest.tmp");
+    tmp.write_at(0, b"partial-manifest").expect("write tmp");
+    tmp.sync().expect("sync tmp");
+    drop(tmp);
+
+    let orphan_name = segment_file_name(Lsn(99));
+    let mut orphan = dir.create(&orphan_name).expect("create orphan");
+    orphan.write_at(0, b"orphan-seg").expect("write orphan");
+    orphan.sync().expect("sync orphan");
+    drop(orphan);
+
+    let stale_part = part_file_name(Lsn(77));
+    let mut part = dir.create(&stale_part).expect("create stale part");
+    part.write_at(0, b"stale-part").expect("write part");
+    part.sync().expect("sync part");
+    drop(part);
+    dir.sync().expect("sync dir before crash");
+
+    drop(crashed);
+    drop(dir);
+    disk.crash();
+
+    let dir = disk.dir("crash");
+    let mut recovered = Archive::open(Arc::clone(&dir), cfg).expect("reopen after crash");
+    assert!(!dir.exists(MANIFEST_TMP).expect("tmp cleaned"));
+    assert!(!dir.exists(&orphan_name).expect("orphan cleaned"));
+    assert!(!dir.exists(&stale_part).expect("stale part cleaned"));
+    assert!(
+        !dir.exists(&part_file_name(Lsn(4)))
+            .expect("open part cleaned")
+    );
+    assert_eq!(recovered.log_floor(), Lsn(3));
+
+    // Replay from log_floor().next() reproduces exact identical segments and head.
+    let start = recovered.log_floor().next().0;
+    for i in start..=6u64 {
+        recovered
+            .append(Lsn(i), Timestamp(100 + i), &[i as u8; 10])
+            .expect("replay");
+    }
+    assert_eq!(
+        compare_heads(&recovered.head(), &reference.head()),
+        HeadComparison::Equal
+    );
+    assert_eq!(
+        recovered.read_segment_bytes(Lsn(4)).expect("rec seg2"),
+        reference.read_segment_bytes(Lsn(4)).expect("ref seg2")
+    );
+
+    // Mid-eviction fault: manifest commits local = false BEFORE dir.remove fails.
+    // Archive latches stopped, and reopening removes the unreferenced .zra cleanly.
+    let remote = MemSecondCopy::new();
+    recovered.copy_and_verify(Lsn(1), &remote).expect("copy");
+    disk.set_faults(Faults {
+        remove_fail: (1, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let evict_err = recovered.evict_local(Lsn(1)).expect_err("remove must fail");
+    assert!(matches!(evict_err, ArchiveError::Io(_)));
+    assert!(recovered.is_stopped());
+    assert!(
+        dir.exists(&segment_file_name(Lsn(1)))
+            .expect("file still present")
+    );
+
+    disk.set_faults(Faults::default());
+    drop(recovered);
+    drop(dir);
+    disk.crash();
+
+    let dir = disk.dir("crash");
+    let after_evict = Archive::open(Arc::clone(&dir), cfg).expect("reopen after mid-evict");
+    assert!(
+        !dir.exists(&segment_file_name(Lsn(1)))
+            .expect("evicted file reaped")
+    );
+    assert!(after_evict.is_whole());
+    assert_eq!(after_evict.local_bytes(), 222);
+    assert!(after_evict.verify_archive(Some(&remote)).is_ok());
+}
+
+#[test]
+fn restore_from_lsn_parity_and_head_comparisons() {
+    let disk = SimDisk::new(40, SimClock::new(0));
+    let cfg = ArchiveConfig::new(
+        5,
+        2,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut a = Archive::open(disk.dir("a"), cfg).expect("open a");
+    let mut b = Archive::open(disk.dir("b"), cfg).expect("open b");
+    assert_eq!(compare_heads(&a.head(), &b.head()), HeadComparison::Equal);
+
+    for i in 1..=9u64 {
+        a.append(Lsn(i), Timestamp(500 + i), &[i as u8; 10])
+            .expect("append a");
+    }
+    for i in 1..=6u64 {
+        b.append(Lsn(i), Timestamp(500 + i), &[i as u8; 10])
+            .expect("append b");
+    }
+    assert_eq!(
+        compare_heads(&a.head(), &b.head()),
+        HeadComparison::Ahead { delta_lsns: 3 }
+    );
+    assert_eq!(
+        compare_heads(&b.head(), &a.head()),
+        HeadComparison::Behind { delta_lsns: 3 }
+    );
+
+    // Divergent payload at the same last_lsn.
+    let mut c = Archive::open(disk.dir("c"), cfg).expect("open c");
+    for i in 1..=6u64 {
+        let byte = if i == 6 { 0xFF } else { i as u8 };
+        c.append(Lsn(i), Timestamp(500 + i), &[byte; 10])
+            .expect("append c");
+    }
+    assert_eq!(
+        compare_heads(&b.head(), &c.head()),
+        HeadComparison::Diverged
+    );
+
+    // Different partition or incarnation -> Diverged.
+    let other_part = Archive::open(
+        disk.dir("p6"),
+        ArchiveConfig {
+            partition: 6,
+            ..cfg
+        },
+    )
+    .expect("open p6");
+    let other_inc = Archive::open(
+        disk.dir("i9"),
+        ArchiveConfig {
+            incarnation: 9,
+            ..cfg
+        },
+    )
+    .expect("open i9");
+    assert_eq!(
+        compare_heads(&a.head(), &other_part.head()),
+        HeadComparison::Diverged
+    );
+    assert_eq!(
+        compare_heads(&a.head(), &other_inc.head()),
+        HeadComparison::Diverged
+    );
+
+    // Evict segment 1 ([1..=3]) to remote while keeping [4..=6] and [7..=9] local.
+    let remote = MemSecondCopy::new();
+    a.copy_and_verify(Lsn(1), &remote).expect("copy");
+    a.evict_local(Lsn(1)).expect("evict");
+
+    let all_from_zero = a.restore_records(Lsn::ZERO, Some(&remote)).expect("from 0");
+    let all_from_one = a.restore_records(Lsn(1), Some(&remote)).expect("from 1");
+    assert_eq!(all_from_zero.len(), 9);
+    assert_eq!(all_from_zero, all_from_one);
+
+    // Mid-segment start inside evicted segment (LSN 2..=9).
+    let from_two = a.restore_records(Lsn(2), Some(&remote)).expect("from 2");
+    assert_eq!(from_two.len(), 8);
+    assert_eq!(from_two[0].position.lsn, Lsn(2));
+    assert_eq!(from_two[7].position.lsn, Lsn(9));
+
+    // Exact local boundary (LSN 4..=9) does not even need remote!
+    let from_four = a
+        .restore_records(Lsn(4), None::<&MemSecondCopy>)
+        .expect("from 4 local only");
+    assert_eq!(from_four.len(), 6);
+    assert_eq!(from_four[0].position.lsn, Lsn(4));
+
+    // Past end returns empty.
+    assert!(
+        a.restore_records(Lsn(100), None::<&MemSecondCopy>)
+            .expect("past end")
+            .is_empty()
+    );
+}
+
+#[test]
+fn streaming_verify_large_payload_over_64kib_buffer() {
+    let disk = SimDisk::new(50, SimClock::new(0));
+    let dir = disk.dir("large");
+    let payload_len = STREAM_READ_BUF_LEN * 2 + 19_123;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| (i.wrapping_mul(17) ^ (i >> 8)) as u8)
+        .collect();
+
+    let cfg = ArchiveConfig::new(
+        0,
+        0,
+        CutPolicy {
+            max_segment_bytes: 1024 * 1024,
+            max_segment_age_ns: 0,
+        },
+        4 * 1024 * 1024,
+    );
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open");
+    archive
+        .append(Lsn(1), Timestamp(42), &payload)
+        .expect("append large");
+    archive.flush_segment().expect("flush");
+
+    let rep = archive.verify_archive(None::<&MemSecondCopy>);
+    assert!(rep.is_ok());
+    assert_eq!(rep.segments_checked, 1);
+
+    let restored = archive
+        .restore_records(Lsn(1), None::<&MemSecondCopy>)
+        .expect("restore large");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].payload, payload);
+
+    // Flip a single bit past the second 64 KiB chunk.
+    flip_file_bit(
+        dir.as_ref(),
+        &segment_file_name(Lsn(1)),
+        STREAM_READ_BUF_LEN * 2 + 500,
+        0x08,
+    );
+    let bad = archive.verify_archive(None::<&MemSecondCopy>);
+    assert_eq!(bad.damage.len(), 1);
+    assert_eq!(bad.damage[0].kind, DamageKind::DigestMismatch);
+
+    // restore_each must fail closed and deliver zero records.
+    let mut seen = 0usize;
+    let err = archive
+        .restore_each(Lsn(1), None::<&MemSecondCopy>, |_| {
+            seen += 1;
+            Ok(())
+        })
+        .expect_err("must fail on corrupt large segment");
+    assert!(matches!(err, ArchiveError::DigestMismatch { .. }));
+    assert_eq!(seen, 0);
+}
