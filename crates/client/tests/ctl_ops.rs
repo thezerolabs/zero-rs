@@ -496,14 +496,15 @@ impl FleetState {
                     );
                 };
                 if p.leader != node {
+                    let leader = p.leader;
                     let la = self
                         .admin_addrs
-                        .get(&p.leader)
+                        .get(&leader)
                         .map_or_else(|| "null".to_string(), |a| format!("\"{a}\""));
-                    return self.record_async_cmd(format!(
-                        "{{\"status\":\"refused\",\"reason\":\"not_primary\",\"leader\":{},\"leader_admin\":{la},\"detail\":\"not primary\"}}",
-                        p.leader
-                    ));
+                    let msg = format!(
+                        "{{\"status\":\"refused\",\"reason\":\"not_primary\",\"leader\":{leader},\"leader_admin\":{la},\"detail\":\"not primary\"}}"
+                    );
+                    return self.record_async_cmd(msg);
                 }
                 let Some(pos) = p
                     .members
@@ -543,10 +544,11 @@ impl FleetState {
                     && let Some(ret) = p.retired.get_mut(&node)
                 {
                     ret.forgotten = true;
-                    return self.record_async_cmd(format!(
-                        "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"forgotten\",\"partition\":{pid},\"deleted_data\":true,\"kept_tombstone\":true,\"epoch\":{}}}}}",
-                        ret.epoch
-                    ));
+                    let ep = ret.epoch;
+                    let msg = format!(
+                        "{{\"status\":\"done\",\"outcome\":{{\"kind\":\"forgotten\",\"partition\":{pid},\"deleted_data\":true,\"kept_tombstone\":true,\"epoch\":{ep}}}}}"
+                    );
+                    return self.record_async_cmd(msg);
                 }
                 self.record_async_cmd(
                     "{\"status\":\"refused\",\"reason\":\"not_retired\",\"detail\":\"partition not retired\"}"
