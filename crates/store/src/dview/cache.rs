@@ -876,6 +876,17 @@ impl OpenFileCache {
         drop(dropped);
     }
 
+    fn clear(&self) {
+        if self.limit == 0 {
+            return;
+        }
+        let old = {
+            let mut guard = self.lock();
+            std::mem::replace(&mut *guard, LruList::new())
+        };
+        drop(old);
+    }
+
     fn len(&self) -> u64 {
         if self.limit == 0 {
             return 0;
@@ -1022,6 +1033,16 @@ impl RunCaches {
     pub(crate) fn evict_run(&self, run: u64) {
         self.files.evict_run(run);
         self.blocks.evict_run(run);
+    }
+
+    /// Drops all idle pooled open file handles outside the pool mutex without
+    /// discarding cached blocks or counting capacity evictions.
+    ///
+    /// Called when [`super::runs::RunBack`] drops so closing a store releases
+    /// pooled file descriptors immediately while letting any outliving reader
+    /// continue serving warm blocks and reopening files on demand.
+    pub(crate) fn clear_files(&self) {
+        self.files.clear();
     }
 
     #[inline]

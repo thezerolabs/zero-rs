@@ -308,6 +308,12 @@ pub(crate) struct RunBack {
     work_written_bytes: u64,
 }
 
+impl Drop for RunBack {
+    fn drop(&mut self) {
+        self.caches.clear_files();
+    }
+}
+
 impl RunBack {
     fn run_config(&self) -> RunConfig {
         RunConfig {

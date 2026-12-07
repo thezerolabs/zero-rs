@@ -1831,7 +1831,7 @@ fn multi_seed_crash_matrix_with_leveled_merges() {
     let seeds: u64 = std::env::var("ZR_SIM_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .map_or(60, |n: u64| n.max(60));
+        .map_or(240, |n: u64| n.max(240));
     const ROUNDS: usize = 3;
     const COMMITS_PER_ROUND: usize = 14;
     let cfg = small_merge_config();
@@ -1937,11 +1937,24 @@ fn multi_seed_crash_matrix_with_leveled_merges() {
                 assert_eq!(store.damage(), None, "seed {seed} final marked");
                 let found = read_all(&store);
                 let found_cp = store.checkpoint().0;
-                let ok = (found == acked && found_cp == acked_cp)
-                    || in_doubt
-                        .as_ref()
-                        .is_some_and(|(dm, dcp)| found == *dm && found_cp == *dcp);
-                assert!(ok, "seed {seed} final mismatch");
+                if let Some((dm, dcp)) = in_doubt.take() {
+                    if found == dm && found_cp == dcp {
+                        counts.survived += 1;
+                    } else {
+                        assert_eq!(
+                            (found, found_cp),
+                            (acked, acked_cp),
+                            "seed {seed} final mismatch"
+                        );
+                        counts.lost += 1;
+                    }
+                } else {
+                    assert_eq!(
+                        (found, found_cp),
+                        (acked, acked_cp),
+                        "seed {seed} final mismatch"
+                    );
+                }
                 assert_no_orphans(&disk, &format!("seed {seed} final"));
                 assert_eq!(disk.take_rewrites(), [], "seed {seed} rewrites");
             }
@@ -2275,7 +2288,6 @@ fn every_fault_alone_and_combined_with_leveled_merges() {
             let disk = SimDisk::new(80_000 + cidx as u64 * 100 + seed, SimClock::new(0));
             disk.set_faults(faults.clone());
             let mut rng = Rng::new(seed ^ 0xdead_0000 ^ cidx as u64);
-            let mut acked = BTreeMap::new();
             let mut acked_cp = 0u64;
             let mut history: Vec<ModelState> = vec![(BTreeMap::new(), 0)];
             let mut in_doubt: Option<ModelState> = None;
@@ -2299,31 +2311,32 @@ fn every_fault_alone_and_combined_with_leveled_merges() {
                     break 'rounds;
                 }
                 let mut scanned = BTreeMap::new();
-                match store.scan(b"", &mut |k, v| {
+                let mut acked = match store.scan(b"", &mut |k, v| {
                     scanned.insert(k.to_vec(), v.to_vec());
                     true
                 }) {
                     Ok(()) => {
                         let cp = store.checkpoint().0;
-                        if let Some((dm, dcp)) = &in_doubt
+                        let settled = if let Some((dm, dcp)) = &in_doubt
                             && cp == *dcp
                             && scanned == *dm
                         {
-                            acked = dm.clone();
                             acked_cp = *dcp;
-                            history.push((acked.clone(), acked_cp));
+                            history.push((dm.clone(), acked_cp));
+                            dm.clone()
                         } else if let Some(pos) =
                             history.iter().rposition(|(m, c)| *c == cp && *m == scanned)
                         {
                             history.truncate(pos + 1);
-                            acked = scanned;
                             acked_cp = cp;
+                            scanned
                         } else {
                             panic!(
                                 "{what}: wrong or unacknowledged state served silently (cp={cp}, acked_cp={acked_cp})"
                             );
-                        }
+                        };
                         in_doubt = None;
+                        settled
                     }
                     Err(StoreError::Corrupt(_)) => {
                         saw_mark.store(true, Ordering::Relaxed);
@@ -2335,7 +2348,7 @@ fn every_fault_alone_and_combined_with_leveled_merges() {
                         continue;
                     }
                     Err(e) => panic!("{what}: unexpected scan error: {e}"),
-                }
+                };
                 for _ in 0..14 {
                     let (b, next_cp) = next_small_batch(&mut rng, acked_cp);
                     match store.commit(&b, Lsn(next_cp)) {
