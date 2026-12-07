@@ -9,8 +9,8 @@ use zr_cluster::{
     ChangeKind, EntryBody, GroupRecord, IncarnationCause, IncarnationChange, MemberChange,
     MemberRole, Members, Role, parse_incarnation_batch_body,
 };
-use zr_core::record::RecordView;
-use zr_core::{Nanos, Promise};
+use zr_core::record::{RecordView, RecordWriter};
+use zr_core::{Nanos, Promise, Timestamp};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchHeader, BatchMark, batch_header_hash_for, batch_records};
 
@@ -201,10 +201,38 @@ pub(crate) fn payload(op: u64, j: u16, pad: usize) -> Vec<u8> {
     p
 }
 
-fn parse(record: &[u8]) -> Option<(u64, u16)> {
+/// Wraps [`payload`] in a version-1 [`RecordWriter`] record carrying timestamp
+/// `at`, so raw-mode replicated-memory tests provide valid record timestamps
+/// when deciding incarnation entries and noting snapshot times.
+pub(crate) fn payload_record(op: u64, j: u16, pad: usize, at: Timestamp) -> Vec<u8> {
+    let inner = payload(op, j, pad);
+    let mut out = Vec::with_capacity(inner.len() + 32);
+    let mut writer = RecordWriter::begin(&mut out, at, None, None, b"sim", &[]);
+    writer.fact(|buf| buf.extend_from_slice(&inner));
+    writer.finish();
+    out
+}
+
+fn parse_raw(record: &[u8]) -> Option<(u64, u16)> {
     let op = u64::from_le_bytes(record.get(..8)?.try_into().ok()?);
     let j = u16::from_le_bytes(record.get(8..10)?.try_into().ok()?);
     (payload(op, j, record.len() - 10) == record).then_some((op, j))
+}
+
+fn parse(record: &[u8]) -> Option<(u64, u16)> {
+    if let Some(found) = parse_raw(record) {
+        return Some(found);
+    }
+    let view = RecordView::parse(record).ok()?;
+    if view.key != b"sim" {
+        return None;
+    }
+    let mut facts = view.facts();
+    let first = facts.next()?;
+    if facts.next().is_some() {
+        return None;
+    }
+    parse_raw(first)
 }
 
 /// A write a replica took.

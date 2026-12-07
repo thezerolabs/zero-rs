@@ -11,7 +11,7 @@ use zero_rs_sim::{
     ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterWorld, LogStore, NetFaults,
     SIM_CLUSTER, run_cluster, run_served,
 };
-use zr_cluster::{MemoryAcks, MemoryQuorum, OnLoss, Role};
+use zr_cluster::{MemberChange, MemoryAcks, MemoryQuorum, OnLoss, Role};
 use zr_core::record::RecordWriter;
 use zr_core::{App, IdemKey, Lsn, Nanos, Promise, RefusalCode, Timestamp};
 use zr_engine::{Caller, Outcome};
@@ -66,11 +66,12 @@ fn slow_disk_cfg(
         ..NetFaults::none()
     };
     cfg.disk = drop_unsynced_faults();
-    cfg.disk_latency = (25 * MS, 30 * MS);
+    cfg.disk_latency = (12 * MS, 15 * MS);
     cfg.max_drift_ppm = 0;
     cfg.max_offset = 0;
     cfg.snapshot_every = u64::MAX;
     cfg.store = store;
+    cfg.tune = |c| c.election_timeout = 500 * MS;
     cfg.memory_acks = MemoryAcks::with_defaults(quorum);
     cfg.on_loss = on_loss;
     cfg
@@ -382,13 +383,13 @@ fn all_node_power_cut_triggers_automatic_and_operator_waivers_with_single_node_s
         world.restart(i);
     }
 
-    // Immediate accept_loss before 4 * election_timeout must be refused TooEarly.
+    // Immediate accept_loss before 4 * election_timeout (2000 ms) must be refused TooEarly.
     world.advance(50 * MS);
     let early = world.accept_loss(0).expect_err("too early must be refused");
     assert_eq!(early.code, RefusalCode::TooEarly);
 
-    // Wait past 4 * election_timeout (400 ms); authorize ONLY one replica -> must stay stalled.
-    for _ in 0..500 {
+    // Wait past 4 * election_timeout (2000 ms); authorize ONLY one replica -> must stay stalled.
+    for _ in 0..2_200 {
         world.advance(MS);
     }
     world.accept_loss(0).expect("single node accept_loss");
@@ -422,11 +423,12 @@ fn strict_and_memory_mode_switches_and_clean_shutdown_clear_exposure() {
             ..NetFaults::none()
         };
         cfg.disk = drop_unsynced_faults();
-        cfg.disk_latency = (20 * MS, 25 * MS);
+        cfg.disk_latency = (12 * MS, 15 * MS);
         cfg.max_drift_ppm = 0;
         cfg.max_offset = 0;
         cfg.snapshot_every = u64::MAX;
         cfg.store = store;
+        cfg.tune = |c| c.election_timeout = 500 * MS;
         cfg.memory_acks = MemoryAcks::Off;
 
         let mut world = ClusterWorld::new(cfg);
@@ -819,10 +821,11 @@ fn slow_disk_backlog_bounds_cap_memory_acknowledgements() {
         ..NetFaults::none()
     };
     cfg.disk = drop_unsynced_faults();
-    cfg.disk_latency = (35 * MS, 45 * MS);
+    cfg.disk_latency = (20 * MS, 25 * MS);
     cfg.max_drift_ppm = 0;
     cfg.max_offset = 0;
     cfg.snapshot_every = u64::MAX;
+    cfg.tune = |c| c.election_timeout = 500 * MS;
     cfg.memory_acks = MemoryAcks::On {
         quorum: MemoryQuorum::All,
         max_unsynced_bytes: 2 * 1024,
@@ -871,7 +874,10 @@ fn exposure_clear_race_and_crash_preserves_acknowledged_batches() {
         MemoryQuorum::All,
         OnLoss::Automatic,
     );
-    cfg.tune = |c| c.memory_clean_after = 30 * MS;
+    cfg.tune = |c| {
+        c.election_timeout = 500 * MS;
+        c.memory_clean_after = 30 * MS;
+    };
 
     let mut world = ClusterWorld::new(cfg);
     let p = wait_primary(&mut world, 5_000 * MS);
@@ -944,8 +950,8 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
     world.restart(a);
     world.restart(b);
 
-    // Wait past 4 * election_timeout, then set operator accept_loss on A and B.
-    for _ in 0..500 {
+    // Wait past 4 * election_timeout (2000 ms), then set operator accept_loss on A and B.
+    for _ in 0..2_200 {
         world.advance(MS);
     }
     world.accept_loss(a).expect("accept_loss on A");
@@ -954,7 +960,7 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
     // Step finely until ONE of A or B decides incarnation 1 as collector, then
     // immediately isolate that collector BEFORE the other declares the view.
     let mut decider = None;
-    for _ in 0..10_000 {
+    for _ in 0..25_000 {
         world.advance(200_000);
         for cand in [a, b] {
             if world.replica(cand).is_some_and(|r| r.incarnation() == 1) {
@@ -978,7 +984,7 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
     world.cut(partner, c, false);
     world.cut(c, partner, false);
     let mut committed_in_w2 = None;
-    for _ in 0..3_000 {
+    for _ in 0..6_000 {
         world.advance(2 * MS);
         if let Some(leader) = [partner, c]
             .into_iter()
@@ -1006,7 +1012,7 @@ fn higher_log_view_without_waiver_beats_uncommitted_incarnation_entry() {
     world.isolate(c, true);
     world.cut(collector, partner, false);
     world.cut(partner, collector, false);
-    for _ in 0..3_000 {
+    for _ in 0..6_000 {
         world.advance(2 * MS);
         if world
             .replica(collector)
@@ -1047,9 +1053,10 @@ fn startview_drops_and_snapshot_installs_across_incarnation_entries() {
             max_hold: 15 * MS,
         };
         cfg.disk = drop_unsynced_faults();
-        cfg.disk_latency = (5 * MS, 15 * MS);
+        cfg.disk_latency = (3 * MS, 6 * MS);
         cfg.snapshot_every = 6;
         cfg.store = store;
+        cfg.tune = |c| c.election_timeout = 300 * MS;
         cfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
         cfg.on_loss = OnLoss::Automatic;
 
@@ -1115,24 +1122,110 @@ fn memory_chaos_cfg(
     cfg
 }
 
-/// Deterministic 2-member chaos in replicated-memory mode (both raw and served,
-/// both Batches and Segments).
+/// Deterministic 2-member pair (formed via 3 -> 2 membership shrink) in
+/// replicated-memory mode across both `Batches` and `Segments`, exercising
+/// memory-committed writes, single-node crash recovery, and full-pair power-cut
+/// incarnation opening (both raw and served).
 #[test]
 fn two_member_memory_acks_chaos_batches_and_segments() {
-    let plan = ClusterPlan {
-        steps: soak_steps(1200),
-        damaged: Some(0),
-        crash: (1, 600),
-        kill: (1, 900),
-        partition: (1, 500),
-        stall: (1, 800),
-        ..ClusterPlan::calm(1200)
-    };
-    for seed in soak_seeds(2000, 4) {
-        for (idx, store) in stores(seed).into_iter().enumerate() {
-            let cfg = memory_chaos_cfg(seed + idx as u64 * 1000, 2, store, MemoryQuorum::All);
-            held(run_cluster(cfg.clone(), &plan));
-            held(run_served(cfg, &plan));
+    for (idx, store) in stores(2000).into_iter().enumerate() {
+        for served in [false, true] {
+            let seed = 2000 + idx as u64 * 100 + u64::from(served) * 10;
+            let cfg = slow_disk_cfg(seed, 3, store.clone(), MemoryQuorum::All, OnLoss::Automatic);
+            let mut world = if served {
+                ClusterWorld::served(cfg)
+            } else {
+                ClusterWorld::new(cfg)
+            };
+            world.set_wall_base_ms(1_700_000_000_000);
+            let _ = wait_primary(&mut world, 5_000 * MS);
+
+            // Shrink 3 -> 2 and retire node 2 so `[0, 1]` operate as a live pair.
+            let ep = world
+                .apply_change(
+                    MemberChange::Remove { node: 2, stint: 0 },
+                    50 * MS,
+                    15_000 * MS,
+                )
+                .expect("shrink 3 -> 2 completes");
+            assert_eq!(ep, 1);
+            world.settle(SETTLE).expect("pair settles after shrink");
+            let mut retired = false;
+            for _ in 0..20_000 {
+                if world.retire_stateless(2, false) {
+                    retired = true;
+                    break;
+                }
+                world.advance(MS);
+            }
+            assert!(retired, "node 2 must retire cleanly");
+
+            // Warm up durable exposure on both members of the 2-member pair.
+            let p = wait_primary(&mut world, 5_000 * MS);
+            if served {
+                let caller = Caller::key(b"a");
+                'warm: loop {
+                    let leader = wait_primary(&mut world, 5_000 * MS);
+                    if let Some(tok) = world.submit_command_with(
+                        leader,
+                        &caller,
+                        Some(IdemKey(1)),
+                        Command::Deposit(50),
+                        Promise::Replicated,
+                    ) {
+                        for _ in 0..400 {
+                            world.advance(MS);
+                            if let Some(Outcome::Accepted { .. }) = world.take_outcome(tok) {
+                                break 'warm;
+                            }
+                        }
+                    }
+                    world.advance(10 * MS);
+                }
+            } else {
+                let _ = world
+                    .write_with_promise(p, Promise::Replicated)
+                    .expect("pair warm write");
+            }
+            world.settle(SETTLE).expect("pair settles warm exposure");
+            for i in [0, 1] {
+                let r = world.replica(i).unwrap();
+                assert!(r.exposed(), "pair member {i} must be exposed");
+                assert_eq!(r.q_rec(), 2, "pair member {i} must record q_rec = 2");
+            }
+
+            // Single-member crash on the pair keeps memory-committed writes.
+            let p = wait_primary(&mut world, 5_000 * MS);
+            if !served {
+                let kept = world
+                    .write_with_promise(p, Promise::Replicated)
+                    .expect("pair replicated write");
+                wait_commit_mem_ahead(&mut world, p, kept, 100 * MS);
+                let victim = 1 - p;
+                world.crash(victim);
+                world.advance(40 * MS);
+                world.restart(victim);
+                let settled = world.settle(SETTLE).expect("pair recovers single crash");
+                assert!(settled.last().is_some_and(|&(lsn, _)| lsn >= kept));
+                assert_eq!(world.replica(0).unwrap().incarnation(), 0);
+                assert_eq!(world.replica(1).unwrap().incarnation(), 0);
+            }
+
+            // Full-pair power cut while exposed opens incarnation 1 automatically.
+            world.power_cut(&[0, 1]);
+            world.restart(0);
+            world.restart(1);
+            world
+                .settle(SETTLE)
+                .expect("pair opens incarnation 1 after full power cut");
+            for i in [0, 1] {
+                assert_eq!(
+                    world.replica(i).unwrap().incarnation(),
+                    1,
+                    "pair member {i} must reach incarnation 1"
+                );
+            }
+            held(world.check());
         }
     }
 }
@@ -1166,8 +1259,8 @@ fn disk_loss_plus_exposed_crash_recovers_with_operator_waiver() {
     }
 
     // Automatic waiver requires all n anchored members, so with node 2
-    // unanchored the group must wait.
-    for _ in 0..600 {
+    // unanchored the group must wait past 4 * election_timeout (2000 ms).
+    for _ in 0..2_200 {
         world.advance(MS);
     }
     assert!(

@@ -67,7 +67,7 @@ use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
 pub use blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
 use blobs::{OutBlobFrame, OutEpochNotice, ServedBlobs};
-use history::{Batch, History, Read, Write, expected_change_result, payload};
+use history::{Batch, History, Read, Write, expected_change_result, payload, payload_record};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
 use operator::Operator;
@@ -4119,13 +4119,23 @@ impl ClusterWorld {
         let count = self.rng.range(1, 3) as u16;
         let mut records = Records::new();
         let mut digest = 0;
+        let use_record = self.cfg.memory_acks.is_on()
+            || self
+                .nodes
+                .iter()
+                .any(|n| n.memory_acks_override.is_some_and(MemoryAcks::is_on));
+        let record_at = Timestamp(self.now.max(1));
         for j in 0..count {
             let pad: u64 = if self.rng.chance(1, 4) {
                 self.rng.range(200, 1400)
             } else {
                 self.rng.below(40)
             };
-            let p = payload(op, j, pad as usize);
+            let p = if use_record {
+                payload_record(op, j, pad as usize, record_at)
+            } else {
+                payload(op, j, pad as usize)
+            };
             digest = crc32c_append(digest, &p);
             records.push(&p);
         }
@@ -6108,7 +6118,14 @@ fn run_group(
             .into_iter()
             .any(|s| world.replica(s).is_some_and(Replica::lost_memory));
         if any_lost {
-            for _ in 0..500 {
+            let max_et = world
+                .active_slots()
+                .into_iter()
+                .filter_map(|s| world.replica(s).map(|r| r.config().election_timeout))
+                .max()
+                .unwrap_or(100 * MS);
+            let wait_ms = (max_et.saturating_mul(4) / MS).saturating_add(100);
+            for _ in 0..wait_ms {
                 world.advance(MS);
             }
             for s in world.active_slots() {
