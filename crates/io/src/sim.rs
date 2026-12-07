@@ -79,7 +79,7 @@
 //!   doubt, and fails every write-and-sync that was waiting for a flush or
 //!   on its way to one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -89,7 +89,10 @@ use zr_core::Nanos;
 
 use crate::clock::{Clock, SimClock};
 use crate::flush::{gather_bound, smoothed};
-use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, check_read_ranges, read_whole};
+use crate::fs::{
+    Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending, Ready, check_name, check_read_ranges,
+    read_whole,
+};
 
 mod direct;
 
@@ -483,6 +486,15 @@ pub struct SimStats {
     pub read_batch_ranges: u64,
     /// Largest single multi-range read batch observed.
     pub max_read_batch: u64,
+    /// Asynchronous writes begun that touched a write unit held by another
+    /// asynchronous write still in flight on the same file.
+    pub shared_unit_writes: u64,
+    /// High-water mark of asynchronous write-and-syncs in flight at once on
+    /// any single file.
+    pub most_writes_in_flight: u64,
+    /// Asynchronous write-and-syncs that completed on the simulated disk
+    /// before an earlier write begun on the same file.
+    pub out_of_order_completions: u64,
 }
 
 impl SimStats {
@@ -586,6 +598,20 @@ enum Pend {
 struct AsyncOp {
     /// The handle that began it, and the only one that may collect it.
     owner: u64,
+    /// Monotonic sequence assigned when begun, used to break timestamp ties
+    /// and identify a write's own pending bytes on write failure.
+    seq: u64,
+    /// Open-file-description slot index on `owner` (`0..MAX_WRITES_IN_FLIGHT`).
+    slot: u8,
+    /// Whether this operation uses the multi-write-in-flight model (`K > 1`).
+    multi: bool,
+    /// File offset where the write began.
+    offset: u64,
+    /// Byte length of the write.
+    len: usize,
+    /// When the write's bytes landed in the cache (the cutoff covered by its
+    /// own sync in the `K > 1` model).
+    write_at: Nanos,
     /// When it ends, or, on a disk that shares full flushes, when its plain
     /// sync does.
     ready_at: Nanos,
@@ -596,6 +622,8 @@ struct AsyncOp {
     sync_fails: bool,
     /// Where it stands, on a disk that shares full flushes.
     shared: Option<SharedOp>,
+    /// Settled outcome for `multi == true` operations awaiting ordered poll.
+    done: Option<Result<(), String>>,
 }
 
 /// What an asynchronous write-and-sync carries on a disk that shares full
@@ -663,12 +691,21 @@ struct FileState {
     current: Vec<u8>,
     /// Changes since the last sync, oldest first.
     pending: Vec<Pend>,
+    /// Parallel `(landed_at, op_seq)` metadata for each entry in `pending`,
+    /// where `op_seq == 0` marks synchronous calls.
+    pending_meta: Vec<(Nanos, u64)>,
     /// On a disk that shares full flushes: writes the drive holds in its
     /// cache, synced to it and not yet flushed to the medium, oldest first,
     /// each with the number of flushes begun when it got there. They are
     /// older than everything pending.
     handed: Vec<(u64, Pend)>,
-    op: Option<AsyncOp>,
+    /// Asynchronous write-and-syncs in begin order (at most `K`).
+    ops: VecDeque<AsyncOp>,
+    /// Monotonic count of writeback/sync errors seen by this file.
+    wb_err: u64,
+    /// Per-handle open-file-description error cursors (populated only when
+    /// `K > 1` operations are begun).
+    cursors: Vec<(u64, [u64; MAX_WRITES_IN_FLIGHT])>,
     /// How many names stand for the file now. One with none takes up no
     /// room on the disk.
     links: u32,
@@ -776,6 +813,13 @@ struct Disk {
     files: HashMap<u64, FileState>,
     next_file: u64,
     next_handle: u64,
+    next_op: u64,
+    /// Test switch that routes every slot of a handle through one shared
+    /// writeback error cursor instead of one cursor per slot.
+    shared_error_cursor: bool,
+    /// Optional scripted `(write_delay, sync_delay)` pairs consumed by `K > 1`
+    /// async writes before drawing from `rng`.
+    scripted_times: VecDeque<(Nanos, Nanos)>,
     dirs: BTreeMap<String, DirState>,
     fail_syncs: u32,
     fail_writes: u32,
@@ -990,13 +1034,12 @@ impl Disk {
     /// medium, or reach it at another place ([`Faults::lost_write`],
     /// [`Faults::misdirected_write`]). The sync succeeds all the same, and
     /// the cache goes on showing the write where it belongs.
-    fn sync_ok(&mut self, id: u64) {
+    fn apply_synced_pends(&mut self, id: u64, items: Vec<Pend>) {
         let lies = self.undisturbed == 0
             && (self.faults.lost_write.0 > 0 || self.faults.misdirected_write.0 > 0);
         let (mut lost, mut astray) = (0, 0);
         if let Some(f) = self.files.get_mut(&id) {
-            let handed = f.handed.drain(..).map(|(_, p)| p);
-            for p in handed.chain(f.pending.drain(..)) {
+            for p in items {
                 let fate = match &p {
                     Pend::Write { offset, data } if self.undisturbed == 0 && !data.is_empty() => {
                         let (at, len, durable) = (*offset as usize, data.len(), f.durable.len());
@@ -1033,23 +1076,194 @@ impl Disk {
         }
     }
 
-    /// A failed sync: the fate of everything pending, and of what the drive
-    /// held for the file, is settled now, at random, and stays hidden until
-    /// a crash.
-    fn sync_failed(&mut self, id: u64) {
+    fn sync_ok(&mut self, id: u64) {
+        let items = match self.files.get_mut(&id) {
+            Some(f) => {
+                f.pending_meta.clear();
+                f.handed
+                    .drain(..)
+                    .map(|(_, p)| p)
+                    .chain(f.pending.drain(..))
+                    .collect()
+            }
+            None => return,
+        };
+        self.apply_synced_pends(id, items);
+    }
+
+    /// Drains and preserves order of pending changes matching `pred`.
+    fn take_pending_where(
+        f: &mut FileState,
+        mut pred: impl FnMut(Nanos, u64) -> bool,
+    ) -> Vec<Pend> {
+        let old_p = std::mem::take(&mut f.pending);
+        let old_m = std::mem::take(&mut f.pending_meta);
+        let mut taken = Vec::new();
+        for (p, m) in old_p.into_iter().zip(old_m) {
+            if pred(m.0, m.1) {
+                taken.push(p);
+            } else {
+                f.pending.push(p);
+                f.pending_meta.push(m);
+            }
+        }
+        taken
+    }
+
+    /// Syncs only pending writes of `id` that landed in the cache at or before
+    /// `cutoff` (`K > 1` model).
+    fn sync_ok_up_to(&mut self, id: u64, cutoff: Nanos) {
+        let items = match self.files.get_mut(&id) {
+            Some(f) => Self::take_pending_where(f, |landed, _| landed <= cutoff),
+            None => return,
+        };
+        self.apply_synced_pends(id, items);
+    }
+
+    fn gamble_pends(&mut self, id: u64, items: Vec<Pend>, record_wb_err: bool) {
         let Some(f) = self.files.get_mut(&id) else {
             return;
         };
-        let handed = std::mem::take(&mut f.handed);
-        let pending = std::mem::take(&mut f.pending);
+        if record_wb_err {
+            f.wb_err = f.wb_err.saturating_add(1);
+        }
         let mut durable = std::mem::take(&mut f.durable);
         let held = f.inherited.take();
-        for p in handed.iter().map(|(_, p)| p).chain(&pending) {
+        for p in &items {
             self.gamble(&mut durable, held.as_deref(), p);
         }
         if let Some(f) = self.files.get_mut(&id) {
             f.durable = durable;
             f.inherited = held;
+        }
+        for p in items {
+            if let Pend::Write { data, .. } = p {
+                keep_spare(&mut self.spare, data);
+            }
+        }
+    }
+
+    /// A failed sync: the fate of everything pending, and of what the drive
+    /// held for the file, is settled now, at random, and stays hidden until
+    /// a crash.
+    fn sync_failed(&mut self, id: u64) {
+        let (items, bump_err) = match self.files.get_mut(&id) {
+            Some(f) => {
+                f.pending_meta.clear();
+                let bump = !f.cursors.is_empty();
+                let items = f
+                    .handed
+                    .drain(..)
+                    .map(|(_, p)| p)
+                    .chain(f.pending.drain(..))
+                    .collect();
+                (items, bump)
+            }
+            None => return,
+        };
+        self.gamble_pends(id, items, bump_err);
+    }
+
+    /// Fails a sync covering writes landed at or before `cutoff` (`K > 1`),
+    /// gambling only those writes and advancing the file's writeback error counter.
+    fn sync_failed_up_to(&mut self, id: u64, cutoff: Nanos) {
+        let items = match self.files.get_mut(&id) {
+            Some(f) => Self::take_pending_where(f, |landed, _| landed <= cutoff),
+            None => return,
+        };
+        self.gamble_pends(id, items, true);
+    }
+
+    /// Gambles only the partial write produced by `op_seq` when its write half
+    /// failed before `fdatasync`, leaving other slots' pending bytes and the
+    /// file's writeback error counter untouched.
+    fn gamble_op_pend(&mut self, id: u64, op_seq: u64) {
+        let items = match self.files.get_mut(&id) {
+            Some(f) => Self::take_pending_where(f, |_, seq| seq == op_seq),
+            None => return,
+        };
+        self.gamble_pends(id, items, false);
+    }
+
+    /// Reads and optionally advances the writeback error cursor for `(owner, slot)`.
+    fn check_cursor(f: &mut FileState, owner: u64, slot: u8, shared: bool, advance_to: u64) -> u64 {
+        let idx = if shared { 0 } else { slot as usize };
+        if let Some((_, arr)) = f.cursors.iter_mut().find(|(h, _)| *h == owner) {
+            let prev = arr[idx];
+            if advance_to > prev {
+                arr[idx] = advance_to;
+            }
+            prev
+        } else {
+            advance_to
+        }
+    }
+
+    /// Settles every due `K > 1` asynchronous operation on file `id` in
+    /// chronological `(ready_at, seq)` order, storing each outcome until
+    /// `poll_write_sync` pops operations in begin order.
+    fn advance_file_ops(&mut self, id: u64, now: Nanos) {
+        loop {
+            let pick = match self.files.get(&id) {
+                Some(f) => f
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, op)| {
+                        op.multi && op.done.is_none() && op.ready_at != NEVER && op.ready_at <= now
+                    })
+                    .min_by_key(|(_, op)| (op.ready_at, op.seq))
+                    .map(|(idx, op)| {
+                        let ooo = f.ops.iter().take(idx).any(|prev| prev.done.is_none());
+                        (
+                            idx,
+                            ooo,
+                            op.owner,
+                            op.seq,
+                            op.slot,
+                            op.write_at,
+                            op.error.clone(),
+                            op.sync_fails,
+                        )
+                    }),
+                None => return,
+            };
+            let Some((idx, ooo, owner, seq, slot, write_at, error, sync_fails)) = pick else {
+                return;
+            };
+            if ooo {
+                self.stats.out_of_order_completions += 1;
+                if let Some(d) = self.dir_of(id) {
+                    d.stats.out_of_order_completions += 1;
+                }
+            }
+            let shared = self.shared_error_cursor;
+            let outcome = if let Some(err) = error {
+                self.gamble_op_pend(id, seq);
+                Err(err)
+            } else if sync_fails {
+                self.sync_failed_up_to(id, write_at);
+                if let Some(f) = self.files.get_mut(&id) {
+                    let wb = f.wb_err;
+                    Self::check_cursor(f, owner, slot, shared, wb);
+                }
+                Err(injected("sync").to_string())
+            } else {
+                self.sync_ok_up_to(id, write_at);
+                let missed = self.files.get_mut(&id).is_some_and(|f| {
+                    let wb = f.wb_err;
+                    let seen = Self::check_cursor(f, owner, slot, shared, wb);
+                    wb > seen
+                });
+                if missed {
+                    Err("simulated writeback error".to_string())
+                } else {
+                    Ok(())
+                }
+            };
+            if let Some(op) = self.files.get_mut(&id).and_then(|f| f.ops.get_mut(idx)) {
+                op.done = Some(outcome);
+            }
         }
     }
 
@@ -1072,7 +1286,7 @@ impl Disk {
                 .files
                 .iter()
                 .filter_map(|(id, f)| {
-                    let op = f.op.as_ref()?;
+                    let op = f.ops.front()?;
                     let syncing = matches!(op.shared.as_ref()?.stage, Stage::Syncing);
                     (syncing && op.ready_at <= now).then_some((op.ready_at, *id))
                 })
@@ -1102,7 +1316,7 @@ impl Disk {
     /// before the drive had it.
     fn file_synced(&mut self, id: u64, at: Nanos) {
         let failed = self.flush.failed;
-        let Some(op) = self.files.get(&id).and_then(|f| f.op.as_ref()) else {
+        let Some(op) = self.files.get(&id).and_then(|f| f.ops.front()) else {
             return;
         };
         let error = match (&op.error, &op.shared) {
@@ -1123,8 +1337,9 @@ impl Disk {
         let begun = self.flush.begun;
         let f = self.files.get_mut(&id).expect("looked up above");
         let pending = std::mem::take(&mut f.pending);
+        f.pending_meta.clear();
         f.handed.extend(pending.into_iter().map(|p| (begun, p)));
-        if let Some(shared) = f.op.as_mut().and_then(|op| op.shared.as_mut()) {
+        if let Some(shared) = f.ops.front_mut().and_then(|op| op.shared.as_mut()) {
             shared.stage = Stage::Waiting;
         }
         self.stats.flush_waits += 1;
@@ -1160,7 +1375,7 @@ impl Disk {
         let on_way = self
             .files
             .values()
-            .filter_map(|f| f.op.as_ref()?.shared.as_ref())
+            .filter_map(|f| f.ops.front()?.shared.as_ref())
             .filter(|shared| matches!(shared.stage, Stage::Syncing) && shared.ticket == failed)
             .count();
         on_way == 0 && self.flush.next.len() >= self.flush.last
@@ -1296,7 +1511,7 @@ impl Disk {
         let shared = self
             .files
             .get_mut(&id)
-            .and_then(|f| f.op.as_mut())
+            .and_then(|f| f.ops.front_mut())
             .and_then(|op| op.shared.as_mut());
         if let Some(shared) = shared
             && !matches!(shared.stage, Stage::Done(_))
@@ -1861,10 +2076,12 @@ impl Disk {
         if let Some(f) = self.files.get_mut(&id)
             && (take > 0 || !(fail || full))
         {
+            let now = self.clock.now();
             write_into(&mut f.current, offset as usize, &data[..take]);
             let mut copy = self.spare.pop().unwrap_or_default();
             copy.extend_from_slice(&data[..take]);
             f.pending.push(Pend::Write { offset, data: copy });
+            f.pending_meta.push((now, 0));
         }
         self.resized(id, was);
         match (fail, full) {
@@ -1989,15 +2206,20 @@ impl Disk {
         let mut ids: Vec<u64> = self.files.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            let due = self.files[&id]
-                .op
-                .as_ref()
-                .is_some_and(|op| op.shared.is_none() && now >= op.ready_at);
-            if due {
-                self.settle(id, true);
+            if self.files[&id].ops.iter().any(|op| op.multi) {
+                self.advance_file_ops(id, now);
+            } else {
+                let due = self.files[&id]
+                    .ops
+                    .front()
+                    .is_some_and(|op| op.shared.is_none() && now >= op.ready_at);
+                if due {
+                    self.settle(id, true);
+                }
             }
             if let Some(f) = self.files.get_mut(&id) {
-                f.op = None;
+                f.ops.clear();
+                f.cursors.clear();
             }
         }
         // No write-and-sync waits for a flush any more. What the drive was
@@ -2037,10 +2259,11 @@ impl Disk {
         }
     }
 
-    /// Finishes the asynchronous operation of `id` if its time has come.
+    /// Finishes the single-slot (`K = 1`) asynchronous operation of `id` if its
+    /// time has come.
     fn settle(&mut self, id: u64, force: bool) -> Option<(IoBuf, io::Result<()>)> {
         let now = self.clock.now();
-        let ready = match self.files.get(&id)?.op.as_ref() {
+        let ready = match self.files.get(&id)?.ops.front() {
             // What happened to it was done as it happened.
             Some(AsyncOp {
                 shared: Some(shared),
@@ -2052,7 +2275,7 @@ impl Disk {
         if !ready {
             return None;
         }
-        let op = self.files.get_mut(&id)?.op.take()?;
+        let op = self.files.get_mut(&id)?.ops.pop_front()?;
         if let Some(SharedOp {
             stage: Stage::Done(result),
             ..
@@ -2091,19 +2314,25 @@ impl Disk {
         let mut ids: Vec<u64> = self.files.keys().copied().collect();
         ids.sort_unstable();
         for id in &ids {
-            // An operation whose time had come really did finish, whether or
+            // Operations whose time had come really did finish, whether or
             // not anyone had looked.
-            let due = self.files[id]
-                .op
-                .as_ref()
-                .is_some_and(|op| op.shared.is_none() && now >= op.ready_at);
-            if due {
-                self.settle(*id, true);
+            if self.files[id].ops.iter().any(|op| op.multi) {
+                self.advance_file_ops(*id, now);
+            } else {
+                let due = self.files[id]
+                    .ops
+                    .front()
+                    .is_some_and(|op| op.shared.is_none() && now >= op.ready_at);
+                if due {
+                    self.settle(*id, true);
+                }
             }
             let Some(f) = self.files.get_mut(id) else {
                 continue;
             };
-            f.op = None;
+            f.ops.clear();
+            f.cursors.clear();
+            f.pending_meta.clear();
             let handed = std::mem::take(&mut f.handed);
             let pending = std::mem::take(&mut f.pending);
             let mut durable = std::mem::take(&mut f.durable);
@@ -2159,6 +2388,9 @@ impl SimDisk {
                 files: HashMap::new(),
                 next_file: 1,
                 next_handle: 1,
+                next_op: 1,
+                shared_error_cursor: false,
+                scripted_times: VecDeque::new(),
                 dirs: BTreeMap::new(),
                 fail_syncs: 0,
                 fail_writes: 0,
@@ -2189,6 +2421,7 @@ impl SimDisk {
         Arc::new(SimDir {
             disk: self.clone(),
             path: path.to_string(),
+            writes_in_flight: 1,
         })
     }
 
@@ -2252,10 +2485,30 @@ impl SimDisk {
     pub fn set_shared_full_flush(&self, on: bool) {
         let mut d = self.lock();
         assert!(
-            d.files.values().all(|f| f.op.is_none()),
+            d.files.values().all(|f| f.ops.is_empty()),
             "full flushes are shared or not before anything is written"
         );
         d.flush.on = on;
+    }
+
+    /// Test switch: when `on`, every in-flight slot of a `SimFile` shares a
+    /// single writeback error cursor (modeling multiple `fdatasync`s sharing
+    /// one kernel open file description) instead of one cursor per slot.
+    ///
+    /// Off by default. Turning it on exposes how a later failing sync can
+    /// consume a writeback error covering an earlier write, allowing the
+    /// earlier sync to report success for lost bytes.
+    pub fn set_shared_error_cursor(&self, on: bool) {
+        self.lock().shared_error_cursor = on;
+    }
+
+    /// Queues deterministic `(write_delay, sync_delay)` delays (relative to
+    /// the clock at begin) for the next `K > 1` asynchronous write-and-sync,
+    /// bypassing latency draws from the disk RNG.
+    pub fn push_next_op_times(&self, write_delay: Nanos, sync_delay: Nanos) {
+        self.lock()
+            .scripted_times
+            .push_back((write_delay, sync_delay));
     }
 
     /// Makes the next `n` shared full flushes fail, whatever the fault
@@ -2356,7 +2609,8 @@ impl SimDisk {
         }
         d.files
             .values()
-            .filter(|f| f.op.as_ref().is_some_and(|op| op.ready_at == NEVER))
+            .flat_map(|f| f.ops.iter())
+            .filter(|op| op.ready_at == NEVER)
             .count()
     }
 
@@ -2599,6 +2853,7 @@ impl SimDisk {
 struct SimDir {
     disk: SimDisk,
     path: String,
+    writes_in_flight: usize,
 }
 
 impl SimDir {
@@ -2636,6 +2891,7 @@ impl SimDir {
             id,
             epoch: d.epoch,
             handle: d.next_handle,
+            writes_in_flight: self.writes_in_flight,
         })
     }
 }
@@ -2829,6 +3085,7 @@ impl Dir for SimDir {
             dir: SimDir {
                 disk: self.disk.clone(),
                 path: self.path.clone(),
+                writes_in_flight: self.writes_in_flight,
             },
             due,
             epoch,
@@ -2856,6 +3113,7 @@ impl Dir for SimDir {
         Ok(Arc::new(SimDir {
             disk: self.disk.clone(),
             path,
+            writes_in_flight: self.writes_in_flight,
         }))
     }
 
@@ -2869,6 +3127,7 @@ impl Dir for SimDir {
         Ok(Some(Arc::new(SimDir {
             disk: self.disk.clone(),
             path,
+            writes_in_flight: self.writes_in_flight,
         })))
     }
 
@@ -2892,6 +3151,28 @@ impl Dir for SimDir {
 
     fn shares_full_flushes(&self) -> bool {
         self.disk.lock().flush.on
+    }
+
+    fn writes_in_flight(&self, k: usize) -> io::Result<Arc<dyn Dir>> {
+        if !(1..=MAX_WRITES_IN_FLIGHT).contains(&k) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "writes_in_flight is {k}; a file carries 1 to {MAX_WRITES_IN_FLIGHT} writes in flight"
+                ),
+            ));
+        }
+        if k > 1 && self.disk.lock().flush.on {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a disk that shares full flushes carries one write in flight per file",
+            ));
+        }
+        Ok(Arc::new(SimDir {
+            disk: self.disk.clone(),
+            path: self.path.clone(),
+            writes_in_flight: k,
+        }))
     }
 
     /// Nothing to lock: the simulated disk is memory of this process,
@@ -2978,14 +3259,16 @@ struct SimFile {
     epoch: u64,
     /// Which handle this is, among all handles on the disk.
     handle: u64,
+    /// Maximum asynchronous write-and-syncs carried at once (`1..=MAX_WRITES_IN_FLIGHT`).
+    writes_in_flight: usize,
 }
 
 impl Drop for SimFile {
-    /// A handle that goes away with a write in flight leaves it to the
-    /// system, as a process that exits does. The write has reached the
-    /// cache already. The sync is done if its time had come, and abandoned
+    /// A handle that goes away with writes in flight leaves them to the
+    /// system, as a process that exits does. Each write has reached the
+    /// cache already. Each sync is done if its time had come, and abandoned
     /// if not, so the data is durable only once something syncs the file.
-    /// Either way the file is free for the next handle.
+    /// Either way the handle's slots are freed.
     fn drop(&mut self) {
         let mut d = self.disk.lock();
         if d.epoch != self.epoch {
@@ -2993,7 +3276,22 @@ impl Drop for SimFile {
         }
         d.catch_up();
         let now = d.clock.now();
-        let Some(op) = d.files.get(&self.id).and_then(|f| f.op.as_ref()) else {
+        let has_multi = d
+            .files
+            .get(&self.id)
+            .is_some_and(|f| f.ops.iter().any(|op| op.multi));
+        if has_multi {
+            d.advance_file_ops(self.id, now);
+            if let Some(f) = d.files.get_mut(&self.id) {
+                f.ops.retain(|op| op.owner != self.handle);
+                f.cursors.retain(|(h, _)| *h != self.handle);
+            }
+            return;
+        }
+        if let Some(f) = d.files.get_mut(&self.id) {
+            f.cursors.retain(|(h, _)| *h != self.handle);
+        }
+        let Some(op) = d.files.get(&self.id).and_then(|f| f.ops.front()) else {
             return;
         };
         if op.owner != self.handle {
@@ -3004,13 +3302,13 @@ impl Drop for SimFile {
             // is still on its way stays in the cache, its sync abandoned.
             d.leave_flushes(self.id);
             if let Some(f) = d.files.get_mut(&self.id) {
-                f.op = None;
+                f.ops.clear();
             }
             d.check_gathered(now);
         } else if now >= op.ready_at {
             d.settle(self.id, true);
         } else if let Some(f) = d.files.get_mut(&self.id) {
-            f.op = None;
+            f.ops.clear();
         }
     }
 }
@@ -3124,6 +3422,10 @@ impl File for SimFile {
     fn sync(&mut self) -> io::Result<()> {
         let mut d = self.live()?;
         d.stall();
+        if d.files[&self.id].ops.iter().any(|op| op.multi) {
+            let now = d.clock.now();
+            d.advance_file_ops(self.id, now);
+        }
         if d.roll_sync_failure(self.id) {
             d.sync_failed(self.id);
             if d.flush.on {
@@ -3154,17 +3456,64 @@ impl File for SimFile {
             d.found_full(self.id);
             return Err(full());
         }
+        let now = d.clock.now();
         let f = d.files.get_mut(&self.id).expect("checked by live");
         f.current.resize(len as usize, 0);
         f.pending.push(Pend::SetLen(len));
+        f.pending_meta.push((now, 0));
         d.resized(self.id, was);
         Ok(())
     }
 
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
         let mut d = self.live()?;
-        if d.files[&self.id].op.is_some() {
+        let cap = if d.flush.on { 1 } else { self.writes_in_flight };
+        let multi = cap > 1;
+        let now = d.clock.now();
+        if multi || d.files[&self.id].ops.iter().any(|op| op.multi) {
+            d.advance_file_ops(self.id, now);
+        }
+        if d.files[&self.id].ops.len() >= cap {
             return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let write_len = buf.len();
+        if write_len > 0 && !d.files[&self.id].ops.is_empty() {
+            let unit = d.write_unit() as u64;
+            let start_u = offset / unit;
+            let end_u = (offset + write_len as u64 - 1) / unit;
+            let overlaps = d.files[&self.id].ops.iter().any(|op| {
+                op.len > 0 && {
+                    let os = op.offset / unit;
+                    let oe = (op.offset + op.len as u64 - 1) / unit;
+                    start_u <= oe && os <= end_u
+                }
+            });
+            if overlaps {
+                d.stats.shared_unit_writes += 1;
+                if let Some(dir) = d.dir_of(self.id) {
+                    dir.stats.shared_unit_writes += 1;
+                }
+            }
+        }
+        let slot = if multi {
+            let mut used = 0u16;
+            for op in &d.files[&self.id].ops {
+                if op.owner == self.handle {
+                    used |= 1u16 << op.slot;
+                }
+            }
+            (0..cap as u8)
+                .find(|s| (used & (1u16 << *s)) == 0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if multi
+            && let Some(f) = d.files.get_mut(&self.id)
+            && !f.cursors.iter().any(|(h, _)| *h == self.handle)
+        {
+            f.cursors
+                .push((self.handle, [f.wb_err; MAX_WRITES_IN_FLIGHT]));
         }
         // One that hangs takes no part in a shared flush: nothing of it
         // ever gets that far.
@@ -3174,6 +3523,7 @@ impl File for SimFile {
             stage: Stage::Syncing,
         });
         let risked = d.count_rewrites(self.id, offset, &buf);
+        let pend_before = d.files[&self.id].pending.len();
         let written = d.write(self.id, offset, &buf);
         if written.is_ok()
             && let Some(span) = risked
@@ -3182,18 +3532,64 @@ impl File for SimFile {
         }
         let sync_fails = written.is_ok() && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
-        let due = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
+        let (write_at, due) = if multi {
+            if let Some((wd, sd)) = d.scripted_times.pop_front() {
+                (now + wd, now + sd.max(wd))
+            } else {
+                let a = d.rng.range(lo.min(hi), hi.max(lo));
+                let b = d.rng.range(lo.min(hi), hi.max(lo));
+                (now + a.min(b), now + a.max(b))
+            }
+        } else {
+            let due = now + d.rng.range(lo.min(hi), hi.max(lo));
+            (due, due)
+        };
+        let seq = d.next_op;
+        d.next_op = d.next_op.saturating_add(1);
         let ready_at = if hangs { NEVER } else { due };
         let error = written.err().map(|e| e.message().to_string());
-        d.files.get_mut(&self.id).expect("checked by live").op = Some(AsyncOp {
-            owner: self.handle,
-            ready_at,
-            buf,
-            error,
-            sync_fails,
-            shared,
-        });
+        let in_flight_now = if let Some(f) = d.files.get_mut(&self.id) {
+            if multi {
+                for meta in &mut f.pending_meta[pend_before..] {
+                    *meta = (write_at, seq);
+                }
+            }
+            f.ops.push_back(AsyncOp {
+                owner: self.handle,
+                seq,
+                slot,
+                multi,
+                offset,
+                len: write_len,
+                write_at,
+                ready_at,
+                buf,
+                error,
+                sync_fails,
+                shared,
+                done: None,
+            });
+            f.ops.len() as u64
+        } else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "file disappeared"));
+        };
+        if in_flight_now > d.stats.most_writes_in_flight {
+            d.stats.most_writes_in_flight = in_flight_now;
+        }
+        if let Some(dir) = d.dir_of(self.id)
+            && in_flight_now > dir.stats.most_writes_in_flight
+        {
+            dir.stats.most_writes_in_flight = in_flight_now;
+        }
         Ok(())
+    }
+
+    fn writes_in_flight(&self) -> usize {
+        if self.disk.lock().flush.on {
+            1
+        } else {
+            self.writes_in_flight
+        }
     }
 
     fn direct_align(&self) -> usize {
@@ -3209,16 +3605,30 @@ impl File for SimFile {
         if d.epoch != self.epoch {
             return None;
         }
-        let mine = d
-            .files
-            .get(&self.id)
-            .and_then(|f| f.op.as_ref())
-            .is_some_and(|op| op.owner == self.handle);
-        if !mine {
+        let front = d.files.get(&self.id).and_then(|f| f.ops.front())?;
+        if front.owner != self.handle {
             return None;
         }
+        let is_multi = front.multi;
         d.catch_up();
-        d.settle(self.id, false)
+        if is_multi {
+            let now = d.clock.now();
+            d.advance_file_ops(self.id, now);
+            let ready = d
+                .files
+                .get(&self.id)?
+                .ops
+                .front()
+                .is_some_and(|op| op.done.is_some());
+            if !ready {
+                return None;
+            }
+            let op = d.files.get_mut(&self.id)?.ops.pop_front()?;
+            let result = op.done?.map_err(io::Error::other);
+            Some((op.buf, result))
+        } else {
+            d.settle(self.id, false)
+        }
     }
 }
 
