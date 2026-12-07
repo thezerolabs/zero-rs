@@ -281,9 +281,7 @@ impl Decoder {
                 let start = self.message.len();
                 self.message.extend_from_slice(chunk);
                 if let Some(key) = frame.mask {
-                    for (i, byte) in self.message[start..].iter_mut().enumerate() {
-                        *byte ^= key[(frame.taken + i) & 3];
-                    }
+                    unmask_in_place(&mut self.message[start..], key, frame.taken);
                 }
             }
             frame.remaining -= take as u64;
@@ -471,17 +469,36 @@ impl Decoder {
     }
 }
 
+/// Unmasks `data` in place a `u64` word at a time. `offset` is how many
+/// payload bytes preceded `data` in the current frame.
+fn unmask_in_place(data: &mut [u8], key: [u8; 4], offset: usize) {
+    let shift = offset & 3;
+    let rotated = [
+        key[shift],
+        key[(shift + 1) & 3],
+        key[(shift + 2) & 3],
+        key[(shift + 3) & 3],
+    ];
+    let word = u64::from_ne_bytes([
+        rotated[0], rotated[1], rotated[2], rotated[3], rotated[0], rotated[1], rotated[2],
+        rotated[3],
+    ]);
+    let (chunks, tail) = data.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = (u64::from_ne_bytes(*chunk) ^ word).to_ne_bytes();
+    }
+    for (i, byte) in tail.iter_mut().enumerate() {
+        *byte ^= rotated[i & 3];
+    }
+}
+
 /// Appends `chunk` to `out`, undoing the mask if there is one. `offset` is
 /// how much of the frame's payload came before.
 fn unmask_into(out: &mut Vec<u8>, chunk: &[u8], mask: Option<[u8; 4]>, offset: usize) {
-    match mask {
-        Some(key) => out.extend(
-            chunk
-                .iter()
-                .enumerate()
-                .map(|(i, byte)| byte ^ key[(offset + i) & 3]),
-        ),
-        None => out.extend_from_slice(chunk),
+    let start = out.len();
+    out.extend_from_slice(chunk);
+    if let Some(key) = mask {
+        unmask_in_place(&mut out[start..], key, offset);
     }
 }
 
@@ -1346,5 +1363,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn word_unmask_matches_bytewise_across_lengths_and_offsets() {
+        let key = [0x12, 0x34, 0x56, 0x78];
+        for offset in [0, 1, 2, 3, 4, 5, 6, 7, usize::MAX - 1, usize::MAX] {
+            for len in 0..=67 {
+                let src: Vec<u8> = (0..len).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+                let want: Vec<u8> = src
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b)| b ^ key[offset.wrapping_add(i) & 3])
+                    .collect();
+
+                let mut in_place = src.clone();
+                unmask_in_place(&mut in_place, key, offset);
+                assert_eq!(in_place, want, "in_place offset={offset} len={len}");
+
+                let mut appended = vec![0xaa, 0xbb];
+                unmask_into(&mut appended, &src, Some(key), offset);
+                assert_eq!(&appended[..2], &[0xaa, 0xbb]);
+                assert_eq!(
+                    &appended[2..],
+                    want.as_slice(),
+                    "into offset={offset} len={len}"
+                );
+            }
+        }
     }
 }
