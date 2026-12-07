@@ -736,6 +736,20 @@ impl Run {
         &self.footer
     }
 
+    /// Constructs a [`Run`] handle directly from already-verified parts without
+    /// re-reading the file from disk.
+    pub(crate) fn from_parts(
+        footer: Footer,
+        layout: Layout,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Run {
+        Run {
+            footer,
+            layout,
+            ranges,
+        }
+    }
+
     /// Its places.
     pub fn layout(&self) -> &Layout {
         &self.layout

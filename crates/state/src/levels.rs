@@ -1581,6 +1581,8 @@ impl Levels {
                         let f = &remaining[&cid];
                         let overlaps_out = rm.outputs.iter().any(|o| o.overlaps_file(f));
                         let inputs_unlinked = !f.inputs.is_empty()
+                            && (is_in_flight_piece(f)
+                                || f.inputs.iter().any(|inp| intent_known.contains_key(inp)))
                             && !f.inputs.iter().any(|inp| {
                                 rm.orig_inputs.contains(inp)
                                     || intent_known

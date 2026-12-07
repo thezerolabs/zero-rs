@@ -89,7 +89,7 @@ use zr_core::Nanos;
 
 use crate::clock::{Clock, SimClock};
 use crate::flush::{gather_bound, smoothed};
-use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, read_whole};
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, check_read_ranges, read_whole};
 
 mod direct;
 
@@ -477,6 +477,12 @@ pub struct SimStats {
     /// Reads that returned fewer bytes than the file held where they read,
     /// or none, interrupted ([`Faults::short_read`]).
     pub short_reads: u64,
+    /// Multi-range read calls issued with at least one range.
+    pub read_batches: u64,
+    /// Individual byte ranges issued through multi-range read calls.
+    pub read_batch_ranges: u64,
+    /// Largest single multi-range read batch observed.
+    pub max_read_batch: u64,
 }
 
 impl SimStats {
@@ -719,6 +725,13 @@ struct ReadHook {
     skip: u32,
 }
 
+/// One aimed read failure on a single named file at a given starting offset.
+struct ReadRangeHook {
+    name: String,
+    offset: u64,
+    skip: u32,
+}
+
 #[derive(Default)]
 struct DirState {
     durable: BTreeMap<String, u64>,
@@ -737,6 +750,8 @@ struct DirState {
     fail_reads: u32,
     /// Aimed read failures keyed by file name.
     fail_reads_of: Vec<ReadHook>,
+    /// Aimed per-range read failures keyed by file name and starting offset.
+    fail_read_ranges_of: Vec<ReadRangeHook>,
     /// Write-and-syncs of the directory's files still to be made to hang.
     hang_ops: u32,
     /// What was asked of the directory and its files.
@@ -1499,6 +1514,52 @@ impl Disk {
         hangs
     }
 
+    /// Whether a per-range aimed read failure triggers for `id` starting at `offset`.
+    /// Never draws from the RNG, so seeds without aimed range failures are unchanged.
+    fn read_range_fails(&mut self, id: u64, offset: u64) -> bool {
+        if self.undisturbed > 0 {
+            return false;
+        }
+        let aimed = self.dir_of(id).is_some_and(|d| {
+            if let Some(pos) = d
+                .fail_read_ranges_of
+                .iter()
+                .position(|h| h.offset == offset && d.current.get(&h.name) == Some(&id))
+            {
+                if d.fail_read_ranges_of[pos].skip > 0 {
+                    d.fail_read_ranges_of[pos].skip -= 1;
+                } else {
+                    d.fail_read_ranges_of.remove(pos);
+                    return true;
+                }
+            }
+            false
+        });
+        if aimed {
+            self.stats.failed_reads += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.failed_reads += 1;
+            }
+        }
+        aimed
+    }
+
+    /// Records a non-empty multi-range read batch of `count` ranges in `path`.
+    fn record_read_batch(&mut self, path: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let n = count as u64;
+        self.stats.read_batches += 1;
+        self.stats.read_batch_ranges += n;
+        self.stats.max_read_batch = self.stats.max_read_batch.max(n);
+        if let Some(d) = self.dirs.get_mut(path) {
+            d.stats.read_batches += 1;
+            d.stats.read_batch_ranges += n;
+            d.stats.max_read_batch = d.stats.max_read_batch.max(n);
+        }
+    }
+
     /// Whether the next read of the file `id` fails: by a failure aimed at
     /// its directory, or by the fault settings.
     fn read_fails(&mut self, id: u64, more: bool) -> bool {
@@ -1609,7 +1670,7 @@ impl Disk {
             return Ok(0);
         }
         self.stall();
-        if self.read_fails(id, more) {
+        if (!more && self.read_range_fails(id, offset)) || self.read_fails(id, more) {
             return Err(injected("read"));
         }
         let n = self.cut_short(id, there);
@@ -2324,6 +2385,9 @@ impl SimDisk {
         });
     }
 
+    /// The most byte ranges accepted by one multi-range read call.
+    pub const MAX_READ_RANGES: usize = crate::fs::MAX_READ_RANGES;
+
     /// Lets `skip` reads of the file named `name` in `dir` succeed, then fails
     /// the next one. Replaces any existing hook for the same file.
     pub fn fail_read_of(&self, dir: &str, name: &str, skip: u32) {
@@ -2332,6 +2396,24 @@ impl SimDisk {
         hooks.retain(|h| h.name != name);
         hooks.push(ReadHook {
             name: name.to_string(),
+            skip,
+        });
+    }
+
+    /// Lets `skip` reads starting at `offset` of the file named `name` in `dir`
+    /// succeed, then fails the next one. Replaces any existing hook for the
+    /// same file and offset. Works independently per range in multi-range reads.
+    pub fn fail_read_range_of(&self, dir: &str, name: &str, offset: u64, skip: u32) {
+        let mut d = self.lock();
+        let hooks = &mut d
+            .dirs
+            .entry(dir.to_string())
+            .or_default()
+            .fail_read_ranges_of;
+        hooks.retain(|h| !(h.name == name && h.offset == offset));
+        hooks.push(ReadRangeHook {
+            name: name.to_string(),
+            offset,
             skip,
         });
     }
@@ -2826,6 +2908,68 @@ impl Dir for SimDir {
     ) -> io::Result<(Option<crate::fs::DirLock>, Option<String>)> {
         Ok((None, None))
     }
+
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut d = self.disk.lock();
+        d.catch_up();
+        d.record_read_batch(&self.path, ranges.len());
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = check_name(name).and_then(|()| {
+                let id = d
+                    .dirs
+                    .get(&self.path)
+                    .and_then(|x| x.current.get(*name))
+                    .copied()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                let mut more = false;
+                read_whole(*offset, buf, |at, part| {
+                    let read = d.read(id, at, part, more);
+                    more = true;
+                    read
+                })
+            });
+            out.push(res);
+        }
+        Ok(out)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut d = self.disk.lock();
+        d.catch_up();
+        d.record_read_batch(&self.path, ranges.len());
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = check_name(name).and_then(|()| {
+                let id = d
+                    .dirs
+                    .get(&self.path)
+                    .and_then(|x| x.current.get(*name))
+                    .copied()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                if d.read_range_fails(id, *offset) {
+                    return Err(injected("read"));
+                }
+                d.read_direct(id, *offset, buf)
+            });
+            out.push(res);
+        }
+        Ok(out)
+    }
 }
 
 struct SimFile {
@@ -2899,7 +3043,59 @@ impl File for SimFile {
     }
 
     fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.live()?.read_direct(self.id, offset, buf)
+        let mut d = self.live()?;
+        if d.read_range_fails(self.id, offset) {
+            return Err(injected("read"));
+        }
+        d.read_direct(self.id, offset, buf)
+    }
+
+    fn read_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(mut d) = self.live() else {
+            return Ok(ranges.iter().map(|_| Err(dead())).collect());
+        };
+        let path = d.files[&self.id].dir.to_string();
+        d.record_read_batch(&path, ranges.len());
+        let mut out = Vec::with_capacity(ranges.len());
+        for (offset, buf) in ranges.iter_mut() {
+            let mut more = false;
+            let res = read_whole(*offset, buf, |at, part| {
+                let read = d.read(self.id, at, part, more);
+                more = true;
+                read
+            });
+            out.push(res);
+        }
+        Ok(out)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(mut d) = self.live() else {
+            return Ok(ranges.iter().map(|_| Err(dead())).collect());
+        };
+        let path = d.files[&self.id].dir.to_string();
+        d.record_read_batch(&path, ranges.len());
+        let mut out = Vec::with_capacity(ranges.len());
+        for (offset, buf) in ranges.iter_mut() {
+            let res = if d.read_range_fails(self.id, *offset) {
+                Err(injected("read"))
+            } else {
+                d.read_direct(self.id, *offset, buf)
+            };
+            out.push(res);
+        }
+        Ok(out)
     }
 
     /// The disk's alignment of direct writes ([`SimDisk::set_direct_align`]):

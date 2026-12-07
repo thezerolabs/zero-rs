@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::direct_read::DirectReader;
 use crate::flush::FlushCoordinator;
-use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, read_whole};
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name, check_read_ranges, read_whole};
 use crate::thread::CoreSet;
 
 /// How hard a sync pushes data towards the medium.
@@ -303,6 +303,10 @@ pub struct StdStats {
     /// Directory syncs begun away from the calling thread on the
     /// directory's helper thread ([`Dir::begin_sync`]).
     pub thread_dir_syncs: u64,
+    /// Multi-range read calls submitted in a batch through io_uring.
+    pub ring_read_batches: u64,
+    /// Individual byte ranges submitted inside batched io_uring read calls.
+    pub ring_read_ranges: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -328,6 +332,8 @@ pub(crate) struct Counters {
     pub(crate) in_flight_refused: AtomicU64,
     pub(crate) ring_dir_syncs: AtomicU64,
     pub(crate) thread_dir_syncs: AtomicU64,
+    pub(crate) ring_read_batches: AtomicU64,
+    pub(crate) ring_read_ranges: AtomicU64,
 }
 
 impl Counters {
@@ -352,6 +358,8 @@ impl Counters {
             in_flight_refused: self.in_flight_refused.load(Relaxed),
             ring_dir_syncs: self.ring_dir_syncs.load(Relaxed),
             thread_dir_syncs: self.thread_dir_syncs.load(Relaxed),
+            ring_read_batches: self.ring_read_batches.load(Relaxed),
+            ring_read_ranges: self.ring_read_ranges.load(Relaxed),
         }
     }
 }
@@ -696,6 +704,9 @@ impl StdDir {
         &self.path
     }
 
+    /// The most byte ranges accepted by one multi-range read call.
+    pub const MAX_READ_RANGES: usize = crate::fs::MAX_READ_RANGES;
+
     /// Whether asynchronous writes on this directory's files go through
     /// io_uring.
     pub fn uses_uring(&self) -> bool {
@@ -715,7 +726,7 @@ impl StdDir {
         let reader = DirectReader::new(path.clone(), self.unit);
         #[cfg(target_os = "linux")]
         if self.uring {
-            let direct = self.opts.direct_io.then_some(path);
+            let direct = self.opts.direct_io.then(|| path.clone());
             let mut uring = crate::uring::UringFile::new(
                 file,
                 self.opts.ring,
@@ -724,6 +735,7 @@ impl StdDir {
                 self.unit,
             );
             uring.read_direct_with(reader);
+            uring.set_direct_read_path(path);
             if self.opts.writes_in_flight > 1 {
                 match self.reopen(name) {
                     Some(reopen) => uring.carry_with(reopen),
@@ -869,6 +881,63 @@ impl Dir for StdDir {
     /// direct writes aligned to more writes through the page cache instead.
     fn write_unit(&self) -> usize {
         self.unit
+    }
+
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        if self.uring
+            && let Some(results) =
+                crate::uring::read_dir_ranges_batch(&self.path, ranges, &self.counters)
+        {
+            return Ok(results);
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = check_name(name).and_then(|()| {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .open(self.path.join(*name))?;
+                read_whole(*offset, buf, |at, part| file.read_at(part, at))
+            });
+            out.push(res);
+        }
+        Ok(out)
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(target_os = "linux")]
+        if self.uring
+            && let Some(results) = crate::uring::read_dir_direct_ranges_batch(
+                &self.path,
+                self.unit,
+                ranges,
+                &self.counters,
+            )
+        {
+            return Ok(results);
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = self
+                .open(name)
+                .and_then(|file| file.read_direct(*offset, buf));
+            out.push(res);
+        }
+        Ok(out)
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
@@ -1797,6 +1866,25 @@ impl File for StdFile {
             Some(reader) => reader.read(&self.file, offset, buf, &self.counters),
             None => Err(crate::direct_read::no_path()),
         }
+    }
+
+    fn read_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_at(*offset, buf))
+            .collect())
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_direct(*offset, buf))
+            .collect())
     }
 
     fn direct_read_align(&self) -> io::Result<usize> {

@@ -28,11 +28,15 @@
 
 pub mod block;
 pub mod cache;
+pub mod checkpoint;
+pub mod damage;
+pub mod disk;
 pub mod erase;
 pub mod filter;
 pub mod footer;
 pub mod format;
 pub mod index;
+pub mod ladder;
 pub mod levels;
 pub mod listing;
 pub mod merge;
@@ -50,6 +54,7 @@ mod sync;
 mod tree;
 mod version;
 
+pub use disk::{DiskStore, DiskStoreConfig, DiskVersion};
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,

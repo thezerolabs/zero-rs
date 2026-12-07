@@ -12,6 +12,22 @@ pub type IoBuf = Vec<u8>;
 /// ([`File::writes_in_flight`], [`Dir::writes_in_flight`]).
 pub const MAX_WRITES_IN_FLIGHT: usize = 16;
 
+/// The most byte ranges a single multi-range read call accepts.
+pub const MAX_READ_RANGES: usize = 20;
+
+/// Checks that a multi-range read asks for at most 20 ranges.
+pub(crate) fn check_read_ranges(count: usize) -> io::Result<()> {
+    if count > MAX_READ_RANGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "multi-range read asks for {count} ranges, past the limit of {MAX_READ_RANGES}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A flat directory of files.
 ///
 /// Changes to the directory itself (creating, removing, renaming and
@@ -186,6 +202,50 @@ pub trait Dir: Send + Sync + 'static {
     ///
     /// No default: a directory that wraps another reports the other's.
     fn write_unit(&self) -> usize;
+
+    /// Reads up to 20 `(name, offset, buf)` ranges across one or more files in
+    /// this directory in one call, returning one [`io::Result`] per range in
+    /// the same order.
+    ///
+    /// A missing file, invalid file name, I/O error, or short read at end of
+    /// file affects only that range's entry and leaves every other range intact.
+    /// Passing more than 20 ranges fails the whole call with
+    /// [`io::ErrorKind::InvalidInput`].
+    fn read_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = self.open(name).and_then(|file| file.read_at(*offset, buf));
+            out.push(res);
+        }
+        Ok(out)
+    }
+
+    /// Reads up to 20 `(name, offset, buf)` ranges past the system's page cache
+    /// across one or more files in this directory in one call, returning one
+    /// [`io::Result`] per range in the same order.
+    ///
+    /// A missing file, invalid file name, I/O error, or short read at end of
+    /// file affects only that range's entry and leaves every other range intact.
+    /// Passing more than 20 ranges fails the whole call with
+    /// [`io::ErrorKind::InvalidInput`].
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(&str, u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        let mut out = Vec::with_capacity(ranges.len());
+        for (name, offset, buf) in ranges.iter_mut() {
+            let res = self
+                .open(name)
+                .and_then(|file| file.read_direct(*offset, buf));
+            out.push(res);
+        }
+        Ok(out)
+    }
 }
 
 /// A lock that [`Dir::lock`] took, held until this is dropped.
@@ -269,6 +329,38 @@ pub trait File: Send {
     fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let _ = (offset, buf);
         Err(no_direct_read())
+    }
+
+    /// Reads up to 20 `(offset, buf)` ranges from this file in one call,
+    /// returning one [`io::Result`] per range in the same order.
+    ///
+    /// An I/O error or short read at end of file affects only that range's
+    /// entry and does not discard the other ranges. Passing more than 20 ranges
+    /// fails the whole call with [`io::ErrorKind::InvalidInput`].
+    fn read_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_at(*offset, buf))
+            .collect())
+    }
+
+    /// Reads up to 20 `(offset, buf)` ranges past the system's page cache from
+    /// this file in one call, returning one [`io::Result`] per range in the
+    /// same order.
+    ///
+    /// An I/O error or short read at end of file affects only that range's
+    /// entry and does not discard the other ranges. Passing more than 20 ranges
+    /// fails the whole call with [`io::ErrorKind::InvalidInput`].
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_direct(*offset, buf))
+            .collect())
     }
 
     /// The alignment, in bytes, of the offset, the length and the memory of

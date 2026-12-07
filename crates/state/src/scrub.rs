@@ -1163,6 +1163,7 @@ pub struct Scrubber {
     mode: ScrubMode,
     persist_marks: bool,
     paused: bool,
+    paused_for_background_run: bool,
     counters: Option<Arc<DeviceCounters>>,
     targets: Vec<PartitionScrubTarget>,
     queue: Vec<WorkItem>,
@@ -1187,6 +1188,7 @@ impl Scrubber {
             mode,
             persist_marks,
             paused: false,
+            paused_for_background_run: false,
             counters,
             targets: Vec::new(),
             queue: Vec::new(),
@@ -1228,14 +1230,31 @@ impl Scrubber {
         self.paused = true;
     }
 
-    /// Resumes a paused scrubber.
+    /// Resumes a scrubber paused by [`Scrubber::pause`]. Does not clear a pause
+    /// held by an active background device rate run.
     pub fn resume(&mut self) {
         self.paused = false;
     }
 
-    /// Whether the scrubber is currently paused.
+    /// Pauses the scrubber for a background device rate run without altering
+    /// any explicit operator pause.
+    pub fn pause_for_background_run(&mut self) {
+        self.paused_for_background_run = true;
+    }
+
+    /// Releases the pause taken for a background device rate run.
+    pub fn resume_from_background_run(&mut self) {
+        self.paused_for_background_run = false;
+    }
+
+    /// Whether the scrubber is currently paused for a background device rate run.
+    pub fn is_paused_for_background_run(&self) -> bool {
+        self.paused_for_background_run
+    }
+
+    /// Whether the scrubber is currently paused for any reason.
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.paused || self.paused_for_background_run
     }
 
     /// Updates the device scrub rate limit in bytes per second.
@@ -1251,7 +1270,7 @@ impl Scrubber {
     /// Executes at most one file check at monotonic time `now`, propagating I/O errors from
     /// persisting or clearing `.damage` marks.
     pub fn step(&mut self, now: Nanos) -> io::Result<ScrubStep> {
-        if self.paused {
+        if self.is_paused() {
             return Ok(ScrubStep::Paused);
         }
         if self.cursor >= self.queue.len() {

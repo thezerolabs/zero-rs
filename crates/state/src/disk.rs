@@ -1,0 +1,2557 @@
+//! Disk-backed [`StateStore`] implementation over active/frozen memtables and
+//! sorted run files.
+//!
+//! The standby writes exclusively into the active in-memory table without
+//! issuing any disk read during `apply`. When a boundary closes (table bytes
+//! reaching `table_bytes`, log position crossing a multiple of `snapshot_every`,
+//! or an explicit [`StateWrite::boundary`] request), the active table freezes.
+//! Flushing writes and reads back a level-0 run file (or adopts an identical
+//! file already whole on disk after a crash), installs it immediately into the
+//! live [`RunList`], inserts its pinned filter parts and index blocks into the
+//! shared [`BlockCache`], re-sizes the cache from live footers within the memory
+//! account, writes a checkpoint intent when the boundary is a checkpoint, and
+//! writes the checkpoint seal once every chosen piece up to that boundary is
+//! installed (removing any evicted third seal before unlinking obsolete files).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::ops::Bound;
+use std::sync::{Arc, Mutex};
+
+use zr_core::{
+    KeyRange, Lsn, Nanos, NotLoaded, StateStore, StateVersion, StateWrite, StoreError, TableId,
+    TableSpec, counter_add, decode_tables, encode_tables,
+};
+use zr_io::{Clock, Dir};
+
+use crate::block::{BlockKind, Op};
+use crate::cache::{self, BlockCache, Class, NotPinned};
+use crate::checkpoint::{
+    self, CheckpointError, CheckpointManager, CountedSealOutcome, DEFAULT_FROZEN_MAX,
+    DEFAULT_L0_HARD, DEFAULT_L0_MAX,
+};
+use crate::damage::{
+    self, DamageTracker, LoaderPool, MAX_READ_RANGES as DAMAGE_MAX_READ_RANGES, PartReadReq,
+    RangeDamage, RepairContext, RepairDisposition,
+};
+use crate::erase;
+use crate::filter::{self, FilterPart};
+use crate::footer::Footer;
+use crate::format::{FileId, FormatError, Settings, TableSettings};
+use crate::ladder::{self, LadderError, RecoveryOptions, RecoveryStep};
+use crate::levels::{AppendedWarning, FileMeta, Levels, PieceOutput, PlannedPiece, RunList};
+use crate::listing::{DamageMark, DeviceRecord, SEAL_HASH_LEN};
+use crate::merge::{
+    self, BackgroundMeasure, BackgroundStep, BackgroundStepEnv, DeviceActivity, DeviceCounters,
+    DeviceMeasureMode, DeviceRateBindsWarning, DeviceRateLowWarning, DeviceRateMonitor,
+    DeviceRecordMissing, DeviceWriteTotals, DirRunSource, MeasureConfig, MergeOptions, Pacer,
+    ProvisionalRateBindsWarning, RateUpdate, RateWindowSample,
+};
+use crate::parity::Layout;
+use crate::run::{FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
+use crate::scrub::Scrubber;
+
+/// Re-exported multi-range read limit (`20` ranges per call).
+pub const MAX_READ_RANGES: usize = DAMAGE_MAX_READ_RANGES;
+
+/// Default rate limit for background read-ahead of the pinned cache half after restart or
+/// received stream install (64 MiB/s).
+pub const DEFAULT_PREFETCH_RATE_BPS: u64 = 64 << 20;
+
+/// Default minimum free disk space reserved for the log that the store never consumes (4 GiB).
+pub const DEFAULT_LOG_RESERVE_BYTES: u64 = 4 << 30;
+
+/// Default number of shards created when a store owns its own [`BlockCache`].
+pub const DEFAULT_CACHE_SHARDS: usize = 16;
+
+/// Header magic for opaque [`StateStore::checkpoint`] descriptor payloads emitted by [`DiskStore`].
+const DESCRIPTOR_MAGIC: &[u8; 8] = b"ZRDSKCP1";
+
+/// Encodes `(table, key)` into the store's unified key space (2-byte big-endian table id prefix).
+pub fn encode_key(table: TableId, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + key.len());
+    out.extend_from_slice(&table.0.to_be_bytes());
+    out.extend_from_slice(key);
+    out
+}
+
+/// Exclusive upper key covering every possible key belonging to `table` (`None` for `u16::MAX`).
+fn table_end_key(table: TableId) -> Option<Vec<u8>> {
+    table
+        .0
+        .checked_add(1)
+        .map(|next| next.to_be_bytes().to_vec())
+}
+
+/// Builds fixed [`Settings`] from application `tables` layered onto `base` (block size, table
+/// bytes, snapshot_every, tier ratio, piece bytes, parity, rule version).
+pub fn settings_for_tables(tables: &[TableSpec], mut base: Settings) -> Settings {
+    let mut ts: Vec<TableSettings> = tables
+        .iter()
+        .map(|spec| TableSettings {
+            id: spec.id.0,
+            bits: spec.filter_bits,
+            kind: spec.lanes() as u8,
+            appended: spec.appended,
+        })
+        .collect();
+    ts.sort_by_key(|t| t.id);
+    ts.dedup_by_key(|t| t.id);
+    base.tables = ts;
+    base
+}
+
+/// One point entry stored inside an in-memory [`MemTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MemEntry {
+    Put(Vec<u8>),
+    Delete,
+    Add(Vec<u8>),
+}
+
+impl MemEntry {
+    fn value_len(&self) -> u64 {
+        match self {
+            MemEntry::Put(v) | MemEntry::Add(v) => v.len() as u64,
+            MemEntry::Delete => 0,
+        }
+    }
+}
+
+/// Mutable/snapshotable ordered in-memory table preserving puts, tombstones, counter operands,
+/// and coalesced range deletions.
+///
+/// Within one table (as within one run file), each key holds at most one point entry, and any
+/// point entry is newer than any range deletion covering it.
+#[derive(Clone, Debug, Default)]
+struct MemTable {
+    entries: BTreeMap<Vec<u8>, MemEntry>,
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    logical_bytes: u64,
+    first_position: Option<u64>,
+    last_position: u64,
+}
+
+impl MemTable {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.ranges.is_empty()
+    }
+
+    fn note_position(&mut self, lsn: u64) {
+        if self.first_position.is_none() {
+            self.first_position = Some(lsn);
+        }
+        self.last_position = self.last_position.max(lsn);
+    }
+
+    fn put(&mut self, ikey: Vec<u8>, value: &[u8]) {
+        let klen = ikey.len() as u64;
+        let vlen = value.len() as u64;
+        if let Some(prev) = self.entries.insert(ikey, MemEntry::Put(value.to_vec())) {
+            self.logical_bytes = self.logical_bytes.saturating_sub(prev.value_len());
+            self.logical_bytes = self.logical_bytes.saturating_add(vlen);
+        } else {
+            self.logical_bytes = self.logical_bytes.saturating_add(klen).saturating_add(vlen);
+        }
+    }
+
+    fn delete(&mut self, ikey: Vec<u8>) {
+        let klen = ikey.len() as u64;
+        if let Some(prev) = self.entries.insert(ikey, MemEntry::Delete) {
+            self.logical_bytes = self.logical_bytes.saturating_sub(prev.value_len());
+        } else {
+            self.logical_bytes = self.logical_bytes.saturating_add(klen);
+        }
+    }
+
+    fn delete_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
+        if from >= to {
+            return;
+        }
+        // Remove existing older point entries covered by `[from, to)` so that only later writes
+        // inside this same table can sit above the range deletion.
+        let covered: Vec<Vec<u8>> = self
+            .entries
+            .range(from.clone()..to.clone())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in covered {
+            if let Some(prev) = self.entries.remove(&k) {
+                self.logical_bytes = self
+                    .logical_bytes
+                    .saturating_sub(k.len() as u64)
+                    .saturating_sub(prev.value_len());
+            }
+        }
+        self.logical_bytes = self
+            .logical_bytes
+            .saturating_add(from.len() as u64)
+            .saturating_add(to.len() as u64);
+        let mut all = std::mem::take(&mut self.ranges);
+        all.push((from, to));
+        self.ranges = erase::coalesce(all);
+    }
+
+    fn add(&mut self, ikey: Vec<u8>, lanes: usize, delta: &[i128]) {
+        let klen = ikey.len() as u64;
+        match self.entries.get_mut(&ikey) {
+            Some(MemEntry::Put(v)) | Some(MemEntry::Add(v)) => {
+                let before = v.len() as u64;
+                counter_add(v, lanes, delta);
+                self.logical_bytes = self
+                    .logical_bytes
+                    .saturating_sub(before)
+                    .saturating_add(v.len() as u64);
+            }
+            Some(slot @ MemEntry::Delete) => {
+                // Delete cleared older layers; adding atop it becomes a Put so older adds are
+                // never folded across the tombstone.
+                let mut v = Vec::with_capacity(lanes * 16);
+                counter_add(&mut v, lanes, delta);
+                self.logical_bytes = self.logical_bytes.saturating_add(v.len() as u64);
+                *slot = MemEntry::Put(v);
+            }
+            None => {
+                let mut v = Vec::with_capacity(lanes * 16);
+                counter_add(&mut v, lanes, delta);
+                self.logical_bytes = self
+                    .logical_bytes
+                    .saturating_add(klen)
+                    .saturating_add(v.len() as u64);
+                self.entries.insert(ikey, MemEntry::Add(v));
+            }
+        }
+    }
+
+    fn deletes(&self, ikey: &[u8]) -> bool {
+        erase::covers(&self.ranges, ikey)
+    }
+
+    fn get(&self, ikey: &[u8]) -> Option<&MemEntry> {
+        self.entries.get(ikey)
+    }
+}
+
+/// One frozen memtable awaiting its flush and read-back.
+struct FrozenTable {
+    boundary: u64,
+    first_position: u64,
+    last_position: u64,
+    logical_bytes: u64,
+    is_checkpoint: bool,
+    small: Vec<u8>,
+    table: Arc<MemTable>,
+}
+
+/// Thread-safe cache of already-verified [`Run`] metadata (footers, layouts, range deletions)
+/// keyed by [`FileId`], allowing hot point lookups whose filter parts are pinned in [`BlockCache`]
+/// to complete with zero disk opens or reads.
+#[derive(Debug, Default)]
+pub struct RunMetaCache {
+    runs: Mutex<HashMap<FileId, Arc<Run>>>,
+}
+
+impl RunMetaCache {
+    /// Creates an empty run metadata cache.
+    pub fn new() -> RunMetaCache {
+        RunMetaCache::default()
+    }
+
+    /// Inserts an already-verified [`Run`] handle.
+    pub fn insert(&self, run: Arc<Run>) {
+        let id = run.footer().id;
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, run);
+    }
+
+    /// Inserts a [`Run`] built from verified parts.
+    pub fn insert_parts(&self, footer: Footer, layout: Layout, ranges: Vec<(Vec<u8>, Vec<u8>)>) {
+        self.insert(Arc::new(Run::from_parts(footer, layout, ranges)));
+    }
+
+    /// Fetches a cached [`Run`] without performing disk I/O.
+    pub fn get(&self, id: FileId) -> Option<Arc<Run>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    /// Returns cached [`Run`] metadata or opens it from `dir` on a miss.
+    pub fn get_or_open(
+        &self,
+        dir: &dyn Dir,
+        meta: &FileMeta,
+        settings: &Settings,
+        reads: Reads,
+    ) -> Result<Arc<Run>, RunError> {
+        if let Some(r) = self.get(meta.id) {
+            return Ok(r);
+        }
+        let file = dir.open(&meta.id.file_name()).map_err(RunError::Io)?;
+        let len = file.len().map_err(RunError::Io)?;
+        let bs = settings.block_size as usize;
+        let blocks = FileBlocks::new(&*file, bs, reads);
+        let run = Arc::new(Run::open(&blocks, meta.id, len, bs, settings.parity)?);
+        self.insert(run.clone());
+        Ok(run)
+    }
+
+    /// Removes metadata entries for unlinked run files.
+    pub fn remove_many(&self, ids: &[FileId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            map.remove(id);
+        }
+    }
+
+    /// Computes total filter and index bytes declared by the footers of `live_ids`.
+    pub fn declared_bytes_for(&self, live_ids: &BTreeSet<FileId>) -> u64 {
+        let map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = 0u64;
+        for id in live_ids {
+            if let Some(run) = map.get(id) {
+                let f = run.footer();
+                total = total
+                    .saturating_add(f.filter_bytes())
+                    .saturating_add(f.index_bytes());
+            }
+        }
+        total
+    }
+
+    /// Clones footers for every id in `live_ids` currently cached.
+    pub fn footers_for(&self, live_ids: &BTreeSet<FileId>) -> Vec<Footer> {
+        let map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        live_ids
+            .iter()
+            .filter_map(|id| map.get(id).map(|r| r.footer().clone()))
+            .collect()
+    }
+}
+
+/// Outcome of a grouped point lookup through [`DiskVersion::lookup_grouped`].
+#[derive(Clone, Debug, Default)]
+pub struct GroupedLookupOutcome {
+    /// Resolved value if live (`None` when absent or deleted, or when obscured by a damaged file).
+    pub value: Option<Vec<u8>>,
+    /// True if a newer undamaged layer definitively answered the lookup (even if an older
+    /// shadowed candidate was damaged).
+    pub resolved: bool,
+    /// Number of candidate run files consulted.
+    pub candidates_checked: usize,
+    /// Number of filter-part blocks fetched from disk during this lookup.
+    pub parts_read: usize,
+    /// Number of multi-range `Dir` calls issued to fetch missing filter parts.
+    pub batches_issued: usize,
+    /// Isolated damaged filter-part ranges discovered during the grouped read (to route through
+    /// [`damage::handle_damaged_range`]).
+    pub damaged: Vec<RangeDamage>,
+}
+
+/// Immutable published version of a [`DiskStore`] combining active and frozen memtable snapshots
+/// with the installed [`RunList`].
+pub struct DiskVersion {
+    at: Lsn,
+    tables: Arc<[TableSpec]>,
+    settings: Arc<Settings>,
+    active: Arc<MemTable>,
+    frozen: Arc<[Arc<MemTable>]>,
+    runs: Arc<RunList>,
+    dir: Arc<dyn Dir>,
+    reads: Reads,
+    cache: Arc<BlockCache>,
+    meta_cache: Arc<RunMetaCache>,
+}
+
+impl DiskVersion {
+    /// Published log position.
+    pub fn position(&self) -> Lsn {
+        self.at
+    }
+
+    /// Installed run list visible at this version.
+    pub fn runs(&self) -> &Arc<RunList> {
+        &self.runs
+    }
+
+    /// Shared block cache backing this version.
+    pub fn cache(&self) -> &Arc<BlockCache> {
+        &self.cache
+    }
+
+    fn lanes_of(&self, table: TableId) -> usize {
+        self.tables
+            .binary_search_by_key(&table, |t| t.id)
+            .ok()
+            .map_or(0, |i| self.tables[i].lanes())
+    }
+
+    /// Resolves `(table, key)` issuing all missing candidate filter-part reads together in
+    /// bounded batches of at most [`MAX_READ_RANGES`] (20) ranges per call.
+    ///
+    /// Any single damaged or unreadable range is reported in [`GroupedLookupOutcome::damaged`]
+    /// without discarding the other valid filter parts from the same batch.
+    pub fn lookup_grouped(
+        &self,
+        table: TableId,
+        key: &[u8],
+        pool: &mut LoaderPool,
+    ) -> Result<GroupedLookupOutcome, StoreError> {
+        let ikey = encode_key(table, key);
+        let lanes = self.lanes_of(table);
+        let mut acc: Option<[i128; 4]> = None;
+
+        // 1. Check active memtable, then frozen memtables newest-to-oldest.
+        for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
+            match mt.get(&ikey) {
+                Some(MemEntry::Put(v)) => {
+                    let out = if lanes > 0
+                        && let Some(mut sum) = acc
+                    {
+                        erase::fold_counter(&mut sum, lanes, v);
+                        erase::encode_counter(&sum, lanes)
+                    } else {
+                        v.clone()
+                    };
+                    return Ok(GroupedLookupOutcome {
+                        value: Some(out),
+                        resolved: true,
+                        ..GroupedLookupOutcome::default()
+                    });
+                }
+                Some(MemEntry::Delete) => {
+                    return Ok(GroupedLookupOutcome {
+                        value: acc.map(|sum| erase::encode_counter(&sum, lanes)),
+                        resolved: true,
+                        ..GroupedLookupOutcome::default()
+                    });
+                }
+                Some(MemEntry::Add(v)) => {
+                    let sum = acc.get_or_insert([0i128; 4]);
+                    if lanes > 0 {
+                        erase::fold_counter(sum, lanes, v);
+                    }
+                    if mt.deletes(&ikey) {
+                        return Ok(GroupedLookupOutcome {
+                            value: Some(erase::encode_counter(sum, lanes)),
+                            resolved: true,
+                            ..GroupedLookupOutcome::default()
+                        });
+                    }
+                }
+                None if mt.deletes(&ikey) => {
+                    return Ok(GroupedLookupOutcome {
+                        value: acc.map(|sum| erase::encode_counter(&sum, lanes)),
+                        resolved: true,
+                        ..GroupedLookupOutcome::default()
+                    });
+                }
+                None => {}
+            }
+        }
+
+        // 2. Collect candidate run files and queue every uncached filter part together.
+        let candidates = self.runs.candidate_files(&ikey);
+        if candidates.is_empty() {
+            return Ok(GroupedLookupOutcome {
+                value: acc.map(|sum| erase::encode_counter(&sum, lanes)),
+                resolved: true,
+                ..GroupedLookupOutcome::default()
+            });
+        }
+
+        let mut opened_runs: Vec<(&FileMeta, Arc<Run>)> = Vec::with_capacity(candidates.len());
+        let mut missing_parts: Vec<PartReadReq> = Vec::new();
+        for meta in &candidates {
+            let run = self
+                .meta_cache
+                .get_or_open(&*self.dir, meta, &self.settings, self.reads)
+                .map_err(run_err_to_store)?;
+            if let Some(req) = filter_part_req_for_key(&run, table.0, &ikey)
+                && !self.cache.holds(req.file, req.slot)
+            {
+                missing_parts.push(req);
+            }
+            opened_runs.push((meta, run));
+        }
+
+        let mut outcome = GroupedLookupOutcome::default();
+        let mut damaged_files: BTreeSet<FileId> = BTreeSet::new();
+        if !missing_parts.is_empty() {
+            let grouped = damage::read_parts_grouped(
+                &*self.dir,
+                &missing_parts,
+                pool,
+                self.reads,
+                Some(&self.cache),
+            )?;
+            outcome.batches_issued = grouped.batches_issued;
+            outcome.parts_read = grouped.blocks.len();
+            for d in &grouped.damaged {
+                damaged_files.insert(d.file);
+            }
+            outcome.damaged = grouped.damaged;
+        }
+
+        // 3. Evaluate candidates newest-to-oldest using the now-cached filter parts.
+        let hash = filter::key_hash(&ikey);
+        let bs = self.settings.block_size as usize;
+        let mut hit_damaged = false;
+        for (meta, run) in opened_runs {
+            outcome.candidates_checked += 1;
+            if damaged_files.contains(&meta.id) {
+                hit_damaged = true;
+                continue;
+            }
+            if let Some(req) = filter_part_req_for_key(&run, table.0, &ikey)
+                && let Some(part_bytes) = self.cache.get(Class::Part, req.file, req.slot)
+            {
+                let part = FilterPart::body(&part_bytes)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                if !part.may_contain(hash) {
+                    if run.deletes(&ikey) && !hit_damaged {
+                        outcome.value = acc.map(|sum| erase::encode_counter(&sum, lanes));
+                        outcome.resolved = true;
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+            }
+            let file = self.dir.open(&meta.id.file_name())?;
+            let blocks = FileBlocks::new(&*file, bs, self.reads);
+            let found = run
+                .get(&blocks, Some(&self.cache), &ikey)
+                .map_err(run_err_to_store)?;
+            match found {
+                Found::Entry { op: Op::Put, value } => {
+                    if !hit_damaged {
+                        let out = if lanes > 0
+                            && let Some(mut sum) = acc
+                        {
+                            erase::fold_counter(&mut sum, lanes, &value);
+                            erase::encode_counter(&sum, lanes)
+                        } else {
+                            value
+                        };
+                        outcome.value = Some(out);
+                        outcome.resolved = true;
+                        return Ok(outcome);
+                    }
+                }
+                Found::Entry { op: Op::Delete, .. } | Found::Deleted => {
+                    if !hit_damaged {
+                        outcome.value = acc.map(|sum| erase::encode_counter(&sum, lanes));
+                        outcome.resolved = true;
+                        return Ok(outcome);
+                    }
+                }
+                Found::Entry { op: Op::Add, value } => {
+                    if !hit_damaged {
+                        let sum = acc.get_or_insert([0i128; 4]);
+                        if lanes > 0 {
+                            erase::fold_counter(sum, lanes, &value);
+                        }
+                        if run.deletes(&ikey) {
+                            outcome.value = Some(erase::encode_counter(sum, lanes));
+                            outcome.resolved = true;
+                            return Ok(outcome);
+                        }
+                    }
+                }
+                Found::Absent => {}
+            }
+        }
+
+        if !hit_damaged {
+            outcome.value = acc.map(|sum| erase::encode_counter(&sum, lanes));
+            outcome.resolved = true;
+        }
+        Ok(outcome)
+    }
+}
+
+fn filter_part_req_for_key(run: &Run, table: u16, ikey: &[u8]) -> Option<PartReadReq> {
+    let footer = run.footer();
+    let t_idx = footer
+        .tables
+        .binary_search_by_key(&table, |t| t.table)
+        .ok()?;
+    let tr = &footer.tables[t_idx];
+    if tr.entries == 0 || ikey < tr.first_key.as_slice() || ikey > tr.last_key.as_slice() {
+        return None;
+    }
+    let parts = &footer.parts;
+    let from = parts.partition_point(|p| p.table < table);
+    let to = parts.partition_point(|p| p.table <= table);
+    if from >= to {
+        return None;
+    }
+    let idx = from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey);
+    if idx == to || ikey < parts[idx].first_key.as_slice() {
+        return None;
+    }
+    let p = &parts[idx];
+    Some(PartReadReq {
+        file: footer.id,
+        slot: p.slot,
+        expected_crc: p.crc,
+        expected_kind: BlockKind::Filter,
+    })
+}
+
+impl StateVersion for DiskVersion {
+    fn position(&self) -> Lsn {
+        self.at
+    }
+
+    fn kept(&self, _older: Lsn) -> u64 {
+        let frozen_bytes: u64 = self.frozen.iter().map(|t| t.logical_bytes).sum();
+        self.active.logical_bytes.saturating_add(frozen_bytes)
+    }
+
+    fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        let ikey = encode_key(table, key);
+        for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
+            match mt.get(&ikey) {
+                Some(MemEntry::Put(v)) => return Ok(Some(v.as_slice())),
+                Some(MemEntry::Delete) => return Ok(None),
+                Some(MemEntry::Add(v)) => {
+                    if mt.deletes(&ikey) {
+                        return Ok(Some(v.as_slice()));
+                    }
+                    // Counter operand may fold over older layers; defer to `get()`.
+                    return Err(NotLoaded);
+                }
+                None if mt.deletes(&ikey) => return Ok(None),
+                None => {}
+            }
+        }
+        let candidates = self.runs.candidate_files(&ikey);
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let hash = filter::key_hash(&ikey);
+        for meta in candidates {
+            let run = self.meta_cache.get(meta.id).ok_or(NotLoaded)?;
+            let footer = run.footer();
+            let Ok(t_idx) = footer.tables.binary_search_by_key(&table.0, |t| t.table) else {
+                continue;
+            };
+            let tr = &footer.tables[t_idx];
+            if ikey < tr.first_key.as_slice() || ikey > tr.last_key.as_slice() {
+                continue;
+            }
+            if tr.entries == 0 {
+                if run.deletes(&ikey) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let parts = &footer.parts;
+            let from = parts.partition_point(|p| p.table < table.0);
+            let to = parts.partition_point(|p| p.table <= table.0);
+            if from >= to {
+                // Table declared with 0 filter bits: cannot prove absence without disk.
+                return Err(NotLoaded);
+            }
+            let idx = from + parts[from..to].partition_point(|p| p.last_key.as_slice() < ikey);
+            if idx == to || ikey < parts[idx].first_key.as_slice() {
+                if run.deletes(&ikey) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let p = &parts[idx];
+            let block = self
+                .cache
+                .get(Class::Part, footer.id, p.slot)
+                .ok_or(NotLoaded)?;
+            let fp = FilterPart::body(&block).map_err(|_| NotLoaded)?;
+            if fp.may_contain(hash) {
+                return Err(NotLoaded);
+            }
+            if run.deletes(&ikey) {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, StoreError> {
+        let align = match self.reads {
+            Reads::Direct => self.dir.write_unit().max(1),
+            Reads::ThroughCache => 1,
+        };
+        let mut pool = LoaderPool::new(self.settings.block_size as usize, align);
+        let res = self.lookup_grouped(table, key, &mut pool)?;
+        if !res.resolved {
+            let msg = match res.damaged.first() {
+                Some(d) => format!(
+                    "damaged filter part in file {} block {}: {}",
+                    d.file, d.slot, d.reason
+                ),
+                None => "lookup could not resolve due to damaged range".to_string(),
+            };
+            return Err(StoreError::Corrupt(msg));
+        }
+        match res.value {
+            Some(v) => {
+                out.extend_from_slice(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn range(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        limit: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError> {
+        if limit == 0 {
+            return Ok(true);
+        }
+        let lanes = self.lanes_of(table);
+        let lo = match range.start() {
+            Bound::Included(k) | Bound::Excluded(k) => encode_key(table, k),
+            Bound::Unbounded => table.0.to_be_bytes().to_vec(),
+        };
+        let hi_owned = match range.end() {
+            Bound::Excluded(k) => Some(encode_key(table, k)),
+            Bound::Included(_) | Bound::Unbounded => table_end_key(table),
+        };
+        let source = DirRunSource::new(
+            self.dir.clone(),
+            &self.settings,
+            self.reads,
+            Some(self.cache.clone()),
+        );
+        let disk_rows = self
+            .runs
+            .scan_forward(&source, &self.settings, &lo, hi_owned.as_deref())
+            .map_err(run_err_to_store)?;
+
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for (k, v) in disk_rows {
+            if k.len() >= 2 && k[..2] == table.0.to_be_bytes() {
+                merged.insert(k, v);
+            }
+        }
+
+        // Apply frozen tables oldest-to-newest, then active table last so newer layers win.
+        for mt in self
+            .frozen
+            .iter()
+            .rev()
+            .chain(std::iter::once(&self.active))
+        {
+            for (rf, rt) in &mt.ranges {
+                let to_drop: Vec<Vec<u8>> = merged
+                    .range(rf.clone()..rt.clone())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in to_drop {
+                    merged.remove(&k);
+                }
+            }
+            let prefix = table.0.to_be_bytes();
+            let start_bound = Bound::Included(prefix.to_vec());
+            let end_bound = match table_end_key(table) {
+                Some(end) => Bound::Excluded(end),
+                None => Bound::Unbounded,
+            };
+            for (k, entry) in mt.entries.range((start_bound, end_bound)) {
+                match entry {
+                    MemEntry::Put(v) => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    MemEntry::Delete => {
+                        merged.remove(k);
+                    }
+                    MemEntry::Add(delta) => {
+                        let mut sum = [0i128; 4];
+                        if let Some(old) = merged.get(k) {
+                            erase::fold_counter(&mut sum, lanes, old);
+                        }
+                        erase::fold_counter(&mut sum, lanes, delta);
+                        merged.insert(k.clone(), erase::encode_counter(&sum, lanes));
+                    }
+                }
+            }
+        }
+
+        let filtered: Vec<(&[u8], &[u8])> = merged
+            .iter()
+            .filter_map(|(k, v)| {
+                let user_key = k.get(2..)?;
+                range.contains(user_key).then_some((user_key, v.as_slice()))
+            })
+            .collect();
+
+        let mut emitted = 0usize;
+        if range.is_reverse() {
+            for &(k, v) in filtered.iter().rev() {
+                if emitted == limit {
+                    return Ok(false);
+                }
+                visit(k, v);
+                emitted += 1;
+            }
+        } else {
+            for &(k, v) in &filtered {
+                if emitted == limit {
+                    return Ok(false);
+                }
+                visit(k, v);
+                emitted += 1;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One step outcome of [`PinnedPrefetcher::step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefetchStep {
+    /// All queued parts were loaded or skipped, or the pinned cache half reached capacity.
+    Done {
+        /// True if prefetch stopped early because the pinned half is full.
+        pinned_full: bool,
+    },
+    /// Rate limiter (`<= 64 MiB/s`) asks the caller to wait this many nanoseconds.
+    Wait(Nanos),
+    /// One grouped batch (at most 20 ranges) finished.
+    Loaded {
+        /// Number of blocks admitted into the pinned half.
+        blocks_loaded: usize,
+        /// Bytes read from disk in this batch.
+        bytes_read: u64,
+        /// Isolated damaged blocks encountered during prefetch (caller routes to recovery).
+        damaged: Vec<RangeDamage>,
+    },
+}
+
+/// Background loader that warms the pinned half of [`BlockCache`] after a restart or after
+/// installing a received checkpoint stream: index blocks first, then filter parts, newest
+/// boundary first, in grouped reads of at most 20 ranges paced at `<= 64 MiB/s`.
+#[derive(Debug)]
+pub struct PinnedPrefetcher {
+    queue: VecDeque<PartReadReq>,
+    block_size: usize,
+    pacer: Pacer,
+    loaded_blocks: u64,
+    bytes_read: u64,
+    order_log: Vec<(FileId, u32, BlockKind)>,
+}
+
+impl PinnedPrefetcher {
+    /// Builds a read-ahead queue from `footers`:
+    /// 1. Every index block ordered newest boundary first (`boundary DESC`, `id DESC`, `slot ASC`).
+    /// 2. Every filter part ordered newest boundary first (`boundary DESC`, `id DESC`, `slot ASC`).
+    pub fn from_footers(footers: &[Footer], block_size: usize, rate_bps: u64) -> PinnedPrefetcher {
+        let mut sorted: Vec<&Footer> = footers.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.id.boundary()
+                .cmp(&a.id.boundary())
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let mut queue = VecDeque::new();
+        for f in &sorted {
+            for d in &f.index {
+                queue.push_back(PartReadReq {
+                    file: f.id,
+                    slot: d.slot,
+                    expected_crc: d.crc,
+                    expected_kind: BlockKind::Index,
+                });
+            }
+        }
+        for f in &sorted {
+            for p in &f.parts {
+                queue.push_back(PartReadReq {
+                    file: f.id,
+                    slot: p.slot,
+                    expected_crc: p.crc,
+                    expected_kind: BlockKind::Filter,
+                });
+            }
+        }
+        PinnedPrefetcher {
+            queue,
+            block_size: block_size.max(1),
+            pacer: Pacer::new(rate_bps),
+            loaded_blocks: 0,
+            bytes_read: 0,
+            order_log: Vec::new(),
+        }
+    }
+
+    /// Empty completed prefetcher.
+    pub fn empty(block_size: usize, rate_bps: u64) -> PinnedPrefetcher {
+        Self::from_footers(&[], block_size, rate_bps)
+    }
+
+    /// Remaining queued blocks not yet inspected.
+    pub fn remaining(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Total blocks admitted into the cache so far.
+    pub fn loaded_blocks(&self) -> u64 {
+        self.loaded_blocks
+    }
+
+    /// Total bytes read from disk so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
+
+    /// Exact `(file, slot, kind)` sequence requested so far (newest boundary first, index before
+    /// filter parts).
+    pub fn loaded_order(&self) -> &[(FileId, u32, BlockKind)] {
+        &self.order_log
+    }
+
+    /// Configured pace in bytes per second.
+    pub fn rate_bps(&self) -> u64 {
+        self.pacer.rate_bps()
+    }
+
+    /// Runs at most one grouped read batch of up to [`MAX_READ_RANGES`] uncached blocks at
+    /// monotonic time `now_ns`, stopping early once the cache's pinned half cannot fit another
+    /// block.
+    pub fn step(
+        &mut self,
+        dir: &dyn Dir,
+        cache: &BlockCache,
+        pool: &mut LoaderPool,
+        reads: Reads,
+        now_ns: Nanos,
+    ) -> io::Result<PrefetchStep> {
+        if self.queue.is_empty() {
+            return Ok(PrefetchStep::Done { pinned_full: false });
+        }
+        let bs = self.block_size as u64;
+        let pinned_cap = cache.limit() / 2;
+        let used = cache.stats().part_bytes;
+        if used.saturating_add(bs) > pinned_cap {
+            self.queue.clear();
+            return Ok(PrefetchStep::Done { pinned_full: true });
+        }
+        let wait = self.pacer.wait_at(now_ns);
+        if wait > 0 {
+            return Ok(PrefetchStep::Wait(wait));
+        }
+
+        let room_blocks =
+            usize::try_from(pinned_cap.saturating_sub(used) / bs).unwrap_or(MAX_READ_RANGES);
+        let take_max = room_blocks.clamp(1, MAX_READ_RANGES);
+        let mut batch = Vec::with_capacity(take_max);
+        while batch.len() < take_max {
+            let Some(req) = self.queue.pop_front() else {
+                break;
+            };
+            if cache.holds(req.file, req.slot) {
+                continue;
+            }
+            batch.push(req);
+        }
+        if batch.is_empty() {
+            return Ok(PrefetchStep::Done { pinned_full: false });
+        }
+        for req in &batch {
+            self.order_log.push((req.file, req.slot, req.expected_kind));
+        }
+        let res = damage::read_parts_grouped(dir, &batch, pool, reads, Some(cache))?;
+        let blocks_loaded = res.blocks.len();
+        self.loaded_blocks = self.loaded_blocks.saturating_add(blocks_loaded as u64);
+        self.bytes_read = self.bytes_read.saturating_add(res.bytes_read);
+        let _ = self.pacer.reserve(now_ns, res.bytes_read);
+        Ok(PrefetchStep::Loaded {
+            blocks_loaded,
+            bytes_read: res.bytes_read,
+            damaged: res.damaged,
+        })
+    }
+}
+
+/// Decision returned by [`AdmissionController::decide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    /// Admit the command immediately.
+    Admit,
+    /// Refuse with `Overloaded` due to runs owed back-pressure.
+    Overloaded {
+        /// Effective runs owed driving the refusal.
+        runs_owed: u64,
+        /// True when refusal happened during an active view-change merge hold on the device.
+        during_hold: bool,
+    },
+}
+
+/// Primary command admission controller driven by runs owed (`<= 2` free, `2..=l0_max` paced at
+/// the slower store's rolling 8-boundary retire rate, `> l0_max` refused unless draining
+/// inherited post-failover debt at half the local retire rate).
+#[derive(Clone, Debug)]
+pub struct AdmissionController {
+    free_limit: u64,
+    l0_max: u64,
+    retired: VecDeque<(Nanos, u64)>,
+    tokens: f64,
+    burst_bytes: f64,
+    last_refill_ns: Nanos,
+    inherited_debt: bool,
+    refused_total: u64,
+    refused_during_hold: u64,
+}
+
+impl AdmissionController {
+    /// Creates an admission controller with `l0_max` (default 4) and token bucket burst equal to
+    /// `table_bytes.max(1)`.
+    pub fn new(l0_max: u64, table_bytes: u64, start_ns: Nanos) -> AdmissionController {
+        let burst = table_bytes.max(1) as f64;
+        AdmissionController {
+            free_limit: 2,
+            l0_max: l0_max.max(2),
+            retired: VecDeque::with_capacity(9),
+            tokens: burst,
+            burst_bytes: burst,
+            last_refill_ns: start_ns,
+            inherited_debt: false,
+            refused_total: 0,
+            refused_during_hold: 0,
+        }
+    }
+
+    /// Marks whether this primary inherited more than `l0_max` runs owed on view change (admits
+    /// at half its own retire rate until back at or below `l0_max`).
+    pub fn set_inherited_debt(&mut self, inherited: bool) {
+        self.inherited_debt = inherited;
+    }
+
+    /// Records that a boundary holding `logical_bytes` retired when `F` passed it at `now_ns`.
+    pub fn record_retired(&mut self, now_ns: Nanos, logical_bytes: u64) {
+        if self.retired.len() == 8 {
+            self.retired.pop_front();
+        }
+        self.retired.push_back((now_ns, logical_bytes));
+    }
+
+    /// Rolling retire rate in bytes per second across up to the last eight retired boundaries.
+    pub fn retire_rate_bps(&self) -> f64 {
+        if self.retired.len() < 2 {
+            return 0.0;
+        }
+        let (first_ns, _) = self.retired[0];
+        let (last_ns, _) = self.retired[self.retired.len() - 1];
+        let span_ns = last_ns.saturating_sub(first_ns);
+        if span_ns == 0 {
+            return 0.0;
+        }
+        let bytes: u64 = self
+            .retired
+            .iter()
+            .skip(1)
+            .map(|&(_, b)| b)
+            .fold(0u64, u64::saturating_add);
+        (bytes as f64) * 1_000_000_000.0 / (span_ns as f64)
+    }
+
+    /// Evaluates whether a command writing `cmd_bytes` is admitted or refused with `Overloaded`.
+    pub fn decide(
+        &mut self,
+        now_ns: Nanos,
+        own_runs_owed: u64,
+        counted_backup_runs_owed: Option<u64>,
+        backup_retire_rate_bps: Option<f64>,
+        cmd_bytes: u64,
+        device_held: bool,
+    ) -> AdmissionDecision {
+        let effective_owed = own_runs_owed.max(counted_backup_runs_owed.unwrap_or(0));
+        if own_runs_owed <= self.l0_max {
+            self.inherited_debt = false;
+        }
+        if effective_owed <= self.free_limit {
+            self.tokens = self.burst_bytes;
+            self.last_refill_ns = now_ns;
+            return AdmissionDecision::Admit;
+        }
+        let own_rate = self.retire_rate_bps();
+        let pace_rate = if self.inherited_debt && own_runs_owed > self.l0_max {
+            own_rate * 0.5
+        } else if effective_owed > self.l0_max {
+            self.count_refusal(device_held);
+            return AdmissionDecision::Overloaded {
+                runs_owed: effective_owed,
+                during_hold: device_held,
+            };
+        } else {
+            match backup_retire_rate_bps {
+                Some(br) => own_rate.min(br.max(0.0)),
+                None => own_rate,
+            }
+        };
+
+        let dt_ns = now_ns.saturating_sub(self.last_refill_ns);
+        self.last_refill_ns = now_ns;
+        if pace_rate > 0.0 && dt_ns > 0 {
+            let add = pace_rate * (dt_ns as f64) / 1_000_000_000.0;
+            self.tokens = (self.tokens + add).min(self.burst_bytes);
+        }
+        let need = cmd_bytes.max(1) as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
+            AdmissionDecision::Admit
+        } else {
+            self.count_refusal(device_held);
+            AdmissionDecision::Overloaded {
+                runs_owed: effective_owed,
+                during_hold: device_held,
+            }
+        }
+    }
+
+    fn count_refusal(&mut self, device_held: bool) {
+        self.refused_total = self.refused_total.saturating_add(1);
+        if device_held {
+            self.refused_during_hold = self.refused_during_hold.saturating_add(1);
+        }
+    }
+
+    /// Total commands refused for runs owed.
+    pub fn refused_total(&self) -> u64 {
+        self.refused_total
+    }
+
+    /// Subset of refusals that occurred while a view-change hold paused merges on the device.
+    pub fn refused_during_hold(&self) -> u64 {
+        self.refused_during_hold
+    }
+
+    /// Configured soft admission limit (`l0_max`).
+    pub fn l0_max(&self) -> u64 {
+        self.l0_max
+    }
+}
+
+/// Disk-space account helper reflecting old-count preservation while pre-shrink pieces drain
+/// and `view_pool_bytes` sized from `min(B, L)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskAccount {
+    /// Bytes reserved for in-flight piece outputs (`bound_threads * piece_bytes`).
+    pub inflight_piece_bytes: u64,
+    /// Bytes reserved for early-finished pieces awaiting lower pieces (`bound_threads * piece_bytes`).
+    pub held_piece_bytes: u64,
+    /// Shared per-device view pool (`30 s * pace`, ~14.0 GiB per GB/s of `min(B, L)`).
+    pub view_pool_bytes: u64,
+    /// Space reserved exclusively for the log (`log_reserve`).
+    pub log_reserve_bytes: u64,
+}
+
+impl DiskAccount {
+    /// Computes the device's disk account using `bound_threads` (which remains at the old count
+    /// until pre-shrink pieces install), `piece_bytes`, `effective_rate_bps` (`min(B, L)`), and
+    /// `log_reserve_bytes`.
+    pub fn compute(
+        bound_threads: usize,
+        piece_bytes: u64,
+        effective_rate_bps: u64,
+        log_reserve_bytes: u64,
+    ) -> DiskAccount {
+        let per_bound = (bound_threads as u64).saturating_mul(piece_bytes);
+        DiskAccount {
+            inflight_piece_bytes: per_bound,
+            held_piece_bytes: per_bound,
+            view_pool_bytes: merge::default_view_pool_bytes(effective_rate_bps),
+            log_reserve_bytes,
+        }
+    }
+}
+
+/// Configuration for opening a [`DiskStore`].
+#[derive(Clone, Debug)]
+pub struct DiskStoreConfig {
+    /// Fixed format settings (block size, table bytes, snapshot_every, tier ratio, piece bytes,
+    /// parity, rule version). Table entries are populated from `tables` if left empty.
+    pub settings: Settings,
+    /// Maximum frozen memtables waiting to flush before `must_wait()` becomes true (default 2).
+    pub frozen_max: usize,
+    /// Soft admission threshold on runs owed (default 4).
+    pub l0_max: u64,
+    /// Hard standby wait threshold on runs owed (default 16).
+    pub l0_hard: u64,
+    /// Optional operator-stated device bandwidth `B` in bytes per second.
+    pub stated_device_rate: Option<u64>,
+    /// Optional explicit override for merge thread count.
+    pub explicit_merge_threads: Option<usize>,
+    /// Policy for running the background rate measurement under a provisional `B`.
+    pub device_measure: DeviceMeasureMode,
+    /// Measurement configuration used for background full runs.
+    pub measure_config: MeasureConfig,
+    /// Development/test setting allowing reads and read-backs through the page cache.
+    pub read_back_through_cache: bool,
+    /// Optional fixed block cache size override (`None` follows `max(1 GiB, 2 * footers)`).
+    pub block_cache_bytes: Option<u64>,
+    /// Upper bound given to the block cache by the node's memory account.
+    pub cache_account_bytes: u64,
+    /// Number of shards when creating an unshared block cache.
+    pub cache_shards: usize,
+    /// Background read-ahead rate for the pinned cache half after restart (default 64 MiB/s).
+    pub prefetch_rate_bps: u64,
+    /// Free disk reserve dedicated to the log (default 4 GiB).
+    pub log_reserve_bytes: u64,
+    /// Whether this replica runs inside a replicated group (controls step 4 vs step 5 fallback).
+    pub in_group: bool,
+    /// Whether the log shares this store's device (for `store_device_bytes_written`).
+    pub log_shares_device: bool,
+    /// Whether `step()` executes local merge pieces inline when no external [`merge::MergePool`]
+    /// drives them (default `true`).
+    pub run_merges_in_step: bool,
+    /// Adopt whole matching files already present on disk during replay (default `true`).
+    pub adopt_existing: bool,
+}
+
+impl Default for DiskStoreConfig {
+    fn default() -> DiskStoreConfig {
+        DiskStoreConfig {
+            settings: Settings::default(),
+            frozen_max: DEFAULT_FROZEN_MAX,
+            l0_max: DEFAULT_L0_MAX,
+            l0_hard: DEFAULT_L0_HARD,
+            stated_device_rate: None,
+            explicit_merge_threads: None,
+            device_measure: DeviceMeasureMode::Background,
+            measure_config: MeasureConfig::full_default(Reads::Direct),
+            read_back_through_cache: false,
+            block_cache_bytes: None,
+            cache_account_bytes: u64::MAX,
+            cache_shards: DEFAULT_CACHE_SHARDS,
+            prefetch_rate_bps: DEFAULT_PREFETCH_RATE_BPS,
+            log_reserve_bytes: DEFAULT_LOG_RESERVE_BYTES,
+            in_group: false,
+            log_shares_device: true,
+            run_merges_in_step: true,
+            adopt_existing: true,
+        }
+    }
+}
+
+impl DiskStoreConfig {
+    /// Effective [`Reads`] mode (`Direct` unless `read_back_through_cache` is enabled).
+    pub fn reads(&self) -> Reads {
+        if self.read_back_through_cache {
+            Reads::ThroughCache
+        } else {
+            Reads::Direct
+        }
+    }
+}
+
+/// Errors returned by [`DiskStore::open`].
+#[derive(Debug)]
+pub enum DiskOpenError {
+    /// Device record persistence failed with an I/O error.
+    DeviceRecordIo(io::Error),
+    /// Startup recovery ladder refused or could not recover the partition.
+    Ladder(LadderError),
+}
+
+impl fmt::Display for DiskOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DiskOpenError::DeviceRecordIo(e) => write!(f, "device record I/O error: {e}"),
+            DiskOpenError::Ladder(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for DiskOpenError {}
+
+/// Outcome of flushing one frozen memtable via [`DiskStore::flush_next`].
+#[derive(Clone, Debug)]
+pub struct FlushStepOutcome {
+    /// Boundary number closed by this flush (1-based).
+    pub boundary: u64,
+    /// Last log position included in the flush.
+    pub position: u64,
+    /// Flushed level-0 file id, or `None` for an empty checkpoint boundary.
+    pub file: Option<FileId>,
+    /// True if an identical file already whole on disk was adopted instead of rewritten.
+    pub adopted: bool,
+    /// Canonical intent file written if this boundary was a checkpoint planned immediately.
+    pub intent_written: Option<String>,
+    /// Checkpoint seals persisted and read back during this flush.
+    pub seals_counted: Vec<CountedSealOutcome>,
+    /// Newly planned merge/erase pieces queued by this boundary.
+    pub newly_planned: usize,
+    /// Updated block cache byte limit after following live footers.
+    pub cache_limit: u64,
+}
+
+/// Outcome of completing and installing one merge piece.
+#[derive(Clone, Debug)]
+pub struct PieceStepOutcome {
+    /// True if this piece finished ahead of a lower piece and is held aside awaiting install.
+    pub held: bool,
+    /// Number of pieces installed into the live list (including drained held pieces).
+    pub installed_count: usize,
+    /// Intent file names newly written when paused checkpoint boundaries finished planning.
+    pub intents_written: Vec<String>,
+    /// Seals persisted and read back because `F` advanced.
+    pub seals_counted: Vec<CountedSealOutcome>,
+    /// Newly planned follow-up pieces queued.
+    pub newly_planned: usize,
+    /// Updated block cache byte limit after following live footers.
+    pub cache_limit: u64,
+}
+
+/// Health snapshot exported by [`DiskStore::health`].
+#[derive(Clone, Debug)]
+pub struct DiskStoreHealth {
+    /// Active device record (`B`, source, provisional flag, `L`, `lowered_ms`, background bytes).
+    pub device_record: DeviceRecord,
+    /// Effective rate `min(B, L)` in bytes per second.
+    pub effective_rate_bps: u64,
+    /// Merge write pace (`min(B, L) / 2`) in bytes per second.
+    pub write_rate_bps: u64,
+    /// Target merge thread count from `min(B, L)` (or explicit override).
+    pub target_merge_threads: usize,
+    /// Default per-device `view_pool_bytes` (`30 s * pace`, ~14.0 GiB per GB/s).
+    pub view_pool_bytes: u64,
+    /// Runs owed (`latest_boundary - sealed_frontier`).
+    pub runs_owed: u64,
+    /// Newest boundary installed whole (`F`).
+    pub sealed_frontier: u64,
+    /// Log release floor (older kept seal position, or `0` while `< 2` seals are kept).
+    pub floor: u64,
+    /// Frozen memtables currently waiting to flush.
+    pub frozen_tables: usize,
+    /// Active `device_rate_binds` warning (stated `B` or lowered `L < B`, pace alone).
+    pub device_rate_binds: Option<DeviceRateBindsWarning>,
+    /// Active `device_rate_provisional_binds` warning (provisional `B`, pace or count).
+    pub device_rate_provisional_binds: Option<ProvisionalRateBindsWarning>,
+    /// Active `device_rate_low` warning (day's least counted window `< 0.8 * min(B, L)`).
+    pub device_rate_low: Option<DeviceRateLowWarning>,
+    /// Active `device_record_missing` warning (absent or corrupt record at startup).
+    pub device_record_missing: Option<DeviceRecordMissing>,
+    /// Count of loader-heavy windows voided (`device_windows_mixed`).
+    pub device_windows_mixed: u64,
+    /// Present when the block cache's pinned half cannot hold all declared filter & index bytes.
+    pub filters_not_pinned: Option<NotPinned>,
+    /// Tables marked `appended` whose merge cancellation rate exceeded 1%.
+    pub appended_warnings: Vec<AppendedWarning>,
+    /// Standing `.damage` marks on disk.
+    pub damage_marks: Vec<DamageMark>,
+    /// Total commands refused for runs owed.
+    pub refused_total: u64,
+    /// Commands refused while a view-change hold paused merges on the device.
+    pub refused_during_hold: u64,
+    /// Whole-device write counters (`store_device_bytes_written`, `log_device_bytes_written`).
+    pub writes: DeviceWriteTotals,
+    /// True when opened with the development `read_back_through_cache` fallback.
+    pub read_back_through_cache: bool,
+}
+
+/// Disk-backed partition store implementing [`StateStore`].
+pub struct DiskStore {
+    dir: Arc<dyn Dir>,
+    device_dir: Arc<dyn Dir>,
+    specs: Vec<TableSpec>,
+    recorded: Option<Vec<TableSpec>>,
+    settings: Arc<Settings>,
+    config: DiskStoreConfig,
+    clock: Arc<dyn Clock>,
+    position: Lsn,
+    last_checkpoint_bucket: u64,
+    next_boundary: u64,
+    changed: bool,
+    boundary_requested: bool,
+    pending_small: Vec<u8>,
+    record_open: bool,
+    active: MemTable,
+    active_snap: Arc<MemTable>,
+    frozen: VecDeque<FrozenTable>,
+    boundary_bytes: BTreeMap<u64, u64>,
+    levels: Levels,
+    checkpoints: CheckpointManager,
+    pending_pieces: VecDeque<PlannedPiece>,
+    merges_stalled: bool,
+    extra_pinned: BTreeSet<FileId>,
+    cache: Arc<BlockCache>,
+    meta_cache: Arc<RunMetaCache>,
+    prefetcher: PinnedPrefetcher,
+    prefetch_pool: LoaderPool,
+    rate_monitor: DeviceRateMonitor,
+    bg_measure: BackgroundMeasure,
+    admission: AdmissionController,
+    damage_tracker: DamageTracker,
+    counters: Arc<DeviceCounters>,
+    write_totals: DeviceWriteTotals,
+    recovery_step: RecoveryStep,
+    repaired_on_open: Vec<(FileId, Vec<u32>)>,
+    disk_free_bytes: Option<u64>,
+    named_staged: BTreeMap<(TableId, Vec<u8>), Option<Vec<u8>>>,
+    newest: Arc<DiskVersion>,
+}
+
+impl DiskStore {
+    /// Opens or recovers a partition store in `dir` on a device whose `device` record lives in
+    /// `device_dir`, allocating a private [`BlockCache`].
+    pub fn open(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
+        config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+    ) -> Result<DiskStore, DiskOpenError> {
+        let initial_limit = config
+            .block_cache_bytes
+            .unwrap_or(cache::DEFAULT_LEAST)
+            .min(config.cache_account_bytes);
+        let block_cache = Arc::new(BlockCache::new(initial_limit, config.cache_shards));
+        let counters = Arc::new(DeviceCounters::default());
+        Self::open_with_shared(
+            dir,
+            device_dir,
+            tables,
+            config,
+            clock,
+            wall_ms,
+            block_cache,
+            counters,
+        )
+    }
+
+    /// Opens or recovers a partition store sharing an existing node-wide [`BlockCache`] and
+    /// device-wide [`DeviceCounters`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit dependency injection for runtime and simulator callers"
+    )]
+    pub fn open_with_shared(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
+        mut config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+        block_cache: Arc<BlockCache>,
+        counters: Arc<DeviceCounters>,
+    ) -> Result<DiskStore, DiskOpenError> {
+        let mut specs = tables.to_vec();
+        specs.sort_by_key(|s| s.id);
+        let settings = if config.settings.tables.is_empty() {
+            settings_for_tables(&specs, config.settings.clone())
+        } else {
+            config.settings.clone()
+        };
+        config.settings = settings.clone();
+        config.measure_config.reads = config.reads();
+        let reads = config.reads();
+
+        // Load or recover the device record (never refuses open on missing/corrupt record).
+        let loaded_device = merge::load_or_recover_device_record(
+            &*device_dir,
+            config.stated_device_rate,
+            wall_ms,
+            reads,
+        )
+        .map_err(DiskOpenError::DeviceRecordIo)?;
+
+        let start_ns = clock.now();
+        let mut rate_monitor = DeviceRateMonitor::new(loaded_device, start_ns);
+        rate_monitor.set_explicit_merge_threads(config.explicit_merge_threads);
+        let bg_measure = BackgroundMeasure::new(config.measure_config, config.device_measure);
+
+        // Execute the startup recovery ladder (verifies recorded settings before touching files).
+        let recovered = ladder::recover(
+            &*dir,
+            &settings,
+            RecoveryOptions {
+                reads,
+                in_group: config.in_group,
+                read_only: false,
+                counters: Some(&counters),
+            },
+        )
+        .map_err(DiskOpenError::Ladder)?;
+
+        let mut checkpoints = CheckpointManager::new();
+        checkpoints.seed_kept_seals(&recovered.kept_seals);
+
+        let meta_cache = Arc::new(RunMetaCache::new());
+        let (position, last_boundary, footers_vec, declared) = match recovered.checkpoint {
+            Some(cp) => {
+                let mut fvec = Vec::with_capacity(cp.footers.len());
+                let bs = settings.block_size as usize;
+                for sf in &cp.seal.files {
+                    if let Some(footer) = cp.footers.get(&sf.id) {
+                        if let Ok(layout) = Layout::for_file(sf.len, bs, settings.parity) {
+                            if footer.range_crcs.is_empty() {
+                                meta_cache.insert_parts(footer.clone(), layout, Vec::new());
+                            } else if let Ok(file) = dir.open(&sf.id.file_name()) {
+                                let blocks = FileBlocks::new(&*file, bs, reads);
+                                if let Ok(run) =
+                                    Run::open(&blocks, sf.id, sf.len, bs, settings.parity)
+                                {
+                                    meta_cache.insert(Arc::new(run));
+                                } else {
+                                    meta_cache.insert_parts(footer.clone(), layout, Vec::new());
+                                }
+                            }
+                        }
+                        fvec.push(footer.clone());
+                    }
+                }
+                (
+                    Lsn(cp.seal.position),
+                    cp.seal.boundary,
+                    fvec,
+                    cp.declared_part_bytes,
+                )
+            }
+            None => (Lsn(0), 0, Vec::new(), 0),
+        };
+
+        // Size cache from live files' declared filter & index bytes within the memory account.
+        let _ = block_cache.follow(
+            declared,
+            config.block_cache_bytes,
+            config.cache_account_bytes,
+        );
+
+        let bs = settings.block_size as usize;
+        let prefetcher = PinnedPrefetcher::from_footers(&footers_vec, bs, config.prefetch_rate_bps);
+        let align = match reads {
+            Reads::Direct => dir.write_unit().max(1),
+            Reads::ThroughCache => 1,
+        };
+        let prefetch_pool = LoaderPool::new(bs, align);
+
+        let last_checkpoint_bucket = if settings.snapshot_every > 0 {
+            position.0 / settings.snapshot_every
+        } else {
+            0
+        };
+        let active_snap = Arc::new(MemTable::default());
+        let settings_arc = Arc::new(settings);
+        let tables_arc: Arc<[TableSpec]> = specs.clone().into();
+        let runs = recovered.levels.installed();
+
+        let newest = Arc::new(DiskVersion {
+            at: position,
+            tables: tables_arc,
+            settings: settings_arc.clone(),
+            active: active_snap.clone(),
+            frozen: Arc::from(Vec::<Arc<MemTable>>::new()),
+            runs,
+            dir: dir.clone(),
+            reads,
+            cache: block_cache.clone(),
+            meta_cache: meta_cache.clone(),
+        });
+
+        let admission = AdmissionController::new(config.l0_max, settings_arc.table_bytes, start_ns);
+        let write_totals = DeviceWriteTotals {
+            store_device_bytes_written: counters.bytes_written(),
+            log_device_bytes_written: 0,
+            log_shares_device: config.log_shares_device,
+            nvme_percentage_used: None,
+        };
+
+        Ok(DiskStore {
+            dir,
+            device_dir,
+            specs,
+            recorded: None,
+            settings: settings_arc,
+            config,
+            clock,
+            position,
+            last_checkpoint_bucket,
+            next_boundary: last_boundary + 1,
+            changed: false,
+            boundary_requested: false,
+            pending_small: Vec::new(),
+            record_open: false,
+            active: MemTable::default(),
+            active_snap,
+            frozen: VecDeque::new(),
+            boundary_bytes: BTreeMap::new(),
+            levels: recovered.levels,
+            checkpoints,
+            pending_pieces: VecDeque::new(),
+            merges_stalled: false,
+            extra_pinned: BTreeSet::new(),
+            cache: block_cache,
+            meta_cache,
+            prefetcher,
+            prefetch_pool,
+            rate_monitor,
+            bg_measure,
+            admission,
+            damage_tracker: recovered.damage_tracker,
+            counters,
+            write_totals,
+            recovery_step: recovered.step,
+            repaired_on_open: recovered.repaired_files,
+            disk_free_bytes: None,
+            named_staged: BTreeMap::new(),
+            newest,
+        })
+    }
+
+    fn lanes_of(&self, table: TableId) -> usize {
+        self.specs
+            .binary_search_by_key(&table, |s| s.id)
+            .ok()
+            .map_or(0, |i| self.specs[i].lanes())
+    }
+
+    /// Stages a pre-loaded record value for [`StateWrite::named`] ahead of `apply`, so `apply`
+    /// never reads the disk.
+    pub fn stage_named(&mut self, table: TableId, key: &[u8], value: Option<Vec<u8>>) {
+        self.named_staged.insert((table, key.to_vec()), value);
+    }
+
+    /// Clears staged `apply_reads` records.
+    pub fn clear_staged_named(&mut self) {
+        self.named_staged.clear();
+    }
+
+    /// Supplies the opaque small-part snapshot bytes to embed in the next checkpoint intent.
+    pub fn set_next_small(&mut self, small: Vec<u8>) {
+        self.pending_small = small;
+    }
+
+    /// Sets simulated/measured free bytes remaining on the store device for `log_reserve` gating
+    /// (`None` disables the pre-write software free-space check).
+    pub fn set_disk_free_bytes(&mut self, free: Option<u64>) {
+        self.disk_free_bytes = free;
+    }
+
+    /// Pauses or resumes executing merge pieces during [`StateStore::step`] (flushes continue).
+    pub fn set_merges_stalled(&mut self, stalled: bool) {
+        self.merges_stalled = stalled;
+    }
+
+    /// Records bytes written by the log (also counted in `store_device_bytes_written` when
+    /// `log_shares_device` is true).
+    pub fn record_log_write(&mut self, bytes: u64) {
+        self.write_totals.record_log_write(bytes);
+        if self.config.log_shares_device {
+            self.counters.add_written(bytes);
+        }
+    }
+
+    /// Checks whether a write of `bytes` would violate `log_reserve_bytes`.
+    fn has_room_for(&self, bytes: u64) -> bool {
+        match self.disk_free_bytes {
+            Some(free) => free
+                .checked_sub(bytes)
+                .is_some_and(|rem| rem >= self.config.log_reserve_bytes),
+            None => true,
+        }
+    }
+
+    /// Closes the current record and freezes the active memtable if any deterministic boundary
+    /// condition was met (`table_bytes`, crossing a multiple of `snapshot_every`, or
+    /// `StateWrite::boundary`). Returns the assigned 1-based boundary number when frozen.
+    pub fn end_record(&mut self, small: Vec<u8>) -> Option<u64> {
+        if !self.record_open {
+            return None;
+        }
+        self.record_open = false;
+        let bucket = if self.settings.snapshot_every > 0 {
+            self.position.0 / self.settings.snapshot_every
+        } else {
+            self.last_checkpoint_bucket
+        };
+        let crossed_snap = bucket > self.last_checkpoint_bucket;
+        let requested = self.boundary_requested;
+        let full = self.active.logical_bytes >= self.settings.table_bytes;
+        if !(full || crossed_snap || requested) {
+            return None;
+        }
+        self.last_checkpoint_bucket = bucket;
+        self.boundary_requested = false;
+        let is_checkpoint = crossed_snap || requested;
+        let cp_small = if is_checkpoint {
+            if small.is_empty() {
+                std::mem::take(&mut self.pending_small)
+            } else {
+                small
+            }
+        } else {
+            Vec::new()
+        };
+        Some(self.freeze_active_inner(is_checkpoint, cp_small))
+    }
+
+    /// Explicitly freezes the active memtable at the current log position as a flush or
+    /// checkpoint boundary, returning its 1-based boundary number.
+    pub fn freeze_boundary(&mut self, is_checkpoint: bool, small: Vec<u8>) -> u64 {
+        self.record_open = false;
+        self.boundary_requested = false;
+        if self.settings.snapshot_every > 0 {
+            self.last_checkpoint_bucket = self.position.0 / self.settings.snapshot_every;
+        }
+        self.freeze_active_inner(
+            is_checkpoint,
+            if is_checkpoint { small } else { Vec::new() },
+        )
+    }
+
+    fn freeze_active_inner(&mut self, is_checkpoint: bool, small: Vec<u8>) -> u64 {
+        let boundary = self.next_boundary;
+        self.next_boundary += 1;
+        let table = std::mem::take(&mut self.active);
+        let first_position = table.first_position.unwrap_or(self.position.0);
+        let last_position = table.last_position.max(self.position.0);
+        let logical_bytes = table.logical_bytes;
+        self.active_snap = Arc::new(MemTable::default());
+        self.frozen.push_back(FrozenTable {
+            boundary,
+            first_position,
+            last_position,
+            logical_bytes,
+            is_checkpoint,
+            small,
+            table: Arc::new(table),
+        });
+        self.boundary_bytes.insert(boundary, logical_bytes);
+        self.changed = true;
+        boundary
+    }
+
+    fn maybe_auto_freeze(&mut self) {
+        if self.record_open {
+            let small = std::mem::take(&mut self.pending_small);
+            let _ = self.end_record(small);
+        }
+    }
+
+    /// Re-sizes [`BlockCache`] from the filter and index bytes declared by every currently live
+    /// file's footer, never exceeding `cache_account_bytes`.
+    pub fn update_cache_from_footers(&self) -> u64 {
+        let live_ids = self.levels.installed().file_ids();
+        let declared = self.meta_cache.declared_bytes_for(&live_ids);
+        self.cache.follow(
+            declared,
+            self.config.block_cache_bytes,
+            self.config.cache_account_bytes,
+        )
+    }
+
+    /// Flushes the oldest frozen memtable to a level-0 run file (or adopts an identical file
+    /// already whole on disk), installs it immediately, updates the cache, persists any ready
+    /// intent and seal (removing an evicted seal before obsolete files), and publishes a new
+    /// version.
+    pub fn flush_next(&mut self) -> Result<Option<FlushStepOutcome>, StoreError> {
+        self.maybe_auto_freeze();
+        let Some(ft) = self.frozen.front() else {
+            return Ok(None);
+        };
+        let reads = self.config.reads();
+        let (flushed_meta, adopted, built_footer, built_layout, built_ranges, built_pinned) =
+            if ft.table.is_empty() {
+                (None, false, None, None, Vec::new(), Vec::new())
+            } else {
+                let id = FileId::new(ft.boundary, 0, 0).map_err(fmt_err_to_store)?;
+                let spec = RunSpec {
+                    id,
+                    level: 0,
+                    last_level: false,
+                    last: true,
+                    first_position: ft.first_position,
+                    last_position: ft.last_position,
+                    inputs: Vec::new(),
+                };
+                let est = (ft.logical_bytes as usize).saturating_add(64 << 10);
+                let mut builder = RunBuilder::with_capacity(spec, &self.settings, est);
+                for (k, entry) in &ft.table.entries {
+                    match entry {
+                        MemEntry::Put(v) => builder.add(Op::Put, k, v),
+                        MemEntry::Delete => builder.add(Op::Delete, k, &[]),
+                        MemEntry::Add(v) => builder.add(Op::Add, k, v),
+                    }
+                    .map_err(fmt_err_to_store)?;
+                }
+                for (rf, rt) in &ft.table.ranges {
+                    builder.add_range(rf, rt).map_err(fmt_err_to_store)?;
+                }
+                let built = builder.finish().map_err(fmt_err_to_store)?;
+                let ranges = ft.table.ranges.clone();
+
+                let adopted_opt = if self.config.adopt_existing {
+                    ladder::adopt_flush_run(
+                        &*self.dir,
+                        ft.boundary,
+                        &built.footer,
+                        &self.settings,
+                        reads,
+                    )
+                    .map_err(run_err_to_store)?
+                } else {
+                    None
+                };
+
+                if let Some(af) = adopted_opt {
+                    (
+                        Some(af.meta),
+                        true,
+                        Some(af.footer),
+                        Some(built.layout),
+                        ranges,
+                        af.pinned,
+                    )
+                } else {
+                    let write_len = built.image.len() as u64;
+                    if !self.has_room_for(write_len) {
+                        return Err(StoreError::Full(format!(
+                            "flush of {write_len} bytes would consume log_reserve ({})",
+                            self.config.log_reserve_bytes
+                        )));
+                    }
+                    let mut writer = RunWriter::new(self.dir.clone(), reads);
+                    writer.write(&built).map_err(run_err_to_store)?;
+                    for checked in writer.finish() {
+                        checked.outcome.map_err(run_err_to_store)?;
+                    }
+                    self.counters.add_written(write_len);
+                    self.write_totals.record_store_write(write_len);
+                    if let Some(free) = self.disk_free_bytes.as_mut() {
+                        *free = free.saturating_sub(write_len);
+                    }
+                    let meta = FileMeta::from_built(&built, ranges.clone());
+                    (
+                        Some(meta),
+                        false,
+                        Some(built.footer),
+                        Some(built.layout),
+                        ranges,
+                        built.pinned,
+                    )
+                }
+            };
+
+        let Some(ft) = self.frozen.pop_front() else {
+            return Ok(None);
+        };
+        let prev_frontier = self.levels.sealed_frontier();
+        let file_id = flushed_meta.as_ref().map(|m| m.id);
+        if let (Some(fid), Some(footer), Some(layout)) = (file_id, built_footer, built_layout) {
+            self.meta_cache.insert_parts(footer, layout, built_ranges);
+            if !built_pinned.is_empty() {
+                let _ = self.cache.install(fid, built_pinned);
+            }
+        }
+
+        let flush_res = self
+            .levels
+            .on_flush(
+                ft.boundary,
+                ft.last_position,
+                flushed_meta,
+                ft.logical_bytes,
+                ft.is_checkpoint,
+                ft.small,
+            )
+            .map_err(fmt_err_to_store)?;
+
+        let cache_limit = self.update_cache_from_footers();
+        let intent_written = match flush_res.intent {
+            Some(ref intent) => Some(
+                self.checkpoints
+                    .save_intent(&*self.dir, intent, reads)
+                    .map_err(cp_err_to_store)?,
+            ),
+            None => None,
+        };
+
+        let mut seals_counted = Vec::with_capacity(flush_res.newly_sealed.len());
+        for seal in flush_res.newly_sealed {
+            let counted = self
+                .checkpoints
+                .save_and_count_seal(
+                    &*self.dir,
+                    &mut self.levels,
+                    seal,
+                    &self.extra_pinned,
+                    reads,
+                )
+                .map_err(cp_err_to_store)?;
+            self.meta_cache.remove_many(&counted.removed_runs);
+            seals_counted.push(counted);
+        }
+
+        let new_frontier = self.levels.sealed_frontier();
+        self.record_retired_range(prev_frontier, new_frontier);
+
+        let newly_planned = flush_res.newly_planned.len();
+        self.pending_pieces.extend(flush_res.newly_planned);
+        self.rebuild_newest_version();
+
+        Ok(Some(FlushStepOutcome {
+            boundary: ft.boundary,
+            position: ft.last_position,
+            file: file_id,
+            adopted,
+            intent_written,
+            seals_counted,
+            newly_planned,
+            cache_limit,
+        }))
+    }
+
+    /// Executes and installs the next queued merge/erase piece inline (single-threaded path).
+    pub fn run_next_piece(&mut self) -> Result<Option<PieceStepOutcome>, StoreError> {
+        let Some(piece) = self.pending_pieces.front() else {
+            return Ok(None);
+        };
+        if !self.has_room_for(self.settings.piece_bytes.min(piece.estimated_bytes)) {
+            return Err(StoreError::Full(format!(
+                "merge piece would consume log_reserve ({})",
+                self.config.log_reserve_bytes
+            )));
+        }
+        let Some(piece) = self.pending_pieces.pop_front() else {
+            return Ok(None);
+        };
+        let opts = MergeOptions {
+            drop_tombstones: None,
+            counters: Some(&self.counters),
+            cache: Some(&self.cache),
+            pacer: None,
+            sleep: None,
+            adopt_existing: self.config.adopt_existing,
+            device_io_ns: None,
+        };
+        let before_written = self.counters.bytes_written();
+        let output = match merge::execute_piece(
+            self.dir.clone(),
+            &piece,
+            &self.settings,
+            self.config.reads(),
+            &opts,
+        ) {
+            Ok(out) => out,
+            Err(RunError::Full(err)) => {
+                self.pending_pieces.push_front(piece);
+                return Err(StoreError::Full(err.to_string()));
+            }
+            Err(err) => return Err(run_err_to_store(err)),
+        };
+        let delta = self.counters.bytes_written().saturating_sub(before_written);
+        self.write_totals.record_store_write(delta);
+        if let Some(free) = self.disk_free_bytes.as_mut() {
+            *free = free.saturating_sub(delta);
+        }
+        self.apply_piece_output(output).map(Some)
+    }
+
+    /// Installs a completed [`PieceOutput`] (produced either inline or by a device
+    /// [`merge::MergePool`]), refreshes [`RunMetaCache`] and [`BlockCache`], persists any newly
+    /// unblocked checkpoint intents and seals (evicting older seals before obsolete run files),
+    /// updates retire-rate tracking, and publishes the updated version.
+    pub fn apply_piece_output(
+        &mut self,
+        output: PieceOutput,
+    ) -> Result<PieceStepOutcome, StoreError> {
+        let reads = self.config.reads();
+        let bs = self.settings.block_size as usize;
+        for f in &output.written {
+            if self.meta_cache.get(f.id).is_none()
+                && let Ok(file) = self.dir.open(&f.id.file_name())
+            {
+                let blocks = FileBlocks::new(&*file, bs, reads);
+                if let Ok(run) = Run::open(&blocks, f.id, f.len, bs, self.settings.parity) {
+                    self.meta_cache.insert(Arc::new(run));
+                }
+            }
+        }
+
+        let prev_frontier = self.levels.sealed_frontier();
+        let res = self
+            .levels
+            .complete_piece(output)
+            .map_err(fmt_err_to_store)?;
+        let cache_limit = self.update_cache_from_footers();
+
+        let mut intents_written = Vec::with_capacity(res.newly_intents.len());
+        for intent in &res.newly_intents {
+            let name = self
+                .checkpoints
+                .save_intent(&*self.dir, intent, reads)
+                .map_err(cp_err_to_store)?;
+            intents_written.push(name);
+        }
+        let mut seals_counted = Vec::with_capacity(res.newly_sealed.len());
+        for seal in res.newly_sealed {
+            let counted = self
+                .checkpoints
+                .save_and_count_seal(
+                    &*self.dir,
+                    &mut self.levels,
+                    seal,
+                    &self.extra_pinned,
+                    reads,
+                )
+                .map_err(cp_err_to_store)?;
+            self.meta_cache.remove_many(&counted.removed_runs);
+            seals_counted.push(counted);
+        }
+
+        let new_frontier = self.levels.sealed_frontier();
+        self.record_retired_range(prev_frontier, new_frontier);
+
+        let newly_planned = res.newly_planned.len();
+        self.pending_pieces.extend(res.newly_planned);
+        self.rebuild_newest_version();
+
+        Ok(PieceStepOutcome {
+            held: res.held,
+            installed_count: res.installed_pieces.len(),
+            intents_written,
+            seals_counted,
+            newly_planned,
+            cache_limit,
+        })
+    }
+
+    fn record_retired_range(&mut self, prev_f: u64, new_f: u64) {
+        if new_f <= prev_f {
+            return;
+        }
+        let now_ns = self.clock.now();
+        let retired_keys: Vec<u64> = self
+            .boundary_bytes
+            .range((prev_f + 1)..=new_f)
+            .map(|(&b, _)| b)
+            .collect();
+        for b in retired_keys {
+            if let Some(bytes) = self.boundary_bytes.remove(&b) {
+                self.admission.record_retired(now_ns, bytes);
+            }
+        }
+    }
+
+    /// Drains all queued planned pieces so an external shared device [`merge::MergePool`] can
+    /// execute them concurrently.
+    pub fn take_planned_pieces(&mut self) -> Vec<PlannedPiece> {
+        self.pending_pieces.drain(..).collect()
+    }
+
+    /// Runs one paced grouped read-ahead step for the pinned cache half (`<= 64 MiB/s`, index
+    /// blocks first then filter parts, newest boundary first).
+    pub fn step_prefetch(&mut self, now_ns: Nanos) -> io::Result<PrefetchStep> {
+        self.prefetcher.step(
+            &*self.dir,
+            &self.cache,
+            &mut self.prefetch_pool,
+            self.config.reads(),
+            now_ns,
+        )
+    }
+
+    /// Rebuilds the background pinned read-ahead queue from the currently installed live files
+    /// (for example after installing a received checkpoint stream).
+    pub fn schedule_prefetch_for_installed(&mut self) {
+        let live = self.levels.installed().file_ids();
+        let footers = self.meta_cache.footers_for(&live);
+        self.prefetcher = PinnedPrefetcher::from_footers(
+            &footers,
+            self.settings.block_size as usize,
+            self.config.prefetch_rate_bps,
+        );
+    }
+
+    /// Records a completed 60-second device rate window and persists the `device` record if `L`
+    /// moved downward.
+    pub fn record_rate_window(&mut self, sample: RateWindowSample) -> io::Result<RateUpdate> {
+        let update = self.rate_monitor.record_window(sample);
+        if update.lowered_changed {
+            merge::write_device_record(
+                &*self.device_dir,
+                self.rate_monitor.record(),
+                self.config.reads(),
+            )?;
+        }
+        Ok(update)
+    }
+
+    /// Advances the background full measurement run by at most one chunk under a provisional `B`,
+    /// automatically pausing and resuming `scrubber`.
+    pub fn step_background_measure(
+        &mut self,
+        wall_ms: u64,
+        activity: DeviceActivity,
+        scrubber: Option<&mut Scrubber>,
+        on_io_bytes: Option<&dyn Fn(u64)>,
+    ) -> io::Result<BackgroundStep> {
+        let env = BackgroundStepEnv {
+            dir: &*self.device_dir,
+            clock: &*self.clock,
+            wall_ms,
+            activity,
+            on_io_bytes,
+        };
+        self.bg_measure.step(env, &mut self.rate_monitor, scrubber)
+    }
+
+    /// Evaluates command admission against this store's runs owed and optional f-th best backup.
+    pub fn admit_command(
+        &mut self,
+        now_ns: Nanos,
+        counted_backup_runs_owed: Option<u64>,
+        backup_retire_rate_bps: Option<f64>,
+        cmd_bytes: u64,
+        device_held: bool,
+    ) -> AdmissionDecision {
+        self.admission.decide(
+            now_ns,
+            self.levels.runs_owed(),
+            counted_backup_runs_owed,
+            backup_retire_rate_bps,
+            cmd_bytes,
+            device_held,
+        )
+    }
+
+    /// Routes an isolated damaged range (for example returned by [`DiskVersion::lookup_grouped`])
+    /// through persistence and local parity/trailer repair.
+    pub fn handle_damage(&mut self, dmg: &RangeDamage) -> io::Result<RepairDisposition> {
+        let expected_hash = self.find_footer_hash(dmg.file);
+        let ctx = RepairContext {
+            dir: &*self.dir,
+            settings: &self.settings,
+            expected_footer_hash: expected_hash.as_ref(),
+            reads: self.config.reads(),
+            in_group: self.config.in_group,
+            counters: Some(&self.counters),
+        };
+        let disp = damage::handle_damaged_range(dmg, ctx, &mut self.damage_tracker)?;
+        if let RepairDisposition::Repaired { bytes_written, .. } = &disp {
+            self.write_totals.record_store_write(*bytes_written);
+        }
+        Ok(disp)
+    }
+
+    fn find_footer_hash(&self, id: FileId) -> Option<[u8; 32]> {
+        for seal in self.levels.kept_seals().iter().rev() {
+            if let Some(sf) = seal.files.iter().find(|f| f.id == id) {
+                return Some(sf.footer_hash);
+            }
+        }
+        let installed = self.levels.installed();
+        for level in &installed.levels {
+            for slot in level {
+                match slot {
+                    crate::levels::LevelSlot::Run(g) => {
+                        if let Some(f) = g.files.iter().find(|f| f.id == id) {
+                            return Some(f.footer_hash);
+                        }
+                    }
+                    crate::levels::LevelSlot::Merging(m) => {
+                        for g in &m.inputs {
+                            if let Some(f) = g.files.iter().find(|f| f.id == id) {
+                                return Some(f.footer_hash);
+                            }
+                        }
+                        if let Some(f) = m.outputs.iter().find(|f| f.id == id) {
+                            return Some(f.footer_hash);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns a point-in-time health snapshot.
+    pub fn health(&self) -> DiskStoreHealth {
+        DiskStoreHealth {
+            device_record: *self.rate_monitor.record(),
+            effective_rate_bps: self.rate_monitor.effective_rate_bps(),
+            write_rate_bps: self.rate_monitor.write_rate_bps(),
+            target_merge_threads: self.rate_monitor.target_threads(),
+            view_pool_bytes: self.rate_monitor.view_pool_bytes(),
+            runs_owed: self.levels.runs_owed(),
+            sealed_frontier: self.levels.sealed_frontier(),
+            floor: CheckpointManager::floor(&self.levels),
+            frozen_tables: self.frozen.len(),
+            device_rate_binds: self.rate_monitor.device_rate_binds(),
+            device_rate_provisional_binds: self.rate_monitor.device_rate_provisional_binds(),
+            device_rate_low: self.rate_monitor.device_rate_low(),
+            device_record_missing: self.rate_monitor.device_record_missing().cloned(),
+            device_windows_mixed: self.rate_monitor.device_windows_mixed(),
+            filters_not_pinned: self.cache.filters_not_pinned(),
+            appended_warnings: self.levels.appended_warnings(),
+            damage_marks: self.damage_tracker.marks(),
+            refused_total: self.admission.refused_total(),
+            refused_during_hold: self.admission.refused_during_hold(),
+            writes: self.write_totals,
+            read_back_through_cache: self.config.read_back_through_cache,
+        }
+    }
+
+    fn rebuild_newest_version(&mut self) {
+        self.active_snap = Arc::new(self.active.clone());
+        let frozen_vec: Vec<Arc<MemTable>> = self
+            .frozen
+            .iter()
+            .rev()
+            .map(|ft| ft.table.clone())
+            .collect();
+        self.newest = Arc::new(DiskVersion {
+            at: self.position,
+            tables: self.specs.clone().into(),
+            settings: self.settings.clone(),
+            active: self.active_snap.clone(),
+            frozen: Arc::from(frozen_vec),
+            runs: self.levels.installed(),
+            dir: self.dir.clone(),
+            reads: self.config.reads(),
+            cache: self.cache.clone(),
+            meta_cache: self.meta_cache.clone(),
+        });
+        self.changed = false;
+    }
+
+    /// Newest published [`DiskVersion`] typed handle.
+    pub fn disk_version(&self) -> Arc<DiskVersion> {
+        self.newest.clone()
+    }
+
+    /// Fixed store format settings.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Shared block cache.
+    pub fn cache(&self) -> &Arc<BlockCache> {
+        &self.cache
+    }
+
+    /// Verified run metadata cache.
+    pub fn meta_cache(&self) -> &Arc<RunMetaCache> {
+        &self.meta_cache
+    }
+
+    /// Pinned half prefetcher state.
+    pub fn prefetcher(&self) -> &PinnedPrefetcher {
+        &self.prefetcher
+    }
+
+    /// Mutable pinned half prefetcher state.
+    pub fn prefetcher_mut(&mut self) -> &mut PinnedPrefetcher {
+        &mut self.prefetcher
+    }
+
+    /// Underlying [`Levels`] state machine.
+    pub fn levels(&self) -> &Levels {
+        &self.levels
+    }
+
+    /// Mutable reference to [`Levels`].
+    pub fn levels_mut(&mut self) -> &mut Levels {
+        &mut self.levels
+    }
+
+    /// Checkpoint persistence manager.
+    pub fn checkpoint_manager(&self) -> &CheckpointManager {
+        &self.checkpoints
+    }
+
+    /// Mutable checkpoint persistence manager.
+    pub fn checkpoint_manager_mut(&mut self) -> &mut CheckpointManager {
+        &mut self.checkpoints
+    }
+
+    /// Device rate monitor (`B`, `L`, windows, and warnings).
+    pub fn rate_monitor(&self) -> &DeviceRateMonitor {
+        &self.rate_monitor
+    }
+
+    /// Mutable device rate monitor.
+    pub fn rate_monitor_mut(&mut self) -> &mut DeviceRateMonitor {
+        &mut self.rate_monitor
+    }
+
+    /// Background full measurement runner.
+    pub fn background_measure(&self) -> &BackgroundMeasure {
+        &self.bg_measure
+    }
+
+    /// Runs-owed admission controller.
+    pub fn admission(&self) -> &AdmissionController {
+        &self.admission
+    }
+
+    /// Mutable admission controller.
+    pub fn admission_mut(&mut self) -> &mut AdmissionController {
+        &mut self.admission
+    }
+
+    /// Active damage mark tracker.
+    pub fn damage_tracker(&self) -> &DamageTracker {
+        &self.damage_tracker
+    }
+
+    /// Shared device write/setup counters.
+    pub fn counters(&self) -> &Arc<DeviceCounters> {
+        &self.counters
+    }
+
+    /// Ladder step used when opening this store.
+    pub fn recovery_step(&self) -> RecoveryStep {
+        self.recovery_step
+    }
+
+    /// Run files repaired from parity during startup recovery.
+    pub fn repaired_on_open(&self) -> &[(FileId, Vec<u32>)] {
+        &self.repaired_on_open
+    }
+
+    /// Log release floor (`0` while fewer than two sealed checkpoints are kept).
+    pub fn floor(&self) -> u64 {
+        CheckpointManager::floor(&self.levels)
+    }
+
+    /// Current runs owed (`latest_boundary - sealed_frontier`).
+    pub fn runs_owed(&self) -> u64 {
+        self.levels.runs_owed()
+    }
+
+    /// Number of frozen memtables awaiting flush.
+    pub fn frozen_count(&self) -> usize {
+        self.frozen.len()
+    }
+
+    /// Number of locally queued planned merge pieces.
+    pub fn pending_piece_count(&self) -> usize {
+        self.pending_pieces.len()
+    }
+
+    /// Current active memtable logical bytes.
+    pub fn active_bytes(&self) -> u64 {
+        self.active.logical_bytes
+    }
+
+    /// Current default `view_pool_bytes` derived from `min(B, L)`.
+    pub fn view_pool_bytes(&self) -> u64 {
+        self.rate_monitor.view_pool_bytes()
+    }
+
+    /// Total filter and index bytes declared across currently installed live files.
+    pub fn declared_part_bytes(&self) -> u64 {
+        let live = self.levels.installed().file_ids();
+        self.meta_cache.declared_bytes_for(&live)
+    }
+
+    /// Extra externally pinned [`FileId`]s (reader views, exports, transfers) protected from
+    /// checkpoint reclamation.
+    pub fn extra_pinned_mut(&mut self) -> &mut BTreeSet<FileId> {
+        &mut self.extra_pinned
+    }
+
+    /// Computes the current [`DiskAccount`] given active `bound_threads` (pass
+    /// `MergePool::bound_threads()` when backed by a pool).
+    pub fn disk_account(&self, bound_threads: usize) -> DiskAccount {
+        DiskAccount::compute(
+            bound_threads,
+            self.settings.piece_bytes,
+            self.rate_monitor.effective_rate_bps(),
+            self.config.log_reserve_bytes,
+        )
+    }
+}
+
+impl StateWrite for DiskStore {
+    fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        self.active.note_position(self.position.0);
+        self.active.put(encode_key(table, key), value);
+        self.changed = true;
+    }
+
+    fn delete(&mut self, table: TableId, key: &[u8]) {
+        self.active.note_position(self.position.0);
+        self.active.delete(encode_key(table, key));
+        self.changed = true;
+    }
+
+    fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
+        if from >= to {
+            return;
+        }
+        self.active.note_position(self.position.0);
+        self.active
+            .delete_range(encode_key(table, from), encode_key(table, to));
+        self.changed = true;
+    }
+
+    fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
+        let width = self.lanes_of(table);
+        if width == 0 {
+            return;
+        }
+        self.active.note_position(self.position.0);
+        self.active.add(encode_key(table, key), width, lanes);
+        self.changed = true;
+    }
+
+    fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        let ikey = encode_key(table, key);
+        for mt in std::iter::once(&self.active).chain(self.frozen.iter().rev().map(|f| &*f.table)) {
+            match mt.get(&ikey) {
+                Some(MemEntry::Put(v)) => return Some(v.as_slice()),
+                Some(MemEntry::Delete) => return None,
+                Some(MemEntry::Add(v)) if mt.deletes(&ikey) => return Some(v.as_slice()),
+                None if mt.deletes(&ikey) => return None,
+                _ => {}
+            }
+        }
+        self.named_staged
+            .get(&(table, key.to_vec()))
+            .and_then(|v| v.as_deref())
+    }
+
+    fn boundary(&mut self) {
+        self.boundary_requested = true;
+    }
+}
+
+impl StateStore for DiskStore {
+    fn tables(&self) -> &[TableSpec] {
+        &self.specs
+    }
+
+    fn recorded(&self) -> Option<&[TableSpec]> {
+        self.recorded.as_deref()
+    }
+
+    fn position(&self) -> Lsn {
+        self.position
+    }
+
+    fn record(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite> {
+        if lsn <= self.position {
+            return None;
+        }
+        self.maybe_auto_freeze();
+        self.position = lsn;
+        self.record_open = true;
+        self.changed = true;
+        Some(self)
+    }
+
+    fn publish(&mut self) -> Option<Arc<dyn StateVersion>> {
+        self.maybe_auto_freeze();
+        if !self.changed {
+            return None;
+        }
+        self.rebuild_newest_version();
+        Some(self.newest.clone())
+    }
+
+    fn version(&self) -> Arc<dyn StateVersion> {
+        self.newest.clone()
+    }
+
+    fn wanted(&self) -> bool {
+        self.changed
+    }
+
+    fn checkpoint_bytes(&self) -> u64 {
+        let frozen: u64 = self.frozen.iter().map(|f| f.logical_bytes).sum();
+        self.active.logical_bytes.saturating_add(frozen)
+    }
+
+    fn step(&mut self) -> Result<bool, StoreError> {
+        self.maybe_auto_freeze();
+        // Flushes and their read-backs always take priority over merge pieces.
+        if !self.frozen.is_empty() {
+            return Ok(self.flush_next()?.is_some());
+        }
+        if self.config.run_merges_in_step && !self.merges_stalled && !self.pending_pieces.is_empty()
+        {
+            return Ok(self.run_next_piece()?.is_some());
+        }
+        Ok(false)
+    }
+
+    fn must_wait(&self) -> bool {
+        self.frozen.len() >= self.config.frozen_max
+            || self.levels.runs_owed() >= self.config.l0_hard
+    }
+
+    fn checkpoint(&mut self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        self.maybe_auto_freeze();
+        out.extend_from_slice(DESCRIPTOR_MAGIC);
+        out.extend_from_slice(&self.position.0.to_le_bytes());
+        let (boundary, hash) = self
+            .checkpoints
+            .newest_sealed()
+            .unwrap_or((0, [0u8; SEAL_HASH_LEN]));
+        out.extend_from_slice(&boundary.to_le_bytes());
+        out.extend_from_slice(&hash);
+        encode_tables(&self.specs, out);
+        Ok(())
+    }
+
+    fn restore(&mut self, at: Lsn, bytes: &[u8]) -> Result<usize, StoreError> {
+        let head_len = DESCRIPTOR_MAGIC.len() + 8 + 8 + SEAL_HASH_LEN;
+        if bytes.len() < head_len || &bytes[..DESCRIPTOR_MAGIC.len()] != DESCRIPTOR_MAGIC {
+            return Err(StoreError::Corrupt(
+                "invalid disk store checkpoint descriptor header".to_string(),
+            ));
+        }
+        let (decoded, took) = decode_tables(&bytes[head_len..])
+            .map_err(|e| StoreError::Corrupt(format!("invalid table metadata: {e}")))?;
+        self.recorded = Some(decoded);
+        if at > self.position {
+            self.position = at;
+        }
+        Ok(head_len + took)
+    }
+}
+
+fn fmt_err_to_store(err: FormatError) -> StoreError {
+    match err {
+        FormatError::Refused { .. }
+        | FormatError::OutOfRange { .. }
+        | FormatError::SettingsDiffer { .. } => StoreError::Invalid(err.to_string()),
+        _ => StoreError::Corrupt(err.to_string()),
+    }
+}
+
+fn run_err_to_store(err: RunError) -> StoreError {
+    match err {
+        RunError::Io(e) => StoreError::Io(e),
+        RunError::Full(e) => StoreError::Full(e.to_string()),
+        RunError::Format(e) => fmt_err_to_store(e),
+        RunError::ReadBack { .. } => StoreError::Corrupt(err.to_string()),
+    }
+}
+
+fn cp_err_to_store(err: CheckpointError) -> StoreError {
+    match err {
+        CheckpointError::Io(e) => StoreError::Io(e),
+        CheckpointError::Format(e) => fmt_err_to_store(e),
+        CheckpointError::ReadBack { .. } | CheckpointError::TooLarge { .. } => {
+            StoreError::Corrupt(err.to_string())
+        }
+    }
+}

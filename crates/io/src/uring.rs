@@ -35,7 +35,8 @@
 //! completions of the slots come in any order, and their outcomes are
 //! given in the order the writes were begun.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
@@ -53,7 +54,7 @@ use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue, types};
 use crate::aligned::AlignedBuf;
 use crate::bell::Doorbell;
 use crate::direct_read::DirectReader;
-use crate::fs::{File, IoBuf, read_whole};
+use crate::fs::{File, IoBuf, check_name, check_read_ranges, read_whole};
 use crate::std_fs::{Counters, RingSetup};
 
 const WRITE: u64 = 1;
@@ -494,6 +495,8 @@ pub(crate) struct UringFile {
     direct: OnceCell<Option<Direct>>,
     /// Its reads past the page cache, where it was given its path.
     direct_read: Option<DirectReader>,
+    /// Path used to open a read-only `O_DIRECT` descriptor for batched reads.
+    direct_read_path: Option<PathBuf>,
     counters: Arc<Counters>,
     /// Its write unit, its directory's (D501).
     unit: usize,
@@ -569,6 +572,7 @@ impl UringFile {
             direct_path,
             direct: OnceCell::new(),
             direct_read: None,
+            direct_read_path: None,
             counters,
             unit,
             slots: vec![None],
@@ -1190,6 +1194,49 @@ impl File for UringFile {
         }
     }
 
+    fn read_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(results) = read_file_ranges_batch(&self.file, ranges, &self.counters) {
+            return Ok(results);
+        }
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_at(*offset, buf))
+            .collect())
+    }
+
+    fn read_direct_ranges(
+        &self,
+        ranges: &mut [(u64, &mut [u8])],
+    ) -> io::Result<Vec<io::Result<usize>>> {
+        check_read_ranges(ranges.len())?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let align = match self.direct_read_align() {
+            Ok(align) => align,
+            Err(err) => {
+                return Ok(ranges
+                    .iter()
+                    .map(|_| Err(io::Error::new(err.kind(), err.to_string())))
+                    .collect());
+            }
+        };
+        if let Some(path) = self.direct_read_path.as_deref()
+            && let Some(results) =
+                read_file_direct_ranges_batch(&self.file, path, align, ranges, &self.counters)
+        {
+            return Ok(results);
+        }
+        Ok(ranges
+            .iter_mut()
+            .map(|(offset, buf)| self.read_direct(*offset, buf))
+            .collect())
+    }
+
     fn direct_read_align(&self) -> io::Result<usize> {
         match &self.direct_read {
             Some(reader) => reader.align(&self.file),
@@ -1375,6 +1422,12 @@ impl UringFile {
     /// Reads the file past the page cache through `reader`.
     pub(crate) fn read_direct_with(&mut self, reader: DirectReader) {
         self.direct_read = Some(reader);
+    }
+
+    /// Records the file's path so batched direct reads can open a matching
+    /// read-only `O_DIRECT` descriptor.
+    pub(crate) fn set_direct_read_path(&mut self, path: PathBuf) {
+        self.direct_read_path = Some(path);
     }
 }
 
@@ -1736,6 +1789,654 @@ impl Drop for DirSync {
             std::mem::forget(self._gate.take());
         }
     }
+}
+
+/// Maximum bytes requested by a single batched `IORING_OP_READ` entry (1 MiB).
+const MAX_READ_BATCH_CHUNK: usize = 1 << 20;
+
+/// Submission queue capacity of the thread-local multi-range read ring (power of two >= 20).
+const READ_RING_ENTRIES: u32 = 32;
+
+const _: () = assert!(READ_RING_ENTRIES as usize >= crate::fs::MAX_READ_RANGES);
+
+/// Maximum retries on transient `EAGAIN` or `EBUSY` from `io_uring_enter`.
+const READ_RING_TRANSIENT_RETRIES: u32 = 64;
+
+thread_local! {
+    /// Dedicated thread-local ring for synchronous batched multi-range reads,
+    /// kept independent of every [`UringFile`]'s asynchronous write ring.
+    static READ_RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };
+}
+
+fn take_read_ring() -> Option<IoUring> {
+    READ_RING.with(|cell| {
+        if let Some(mut ring) = cell.borrow_mut().take() {
+            let sq_empty = ring.submission().is_empty();
+            let cq_empty = ring.completion().is_empty();
+            if sq_empty && cq_empty {
+                return Some(ring);
+            }
+            drop(ring);
+        }
+        IoUring::new(READ_RING_ENTRIES).ok()
+    })
+}
+
+fn put_read_ring(ring: IoUring) {
+    READ_RING.with(|cell| {
+        *cell.borrow_mut() = Some(ring);
+    });
+}
+
+fn same_file_meta(a: &fs::File, b: &fs::File) -> bool {
+    match (a.metadata(), b.metadata()) {
+        (Ok(ma), Ok(mb)) => (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()),
+        _ => false,
+    }
+}
+
+enum BatchBuf {
+    Heap(Vec<u8>),
+    Aligned(AlignedBuf),
+}
+
+impl BatchBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            BatchBuf::Heap(v) => v.as_slice(),
+            BatchBuf::Aligned(a) => a.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            BatchBuf::Heap(v) => v.as_mut_slice(),
+            BatchBuf::Aligned(a) => a.as_mut_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+struct BatchReadJob {
+    caller_idx: usize,
+    file_idx: usize,
+    req_offset: u64,
+    req_end: u64,
+    aligned_end: u64,
+    cursor: u64,
+    caller_done: usize,
+    direct_align: usize,
+    staging: Option<BatchBuf>,
+    in_flight: bool,
+    chunk_want: usize,
+    outcome: Option<io::Result<usize>>,
+}
+
+fn prepare_batch_job(
+    caller_idx: usize,
+    file_idx: usize,
+    offset: u64,
+    len: usize,
+    direct_align: usize,
+) -> Result<BatchReadJob, io::Error> {
+    let req_end = offset
+        .checked_add(len as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read past 2^64"))?;
+    let align_u64 = direct_align as u64;
+    let aligned_start = if direct_align > 1 {
+        offset - offset % align_u64
+    } else {
+        offset
+    };
+    let aligned_end = if direct_align > 1 {
+        req_end
+            .checked_next_multiple_of(align_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read past 2^64"))?
+    } else {
+        req_end
+    };
+    let span = usize::try_from(aligned_end - aligned_start)
+        .unwrap_or(usize::MAX)
+        .min(MAX_READ_BATCH_CHUNK);
+    let cap = if direct_align > 1 {
+        (span / direct_align).max(1) * direct_align
+    } else {
+        span.max(1)
+    };
+    let staging = if direct_align > 1 {
+        BatchBuf::Aligned(AlignedBuf::new(cap, direct_align))
+    } else {
+        BatchBuf::Heap(vec![0u8; cap])
+    };
+    Ok(BatchReadJob {
+        caller_idx,
+        file_idx,
+        req_offset: offset,
+        req_end,
+        aligned_end,
+        cursor: aligned_start,
+        caller_done: 0,
+        direct_align,
+        staging: Some(staging),
+        in_flight: false,
+        chunk_want: 0,
+        outcome: None,
+    })
+}
+
+fn apply_cqe(
+    jobs: &mut [BatchReadJob],
+    remaining: &mut usize,
+    user_data: u64,
+    res: i32,
+    copy_into: &mut dyn FnMut(usize, usize, &[u8]),
+) {
+    let Ok(job_idx) = usize::try_from(user_data) else {
+        return;
+    };
+    let Some(job) = jobs.get_mut(job_idx) else {
+        return;
+    };
+    if !job.in_flight {
+        return;
+    }
+    job.in_flight = false;
+    *remaining = remaining.saturating_sub(1);
+    if res == -libc::EINTR {
+        return;
+    }
+    if res < 0 {
+        let err = res.checked_neg().map_or_else(
+            || io::Error::other("invalid io_uring read result"),
+            io::Error::from_raw_os_error,
+        );
+        job.outcome = Some(Err(err));
+        return;
+    }
+    if res == 0 {
+        job.outcome = Some(Ok(job.caller_done));
+        return;
+    }
+    let got = (res as usize).min(job.chunk_want);
+    let chunk_start = job.cursor;
+    let chunk_end = chunk_start.saturating_add(got as u64);
+    let from = job.req_offset.max(chunk_start);
+    let to = job.req_end.min(chunk_end);
+    if to > from
+        && let Some(buf) = job.staging.as_ref()
+    {
+        let src_start = (from - chunk_start) as usize;
+        let src_end = (to - chunk_start) as usize;
+        let dst_start = (from - job.req_offset) as usize;
+        copy_into(
+            job.caller_idx,
+            dst_start,
+            &buf.as_slice()[src_start..src_end],
+        );
+        job.caller_done = job.caller_done.max((to - job.req_offset) as usize);
+    }
+    job.cursor = chunk_end;
+    let direct_eof = job.direct_align > 1 && !got.is_multiple_of(job.direct_align);
+    if job.cursor >= job.req_end || job.cursor >= job.aligned_end || direct_eof {
+        job.outcome = Some(Ok(job.caller_done));
+    }
+}
+
+fn drain_read_cqes(
+    ring: &mut IoUring,
+    jobs: &mut [BatchReadJob],
+    remaining: &mut usize,
+    copy_into: &mut dyn FnMut(usize, usize, &[u8]),
+) {
+    loop {
+        let mut batch = [(0u64, 0i32); READ_RING_ENTRIES as usize];
+        let mut count = 0usize;
+        {
+            for cqe in ring.completion() {
+                batch[count] = (cqe.user_data(), cqe.result());
+                count += 1;
+                if count == batch.len() {
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        for &(data, res) in &batch[..count] {
+            apply_cqe(jobs, remaining, data, res, copy_into);
+        }
+    }
+}
+
+fn run_read_batch(
+    mut ring: IoUring,
+    files: &mut [Option<fs::File>],
+    jobs: &mut [BatchReadJob],
+    copy_into: &mut dyn FnMut(usize, usize, &[u8]),
+    counters: &Counters,
+) {
+    if jobs.is_empty() {
+        put_read_ring(ring);
+        return;
+    }
+    let mut counted_batch = false;
+    let mut ring_broken = false;
+
+    loop {
+        let mut remaining = 0usize;
+        {
+            let mut sq = ring.submission();
+            for (job_idx, job) in jobs.iter_mut().enumerate() {
+                if job.outcome.is_some() {
+                    continue;
+                }
+                let Some(file) = files.get(job.file_idx).and_then(Option::as_ref) else {
+                    job.outcome = Some(Err(io::Error::other("missing file descriptor for read")));
+                    continue;
+                };
+                let Some(buf) = job.staging.as_mut() else {
+                    job.outcome = Some(Err(io::Error::other("missing staging buffer for read")));
+                    continue;
+                };
+                let rem_u64 = job.aligned_end.saturating_sub(job.cursor);
+                let chunk = usize::try_from(rem_u64)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                if chunk == 0 {
+                    job.outcome = Some(Ok(job.caller_done));
+                    continue;
+                }
+                let Ok(len32) = u32::try_from(chunk) else {
+                    job.outcome = Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "read chunk exceeds u32",
+                    )));
+                    continue;
+                };
+                let fd = types::Fd(file.as_raw_fd());
+                let ptr = buf.as_mut_slice().as_mut_ptr();
+                let entry = opcode::Read::new(fd, ptr, len32)
+                    .offset(job.cursor)
+                    .build()
+                    .user_data(job_idx as u64);
+                // SAFETY: `buf` is a distinct heap-owned allocation (`Vec<u8>` or `AlignedBuf`)
+                // unique to `job_idx` with at least `len32` writable bytes (aligned to
+                // `job.direct_align` for `O_DIRECT` reads). Neither `buf` nor `files[job.file_idx]`
+                // is touched or dropped while `job.in_flight` is true: we wait for the CQE before
+                // reading `buf`, and if `submit_and_wait` fails with entries still in flight we
+                // `mem::forget` every in-flight buffer and its owned `fs::File` descriptor so the
+                // kernel can never access freed memory or a closed/reused descriptor.
+                if unsafe { sq.push(&entry) }.is_err() {
+                    ring_broken = true;
+                    break;
+                }
+                job.in_flight = true;
+                job.chunk_want = chunk;
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+        if !counted_batch {
+            counted_batch = true;
+            counters.ring_read_batches.fetch_add(1, Relaxed);
+            counters
+                .ring_read_ranges
+                .fetch_add(remaining as u64, Relaxed);
+        }
+
+        let mut transient = 0u32;
+        let mut fatal_err: Option<io::Error> = None;
+        while remaining > 0 {
+            match ring.submit_and_wait(remaining) {
+                Ok(_) => {
+                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                }
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY))
+                        && transient < READ_RING_TRANSIENT_RETRIES =>
+                {
+                    transient += 1;
+                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    std::thread::yield_now();
+                }
+                Err(err) => {
+                    drain_read_cqes(&mut ring, jobs, &mut remaining, copy_into);
+                    if remaining > 0 {
+                        fatal_err = Some(err);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = fatal_err {
+            ring_broken = true;
+            for job in jobs.iter_mut() {
+                if job.in_flight {
+                    if let Some(buf) = job.staging.take() {
+                        std::mem::forget(buf);
+                    }
+                    if let Some(file) = files.get_mut(job.file_idx).and_then(Option::take) {
+                        std::mem::forget(file);
+                    }
+                    job.in_flight = false;
+                    job.outcome = Some(Err(io::Error::new(err.kind(), err.to_string())));
+                } else if job.outcome.is_none() {
+                    job.outcome = Some(Err(io::Error::new(err.kind(), err.to_string())));
+                }
+            }
+            break;
+        }
+        if ring_broken {
+            for job in jobs.iter_mut() {
+                if job.outcome.is_none() {
+                    job.outcome = Some(Err(io::Error::other("io_uring submission queue full")));
+                }
+            }
+            break;
+        }
+    }
+
+    if !ring_broken {
+        let sq_empty = ring.submission().is_empty();
+        let cq_empty = ring.completion().is_empty();
+        if sq_empty && cq_empty {
+            put_read_ring(ring);
+        }
+    }
+}
+
+fn finalize_batch_results(
+    count: usize,
+    mut slots: Vec<Option<io::Result<usize>>>,
+    jobs: Vec<BatchReadJob>,
+) -> Vec<io::Result<usize>> {
+    for job in jobs {
+        if let Some(slot) = slots.get_mut(job.caller_idx) {
+            *slot = Some(
+                job.outcome
+                    .unwrap_or_else(|| Err(io::Error::other("batched read produced no outcome"))),
+            );
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for slot in slots {
+        out.push(slot.unwrap_or_else(|| Err(io::Error::other("batched read produced no outcome"))));
+    }
+    out
+}
+
+fn read_file_ranges_batch(
+    file: &fs::File,
+    ranges: &mut [(u64, &mut [u8])],
+    counters: &Counters,
+) -> Option<Vec<io::Result<usize>>> {
+    let ring = take_read_ring()?;
+    let Ok(owned) = file.try_clone() else {
+        put_read_ring(ring);
+        return None;
+    };
+    let mut files = vec![Some(owned)];
+    let mut slots: Vec<Option<io::Result<usize>>> = (0..ranges.len()).map(|_| None).collect();
+    let mut jobs = Vec::with_capacity(ranges.len());
+    for (idx, (offset, buf)) in ranges.iter().enumerate() {
+        if buf.is_empty() {
+            slots[idx] = Some(Ok(0));
+            continue;
+        }
+        match prepare_batch_job(idx, 0, *offset, buf.len(), 1) {
+            Ok(job) => jobs.push(job),
+            Err(err) => slots[idx] = Some(Err(err)),
+        }
+    }
+    run_read_batch(
+        ring,
+        &mut files,
+        &mut jobs,
+        &mut |idx, dst, src| {
+            ranges[idx].1[dst..dst + src.len()].copy_from_slice(src);
+        },
+        counters,
+    );
+    Some(finalize_batch_results(ranges.len(), slots, jobs))
+}
+
+fn read_file_direct_ranges_batch(
+    cached: &fs::File,
+    path: &Path,
+    align: usize,
+    ranges: &mut [(u64, &mut [u8])],
+    counters: &Counters,
+) -> Option<Vec<io::Result<usize>>> {
+    if align == 0 || !align.is_power_of_two() || align > MAX_READ_BATCH_CHUNK {
+        return None;
+    }
+    let ring = take_read_ring()?;
+    let direct = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+    {
+        Ok(f) if same_file_meta(cached, &f) => f,
+        _ => {
+            put_read_ring(ring);
+            return None;
+        }
+    };
+    let mut files = vec![Some(direct)];
+    let mut slots: Vec<Option<io::Result<usize>>> = (0..ranges.len()).map(|_| None).collect();
+    let mut jobs = Vec::with_capacity(ranges.len());
+    for (idx, (offset, buf)) in ranges.iter().enumerate() {
+        if buf.is_empty() {
+            slots[idx] = Some(Ok(0));
+            continue;
+        }
+        match prepare_batch_job(idx, 0, *offset, buf.len(), align) {
+            Ok(job) => {
+                counters.direct_reads.fetch_add(1, Relaxed);
+                let aligned = offset.is_multiple_of(align as u64)
+                    && (buf.len() as u64).is_multiple_of(align as u64)
+                    && buf.as_ptr().addr().is_multiple_of(align);
+                if !aligned {
+                    counters.direct_reads_staged.fetch_add(1, Relaxed);
+                }
+                jobs.push(job);
+            }
+            Err(err) => slots[idx] = Some(Err(err)),
+        }
+    }
+    run_read_batch(
+        ring,
+        &mut files,
+        &mut jobs,
+        &mut |idx, dst, src| {
+            ranges[idx].1[dst..dst + src.len()].copy_from_slice(src);
+        },
+        counters,
+    );
+    Some(finalize_batch_results(ranges.len(), slots, jobs))
+}
+
+/// Reads up to 20 `(name, offset, buf)` ranges across files in `dir_path` in a
+/// single batched io_uring submission. Returns `None` if no ring can be opened,
+/// letting the caller fall back to serial reads.
+pub(crate) fn read_dir_ranges_batch(
+    dir_path: &Path,
+    ranges: &mut [(&str, u64, &mut [u8])],
+    counters: &Counters,
+) -> Option<Vec<io::Result<usize>>> {
+    let ring = take_read_ring()?;
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut files: Vec<Option<fs::File>> = Vec::new();
+    let mut slots: Vec<Option<io::Result<usize>>> = (0..ranges.len()).map(|_| None).collect();
+    let mut jobs = Vec::with_capacity(ranges.len());
+
+    for (idx, (name, offset, buf)) in ranges.iter().enumerate() {
+        if let Err(err) = check_name(name) {
+            slots[idx] = Some(Err(err));
+            continue;
+        }
+        let file_idx = if let Some(&existing) = by_name.get(*name) {
+            existing
+        } else {
+            match fs::OpenOptions::new().read(true).open(dir_path.join(*name)) {
+                Ok(f) => {
+                    let fi = files.len();
+                    files.push(Some(f));
+                    by_name.insert((*name).to_string(), fi);
+                    fi
+                }
+                Err(err) => {
+                    slots[idx] = Some(Err(err));
+                    continue;
+                }
+            }
+        };
+        if buf.is_empty() {
+            slots[idx] = Some(Ok(0));
+            continue;
+        }
+        match prepare_batch_job(idx, file_idx, *offset, buf.len(), 1) {
+            Ok(job) => jobs.push(job),
+            Err(err) => slots[idx] = Some(Err(err)),
+        }
+    }
+
+    run_read_batch(
+        ring,
+        &mut files,
+        &mut jobs,
+        &mut |idx, dst, src| {
+            ranges[idx].2[dst..dst + src.len()].copy_from_slice(src);
+        },
+        counters,
+    );
+    Some(finalize_batch_results(ranges.len(), slots, jobs))
+}
+
+/// Reads up to 20 `(name, offset, buf)` ranges past the page cache (`O_DIRECT`)
+/// across files in `dir_path` in a single batched io_uring submission. Returns
+/// `None` if no ring can be opened, letting the caller fall back to serial reads.
+pub(crate) fn read_dir_direct_ranges_batch(
+    dir_path: &Path,
+    unit: usize,
+    ranges: &mut [(&str, u64, &mut [u8])],
+    counters: &Counters,
+) -> Option<Vec<io::Result<usize>>> {
+    let ring = take_read_ring()?;
+    let mut by_name: HashMap<String, Result<(usize, usize), (io::ErrorKind, String)>> =
+        HashMap::new();
+    let mut files: Vec<Option<fs::File>> = Vec::new();
+    let mut slots: Vec<Option<io::Result<usize>>> = (0..ranges.len()).map(|_| None).collect();
+    let mut jobs = Vec::with_capacity(ranges.len());
+
+    for (idx, (name, offset, buf)) in ranges.iter().enumerate() {
+        if let Err(err) = check_name(name) {
+            slots[idx] = Some(Err(err));
+            continue;
+        }
+        let opened = if let Some(cached_entry) = by_name.get(*name) {
+            match cached_entry {
+                Ok(&pair) => Ok(pair),
+                Err((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+            }
+        } else {
+            let full = dir_path.join(*name);
+            let res = fs::OpenOptions::new()
+                .read(true)
+                .open(&full)
+                .and_then(|cached| {
+                    let Some((align, mem)) = direct_read_unit(&cached, &full, unit) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "its file system does not support reads past the page cache",
+                        ));
+                    };
+                    let eff_align = align.max(mem);
+                    if eff_align == 0
+                        || !eff_align.is_power_of_two()
+                        || eff_align > MAX_READ_BATCH_CHUNK
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "direct read alignment is unsupported for batched reads",
+                        ));
+                    }
+                    let direct = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECT)
+                        .open(&full)
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "it cannot be opened again to be read past the page cache",
+                            )
+                        })?;
+                    if !same_file_meta(&cached, &direct) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "its path no longer names it",
+                        ));
+                    }
+                    let fi = files.len();
+                    files.push(Some(direct));
+                    Ok((fi, eff_align))
+                });
+            match &res {
+                Ok(&pair) => {
+                    by_name.insert((*name).to_string(), Ok(pair));
+                }
+                Err(err) => {
+                    by_name.insert((*name).to_string(), Err((err.kind(), err.to_string())));
+                }
+            }
+            res
+        };
+        let (file_idx, eff_align) = match opened {
+            Ok(pair) => pair,
+            Err(err) => {
+                slots[idx] = Some(Err(err));
+                continue;
+            }
+        };
+        if buf.is_empty() {
+            slots[idx] = Some(Ok(0));
+            continue;
+        }
+        match prepare_batch_job(idx, file_idx, *offset, buf.len(), eff_align) {
+            Ok(job) => {
+                counters.direct_reads.fetch_add(1, Relaxed);
+                let aligned = offset.is_multiple_of(eff_align as u64)
+                    && (buf.len() as u64).is_multiple_of(eff_align as u64)
+                    && buf.as_ptr().addr().is_multiple_of(eff_align);
+                if !aligned {
+                    counters.direct_reads_staged.fetch_add(1, Relaxed);
+                }
+                jobs.push(job);
+            }
+            Err(err) => slots[idx] = Some(Err(err)),
+        }
+    }
+
+    run_read_batch(
+        ring,
+        &mut files,
+        &mut jobs,
+        &mut |idx, dst, src| {
+            ranges[idx].2[dst..dst + src.len()].copy_from_slice(src);
+        },
+        counters,
+    );
+    Some(finalize_batch_results(ranges.len(), slots, jobs))
 }
 
 #[cfg(test)]

@@ -16,10 +16,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomOrd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomOrd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+mod rate;
+pub use rate::*;
 
 use zr_core::Nanos;
 use zr_io::thread::CoreSet;
@@ -327,6 +330,12 @@ impl DeviceCounters {
 pub struct DeviceStats {
     /// Configured worker thread count on this device.
     pub threads: usize,
+    /// Active thread count governing early-piece held-output bounds (keeps the old higher count
+    /// until pieces started under it finish installing).
+    pub bound_threads: usize,
+    /// Number of worker threads currently alive (may briefly exceed `threads` while excess
+    /// workers finish their current piece after a shrink).
+    pub live_workers: usize,
     /// Total bytes written to the store device (`store_device_bytes_written`).
     pub store_device_bytes_written: u64,
     /// Workers whose priority could not be lowered (`merge_priority_unset`).
@@ -337,6 +346,12 @@ pub struct DeviceStats {
     pub backlogged_ns: u64,
     /// Backlogged wall nanoseconds in which an eligible piece waited with every worker busy.
     pub merge_bound_ns: u64,
+    /// Backlogged wall-equivalent nanoseconds spent runnable waiting for a CPU core.
+    pub merge_bound_core_ns: u64,
+    /// Wall nanoseconds during which a ready piece waited for a free merge thread.
+    pub piece_waiting_for_thread_ns: u64,
+    /// Summed per-thread time split across device, core, pace, bounds, and compute.
+    pub time_split: ThreadTimeSplit,
     /// Integrated busy worker-nanoseconds (`sum over dt of busy_threads * dt`).
     pub busy_thread_ns: u64,
     /// Total elapsed wall nanoseconds measured while at least one worker was busy.
@@ -352,13 +367,17 @@ pub struct DeviceStats {
 }
 
 impl DeviceStats {
-    /// `merge_bound`: share of backlogged time in which a piece was ready and every thread was
-    /// busy (`0.0` when not backlogged).
+    /// `merge_bound`: share of backlogged time in which merge threads waited on a core or on
+    /// their number (`0.0` when not backlogged).
     pub fn merge_bound(&self) -> f64 {
         if self.backlogged_ns == 0 {
             0.0
         } else {
-            self.merge_bound_ns as f64 / self.backlogged_ns as f64
+            let bound = self
+                .merge_bound_ns
+                .saturating_add(self.merge_bound_core_ns)
+                .min(self.backlogged_ns);
+            bound as f64 / self.backlogged_ns as f64
         }
     }
 
@@ -389,6 +408,9 @@ pub struct MergeOptions<'a> {
     pub sleep: Option<&'a dyn Fn(Duration)>,
     /// Optional override for checking whether an already-written file on disk may be adopted.
     pub adopt_existing: bool,
+    /// Optional accumulator credited with monotonic nanoseconds spent blocked on device I/O
+    /// during this piece.
+    pub device_io_ns: Option<&'a AtomicU64>,
 }
 
 impl<'a> MergeOptions<'a> {
@@ -942,7 +964,16 @@ impl<'a, 's> PieceFileEmitter<'a, 's> {
 
         let len = built.image.len() as u64;
         pace_bytes(self.opts, len);
+        let io_start = self
+            .opts
+            .device_io_ns
+            .and_then(|_| self.opts.pacer.map(|(_, clk)| clk.now()));
         self.writer.write(&built)?;
+        if let (Some(acc), Some(t0), Some((_, clk))) =
+            (self.opts.device_io_ns, io_start, self.opts.pacer)
+        {
+            acc.fetch_add(clk.now().saturating_sub(t0), AtomOrd::Relaxed);
+        }
         self.stats.bytes_written = self.stats.bytes_written.saturating_add(len);
         if let Some(c) = self.opts.counters {
             c.add_written(len);
@@ -1962,12 +1993,19 @@ struct PoolInner {
     scheduler: DeviceScheduler,
     partitions: HashMap<PartitionId, PartitionEntry>,
     busy: usize,
+    live_workers: usize,
+    next_worker_id: usize,
     peak_busy: usize,
     pieces_completed: u64,
     held_peak: u64,
     last_tick_ns: Nanos,
     backlogged_ns: u64,
     merge_bound_ns: u64,
+    merge_bound_core_ns: u64,
+    piece_waiting_for_thread_ns: u64,
+    window_piece_waiting_ns: u64,
+    time_split: ThreadTimeSplit,
+    window_split: ThreadTimeSplit,
     busy_thread_ns: u64,
     active_wall_ns: u64,
     bound_reason: BoundReason,
@@ -1990,9 +2028,212 @@ impl PoolInner {
         let has_q = !self.scheduler.queued.is_empty();
         if has_q || self.busy > 0 {
             self.backlogged_ns = self.backlogged_ns.saturating_add(dt);
-            if self.busy >= self.scheduler.threads() && self.scheduler.has_eligible(now) {
+            let target = self.scheduler.threads();
+            let eligible = self.scheduler.has_eligible(now);
+            if self.busy >= target && eligible {
                 self.merge_bound_ns = self.merge_bound_ns.saturating_add(dt);
+                self.piece_waiting_for_thread_ns =
+                    self.piece_waiting_for_thread_ns.saturating_add(dt);
+                self.window_piece_waiting_ns = self.window_piece_waiting_ns.saturating_add(dt);
+            } else if has_q
+                && !eligible
+                && self.busy < target
+                && self.scheduler.active_flushes == 0
+                && !self.scheduler.view_hold.is_held(now)
+            {
+                let idle_workers = (target - self.busy) as u64;
+                let bound_wait = dt.saturating_mul(idle_workers);
+                self.time_split.on_bounds_ns =
+                    self.time_split.on_bounds_ns.saturating_add(bound_wait);
+                self.window_split.on_bounds_ns =
+                    self.window_split.on_bounds_ns.saturating_add(bound_wait);
             }
+        }
+    }
+
+    fn record_piece_split(&mut self, split: ThreadTimeSplit) {
+        self.time_split.add(split);
+        self.window_split.add(split);
+        let target = self.scheduler.threads().max(1) as u64;
+        let core_wall = split.on_core_ns / target;
+        self.merge_bound_core_ns = self.merge_bound_core_ns.saturating_add(core_wall);
+    }
+}
+
+struct WorkerSlot {
+    handle: JoinHandle<()>,
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct WorkerContext {
+    inner: Arc<Mutex<PoolInner>>,
+    wake: Arc<Condvar>,
+    idle: Arc<Condvar>,
+    counters: Arc<DeviceCounters>,
+    pacer: Arc<Mutex<Pacer>>,
+    clock: Arc<dyn Clock>,
+    cache: Option<Arc<BlockCache>>,
+    on_complete: CompleteFn,
+    expected_cores: Option<CoreSet>,
+    lower_priority: Option<PriorityFn>,
+    executor: ExecuteFn,
+    started: Arc<AtomicUsize>,
+    reads: Reads,
+    adopt_existing: bool,
+}
+
+fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
+    if let Some(want) = ctx.expected_cores
+        && let Some(actual) = zr_io::thread::allowed_cores()
+        && actual != want
+    {
+        ctx.counters
+            .merge_affinity_unset
+            .fetch_add(1, AtomOrd::Relaxed);
+    }
+    if let Some(ref lower) = ctx.lower_priority
+        && lower().is_err()
+    {
+        ctx.counters
+            .merge_priority_unset
+            .fetch_add(1, AtomOrd::Relaxed);
+    }
+    ctx.started.fetch_add(1, AtomOrd::Release);
+
+    loop {
+        let job = {
+            let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let now = ctx.clock.now();
+                st.account(now);
+                if st.stopped {
+                    st.live_workers = st.live_workers.saturating_sub(1);
+                    done_flag.store(true, AtomOrd::Release);
+                    ctx.idle.notify_all();
+                    return;
+                }
+                if st.live_workers > st.scheduler.threads() {
+                    st.live_workers -= 1;
+                    done_flag.store(true, AtomOrd::Release);
+                    ctx.idle.notify_all();
+                    return;
+                }
+                if st.busy < st.scheduler.threads()
+                    && let Some((part, piece)) = st.scheduler.pop_next(now)
+                {
+                    let Some((dir, settings)) = st
+                        .partitions
+                        .get(&part)
+                        .map(|e| (e.dir.clone(), e.settings.clone()))
+                    else {
+                        st.scheduler.discard_inflight(part, piece.id);
+                        if !st.scheduler.has_work() && st.busy == 0 {
+                            ctx.idle.notify_all();
+                        }
+                        continue;
+                    };
+                    st.busy += 1;
+                    if st.busy > st.peak_busy {
+                        st.peak_busy = st.busy;
+                    }
+                    break (part, piece, dir, settings);
+                }
+                if !st.scheduler.queued.is_empty()
+                    && let Some(rem_ns) = st.scheduler.active_view_hold_remaining(now)
+                {
+                    let wait_dur = Duration::from_nanos(rem_ns).min(Duration::from_millis(5));
+                    st = ctx
+                        .wake
+                        .wait_timeout(st, wait_dur)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                } else {
+                    st = ctx.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+
+        // Lock is NOT held across any read, write, sync, or piece execution.
+        let (part, piece, dir, settings) = job;
+        let pid = piece.id;
+        let piece_start_ns = ctx.clock.now();
+        let sched_before = read_thread_schedstat();
+        let pace_wait_ns = AtomicU64::new(0);
+        let device_io_ns = AtomicU64::new(0);
+        let pace_sleep = |dur: Duration| {
+            let t0 = ctx.clock.now();
+            let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now().checked_add(dur);
+            while !st.stopped {
+                match deadline {
+                    Some(dl) => {
+                        let now = std::time::Instant::now();
+                        if now >= dl {
+                            break;
+                        }
+                        st = ctx
+                            .wake
+                            .wait_timeout(st, dl - now)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                    None => {
+                        st = ctx.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
+            let elapsed = ctx.clock.now().saturating_sub(t0);
+            pace_wait_ns.fetch_add(elapsed, AtomOrd::Relaxed);
+        };
+        let opts = MergeOptions {
+            drop_tombstones: None,
+            counters: Some(&ctx.counters),
+            cache: ctx.cache.as_deref(),
+            pacer: Some((&ctx.pacer, &*ctx.clock)),
+            sleep: Some(&pace_sleep),
+            adopt_existing: ctx.adopt_existing,
+            device_io_ns: Some(&device_io_ns),
+        };
+        let res = (ctx.executor)(dir, &piece, &settings, ctx.reads, &opts);
+        let sched_after = read_thread_schedstat();
+        let piece_end_ns = ctx.clock.now();
+        let wall_ns = piece_end_ns.saturating_sub(piece_start_ns);
+        let raw_core_ns = match (sched_before, sched_after) {
+            (Some(b), Some(a)) => a.runqueue_wait_ns.saturating_sub(b.runqueue_wait_ns),
+            _ => 0,
+        };
+        let on_pace_ns = pace_wait_ns.load(AtomOrd::Relaxed).min(wall_ns);
+        let rem_after_pace = wall_ns.saturating_sub(on_pace_ns);
+        let on_device_ns = device_io_ns.load(AtomOrd::Relaxed).min(rem_after_pace);
+        let rem_after_dev = rem_after_pace.saturating_sub(on_device_ns);
+        let on_core_ns = raw_core_ns.min(rem_after_dev);
+        let computing_ns = rem_after_dev.saturating_sub(on_core_ns);
+
+        // Invoke completion callback outside the lock, then release slot and wake
+        // waiting workers.
+        (ctx.on_complete)(part, res);
+
+        let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = ctx.clock.now();
+        st.account(now);
+        st.record_piece_split(ThreadTimeSplit {
+            on_device_ns,
+            on_core_ns,
+            on_pace_ns,
+            on_bounds_ns: 0,
+            computing_ns,
+        });
+        st.busy = st.busy.saturating_sub(1);
+        st.pieces_completed += 1;
+        st.scheduler.mark_finished(part, pid);
+        let held = st.scheduler.total_held_bytes();
+        if held > st.held_peak {
+            st.held_peak = held;
+        }
+        ctx.wake.notify_all();
+        if !st.scheduler.has_work() && st.busy == 0 {
+            ctx.idle.notify_all();
         }
     }
 }
@@ -2005,8 +2246,10 @@ pub struct MergePool {
     counters: Arc<DeviceCounters>,
     pacer: Arc<Mutex<Pacer>>,
     clock: Arc<dyn Clock>,
-    workers: Vec<JoinHandle<()>>,
+    ctx: WorkerContext,
+    workers: Mutex<Vec<WorkerSlot>>,
     started: Arc<AtomicUsize>,
+    spawned_total: AtomicUsize,
 }
 
 impl MergePool {
@@ -2034,12 +2277,19 @@ impl MergePool {
             scheduler: DeviceScheduler::new(threads, config.piece_bytes),
             partitions: HashMap::new(),
             busy: 0,
+            live_workers: 0,
+            next_worker_id: threads,
             peak_busy: 0,
             pieces_completed: 0,
             held_peak: 0,
             last_tick_ns: now,
             backlogged_ns: 0,
             merge_bound_ns: 0,
+            merge_bound_core_ns: 0,
+            piece_waiting_for_thread_ns: 0,
+            window_piece_waiting_ns: 0,
+            time_split: ThreadTimeSplit::default(),
+            window_split: ThreadTimeSplit::default(),
             busy_thread_ns: 0,
             active_wall_ns: 0,
             bound_reason: config.bound_reason,
@@ -2053,153 +2303,52 @@ impl MergePool {
         let expected_cores = config.shared_cores.or_else(zr_io::thread::unpinned_kept_on);
         let executor: ExecuteFn = config.executor.unwrap_or_else(|| Arc::new(execute_piece));
 
+        let ctx = WorkerContext {
+            inner: inner.clone(),
+            wake: wake.clone(),
+            idle: idle.clone(),
+            counters: counters.clone(),
+            pacer: pacer.clone(),
+            clock: config.clock.clone(),
+            cache: config.cache.clone(),
+            on_complete,
+            expected_cores,
+            lower_priority: config.lower_priority.clone(),
+            executor,
+            started: started.clone(),
+            reads: config.reads,
+            adopt_existing: config.adopt_existing,
+        };
+
         let _guard = expected_cores
             .as_ref()
             .map(|c| zr_io::thread::keep_unpinned_on(Some(*c)));
 
         let mut workers = Vec::with_capacity(threads);
         for i in 0..threads {
-            let spawn_res = {
-                let inner = inner.clone();
-                let wake = wake.clone();
-                let idle = idle.clone();
-                let counters = counters.clone();
-                let pacer = pacer.clone();
-                let clock = config.clock.clone();
-                let cache = config.cache.clone();
-                let on_complete = on_complete.clone();
-                let lower_priority = config.lower_priority.clone();
-                let executor = executor.clone();
-                let started = started.clone();
-                let reads = config.reads;
-                let adopt_existing = config.adopt_existing;
-                let name = format!("state-merge-{i}");
-
-                spawn_fn(
-                    &name,
-                    Box::new(move || {
-                        if let Some(want) = expected_cores
-                            && let Some(actual) = zr_io::thread::allowed_cores()
-                            && actual != want
-                        {
-                            counters.merge_affinity_unset.fetch_add(1, AtomOrd::Relaxed);
-                        }
-                        if let Some(ref lower) = lower_priority
-                            && lower().is_err()
-                        {
-                            counters.merge_priority_unset.fetch_add(1, AtomOrd::Relaxed);
-                        }
-                        started.fetch_add(1, AtomOrd::Release);
-
-                        loop {
-                            let job = {
-                                let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
-                                loop {
-                                    let now = clock.now();
-                                    st.account(now);
-                                    if st.stopped {
-                                        return;
-                                    }
-                                    if let Some((part, piece)) = st.scheduler.pop_next(now) {
-                                        let Some((dir, settings)) = st
-                                            .partitions
-                                            .get(&part)
-                                            .map(|e| (e.dir.clone(), e.settings.clone()))
-                                        else {
-                                            st.scheduler.discard_inflight(part, piece.id);
-                                            if !st.scheduler.has_work() && st.busy == 0 {
-                                                idle.notify_all();
-                                            }
-                                            continue;
-                                        };
-                                        st.busy += 1;
-                                        if st.busy > st.peak_busy {
-                                            st.peak_busy = st.busy;
-                                        }
-                                        break (part, piece, dir, settings);
-                                    }
-                                    if !st.scheduler.queued.is_empty()
-                                        && let Some(rem_ns) =
-                                            st.scheduler.active_view_hold_remaining(now)
-                                    {
-                                        let wait_dur = Duration::from_nanos(rem_ns)
-                                            .min(Duration::from_millis(5));
-                                        st = wake
-                                            .wait_timeout(st, wait_dur)
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .0;
-                                    } else {
-                                        st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
-                                    }
-                                }
-                            };
-
-                            // Lock is NOT held across any read, write, sync, or piece execution.
-                            let (part, piece, dir, settings) = job;
-                            let pid = piece.id;
-                            let pace_sleep = |dur: Duration| {
-                                let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
-                                let deadline = std::time::Instant::now().checked_add(dur);
-                                while !st.stopped {
-                                    match deadline {
-                                        Some(dl) => {
-                                            let now = std::time::Instant::now();
-                                            if now >= dl {
-                                                break;
-                                            }
-                                            st = wake
-                                                .wait_timeout(st, dl - now)
-                                                .unwrap_or_else(|e| e.into_inner())
-                                                .0;
-                                        }
-                                        None => {
-                                            st = wake.wait(st).unwrap_or_else(|e| e.into_inner());
-                                        }
-                                    }
-                                }
-                            };
-                            let opts = MergeOptions {
-                                drop_tombstones: None,
-                                counters: Some(&counters),
-                                cache: cache.as_deref(),
-                                pacer: Some((&pacer, &*clock)),
-                                sleep: Some(&pace_sleep),
-                                adopt_existing,
-                            };
-                            let res = executor(dir, &piece, &settings, reads, &opts);
-
-                            // Invoke completion callback outside the lock, then release slot and wake
-                            // waiting workers.
-                            on_complete(part, res);
-
-                            let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
-                            let now = clock.now();
-                            st.account(now);
-                            st.busy = st.busy.saturating_sub(1);
-                            st.pieces_completed += 1;
-                            st.scheduler.mark_finished(part, pid);
-                            let held = st.scheduler.total_held_bytes();
-                            if held > st.held_peak {
-                                st.held_peak = held;
-                            }
-                            wake.notify_all();
-                            if !st.scheduler.has_work() && st.busy == 0 {
-                                idle.notify_all();
-                            }
-                        }
-                    }),
-                )
-            };
+            let name = format!("state-merge-{i}");
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let wctx = ctx.clone();
+            let wdone = done_flag.clone();
+            {
+                let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.live_workers += 1;
+            }
+            let spawn_res = spawn_fn(&name, Box::new(move || worker_body(wctx, wdone)));
             match spawn_res {
-                Ok(handle) => workers.push(handle),
+                Ok(handle) => workers.push(WorkerSlot {
+                    handle,
+                    done: done_flag,
+                }),
                 Err(err) => {
                     {
                         let mut st = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.live_workers = st.live_workers.saturating_sub(1);
                         st.stopped = true;
                         wake.notify_all();
                     }
-                    for h in workers.drain(..) {
-                        let _ = h.join();
+                    for slot in workers.drain(..) {
+                        let _ = slot.handle.join();
                     }
                     return Err(err);
                 }
@@ -2213,8 +2362,10 @@ impl MergePool {
             counters,
             pacer,
             clock: config.clock,
-            workers,
+            ctx,
+            workers: Mutex::new(workers),
             started,
+            spawned_total: AtomicUsize::new(threads),
         })
     }
 
@@ -2295,22 +2446,174 @@ impl MergePool {
             .set_rate_bps(rate_bps);
     }
 
+    /// Dynamically updates the target merge thread count while the pool runs.
+    ///
+    /// When raised, spawns additional worker threads up to `new_threads` under the same core-set
+    /// and priority configuration. When lowered, keeps `bound_threads` (and the held-output byte
+    /// bound) at the old higher count until every piece dispatched under it finishes installing,
+    /// and lets excess workers exit cleanly only after completing their current piece.
+    pub fn set_threads(&self, new_threads: usize) -> io::Result<()> {
+        self.reap_exited();
+        let target = new_threads.max(1);
+        let (to_spawn, first_id) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.clock.now();
+            st.account(now);
+            if st.stopped {
+                return Ok(());
+            }
+            st.scheduler.set_threads(target);
+            if target > st.live_workers {
+                let need = target - st.live_workers;
+                let first = st.next_worker_id;
+                st.next_worker_id += need;
+                st.live_workers += need;
+                (need, first)
+            } else {
+                self.wake.notify_all();
+                (0, 0)
+            }
+        };
+        if to_spawn == 0 {
+            return Ok(());
+        }
+        let _guard = self
+            .ctx
+            .expected_cores
+            .as_ref()
+            .map(|c| zr_io::thread::keep_unpinned_on(Some(*c)));
+        let mut added = Vec::with_capacity(to_spawn);
+        for offset in 0..to_spawn {
+            let id = first_id + offset;
+            let name = format!("state-merge-{id}");
+            let done_flag = Arc::new(AtomicBool::new(false));
+            let wctx = self.ctx.clone();
+            let wdone = done_flag.clone();
+            match zr_io::thread::spawn(&name, None, move || worker_body(wctx, wdone)) {
+                Ok(handle) => {
+                    self.spawned_total.fetch_add(1, AtomOrd::Release);
+                    added.push(WorkerSlot {
+                        handle,
+                        done: done_flag,
+                    });
+                }
+                Err(err) => {
+                    let unspawned = to_spawn - offset;
+                    {
+                        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.live_workers = st.live_workers.saturating_sub(unspawned);
+                        let actual = st.live_workers.max(1);
+                        st.scheduler.set_threads(actual);
+                    }
+                    self.workers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(added);
+                    self.wake.notify_all();
+                    return Err(err);
+                }
+            }
+        }
+        self.workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(added);
+        self.wake.notify_all();
+        Ok(())
+    }
+
+    /// Joins any worker threads that exited after a thread-count shrink.
+    pub fn reap_exited(&self) {
+        let mut finished = Vec::new();
+        {
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < workers.len() {
+                if workers[i].done.load(AtomOrd::Acquire) {
+                    finished.push(workers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for slot in finished {
+            let _ = slot.handle.join();
+        }
+    }
+
+    /// Current number of live worker threads (including excess workers draining a current piece).
+    pub fn live_workers(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_workers
+    }
+
+    /// Active thread count governing early-piece held-output bounds (`>= threads` while pre-shrink
+    /// pieces finish installing).
+    pub fn bound_threads(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduler
+            .bound_threads()
+    }
+
+    /// Current held-output byte limit (`bound_threads * piece_bytes`).
+    pub fn held_bytes_limit(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scheduler
+            .held_bytes_limit()
+    }
+
+    /// Drains and returns the incremental `(ThreadTimeSplit, piece_waiting_ns)` accumulated since
+    /// the last call, leaving cumulative [`DeviceStats`] unchanged.
+    pub fn take_window_split(&self) -> (ThreadTimeSplit, u64) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.account(self.clock.now());
+        let split = std::mem::take(&mut st.window_split);
+        let waiting = std::mem::take(&mut st.window_piece_waiting_ns);
+        (split, waiting)
+    }
+
     /// Shared atomic counters (`store_device_bytes_written`, priority/affinity flags).
     pub fn counters(&self) -> &Arc<DeviceCounters> {
         &self.counters
     }
 
-    /// Waits until all worker threads have finished startup initialization (affinity and priority
-    /// checks).
+    /// Waits until all worker threads spawned so far have finished startup initialization
+    /// (affinity and priority checks).
     pub fn wait_started(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        let want = self.workers.len();
+        let want = self.spawned_total.load(AtomOrd::Acquire);
         while self.started.load(AtomOrd::Acquire) < want {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        true
+    }
+
+    /// Waits until live worker count reaches `<= target`, or `timeout` expires.
+    pub fn wait_workers_at_most(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while st.live_workers > target {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            st = self
+                .idle
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(st);
+        self.reap_exited();
         true
     }
 
@@ -2338,6 +2641,8 @@ impl MergePool {
         st.account(self.clock.now());
         DeviceStats {
             threads: st.scheduler.threads(),
+            bound_threads: st.scheduler.bound_threads(),
+            live_workers: st.live_workers,
             store_device_bytes_written: self
                 .counters
                 .store_device_bytes_written
@@ -2346,6 +2651,9 @@ impl MergePool {
             merge_affinity_unset: self.counters.merge_affinity_unset.load(AtomOrd::Relaxed),
             backlogged_ns: st.backlogged_ns,
             merge_bound_ns: st.merge_bound_ns,
+            merge_bound_core_ns: st.merge_bound_core_ns,
+            piece_waiting_for_thread_ns: st.piece_waiting_for_thread_ns,
+            time_split: st.time_split,
             busy_thread_ns: st.busy_thread_ns,
             active_wall_ns: st.active_wall_ns,
             peak_busy_threads: st.peak_busy,
@@ -2366,8 +2674,12 @@ impl MergePool {
             st.stopped = true;
             self.wake.notify_all();
         }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
+        let handles: Vec<WorkerSlot> = {
+            let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            workers.drain(..).collect()
+        };
+        for slot in handles {
+            let _ = slot.handle.join();
         }
     }
 }
