@@ -232,6 +232,7 @@ fn ledger_outcome(outcome: Outcome<ServedLedger>) -> Outcome<Ledger> {
             position,
         },
         Outcome::Boundaries(list) => Outcome::Boundaries(list),
+        Outcome::ReplyErased { position } => Outcome::ReplyErased { position },
         Outcome::Refused(refusal) => Outcome::Refused(refusal),
         _ => Outcome::Refused(Refusal::new(RefusalCode::Internal, "unexpected outcome")),
     }
@@ -512,7 +513,8 @@ fn position(outcome: &Outcome<ServedLedger>) -> Option<Lsn> {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
         | Outcome::Lagged { position, .. }
-        | Outcome::Durable { position, .. } => Some(position.lsn),
+        | Outcome::Durable { position, .. }
+        | Outcome::ReplyErased { position } => Some(position.lsn),
         Outcome::Subscribed { mark } => Some(mark.lsn()),
         Outcome::Push { place, .. } => Some(place.lsn()),
         _ => None,

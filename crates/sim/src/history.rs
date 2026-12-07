@@ -173,6 +173,7 @@ pub(crate) fn name<A: App>(outcome: &Outcome<A>) -> &'static str {
         Outcome::Ended { .. } => "Ended",
         Outcome::Durable { .. } => "Durable",
         Outcome::Boundaries(_) => "Boundaries",
+        Outcome::ReplyErased { .. } => "ReplyErased",
         Outcome::Refused(_) => "Refused",
         _ => "Unknown",
     }
@@ -183,7 +184,8 @@ fn position<A: App>(outcome: &Outcome<A>) -> Option<Lsn> {
     match outcome {
         Outcome::Accepted { position, .. }
         | Outcome::Answer { position, .. }
-        | Outcome::Lagged { position, .. } => Some(position.lsn),
+        | Outcome::Lagged { position, .. }
+        | Outcome::ReplyErased { position } => Some(position.lsn),
         Outcome::Subscribed { mark } => Some(mark.lsn()),
         Outcome::Push { place, .. } => Some(place.lsn()),
         _ => None,

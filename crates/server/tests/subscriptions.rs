@@ -169,6 +169,7 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
                 position,
             },
             Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
+            Outcome::ReplyErased { position } => Reply::ReplyErased { position },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
             other => panic!("unexpected outcome: {other:?}"),
         },

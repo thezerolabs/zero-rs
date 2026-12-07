@@ -108,8 +108,8 @@
 //! partitions ([`zr_core::RoutingHash`]). Each side then speaks the lower
 //! of the two versions, and a capability is in use when both named it:
 //! [`frame::CAP_BATCHES`], [`frame::CAP_NOT_LEADER`], [`frame::CAP_AFFINE`],
-//! [`frame::CAP_PROMISE`], [`frame::CAP_MARKS`], [`frame::CAP_WITHHELD`] and
-//! [`frame::CAP_MOVED`]. A server of version 1 answers the hello with a
+//! [`frame::CAP_PROMISE`], [`frame::CAP_MARKS`], [`frame::CAP_WITHHELD`],
+//! [`frame::CAP_MOVED`] and [`frame::CAP_REPLY_ERASED`]. A server of version 1 answers the hello with a
 //! `PONG`, as it answers any ping; the connection then speaks version 1. A
 //! client that sends no hello speaks version 1, and a server sends it
 //! nothing that version 1 does not have.

@@ -325,6 +325,9 @@ impl PlainBinding {
             }
             Reply::Refused(refusal) if allow_promise_refusal => promise_refusal_response(&refusal),
             Reply::Refused(refusal) => non_promise_refusal_response(&refusal),
+            Reply::ReplyErased { .. } => {
+                error_response(500, "internal", "the stored reply was erased")
+            }
             Reply::Subscribed { .. }
             | Reply::Unsubscribed
             | Reply::Push { .. }
@@ -975,6 +978,19 @@ impl WsSession for PlainSession {
     }
 
     fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
+        // WebSocket subprotocols zr.v1..zr.v3 do not negotiate CAP_REPLY_ERASED,
+        // so downgrade ReplyErased to Internal (code 12) matching wire clients
+        // without the capability.
+        let outbound = match outbound.reply {
+            Reply::ReplyErased { .. } => Outbound::new(
+                outbound.request,
+                Reply::Refused(Refusal::new(
+                    RefusalCode::Internal,
+                    "the stored reply was erased",
+                )),
+            ),
+            _ => outbound,
+        };
         let older = if self.reads_not_leader {
             codec::without_moved(&outbound)
         } else {

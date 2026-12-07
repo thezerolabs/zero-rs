@@ -214,6 +214,10 @@ pub struct WireCarrier {
     /// to a command carried out that does not fit a frame the client
     /// takes is sent as the reply `Withheld`.
     reads_withheld: bool,
+    /// Both sides named [`CAP_REPLY_ERASED`](frame::CAP_REPLY_ERASED): a
+    /// repeated command whose stored reply was cryptographically erased is
+    /// sent as the reply `ReplyErased` (tag 18) instead of `Internal` (code 12).
+    reads_reply_erased: bool,
     /// Both sides named [`CAP_PROMISE`](frame::CAP_PROMISE): a message's
     /// promise is read from it, and a reply that names a position is sent
     /// wrapped with where its partition stood.
@@ -321,6 +325,7 @@ impl WireCarrier {
             reads_moved: false,
             reads_marks: false,
             reads_withheld: false,
+            reads_reply_erased: false,
             promises: false,
             reads_affine: false,
             attach_seen: false,
@@ -415,12 +420,12 @@ impl WireCarrier {
     /// How many replies the connection was handed that its client cannot
     /// read, each sent as a refusal with the code `Internal` in its place:
     /// a reply of a tag, or a refusal of a code, that only a client naming
-    /// [`CAP_PROMISE`](frame::CAP_PROMISE) is sent, or the reply
-    /// `Withheld`, which only a client naming
-    /// [`CAP_WITHHELD`](frame::CAP_WITHHELD) is sent. A server sends none
-    /// to a client that did not name it, so any counted here is a fault of
-    /// the server's. The carrier's own `Withheld`, sent in place of a reply
-    /// that does not fit, is not counted.
+    /// [`CAP_PROMISE`](frame::CAP_PROMISE) is sent, the reply `Withheld`,
+    /// which only a client naming [`CAP_WITHHELD`](frame::CAP_WITHHELD) is
+    /// sent, or the reply `ReplyErased`, which only a client naming
+    /// [`CAP_REPLY_ERASED`](frame::CAP_REPLY_ERASED) is sent. The carrier's
+    /// own `Withheld`, sent in place of a reply that does not fit, is not
+    /// counted.
     pub fn withheld(&self) -> u64 {
         self.withheld
     }
@@ -1077,6 +1082,7 @@ impl WireCarrier {
         self.reads_moved = both & frame::CAP_MOVED != 0;
         self.reads_marks = both & frame::CAP_MARKS != 0;
         self.reads_withheld = both & frame::CAP_WITHHELD != 0;
+        self.reads_reply_erased = both & frame::CAP_REPLY_ERASED != 0;
         self.promises = both & frame::CAP_PROMISE != 0;
         self.reads_affine = both & frame::CAP_AFFINE != 0;
         self.decoder.set_allow_attach(self.reads_affine);
@@ -1434,10 +1440,12 @@ impl WireCarrier {
 
     /// The refusal sent in place of a reply the client did not say it
     /// reads, counted, or `None` for any other reply: one that only a
-    /// client naming [`CAP_PROMISE`](frame::CAP_PROMISE) reads, or the
-    /// reply `Withheld`, which only a client naming
-    /// [`CAP_WITHHELD`](frame::CAP_WITHHELD) reads. Its outcome is given as
-    /// not known: the request may have been carried out.
+    /// client naming [`CAP_PROMISE`](frame::CAP_PROMISE) reads, the reply
+    /// `Withheld`, which only a client naming
+    /// [`CAP_WITHHELD`](frame::CAP_WITHHELD) reads, or the reply
+    /// `ReplyErased`, which only a client naming
+    /// [`CAP_REPLY_ERASED`](frame::CAP_REPLY_ERASED) reads. Its outcome is
+    /// given as not known: the request may have been carried out.
     fn withhold(&mut self, outbound: &Outbound) -> Option<Outbound> {
         let unreadable = match &outbound.reply {
             Reply::Durable { .. } | Reply::Boundaries { .. } => !self.promises,
@@ -1449,6 +1457,7 @@ impl WireCarrier {
                     )
             }
             Reply::Withheld { .. } => !self.reads_withheld,
+            Reply::ReplyErased { .. } => !self.reads_reply_erased,
             _ => false,
         };
         if !unreadable {
@@ -1649,7 +1658,8 @@ impl WireCarrier {
             | Reply::Blob { .. }
             | Reply::Durable { .. }
             | Reply::Boundaries { .. }
-            | Reply::Withheld { .. } => {
+            | Reply::Withheld { .. }
+            | Reply::ReplyErased { .. } => {
                 self.release();
                 true
             }

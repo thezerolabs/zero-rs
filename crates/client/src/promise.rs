@@ -357,7 +357,10 @@ impl PromiseState {
         // Opt-in query answers are tracked alongside Replicated command replies.
         let trackable = matches!(
             outbound.reply,
-            Reply::Accepted { .. } | Reply::Withheld { .. } | Reply::Answer { .. }
+            Reply::Accepted { .. }
+                | Reply::Withheld { .. }
+                | Reply::ReplyErased { .. }
+                | Reply::Answer { .. }
         );
         if trackable && pos.lsn > promised.durable_through {
             self.kept

@@ -553,6 +553,17 @@ pub enum Reply {
         /// The length of the reply that was not sent, in bytes.
         len: u64,
     },
+    /// The command was accepted earlier under this idempotency key, as
+    /// [`Reply::Accepted`] says, and its stored reply was later erased by a
+    /// cryptographic erasure of its placement key. A carrier sends this only
+    /// to a client that has said it reads it; any other client receives
+    /// [`RefusalCode::Internal`](zr_core::RefusalCode::Internal). Sending the
+    /// command again with the same idempotency key gets the same answer and
+    /// does not carry it out again.
+    ReplyErased {
+        /// Where the original record is in the log.
+        position: Position,
+    },
 }
 
 impl Reply {
@@ -564,15 +575,16 @@ impl Reply {
 
     /// The position of a reply that names one from the log, which a client
     /// that reads promises gets with where the partition stood: an accepted
-    /// command, an answer, a subscription, a push, a lag and a withheld
-    /// reply. `None` for every other reply, [`Reply::Durable`] among them,
-    /// which carries its incarnation itself.
+    /// command, an answer, a subscription, a push, a lag, a withheld reply
+    /// and an erased reply. `None` for every other reply, [`Reply::Durable`]
+    /// among them, which carries its incarnation itself.
     pub fn position(&self) -> Option<Position> {
         match self {
             Reply::Accepted { position, .. }
             | Reply::Answer { position, .. }
             | Reply::Lagged { position, .. }
-            | Reply::Withheld { position, .. } => Some(*position),
+            | Reply::Withheld { position, .. }
+            | Reply::ReplyErased { position } => Some(*position),
             Reply::Subscribed { mark } => Some(mark.position()),
             Reply::Push { place, .. } => Some(place.position()),
             Reply::Rejected { .. }

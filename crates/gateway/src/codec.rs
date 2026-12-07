@@ -52,6 +52,7 @@
 //!   15 durable     var incarnation, u32 partition, u64 position
 //!   16 boundaries  var count, then for each: var incarnation, u64 boundary
 //!   17 withheld    u32 partition, u64 position, u64 length
+//!   18 reply erased u32 partition, u64 position
 //! ```
 //!
 //! Integers are little-endian; `var` is an unsigned LEB128 integer. The
@@ -77,7 +78,7 @@
 //! a message's flag bit 4 asks for the memory point ([`Promise::Replicated`])
 //! and its bit 5 brings the incarnation of "after", a `var` of at most 32
 //! bits after the payload; the kinds 6 and 7 may be sent; and every reply
-//! that names a position (tags 1, 3, 5, 7, 8 and 17) comes wrapped in tag 14,
+//! that names a position (tags 1, 3, 5, 7, 8, 17 and 18) comes wrapped in tag 14,
 //! with the incarnation and the durable point it was sent with.
 //! [`decode_message_promised`], [`refusable_request_promised`],
 //! [`encode_message_promised`] and [`encode_promised`] read and write those
@@ -135,9 +136,13 @@ const BOUNDARIES: u8 = 16;
 /// a frame the client takes.
 const WITHHELD: u8 = 17;
 
+/// The tag of a repeated command whose stored reply was cryptographically
+/// erased.
+const REPLY_ERASED: u8 = 18;
+
 /// Whether this version reads an outbound of tag `tag`.
 fn known_tag(tag: u8) -> bool {
-    matches!(tag, 1..=SUBSCRIBED_MARK | PROMISED..=WITHHELD)
+    matches!(tag, 1..=SUBSCRIBED_MARK | PROMISED..=REPLY_ERASED)
 }
 
 /// Whether a reply of tag `tag` names a position, so that it comes wrapped
@@ -145,7 +150,7 @@ fn known_tag(tag: u8) -> bool {
 fn names_position(tag: u8) -> bool {
     matches!(
         tag,
-        1 | 3 | 5 | 7 | 8 | PUSH_MARK | SUBSCRIBED_MARK | WITHHELD
+        1 | 3 | 5 | 7 | 8 | PUSH_MARK | SUBSCRIBED_MARK | WITHHELD | REPLY_ERASED
     )
 }
 
@@ -445,6 +450,7 @@ fn tag_of(reply: &Reply) -> u8 {
         Reply::Durable { .. } => DURABLE,
         Reply::Boundaries { .. } => BOUNDARIES,
         Reply::Withheld { .. } => WITHHELD,
+        Reply::ReplyErased { .. } => REPLY_ERASED,
     }
 }
 
@@ -712,6 +718,9 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>, hint_only_not_leader: bool) {
         Reply::Withheld { position, len } => {
             put_position(out, *position);
             out.extend_from_slice(&len.to_le_bytes());
+        }
+        Reply::ReplyErased { position } => {
+            put_position(out, *position);
         }
     }
 }
@@ -1265,6 +1274,9 @@ fn decode_outbound_inner(src: &Bytes, not_leader: NotLeaderDecode) -> Result<Out
                 len: r.u64()?,
             }
         }
+        REPLY_ERASED => Reply::ReplyErased {
+            position: r.position()?,
+        },
         _ => return Err(CodecError::new("unknown outbound tag")),
     };
     r.end()?;
@@ -1365,6 +1377,9 @@ mod tests {
             Reply::Withheld {
                 position: pos(4, 99),
                 len: 70_000,
+            },
+            Reply::ReplyErased {
+                position: pos(4, 100),
             },
         ];
         replies
@@ -1934,10 +1949,10 @@ mod tests {
             assert_eq!(unknown_outbound(&buf), None, "{out:?}");
         }
         assert_eq!(unknown_outbound(&[0, 7]), Some((0, 7)));
-        assert_eq!(unknown_outbound(&[18, 0x81, 1, 9, 9]), Some((18, 129)));
+        assert_eq!(unknown_outbound(&[19, 0x81, 1, 9, 9]), Some((19, 129)));
         assert_eq!(unknown_outbound(&[255, 3]), Some((255, 3)));
-        assert_eq!(unknown_outbound(&[18]), None);
-        assert_eq!(unknown_outbound(&[18, 0x80]), None);
+        assert_eq!(unknown_outbound(&[19]), None);
+        assert_eq!(unknown_outbound(&[19, 0x80]), None);
         assert_eq!(unknown_outbound(&[]), None);
     }
 

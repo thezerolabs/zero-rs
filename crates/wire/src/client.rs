@@ -440,9 +440,9 @@ impl ClientCodec {
     }
 
     /// The capabilities this side names: it reads `NotLeader` (TLV field
-    /// block), `Moved`, marks, and the reply `Withheld`, takes the batches a
-    /// server gathers if its limits allow them, and names what its caller
-    /// asked for.
+    /// block), `Moved`, marks, and the replies `Withheld` and `ReplyErased`,
+    /// takes the batches a server gathers if its limits allow them, and names
+    /// what its caller asked for.
     fn own_capabilities(&self) -> u32 {
         let limits = &self.config_limits;
         let batches = limits.max_batch_frame >= frame::CAP_BATCHES_BYTES
@@ -451,6 +451,7 @@ impl ClientCodec {
             | frame::CAP_MARKS
             | frame::CAP_WITHHELD
             | frame::CAP_MOVED
+            | frame::CAP_REPLY_ERASED
             | self.asked
             | if batches { frame::CAP_BATCHES } else { 0 }
     }
@@ -465,6 +466,12 @@ impl ClientCodec {
     /// true only after a hello was answered naming it.
     pub fn reads_moved(&self) -> bool {
         self.capabilities & frame::CAP_MOVED != 0
+    }
+
+    /// Whether [`CAP_REPLY_ERASED`](frame::CAP_REPLY_ERASED) is in use on this
+    /// connection: true only after a hello was answered naming it.
+    pub fn reads_reply_erased(&self) -> bool {
+        self.capabilities & frame::CAP_REPLY_ERASED != 0
     }
 
     /// Whether [`CAP_AFFINE`](frame::CAP_AFFINE) is in use on this connection:

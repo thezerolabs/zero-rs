@@ -4757,7 +4757,8 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
                     | frame::CAP_PROMISE
                     | frame::CAP_MARKS
                     | frame::CAP_WITHHELD
-                    | frame::CAP_MOVED,
+                    | frame::CAP_MOVED
+                    | frame::CAP_REPLY_ERASED,
                 max_frame: n(limits.max_frame),
                 max_blob_frame: n(limits.max_blob_frame),
                 max_batch_frame: n(limits.max_batch_frame),
@@ -5044,6 +5045,79 @@ fn a_withheld_reply_is_wrapped_with_where_its_partition_stood_where_promises_are
             promised: Some(promised),
         })]
     );
+}
+
+#[test]
+fn an_erased_reply_goes_to_a_client_that_reads_it_and_wraps_with_promises() {
+    let mut rig = taking_4096(WireConfig::default().capabilities, frame::CAP_REPLY_ERASED);
+    rig.send(&message_frame(&command(1)));
+    let erased = Reply::ReplyErased {
+        position: position(9),
+    };
+    rig.deliver(1, erased.clone());
+    assert_eq!(rig.read(), vec![reply_event(1, erased.clone())]);
+    assert_eq!(rig.carrier.withheld(), 0);
+    assert_eq!(rig.counts(), (0, 0));
+    assert!(rig.carrier.is_open());
+
+    let server = WireConfig::default().capabilities | frame::CAP_PROMISE;
+    let mut rig = taking_4096(server, frame::CAP_PROMISE | frame::CAP_REPLY_ERASED);
+    rig.send(&message_frame(&command(1)));
+    let promised = Promised {
+        incarnation: 3,
+        durable_through: Lsn(9),
+    };
+    let out = Outbound {
+        request: 1,
+        reply: erased.clone(),
+        promised: Some(promised),
+    };
+    rig.carrier
+        .deliver(&mut rig.server, &mut rig.gateway, out, rig.now);
+    assert_eq!(
+        rig.read(),
+        vec![ClientEvent::Outbound(Outbound {
+            request: 1,
+            reply: erased,
+            promised: Some(promised),
+        })]
+    );
+}
+
+#[test]
+fn an_erased_reply_goes_to_a_client_that_does_not_read_it_as_internal() {
+    let without = frame::CAP_BATCHES | frame::CAP_NOT_LEADER;
+    for mut rig in [
+        taking_4096(WireConfig::default().capabilities, frame::CAP_NOT_LEADER),
+        taking_4096(without, frame::CAP_NOT_LEADER | frame::CAP_REPLY_ERASED),
+    ] {
+        rig.send(&message_frame(&command(1)));
+        rig.deliver(
+            1,
+            Reply::ReplyErased {
+                position: position(9),
+            },
+        );
+        let events = rig.read();
+        assert_eq!(
+            refusal_code(&events, 1),
+            Some(RefusalCode::Internal),
+            "{events:?}"
+        );
+        assert_eq!(rig.carrier.withheld(), 1);
+        assert!(rig.carrier.is_open());
+    }
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&command(1)));
+    rig.deliver(
+        1,
+        Reply::ReplyErased {
+            position: position(9),
+        },
+    );
+    let events = rig.read_all();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::Internal));
+    assert_eq!(rig.carrier.withheld(), 1);
 }
 
 #[test]

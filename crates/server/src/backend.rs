@@ -520,6 +520,7 @@ pub(crate) fn delivery<A: App>(
                 position,
             },
             Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
+            Outcome::ReplyErased { position } => Reply::ReplyErased { position },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
             _ => Reply::Refused(Refusal::new(
                 RefusalCode::Internal,

@@ -68,6 +68,9 @@ fn positioned() -> Vec<Reply> {
             position: pos(4, 12),
             len: 1 << 20,
         },
+        Reply::ReplyErased {
+            position: pos(4, 13),
+        },
     ]
 }
 
@@ -281,9 +284,9 @@ fn a_promised_reply_and_each_new_request_round_trip_and_each_reply_decodes_from_
     // A wrapper around a tag this version does not know is a reply of that
     // tag; around one that names no position, or around a wrapper, it is a
     // body that cannot be read.
-    let unknown = [14u8, 0x81, 1, 2, 8, 18, 1, 2, 3];
+    let unknown = [14u8, 0x81, 1, 2, 8, 19, 1, 2, 3];
     assert!(decode_outbound(&Bytes::copy_from_slice(&unknown)).is_err());
-    assert_eq!(unknown_outbound(&unknown), Some((18, 129)));
+    assert_eq!(unknown_outbound(&unknown), Some((19, 129)));
     for inner in [2u8, 4, 6, 9, 10, 11, 14, 15, 16] {
         let mut buf = vec![14u8, 3, 2, 8, inner];
         buf.extend_from_slice(&encoded(&Outbound::new(3, Reply::Signalled), false)[2..]);

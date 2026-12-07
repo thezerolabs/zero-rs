@@ -823,7 +823,10 @@ impl<B: Backend> Gateway<B> {
             | Reply::Signalled
             | Reply::BlobStored { .. }
             | Reply::Blob { .. } => false,
-            Reply::Durable { .. } | Reply::Boundaries { .. } | Reply::Withheld { .. } => false,
+            Reply::Durable { .. }
+            | Reply::Boundaries { .. }
+            | Reply::Withheld { .. }
+            | Reply::ReplyErased { .. } => false,
         };
         if ends
             && let Some(sub) = self.end(state, out.request)
