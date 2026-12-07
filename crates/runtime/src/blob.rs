@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -239,33 +239,34 @@ pub(crate) struct GroupBlobs {
     stopped: AtomicBool,
     reported_stop: AtomicBool,
     whole: AtomicBool,
+    swept: AtomicU64,
     wanted: Option<Arc<Wanted>>,
     sync_io: Arc<Mutex<()>>,
 }
 
+/// Startup bounds and handles used to build [`GroupBlobs`].
+pub(crate) struct GroupBlobsInit {
+    pub(crate) offers_cap: usize,
+    pub(crate) loads_cap: usize,
+    pub(crate) inbox_cap: usize,
+    pub(crate) inbox_bytes_cap: usize,
+    pub(crate) max_blob: u64,
+    pub(crate) retry_after_ms: u32,
+    pub(crate) initially_whole: bool,
+    pub(crate) swept: Timestamp,
+    pub(crate) wanted: Option<Arc<Wanted>>,
+    pub(crate) sync_io: Arc<Mutex<()>>,
+}
+
 impl GroupBlobs {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "bounded capacities and handles configured once at group startup"
-    )]
-    pub(crate) fn new(
-        offers_cap: usize,
-        loads_cap: usize,
-        inbox_cap: usize,
-        inbox_bytes_cap: usize,
-        max_blob: u64,
-        retry_after_ms: u32,
-        initially_whole: bool,
-        wanted: Option<Arc<Wanted>>,
-        sync_io: Arc<Mutex<()>>,
-    ) -> GroupBlobs {
+    pub(crate) fn new(init: GroupBlobsInit) -> GroupBlobs {
         GroupBlobs {
-            offers_cap: offers_cap.max(1),
-            loads_cap: loads_cap.max(1),
-            inbox_cap: inbox_cap.max(1),
-            inbox_bytes_cap: inbox_bytes_cap.max(1),
-            max_blob,
-            retry_after_ms,
+            offers_cap: init.offers_cap.max(1),
+            loads_cap: init.loads_cap.max(1),
+            inbox_cap: init.inbox_cap.max(1),
+            inbox_bytes_cap: init.inbox_bytes_cap.max(1),
+            max_blob: init.max_blob,
+            retry_after_ms: init.retry_after_ms,
             state: Mutex::new(GroupBlobState::default()),
             inbox: Mutex::new(BlobPeerQueue::default()),
             has_work: AtomicBool::new(false),
@@ -274,10 +275,21 @@ impl GroupBlobs {
             left: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             reported_stop: AtomicBool::new(false),
-            whole: AtomicBool::new(initially_whole),
-            wanted,
-            sync_io,
+            whole: AtomicBool::new(init.initially_whole),
+            swept: AtomicU64::new(init.swept.0),
+            wanted: init.wanted,
+            sync_io: init.sync_io,
         }
+    }
+
+    /// Highest sweep horizon observed on this replica's blob store.
+    fn swept(&self) -> Timestamp {
+        Timestamp(self.swept.load(Ordering::Acquire))
+    }
+
+    /// Raises the cached sweep floor after a successful sweep at `horizon`.
+    fn note_swept(&self, horizon: Timestamp) {
+        self.swept.fetch_max(horizon.0, Ordering::AcqRel);
     }
 
     /// Whether this replica's blob store is currently whole.
@@ -1127,10 +1139,16 @@ fn expiry<A: App>(shared: &Shared<A>) -> Option<Timestamp> {
     Some(Timestamp(base.0.saturating_add(nanos(shared.cfg.blob_ttl))))
 }
 
-/// Expiry for a staged group upload, clamped to at least `1` because `0` on
-/// the wire marks a blob kept permanently.
-fn group_expiry<A: App>(shared: &Shared<A>) -> Option<Timestamp> {
-    expiry(shared).map(|t| Timestamp(t.0.max(1)))
+/// Expiry for a staged group upload, floored by the local clock, the latest
+/// published partition time, and the store's sweep floor so a backward clock
+/// jump cannot produce an already-expired upload. Clamped to at least `1`
+/// because `0` on the wire marks a blob kept permanently.
+fn group_expiry<A: App>(shared: &Shared<A>, group: &GroupBlobs) -> Option<Timestamp> {
+    let pins = shared.pins.as_ref()?;
+    let base = shared.clock.wall().max(pins.latest()).max(group.swept());
+    Some(Timestamp(
+        base.0.saturating_add(nanos(shared.cfg.blob_ttl)).max(1),
+    ))
 }
 
 /// Sweeps the staged blobs that expired before the horizon, if a sweep is
@@ -1151,7 +1169,13 @@ fn sweep<A: App>(
     if now < *due {
         return;
     }
-    let result = blobs.sweep(pins.horizon(), SWEEP_BATCH);
+    let horizon = pins.horizon();
+    let result = blobs.sweep(horizon, SWEEP_BATCH);
+    if result.is_ok()
+        && let Some(group) = &pool.group
+    {
+        group.note_swept(horizon);
+    }
     *due = match &result {
         Ok(removed) if *removed >= SWEEP_BATCH => now,
         _ => now.saturating_add(nanos(shared.cfg.sweep_every)),
@@ -1300,7 +1324,7 @@ fn work_group<A: App>(
                 return (Some(Answer::Stored(to, Err(r))), None);
             }
             match guarded(|| {
-                store_local_group(&mut *blobs, &tenant, &data, || group_expiry(shared))
+                store_local_group(&mut *blobs, &tenant, &data, || group_expiry(shared, group))
             }) {
                 Ok(Ok(Some((blob, sha256, expires_opt)))) => {
                     let required = expires_opt.map_or(0, |t| t.0.max(1));
@@ -2264,7 +2288,23 @@ mod tests {
 
     #[test]
     fn group_blob_peer_inbox_bounds_count_and_bytes_and_counts_drops() {
-        let g = GroupBlobs::new(4, 4, 2, 100, 1024, 10, true, None, Arc::new(Mutex::new(())));
+        let g = GroupBlobs::new(GroupBlobsInit {
+            offers_cap: 4,
+            loads_cap: 4,
+            inbox_cap: 2,
+            inbox_bytes_cap: 100,
+            max_blob: 1024,
+            retry_after_ms: 10,
+            initially_whole: true,
+            swept: Timestamp(50),
+            wanted: None,
+            sync_io: Arc::new(Mutex::new(())),
+        });
+        assert_eq!(g.swept(), Timestamp(50));
+        g.note_swept(Timestamp(20));
+        assert_eq!(g.swept(), Timestamp(50));
+        g.note_swept(Timestamp(80));
+        assert_eq!(g.swept(), Timestamp(80));
         let msg = BlobMessage {
             cluster_id: 1,
             partition: 0,

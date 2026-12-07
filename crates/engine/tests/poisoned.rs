@@ -227,6 +227,7 @@ const CALLS: &[(&str, &str)] = &[
     ("change", "refused"),
     ("command_with", "refused"),
     ("system", "refused"),
+    ("stamp", "refused"),
     ("query_with", "refused"),
     ("subscribe_with", "refused"),
     ("subscribe_after_with", "refused"),
@@ -322,6 +323,9 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     let refusal = e
         .system(1, &[(b"k", Timestamp(1))])
         .expect_err("a system record was taken");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, POISONED);
+    let refusal = e.stamp().expect_err("a stamp record was taken");
     assert_eq!(refusal.code, RefusalCode::Stopped);
     assert_eq!(refusal.detail, POISONED);
     // error

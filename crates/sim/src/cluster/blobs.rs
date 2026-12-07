@@ -185,8 +185,8 @@ struct BlobHost {
     stopped_err: Option<String>,
 }
 
-/// Outgoing wire frames queued by [`ServedBlobs`] for [`ClusterWorld`] to send
-/// over [`SimNet`](crate::SimNet).
+/// Outgoing wire frames queued by [`ServedBlobs`] for
+/// [`ClusterWorld`](super::ClusterWorld) to send over [`SimNet`](crate::SimNet).
 pub(crate) struct OutBlobFrame {
     pub(crate) from: usize,
     pub(crate) to: u16,
@@ -1160,22 +1160,23 @@ impl ServedBlobs {
             }
             queue.extend(next_out);
         }
-        if step_pin
-            && let Some(host) = self.hosts[i].as_mut()
-            && let Some(pin) = host.pin_follower.as_mut()
-            && host.stopped_err.is_none()
-        {
-            for _ in 0..8 {
-                match pin.step() {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(e) => {
-                        host.stopped_err = Some(e.to_string());
-                        break;
+        if step_pin {
+            if let Some(host) = self.hosts[i].as_mut()
+                && let Some(pin) = host.pin_follower.as_mut()
+                && host.stopped_err.is_none()
+            {
+                for _ in 0..8 {
+                    match pin.step() {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            host.stopped_err = Some(e.to_string());
+                            break;
+                        }
                     }
                 }
             }
-            let _ = host.copier.set_pin(PARTITION, host.wanted.pin(PARTITION).0);
+            self.sync_wanted_to_copier(i, now, protocol);
         }
     }
 

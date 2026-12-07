@@ -79,7 +79,7 @@ use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore};
 
-use crate::blob::{self, BlobShared, GroupBlobs};
+use crate::blob::{self, BlobShared, GroupBlobs, GroupBlobsInit};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
@@ -3378,17 +3378,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let _ = copier.set_pin(p, w.pin(p).0);
             }
         }
-        let shared_group = Arc::new(GroupBlobs::new(
-            group.blob_offers,
-            group.blob_fetch_waiting,
-            group.blob_inbox,
-            group.blob_inbox_bytes,
-            cfg.max_blob,
-            cfg.engine.retry_after_ms,
-            copier.is_whole(),
-            wanted.clone(),
+        let shared_group = Arc::new(GroupBlobs::new(GroupBlobsInit {
+            offers_cap: group.blob_offers,
+            loads_cap: group.blob_fetch_waiting,
+            inbox_cap: group.blob_inbox,
+            inbox_bytes_cap: group.blob_inbox_bytes,
+            max_blob: cfg.max_blob,
+            retry_after_ms: cfg.engine.retry_after_ms,
+            initially_whole: copier.is_whole(),
+            swept,
+            wanted: wanted.clone(),
             sync_io,
-        ));
+        }));
         (
             Some(shared_group),
             Some((copier_store, copier, initial_sync)),

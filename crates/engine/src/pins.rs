@@ -219,17 +219,38 @@ fn blob_key(blob: &BlobRef) -> BlobKey {
     (blob.hash, blob.len)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WantState {
-    Pending { submitted: bool },
-    Fetched,
-    Absent,
-}
-
 struct WantEntry {
     blob: BlobRef,
-    state: WantState,
-    waiters: BTreeSet<PartitionId>,
+    /// Whether a copier check round is currently in flight (`drain_unsubmitted`
+    /// dispatched this blob and neither `mark_fetched`, `mark_absent`, nor
+    /// `requeue` has ended it yet).
+    in_flight: bool,
+    /// Partitions already waiting when the currently in-flight round was
+    /// drained; only these partitions may receive `Absent` from that round.
+    submitted_waiters: BTreeSet<PartitionId>,
+    /// Partitions waiting for a future round (new or late-joining waiters).
+    late_waiters: BTreeSet<PartitionId>,
+    /// Partitions whose submitted round ended in `mark_absent` and that have
+    /// not yet consumed `WantOutcome::Absent`.
+    absent_for: BTreeSet<PartitionId>,
+    /// Partitions waiting to re-check and release after `mark_fetched`.
+    fetched_for: BTreeSet<PartitionId>,
+}
+
+impl WantEntry {
+    fn has_waiters(&self) -> bool {
+        !self.submitted_waiters.is_empty()
+            || !self.late_waiters.is_empty()
+            || !self.absent_for.is_empty()
+            || !self.fetched_for.is_empty()
+    }
+
+    fn remove_partition(&mut self, partition: PartitionId) {
+        self.submitted_waiters.remove(&partition);
+        self.late_waiters.remove(&partition);
+        self.absent_for.remove(&partition);
+        self.fetched_for.remove(&partition);
+    }
 }
 
 #[derive(Default)]
@@ -333,9 +354,15 @@ impl Wanted {
             .map_or(Lsn::ZERO, |slot| Lsn(slot.load(Ordering::Acquire)))
     }
 
+    fn recount(&self, entries: &BTreeMap<BlobKey, WantEntry>) {
+        let active = entries.values().filter(|entry| entry.has_waiters()).count();
+        self.count.store(active, Ordering::Release);
+    }
+
     /// Registers a blob missing locally on `partition`, returning whether it
-    /// is still pending, already confirmed absent by a whole quorum, or
-    /// deferred because the table is full.
+    /// is still pending, already confirmed absent by a whole quorum for a
+    /// check round submitted after this partition began waiting, or deferred
+    /// because the table is full.
     pub fn request(&self, partition: PartitionId, blob: BlobRef) -> WantOutcome {
         let key = blob_key(&blob);
         let mut entries = self
@@ -343,44 +370,47 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&key) {
-            match entry.state {
-                WantState::Absent => {
-                    entry.waiters.remove(&partition);
-                    if entry.waiters.is_empty() {
-                        entries.remove(&key);
-                        self.count.store(entries.len(), Ordering::Release);
-                    }
-                    return WantOutcome::Absent;
+            if entry.absent_for.remove(&partition) {
+                if !entry.in_flight && !entry.has_waiters() {
+                    entries.remove(&key);
                 }
-                WantState::Fetched => {
-                    // The copier reported it present earlier, yet pinning just
-                    // found it absent (for example a late upload swept before
-                    // pin ran). Re-ask the copier cleanly.
-                    entry.waiters.insert(partition);
-                    entry.state = WantState::Pending { submitted: false };
-                    self.dirty.store(true, Ordering::Release);
-                    return WantOutcome::Pending;
-                }
-                WantState::Pending { .. } => {
-                    entry.waiters.insert(partition);
-                    return WantOutcome::Pending;
-                }
+                self.recount(&entries);
+                return WantOutcome::Absent;
             }
+            if entry.submitted_waiters.contains(&partition)
+                || entry.late_waiters.contains(&partition)
+            {
+                return WantOutcome::Pending;
+            }
+            // Either `partition` arrived after the current round was submitted,
+            // another partition has not yet consumed an earlier `Absent`, or a
+            // previously fetched body disappeared before pinning. Queue a fresh
+            // check round for `partition` without inheriting an earlier `Absent`.
+            entry.fetched_for.remove(&partition);
+            entry.late_waiters.insert(partition);
+            if !entry.in_flight {
+                self.dirty.store(true, Ordering::Release);
+            }
+            self.recount(&entries);
+            return WantOutcome::Pending;
         }
         if entries.len() >= self.cap {
             return WantOutcome::Full;
         }
-        let mut waiters = BTreeSet::new();
-        waiters.insert(partition);
+        let mut late_waiters = BTreeSet::new();
+        late_waiters.insert(partition);
         entries.insert(
             key,
             WantEntry {
                 blob,
-                state: WantState::Pending { submitted: false },
-                waiters,
+                in_flight: false,
+                submitted_waiters: BTreeSet::new(),
+                late_waiters,
+                absent_for: BTreeSet::new(),
+                fetched_for: BTreeSet::new(),
             },
         );
-        self.count.store(entries.len(), Ordering::Release);
+        self.recount(&entries);
         self.dirty.store(true, Ordering::Release);
         WantOutcome::Pending
     }
@@ -396,11 +426,11 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&key) {
-            entry.waiters.remove(&partition);
-            if entry.waiters.is_empty() {
+            entry.remove_partition(partition);
+            if !entry.in_flight && !entry.has_waiters() {
                 entries.remove(&key);
-                self.count.store(entries.len(), Ordering::Release);
             }
+            self.recount(&entries);
         }
     }
 
@@ -415,14 +445,15 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         entries.retain(|_, entry| {
-            entry.waiters.remove(&partition);
-            !entry.waiters.is_empty()
+            entry.remove_partition(partition);
+            entry.in_flight || entry.has_waiters()
         });
-        self.count.store(entries.len(), Ordering::Release);
+        self.recount(&entries);
     }
 
-    /// Moves every unsubmitted blob into `out` and marks it submitted to the
-    /// copier.
+    /// Moves every unsubmitted blob that has no round already in flight into
+    /// `out` and moves its pending partitions into the submitted set for that
+    /// round.
     pub fn drain_unsubmitted(&self, out: &mut Vec<BlobRef>) {
         self.dirty.store(false, Ordering::AcqRel);
         let mut entries = self
@@ -430,8 +461,9 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for entry in entries.values_mut() {
-            if matches!(entry.state, WantState::Pending { submitted: false }) {
-                entry.state = WantState::Pending { submitted: true };
+            if !entry.in_flight && !entry.late_waiters.is_empty() {
+                entry.in_flight = true;
+                entry.submitted_waiters.append(&mut entry.late_waiters);
                 out.push(entry.blob);
             }
         }
@@ -446,10 +478,16 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&key)
-            && matches!(entry.state, WantState::Pending { submitted: true })
+            && entry.in_flight
         {
-            entry.state = WantState::Pending { submitted: false };
-            self.dirty.store(true, Ordering::Release);
+            entry.in_flight = false;
+            entry.late_waiters.append(&mut entry.submitted_waiters);
+            if !entry.late_waiters.is_empty() {
+                self.dirty.store(true, Ordering::Release);
+            } else if !entry.has_waiters() {
+                entries.remove(&key);
+            }
+            self.recount(&entries);
         }
     }
 
@@ -461,15 +499,24 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&key) {
-            entry.state = WantState::Fetched;
-            self.resolved.store(true, Ordering::Release);
+            entry.in_flight = false;
+            entry.fetched_for.append(&mut entry.submitted_waiters);
+            entry.fetched_for.append(&mut entry.late_waiters);
+            entry.fetched_for.append(&mut entry.absent_for);
+            if !entry.has_waiters() {
+                entries.remove(&key);
+            } else {
+                self.resolved.store(true, Ordering::Release);
+            }
+            self.recount(&entries);
         }
     }
 
     /// Records that a quorum of whole replicas confirmed `blob` absent.
     ///
-    /// Ignores entries whose current wait has not yet been submitted so a late
-    /// `Absent` from an earlier waiter cannot resolve a newer request.
+    /// Delivers `Absent` solely to the partitions that were already waiting
+    /// when the in-flight round was submitted. Any partition that joined later
+    /// stays queued and triggers a fresh check round.
     pub fn mark_absent(&self, blob: &BlobRef) {
         let key = blob_key(blob);
         let mut entries = self
@@ -477,10 +524,21 @@ impl Wanted {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = entries.get_mut(&key)
-            && matches!(entry.state, WantState::Pending { submitted: true })
+            && entry.in_flight
         {
-            entry.state = WantState::Absent;
-            self.resolved.store(true, Ordering::Release);
+            entry.in_flight = false;
+            let newly_absent = !entry.submitted_waiters.is_empty();
+            entry.absent_for.append(&mut entry.submitted_waiters);
+            if newly_absent {
+                self.resolved.store(true, Ordering::Release);
+            }
+            if !entry.late_waiters.is_empty() {
+                self.dirty.store(true, Ordering::Release);
+            }
+            if !entry.has_waiters() {
+                entries.remove(&key);
+            }
+            self.recount(&entries);
         }
     }
 
@@ -697,8 +755,12 @@ impl<A: App> BlobPinFollower<A> {
             let mut guard = lock(&store);
             guard.keep_staged()?;
             if wanted.tracks_sync() {
-                guard.save_sync_mark(partition, start)?;
-                wanted.record_initial_sync(partition, start);
+                let target = match guard.sync_mark(partition)? {
+                    Some(existing) => start.max(existing),
+                    None => start,
+                };
+                guard.save_sync_mark(partition, target)?;
+                wanted.record_initial_sync(partition, target);
             }
         }
         if start != saved {
@@ -1107,6 +1169,125 @@ mod tests {
         wanted.mark_fetched(&b2);
         wanted.release(0, &b2);
         wanted.release(1, &b3);
+        assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn wanted_does_not_leak_stale_absent_before_prior_partition_drains() {
+        let wanted = Wanted::new(2, 4, true);
+        let b1 = blob(7);
+
+        // Partition 0 submits round 1 and receives Absent, not yet consumed.
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+        let mut drained = Vec::new();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+        wanted.mark_absent(&b1);
+        assert!(wanted.take_resolved());
+
+        // Partition 1 joins while partition 0 still has an unconsumed Absent:
+        // partition 1 must trigger a fresh submission instead of seeing Absent.
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        assert!(wanted.has_news());
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+
+        // Partition 0 still drains its round-1 Absent; partition 1 stays Pending.
+        assert_eq!(wanted.request(0, b1), WantOutcome::Absent);
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        assert_eq!(wanted.len(), 1);
+
+        // Round 2 finds the body present (uploaded before partition 1 committed).
+        wanted.mark_fetched(&b1);
+        assert!(wanted.take_resolved());
+        wanted.release(1, &b1);
+        assert!(wanted.is_empty());
+
+        // Same scenario when round 2 also concludes Absent: partition 1 sees
+        // Absent only after its own submitted round finishes.
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        wanted.mark_absent(&b1);
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        assert!(wanted.has_news());
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+        assert_eq!(wanted.request(0, b1), WantOutcome::Absent);
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        wanted.mark_absent(&b1);
+        assert_eq!(wanted.request(1, b1), WantOutcome::Absent);
+        assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn wanted_does_not_leak_absent_to_late_joiner_after_drain_unsubmitted() {
+        let wanted = Wanted::new(2, 4, true);
+        let b1 = blob(9);
+
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+        let mut drained = Vec::new();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+
+        // Partition 1 joins while round 1 is already in flight.
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert!(drained.is_empty());
+
+        // Round 1 finishes Absent: only partition 0 may observe Absent;
+        // partition 1 stays Pending and marks dirty for round 2.
+        wanted.mark_absent(&b1);
+        assert!(wanted.take_resolved());
+        assert!(wanted.has_news());
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        assert_eq!(wanted.request(0, b1), WantOutcome::Absent);
+
+        // Round 2 is dispatched for partition 1 and resolves it cleanly.
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+        wanted.mark_absent(&b1);
+        assert_eq!(wanted.request(1, b1), WantOutcome::Absent);
+        assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn wanted_holds_in_flight_slot_across_clear_partition_for_fresh_round() {
+        let wanted = Wanted::new(2, 4, true);
+        let b1 = blob(11);
+
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+        let mut drained = Vec::new();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+
+        // Partition 0 skips via snapshot while round 1 is still in flight.
+        wanted.clear_partition(0);
+        assert!(wanted.is_empty());
+
+        // Partition 1 requests the same blob before round 1 completes: waits
+        // until round 1 ends, ignores round 1's Absent, and launches round 2.
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+        assert_eq!(wanted.len(), 1);
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert!(drained.is_empty());
+
+        wanted.mark_absent(&b1);
+        assert!(!wanted.take_resolved());
+        assert!(wanted.has_news());
+        assert_eq!(wanted.request(1, b1), WantOutcome::Pending);
+
+        drained.clear();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained, vec![b1]);
+        wanted.mark_absent(&b1);
+        assert!(wanted.take_resolved());
+        assert_eq!(wanted.request(1, b1), WantOutcome::Absent);
         assert!(wanted.is_empty());
     }
 }
