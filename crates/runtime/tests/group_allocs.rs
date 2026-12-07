@@ -926,13 +926,18 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     wait_followers_settled(&runtimes, None);
 
     // Short-log steady-state window (~1,001 -> ~3,001 committed commands).
-    let stats_before_short = group_stats_of(&runtimes[primary_idx]);
+    let stats_before_short: Vec<GroupStats> = runtimes.iter().map(group_stats_of).collect();
     let live_before_short = ALLOCATOR.bytes();
     ALLOCATOR.start();
     run_pipelined(&primary_handle, &keys, &mut waiting, RT_WINDOW);
     let short_allocs = ALLOCATOR.stop();
     let live_after_short = ALLOCATOR.bytes();
-    let short_delta = group_stats_of(&runtimes[primary_idx]).since(&stats_before_short);
+    let short_deltas: Vec<GroupStats> = runtimes
+        .iter()
+        .zip(&stats_before_short)
+        .map(|(rt, before)| group_stats_of(rt).since(before))
+        .collect();
+    let short_delta = &short_deltas[primary_idx];
 
     // Advance by 14,000 commands (crossing snapshots and log releases at
     // 4k, 8k, 12k, 16k -> ~17,001 committed commands) and wait for all 3 nodes'
@@ -941,13 +946,18 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     wait_followers_settled(&runtimes, Some(Lsn(16_000)));
 
     // Long-log steady-state window (~17,001 -> ~19,001 committed commands).
-    let stats_before_long = group_stats_of(&runtimes[primary_idx]);
+    let stats_before_long: Vec<GroupStats> = runtimes.iter().map(group_stats_of).collect();
     let live_before_long = ALLOCATOR.bytes();
     ALLOCATOR.start();
     run_pipelined(&primary_handle, &keys, &mut waiting, RT_WINDOW);
     let long_allocs = ALLOCATOR.stop();
     let live_after_long = ALLOCATOR.bytes();
-    let long_delta = group_stats_of(&runtimes[primary_idx]).since(&stats_before_long);
+    let long_deltas: Vec<GroupStats> = runtimes
+        .iter()
+        .zip(&stats_before_long)
+        .map(|(rt, before)| group_stats_of(rt).since(before))
+        .collect();
+    let long_delta = &long_deltas[primary_idx];
 
     let short_per_cmd = short_allocs as f64 / RT_WINDOW as f64;
     let long_per_cmd = long_allocs as f64 / RT_WINDOW as f64;
@@ -957,13 +967,41 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     let long_per_round = long_allocs as f64 / long_rounds as f64;
     let long_heap_growth = live_after_long.saturating_sub(live_before_long);
 
+    let sum_deltas = |deltas: &[GroupStats]| -> GroupStats {
+        let mut total = GroupStats::default();
+        for d in deltas {
+            total.add(d);
+        }
+        total
+    };
+    let short_all = sum_deltas(&short_deltas);
+    let long_all = sum_deltas(&long_deltas);
+
     println!(
         "group_allocs [3-node runtime] short={short_allocs} ({short_per_cmd:.3}/cmd, \
-         {short_rounds} rounds, {short_per_round:.2}/round, live_bytes={live_before_short}->{live_after_short})"
+         {short_rounds} rounds, {short_per_round:.2}/round, live_bytes={live_before_short}->{live_after_short}, \
+         appends={} others={} rlists={} sent={} deliv={} seg_zero={} seg_reuse={} waits={})",
+        short_all.disk.appends,
+        short_all.disk.others,
+        short_all.disk.reader_lists,
+        short_all.hand.sent,
+        short_all.hand.delivered,
+        short_all.disk.segments.segments_zeroed,
+        short_all.disk.segments.segments_reused,
+        short_all.disk.segments.step_waits,
     );
     println!(
         "group_allocs [3-node runtime] long={long_allocs} ({long_per_cmd:.3}/cmd, \
-         {long_rounds} rounds, {long_per_round:.2}/round, live_bytes={live_before_long}->{live_after_long})"
+         {long_rounds} rounds, {long_per_round:.2}/round, live_bytes={live_before_long}->{live_after_long}, \
+         appends={} others={} rlists={} sent={} deliv={} seg_zero={} seg_reuse={} waits={})",
+        long_all.disk.appends,
+        long_all.disk.others,
+        long_all.disk.reader_lists,
+        long_all.hand.sent,
+        long_all.hand.delivered,
+        long_all.disk.segments.segments_zeroed,
+        long_all.disk.segments.segments_reused,
+        long_all.disk.segments.step_waits,
     );
     println!(
         "group_allocs [3-node links] primary_sent={} primary_dropped={}",

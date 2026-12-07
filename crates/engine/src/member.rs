@@ -95,8 +95,9 @@ pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
     /// Answers the member gave itself, and what an engine still had to say
     /// when it was dropped.
     answers: VecDeque<(T, Outcome<A>, u32, Release)>,
-    /// What a request is refused with while there is no engine.
-    refusal: Refusal,
+    /// Cached `(role, leader)` snapshot from the last [`Member::after`] call,
+    /// used to build a [`Refusal`] lazily only when refusing without an engine.
+    refusal_state: Option<(Role, Option<u16>)>,
     /// How many requests the member took itself, and how many the engines
     /// it has dropped took ([`Member::taken`]).
     taken: u64,
@@ -131,7 +132,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             queries: BTreeMap::new(),
             next_read: 1,
             answers: VecDeque::new(),
-            refusal: Refusal::not_leader(None, "the replica has not joined its group yet"),
+            refusal_state: None,
             taken: 0,
             now: Timestamp::default(),
             stats: MemberStats::default(),
@@ -252,7 +253,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         out: &mut Vec<Output>,
         written: &mut dyn FnMut(Lsn, &Records),
     ) {
-        self.refusal = refusal_of(replica);
+        self.refusal_state = Some((replica.role(), replica.leader()));
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         if let Some(lsn) = self.point.take_suspect() {
@@ -465,7 +466,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                         _ => {
                             if let Some(w) = self.queries.remove(&id) {
                                 self.stats.queries_failed += 1;
-                                let refusal = self.refusal.clone();
+                                let refusal = self.refusal();
                                 let inc = self.incarnation();
                                 self.answers.push_back((
                                     w.token,
@@ -525,10 +526,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         *out = kept;
     }
 
+    fn refusal(&self) -> Refusal {
+        match self.refusal_state {
+            None => Refusal::not_leader(None, "the replica has not joined its group yet"),
+            Some((role, leader)) => refusal_of_state(role, leader),
+        }
+    }
+
     fn refuse(&mut self, token: T) {
         self.stats.refused_without_engine += 1;
         self.taken += 1;
-        let refusal = self.refusal.clone();
+        let refusal = self.refusal();
         let inc = self.incarnation();
         self.answers
             .push_back((token, Outcome::Refused(refusal), inc, refusal_release()));
@@ -661,7 +669,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             Some(seat) => seat.engine.system(kind, entries),
             None => {
                 self.stats.refused_without_engine += 1;
-                Err(self.refusal.clone())
+                Err(self.refusal())
             }
         }
     }
@@ -673,7 +681,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             Some(seat) => seat.engine.stamp(),
             None => {
                 self.stats.refused_without_engine += 1;
-                Err(self.refusal.clone())
+                Err(self.refusal())
             }
         }
     }
@@ -917,15 +925,18 @@ fn judge_group(
 }
 
 /// What a request is refused with while a replica has no engine.
-fn refusal_of(replica: &Replica) -> Refusal {
-    match replica.role() {
+fn refusal_of_state(role: Role, leader: Option<u16>) -> Refusal {
+    match role {
         Role::Primary => {
-            let mut r = Refusal::overloaded(TAKING_OVER_MS);
-            r.detail = "the primary is still taking over the partition".into();
+            let mut r = Refusal::new(
+                RefusalCode::Overloaded,
+                "the primary is still taking over the partition",
+            );
+            r.retry_after_ms = TAKING_OVER_MS;
             r
         }
         Role::Stopped => Refusal::new(RefusalCode::Stopped, "the replica has stopped"),
-        Role::Backup => Refusal::not_leader(replica.leader(), "this replica is a backup"),
+        Role::Backup => Refusal::not_leader(leader, "this replica is a backup"),
         Role::ViewChange | Role::Recovering => {
             Refusal::not_leader(None, "the group is choosing a primary")
         }
