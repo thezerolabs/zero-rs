@@ -1409,6 +1409,11 @@ impl UringFile {
     /// completions come, so parking would sleep the whole timeout every
     /// time.
     fn wait_in_ring(&mut self, timeout: Duration) {
+        // Only the thread that made the ring collects from it; on any other
+        // thread `poll_write_sync` fails immediately without waiting.
+        if !self.on_owner() {
+            return;
+        }
         self.collect();
         // The bell rang since the last wait: whoever rang it has something
         // for this thread, which looks at once.
@@ -1537,6 +1542,13 @@ impl UringFile {
     /// Returns whether that was achieved. It hands the kernel nothing: what
     /// the kernel has not taken by now must never run.
     fn drain(&mut self) -> bool {
+        // The kernel finishes completions for the ring's own thread, and only
+        // the owner collects from it. Leaving the write uncollected here keeps
+        // abandoning a file on another thread under the same leak rule as
+        // `poll_write_sync`.
+        if !self.on_owner() {
+            return false;
+        }
         // The completions of a slot held back have come, so the kernel is
         // done with them.
         #[cfg(test)]
@@ -1550,10 +1562,6 @@ impl UringFile {
                 .all(|op| op.write_done && op.sync_done)
             {
                 return true;
-            }
-            // The kernel finishes completions for the ring's own thread.
-            if !self.on_owner() {
-                return false;
             }
             // SAFETY: the kernel is asked to take nothing and to wait for
             // one completion.
@@ -2021,6 +2029,139 @@ mod tests {
         // taken to be registered.
         assert!(f.staging.is_none(), "the copy would be freed with the file");
         assert!(!f.fixed_buf);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_direct_write_made_from_a_copy_and_abandoned_on_another_thread_leaves_the_copy_to_the_kernel()
+     {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "stray-copy-abandon", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        // A plain ring posts its completion without the thread entering the
+        // kernel again, so a ready completion can already sit in the ring when
+        // another thread abandons the file.
+        f.setup = RingSetup::Plain;
+        let mem = f.direct_mem_align();
+        let mut buf: IoBuf = Vec::with_capacity(align + 2 * mem);
+        let from = (mem - buf.as_ptr().addr() % mem) % mem + 1;
+        buf.resize(from, 0);
+        buf.extend(vec![1; align]);
+        f.begin_write_sync_from(0, buf, from, 0).unwrap();
+        assert_eq!(f.got, Some(RingSetup::Plain));
+        assert_eq!(f.counters.snapshot().direct_staged, 1);
+        assert!(f.staging.is_some());
+        let start = Instant::now();
+        while f.ring().completion().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never completed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let f = std::thread::spawn(move || {
+            f.abandon();
+            f
+        })
+        .join()
+        .unwrap();
+        assert_eq!(f.count, 0);
+        assert!(f.spoiled);
+        assert!(
+            f.staging.is_none(),
+            "abandoning on another thread must leave the copy to the kernel without collecting"
+        );
+        assert!(!f.fixed_buf);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_slot_direct_writes_made_from_copies_leave_every_copy_to_the_kernel_on_another_thread()
+    {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = carrying(&base, "stray-copy-slots", true, 2) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let mem = f.direct_mem_align();
+        let misaligned = |fill: u8| {
+            let mut buf: IoBuf = Vec::with_capacity(align + 2 * mem);
+            let from = (mem - buf.as_ptr().addr() % mem) % mem + 1;
+            buf.resize(from, 0);
+            buf.extend(vec![fill; align]);
+            (buf, from)
+        };
+        let (one, from_one) = misaligned(1);
+        let (two, from_two) = misaligned(2);
+        f.begin_write_sync_from(0, one, from_one, 0).unwrap();
+        f.begin_write_sync_from(align as u64, two, from_two, 0)
+            .unwrap();
+        assert_eq!(f.counters.snapshot().direct_staged, 2);
+        assert!(f.staging.is_some() && f.others_staging[0].is_some());
+        let (first, f) = std::thread::spawn(move || {
+            let first = f.poll_write_sync().map(|(_, result)| result);
+            assert!(f.staging.is_none(), "slot 0 copy must be left on poll");
+            assert!(
+                f.others_staging[0].is_some(),
+                "slot 1 is still in flight until polled or abandoned"
+            );
+            assert_eq!(f.count, 1);
+            f.abandon();
+            (first, f)
+        })
+        .join()
+        .unwrap();
+        assert!(first.expect("an answer at once").is_err());
+        assert_eq!(f.count, 0);
+        assert!(f.spoiled);
+        assert!(f.staging.is_none());
+        assert!(
+            f.others_staging[0].is_none(),
+            "slot 1 copy must be left when abandoned on another thread"
+        );
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wait_on_another_thread_does_not_collect_from_the_ring() {
+        let Some((dir, mut f)) = file("stray-wait") else {
+            return;
+        };
+        f.setup = RingSetup::Plain;
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        let start = Instant::now();
+        while f.ring().completion().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never completed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (waited, mut f) = std::thread::spawn(move || {
+            let began = Instant::now();
+            f.wait_write_sync(Duration::from_secs(10));
+            (began.elapsed(), f)
+        })
+        .join()
+        .unwrap();
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert!(
+            !f.ring().completion().is_empty(),
+            "a non-owner wait must not consume completions from the owner's ring"
+        );
+        let op = f.slots[0].as_ref().expect("the write is still in flight");
+        assert!(
+            !op.write_done && !op.sync_done,
+            "a non-owner wait must not route completions"
+        );
+        wait_done(&mut f).unwrap();
         drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
