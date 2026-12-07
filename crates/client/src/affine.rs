@@ -1605,7 +1605,7 @@ impl AffineClient {
                 Ok(res)
             }
             ConnKey::Partition(partition) => {
-                let Some(conn) = self.conn_mut(ConnKey::Partition(partition)) else {
+                let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
                     let res = self.call_on_ordinary(message)?;
                     self.record_sync_sub_lifecycle(kind, unsub_id, ConnKey::Ordinary, &res.reply);
                     return Ok(res);
@@ -1664,7 +1664,7 @@ impl AffineClient {
                         if should_retry_idle && let Some(retry) = retry_msg {
                             let retry_fit_id = unsub_id.unwrap_or(self.next_request);
                             if self.ensure_attached(partition)
-                                && let Some(fresh) = self.conn_mut(ConnKey::Partition(partition))
+                                && let Some(Slot::Attached(fresh)) = self.slots.get_mut(&partition)
                                 && message_fits_frame(
                                     &retry,
                                     &self.settings.credential,
@@ -1788,7 +1788,7 @@ impl AffineClient {
         partition: PartitionId,
         commands: &[BatchCmd<'_>],
     ) -> io::Result<Vec<Reply>> {
-        let Some(conn) = self.conn_mut(ConnKey::Partition(partition)) else {
+        let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
             return self.command_batch_ordinary_all(commands);
         };
         conn.set_next_request(self.next_request);
@@ -1821,7 +1821,7 @@ impl AffineClient {
                 self.cleanup_if_dead(ConnKey::Partition(partition));
                 if should_retry_idle {
                     if self.ensure_attached(partition)
-                        && let Some(fresh) = self.conn_mut(ConnKey::Partition(partition))
+                        && let Some(Slot::Attached(fresh)) = self.slots.get_mut(&partition)
                     {
                         fresh.set_next_request(self.next_request);
                         let fresh_attached = fresh.attached_partition();
@@ -1933,7 +1933,7 @@ impl AffineClient {
                 } else {
                     self.next_request
                 };
-                let Some(conn) = self.conn_mut(ConnKey::Partition(partition)) else {
+                let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
                     return self.send_on(ConnKey::Ordinary, message, kind);
                 };
                 if !message_fits_frame(
