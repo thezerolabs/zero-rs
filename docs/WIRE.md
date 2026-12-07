@@ -414,11 +414,11 @@ Each connection sends code 13 in one of three forms:
 
 | Id | Name | Value | Notes |
 |---|---|---|---|
-| 1 | `address` | UTF-8 bytes | Hinted leader's client address. |
+| 1 | `address` | UTF-8 bytes | Hinted leader's client address (at most 512 bytes). |
 | 2 | `partition` | `u32` | Little-endian partition number (exact length 4). |
 | 3 | `epoch` | `var` | Committed membership epoch. |
 | 4 | `view` | `var` | View in which the leader was heard as primary. |
-| 5 | `member` | `var` node (`0..=65535`) + UTF-8 address bytes (may be empty) | One per member in record order. The only id that may repeat. |
+| 5 | `member` | `var` node (`0..=65535`) + UTF-8 address bytes (may be empty, at most 512 bytes) | One per member in record order. The only id that may repeat (at most 256 entries). |
 | 6 | `own` | empty (length 0) | Present only when answered from a member's own committed record in normal status. |
 | 7 | `count` | `var` | Placement entry correction count; omitted when 0. |
 

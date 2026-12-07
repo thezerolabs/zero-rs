@@ -616,3 +616,114 @@ fn client_interoperates_with_older_server_lacking_cap_moved_and_sending_hint_onl
     assert_eq!(n0.done().len(), 1);
     assert_eq!(n1.done().len(), 1);
 }
+
+#[test]
+fn unroutable_not_leader_field_1_addresses_are_ignored_and_fall_back_to_leader() {
+    let bad_addrs = [
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 7070)),
+        SocketAddr::from((Ipv4Addr::new(224, 0, 0, 1), 7070)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    ];
+    for bad in bad_addrs {
+        // Without a replica hint, unroutable field 1 causes zero hops.
+        let solo = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+            Reply::Refused(
+                Refusal::not_leader(None, "bad hint").with_leader_address(bad.to_string()),
+            )
+        });
+        let mut client = GroupClient::new(vec![solo.addr]);
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let Reply::Refused(r) = client.query("get", "k", "").unwrap() else {
+            panic!("expected NotLeader");
+        };
+        assert_eq!(r.code, RefusalCode::NotLeader);
+        assert_eq!(client.hops(), 0);
+        drop(client);
+        assert_eq!(solo.done().len(), 1);
+
+        // With a replica hint, unroutable field 1 falls back to the leader index.
+        let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(2, 1, m));
+        let n0 = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+            Reply::Refused(
+                Refusal::not_leader(Some(1), "bad addr good leader")
+                    .with_leader_address(bad.to_string()),
+            )
+        });
+        let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        assert!(matches!(
+            client.query("get", "k", "").unwrap(),
+            Reply::Answer { .. }
+        ));
+        assert_eq!(client.hops(), 1);
+        assert_eq!(client.node(), 1);
+        drop(client);
+        assert_eq!(n0.done().len(), 1);
+        assert_eq!(n1.done().len(), 1);
+    }
+}
+
+#[test]
+fn failed_target_prunes_stale_partition_hint_for_future_moved_redirects() {
+    // Dedicated one-shot listener for n2 that serves one Answer(partition=7)
+    // and then immediately drops its connection and stops listening.
+    let n2_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let n2_addr = n2_listener.local_addr().unwrap();
+    let n2_thread = thread::spawn(move || {
+        let (stream, _) = n2_listener.accept().unwrap();
+        let mut conn = Conn::open(stream);
+        if let Some(ClientFrame::Message(msg)) = conn.next() {
+            let mut out = Vec::new();
+            let reply = answer_at(7, 1, &msg);
+            frame::put_outbound(
+                &mut out,
+                &Outbound::new(msg.request, reply),
+                FrameLimits::default().max_outbound(),
+            )
+            .unwrap();
+            conn.write(&out);
+        }
+        drop(conn);
+        drop(n2_listener);
+    });
+
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(7, 2, m));
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(7), "moved"))
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr, n2_addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_node(2);
+    // Learn partition 7 -> node 2.
+    assert!(matches!(
+        client.query("get", "k", "").unwrap(),
+        Reply::Answer {
+            position: Position { partition: 7, .. },
+            ..
+        }
+    ));
+    n2_thread.join().unwrap();
+
+    // Next call directly to node 2 fails and must prune partition 7 -> node 2.
+    assert!(client.query("get", "k", "").is_err());
+
+    // Now sending to node 0 receives Moved(7) and rotates to live node 1
+    // rather than re-dialing dead node 2.
+    client.set_node(0);
+    let reply = client.query("get", "k", "").unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Answer {
+            position: Position {
+                partition: 7,
+                lsn: Lsn(2),
+            },
+            ..
+        }
+    ));
+    assert_eq!(client.node(), 1);
+    drop(client);
+    assert_eq!(n0.done().len(), 1);
+    assert_eq!(n1.done().len(), 1);
+}

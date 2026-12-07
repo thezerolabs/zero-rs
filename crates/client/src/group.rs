@@ -37,6 +37,10 @@ enum HopTarget {
     Addr(SocketAddr),
 }
 
+fn is_routable_redirect(addr: SocketAddr) -> bool {
+    !addr.ip().is_unspecified() && !addr.ip().is_multicast() && addr.port() != 0
+}
+
 /// What a group's connections are made with when they go over TLS.
 #[cfg(feature = "tls")]
 struct Tls {
@@ -359,6 +363,7 @@ impl GroupClient {
                     .as_deref()
                     .and_then(|rt| rt.address.as_deref())
                     .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .filter(|&addr| is_routable_redirect(addr))
                     .and_then(|addr| {
                         if let Some(i) = self.nodes.iter().position(|&a| a == addr) {
                             Some(HopTarget::Node(i))
@@ -410,14 +415,14 @@ impl GroupClient {
 
     fn client_at_addr(&mut self, addr: SocketAddr) -> io::Result<&mut Client> {
         if !self.learned.contains_key(&addr) {
+            let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+            let mut client = Client::plain(stream, self.config.clone(), self.connect_timeout)?;
+            client.set_read_timeout(self.read_timeout)?;
             if self.learned.len() >= MAX_LEARNED
                 && let Some(&evict) = self.learned.keys().next()
             {
                 self.learned.remove(&evict);
             }
-            let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
-            let mut client = Client::plain(stream, self.config.clone(), self.connect_timeout)?;
-            client.set_read_timeout(self.read_timeout)?;
             self.learned.insert(addr, client);
         }
         self.learned
@@ -431,8 +436,10 @@ impl GroupClient {
                 let result = self.client(node).and_then(|client| client.call(message));
                 if result.is_err() {
                     // Whatever went wrong, the connection is not used again,
+                    // any learned partition hints pointing here are pruned,
                     // and the next request tries the next node first.
                     self.clients[node] = None;
+                    self.partition_targets.retain(|_, v| *v != target);
                     if self.at == node {
                         self.at = (node + 1) % self.nodes.len().max(1);
                     }
@@ -445,6 +452,7 @@ impl GroupClient {
                     .and_then(|client| client.call(message));
                 if result.is_err() {
                     self.learned.remove(&addr);
+                    self.partition_targets.retain(|_, v| *v != target);
                     if self.learned_at == Some(addr) {
                         self.learned_at = None;
                     }

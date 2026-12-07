@@ -186,6 +186,16 @@ pub const NOT_LEADER_FIELD_OWN: u64 = 6;
 /// encode when `0`).
 pub const NOT_LEADER_FIELD_COUNT: u64 = 7;
 
+/// Maximum number of repeated field-5 (`member`) entries accepted in one code
+/// 13 (`NotLeader`) TLV field block (generous wire ceiling above placement's
+/// `MAX_MEMBERS = 15`).
+pub const MAX_NOT_LEADER_MEMBERS: usize = 256;
+
+/// Maximum byte length of a UTF-8 client address accepted in code 13 TLV
+/// field 1 (`address`) or field 5 (`member`) (generous wire ceiling above
+/// placement's `MAX_ADDRESS = 128`).
+pub const MAX_NOT_LEADER_ADDRESS: usize = 512;
+
 /// How many bytes `n` takes as an unsigned LEB128 integer.
 fn var_len(n: usize) -> usize {
     let bits = usize::BITS - n.leading_zeros();
@@ -995,6 +1005,9 @@ fn read_not_leader_fields(
         at = end;
         match id {
             NOT_LEADER_FIELD_ADDRESS => {
+                if val.len() > MAX_NOT_LEADER_ADDRESS {
+                    return Err(CodecError::new("not-leader address exceeds limit"));
+                }
                 let text = std::str::from_utf8(val)
                     .map_err(|_| CodecError::new("not-leader address is not UTF-8"))?;
                 route.address = Some(text.to_owned());
@@ -1012,11 +1025,18 @@ fn read_not_leader_fields(
                 route.view = Some(read_exact_var(val, "not-leader view")?);
             }
             NOT_LEADER_FIELD_MEMBER => {
+                if route.members.len() >= MAX_NOT_LEADER_MEMBERS {
+                    return Err(CodecError::new("too many not-leader members"));
+                }
                 let mut m_at = 0usize;
                 let raw_node = read_slice_var(val, &mut m_at)?;
                 let node = u16::try_from(raw_node)
                     .map_err(|_| CodecError::new("not-leader member node out of range"))?;
-                let text = std::str::from_utf8(&val[m_at..])
+                let addr = &val[m_at..];
+                if addr.len() > MAX_NOT_LEADER_ADDRESS {
+                    return Err(CodecError::new("not-leader member address exceeds limit"));
+                }
+                let text = std::str::from_utf8(addr)
                     .map_err(|_| CodecError::new("not-leader member address is not UTF-8"))?;
                 route.members.push((node, text.to_owned()));
             }
@@ -1687,6 +1707,54 @@ mod tests {
             &[0x81, 0x00, 0][..],          // non-canonical field id
         ] {
             assert!(decode_outbound_fields(&wrap_block(bad)).is_err(), "{bad:?}");
+        }
+
+        // Member count cap (MAX_NOT_LEADER_MEMBERS) and address byte cap (MAX_NOT_LEADER_ADDRESS).
+        let at_cap_members: Vec<(u16, String)> = (0..MAX_NOT_LEADER_MEMBERS as u16)
+            .map(|n| (n, String::new()))
+            .collect();
+        let ok_members = refused(
+            Refusal::not_leader(Some(0), "")
+                .with_route(RefusalRoute::default().with_members(at_cap_members.clone())),
+        );
+        let mut buf = Vec::new();
+        encode_outbound(&ok_members, &mut buf);
+        assert_eq!(
+            decode_outbound_fields(&Bytes::from(buf)).unwrap(),
+            ok_members
+        );
+
+        let mut over_members = at_cap_members;
+        over_members.push((MAX_NOT_LEADER_MEMBERS as u16, String::new()));
+        let bad_members = refused(
+            Refusal::not_leader(Some(0), "")
+                .with_route(RefusalRoute::default().with_members(over_members)),
+        );
+        let mut buf = Vec::new();
+        encode_outbound(&bad_members, &mut buf);
+        assert!(decode_outbound_fields(&Bytes::from(buf)).is_err());
+
+        let ok_addr = "a".repeat(MAX_NOT_LEADER_ADDRESS);
+        let bad_addr = "a".repeat(MAX_NOT_LEADER_ADDRESS + 1);
+        for (route, valid) in [
+            (RefusalRoute::default().with_address(ok_addr.clone()), true),
+            (
+                RefusalRoute::default().with_address(bad_addr.clone()),
+                false,
+            ),
+            (
+                RefusalRoute::default().with_members(vec![(0, ok_addr)]),
+                true,
+            ),
+            (
+                RefusalRoute::default().with_members(vec![(0, bad_addr)]),
+                false,
+            ),
+        ] {
+            let msg = refused(Refusal::not_leader(Some(0), "").with_route(route));
+            let mut enc = Vec::new();
+            encode_outbound(&msg, &mut enc);
+            assert_eq!(decode_outbound_fields(&Bytes::from(enc)).is_ok(), valid);
         }
     }
 
