@@ -30,11 +30,15 @@
 //!   A damaged or cut-off file produces an error, never a panic and never
 //!   wrong bytes.
 //! * The SHA-256 is not worked out again when a blob is read, unless
-//!   [`BlobConfig::verify_on_read`] is set. Without it, a file that someone
-//!   wrote on purpose, with other content under the blob's name and
-//!   checksums to match, is read as the blob. With it, a handle works the
-//!   SHA-256 out again when it first reads from a file it has opened,
-//!   before it returns any byte, and such a file produces an error.
+//!   [`BlobConfig::verify_on_read`] is set (default `false`). Without it, a
+//!   file that someone wrote on purpose, with other content under the blob's
+//!   name and checksums to match, is read as the blob. With it, a handle
+//!   works the SHA-256 out again when it first reads from a file it has
+//!   opened, before it returns any byte, and such a file produces an error.
+//! * The background scrub ([`zr_core::BlobStore::scrubber`]) and
+//!   [`verify_blobs`] always verify the SHA-256 of every committed blob
+//!   against its header hash, whether [`BlobConfig::verify_on_read`] is set
+//!   or not.
 //!
 //! When a write or a sync fails, the store stops and refuses every later
 //! change with an error. It never syncs again in the hope of a better

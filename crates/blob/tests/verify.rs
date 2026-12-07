@@ -113,3 +113,48 @@ fn supports_keyed_blob_store_verification() {
     assert!(keyed.is_clean(), "{:?}", keyed.findings);
     assert_eq!(keyed.blobs_checked, 1);
 }
+
+#[test]
+fn verify_blobs_reports_a_chunk_altered_with_its_checksum_recomputed() {
+    const HEADER: u64 = 52;
+    const CHUNK: usize = 65_536;
+    let disk = sim(3);
+    let mut store = FileBlobStore::open(disk.dir("blobs"), BlobConfig::default()).unwrap();
+    let content: Vec<u8> = (0..100_000usize).map(|i| (i * 17) as u8).collect();
+    let id = store.begin().unwrap();
+    store.write(id, &content).unwrap();
+    let blob = store.finish(id).unwrap();
+    drop(store);
+
+    let shard = format!("blobs/{}", &blob.hex()[..2]);
+    let name = format!("{}-{}.blob", blob.hex(), blob.len);
+    let mut file = disk.dir(&shard).open(&name).unwrap();
+    let mut header = [0u8; HEADER as usize];
+    assert_eq!(file.read_at(0, &mut header).unwrap(), header.len());
+    let header_crc = u32::from_le_bytes(header[48..52].try_into().unwrap());
+    let chunk1_at = HEADER + CHUNK as u64 + 4;
+    let tail_len = content.len() - CHUNK;
+    let mut frame = vec![0u8; tail_len + 4];
+    assert_eq!(file.read_at(chunk1_at, &mut frame).unwrap(), frame.len());
+    frame[7] ^= 0x01;
+    let mut crc_input = Vec::with_capacity(12 + tail_len);
+    crc_input.extend_from_slice(&header_crc.to_le_bytes());
+    crc_input.extend_from_slice(&1u64.to_le_bytes());
+    crc_input.extend_from_slice(&frame[..tail_len]);
+    let crc = zr_base::crc32c(&crc_input);
+    frame[tail_len..].copy_from_slice(&crc.to_le_bytes());
+    file.write_at(chunk1_at, &frame).unwrap();
+    file.sync().unwrap();
+    drop(file);
+
+    let report = verify_blobs(&*ReadOnlyDir::wrap(disk.dir("blobs")), false).unwrap();
+    assert!(!report.is_clean());
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    assert!(report.findings[0].file.ends_with(&name));
+    assert_eq!(report.findings[0].offset, HEADER);
+    assert!(
+        report.findings[0].detail.contains("SHA-256 mismatch"),
+        "{:?}",
+        report.findings
+    );
+}

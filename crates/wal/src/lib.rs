@@ -195,8 +195,11 @@
 //!
 //! An open that finds the log ending exactly there takes the end of the last
 //! segment, and the segment prepared after it, as they are, instead of
-//! wiping the tail and preparing again. The file is removed, and the removal
-//! synced, before anything is written to the log, so that it can describe
+//! wiping the tail and preparing again. An open that finds the log ending
+//! short of the position the file names fails, naming both positions. The
+//! file is emptied and synced, then removed and the removal synced, before
+//! anything is written to the log, so that a removal lost by a failed
+//! directory sync brings back an empty file (no record) and it can describe
 //! only a log that nothing was appended to since: by the open, if the open
 //! writes, and otherwise by the first append, before its batch. An open that
 //! writes nothing leaves the file, so an open that is followed by no append,

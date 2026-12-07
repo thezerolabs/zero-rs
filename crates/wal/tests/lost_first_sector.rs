@@ -9,12 +9,17 @@
 //! segment).
 //!
 //! Only a close in order leaves a durable mark of how far the log reached,
-//! and the next open removes it. So the case is reported when the open
+//! and the next write removes it. So the case is reported when the open
 //! follows a close in order, and the bytes are left as they are. After a
 //! crash, or any other stop without a close, nothing tells the segment from
 //! one a crash left unwritten: it is taken for that, and its records are
 //! gone. That is what these tests pin, the log's first segment included,
 //! where the log then starts again with nothing in it.
+//!
+//! The same mark governs a last written segment whose file is lost with no
+//! prepared segment left above it: reported after a close in order, and
+//! unseen without one (ending the log at the segment before it, or starting
+//! empty when the first segment is lost).
 
 use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{SimClock, SimDisk};
@@ -205,6 +210,74 @@ fn the_first_segment_of_one_batch_that_lost_its_first_sector_without_a_close_sta
     lose_first_sector(&disk, 1);
     // No segment has a header: the log is taken for one that was made and
     // never written, and starts again with nothing in it.
+    let mut wal = open(&disk).unwrap();
+    assert_eq!((wal.first(), wal.last()), (Lsn(1), Lsn::ZERO));
+    assert_eq!(append(&mut wal, &clock, b"again"), Lsn(1));
+    assert_eq!(read_all(&wal), vec![b"again".to_vec()]);
+}
+
+/// Removes the last written segment `seq` and the prepared spare above it,
+/// durably, leaving no prepared segment above the gap.
+fn lose_last_and_spare(disk: &SimDisk, seq: u64) {
+    let dir = disk.dir("wal");
+    dir.remove(&name(seq + 1)).unwrap();
+    dir.remove(&name(seq)).unwrap();
+    dir.sync().unwrap();
+    assert!(!dir.exists(&name(seq)).unwrap());
+    assert!(!dir.exists(&name(seq + 1)).unwrap());
+}
+
+#[test]
+fn a_later_last_segment_whose_file_is_lost_after_a_close_in_order_is_reported() {
+    let (disk, clock) = sim(5);
+    let (mut wal, model) = one_batch_in_the_last_segment(&disk, &clock, 2);
+    wal.close().unwrap();
+    drop(wal);
+    lose_last_and_spare(&disk, 2);
+    let n = model.len() as u64;
+    reported_after_a_close(&disk, 2, n - 1, n);
+}
+
+#[test]
+fn the_first_segment_whose_file_is_lost_after_a_close_in_order_is_reported() {
+    let (disk, clock) = sim(6);
+    let (mut wal, model) = one_batch_in_the_last_segment(&disk, &clock, 1);
+    assert_eq!(model.len(), 1);
+    wal.close().unwrap();
+    drop(wal);
+    lose_last_and_spare(&disk, 1);
+    reported_after_a_close(&disk, 1, 0, 1);
+}
+
+#[test]
+fn a_later_last_segment_whose_file_is_lost_without_a_close_ends_the_log_early() {
+    let (disk, clock) = sim(7);
+    let (wal, mut model) = one_batch_in_the_last_segment(&disk, &clock, 2);
+    drop(wal);
+    disk.crash();
+    lose_last_and_spare(&disk, 2);
+    // With neither a close record nor a prepared segment above the gap, the
+    // log opens ending at the segment before the missing one with no report.
+    let mut wal = open(&disk).unwrap();
+    model.pop();
+    let kept = model.len() as u64;
+    assert_eq!(wal.last(), Lsn(kept));
+    assert_eq!(read_all(&wal), model);
+    assert_eq!(append(&mut wal, &clock, b"after"), Lsn(kept + 1));
+    model.push(b"after".to_vec());
+    assert_eq!(read_all(&wal), model);
+}
+
+#[test]
+fn the_first_segment_whose_file_is_lost_without_a_close_starts_the_log_again() {
+    let (disk, clock) = sim(8);
+    let (wal, model) = one_batch_in_the_last_segment(&disk, &clock, 1);
+    assert_eq!(model.len(), 1);
+    drop(wal);
+    disk.crash();
+    lose_last_and_spare(&disk, 1);
+    // With no segment files and no close record, the directory reads as a new
+    // log and starts empty.
     let mut wal = open(&disk).unwrap();
     assert_eq!((wal.first(), wal.last()), (Lsn(1), Lsn::ZERO));
     assert_eq!(append(&mut wal, &clock, b"again"), Lsn(1));

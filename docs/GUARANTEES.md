@@ -345,6 +345,19 @@ Four cases cannot be told apart from a torn write:
    reported too (D510). Damage to the padding of any batch but the last is
    reported as well (D401, D512).
 
+After a close in order, none of these cases is cut off. The close records
+how far the log reached, and an open that finds the log ending short of
+that fails and names both positions. That close record is emptied and
+synced, then removed and the removal synced, before anything is next
+written to the log (at the open when the open writes, and otherwise before
+the first append), so after a crash, or any stop without a close, the cases
+above stand.
+
+A last segment whose file is lost, with no prepared segment above it, is
+not seen either: without a close in order the log opens ending at the
+segment before it (or starts again empty if it was the log's first segment)
+and says nothing. When a prepared segment holding bytes remains above the
+missing one, or after a close in order, the open refuses and says so.
 
 Snapshots and view stores carry checksums of their own. A view store's
 journal starts each record on the write unit of its directory, so a commit
@@ -603,6 +616,30 @@ it runs one node, as before, and nothing in this section applies to it.
   is a broken protocol (D302).
 
 ## Blobs
+
+### What a blob read checks
+
+- **A blob is named by the SHA-256 of the bytes the store was given.** Before
+  the name is given, the bytes written are read back and compared with them
+  by a CRC-32C, unless `BlobConfig::read_back` (default `true`) is turned
+  off; bytes that reached the file changed are then found by the chunk
+  checksum when read.
+- **Every read checks the file's length and header against the name asked
+  for, and the CRC-32C of each chunk it returns bytes from.** A damaged or
+  cut-off file produces an error, never wrong bytes and never a panic.
+- **The SHA-256 is not worked out again when a blob is read, unless the
+  store is opened with `BlobConfig::verify_on_read`,** which defaults to
+  `false`. Without it, someone who can write files in the store's directory
+  can replace a chunk with other content and a recomputed CRC-32C, and a
+  read returns those bytes. With it, the first read through each file a
+  handle opens hashes the whole content before returning any byte, such a
+  file fails with `Corrupt`, and storing the content again replaces it. The
+  check covers the file as opened; changes made while the handle keeps the
+  file open are checked by CRC-32C alone.
+- **The background scrub and `verify_blobs` always check SHA-256,** whether
+  `BlobConfig::verify_on_read` is on or off. A committed blob whose chunk
+  was altered with its CRC-32C recomputed is reported as damage by the
+  scrub (and by `verify_blobs`) even under the default read setting.
 
 ### Blobs kept apart by tenant
 

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use zero_rs_blob::{BlobConfig, BlobScope, BlobSecret, FileBlobStore};
 use zr_base::{Rng, crc32c};
-use zr_core::{BlobRef, BlobStore, Scrub, ScrubDamage, ScrubStep, Timestamp};
+use zr_core::{BlobRef, BlobStore, Scrub, ScrubDamage, ScrubStep, StoreError, Timestamp};
 use zr_io::{Dir, File, IoBuf, Pending, SimClock, SimDisk};
 
 const DIR: &str = "blobs";
@@ -173,6 +173,143 @@ fn a_blob_whose_chunks_are_whole_but_whose_content_hashes_to_another_name_is_fou
             offset: HEADER,
             why: "the content does not hash to its name".to_string(),
             expected: hex(&blob.hash),
+            found: hex(&Sha256::digest(&changed)),
+        }]
+    );
+}
+
+#[test]
+fn a_chunk_altered_with_its_checksum_fails_load_with_verify_on_read_and_is_found_by_scrub_without_it()
+ {
+    assert!(!BlobConfig::default().verify_on_read);
+    let disk = disk(10);
+    let mut store = FileBlobStore::new(disk.dir(DIR)).unwrap();
+    let content = pattern(100_000, 31);
+    let blob = put(&mut store, &content);
+    drop(store);
+
+    let header_crc = u32_at(&read_file(&disk, &blob, 0, HEADER as usize), 48);
+    let size = (content.len() as u64 - CHUNK) as usize;
+    let mut frame = read_file(&disk, &blob, chunk_at(1), size + 4);
+    frame[7] ^= 0x01;
+    let crc = chunk_crc(header_crc, 1, &frame[..size]);
+    frame[size..].copy_from_slice(&crc.to_le_bytes());
+    write_file(&disk, &blob, chunk_at(1), &frame);
+    let mut changed = content;
+    changed[CHUNK as usize + 7] ^= 0x01;
+
+    // With `verify_on_read` on, loading fails before returning even a byte of
+    // the untouched first chunk.
+    let verifying = FileBlobStore::open(
+        disk.dir(DIR),
+        BlobConfig {
+            verify_on_read: true,
+            ..BlobConfig::default()
+        },
+    )
+    .unwrap();
+    let mut byte = [0u8; 1];
+    assert!(matches!(
+        verifying.read(&blob, 0, &mut byte),
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(verifying);
+
+    // With `verify_on_read` off (the default), reading serves the altered
+    // chunk whose CRC-32C matches, while the scrub still reports the hash
+    // mismatch.
+    let unchecked = FileBlobStore::open(
+        disk.dir(DIR),
+        BlobConfig {
+            verify_on_read: false,
+            ..BlobConfig::default()
+        },
+    )
+    .unwrap();
+    let mut got = vec![0u8; size];
+    assert_eq!(unchecked.read(&blob, CHUNK, &mut got).unwrap(), size);
+    assert_eq!(got, changed[CHUNK as usize..]);
+
+    let mut scrub = unchecked
+        .scrubber()
+        .expect("a store of files has a scrubber");
+    let (_, damage) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(
+        damage,
+        [ScrubDamage {
+            unit: unit_of(&blob),
+            offset: HEADER,
+            why: "the content does not hash to its name".to_string(),
+            expected: hex(&blob.hash),
+            found: hex(&Sha256::digest(&changed)),
+        }]
+    );
+}
+
+#[test]
+fn a_tenant_keyed_blob_altered_with_its_checksum_fails_load_with_verify_on_read_and_is_found_by_scrub()
+ {
+    let disk = disk(11);
+    let base_config = BlobConfig {
+        scope: BlobScope::TenantKeyed {
+            secret: BlobSecret::new([11u8; 32]),
+        },
+        verify_on_read: false,
+        ..BlobConfig::default()
+    };
+    let mut store = FileBlobStore::open(disk.dir(DIR), base_config.clone()).unwrap();
+    let content = pattern(100_000, 32);
+    let id = store.begin_for(b"tenant-a").unwrap();
+    store.write(id, &content).unwrap();
+    let blob = store.finish(id).unwrap();
+    drop(store);
+
+    let header_crc = u32_at(&read_file(&disk, &blob, 0, HEADER as usize), 48);
+    let size = (content.len() as u64 - CHUNK) as usize;
+    let mut frame = read_file(&disk, &blob, chunk_at(1), size + 4);
+    frame[7] ^= 0x01;
+    let crc = chunk_crc(header_crc, 1, &frame[..size]);
+    frame[size..].copy_from_slice(&crc.to_le_bytes());
+    write_file(&disk, &blob, chunk_at(1), &frame);
+    let mut changed = content.clone();
+    changed[CHUNK as usize + 7] ^= 0x01;
+
+    let verifying = FileBlobStore::open(
+        disk.dir(DIR),
+        BlobConfig {
+            verify_on_read: true,
+            ..base_config.clone()
+        },
+    )
+    .unwrap();
+    let mut byte = [0u8; 1];
+    assert!(matches!(
+        verifying.read_for(b"tenant-a", &blob, 0, &mut byte),
+        Err(StoreError::Corrupt(_))
+    ));
+    drop(verifying);
+
+    let unchecked = FileBlobStore::open(disk.dir(DIR), base_config).unwrap();
+    let mut got = vec![0u8; size];
+    assert_eq!(
+        unchecked
+            .read_for(b"tenant-a", &blob, CHUNK, &mut got)
+            .unwrap(),
+        size
+    );
+    assert_eq!(got, changed[CHUNK as usize..]);
+
+    let mut scrub = unchecked
+        .scrubber()
+        .expect("a store of files has a scrubber");
+    let (_, damage) = pass(&mut *scrub, 1 << 20, 1_000);
+    assert_eq!(
+        damage,
+        [ScrubDamage {
+            unit: unit_of(&blob),
+            offset: HEADER,
+            why: "the content does not hash to its name".to_string(),
+            expected: hex(&Sha256::digest(&content)),
             found: hex(&Sha256::digest(&changed)),
         }]
     );
