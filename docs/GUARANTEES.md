@@ -9,7 +9,10 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   `Accepted` only after the record that holds its facts has been written and
   the sync has returned (fixed rule 1). This holds for every answer that
   could reveal a fact: a rejection, a query answer, the stored reply to a
-  repeated command, an item pushed to a subscriber.
+  repeated command, an item pushed to a subscriber. A command that asked for
+  the weaker promise of "Answers from replicated memory (opt-in)", and a
+  subscriber or query that asked for the memory point, are answered before
+  the disk holds the facts; see that section.
 - **Only `SyncMode::Full` survives power loss.** It is the default. It uses
   `fdatasync` on Linux and `F_FULLFSYNC` on macOS. `SyncMode::Os` on macOS
   hands the data to the drive without asking it to flush its cache.
@@ -451,7 +454,9 @@ it runs one node, as before, and nothing in this section applies to it.
 - **An acknowledged command survives while at most f replicas are lost.**
   Any number of replicas may crash, restart, be cut off or stall at once:
   they lose only what was not synced, and nothing acknowledged depends on
-  that (D321).
+  that (D321). This is for a `Durable` answer, and nothing acknowledged
+  durably depends on what was not synced. A `Replicated` answer does depend
+  on it, and survives as "Answers from replicated memory (opt-in)" states.
 - **No replica votes twice in a view.** A replica writes each view it takes
   part in to its superblock, and syncs it, before it says anything in that
   view (D309). A view has at most one primary.
@@ -569,6 +574,100 @@ it runs one node, as before, and nothing in this section applies to it.
 - **A replica that cannot trust its superblock keeps every batch it
   acknowledged after where its log starts,** including a first batch that
   lost its header (D369).
+
+## Answers from replicated memory (opt-in)
+
+By default an answer means the command's batch is on the disks of a majority
+of the replicas. A partition may allow a weaker promise, which a command
+asks for. Its answer then comes once the batch is in the memory of the
+replicas: every replica (`All`, the default) or a majority (`Majority`). The
+disk writes are queued at that moment and follow in the background. Every
+answer says which promise it got: `Replicated` or `Durable`. A command that
+asked for `Replicated` may get `Durable` when that came first. A command
+never gets less than it asked.
+
+A request that cannot read which promise it got is answered `Durable`,
+whatever the partition's default: a native client that did not name the
+promise capability, an HTTP request without the `zr-promise` header, and
+every protocol whose requests have no promise field. While any replica of
+the group speaks only the older peer protocol, every answer is `Durable` and
+says so.
+
+- **What a `Replicated` answer survives, with `All`.** The stop of any
+  replicas, a power cut included, as long as one replica that acknowledged
+  the batch did not stop before its own disk held it. Any network partition.
+  A crash of a majority that leaves one replica running.
+- **When it is lost, with `All`.** Only if every replica stops uncleanly
+  before its own disk holds the batch: a power cut of the whole group, a bug
+  that stops them all, or stops one after another with none written in
+  between.
+- **With `Majority`.** It is lost if every replica that acknowledged it
+  stops before its disk holds it. A crash of a majority at one moment can do
+  that: a shared power supply, a rack, one bug.
+- **What is not narrowed.** A `Durable` answer, a default read, an
+  `after_commit` hook, a rejection, and what the standby, snapshots,
+  checkpoints, views, sinks, default subscribers, backups and blob release
+  see are exactly as without this mode. They follow the point where a
+  majority holds the batch on disk. A change of primary, a halt or a
+  shutdown never releases a `Durable` answer that only memory holds: it
+  refuses it. Within one incarnation, a `Durable` answer at position `p`
+  also means every command before `p` is durable, including `Replicated`
+  ones.
+
+### The narrowings, named
+
+1. **What may be lost.** A `Replicated` answer, a delivery to a subscriber
+   or a query that asked for the memory point, and a reference to a blob in
+   such a command may be of a write that is then lost: with `All` only if
+   every replica stops before its own disk holds it, with `Majority` if
+   every replica that acknowledged it does, and with either if the operator
+   restarts the partition while a replica that holds it is away.
+2. **A lost command is not applied.** A retry of it runs again, as a new
+   command. A timer set in a lost record fires again. No `after_commit` hook
+   ran for it.
+3. **A loss is never silent to a client that looks.** The group starts a new
+   incarnation, whose log ends at a boundary at or above every point a
+   majority held on disk. The client library reports each `Replicated`
+   answer above the boundary as lost. At most `max_unsynced_bytes` of
+   commands, acknowledged within `max_unsynced_age`, can be lost this way. A
+   client of the HTTP gateway, and a client that restarts and so forgets its
+   answers, learn of a loss only by asking (`wait_durable` or `boundaries`).
+4. **Availability after a stop of every replica.** While a partition has
+   given a memory acknowledgement in the last `clean_after`, a stop of every
+   replica needs every replica back, each allowing it, before the partition
+   serves again by itself, and it does so at most once in `auto_window` (an
+   hour by default); otherwise the operator's command with `restart_quorum`
+   replicas (a majority by default). Without the mode a majority would do. A
+   replica whose superblock is damaged leaves only the operator's command.
+   This holds for every client of the partition. A partition where no
+   command asks for `Replicated` is never in this state.
+5. **With `Majority`**, a change of primary needs a majority of replicas
+   that kept their memory. One restarted replica plus one unreachable
+   replica stops the partition for every client until one of them returns.
+6. **With `All`**, a `Replicated` answer waits for the slowest replica.
+   While a replica is down, behind or slow, answers fall back to `Durable`
+   and say so.
+7. **Positions carry the incarnation, for a client that asked.** A client
+   that asked for the promise is given each position with its incarnation. A
+   position of an earlier incarnation above its boundary is refused, naming
+   that incarnation and its boundary, wherever it is sent: a query's start,
+   a subscription's resume, an event id, `wait_durable`. A position of an
+   incarnation the server has not yet reached is refused as not caught up,
+   to be retried. A client that did not ask is given only durable positions,
+   which name the same record in every incarnation. A `Durable` answer is a
+   barrier only within its incarnation.
+8. **The first memory acknowledgement after a quiet spell** costs one more
+   durable superblock write on each replica.
+9. **A group of one replica, and relaxed durability,** refuse the mode.
+10. **A command queued behind the superblock write** that starts or ends a
+    spell of memory acknowledgements waits one disk sync more.
+11. **On a partition where some commands ask for `Replicated`**, a `Durable`
+    answer, a default query and a push to a default subscriber may wait
+    behind the disk writes of earlier commands that were answered from
+    memory. That is at most `max_unsynced_bytes`.
+12. **A change of primary** waits for each replica's backlog of such writes
+    to reach its disk, since a replica offers its log only when no write is
+    in flight.
 
 ## The gateway
 
@@ -859,6 +958,11 @@ directions over loopback.
 
 - **A runtime built without `Builder::group` is one node:** a disk that is
   lost takes its partitions' history with it.
+- **An answer from replicated memory across a stop of every holder.** An
+  answer from replicated memory survives every failure except the stop of
+  every replica that holds it before its disk does, and the operator's
+  restart of the partition while a replica that holds it is away; see
+  "Answers from replicated memory (opt-in)".
 - **Queries under `QueryMode::Lease` once the clocks drift beyond its bound,
   or a process pauses longer than its margin.** A primary whose clock runs
   slow enough may answer from a state the group has moved past; the
