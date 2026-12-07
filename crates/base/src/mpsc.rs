@@ -181,16 +181,19 @@ impl<T> Sender<T> {
         self.queue.mask + 1
     }
 
-    /// How many values are waiting, for statistics only.
+    /// An approximate count of values waiting, suitable for statistics and
+    /// conservative upper-bound thresholds.
     ///
     /// It is exact when the calling thread has seen every push and pop made
     /// so far: it made them, or it joined the threads that did. Otherwise it
-    /// reads the receiver's position and then the producers', which is never
-    /// below the first, and counts the positions between them; values among
-    /// those may be taken between the two reads, so it may be more than wait
-    /// at any one moment. It is never more than the capacity. Do not use it
-    /// to decide whether a push will succeed or a pop will find a value:
-    /// `push` and `pop` say that themselves.
+    /// reads the receiver's position first (`Acquire`) and then the producers'
+    /// (`Relaxed`), which is never below the first, and counts the positions
+    /// between them. Because the receiver's position can advance between the
+    /// two loads, the result is never below what waited when the producers'
+    /// position was read, and may exceed what waited at any single instant by
+    /// the number of pops completed between those two loads, clamped to the
+    /// capacity. Do not use it to decide whether a push will succeed or a pop
+    /// will find a value: `push` and `pop` say that themselves.
     pub fn len(&self) -> usize {
         let (head, tail) = self.positions();
         // `head <= tail` (see `positions`), so the difference does not wrap;

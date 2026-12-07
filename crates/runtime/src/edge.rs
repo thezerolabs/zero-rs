@@ -311,8 +311,12 @@ pub(crate) struct EdgeShared<A: App> {
     sleeping: AtomicBool,
     pub(crate) closed: AtomicBool,
     notify: Box<dyn Notify>,
-    /// Items for subscribers are queued only while fewer than this many
-    /// events are waiting.
+    /// Items for subscribers are queued only while `tx.len()` is below this
+    /// limit. Because `mpsc::Sender::len` is a conservative upper bound (it
+    /// never undercounts what waited at its read of `tail`, and may overcount
+    /// by pops completed between its loads of `head` and `tail`), comparing
+    /// against `item_limit` protects the half of the queue reserved for
+    /// answers (together with the per-producer overshoot slack).
     item_limit: usize,
 }
 
@@ -332,6 +336,8 @@ impl<A: App> EdgeShared<A> {
     }
 
     /// Queues a notice that a subscription is over, with release metadata.
+    /// An overcount from `Sender::len` spills the notice to the side list
+    /// without losing it.
     pub(crate) fn notice_released(&self, event: EdgeEvent<A>, released: Option<EdgeRelease>) {
         if self.tx.len() >= self.item_limit {
             return self.spill_queued((event, released));
@@ -343,13 +349,24 @@ impl<A: App> EdgeShared<A> {
 
     /// Queues an item for a subscriber with release metadata, or hands it back
     /// if the edge is not keeping up.
+    ///
+    /// Handing an item back ends the live subscription with `Lagged`. Because
+    /// `Sender::len` can overcount by pops completed while this thread was
+    /// preempted between its loads of `head` and `tail`, a reading at or above
+    /// `item_limit` is confirmed once before refusing; both readings remain
+    /// conservative upper bounds, so the half kept for answers stays
+    /// protected.
     pub(crate) fn item_released(
         &self,
         event: EdgeEvent<A>,
         released: Option<EdgeRelease>,
     ) -> Result<(), EdgeEvent<A>> {
-        if self.tx.len() >= self.item_limit {
-            return Err(event);
+        let first = self.tx.len();
+        if first >= self.item_limit {
+            let second = self.tx.len();
+            if second >= self.item_limit {
+                return Err(event);
+            }
         }
         self.tx.push((event, released)).map_err(|(event, _)| event)
     }
@@ -358,7 +375,8 @@ impl<A: App> EdgeShared<A> {
     /// hands it back to be offered again later. It takes no more than half the
     /// room items have, so that live items still find room, and it waits while
     /// anything is on the side list: what is there was queued before it and
-    /// has to come out first (D274).
+    /// has to come out first (D274). An overcount from `Sender::len` only
+    /// defers the item to the next catch-up round.
     pub(crate) fn early_item_released(
         &self,
         event: EdgeEvent<A>,
@@ -4483,5 +4501,67 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, RefusalCode::BadMessage, "{err:?}");
         runtime.shutdown();
+    }
+
+    #[test]
+    fn edge_shared_enforces_item_limit_and_preserves_answer_room() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::AtomicBool;
+        use zr_base::mpsc;
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let shared = super::EdgeShared::<Held> {
+            tx,
+            spilled: Mutex::new(VecDeque::new()),
+            has_spilled: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            notify: Box::new(|| {}),
+            item_limit: 4,
+        };
+        let event = |req| EdgeEvent::Outcome {
+            conn: 1,
+            request: req,
+            outcome: Outcome::Unsubscribed,
+        };
+
+        // Catch-up items fill up to half of `item_limit`, then defer.
+        assert!(shared.early_item_released(event(1), None).is_ok());
+        assert!(shared.early_item_released(event(2), None).is_ok());
+        assert!(shared.early_item_released(event(3), None).is_err());
+
+        // Live items still fit up to `item_limit`, then hand back.
+        assert!(shared.item_released(event(3), None).is_ok());
+        assert!(shared.item_released(event(4), None).is_ok());
+        assert!(shared.item_released(event(5), None).is_err());
+        assert_eq!(shared.tx.len(), 4);
+
+        // Notices at `item_limit` spill instead of consuming answer room, while
+        // answers still push directly into the reserved half of the queue.
+        shared.notice_released(event(6), None);
+        assert!(shared.has_spilled.load(Ordering::SeqCst));
+        assert_eq!(shared.spilled.lock().unwrap().len(), 1);
+        assert_eq!(shared.tx.len(), 4);
+        for req in 7..=10 {
+            shared.answer_released(
+                EdgeEvent::Outcome {
+                    conn: 1,
+                    request: req,
+                    outcome: Outcome::Refused(Refusal::overloaded(1)),
+                },
+                None,
+            );
+        }
+        assert_eq!(shared.tx.len(), 8);
+        assert_eq!(shared.spilled.lock().unwrap().len(), 1);
+
+        // Once the queue drains below `item_limit`, live items are admitted
+        // again, while catch-up still waits until the spilled list clears.
+        for _ in 0..7 {
+            assert!(rx.pop().is_some());
+        }
+        assert_eq!(shared.tx.len(), 1);
+        assert!(shared.early_item_released(event(11), None).is_err());
+        assert!(shared.item_released(event(11), None).is_ok());
     }
 }
