@@ -45,9 +45,18 @@ fn shape_for(dir: &dyn Dir, segment_units: u32) -> Shape {
     Shape::new(unit, segment_units, SECRET, CLUSTER).expect("valid segment shape")
 }
 
+fn zero_latency_faults() -> Faults {
+    Faults {
+        latency: (0, 0),
+        flush_latency: (0, 0),
+        ..Faults::default()
+    }
+}
+
 fn formatted_disk(seed: u64) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(seed, clock.clone());
+    disk.set_faults(zero_latency_faults());
     SegmentStore::format(&*disk.dir(LOG), disk.dir(META), CLUSTER, 0).unwrap();
     (disk, clock)
 }
@@ -961,7 +970,7 @@ fn crash_matrix_across_grouped_writes_marks_and_rolls_never_loses_acknowledged_b
                 drop(store);
                 disk.set_faults(faults.clone());
                 disk.crash();
-                disk.set_faults(Faults::default());
+                disk.set_faults(zero_latency_faults());
 
                 let ctx = format!("{mode_name} seed={seed} stop={stop} acked={acked}");
                 let (mut recovered, boot, _) =
@@ -1065,7 +1074,7 @@ fn crash_matrix_across_segment_release_pooling_zero_fill_and_pool_hygiene() {
                 ..Faults::default()
             });
             disk.crash();
-            disk.set_faults(Faults::default());
+            disk.set_faults(zero_latency_faults());
 
             let (mut reopened, boot, _) =
                 SegmentStore::boot_with_config(log.clone(), disk.dir(META), shape, cfg)
@@ -1999,6 +2008,11 @@ fn sync_mode_issue_write_error_fails_all_pending_and_mid_sync_enable_does_not_li
             first: 1,
             frame: frames[0].1.clone(),
         });
+        // `begin()` may first settle the pre-warmed `Io::Prepare` before issuing
+        // the synchronous `write_at`; step once so the frame write is unsettled.
+        if spy.state.sync_writes.load(Ordering::Relaxed) == 0 {
+            assert!(store.step(&mut pending).is_none());
+        }
         assert!(spy.state.sync_writes.load(Ordering::Relaxed) >= 1);
         assert_eq!(spy.state.async_writes.load(Ordering::Relaxed), 0);
 
