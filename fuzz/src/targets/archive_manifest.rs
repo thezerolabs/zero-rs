@@ -17,7 +17,7 @@
 
 use sha2::{Digest as _, Sha256};
 use zr_archive::{
-    CutPolicy, Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan,
+    CutPolicy, Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, MANIFEST_GAP_LEN,
     MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SEGMENT_LEN, MANIFEST_TRAILER_LEN,
     MANIFEST_VERSION, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, MIN_SEGMENT_LEN, Manifest,
     SegmentMeta, decode_manifest, encode_manifest,
@@ -109,6 +109,31 @@ fn fuzz_repaired_manifest(input: &mut Input<'_>) {
     }
     if flags & 0x02 != 0 && buf[24..32] == [0u8; 8] {
         buf[24..32].copy_from_slice(&4096u64.to_le_bytes());
+    }
+    if flags & 0x04 != 0 {
+        let body_avail = buf.len() - MANIFEST_HEADER_LEN - MANIFEST_TRAILER_LEN;
+        let max_segs = body_avail / MANIFEST_SEGMENT_LEN;
+        let raw_segs = u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]) as usize;
+        let seg_count = if max_segs == 0 {
+            0
+        } else {
+            raw_segs % (max_segs + 1)
+        };
+        let rem = body_avail - seg_count * MANIFEST_SEGMENT_LEN;
+        let max_gaps = rem / MANIFEST_GAP_LEN;
+        let raw_gaps = u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]) as usize;
+        let gap_count = if max_gaps == 0 {
+            0
+        } else {
+            raw_gaps % (max_gaps + 1)
+        };
+        let target_len = MANIFEST_HEADER_LEN
+            + seg_count * MANIFEST_SEGMENT_LEN
+            + gap_count * MANIFEST_GAP_LEN
+            + MANIFEST_TRAILER_LEN;
+        buf.truncate(target_len);
+        buf[40..44].copy_from_slice(&(seg_count as u32).to_le_bytes());
+        buf[44..48].copy_from_slice(&(gap_count as u32).to_le_bytes());
     }
     seal_manifest_digest(&mut buf);
     fuzz_manifest_bytes(&buf);
@@ -472,11 +497,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
     seal_manifest_digest(&mut bad_chain);
     seeds.push(Script::new().byte(0).raw(&bad_chain).build());
 
-    // 9. Mode 1 (SHA-256-repaired) over interleaved manifest.
+    // 9. Mode 1 (SHA-256-repaired with length alignment) over interleaved manifest.
     seeds.push(
         Script::new()
             .byte(1)
-            .byte(0x03)
+            .byte(0x07)
             .raw(&interleaved_bytes)
             .build(),
     );

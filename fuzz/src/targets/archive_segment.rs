@@ -508,9 +508,9 @@ pub fn seeds() -> Vec<Vec<u8>> {
     bad_hdr[0] ^= 0x01;
     seeds.push(Script::new().byte(0).byte(0).raw(&bad_hdr).build());
 
-    // 5. Payload bit flip.
+    // 5. Payload bit flip inside record 1 ("backwards-ts").
     let mut bad_pay = seg_multi.clone();
-    bad_pay[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN + 2] ^= 0x40;
+    bad_pay[SEGMENT_HEADER_LEN + RECORD_HEADER_LEN * 2 + 2] ^= 0x40;
     seeds.push(Script::new().byte(0).byte(6).raw(&bad_pay).build());
 
     // 6. Trailer digest bit flip.
