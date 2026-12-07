@@ -476,9 +476,9 @@ fn seven_node_fleet_seeded_with_one_node_reaches_every_partition_within_two_hops
             let p = p as u32;
             let before = client.hops();
             let reply = if p.is_multiple_of(2) {
-                client.command("put", key.as_str(), "v").unwrap()
+                client.command("put", key.clone(), "v").unwrap()
             } else {
-                client.query("get", key.as_str(), "").unwrap()
+                client.query("get", key.clone(), "").unwrap()
             };
             let used = client.hops() - before;
             assert!(
@@ -505,9 +505,9 @@ fn seven_node_fleet_seeded_with_one_node_reaches_every_partition_within_two_hops
             for (p, key) in keys.iter().enumerate() {
                 let p = p as u32;
                 let reply = if (p + round).is_multiple_of(2) {
-                    client.query("get", key.as_str(), "").unwrap()
+                    client.query("get", key.clone(), "").unwrap()
                 } else {
-                    client.command("put", key.as_str(), "v2").unwrap()
+                    client.command("put", key.clone(), "v2").unwrap()
                 };
                 assert!(
                     matches!(reply, Reply::Accepted { .. } | Reply::Answer { .. }),
@@ -539,7 +539,7 @@ fn seven_node_fleet_after_partition_moves_reaches_new_primary_within_two_hops_an
     let mut client = GroupClient::new(vec![fleet.addr(1)]);
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     for key in &keys {
-        let reply = client.query("get", key.as_str(), "").unwrap();
+        let reply = client.query("get", key.clone(), "").unwrap();
         assert!(matches!(reply, Reply::Answer { .. }));
     }
 
@@ -559,7 +559,7 @@ fn seven_node_fleet_after_partition_moves_reaches_new_primary_within_two_hops_an
 
         let before = client.hops();
         let reply = client
-            .command("put", keys[p as usize].as_str(), "after-move")
+            .command("put", keys[p as usize].clone(), "after-move")
             .unwrap();
         let used = client.hops() - before;
         assert!(
@@ -584,7 +584,7 @@ fn seven_node_fleet_after_partition_moves_reaches_new_primary_within_two_hops_an
     // After resettling, a full sweep across all 16 partitions takes 0 extra hops.
     let settled = client.hops();
     for (p, key) in keys.iter().enumerate() {
-        let reply = client.query("get", key.as_str(), "").unwrap();
+        let reply = client.query("get", key.clone(), "").unwrap();
         assert!(matches!(
             reply,
             Reply::Answer {
@@ -688,7 +688,7 @@ fn stale_lower_rank_not_leader_refusal_never_regresses_fresher_route_and_own_rep
     client.set_read_timeout(Some(PATIENCE)).unwrap();
 
     // Learn fresh (epoch=4, view=2, leader=5, own=true).
-    let r = client.query("get", key.as_str(), "").unwrap();
+    let r = client.query("get", key.clone(), "").unwrap();
     assert!(matches!(r, Reply::Answer { body, .. } if body.as_ref() == b"from-n5"));
     assert_eq!(client.route(3).unwrap().epoch(), 4);
     assert_eq!(client.route(3).unwrap().view(), Some(2));
@@ -699,7 +699,7 @@ fn stale_lower_rank_not_leader_refusal_never_regresses_fresher_route_and_own_rep
     for mode in [1usize, 2] {
         n0_mode.store(mode, Ordering::Release);
         client.set_node(0);
-        let r = client.query("get", key.as_str(), "").unwrap();
+        let r = client.query("get", key.clone(), "").unwrap();
         assert!(matches!(r, Reply::Answer { body, .. } if body.as_ref() == b"from-n5"));
         let rt = client.route(3).unwrap();
         assert_eq!(rt.epoch(), 4);
@@ -766,7 +766,7 @@ fn stale_lower_rank_not_leader_refusal_never_regresses_fresher_route_and_own_rep
 
     // Call hits n6 (non-holder fails relayed route) -> hops to n4 (own=true at
     // epoch=2 replaces failed epoch=99 relayed route) -> hops to n5 (answers!).
-    let r = poisoned.query("get", key.as_str(), "").unwrap();
+    let r = poisoned.query("get", key.clone(), "").unwrap();
     assert!(matches!(r, Reply::Answer { body, .. } if body.as_ref() == b"from-n5"));
     assert_eq!(poisoned.hops(), 2);
     let healed = poisoned.route(3).unwrap();
@@ -881,7 +881,7 @@ fn non_idempotent_command_is_never_retried_after_transport_drop_while_safe_calls
     let mut client = GroupClient::new(vec![dropper.addr, standby.addr]);
     client.set_read_timeout(Some(PATIENCE)).unwrap();
 
-    let non_idem = Message::command(0, "inc", key.as_str(), "1");
+    let non_idem = Message::command(0, "inc", key.clone(), "1");
     assert!(!non_idem.safe_to_repeat());
     assert!(
         client.call(non_idem).is_err(),
@@ -897,7 +897,7 @@ fn non_idempotent_command_is_never_retried_after_transport_drop_while_safe_calls
 
     // Part B: After the failed primary, the caller's next safe request goes to
     // the live standby member, not the failed primary.
-    let reply = client.command("inc", key.as_str(), "1").unwrap();
+    let reply = client.command("inc", key.clone(), "1").unwrap();
     assert!(matches!(reply, Reply::Accepted { .. }));
     assert_eq!(standby.seen_count(), 1);
 
@@ -938,7 +938,7 @@ fn non_idempotent_command_is_never_retried_after_transport_drop_while_safe_calls
     let mut client2 = GroupClient::new(vec![backup.addr]);
     client2.set_read_timeout(Some(PATIENCE)).unwrap();
     let res = client2
-        .call(Message::command(0, "inc", key.as_str(), "1"))
+        .call(Message::command(0, "inc", key.clone(), "1"))
         .unwrap();
     assert!(matches!(
         res,
@@ -953,7 +953,7 @@ fn non_idempotent_command_is_never_retried_after_transport_drop_while_safe_calls
 
     // Next idempotent call uses the learned route directly with 0 hops.
     let ok = client2
-        .command_idem("inc", key.as_str(), "1", IdemKey(77))
+        .command_idem("inc", key.clone(), "1", IdemKey(77))
         .unwrap();
     assert!(matches!(ok, Reply::Accepted { .. }));
     assert_eq!(client2.hops(), 0);
@@ -971,7 +971,7 @@ fn record_members_and_update_route_steer_calls_with_zero_hops() {
     let mut client = GroupClient::new(vec![fleet.addr(1)]);
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     // Establish hello / partitioner on node 1 by querying partition 0 first.
-    let _ = client.query("get", keys[0].as_str(), "").unwrap();
+    let _ = client.query("get", keys[0].clone(), "").unwrap();
     let hops_after_bootstrap = client.hops();
 
     // Seed remaining partitions via `record_members` and `update_route`.
@@ -1008,7 +1008,7 @@ fn record_members_and_update_route_steer_calls_with_zero_hops() {
 
     // Every pre-populated partition now reaches its primary with 0 extra hops.
     for (p, key) in keys.iter().enumerate().skip(1) {
-        let reply = client.query("get", key.as_str(), "").unwrap();
+        let reply = client.query("get", key.clone(), "").unwrap();
         let expected = format!("n{}-p{p}", fleet.truth(p as u32).leader.unwrap());
         assert!(
             matches!(reply, Reply::Answer { body, .. } if body.as_ref() == expected.as_bytes())
