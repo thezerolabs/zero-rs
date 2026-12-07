@@ -991,7 +991,7 @@ fn sweep_hold_propagates_to_device_scheduler_and_disk_store_and_releases_on_yiel
     let tables = sample_tables();
     let clock = Arc::new(SimClock::new(400 * SEC_NS));
     let src_disk = SimDisk::new(230, (*clock).clone());
-    let cfg = test_config(&tables, 16 * 1024, 500);
+    let cfg = test_config(&tables, 4096, 500);
 
     let mut src = DiskStore::open(
         src_disk.dir("part"),
@@ -1006,15 +1006,15 @@ fn sweep_hold_propagates_to_device_scheduler_and_disk_store_and_releases_on_yiel
     let mut lsn = 1u64;
 
     // Populate until the newest sealed checkpoint contains at least one file at `last_level`.
-    let last_level = src.levels().last_level();
     let mut b_hold = 0u64;
     for phase in 0..12u64 {
         let b = populate_phase(&mut src, &mut oracle, &mut lsn, phase, b"seed");
+        let current_last = src.levels().last_level();
         let has_last = src
             .levels()
             .kept_seals()
             .last()
-            .is_some_and(|s| s.files.iter().any(|f| f.level == last_level));
+            .is_some_and(|s| s.files.iter().any(|f| f.level == current_last));
         if has_last {
             b_hold = b;
             break;
@@ -1771,7 +1771,7 @@ fn auto_removed_sender_reconciles_store_sweep_hold_on_eof_and_pin_expiry() {
     let tables = sample_tables();
     let clock = Arc::new(SimClock::new(800 * SEC_NS));
     let src_disk = SimDisk::new(270, (*clock).clone());
-    let cfg = test_config(&tables, 16 * 1024, 500);
+    let cfg = test_config(&tables, 4096, 500);
 
     let mut src = DiskStore::open(
         src_disk.dir("part"),
@@ -1785,15 +1785,15 @@ fn auto_removed_sender_reconciles_store_sweep_hold_on_eof_and_pin_expiry() {
     let mut oracle = MemStore::new(&tables);
     let mut lsn = 1u64;
 
-    let last_level = src.levels().last_level();
     let mut b_hold = 0u64;
     for phase in 0..12u64 {
         let b = populate_phase(&mut src, &mut oracle, &mut lsn, phase, b"seed");
+        let current_last = src.levels().last_level();
         let has_last = src
             .levels()
             .kept_seals()
             .last()
-            .is_some_and(|s| s.files.iter().any(|f| f.level == last_level));
+            .is_some_and(|s| s.files.iter().any(|f| f.level == current_last));
         if has_last {
             b_hold = b;
             break;
