@@ -1862,6 +1862,7 @@ fn segment_reader_mid_batch_release_and_pool_zero_returns_out_of_range_or_none_n
         let res = store.run_append_group(frames[..4].to_vec()).unwrap();
         assert!(res.iter().all(|(_, d)| *d == DiskDone::Done));
         let mut cached = store.reader();
+        let mut cached_across_reuse = store.reader();
         let mut got = Vec::new();
         assert_eq!(
             cached
@@ -1873,26 +1874,36 @@ fn segment_reader_mid_batch_release_and_pool_zero_returns_out_of_range_or_none_n
             Lsn(2)
         );
         assert_eq!(got, vec![1]);
+        assert_eq!(
+            cached_across_reuse
+                .read(Lsn(1), 1, &mut |_, _| Ok(()))
+                .unwrap(),
+            Lsn(2)
+        );
 
+        // `frame_fits(1, units, 8)` holds 3 single-unit frames per segment, so
+        // 1..=4 spans segments 1 and 2 and releasing through 4 pools both.
         release_through(&mut store, &frames[3].1);
-        assert_eq!(store.pooled_segments(), 1);
+        assert_eq!(store.pooled_segments(), 2);
         assert_eq!(cached.read(Lsn(5), 4, &mut |_, _| Ok(())).unwrap(), Lsn(5));
         let res = store.run_append_group(frames[4..].to_vec()).unwrap();
         assert!(res.iter().all(|(_, d)| *d == DiskDone::Done));
         assert!(store.counters().segments_reused >= 1);
-        assert!(matches!(
-            cached.read(Lsn(1), 1, &mut |_, _| Ok(())),
-            Err(LogError::OutOfRange(Lsn(1)))
-        ));
-        let mut tail = Vec::new();
-        let next = cached
-            .read(Lsn(5), 20, &mut |lsn, _| {
-                tail.push(lsn.0);
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(next, Lsn(13));
-        assert_eq!(tail, (5..=12).collect::<Vec<_>>());
+        for reader in [&mut cached, &mut cached_across_reuse] {
+            assert!(matches!(
+                reader.read(Lsn(1), 1, &mut |_, _| Ok(())),
+                Err(LogError::OutOfRange(Lsn(1)))
+            ));
+            let mut tail = Vec::new();
+            let next = reader
+                .read(Lsn(5), 20, &mut |lsn, _| {
+                    tail.push(lsn.0);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(next, Lsn(13));
+            assert_eq!(tail, (5..=12).collect::<Vec<_>>());
+        }
     }
 }
 
