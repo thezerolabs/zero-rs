@@ -2791,7 +2791,13 @@ impl<V: Verbs> PeerSender<V> {
             None
         };
         let l = &mut self.lanes[idx];
+        let keep_probe = l.pending_probe;
+        let keep_answer = l.pending_probe_answer;
+        let keep_credit = l.pending_credit;
         l.reset_session_fields();
+        l.pending_probe = keep_probe;
+        l.pending_probe_answer = keep_answer;
+        l.pending_credit = keep_credit;
         l.writer_key = Some(key);
         l.writer = Some(Writer::new(session.session_low(), lane, sealed));
         l.seal = seal;

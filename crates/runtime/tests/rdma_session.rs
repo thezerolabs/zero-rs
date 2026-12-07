@@ -725,6 +725,8 @@ fn messages_cross_a_switch_once_and_in_order() {
         .map_or(1, usize::from)
         .min(total_seeds.div_ceil(batch_size).max(1) as usize);
     let next_batch = AtomicU64::new(0);
+    let total_switches = AtomicU64::new(0);
+    let total_fallbacks = AtomicU64::new(0);
 
     thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -896,6 +898,9 @@ fn messages_cross_a_switch_once_and_in_order() {
                             h.node1.drain_pairs(h.now);
                         }
 
+                        let c = h.node0.stats(h.now).counters;
+                        total_switches.fetch_add(c.rdma_switches, Ordering::Relaxed);
+                        total_fallbacks.fetch_add(c.rdma_fallbacks, Ordering::Relaxed);
                         h.stop_and_assert_clean();
                     }
                 })
@@ -905,6 +910,14 @@ fn messages_cross_a_switch_once_and_in_order() {
             handle.join().unwrap();
         }
     });
+    assert!(
+        total_switches.load(Ordering::Relaxed) > 0,
+        "10,000-seed sweep must actually switch lanes onto RDMA"
+    );
+    assert!(
+        total_fallbacks.load(Ordering::Relaxed) > 0,
+        "10,000-seed sweep must exercise fallbacks back to TCP"
+    );
 
     // Multi-threaded concurrent senders (4 producers per lane = 12 threads) crossing switches
     // and fallbacks simultaneously: verify per-sender FIFO on protocol/control and
@@ -1223,6 +1236,9 @@ fn one_thread_posts_on_each_pair() {
         done.store(true, Ordering::Release);
         let (t0, a0) = h0.join().unwrap();
         let (t1, a1) = h1.join().unwrap();
+        assert!(sent, "both nodes must reach Up and exchange RDMA data");
+        assert_eq!(in0.len(), (per_lane as usize) * 3);
+        assert_eq!(in1.len(), (per_lane as usize) * 3);
         (t0, t1, a0, a1)
     });
 
