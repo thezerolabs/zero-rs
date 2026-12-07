@@ -708,6 +708,7 @@ fn stale_lower_rank_not_leader_refusal_never_regresses_fresher_route_and_own_rep
         assert!(rt.own());
     }
     assert_eq!(n2.seen_count(), 0, "stale decoy must never be dialed");
+    drop(client);
 
     // Part B: Planted wrong high-epoch relayed route fails once when its named
     // leader (n6) refuses as non-holder (`own = false`); the real backup (n4)'s
@@ -838,6 +839,7 @@ fn combined_moved_and_not_leader_loop_stops_at_max_hops_and_returns_last_refusal
     assert_eq!(last.code, RefusalCode::Moved);
     assert_eq!(last.detail, "loop-at-n0-moved");
     assert_eq!(client.hops(), u64::from(MAX_HOPS));
+    drop(client);
 
     // Lowering max_hops to 2 cuts at exactly 2 hops.
     n0_calls.store(0, Ordering::Release);
