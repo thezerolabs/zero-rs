@@ -3,8 +3,8 @@
 use std::fmt;
 
 use zr_core::{
-    App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, Publish,
-    QueryCtx, ReadSet, SnapshotCtx, TableSpec, Timer,
+    Admit, App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Lsn,
+    PartitionId, Publish, QueryCtx, ReadSet, SnapshotCtx, StateRead, TableSpec, Timer,
 };
 
 use crate::envelope::{self, AadContext, Kind, OpenError, OpenV2Error, SealError, SealV2Error};
@@ -355,8 +355,27 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         self.inner.prefetch(command, key, reads)
     }
 
+    fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
+        self.inner.route_key(placement_key)
+    }
+
+    fn admit(
+        &self,
+        state: &Self::State,
+        key: &[u8],
+        caller: &[u8],
+        after: Option<Lsn>,
+        store: &dyn StateRead,
+    ) -> Admit {
+        self.inner.admit(state, key, caller, after, store)
+    }
+
     fn prefetch_query(&self, query: &Self::Query, key: &[u8], reads: &mut ReadSet) {
         self.inner.prefetch_query(query, key, reads)
+    }
+
+    fn prefetch_admit(&self, key: &[u8], caller: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch_admit(key, caller, reads)
     }
 
     fn apply_reads(&self, fact: &Self::Fact, reads: &mut ReadSet) {
