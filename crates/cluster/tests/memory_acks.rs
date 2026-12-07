@@ -590,6 +590,43 @@ impl Net {
         lsn
     }
 
+    fn prime_exposure(&mut self) -> Lsn {
+        let p = self.primary().expect("primary exists");
+        let members: Vec<u16> = self
+            .r(p)
+            .group_record()
+            .members
+            .iter()
+            .map(|m| m.node)
+            .collect();
+        let lsn = self
+            .submit_with_promise(p, b"expose", Promise::Replicated)
+            .expect("exposure warmup accepted");
+        assert!(
+            self.run_until(800, |g| {
+                let pr = g.r(p);
+                let head = pr.head();
+                pr.commit() >= lsn
+                    && members.iter().all(|id| {
+                        let n = &g.nodes[id];
+                        let r = &n.replica;
+                        r.settled()
+                            && r.epoch() == pr.epoch()
+                            && r.view() == pr.view()
+                            && r.head() == head
+                            && r.commit() == head
+                            && r.held() == head
+                            && r.faulty() == 0
+                            && n.pending_disk.is_empty()
+                            && (!r.memory_acks_active() || r.exposed())
+                    })
+            }),
+            "group failed to record exposure durably"
+        );
+        self.sent.clear();
+        lsn
+    }
+
     fn deliver_raw(&mut self, to: u16, msg: Message) {
         let now = self.now;
         let mut out = Vec::new();
@@ -627,7 +664,7 @@ fn a_backup_answering_from_memory_acknowledges_a_wanted_batch_before_its_write_c
         c.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
     });
     let p = net.settle(500);
-    let prev = net.commit_durable(b"base");
+    let prev = net.prime_exposure();
     let backups = net.backups(p);
     let b1 = backups[0];
 
@@ -734,7 +771,11 @@ fn the_durable_head_in_a_prepare_ok_never_passes_the_backups_completed_writes_in
             c.memory_acks = mode;
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"init");
+        let base = if mode.is_on() {
+            net.prime_exposure()
+        } else {
+            net.commit_durable(b"init")
+        };
         let backups = net.backups(p);
         let slow = backups[0];
 
@@ -825,7 +866,7 @@ fn the_durable_commit_point_moves_only_on_durable_acknowledgements_of_f_plus_one
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         let backups = net.backups(p);
         let b1 = backups[0];
 
@@ -872,7 +913,7 @@ fn the_durable_commit_point_moves_only_on_durable_acknowledgements_of_f_plus_one
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"seed");
+    let base = net.prime_exposure();
     let point = ReadPoint::new();
     point.set(base);
     let (mut rlog, feed) = replicated(
@@ -923,7 +964,7 @@ fn with_quorum_all_the_memory_point_waits_for_every_replica() {
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     let (b1, b2) = (backups[0], backups[1]);
 
@@ -991,7 +1032,7 @@ fn with_quorum_majority_the_memory_point_needs_f_plus_one_in_memory() {
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         let backups = net.backups(p);
         let b2 = backups[1];
         net.hold_all_disks(true);
@@ -1017,7 +1058,7 @@ fn with_quorum_majority_the_memory_point_needs_f_plus_one_in_memory() {
             };
         });
         let p = net.settle(800);
-        let base = net.commit_durable(b"base-5");
+        let base = net.prime_exposure();
         let backups = net.backups(p);
         let (b2, b3, b4) = (backups[1], backups[2], backups[3]);
 
@@ -1067,7 +1108,7 @@ fn the_readable_point_never_passes_the_durable_commit_point_when_answering_from_
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     for &b in &backups {
         net.nodes.get_mut(&b).expect("backup").hold_disk = true;
@@ -1131,7 +1172,7 @@ fn the_memory_head_stops_at_the_bound_on_unsynced_bytes_and_on_age() {
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         let backups = net.backups(p);
         let b1 = backups[0];
 
@@ -1228,7 +1269,7 @@ fn the_memory_head_stops_at_the_bound_on_unsynced_bytes_and_on_age() {
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         let backups = net.backups(p);
         let b1 = backups[0];
 
@@ -1331,7 +1372,7 @@ fn the_memory_head_stops_at_the_bound_on_unsynced_bytes_and_on_age() {
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         net.hold_all_disks(true);
         for k in 0..4u8 {
             let lsn = net
@@ -1449,7 +1490,7 @@ fn the_memory_point_stops_before_a_control_entry_that_is_not_durably_committed()
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"before-change");
+        let base = net.prime_exposure();
         net.run(30); // refresh peer_heard across all voting members
 
         let rec0 = net.r(p).group_record().clone();
@@ -1593,7 +1634,7 @@ fn the_memory_point_never_moves_back() {
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     let (b1, b2) = (backups[0], backups[1]);
 
@@ -1710,7 +1751,7 @@ fn a_learners_memory_acknowledgement_never_counts_toward_q() {
             };
         });
         let p = net.settle(500);
-        let base = net.commit_durable(b"base");
+        let base = net.prime_exposure();
         net.run(30);
 
         let rec0 = net.r(p).group_record().clone();
@@ -1834,12 +1875,13 @@ fn a_replica_sends_its_do_view_change_only_once_its_backlog_is_written() {
         };
     });
     let p = net.settle(500);
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     let (b1, b2) = (backups[0], backups[1]);
     let old_view = net.r(p).view();
 
     net.hold_all_disks(true);
-    let mut last = Lsn::ZERO;
+    let mut last = base;
     for k in 0..3u8 {
         last = net
             .submit_with_promise(p, &[b'b', k], Promise::Replicated)
@@ -1847,9 +1889,9 @@ fn a_replica_sends_its_do_view_change_only_once_its_backlog_is_written() {
         net.exchange_net();
     }
     assert_eq!(net.r(p).commit_mem(), last);
-    assert_eq!(net.r(p).commit(), Lsn::ZERO);
-    assert_eq!(net.r(b1).held(), Lsn::ZERO);
-    assert_eq!(net.r(b2).held(), Lsn::ZERO);
+    assert_eq!(net.r(p).commit(), base);
+    assert_eq!(net.r(b1).held(), base);
+    assert_eq!(net.r(b2).held(), base);
 
     // Cut primary so backups start pre-vote and enter ViewChange with 3 appends still queued.
     net.isolate(p, true);
@@ -2055,7 +2097,7 @@ fn a_link_at_peer_version_one_turns_the_mode_off_for_the_group_and_no_memory_ack
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let _ = net.commit_durable(b"base");
     let backups = net.backups(p);
     let (b1, b2) = (backups[0], backups[1]);
     net.set_link_version(p, b2, 1);
@@ -2066,6 +2108,7 @@ fn a_link_at_peer_version_one_turns_the_mode_off_for_the_group_and_no_memory_ack
     net.set_link_version(b1, b2, 2);
     assert!(net.r(p).memory_acks_active());
 
+    let base = net.prime_exposure();
     net.hold_all_disks(true);
     let lsn = net
         .submit_with_promise(p, b"after-upgrade", Promise::Replicated)
@@ -2085,7 +2128,7 @@ fn memory_acks_reject_mismatched_hash_and_invalid_want_and_keep_clear_peer_versi
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     let (b1, b2) = (backups[0], backups[1]);
 
@@ -2204,7 +2247,7 @@ fn peer_version_reupgrade_reemits_early_memory_ack() {
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let backups = net.backups(p);
     let b1 = backups[0];
 
@@ -2256,7 +2299,7 @@ fn disk_failure_with_unsynced_memory_commit_stops_replica() {
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let b1 = net.backups(p)[0];
 
     net.hold_all_disks(true);
@@ -2350,6 +2393,11 @@ fn membership_add_remove_replace_recalculates_memory_quorum() {
         let new_p = net.primary().expect("new epoch primary");
         assert!(members.contains(&new_p));
         net.run(30);
+        for &id in members {
+            assert!(!net.r(id).exposed(), "adoption must clear exposed on {id}");
+            assert_eq!(net.r(id).q_rec(), 0, "adoption must clear q_rec on {id}");
+        }
+        let _ = net.prime_exposure();
         new_p
     }
 
@@ -2373,7 +2421,7 @@ fn membership_add_remove_replace_recalculates_memory_quorum() {
             };
         });
         let p0 = net.settle(500);
-        let _ = net.commit_durable(b"e0");
+        let _ = net.prime_exposure();
 
         // Epoch 0 (3 voting members): All -> 3, Majority -> 2.
         let expected_3 = quorum.count(3) as u8;
@@ -2502,7 +2550,7 @@ fn truncation_and_view_declare_refuse_cutting_below_commit_mem() {
         };
     });
     let p = net.settle(500);
-    let base = net.commit_durable(b"base");
+    let base = net.prime_exposure();
     let base_h = net.r(p).hash_at(base).expect("base hash");
     let b1 = net.backups(p)[0];
     let old_view = net.r(p).view();
