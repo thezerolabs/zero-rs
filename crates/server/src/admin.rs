@@ -412,7 +412,7 @@ fn validate_operator_name(name: &str) -> Result<DnsName<'static>, ServerError> {
         )));
     }
     DnsName::try_from(name)
-        .map(DnsName::to_lowercase_owned)
+        .map(|dns| dns.to_lowercase_owned())
         .map_err(|_| ServerError::Config(format!("{name:?} is not a DNS name")))
 }
 
