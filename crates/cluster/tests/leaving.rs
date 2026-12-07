@@ -18,9 +18,11 @@ use zero_rs_cluster::{
     StorePosition, compute_first_view, decode_replica_batch_header, encode_group_entry_batch,
     retired_notice,
 };
+use zr_base::crc32c;
 use zr_core::record::put_group_record;
 use zr_core::{Lsn, Records, Timestamp};
 use zr_wal::SuperblockState;
+use zr_wal::batch::encode_batch;
 
 fn quick(c: &mut Config) {
     c.heartbeat = 10 * MS;
@@ -926,8 +928,8 @@ fn test20_full_walk_off_original_members_through_one_and_two() {
 fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
     let rec4 = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x2221,
         first_view: 4,
         members: members(&[(0, 1), (1, 2), (2, 3), (3, 4)]),
     };
@@ -1043,14 +1045,14 @@ fn test21_primary_of_four_self_remove_restart_silent_and_two_to_one() {
             2,
             "node {id} re-committed epoch 2 without pb"
         );
-        assert_eq!(nb.r(id).commit(), Lsn(1));
+        assert_eq!(nb.r(id).commit(), Lsn(2));
     }
 
     // (C) 2-to-1: refused on leaving member, succeeds on staying member.
     let rec2 = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x2222,
         first_view: 2,
         members: members(&[(0, 1), (1, 2)]),
     };
@@ -1283,5 +1285,244 @@ fn test30_s5_can_drop_partition_drop_change_and_release_cap() {
     assert_eq!(
         hrep.can_drop_partition(),
         Err(ChangeError::DropRefusedCounted { position: 1 })
+    );
+}
+
+/// Regression test for S2: `can_drop_partition` refuses a headerless batch
+/// starting at or below `record.q` whose end may straddle past `record.q`,
+/// allows one whose next key proves it ends at or before `record.q`, and
+/// clears `learner_named_marks` on a non-following snapshot install so moved
+/// marked entries fail closed.
+#[test]
+fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() {
+    let rec1 = GroupRecord {
+        epoch: 1,
+        q: 3,
+        hash: 0x3333,
+        first_view: 4,
+        members: members(&[(0, 0), (1, 0), (2, 0)]),
+    };
+    let area = GroupArea::new_learner(9, 900, rec1).unwrap().to_arc();
+    let boot_with = |batches: Vec<Found>| {
+        let mut cfg = Config::new(CLUSTER, 0, 9, 1, 901);
+        quick(&mut cfg);
+        let mut out = Vec::new();
+        Replica::new(
+            cfg,
+            Boot {
+                superblock: Some(SuperblockState {
+                    cluster_id: CLUSTER,
+                    recovering: true,
+                    ..SuperblockState::default()
+                }),
+                area: Some(Arc::clone(&area)),
+                batches,
+                repairs: true,
+            },
+            100 * MS,
+            &mut out,
+        )
+        .unwrap()
+    };
+
+    // Unbounded headerless entry starting at 2 (<= record.q = 3) may straddle past 3.
+    let rep_open = boot_with(vec![Found {
+        first: 2,
+        header: None,
+        intact: false,
+        marked: false,
+    }]);
+    assert_eq!(
+        rep_open.can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 2 })
+    );
+
+    // Headerless entry at 2 followed by intact unmarked batch at 6 (> floor + 1 = 4): straddles!
+    let mut b6 = Vec::new();
+    encode_batch(&mut b6, Lsn(6), 4, 0x5555, &payload_records(b"six"));
+    let (h6, _) = decode_replica_batch_header(&b6).unwrap();
+    let rep_straddle = boot_with(vec![
+        Found {
+            first: 2,
+            header: None,
+            intact: false,
+            marked: false,
+        },
+        Found {
+            first: 6,
+            header: Some(h6),
+            intact: true,
+            marked: false,
+        },
+    ]);
+    assert_eq!(
+        rep_straddle.can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 2 })
+    );
+
+    // Headerless entry at 2 followed by intact unmarked batch at 4 (== floor + 1): ends at 3 <= floor.
+    let mut b4 = Vec::new();
+    encode_batch(&mut b4, Lsn(4), 4, 0x3333, &payload_records(b"four"));
+    let (h4, _) = decode_replica_batch_header(&b4).unwrap();
+    let rep_bounded = boot_with(vec![
+        Found {
+            first: 2,
+            header: None,
+            intact: false,
+            marked: false,
+        },
+        Found {
+            first: 4,
+            header: Some(h4),
+            intact: true,
+            marked: false,
+        },
+    ]);
+    assert_eq!(rep_bounded.can_drop_partition(), Ok(()));
+
+    // Non-following snapshot install moves unrelated marked batch at LSN 2 into `past` and
+    // clears `learner_named_marks`, so `can_drop_partition` fails closed!
+    let mut net = Net::formation(&[0, 1, 2]);
+    let p = net.primary().unwrap();
+    let leave = [0, 1, 2].into_iter().find(|&n| n != p).unwrap();
+    net.join_learner(8, 800, net.r(p).group_record().clone());
+    net.settle(30);
+    let v = net.r(p).view();
+    let mut b1 = Vec::new();
+    let h1 = encode_batch(&mut b1, Lsn(1), v, 0, &payload_records(b"first"));
+    let m_rem = Members::from_vec(
+        net.r(p)
+            .member_list()
+            .iter()
+            .filter(|m| m.node != leave)
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let ubody = EntryBody {
+        kind: ChangeKind::Remove,
+        epoch: 1,
+        first_view: compute_first_view(net.r(p).member_list(), &m_rem, p, v).unwrap(),
+        members: m_rem,
+    };
+    let mut ubuf = Vec::new();
+    encode_group_entry_batch(&mut ubuf, 2, v, h1, Timestamp(88), &ubody).unwrap();
+    let mut uout = Vec::new();
+    net.nodes.get_mut(&8).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p,
+            epoch: 0,
+            stint: 0,
+            view: v,
+            body: Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: Bytes::from(b1),
+            },
+        },
+        &mut uout,
+    );
+    net.nodes.get_mut(&8).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p,
+            epoch: 0,
+            stint: 0,
+            view: v,
+            body: Body::Prepare {
+                commit: 0,
+                commit_mem: 0,
+                want: 0,
+                frame: Bytes::from(ubuf),
+            },
+        },
+        &mut uout,
+    );
+    net.ingest(8, uout);
+    while net.flush_disk_one(8) {}
+    assert_eq!(net.r(8).held(), Lsn(2));
+    assert_eq!(net.r(8).can_drop_partition(), Ok(()));
+
+    // Move learner to view `v + 3` (still led by `p`) with commit = 0 locally so sync sends
+    // `HeadersRequest { after: 0 }`, then answer with `base = 1, alt_hash != h1` to trigger
+    // a non-following snapshot install that moves LSN 2 to `past`.
+    let v_next = v + 3;
+    let alt_hash = h1 ^ 0xdead_beef;
+    let snap = Bytes::from_static(b"alt-snap");
+    let mut sout = Vec::new();
+    net.nodes.get_mut(&8).unwrap().replica.receive(
+        net.now + MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p,
+            epoch: 0,
+            stint: 0,
+            view: v_next,
+            body: Body::StartView {
+                commit: 1,
+                head: 1,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        },
+        &mut sout,
+    );
+    net.nodes.get_mut(&8).unwrap().replica.receive(
+        net.now + 2 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p,
+            epoch: 0,
+            stint: 0,
+            view: v_next,
+            body: Body::Headers {
+                normal: true,
+                log_view: v_next,
+                head: 1,
+                head_hash: alt_hash,
+                after: 0,
+                after_hash: 0,
+                base: 1,
+                base_hash: alt_hash,
+                headers: Vec::new(),
+            },
+        },
+        &mut sout,
+    );
+    net.nodes.get_mut(&8).unwrap().replica.receive(
+        net.now + 3 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: p,
+            epoch: 0,
+            stint: 0,
+            view: v_next,
+            body: Body::InstallSnap {
+                snap_lsn: 1,
+                total_len: snap.len() as u64,
+                base: 1,
+                base_hash: alt_hash,
+                offset: 0,
+                crc: crc32c(&snap),
+                chunk: snap,
+            },
+        },
+        &mut sout,
+    );
+    net.ingest(8, sout);
+    while net.flush_disk_one(8) {}
+    assert_eq!(net.r(8).base(), Lsn(1));
+    assert_eq!(
+        net.r(8).can_drop_partition(),
+        Err(ChangeError::DropRefusedCounted { position: 2 })
     );
 }

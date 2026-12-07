@@ -331,6 +331,7 @@ enum Pending {
     /// A read on a newly promoted primary to load an inherited open marked
     /// entry batch from disk on cache miss before driving dual-quorum commit.
     LoadOpenEntry {
+        epoch: u32,
         first: u64,
         hash: u64,
         view: u64,
@@ -339,6 +340,7 @@ enum Pending {
     /// A two-copy superblock write carrying an updated group area.
     SuperblockWithArea {
         state: SuperblockState,
+        role: MemberRole,
         record: GroupRecord,
         record_bytes: Bytes,
     },
@@ -966,6 +968,8 @@ pub struct Replica {
     stint: u64,
     /// This node's role with respect to `record` (`Member`, `Learner`, `Retired`).
     member_role: MemberRole,
+    /// Last role reported durable by the store (paired with `durable_record`).
+    durable_role: MemberRole,
     /// Recovery mark or healing flag carried in the superblock group area.
     mark: AreaMark,
     /// Epoch of an in-flight disk read verifying a local marked entry against a notice.
@@ -978,6 +982,10 @@ pub struct Replica {
     area_dirty: bool,
     /// Whether `record` is a whole record safe to send in `Body::Epoch` notices.
     has_whole_record: bool,
+    /// Monotonic flag: whether the store durably holds at least one group area
+    /// (`durable_record`, `durable_role`). Unlike `has_whole_record`, never
+    /// cleared back to `false` during R10 or cross-epoch snapshot install.
+    has_durable_area: bool,
     /// Whether `record` came only from the formation configuration hint beside
     /// no whole superblock copy (`stint` fixed at `0`, never taken from a notice).
     hint_only: bool,
@@ -1005,6 +1013,9 @@ pub struct Replica {
     open_entry: Option<OpenEntry>,
     /// Position of an inherited open marked entry currently being read from disk.
     loading_open_entry: Option<u64>,
+    /// Minimum heartbeat round required from an inherited entry's incoming
+    /// learner when a non-member `Recovery` arrived before `open_entry` loaded.
+    loading_learner_recovered: u64,
     /// Whether `Output::Proposed { members: Some(..) }` is currently active.
     proposed_emitted: bool,
     /// `(old_epoch, old_view)` when a primary stayed primary continuously across
@@ -1302,11 +1313,13 @@ impl Replica {
             durable_notice_bytes,
             stint,
             member_role,
+            durable_role: member_role,
             mark,
             verifying_notice: None,
             pending_mark: None,
             area_dirty,
             has_whole_record: !hint_only,
+            has_durable_area: !hint_only,
             hint_only,
             idle: false,
             wait_reason: None,
@@ -1319,6 +1332,7 @@ impl Replica {
             pending_change: None,
             open_entry: None,
             loading_open_entry: None,
+            loading_learner_recovered: 0,
             proposed_emitted: false,
             continued_from: None,
             last_now: now,
@@ -2148,6 +2162,7 @@ impl Replica {
             DiskOp::SuperblockWithArea(state, area),
             Pending::SuperblockWithArea {
                 state,
+                role,
                 record,
                 record_bytes,
             },
@@ -2399,7 +2414,11 @@ impl Replica {
             }
             return;
         }
-        if !self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing {
+        let new_role = self.role_in_record(&record);
+        let learner_promoting = self.can_learner_promote_r4(new_role);
+        if !learner_promoting
+            && (!self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing)
+        {
             return;
         }
         if let AreaMark::Mark(m) = self.mark
@@ -2414,8 +2433,21 @@ impl Replica {
         {
             return;
         }
-        let new_role = self.role_in_record(&record);
         self.adopt_or_wait_marked(now, from, stint, record, record_bytes, new_role, out);
+    }
+
+    /// Whether a durable [`MemberRole::Learner`] with no lost-superblock mark
+    /// and a known `base_hash` may enter a higher epoch by R4 once `(q, hash)`
+    /// and its `EntryBody` are verified. Both superblock copies hold `Learner`
+    /// in an earlier epoch, so the node never acted in the target epoch; unlike
+    /// `install_cross_epoch` (where `id.base` may exceed `rec.q`), exact-`q`
+    /// adoption starts strictly at `rec.q` and works across one or more epochs.
+    fn can_learner_promote_r4(&self, new_role: MemberRole) -> bool {
+        self.member_role == MemberRole::Learner
+            && new_role == MemberRole::Member
+            && self.epoch_durable()
+            && self.mark == AreaMark::None
+            && self.log.base_hash().is_some()
     }
 
     fn on_epoch_notice(
@@ -2487,10 +2519,7 @@ impl Replica {
         // A trusted learner promoted to member with no lost-superblock mark
         // never acted in `rec.epoch` before (both superblock copies say Learner
         // in an earlier epoch) and may adopt by R4 once it holds `(q, hash)`.
-        let learner_promoting = self.member_role == MemberRole::Learner
-            && new_role == MemberRole::Member
-            && self.epoch_durable()
-            && self.mark == AreaMark::None;
+        let learner_promoting = self.can_learner_promote_r4(new_role);
         // Unanchored, recovering, or still healing: enter the new epoch via R10
         // (or retire immediately if no longer listed under our own stint).
         if !learner_promoting
@@ -3476,6 +3505,7 @@ impl Replica {
         self.pending_change = None;
         self.open_entry = None;
         self.loading_open_entry = None;
+        self.loading_learner_recovered = 0;
         self.proposed_emitted = false;
         self.continued_from = None;
         self.learner_named_marks.clear();
@@ -3530,8 +3560,10 @@ impl Replica {
         self.notice_bytes = ad.record_bytes.clone();
         self.durable_notice_bytes = ad.record_bytes;
         self.has_whole_record = true;
+        self.has_durable_area = true;
         self.members = self.record.members.clone();
         self.member_role = ad.new_role;
+        self.durable_role = ad.new_role;
         self.me_pos = (ad.new_role == MemberRole::Member)
             .then(|| self.members.position_of(self.cfg.replica, self.stint))
             .flatten();
@@ -3733,12 +3765,15 @@ impl Replica {
             Pending::Superblock(state) => self.sb_durable = state,
             Pending::SuperblockWithArea {
                 state,
+                role,
                 record,
                 record_bytes,
             } => {
                 self.sb_durable = state;
+                self.durable_role = role;
                 self.durable_record = record;
                 self.durable_notice_bytes = record_bytes;
+                self.has_durable_area = true;
                 self.has_whole_record = self.durable_record.epoch == self.record.epoch;
                 let done_adopt = self.adopting.as_ref().is_some_and(
                     |a| matches!(a.phase, AdoptPhase::Writing { sb_seq } if sb_seq == seq),
@@ -3770,12 +3805,17 @@ impl Replica {
                     out,
                 );
             }
-            Pending::LoadOpenEntry { first, hash, view } => {
+            Pending::LoadOpenEntry {
+                epoch,
+                first,
+                hash,
+                view,
+            } => {
                 let bytes = match done {
                     DiskDone::Read(b) => b,
                     _ => None,
                 };
-                self.load_open_entry_done(seq, first, hash, view, bytes, out);
+                self.load_open_entry_done(seq, epoch, first, hash, view, bytes, out);
             }
             Pending::Read { first, serve } => {
                 let bytes = match done {
@@ -4465,13 +4505,13 @@ impl Replica {
     /// `incoming`, based on its durable superblock group area.
     pub fn check_join(&self, incoming: &GroupRecord) -> Result<JoinDecision, JoinError> {
         let local = GroupArea {
-            role: self.member_role,
+            role: self.durable_role,
             mark: self.mark,
             node: self.cfg.replica,
             stint: self.stint,
             record: self.durable_record.clone(),
         };
-        let existing = self.has_whole_record.then_some(&local);
+        let existing = self.has_durable_area.then_some(&local);
         check_join(self.cfg.replica, existing, incoming)
     }
 
@@ -4512,8 +4552,16 @@ impl Replica {
             MemberRole::Member => Err(ChangeError::DropRefusedMember),
             MemberRole::Learner => {
                 let floor = self.record.q;
-                for e in self.log.entries() {
-                    if e.first <= floor {
+                let entries = self.log.entries();
+                let past_bounds_floor = self
+                    .past
+                    .keys()
+                    .next()
+                    .is_some_and(|&next| next <= floor.saturating_add(1));
+                for (i, e) in entries.iter().enumerate() {
+                    let trailing_open =
+                        i + 1 == entries.len() && e.header.is_none() && !past_bounds_floor;
+                    if e.last <= floor && !trailing_open {
                         continue;
                     }
                     if e.header.is_none() {
@@ -4521,6 +4569,21 @@ impl Replica {
                     }
                     if e.marked && self.learner_named_marks.get(&e.first) != Some(&false) {
                         return Err(ChangeError::DropRefusedCounted { position: e.first });
+                    }
+                }
+                // A headerless run starting at or below `floor` in `self.past`
+                // can straddle past `floor` unless a subsequent key proves it
+                // ends at or before `floor`.
+                if let Some((&first, p)) = self.past.range(..=floor).next_back()
+                    && p.found.header.is_none()
+                {
+                    let bounded_by_floor = self
+                        .past
+                        .range(first.saturating_add(1)..)
+                        .next()
+                        .is_some_and(|(&next, _)| next <= floor.saturating_add(1));
+                    if !bounded_by_floor {
+                        return Err(ChangeError::DropRefusedCounted { position: first });
                     }
                 }
                 for (&first, p) in self.past.range(floor.saturating_add(1)..) {
@@ -7466,6 +7529,7 @@ impl Replica {
                 written: self.done_seq,
                 total: 0,
             });
+            self.note_learner_mark(first, marked, &frame);
             self.remember(first, hash, frame);
             self.counters.repaired += 1;
         } else if view == self.view && self.check_header_against_recorded(&mh) {
@@ -9017,6 +9081,7 @@ impl Replica {
             self.early.clear();
             self.cache.clear();
             self.cache_order.clear();
+            self.learner_named_marks.clear();
         }
         // What the log held after the base and does not keep goes first, so
         // that whatever a crash leaves follows the superblock it finds: the
@@ -9072,6 +9137,10 @@ impl Replica {
             self.retire_to(rec, raw, out);
             return;
         }
+        // Snapshot install supplies `id.base_hash` directly, so `base_hash` is
+        // guaranteed known after rebase; unlike `can_learner_promote_r4` (exact
+        // `rec.q`), restrict to `epoch + 1` because `id.base` may exceed `rec.q`,
+        // ensuring `first_view`'s primary is common to both lists (not this learner).
         let learner_promoting = self.member_role == MemberRole::Learner
             && new_role == MemberRole::Member
             && self.epoch_durable()
@@ -9249,6 +9318,7 @@ impl Replica {
         self.pending_change = None;
         self.open_entry = None;
         self.loading_open_entry = None;
+        self.loading_learner_recovered = 0;
         if self.proposed_emitted {
             self.proposed_emitted = false;
             out.push(Output::Proposed {
@@ -9278,6 +9348,12 @@ impl Replica {
             return true;
         }
         let next_round = self.round.saturating_add(1);
+        if self.loading_open_entry.is_some()
+            || (self.open_entry.is_none()
+                && self.log.has_marked_after(self.commit.max(self.record.q)))
+        {
+            self.loading_learner_recovered = self.loading_learner_recovered.max(next_round);
+        }
         let mut mismatch = false;
         let mut matched = false;
         if let Some(l) = self
@@ -9387,9 +9463,10 @@ impl Replica {
         if clause1_ok {
             self.end_active_hold(now);
         } else if now >= started.saturating_add(hold) {
+            let held_for = now.saturating_sub(started);
             self.end_active_hold(now);
             if let Some(p) = self.pending_change.as_mut() {
-                p.hold_cooldown_until = now.saturating_add(hold.saturating_mul(8));
+                p.hold_cooldown_until = now.saturating_add(held_for.saturating_mul(8));
             }
         }
     }
@@ -9659,6 +9736,7 @@ impl Replica {
             self.issue(
                 DiskOp::Read { first: q },
                 Pending::LoadOpenEntry {
+                    epoch: self.record.epoch,
                     first: q,
                     hash,
                     view: self.view,
@@ -9668,19 +9746,26 @@ impl Replica {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_open_entry_done(
         &mut self,
         seq: u64,
+        epoch: u32,
         first: u64,
         hash: u64,
         view: u64,
         bytes: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
-        if self.loading_open_entry == Some(first) {
+        if self.record.epoch == epoch && self.loading_open_entry == Some(first) {
             self.loading_open_entry = None;
         }
-        if !self.is_primary() || self.view != view || self.adopting.is_some() {
+        if !self.is_primary()
+            || self.record.epoch != epoch
+            || self.view != view
+            || self.adopting.is_some()
+            || first <= self.commit.max(self.record.q)
+        {
             return;
         }
         let Some(idx) = self.log.index_starting(first) else {
@@ -9734,6 +9819,8 @@ impl Replica {
         }
         self.end_active_hold(self.last_now);
         self.pending_change = None;
+        let min_round = self.loading_learner_recovered;
+        self.loading_learner_recovered = 0;
         let extra = body
             .members
             .iter()
@@ -9742,7 +9829,7 @@ impl Replica {
                 node: m.node,
                 stint: m.stint,
                 held: 0,
-                recovered_round: 0,
+                recovered_round: min_round,
             });
         let proposed_bytes = body.members.to_bytes();
         self.open_entry = Some(OpenEntry {

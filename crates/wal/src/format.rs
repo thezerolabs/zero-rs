@@ -1598,7 +1598,7 @@ fn frame_pad(layout: Layout, f: &BatchHeader) -> u32 {
 /// Appends the frame a replica's log keeps for `batch`, a batch of format
 /// 2 as replicas send it: the same header (preserving
 /// [`batch::BATCH_FLAG_GROUP`] when set) sealed under the log's secret, the
-/// same body, and zeros to the next boundary (DX15203). The body is not
+/// same body, and zero padding to the next unit boundary. The body is not
 /// checked. Returns `(header, marked)`.
 pub fn encode_replica_frame_marked(
     out: &mut Vec<u8>,

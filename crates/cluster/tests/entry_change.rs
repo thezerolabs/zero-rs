@@ -17,11 +17,12 @@ use support::{CLUSTER, MS, Store};
 use zero_rs_cluster::{
     AddressUse, AreaMark, Body, Boot, ChangeAccepted, ChangeError, ChangeKind, Config,
     DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, EntryBody, Found, GroupArea, GroupRecord, JoinDecision,
-    JoinError, LAST_VIEW, MAX_CHANGE_HOLD, MAX_REPLICAS, Member, MemberAddress, MemberChange,
-    MemberRole, Members, Message, NO_NODE, Output, QueryMode, Replica, Role, check_join,
-    compute_first_view, decode_replica_batch_header, draw_stint, encode_group_entry_batch, quorum,
+    JoinError, LAST_VIEW, MAX_CHANGE_HOLD, MAX_REPLICAS, MarkedHeader, Member, MemberAddress,
+    MemberChange, MemberRole, Members, Message, NO_NODE, Output, QueryMode, Replica, Role,
+    StorePosition, check_join, compute_first_view, decode_replica_batch_header, draw_stint,
+    encode_group_entry_batch, quorum,
 };
-use zr_base::Rng;
+use zr_base::{Rng, crc32c};
 use zr_core::record::put_group_record;
 use zr_core::{Lsn, Records, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
@@ -1143,8 +1144,8 @@ fn test4_all_single_step_refusals_and_idempotency() {
     // Two-member group: LeavingToOne when primary asks to remove itself.
     let rec_two = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x1111,
         first_view: 2,
         members: members(&[(0, 1), (1, 2)]),
     };
@@ -1167,8 +1168,8 @@ fn test4_all_single_step_refusals_and_idempotency() {
     let fifteen: Vec<(u16, u64)> = (0..MAX_REPLICAS).map(|i| (i, u64::from(i) + 1)).collect();
     let rec_full = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x1112,
         first_view: u64::from(MAX_REPLICAS),
         members: members(&fifteen),
     };
@@ -1182,8 +1183,8 @@ fn test4_all_single_step_refusals_and_idempotency() {
     // LastView and EpochExhausted.
     let rec_lv = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x1113,
         first_view: LAST_VIEW,
         members: members(&[(0, 1)]),
     };
@@ -1195,8 +1196,8 @@ fn test4_all_single_step_refusals_and_idempotency() {
 
     let rec_max_ep = GroupRecord {
         epoch: u32::MAX,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: 0x1114,
         first_view: 1,
         members: members(&[(0, 1)]),
     };
@@ -2259,4 +2260,587 @@ fn test31_clause2_blocks_three_to_four_with_one_down_and_allows_four_to_five() {
     net3.settle(60);
     assert_eq!(net3.r(p4).epoch(), 2);
     assert_eq!(net3.r(p4).member_list().len(), 5);
+}
+
+/// Regression test for S1: `Replica::check_join` refuses join for a live
+/// durable `Member` even while `has_whole_record` is temporarily false during
+/// R10 recovery, pending retirement write, or cross-epoch snapshot install.
+#[test]
+fn s1_check_join_refuses_member_during_r10_retirement_write_and_cross_epoch_snap() {
+    let m0 = members(&[(0, 0), (1, 0), (2, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let rec1 = GroupRecord {
+        epoch: 1,
+        q: 3,
+        hash: 0xaa01,
+        first_view: 4,
+        members: members(&[(0, 0), (1, 0), (2, 0), (3, 10)]),
+    };
+    let rec_retire = GroupRecord {
+        epoch: 2,
+        q: 6,
+        hash: 0xaa02,
+        first_view: 7,
+        members: members(&[(0, 0), (2, 0), (3, 10)]),
+    };
+
+    // Part A: unanchored Member receives higher-epoch notice -> enters R10 with
+    // SuperblockWithArea still in flight (`has_whole_record == false`).
+    let mut cfg = Config::new(CLUSTER, 0, 1, 1, 701);
+    quick(&mut cfg);
+    let area0 = GroupArea {
+        role: MemberRole::Member,
+        mark: AreaMark::None,
+        node: 1,
+        stint: 0,
+        record: rec0.clone(),
+    }
+    .to_arc();
+    let mut out = Vec::new();
+    let mut r = Replica::new(
+        cfg.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                recovering: true,
+                ..SuperblockState::default()
+            }),
+            area: Some(Arc::clone(&area0)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        100 * MS,
+        &mut out,
+    )
+    .unwrap();
+    out.clear();
+    r.receive(
+        101 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: 4,
+            body: Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        },
+        &mut out,
+    );
+    // SuperblockWithArea for epoch 1 has NOT completed yet!
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::SuperblockWithArea(..))))
+    );
+    assert_eq!(
+        r.check_join(&rec_retire),
+        Err(JoinError::AlreadyMember {
+            node: 1,
+            stint: 0,
+            epoch: 0,
+        })
+    );
+
+    // Part B: pending retirement SuperblockWithArea keeps durable_role == Member until Done.
+    out.clear();
+    r.receive(
+        102 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 2,
+            stint: 0,
+            view: 7,
+            body: Body::Epoch {
+                record: rec_retire.to_bytes(),
+            },
+        },
+        &mut out,
+    );
+    assert_eq!(
+        r.check_join(&rec_retire),
+        Err(JoinError::AlreadyMember {
+            node: 1,
+            stint: 0,
+            epoch: 0,
+        })
+    );
+    // Finish the earlier R10 write (epoch 1, Member), then the Retired write (epoch 2, Retired).
+    let mut d_out = Vec::new();
+    r.disk_done(103 * MS, DiskDone::Done, &mut d_out);
+    assert_eq!(
+        r.check_join(&rec_retire),
+        Err(JoinError::AlreadyMember {
+            node: 1,
+            stint: 0,
+            epoch: 1,
+        })
+    );
+    d_out.clear();
+    r.disk_done(104 * MS, DiskDone::Done, &mut d_out);
+    assert_eq!(r.check_join(&rec_retire), Ok(JoinDecision::ReplaceRetired));
+
+    // Part C: anchored Member undergoing cross-epoch R10 snapshot install (q = 3 > base = 1)
+    // still refuses join before SuperblockWithArea completes.
+    let mut b1 = Vec::new();
+    let h1 = encode_batch(&mut b1, Lsn(1), 1, 0, &payload_records(b"one"));
+    let (h1_hdr, _) = decode_replica_batch_header(&b1).unwrap();
+    let mut b2 = Vec::new();
+    let h2 = encode_batch(&mut b2, Lsn(2), 1, h1, &payload_records(b"two"));
+    let (h2_hdr, _) = decode_replica_batch_header(&b2).unwrap();
+    let ebody = EntryBody {
+        kind: ChangeKind::Add,
+        epoch: 1,
+        first_view: 4,
+        members: members(&[(0, 0), (1, 0), (2, 0), (3, 10)]),
+    };
+    let mut ebuf = Vec::new();
+    let h3 = encode_group_entry_batch(&mut ebuf, 3, 1, h2, Timestamp(5), &ebody).unwrap();
+    let (h3_hdr, _) = decode_replica_batch_header(&ebuf).unwrap();
+    let real_rec1 = ebody.into_record(3, h3);
+
+    out.clear();
+    let mut rs = Replica::new(
+        cfg,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area0),
+            batches: vec![Found {
+                first: 1,
+                header: Some(h1_hdr),
+                intact: false,
+                marked: false,
+            }],
+            repairs: true,
+        },
+        100 * MS,
+        &mut out,
+    )
+    .unwrap();
+    out.clear();
+    rs.receive(
+        101 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: 4,
+            body: Body::Epoch {
+                record: real_rec1.to_bytes(),
+            },
+        },
+        &mut out,
+    );
+    out.clear();
+    rs.receive(
+        102 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: 4,
+            body: Body::Headers {
+                normal: true,
+                log_view: 4,
+                head: 3,
+                head_hash: h3,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![
+                    MarkedHeader {
+                        header: h1_hdr,
+                        marked: false,
+                    },
+                    MarkedHeader {
+                        header: h2_hdr,
+                        marked: false,
+                    },
+                    MarkedHeader {
+                        header: h3_hdr,
+                        marked: true,
+                    },
+                ],
+            },
+        },
+        &mut out,
+    );
+    out.clear();
+    rs.receive(
+        103 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: 4,
+            body: Body::Repair {
+                first: 1,
+                hash: h1,
+                base: 1,
+                frame: None,
+            },
+        },
+        &mut out,
+    );
+    let snap = Bytes::from_static(b"snap1");
+    out.clear();
+    rs.receive(
+        104 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: 4,
+            body: Body::InstallSnap {
+                snap_lsn: 1,
+                total_len: snap.len() as u64,
+                base: 1,
+                base_hash: h1,
+                offset: 0,
+                crc: crc32c(&snap),
+                chunk: snap,
+            },
+        },
+        &mut out,
+    );
+    // Complete SnapWrite and SnapInstall, stop BEFORE SuperblockWithArea finishes.
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        rs.disk_done(105 * MS, DiskDone::Done, &mut next);
+    }
+    assert_eq!(rs.epoch(), 1);
+    assert_eq!(
+        rs.check_join(&rec_retire),
+        Err(JoinError::AlreadyMember {
+            node: 1,
+            stint: 0,
+            epoch: 0,
+        })
+    );
+}
+
+/// Regression test for S3: a learner `Recovery` arriving while an inherited
+/// open entry's `Pending::LoadOpenEntry` disk read is in flight raises the
+/// learner's required `recovered_round` so delayed pre-crash `PrepareOk`s
+/// cannot satisfy R3.
+#[test]
+fn s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok() {
+    let m0 = members(&[(0, 0), (1, 0), (2, 0)]);
+    let m1 = members(&[(0, 0), (1, 0), (2, 0), (3, 33)]);
+    let fv = compute_first_view(&m0, &m1, 0, 1).unwrap();
+    let ebody = EntryBody {
+        kind: ChangeKind::Add,
+        epoch: 1,
+        first_view: fv,
+        members: m1,
+    };
+    let mut ebuf = Vec::new();
+    let ehash = encode_group_entry_batch(&mut ebuf, 1, 1, 0, Timestamp(90), &ebody).unwrap();
+    let eframe = Bytes::from(ebuf);
+    let (eh, _) = decode_replica_batch_header(&eframe).unwrap();
+
+    let mut net = Net {
+        now: 100 * MS,
+        nodes: BTreeMap::new(),
+        wire: VecDeque::new(),
+        down: BTreeSet::new(),
+        cut: BTreeSet::new(),
+        auto_submit_change: true,
+        config_fn: quick,
+        seed: 73,
+    };
+    for id in [0u16, 1, 2] {
+        let mut cfg = Config::new(CLUSTER, 0, id, 3, 73 + u64::from(id));
+        cfg.members = Some(m0.as_slice().to_vec());
+        quick(&mut cfg);
+        let sb = SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            ..SuperblockState::default()
+        };
+        let mut store = Store::default();
+        store.superblock = Some(sb);
+        store.batches.insert(1, eframe.clone());
+        let boot = Boot {
+            superblock: Some(sb),
+            area: None,
+            batches: vec![Found {
+                first: 1,
+                header: Some(eh),
+                intact: true,
+                marked: true,
+            }],
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let replica = Replica::new(cfg, boot, net.now, &mut out).unwrap();
+        net.nodes.insert(
+            id,
+            Node {
+                replica,
+                store,
+                snaps: BTreeMap::new(),
+                incoming_snap: Vec::new(),
+                hold_disk: false,
+                pending_disk: VecDeque::new(),
+                hand_outs: Vec::new(),
+                proposed: Vec::new(),
+                members_out: Vec::new(),
+                read_ready: Vec::new(),
+                read_failed: Vec::new(),
+                sent_count: 0,
+                learner_prepare_oks: Vec::new(),
+            },
+        );
+        net.ingest(id, out);
+    }
+
+    // Drive until node 2 wins view 2 and queues DiskOp::Read { first: 1 } (LoadOpenEntry),
+    // pausing node 2's disk BEFORE that read completes.
+    net.down.insert(1);
+    let mut queued_read = false;
+    for _ in 0..80 {
+        for _ in 0..200 {
+            if net.nodes[&2]
+                .pending_disk
+                .front()
+                .is_some_and(|op| matches!(op, DiskOp::Read { first: 1 }))
+            {
+                queued_read = true;
+                break;
+            }
+            let d0 = net.flush_disk_one(0);
+            let d2 = net.flush_disk_one(2);
+            if let Some((to, msg)) = net.wire.pop_front() {
+                if !net.down.contains(&to) && net.nodes.contains_key(&to) {
+                    let mut out = Vec::new();
+                    net.nodes
+                        .get_mut(&to)
+                        .unwrap()
+                        .replica
+                        .receive(net.now, msg, &mut out);
+                    net.ingest(to, out);
+                }
+            } else if !d0 && !d2 {
+                break;
+            }
+        }
+        if queued_read {
+            break;
+        }
+        net.now += 5 * MS;
+        for id in [0u16, 2] {
+            let mut out = Vec::new();
+            net.nodes
+                .get_mut(&id)
+                .unwrap()
+                .replica
+                .tick(net.now, &mut out);
+            net.ingest(id, out);
+        }
+    }
+    assert!(queued_read, "node 2 must queue LoadOpenEntry read");
+    assert_eq!(net.r(2).role(), Role::Primary);
+    let v2 = net.r(2).view();
+
+    // While LoadOpenEntry is still pending, learner (3, 33) sends Recovery (having lost disk).
+    let mut rout = Vec::new();
+    net.nodes.get_mut(&2).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 3,
+            epoch: 0,
+            stint: 33,
+            view: 0,
+            body: Body::Recovery { nonce: 99 },
+        },
+        &mut rout,
+    );
+    net.ingest(2, rout);
+
+    // Now finish LoadOpenEntry and let backup 0 acknowledge LSN 1 (2 of 3 old, 2 of 4 new).
+    net.drain(500);
+    assert!(net.r(2).members().open_entry.is_some());
+    assert_eq!(net.r(2).epoch(), 0);
+
+    // Delayed pre-crash PrepareOk carrying round 0 (< recovered_round 1) MUST NOT count!
+    let mut pout = Vec::new();
+    net.nodes.get_mut(&2).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 3,
+            epoch: 0,
+            stint: 33,
+            view: v2,
+            body: Body::PrepareOk {
+                head: 1,
+                hash: ehash,
+                round: 0,
+                lease: 0,
+                memory: 1,
+                memory_hash: ehash,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        },
+        &mut pout,
+    );
+    net.ingest(2, pout);
+    net.drain(200);
+    assert_eq!(
+        net.r(2).epoch(),
+        0,
+        "stale round-0 learner PrepareOk must not commit open entry"
+    );
+    assert_eq!(net.r(2).members().open_entry.unwrap().new_have, 2);
+
+    // Advance one heartbeat (round >= 1) and deliver fresh round-1 PrepareOk -> commits epoch 1!
+    net.step_ms(15);
+    let mut pout2 = Vec::new();
+    net.nodes.get_mut(&2).unwrap().replica.receive(
+        net.now,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 3,
+            epoch: 0,
+            stint: 33,
+            view: v2,
+            body: Body::PrepareOk {
+                head: 1,
+                hash: ehash,
+                round: 1,
+                lease: 0,
+                memory: 1,
+                memory_hash: ehash,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        },
+        &mut pout2,
+    );
+    net.ingest(2, pout2);
+    net.drain(500);
+    assert_eq!(net.r(2).epoch(), 1);
+}
+
+/// Regression test for B2: a cold-cache promoting learner adopts by R4 on its
+/// very first `Epoch` notice after `Pending::VerifyNotice` reads the marked
+/// entry from disk.
+#[test]
+fn b2_cold_cache_promoting_learner_adopts_on_first_epoch_notice() {
+    let m0 = members(&[(0, 0), (1, 0), (2, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let m1 = members(&[(0, 0), (1, 0), (2, 0), (3, 44)]);
+    let fv = compute_first_view(&m0, &m1, 0, 1).unwrap();
+    let ebody = EntryBody {
+        kind: ChangeKind::Add,
+        epoch: 1,
+        first_view: fv,
+        members: m1,
+    };
+    let mut ebuf = Vec::new();
+    let ehash = encode_group_entry_batch(&mut ebuf, 1, 1, 0, Timestamp(123), &ebody).unwrap();
+    let eframe = Bytes::from(ebuf);
+    let (eh, _) = decode_replica_batch_header(&eframe).unwrap();
+    let rec1 = ebody.into_record(1, ehash);
+
+    // Boot learner (3, 44) cold from disk holding the marked entry at q = 1 (empty cache).
+    let mut cfg = Config::new(CLUSTER, 0, 3, 1, 440);
+    quick(&mut cfg);
+    let area = GroupArea::new_learner(3, 44, rec0).unwrap().to_arc();
+    let mut out = Vec::new();
+    let mut learner = Replica::new(
+        cfg,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                recovering: true,
+                ..SuperblockState::default()
+            }),
+            area: Some(area),
+            batches: vec![Found {
+                first: 1,
+                header: Some(eh),
+                intact: true,
+                marked: true,
+            }],
+            repairs: true,
+        },
+        100 * MS,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(learner.member_role(), MemberRole::Learner);
+    assert_eq!(learner.epoch(), 0);
+
+    // Deliver a SINGLE Epoch notice promoting learner (3, 44) -> must read q = 1 and adopt!
+    out.clear();
+    learner.receive(
+        101 * MS,
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: 0,
+            epoch: 1,
+            stint: 0,
+            view: fv,
+            body: Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        },
+        &mut out,
+    );
+    let mut saw_read = false;
+    let mut q: VecDeque<DiskOp> = out
+        .drain(..)
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    while let Some(op) = q.pop_front() {
+        let done = match op {
+            DiskOp::Read { first: 1 } => {
+                saw_read = true;
+                DiskDone::Read(Some(eframe.clone()))
+            }
+            _ => DiskDone::Done,
+        };
+        let mut next = Vec::new();
+        learner.disk_done(102 * MS, done, &mut next);
+        for o in next {
+            if let Output::Disk(dop) = o {
+                q.push_back(dop);
+            }
+        }
+    }
+    assert!(saw_read, "cold learner must read entry from disk to verify");
+    assert_eq!(learner.epoch(), 1, "must adopt on the very first notice");
+    assert_eq!(learner.member_role(), MemberRole::Member);
+    assert_eq!(learner.commit(), Lsn(1));
 }

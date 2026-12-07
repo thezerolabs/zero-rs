@@ -632,10 +632,11 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
     let clock = SimClock::new(0);
     let disk = SimDisk::new(909, clock);
     let m1 = addressed(&[(0, 1), (1, 2), (2, 10)]);
+    let base_hash = 0x1111u64;
     let rec1 = GroupRecord {
         epoch: 1,
-        q: 0,
-        hash: 0,
+        q: 1,
+        hash: base_hash,
         first_view: 3,
         members: m1,
     };
@@ -644,7 +645,7 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
     let (mut store, _, _) = BatchStore::boot(disk.dir(LOG), disk.dir(META)).expect("boot");
     assert!(matches!(
         store.run(DiskOp::SuperblockWithArea(
-            state(3, 0, 0, 0, 0),
+            state(3, 1, base_hash, 1, base_hash),
             Arc::clone(&a1)
         )),
         DiskDone::Done
@@ -670,8 +671,8 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
     assert_eq!(rep.stint(), 10);
     assert_eq!(rep.epoch(), 1);
 
-    // Build real marked entries: epoch 2 removes node 2 (stint 10) at q = 1,
-    // and epoch 3 rejoins node 2 with new stint 777 at q = 2.
+    // Build real marked entries above base q = 1: epoch 2 removes node 2
+    // (stint 10) at q = 2, and epoch 3 rejoins node 2 with new stint 777 at q = 3.
     let e2_body = EntryBody {
         kind: ChangeKind::Remove,
         epoch: 2,
@@ -679,9 +680,10 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
         members: addressed(&[(0, 1), (1, 2)]),
     };
     let mut e2_buf = Vec::new();
-    let h1 = encode_group_entry_batch(&mut e2_buf, 1, 3, 0, Timestamp(10), &e2_body).unwrap();
+    let h2 =
+        encode_group_entry_batch(&mut e2_buf, 2, 3, base_hash, Timestamp(10), &e2_body).unwrap();
     let e2_frame = Bytes::from(e2_buf);
-    let (hdr1, m1_flag) = decode_replica_batch_header(&e2_frame).unwrap();
+    let (hdr2, m2_flag) = decode_replica_batch_header(&e2_frame).unwrap();
 
     let e3_body = EntryBody {
         kind: ChangeKind::Add,
@@ -690,10 +692,10 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
         members: addressed(&[(0, 1), (1, 2), (2, 777)]),
     };
     let mut e3_buf = Vec::new();
-    let h2 = encode_group_entry_batch(&mut e3_buf, 2, 6, h1, Timestamp(20), &e3_body).unwrap();
+    let h3 = encode_group_entry_batch(&mut e3_buf, 3, 6, h2, Timestamp(20), &e3_body).unwrap();
     let e3_frame = Bytes::from(e3_buf);
-    let (hdr2, m2_flag) = decode_replica_batch_header(&e3_frame).unwrap();
-    let rec3 = e3_body.into_record(2, h2);
+    let (hdr3, m3_flag) = decode_replica_batch_header(&e3_frame).unwrap();
+    let rec3 = e3_body.into_record(3, h3);
 
     out.clear();
     rep.receive(
@@ -723,36 +725,36 @@ fn test9_old_disk_with_one_damaged_superblock_copy_keeps_old_stint_and_retires()
             }
             Output::Send { to: 0, message } => {
                 let reply = match message.body {
-                    Body::HeadersRequest { after: 0 } => Some(Body::Headers {
+                    Body::HeadersRequest { after: 1 } => Some(Body::Headers {
                         normal: true,
                         log_view: 9,
-                        head: 2,
-                        head_hash: h2,
-                        after: 0,
-                        after_hash: 0,
-                        base: 0,
-                        base_hash: 0,
+                        head: 3,
+                        head_hash: h3,
+                        after: 1,
+                        after_hash: base_hash,
+                        base: 1,
+                        base_hash,
                         headers: vec![
-                            MarkedHeader {
-                                header: hdr1,
-                                marked: m1_flag,
-                            },
                             MarkedHeader {
                                 header: hdr2,
                                 marked: m2_flag,
                             },
+                            MarkedHeader {
+                                header: hdr3,
+                                marked: m3_flag,
+                            },
                         ],
-                    }),
-                    Body::RepairRequest { first: 1, hash } if hash == h1 => Some(Body::Repair {
-                        first: 1,
-                        hash: h1,
-                        base: 0,
-                        frame: Some(e2_frame.clone()),
                     }),
                     Body::RepairRequest { first: 2, hash } if hash == h2 => Some(Body::Repair {
                         first: 2,
                         hash: h2,
-                        base: 0,
+                        base: 1,
+                        frame: Some(e2_frame.clone()),
+                    }),
+                    Body::RepairRequest { first: 3, hash } if hash == h3 => Some(Body::Repair {
+                        first: 3,
+                        hash: h3,
+                        base: 1,
                         frame: Some(e3_frame.clone()),
                     }),
                     _ => None,
