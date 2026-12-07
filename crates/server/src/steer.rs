@@ -11,7 +11,7 @@
 use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use mio::Waker;
@@ -48,6 +48,12 @@ pub(crate) struct Passed {
 #[derive(Clone)]
 struct Door {
     queue: SyncSender<Passed>,
+    /// Permits currently reserved for queued or in-flight datagrams so full
+    /// queues drop before copying or allocating `Vec<u8>`.
+    queued: Arc<AtomicUsize>,
+    /// Set when the receiving edge's [`Steer`] drops so stopped targets drop
+    /// before copying or allocating.
+    closed: Arc<AtomicBool>,
     /// Set once something is passed, until the edge looks.
     knocked: Arc<AtomicBool>,
     waker: Arc<Waker>,
@@ -61,10 +67,18 @@ pub(crate) struct Steer {
     /// Every edge's door, by index.
     doors: Vec<Door>,
     inbox: Receiver<Passed>,
+    queued: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
     knocked: Arc<AtomicBool>,
     /// The datagrams this edge dropped instead of passing them on. Only the
     /// edge's own thread passes datagrams on and reads this.
     dropped: Cell<u64>,
+}
+
+impl Drop for Steer {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 impl Steer {
@@ -74,23 +88,29 @@ impl Steer {
             .iter()
             .map(|waker| {
                 let (queue, inbox) = sync_channel(WAITING);
+                let queued = Arc::new(AtomicUsize::new(0));
+                let closed = Arc::new(AtomicBool::new(false));
                 let knocked = Arc::new(AtomicBool::new(false));
                 let door = Door {
                     queue,
+                    queued: queued.clone(),
+                    closed: closed.clone(),
                     knocked: knocked.clone(),
                     waker: waker.clone(),
                 };
-                (door, (inbox, knocked))
+                (door, (inbox, queued, closed, knocked))
             })
             .unzip();
         inboxes
             .into_iter()
             .enumerate()
-            .map(|(member, (inbox, knocked))| Steer {
+            .map(|(member, (inbox, queued, closed, knocked))| Steer {
                 member,
                 group: group.clone(),
                 doors: doors.clone(),
                 inbox,
+                queued,
+                closed,
                 knocked,
                 dropped: Cell::new(0),
             })
@@ -105,20 +125,32 @@ impl Steer {
     }
 
     /// Passes a datagram to edge `to`, and wakes it unless it was woken
-    /// already. The datagram is dropped, and counted, when too many wait
-    /// for that edge, it has stopped, or it is longer than any endpoint
-    /// lets its peers send.
+    /// already. The datagram is dropped without copying or allocating, and
+    /// counted, when too many wait for that edge, it has stopped, or it is
+    /// longer than any endpoint lets its peers send.
     pub(crate) fn pass(&self, to: usize, arrival: Arrival, data: &[u8]) {
         let door = self.doors.get(to).filter(|_| data.len() <= LONGEST);
         let Some(door) = door else {
             self.dropped.set(self.dropped.get() + 1);
             return;
         };
+        if door.closed.load(Ordering::Acquire)
+            || door
+                .queued
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < WAITING).then_some(n + 1)
+                })
+                .is_err()
+        {
+            self.dropped.set(self.dropped.get() + 1);
+            return;
+        }
         let passed = Passed {
             arrival,
             data: data.to_vec(),
         };
         if door.queue.try_send(passed).is_err() {
+            door.queued.fetch_sub(1, Ordering::Release);
             self.dropped.set(self.dropped.get() + 1);
             return;
         }
@@ -145,7 +177,9 @@ impl Steer {
 
     /// The next datagram passed to this edge, if there is one.
     pub(crate) fn take(&self) -> Option<Passed> {
-        self.inbox.try_recv().ok()
+        let passed = self.inbox.try_recv().ok()?;
+        self.queued.fetch_sub(1, Ordering::Release);
+        Some(passed)
     }
 }
 
@@ -199,8 +233,38 @@ mod tests {
         // What was dropped is counted by the edge that dropped it.
         assert_eq!(steers[1].dropped(), 0);
         // And one for an edge that has stopped, whose queue is gone.
+        assert_eq!(steers[1].queued.load(Ordering::Acquire), WAITING - 1);
+        let closed = steers[1].closed.clone();
+        let queued = steers[1].queued.clone();
         drop(steers.pop());
+        assert!(closed.load(Ordering::Acquire));
         steers[0].pass(1, arrival, &datagram);
         assert_eq!(steers[0].dropped(), 4);
+        assert_eq!(queued.load(Ordering::Acquire), WAITING - 1);
+    }
+
+    #[test]
+    fn queued_permit_count_returns_to_zero_when_drained() {
+        let (steers, _polls) = two_edges();
+        let arrival = Arrival {
+            listener: 0,
+            peer: "127.0.0.1:4433".parse().unwrap(),
+            local_ip: None,
+            ecn: None,
+        };
+        let datagram = [3u8; 64];
+        for _ in 0..WAITING + 10 {
+            steers[0].pass(1, arrival, &datagram);
+        }
+        assert_eq!(steers[0].dropped(), 10);
+        assert_eq!(steers[1].queued.load(Ordering::Acquire), WAITING);
+        let mut taken = 0;
+        while steers[1].take().is_some() {
+            taken += 1;
+        }
+        assert_eq!(taken, WAITING);
+        assert_eq!(steers[1].queued.load(Ordering::Acquire), 0);
+        assert!(steers[1].take().is_none());
+        assert_eq!(steers[1].queued.load(Ordering::Acquire), 0);
     }
 }
