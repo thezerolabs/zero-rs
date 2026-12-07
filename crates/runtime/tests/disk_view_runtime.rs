@@ -174,7 +174,7 @@ fn accept_remind(rt: &Runtime<Ledger>, key: &str, id: u64, note: Vec<u8>) -> Lsn
             key,
             Command::Remind {
                 id,
-                after: 900_000_000,
+                after: 3_600_000_000_000,
                 note,
             },
         )
@@ -416,6 +416,8 @@ fn rotted_view_out_of_service_alone_and_never_silent() {
         .get(0, b"reminder/000001")
         .expect_err("marked view keeps refusing");
     assert!(matches!(get_err, StoreError::Corrupt(ref m) if m == &mark));
+    drop(bad_view);
+    drop(good_view);
     rt.shutdown();
 
     // Restart with the log already released past accounts's checkpoint:
@@ -982,9 +984,13 @@ fn single_node_online_backup_anchor_format1_and_released_batch() {
     let v_acc = rt.handle().view("accounts").unwrap();
     let v_alice = rt.handle().view("alice_only").unwrap();
 
-    // LSN 1 touches alice so alice_only stops at checkpoint 1.
+    // LSN 1 touches alice; wait for alice_only to commit LSN 1 alone before appending
+    // bob-only records so ViewFollower does not fold LSNs 1..=5 into a single commit.
     let first_lsn = accept_deposit(&rt, "alice", 10);
     assert_eq!(first_lsn, Lsn(1));
+    wait_for("alice_only commits Lsn(1)", || {
+        v_alice.checkpoint(0).unwrap() == Lsn(1)
+    });
     let mut last = first_lsn;
     for i in 2..=5u64 {
         last = accept_deposit(&rt, "bob", i);
@@ -1024,6 +1030,7 @@ fn single_node_online_backup_anchor_format1_and_released_batch() {
     let online_tip = vh_acc.backup(0).expect("online tip backup");
     assert_eq!(online_tip.position, last);
     let tip_anchor = online_tip.anchor.expect("tip anchor");
+    drop((v_acc, v_alice, vh_acc, vh_alice));
     rt.shutdown();
 
     // Offline backup reads the exact same anchor from WalReader.

@@ -449,9 +449,16 @@ fn group_online_backup_carries_anchor_and_released_batch_refused_for_peer() {
         })
         .collect();
 
-    // LSN 1 is for alice so alice_only stops at checkpoint 1.
+    // LSN 1 is for alice; wait for alice_only to commit LSN 1 alone before appending
+    // bob-only deposits so ViewFollower does not batch LSN 1 with later commits.
+    let v0_acc = nodes[0].handle().view("accounts").unwrap();
+    let v0_alice = nodes[0].handle().view("alice_only").unwrap();
+    let v1_acc = nodes[1].handle().view("accounts").unwrap();
     let (_, first_lsn, _) = deposit_strict(&nodes, "alice", 1, 10, true);
     assert_eq!(first_lsn, Lsn(1));
+    wait_for("node 0 alice_only commits Lsn(1)", || {
+        v0_alice.checkpoint(0).unwrap() == Lsn(1)
+    });
 
     // Advance with bob-only deposits so snapshots pass LSN 1 and release batch 1.
     let mut last = first_lsn;
@@ -461,21 +468,22 @@ fn group_online_backup_carries_anchor_and_released_batch_refused_for_peer() {
     }
 
     // Wait for node 0's views to settle and batch 1 file to be released.
-    let v0_acc = nodes[0].handle().view("accounts").unwrap();
-    let v0_alice = nodes[0].handle().view("alice_only").unwrap();
-    let v1_acc = nodes[1].handle().view("accounts").unwrap();
+    let log0_live = disks[0]
+        .dir("node")
+        .open_subdir("p0000")
+        .unwrap()
+        .expect("p0000")
+        .open_subdir("replica")
+        .unwrap()
+        .expect("replica")
+        .open_subdir("batches")
+        .unwrap()
+        .expect("batches");
     wait_for("replicas caught up and batch 1 released", || {
         v0_acc.checkpoint(0).unwrap() == last
             && v1_acc.checkpoint(0).unwrap() == last
             && v0_alice.checkpoint(0).unwrap() == Lsn(1)
-            && !disks[0]
-                .dir("node")
-                .subdir("p0000")
-                .unwrap()
-                .subdir("log")
-                .unwrap()
-                .exists("00000000000000000001.frame")
-                .unwrap()
+            && !log0_live.exists("00000000000000000001.frame").unwrap()
     });
 
     // Online backup of accounts on node 0 at `last` carries the exact batch anchor.
@@ -493,6 +501,7 @@ fn group_online_backup_carries_anchor_and_released_batch_refused_for_peer() {
     assert_eq!(online_released.position, Lsn(1));
     assert_eq!(online_released.anchor, None);
 
+    drop((v0_acc, v0_alice, v1_acc, h0_acc, h0_alice));
     for node in nodes {
         node.shutdown();
     }
@@ -501,16 +510,26 @@ fn group_online_backup_carries_anchor_and_released_batch_refused_for_peer() {
     // directly, and confirm node 1's log has the exact same anchor.
     let log0 = disks[0]
         .dir("node")
-        .subdir("p0000")
+        .open_subdir("p0000")
         .unwrap()
-        .subdir("log")
-        .unwrap();
+        .expect("p0000")
+        .open_subdir("replica")
+        .unwrap()
+        .expect("replica")
+        .open_subdir("batches")
+        .unwrap()
+        .expect("batches");
     let log1 = disks[1]
         .dir("node")
-        .subdir("p0000")
+        .open_subdir("p0000")
         .unwrap()
-        .subdir("log")
-        .unwrap();
+        .expect("p0000")
+        .open_subdir("replica")
+        .unwrap()
+        .expect("replica")
+        .open_subdir("batches")
+        .unwrap()
+        .expect("batches");
     let mut r0 = BatchReader::new(log0);
     let mut r1 = BatchReader::new(log1);
     assert_eq!(r0.anchor(Lsn(1)).unwrap(), None);
