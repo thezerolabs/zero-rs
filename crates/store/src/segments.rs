@@ -315,7 +315,7 @@ fn relax_incomplete_grouped_wave(
     };
     let last_mark = scans.iter().enumerate().rev().find_map(|(si, scan)| {
         scan.items.iter().rev().find_map(|it| match &it.kind {
-            ItemKind::Mark(m) => Some((si, it.at, *m)),
+            ItemKind::Mark(m) => Some((si, it.at, m)),
             _ => None,
         })
     });

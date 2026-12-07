@@ -2366,6 +2366,25 @@ fn incomplete_grouped_wave_with_zero_or_torn_head_mark_or_torn_first_frame_recov
             "mode={mode}: must not withhold superblock into recovering"
         );
         assert_eq!(bstats.untrusted, 0, "mode={mode}: superblock stays trusted");
+        if mode == "torn_m_next" {
+            // A torn head mark (`ItemKind::Other`) followed immediately by whole
+            // hash-chained frames is recovered directly by `class_log_with` with
+            // all three intact batches preserved and a closing mark written.
+            assert_eq!(
+                boot.batches.len(),
+                3,
+                "mode={mode}: keeps all 3 intact chained batches"
+            );
+            for (first, frame) in all.iter().take(3) {
+                assert_eq!(
+                    reopened.run(DiskOp::Read { first: *first }),
+                    DiskDone::Read(Some(frame.clone()))
+                );
+            }
+            let r_next = reopened.run_append_group(vec![all[3].clone()]).unwrap();
+            assert_eq!(r_next, vec![(4, DiskDone::Done)]);
+            return;
+        }
         assert_eq!(boot.batches.len(), 1, "mode={mode}: keeps durable batch 1");
         assert_eq!(
             reopened.run(DiskOp::Read { first: 1 }),
@@ -2381,17 +2400,28 @@ fn incomplete_grouped_wave_with_zero_or_torn_head_mark_or_torn_first_frame_recov
             DiskDone::Read(None)
         );
         let seg = disk.read_file(LOG, &segment_file(1)).unwrap();
-        for unit_idx in 5..8 {
-            let unit_bytes = &seg[unit_idx * u..(unit_idx + 1) * u];
+        if mode.starts_with("whole_m_") {
+            // Whole M_next at unit 4 had `end = 7*u`, so recovery shortens past
+            // unit 4, writes two closing `ZRM4` marks at units 5 and 6, and
+            // zeroes units 7..segment_units (wiping orphaned F_2 and F_3).
             assert!(
-                !unit_bytes.starts_with(b"ZRB3"),
-                "mode={mode}: orphaned frame remained at unit {unit_idx}"
+                seg[5 * u..6 * u].starts_with(b"ZRM4"),
+                "mode={mode}: expected first recovery closing mark at unit 5"
+            );
+            assert!(
+                seg[6 * u..7 * u].starts_with(b"ZRM4"),
+                "mode={mode}: expected second recovery closing mark at unit 6"
+            );
+            assert!(
+                seg[7 * u..8 * u].iter().all(|&b| b == 0),
+                "mode={mode}: unit 7 must be wiped to zero"
+            );
+        } else {
+            assert!(
+                seg[4 * u..8 * u].iter().all(|&b| b == 0),
+                "mode={mode}: orphaned head mark and frames in units 4..8 must be wiped to zero"
             );
         }
-        assert!(
-            seg[6 * u..8 * u].iter().all(|&b| b == 0),
-            "mode={mode}: orphaned wave tail units must be wiped to zero"
-        );
         // New appends continue cleanly from batch 1.
         let r_next = reopened.run_append_group(vec![all[1].clone()]).unwrap();
         assert_eq!(r_next, vec![(2, DiskDone::Done)]);

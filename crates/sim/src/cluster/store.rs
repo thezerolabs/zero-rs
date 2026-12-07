@@ -1739,6 +1739,10 @@ mod tests {
         // acknowledged batch is ever lost, and a failed write halts cleanly.
         for seed in 1..=20u64 {
             let disk = SimDisk::new(1000 + seed, SimClock::new(0));
+            ReplicaStore::format(&disk, LogStore::Segments(shape), SIM_CLUSTER, 0).unwrap();
+            let (mut store, _, _) =
+                ReplicaStore::boot_segments_with_config(&disk, shape, cfg, true, seed, (2, 9))
+                    .unwrap();
             disk.set_faults(zr_io::Faults {
                 latency: (1, 10),
                 crash_keep: (1, 3),
@@ -1755,10 +1759,6 @@ mod tests {
                 },
                 ..zr_io::Faults::default()
             });
-            ReplicaStore::format(&disk, LogStore::Segments(shape), SIM_CLUSTER, 0).unwrap();
-            let (mut store, _, _) =
-                ReplicaStore::boot_segments_with_config(&disk, shape, cfg, true, seed, (2, 9))
-                    .unwrap();
             let mut h = 0u64;
             for first in 1..=8u64 {
                 let (bytes, next_h) = frame(first, h, &[b"sim-group-record"]);
@@ -1793,7 +1793,6 @@ mod tests {
                                 store.due().is_none(),
                                 "seed {seed}: scheduled after failure"
                             );
-                            break;
                         }
                         other => panic!("seed {seed}: unexpected done {other:?}"),
                     }

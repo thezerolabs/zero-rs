@@ -40,6 +40,9 @@ fn steady_election(c: &mut ReplicaConfig) {
     c.heartbeat = 25 * MS;
     c.election_timeout = 2_000 * MS;
     c.request_timeout = 50 * MS;
+    // Disable the 10 ms background scrub read so periodic `DiskOp::Read` ops
+    // do not interleave with the deterministic append-grouping burst under load.
+    c.scrub_interval = 0;
 }
 
 enum Node {
@@ -53,6 +56,8 @@ struct Net {
     cut: Mutex<Vec<bool>>,
     record_prepare_ok: AtomicBool,
     prepare_oks: Mutex<Vec<Vec<u64>>>,
+    committed_to: Mutex<Vec<u64>>,
+    prepares_to: Mutex<Vec<u64>>,
 }
 
 impl Net {
@@ -62,6 +67,8 @@ impl Net {
             cut: Mutex::new(vec![false; n]),
             record_prepare_ok: AtomicBool::new(false),
             prepare_oks: Mutex::new(vec![Vec::new(); n]),
+            committed_to: Mutex::new(vec![0; n]),
+            prepares_to: Mutex::new(vec![0; n]),
         })
     }
 
@@ -71,6 +78,14 @@ impl Net {
 
     fn prepare_oks_from(&self, node: usize) -> Vec<u64> {
         lock(&self.prepare_oks)[node].clone()
+    }
+
+    fn commit_seen_by(&self, node: usize) -> u64 {
+        lock(&self.committed_to)[node]
+    }
+
+    fn prepares_sent_to(&self, node: usize) -> u64 {
+        lock(&self.prepares_to)[node]
     }
 
     fn links(self: &Arc<Net>, me: u16) -> Arc<dyn PeerLinks> {
@@ -114,9 +129,25 @@ impl PeerLinks for NetLinks {
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         if self.net.record_prepare_ok.load(Ordering::SeqCst)
             && let Ok(decoded) = Message::decode_at(version, &message)
-            && let Body::PrepareOk { head, .. } = decoded.body
         {
-            lock(&self.net.prepare_oks)[usize::from(self.me)].push(head);
+            match decoded.body {
+                Body::PrepareOk { head, .. } => {
+                    lock(&self.net.prepare_oks)[usize::from(self.me)].push(head);
+                }
+                Body::Prepare { .. } => {
+                    let mut count = lock(&self.net.prepares_to);
+                    if let Some(slot) = count.get_mut(usize::from(to)) {
+                        *slot += 1;
+                    }
+                }
+                Body::Commit { commit, .. } => {
+                    let mut seen = lock(&self.net.committed_to);
+                    if let Some(slot) = seen.get_mut(usize::from(to)) {
+                        *slot = (*slot).max(commit);
+                    }
+                }
+                _ => {}
+            }
         }
         {
             let cut = lock(&self.net.cut);
@@ -379,31 +410,57 @@ fn queued_segment_appends_group_in_one_round_with_fifo_prefix_ordering() {
     assert_eq!(balance(&nodes, "alice").1, 10);
     let backup = (leader + 1) % 3;
     let backup_rt = nodes[backup].as_ref().expect("backup running");
-    wait_until("backup completes warm-up batch and spare", || {
+    wait_until(
+        "backup completes warm-up batch, commit superblock, and spare",
+        || {
+            let g = group_stats(backup_rt);
+            g.disk.appends >= 1
+                && g.disk.segments.prepared >= 2
+                && net.commit_seen_by(backup) >= 1
+                && g.disk.others >= 1
+                && g.hand.disk_done == g.hand.disk_given
+        },
+    );
+    // Allow any final superblock commit from the warm-up round to settle before pausing writes.
+    std::thread::sleep(Duration::from_millis(20));
+    wait_until("backup disk queue settled", || {
         let g = group_stats(backup_rt);
-        g.disk.appends >= 1
-            && g.disk.segments.prepared >= 2
-            && g.hand.disk_done == g.hand.disk_given
+        g.hand.disk_done == g.hand.disk_given
     });
     let before = group_stats(backup_rt);
+    let before_prepares = net.prepares_sent_to(backup);
 
-    // Hold backup's asynchronous writes at SimClock = 0 while the remaining
-    // quorum commits 6 sequential single-record batches so appends 3..=7 queue
-    // behind in-flight append 2 on backup's disk thread.
+    // Hold backup's asynchronous writes at SimClock = 0, issue batch 2 alone
+    // until wave 1 is confirmed in flight, then commit batches 3..=7 so they
+    // are swept into `SegmentStore`'s grouped queue behind paused wave 1.
     disks[backup].set_faults(Faults {
         latency: (1_000, 1_000),
         ..Faults::default()
     });
-    for i in 2..=7u64 {
+    assert_eq!(deposit(&nodes, "alice", 2, 10).1, 20);
+    wait_until("backup wave 1 paused in flight", || {
+        group_stats(backup_rt).disk.segments.step_waits > before.disk.segments.step_waits
+    });
+    let after_wave1 = group_stats(backup_rt);
+    for i in 3..=7u64 {
         let (_, total) = deposit(&nodes, "alice", u128::from(i), 10);
         assert_eq!(total, i * 10);
     }
-    wait_until("backup queues all 6 appends", || {
-        group_stats(backup_rt).hand.disk_given >= before.hand.disk_given + 6
+    wait_until("backup receives and queues batches 3..=7", || {
+        let g = group_stats(backup_rt);
+        net.prepares_sent_to(backup) >= before_prepares + 6
+            && g.hand.delivered >= after_wave1.hand.delivered + 5
+            && g.hand.disk_given >= before.hand.disk_given + 6
+    });
+    let after_queued_waits = group_stats(backup_rt).disk.segments.step_waits;
+    // Wait two disk-loop poll cycles so `run_segment_append_group` sweeps
+    // queued appends 3..=7 into `SegmentStore` before wave 1 settles.
+    wait_until("disk thread sweeps queued appends into AppendGroup", || {
+        group_stats(backup_rt).disk.segments.step_waits >= after_queued_waits + 2
     });
 
-    // Release the paused write; backup's disk thread drains queued appends into
-    // one coalesced frame write carrying the previous wave's completion mark.
+    // Release the paused write; backup settles wave 1 and immediately issues
+    // wave 2 carrying wave 1's completion mark plus coalesced batches 3..=7.
     disks[backup].set_faults(Faults {
         latency: (0, 0),
         ..Faults::default()
@@ -486,21 +543,42 @@ fn backup_prepare_ok_covers_only_unbroken_durable_prefix_on_mid_group_failure() 
         let g = group_stats(backup_rt);
         g.disk.appends >= 1
             && g.disk.segments.prepared >= 2
+            && net.commit_seen_by(backup) >= 1
+            && g.disk.others >= 1
             && g.hand.disk_done == g.hand.disk_given
     });
+    std::thread::sleep(Duration::from_millis(20));
+    wait_until("backup disk queue settled", || {
+        let g = group_stats(backup_rt);
+        g.hand.disk_done == g.hand.disk_given
+    });
     let before = group_stats(backup_rt);
+    let before_prepares = net.prepares_sent_to(backup);
 
-    // Pause wave 1 (batch 2) on backup while quorum commits batches 2..=6.
+    // Pause wave 1 (batch 2) on backup until in flight, then commit batches 3..=6
+    // so they are swept into the grouped queue behind wave 1.
     disks[backup].set_faults(Faults {
         latency: (1_000, 1_000),
         ..Faults::default()
     });
-    for i in 2..=6u64 {
+    assert_eq!(deposit(&nodes, "acct", 2, 10).1, 20);
+    wait_until("backup wave 1 paused in flight", || {
+        group_stats(backup_rt).disk.segments.step_waits > before.disk.segments.step_waits
+    });
+    let after_wave1 = group_stats(backup_rt);
+    for i in 3..=6u64 {
         let (_, total) = deposit(&nodes, "acct", u128::from(i), 10);
         assert_eq!(total, i * 10);
     }
-    wait_until("backup queues batches 2..=6", || {
-        group_stats(backup_rt).hand.disk_given >= before.hand.disk_given + 5
+    wait_until("backup queues batches 3..=6", || {
+        let g = group_stats(backup_rt);
+        net.prepares_sent_to(backup) >= before_prepares + 5
+            && g.hand.delivered >= after_wave1.hand.delivered + 4
+            && g.hand.disk_given >= before.hand.disk_given + 5
+    });
+    let after_queued_waits = group_stats(backup_rt).disk.segments.step_waits;
+    wait_until("disk thread sweeps queued appends", || {
+        group_stats(backup_rt).disk.segments.step_waits >= after_queued_waits + 2
     });
 
     // Settle wave 1 (batch 2) so wave 2 (shared mark for batch 2 + frames 3..=6)
@@ -509,7 +587,7 @@ fn backup_prepare_ok_covers_only_unbroken_durable_prefix_on_mid_group_failure() 
     disks[backup].clock().advance_to(1_000);
     wait_until("wave 1 settled and wave 2 in flight", || {
         group_stats(backup_rt).disk.segments.groups_submitted
-            >= before.disk.segments.groups_submitted + 1
+            > before.disk.segments.groups_submitted
     });
     disks[backup].fail_next_writes_in("node/p0000/replica/batches", 1);
     disks[backup].set_faults(Faults {
@@ -591,6 +669,14 @@ fn segment_store_halts_fail_stop_with_zero_retries_on_write_failure() {
         group_stats(n0).disk.segments.prepared >= 2
     });
 
+    // Ensure the simulated disk does not gamble failed partial writes into durable
+    // storage at failure time, so the unacknowledged batch does not survive crash.
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        crash_keep: (0, 1),
+        crash_tear: (0, 1),
+        ..Faults::default()
+    });
     disk.fail_next_writes_in("node/p0000/replica/batches", 1);
     let failed_outcome = answered(n0.handle().command_once(
         "alice",
