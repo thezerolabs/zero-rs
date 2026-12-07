@@ -1398,6 +1398,8 @@ dependencies = [
  "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",
+ "zero-rs-io",
+ "zero-rs-wire",
 ]
 
 [[package]]
