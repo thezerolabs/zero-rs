@@ -7066,8 +7066,8 @@ mod tests {
 
     #[test]
     fn every_struct_a_command_or_a_push_moves_is_its_size_at_base() {
-        assert_eq!(std::mem::size_of::<Outcome<Ledger>>(), 96);
+        assert_eq!(std::mem::size_of::<Outcome<Ledger>>(), 88);
         assert_eq!(std::mem::size_of::<crate::catchup::Parked>(), 56);
-        assert_eq!(std::mem::size_of::<Held<Ledger, u64>>(), 136);
+        assert_eq!(std::mem::size_of::<Held<Ledger, u64>>(), 128);
     }
 }
