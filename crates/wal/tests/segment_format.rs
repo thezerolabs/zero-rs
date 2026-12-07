@@ -91,12 +91,20 @@ fn two_frames() -> (Vec<u8>, BatchHeader, BatchHeader) {
     mark(0, 0, 1, 3).encode(layout(), &mut bytes);
     bytes.extend_from_slice(&first);
     let mut alone = mark(1, a.hash(), 3, 4);
-    alone.copies.push(HeaderCopy { unit: 2, header: a });
+    alone.copies.push(HeaderCopy {
+        unit: 2,
+        header: a,
+        marked: false,
+    });
     alone.encode(layout(), &mut bytes);
     mark(1, a.hash(), 4, 7).encode(layout(), &mut bytes);
     bytes.extend_from_slice(&second);
     let mut alone = mark(2, b.hash(), 7, 8);
-    alone.copies.push(HeaderCopy { unit: 5, header: b });
+    alone.copies.push(HeaderCopy {
+        unit: 5,
+        header: b,
+        marked: false,
+    });
     alone.encode(layout(), &mut bytes);
     bytes.resize(SEGMENT_UNITS as usize * UNIT, 0);
     (bytes, a, b)
@@ -242,8 +250,16 @@ fn a_mark_reads_back_with_its_copies() {
     let (_, b) = frame(5, a.hash(), 6000);
     let mut written = mark(5, b.hash(), 6, 7);
     written.copies = vec![
-        HeaderCopy { unit: 2, header: a },
-        HeaderCopy { unit: 4, header: b },
+        HeaderCopy {
+            unit: 2,
+            header: a,
+            marked: false,
+        },
+        HeaderCopy {
+            unit: 4,
+            header: b,
+            marked: false,
+        },
     ];
     let mut unit = Vec::new();
     written.encode(layout(), &mut unit);
@@ -268,7 +284,11 @@ fn a_mark_reads_back_with_its_copies() {
 fn a_mark_is_a_mark_only_where_it_was_written_and_only_whole() {
     let (_, a) = frame(4, 9, 900);
     let mut written = mark(4, a.hash(), 3, 4);
-    written.copies.push(HeaderCopy { unit: 2, header: a });
+    written.copies.push(HeaderCopy {
+        unit: 2,
+        header: a,
+        marked: false,
+    });
     let mut unit = Vec::new();
     written.encode(layout(), &mut unit);
     let at = 3 * UNIT as u64;
@@ -340,7 +360,11 @@ fn a_mark_that_seals_and_says_what_no_mark_says_is_refused() {
     }));
     // A copy of a frame that would reach into the mark, one of the
     // segment's header unit, and copies out of order.
-    let copy = |unit: u32, header: BatchHeader| HeaderCopy { unit, header };
+    let copy = |unit: u32, header: BatchHeader| HeaderCopy {
+        unit,
+        header,
+        marked: false,
+    };
     let with = |copies: Vec<HeaderCopy>| Mark {
         copies,
         ..good.clone()

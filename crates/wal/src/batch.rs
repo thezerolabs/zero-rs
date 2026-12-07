@@ -28,6 +28,34 @@ fn seal() -> Seal {
 /// The size of the header of a batch.
 pub const BATCH_HEADER: usize = FRAME_HEADER;
 
+/// Batch header flag bit 0: marks a standalone membership-change entry batch.
+///
+/// Only replica decoders accept this bit; single-node WAL logs continue to
+/// refuse all low 16 flag bits.
+pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
+
+/// Batch header flag bit 1: reserved for incarnation entries and refused by
+/// every decoder until incarnation support lands.
+pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = 1 << 1;
+
+/// Computes the chain hash of `header`, setting bit 31 of `count` in the hash
+/// input when `marked` is `true` so stripping [`BATCH_FLAG_GROUP`] breaks the
+/// chain.
+#[inline]
+pub fn batch_header_hash(header: &BatchHeader, marked: bool) -> u64 {
+    if marked {
+        batch_chain_hash(
+            header.parent,
+            header.view,
+            header.first.0,
+            header.count | (1u32 << 31),
+            header.body_crc,
+        )
+    } else {
+        header.hash()
+    }
+}
+
 /// What the header of a batch says.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BatchHeader {
@@ -107,6 +135,12 @@ pub fn batch_len(records: &Records) -> usize {
 
 /// Encodes `header` in the standalone batch header format, with no padding.
 pub fn encode_batch_header(header: &BatchHeader) -> [u8; BATCH_HEADER] {
+    encode_marked_batch_header(header, false)
+}
+
+/// Encodes `header` in the standalone batch header format, with no padding,
+/// setting [`BATCH_FLAG_GROUP`] when `marked` is `true`.
+pub fn encode_marked_batch_header(header: &BatchHeader, marked: bool) -> [u8; BATCH_HEADER] {
     let raw = format::FrameHeader {
         first: header.first,
         count: header.count,
@@ -115,8 +149,38 @@ pub fn encode_batch_header(header: &BatchHeader) -> [u8; BATCH_HEADER] {
         body_len: header.body_len,
         body_crc: header.body_crc,
         pad: 0,
+        marked,
     };
     format::encode_frame_header(seal(), &raw)
+}
+
+/// Appends one standalone marked group-entry batch carrying `record` at `first`
+/// with [`BATCH_FLAG_GROUP`] set and returns its marked chain hash (computed
+/// with bit 31 of `count` set).
+pub fn encode_marked_batch(
+    out: &mut Vec<u8>,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    record: &[u8],
+) -> u64 {
+    let body_len = (4 + record.len()) as u32;
+    let start = out.len();
+    out.resize(start + BATCH_HEADER, 0);
+    out.extend_from_slice(&(record.len() as u32).to_le_bytes());
+    out.extend_from_slice(record);
+    let body_crc = zr_base::crc32c(&out[start + BATCH_HEADER..]);
+    let header = BatchHeader {
+        first,
+        count: 1,
+        view,
+        parent,
+        body_len,
+        body_crc,
+    };
+    let encoded = encode_marked_batch_header(&header, true);
+    out[start..start + BATCH_HEADER].copy_from_slice(&encoded);
+    batch_header_hash(&header, true)
 }
 
 /// Reads the header at the start of `bytes`: its magic, its checksum and
@@ -168,6 +232,66 @@ pub fn check_batch(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
         return Err(BatchError("batch body does not hold its records"));
     }
     Ok(h)
+}
+
+/// Reads the header of a standalone replica batch, returning `(header, marked)`
+/// where `marked` is `true` when [`BATCH_FLAG_GROUP`] is set. Reserved bit 1
+/// and bits 2..=15 remain refused, and marked batches must hold one record.
+pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    if bytes.len() < BATCH_HEADER {
+        return Err(BatchError("shorter than a batch header"));
+    }
+    let h = match format::peek_frame_replica(&bytes[..BATCH_HEADER], seal()) {
+        Peek::Header(h) => h,
+        Peek::End => return Err(BatchError("zeros where a batch header would be")),
+        Peek::Bad(why) | Peek::Wrong(why) => return Err(BatchError(why)),
+    };
+    if h.first.0 == 0 {
+        return Err(BatchError("batch at position 0"));
+    }
+    if h.pad != 0 {
+        return Err(BatchError("a batch on its own names padding"));
+    }
+    if h.first.0.checked_add(u64::from(h.count)).is_none() {
+        return Err(BatchError("batch runs past the last position"));
+    }
+    Ok((
+        BatchHeader {
+            first: h.first,
+            count: h.count,
+            view: h.view,
+            parent: h.parent,
+            body_len: h.body_len,
+            body_crc: h.body_crc,
+        },
+        h.marked,
+    ))
+}
+
+/// Checks a whole standalone replica batch: header (allowing
+/// [`BATCH_FLAG_GROUP`] with `count == 1`), exact length, body CRC-32C, and
+/// record framing. For unmarked batches (`flags & 0xffff == 0`), delegates
+/// directly to [`check_batch`] with a single header checksum pass.
+pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
+    if bytes.len() < BATCH_HEADER {
+        return Err(BatchError("shorter than a batch header"));
+    }
+    let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    if (flags & 0xffff) == 0 {
+        return check_batch(bytes).map(|h| (h, false));
+    }
+    let (h, marked) = decode_replica_batch_header(bytes)?;
+    if bytes.len() != h.len() {
+        return Err(BatchError("batch is not as long as its header says"));
+    }
+    let body = &bytes[BATCH_HEADER..];
+    if zr_base::crc32c(body) != h.body_crc {
+        return Err(BatchError("batch body fails its checksum"));
+    }
+    if !format::check_body(body, h.count) {
+        return Err(BatchError("batch body does not hold its records"));
+    }
+    Ok((h, marked))
 }
 
 /// The records of a batch that passed [`check_batch`], in order.
@@ -249,5 +373,53 @@ mod tests {
         assert!(decode_batch_header(&padded).is_err());
         assert!(check_batch(&padded).is_err());
         assert!(check_batch(&padded[..plain.len()]).is_err());
+    }
+
+    #[test]
+    fn marked_batch_round_trips_replica_decoders_and_is_refused_by_single_node() {
+        let mut marked = Vec::new();
+        let mhash = encode_marked_batch(&mut marked, Lsn(3), 2, 0x1234, b"group-record");
+        assert!(decode_batch_header(&marked).is_err());
+        assert!(check_batch(&marked).is_err());
+        let (h, is_marked) = check_replica_batch(&marked).expect("replica decoder accepts bit 0");
+        assert!(is_marked);
+        assert_eq!(h.first, Lsn(3));
+        assert_eq!(h.count, 1);
+        assert_eq!(batch_header_hash(&h, true), mhash);
+        assert_ne!(mhash, h.hash());
+
+        // Reserved bit 1 and higher flag bits remain refused everywhere.
+        for bit in [BATCH_FLAG_INCARNATION_RESERVED, 1 << 2, 1 << 15] {
+            let mut bad = marked.clone();
+            bad[40..44].copy_from_slice(&bit.to_le_bytes());
+            let crc = zr_base::crc32c(&bad[..44]);
+            bad[44..48].copy_from_slice(&crc.to_le_bytes());
+            assert!(decode_replica_batch_header(&bad).is_err());
+            assert!(check_replica_batch(&bad).is_err());
+        }
+
+        // Marked batch with count != 1 is refused.
+        let mut two = Vec::new();
+        encode_batch(&mut two, Lsn(3), 2, 0x1234, &records(&[b"a", b"b"]));
+        two[40..44].copy_from_slice(&BATCH_FLAG_GROUP.to_le_bytes());
+        let crc = zr_base::crc32c(&two[..44]);
+        two[44..48].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_replica_batch_header(&two).is_err());
+        assert!(check_replica_batch(&two).is_err());
+
+        // Replica segment frame round-trip preserves bit 0 byte-for-byte.
+        let layout = format::Layout::new(4096, LogSecret(0xdead_beef)).expect("valid layout");
+        let mut seg_frame = Vec::new();
+        let (sh, sm) = format::encode_replica_frame_marked(&mut seg_frame, layout, &marked)
+            .expect("segment frame accepts marked batch");
+        assert_eq!((sh, sm), (h, true));
+        assert_eq!(
+            format::check_replica_frame_marked(&seg_frame, layout),
+            Some((h, true))
+        );
+        assert_eq!(
+            format::replica_frame_batch(&seg_frame, layout),
+            Some(marked)
+        );
     }
 }

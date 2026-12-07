@@ -48,7 +48,7 @@ pub(super) fn entry(frame: Option<&[u8]>) -> Vec<u8> {
 /// alone.
 #[cfg(test)]
 pub(super) fn entry_for(header: Option<&BatchHeader>, frame: &[u8]) -> Vec<u8> {
-    let sector = header.map_or(NO_HEADER, sector_of);
+    let sector = header.map_or(NO_HEADER, |h| sector_of(h, false));
     let mut bytes = Vec::with_capacity(SECTOR + frame.len());
     bytes.extend_from_slice(&sector);
     if header.is_some() {
@@ -81,6 +81,8 @@ pub(super) fn frame_of(bytes: &[u8]) -> &[u8] {
 pub(super) struct Parked {
     /// Its header, `None` where it is lost.
     pub(super) header: Option<BatchHeader>,
+    /// Whether the frame carries the group-entry batch mark (bit 0).
+    pub(super) marked: bool,
     /// Whether it passed its checks.
     pub(super) intact: bool,
     /// Size of its file in the park, in bytes.
@@ -168,7 +170,7 @@ pub(super) fn headed_end(dir: &dyn Dir, first: u64) -> io::Result<Option<u64>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let (header, _) = classify_frame(first, &bytes);
+    let (header, _, _) = classify_frame(first, &bytes);
     Ok(header.map(|h| h.last().0))
 }
 
@@ -205,6 +207,7 @@ pub(super) struct Walked {
 struct Entry {
     first: u64,
     header: Option<BatchHeader>,
+    marked: bool,
     intact: bool,
     bytes: u64,
     /// Whether this entry is renamed from an earlier position in `walked.ios`.
@@ -278,10 +281,11 @@ pub(super) fn walk(
             walked.empty += 1;
             continue;
         }
-        let (header, intact) = classify_frame(first, &bytes);
+        let (header, intact, marked) = classify_frame(first, &bytes);
         entries.push(Entry {
             first,
             header,
+            marked,
             intact,
             bytes: bytes.len() as u64,
             relabelled: false,
@@ -355,7 +359,7 @@ pub(super) fn walk(
         relabel_kept = true;
         if mark_read.set.contains(&from) || mark_read.set.contains(&after) {
             let bytes = read_all(&*dir.open(&batch_file(from))?)?;
-            match copy_into_part(dir, after, None, &bytes) {
+            match copy_into_part(dir, after, None, false, &bytes) {
                 Ok(copied_len) => {
                     let mut dm = DoubtMark::default();
                     dm.seed(&mark_read);
@@ -431,10 +435,17 @@ pub(super) fn walk(
         }
         let name = batch_file(entry.first);
         let bytes = read_all(&*dir.open(&name)?)?;
-        let (header, intact) = classify_frame(entry.first, &bytes);
+        let (header, intact, marked) = classify_frame(entry.first, &bytes);
         entry.header = header;
+        entry.marked = marked;
         entry.intact = intact;
-        match copy_into_part(dir, entry.first, entry.header.as_ref(), &bytes) {
+        match copy_into_part(
+            dir,
+            entry.first,
+            entry.header.as_ref(),
+            entry.marked,
+            &bytes,
+        ) {
             Ok(copied_len) => {
                 dir.rename(&part_file(entry.first), &name)?;
                 entry.bytes = copied_len;
@@ -469,6 +480,7 @@ pub(super) fn walk(
     for entry in kept {
         let parked = Parked {
             header: entry.header,
+            marked: entry.marked,
             intact: entry.intact,
             bytes: entry.bytes,
             since: 0,
@@ -480,7 +492,7 @@ pub(super) fn walk(
     Ok(walked)
 }
 
-/// The first sector of a parked entry with optional known header.
-pub(super) fn entry_sector(header: Option<&BatchHeader>) -> [u8; SECTOR] {
-    header.map_or(NO_HEADER, sector_of)
+/// The first sector of a parked entry with optional known header and mark.
+pub(super) fn entry_sector(header: Option<&BatchHeader>, marked: bool) -> [u8; SECTOR] {
+    header.map_or(NO_HEADER, |h| sector_of(h, marked))
 }

@@ -16,7 +16,8 @@ use bytes::Bytes;
 use zr_cluster::{DiskDone, Found};
 use zr_io::{Dir, File};
 use zr_wal::batch::{
-    BATCH_HEADER, BatchHeader, check_batch, decode_batch_header, encode_batch_header,
+    BATCH_HEADER, BatchHeader, batch_header_hash, check_replica_batch, decode_replica_batch_header,
+    encode_marked_batch_header,
 };
 
 use crate::util::{no_room, remove_if_present};
@@ -35,8 +36,9 @@ const SPARE_CHUNK: usize = 64 * 1024;
 pub(crate) enum Record {
     /// Zeros: no header copy was written or it was lost.
     Zero,
-    /// The header of the batch the file is for.
-    Whole(BatchHeader),
+    /// The header of the batch the file is for, and whether it carries the
+    /// group-entry batch mark (bit 0).
+    Whole(BatchHeader, bool),
     /// Something else: written and damaged since.
     Damaged,
 }
@@ -50,10 +52,10 @@ pub(crate) fn record_of(bytes: &[u8], first: u64) -> Record {
     }
     if sector.len() == SECTOR
         && sector[BATCH_HEADER..].iter().all(|b| *b == 0)
-        && let Ok(h) = decode_batch_header(&sector[..BATCH_HEADER])
+        && let Ok((h, marked)) = decode_replica_batch_header(&sector[..BATCH_HEADER])
         && h.first.0 == first
     {
-        return Record::Whole(h);
+        return Record::Whole(h, marked);
     }
     Record::Damaged
 }
@@ -66,35 +68,37 @@ pub(crate) fn record_for(frame: &[u8]) -> [u8; SECTOR] {
     sector
 }
 
-/// The sector that holds the encoded `header`, followed by zeros.
-pub(crate) fn sector_of(header: &BatchHeader) -> [u8; SECTOR] {
+/// The sector that holds the encoded `header` (and group mark when `marked`),
+/// followed by zeros.
+pub(crate) fn sector_of(header: &BatchHeader, marked: bool) -> [u8; SECTOR] {
     let mut sector = [0u8; SECTOR];
-    sector[..BATCH_HEADER].copy_from_slice(&encode_batch_header(header));
+    sector[..BATCH_HEADER].copy_from_slice(&encode_marked_batch_header(header, marked));
     sector
 }
 
 /// Classifies the non-empty bytes of a `.frame` file for `first` into
-/// `(header, intact)` under the agreement rule. A first sector equal to
+/// `(header, intact, marked)` under the agreement rule. A first sector equal to
 /// [`SPARE_MARK`] always reads as faulty with an unknown header.
-pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, bool) {
+pub(crate) fn classify_frame(first: u64, bytes: &[u8]) -> (Option<BatchHeader>, bool, bool) {
     if bytes.get(..SECTOR) == Some(&SPARE_MARK[..]) {
-        return (None, false);
+        return (None, false, false);
     }
     let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
     let record = record_of(bytes, first);
-    match check_batch(frame) {
-        Ok(h) if h.first.0 == first => match record {
-            Record::Whole(r) if r != h => (Some(r), false),
-            _ => (Some(h), true),
+    match check_replica_batch(frame) {
+        Ok((h, marked)) if h.first.0 == first => match record {
+            Record::Whole(r, rm) if r != h || rm != marked => (Some(r), false, rm),
+            _ => (Some(h), true, marked),
         },
         _ => {
-            let header = match record {
-                Record::Whole(h) => Some(h),
-                Record::Zero | Record::Damaged => decode_batch_header(frame)
+            let (header, marked) = match record {
+                Record::Whole(h, rm) => (Some(h), rm),
+                Record::Zero | Record::Damaged => decode_replica_batch_header(frame)
                     .ok()
-                    .filter(|h| h.first.0 == first),
+                    .filter(|(h, _)| h.first.0 == first)
+                    .map_or((None, false), |(h, m)| (Some(h), m)),
             };
-            (header, false)
+            (header, false, marked)
         }
     }
 }
@@ -122,11 +126,12 @@ pub(crate) fn write_part(
 pub(crate) fn copy_frame(
     file: &mut dyn File,
     header: Option<&BatchHeader>,
+    marked: bool,
     bytes: &[u8],
 ) -> io::Result<u64> {
     let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
     let len = (SECTOR + frame.len()) as u64;
-    let sector0 = header.map_or(SPARE_MARK, sector_of);
+    let sector0 = header.map_or(SPARE_MARK, |h| sector_of(h, marked));
     file.set_len(len)?;
     file.write_at(0, &sector0)?;
     if !frame.is_empty() {
@@ -144,11 +149,12 @@ pub(crate) fn copy_into_part(
     dir: &dyn Dir,
     first: u64,
     header: Option<&BatchHeader>,
+    marked: bool,
     bytes: &[u8],
 ) -> io::Result<u64> {
     let part_name = part_file(first);
     let mut part = dir.create(&part_name)?;
-    match copy_frame(&mut *part, header, bytes) {
+    match copy_frame(&mut *part, header, marked, bytes) {
         Ok(len) => {
             drop(part);
             Ok(len)
@@ -163,9 +169,9 @@ pub(crate) fn copy_into_part(
 
 /// The chain hash of the batch in `frame`, if it has a header.
 fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
-    decode_batch_header(frame)
+    decode_replica_batch_header(frame)
         .ok()
-        .map(|h| (h.first.0, h.hash()))
+        .map(|(h, marked)| (h.first.0, batch_header_hash(&h, marked)))
 }
 
 /// Writes a copy of `bytes` into the spare file and returns `(previous_len,
@@ -173,6 +179,7 @@ fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
 fn copy_into_spare(
     log: &dyn Dir,
     header: Option<&BatchHeader>,
+    marked: bool,
     bytes: &[u8],
 ) -> io::Result<(u64, u64)> {
     let existed = log.exists(SPARE)?;
@@ -182,7 +189,7 @@ fn copy_into_spare(
         log.create(SPARE)?
     };
     let had = spare.len()?;
-    match copy_frame(&mut *spare, header, bytes) {
+    match copy_frame(&mut *spare, header, marked, bytes) {
         Ok(len) => Ok((had, len)),
         Err(e) => {
             drop(spare);
@@ -377,13 +384,13 @@ impl BatchFiles {
                 continue;
             }
             longest = longest.max(bytes.len() as u64);
-            let (header, intact) = classify_frame(first, &bytes);
+            let (header, intact, marked) = classify_frame(first, &bytes);
             present.insert(first);
             entries.push(Found {
                 first,
                 header,
                 intact,
-                marked: false,
+                marked,
             });
             if i + 1 == total {
                 last_bytes = Some(bytes);
@@ -406,10 +413,17 @@ impl BatchFiles {
             }
             let name = batch_file(entry.first);
             let bytes = read_all(&*log.open(&name)?)?;
-            let (header, intact) = classify_frame(entry.first, &bytes);
+            let (header, intact, marked) = classify_frame(entry.first, &bytes);
             entry.header = header;
             entry.intact = intact;
-            match copy_into_part(log, entry.first, entry.header.as_ref(), &bytes) {
+            entry.marked = marked;
+            match copy_into_part(
+                log,
+                entry.first,
+                entry.header.as_ref(),
+                entry.marked,
+                &bytes,
+            ) {
                 Ok(copied_len) => {
                     log.rename(&part_file(entry.first), &name)?;
                     longest = longest.max(copied_len);
@@ -430,7 +444,7 @@ impl BatchFiles {
                 Some(bytes) => bytes,
                 None => read_all(&*log.open(&name)?)?,
             };
-            match copy_into_spare(log, last.header.as_ref(), &bytes) {
+            match copy_into_spare(log, last.header.as_ref(), last.marked, &bytes) {
                 Ok((had, copied_len)) => {
                     log.rename(SPARE, &name)?;
                     longest = longest.max(copied_len);
@@ -473,7 +487,7 @@ impl BatchFiles {
                 if let Some(h) = found.header {
                     held.push(Held::Durable {
                         first: found.first,
-                        hash: h.hash(),
+                        hash: batch_header_hash(&h, found.marked),
                     });
                 }
             } else {
@@ -631,7 +645,7 @@ impl BatchFiles {
     /// no file is named by `first` or the batch does not start there:
     /// nothing then shows what the batch there is.
     fn takes_the_place(&self, first: u64, frame: &[u8]) -> io::Result<bool> {
-        let header = decode_batch_header(frame).map_err(refuse)?;
+        let (header, _) = decode_replica_batch_header(frame).map_err(refuse)?;
         if header.first.0 != first {
             return Err(refuse(
                 "a batch that does not start where it is to be written",

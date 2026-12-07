@@ -138,7 +138,7 @@ fn scan(layout: Layout, segment_units: u32, seq: u64, bodies_from: u64, bytes: &
                 mark.encode(layout, &mut again);
                 assert_eq!(again, padded(part, unit), "a mark does not write back");
             }
-            ItemKind::Frame { header, whole } => {
+            ItemKind::Frame { header, whole, .. } => {
                 assert_eq!(item.units, layout.frame_units(header.len()));
                 assert!(next <= segment_units, "a frame past the end of the segment");
                 let frame = padded(part, item.units as usize * unit);
@@ -324,6 +324,7 @@ fn any_mark(input: &mut Input<'_>, layout: Layout) -> (Mark, u64, u64, bool) {
         copies.push(HeaderCopy {
             unit: place,
             header,
+            marked: false,
         });
     }
     let mark = Mark {
@@ -563,7 +564,11 @@ fn build_file(
                     sound,
                 });
                 units.extend(std::iter::repeat_n(Built::Inside, taken - 1));
-                frames.push(HeaderCopy { unit: at, header });
+                frames.push(HeaderCopy {
+                    unit: at,
+                    header,
+                    marked: false,
+                });
                 bytes.extend_from_slice(&frame);
                 end.pos = header.last().0;
                 end.hash = header.hash();
@@ -675,7 +680,9 @@ fn agree(seen: &Scanned, file: &BuiltFile, bodies_from: u64) {
         let same = match (&item.kind, built) {
             (ItemKind::Mark(read), Built::Mark(written)) => read == written,
             (
-                ItemKind::Frame { header, whole },
+                ItemKind::Frame {
+                    header, whole, ..
+                },
                 Built::Frame {
                     header: written,
                     units,

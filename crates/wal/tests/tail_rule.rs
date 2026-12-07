@@ -545,6 +545,7 @@ fn seen(file: &File, book: &Book) -> Scanned {
                     frame.units,
                     ItemKind::Frame {
                         header: frame.header,
+                        marked: false,
                         whole,
                     },
                 )
@@ -807,6 +808,7 @@ impl Run {
         alone.copies.push(HeaderCopy {
             unit: frame_at,
             header,
+            marked: false,
         });
         let alone = self.book.mark(alone);
         if self.fault == Fault::OneWrite {

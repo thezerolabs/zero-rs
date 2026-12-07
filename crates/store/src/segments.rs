@@ -61,11 +61,13 @@ use bytes::Bytes;
 use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
-use zr_wal::batch::{BatchHeader, batch_records, check_batch, decode_batch_header};
+use zr_wal::batch::{
+    BatchHeader, batch_header_hash, batch_records, check_replica_batch, decode_replica_batch_header,
+};
 use zr_wal::segments::{
     Anchor, HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
-    check_replica_frame, class_log_with, encode_replica_frame, frame_fits, replica_frame_batch,
-    scan_segment,
+    check_replica_frame, class_log_with, encode_replica_frame_marked, frame_fits,
+    replica_frame_batch, scan_segment,
 };
 use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
@@ -366,6 +368,8 @@ struct Batch {
     units: u32,
     /// What its header says; `None` once it is lost.
     header: Option<BatchHeader>,
+    /// Whether the frame carries the group-entry batch mark (bit 0).
+    marked: bool,
 }
 
 /// One entry of a segment's index as a reader gets it.
@@ -1273,6 +1277,7 @@ enum After {
     ParkWrite {
         first: u64,
         header: BatchHeader,
+        marked: bool,
         intact: bool,
         bytes: u64,
         wrote: ParkWrote,
@@ -1281,6 +1286,7 @@ enum After {
         si: usize,
         bi: usize,
         header: BatchHeader,
+        marked: bool,
         units: u32,
         /// What is left of a batch without a header that the frame did not
         /// fill.
@@ -2050,6 +2056,7 @@ impl SegmentStore {
                     at: kept.at,
                     units: kept.units,
                     header: kept.header,
+                    marked: kept.marked,
                 });
                 next += 1;
             }
@@ -2219,13 +2226,13 @@ impl SegmentStore {
             first: kept.first,
             header: kept.header,
             intact: kept.intact,
-            marked: false,
+            marked: kept.marked,
         });
         let parked = store.park.entries.iter().map(|(first, parked)| Found {
             first: *first,
             header: parked.header,
             intact: parked.intact,
-            marked: false,
+            marked: parked.marked,
         });
         for found in segments.chain(parked) {
             if !found.intact {
@@ -2233,7 +2240,7 @@ impl SegmentStore {
             } else if let Some(h) = found.header {
                 store.held.push(Held::Durable {
                     first: found.first,
-                    hash: h.hash(),
+                    hash: batch_header_hash(&h, found.marked),
                 });
             }
             batches.push(found);
@@ -3547,7 +3554,9 @@ impl SegmentStore {
                 return false;
             }
             match self.batch_before(si, bi) {
-                Some(prev) => prev.header.is_some_and(|ph| ph.hash() == header.parent),
+                Some(prev) => prev
+                    .header
+                    .is_some_and(|ph| batch_header_hash(&ph, prev.marked) == header.parent),
                 None => {
                     self.base.checked_add(1) == Some(first) && self.base_hash == Some(header.parent)
                 }
@@ -3575,7 +3584,7 @@ impl SegmentStore {
         };
         let raw = read_all(&*self.disk.park.open(&batch_file(first))?)?;
         let frame = frame_of(&raw);
-        if check_batch(frame).ok() != Some(header) {
+        if check_replica_batch(frame).ok() != Some((header, parked.marked)) {
             return Err(unsound("a parked batch failed its checks during un-park"));
         }
         let shape = self.disk.shape;
@@ -3954,9 +3963,11 @@ impl SegmentStore {
             })
             .collect();
         if self.base_hash.is_none() {
-            self.base_hash = entries
-                .iter()
-                .find_map(|(_, p)| p.header.filter(|h| h.last().0 == base).map(|h| h.hash()));
+            self.base_hash = entries.iter().find_map(|(_, p)| {
+                p.header
+                    .filter(|h| h.last().0 == base)
+                    .map(|h| batch_header_hash(&h, p.marked))
+            });
         }
         let mut changed = false;
         if let Some(i) = entries.iter().rposition(|(first, _)| *first <= base)
@@ -4032,60 +4043,66 @@ impl SegmentStore {
                 Bytes::new(),
                 park::Parked {
                     header: None,
+                    marked: false,
                     intact: false,
                     bytes: SECTOR as u64,
                     since,
                 },
             ));
         };
-        let sector = park::entry_sector(Some(&header));
+        let sector = park::entry_sector(Some(&header), batch.marked);
         let shape = self.disk.shape;
         let file = self.disk.dir.open(&segment_file(seq))?;
         let mut raw = vec![0u8; batch.units as usize * shape.unit()];
         if !raw.is_empty() && read_full(&*file, shape.at(batch.at), &mut raw)? {
             let extracted = replica_frame_batch(&raw, shape.layout);
             if let Some(frame) = extracted {
-                if check_batch(&frame).is_ok_and(|bh| bh == header) {
+                if check_replica_batch(&frame).is_ok_and(|p| p == (header, batch.marked)) {
                     let len = (SECTOR + frame.len()) as u64;
                     return Ok((
                         sector,
                         Bytes::from(frame),
                         park::Parked {
                             header: Some(header),
+                            marked: batch.marked,
                             intact: true,
                             bytes: len,
                             since,
                         },
                     ));
                 }
-                let payload = if check_batch(&frame).is_ok_and(|bh| bh.first.0 == batch.first) {
-                    Bytes::new()
-                } else {
-                    Bytes::from(frame)
-                };
+                let payload =
+                    if check_replica_batch(&frame).is_ok_and(|(bh, _)| bh.first.0 == batch.first) {
+                        Bytes::new()
+                    } else {
+                        Bytes::from(frame)
+                    };
                 let len = (SECTOR + payload.len()) as u64;
                 return Ok((
                     sector,
                     payload,
                     park::Parked {
                         header: Some(header),
+                        marked: batch.marked,
                         intact: false,
                         bytes: len,
                         since,
                     },
                 ));
             }
-            let payload = if check_batch(&raw).is_ok_and(|bh| bh.first.0 == batch.first) {
-                Bytes::new()
-            } else {
-                Bytes::from(raw)
-            };
+            let payload =
+                if check_replica_batch(&raw).is_ok_and(|(bh, _)| bh.first.0 == batch.first) {
+                    Bytes::new()
+                } else {
+                    Bytes::from(raw)
+                };
             let len = (SECTOR + payload.len()) as u64;
             return Ok((
                 sector,
                 payload,
                 park::Parked {
                     header: Some(header),
+                    marked: batch.marked,
                     intact: false,
                     bytes: len,
                     since,
@@ -4097,6 +4114,7 @@ impl SegmentStore {
             Bytes::new(),
             park::Parked {
                 header: Some(header),
+                marked: batch.marked,
                 intact: false,
                 bytes: SECTOR as u64,
                 since,
@@ -4231,7 +4249,7 @@ impl SegmentStore {
         }
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
-        let header = decode_batch_header(&frame).map_err(refuse)?;
+        let (header, marked) = decode_replica_batch_header(&frame).map_err(refuse)?;
         let ends = first.checked_add(u64::from(header.count)).is_some();
         if header.first.0 != first || first == 0 || !ends || frame.len() != header.len() {
             return Err(refuse("an append whose frame is not the batch it names"));
@@ -4304,7 +4322,7 @@ impl SegmentStore {
         {
             return Err(refuse("an append that overlaps a later parked batch"));
         }
-        let intact = check_batch(&frame).is_ok_and(|h| h == header);
+        let intact = check_replica_batch(&frame).is_ok_and(|p| p == (header, marked));
         let sector = record_for(&frame);
         let mark = self.disk.should_mark_park(true, first);
         let bytes = BATCH_AT + frame.len() as u64;
@@ -4325,6 +4343,7 @@ impl SegmentStore {
         let after = After::ParkWrite {
             first,
             header,
+            marked,
             intact,
             bytes,
             wrote: ParkWrote::Appended,
@@ -4362,7 +4381,7 @@ impl SegmentStore {
     ) -> io::Result<Option<(Vec<Io>, After)>> {
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
-        let header = decode_batch_header(frame).map_err(refuse)?;
+        let (header, marked) = decode_replica_batch_header(frame).map_err(refuse)?;
         if header.first.0 != first || frame.len() != header.len() {
             return Err(refuse(
                 "a repair that does not match the batch it is named for",
@@ -4378,18 +4397,21 @@ impl SegmentStore {
             .range((first + 1)..)
             .next()
             .map(|(&at, _)| at);
+        let h_hash = batch_header_hash(&header, marked);
         let fits = match parked.header {
-            Some(known) => header.hash() == known.hash() && header.last() == known.last(),
+            Some(known) => {
+                h_hash == batch_header_hash(&known, parked.marked) && header.last() == known.last()
+            }
             None if over => next.is_none_or(|n| header.last().0.checked_add(1) == Some(n)),
             None => next.is_none_or(|n| header.last().0 < n),
         };
         if !fits {
             return Ok(None);
         }
-        let intact = check_batch(frame).is_ok_and(|h| h == header);
+        let intact = check_replica_batch(frame).is_ok_and(|p| p == (header, marked));
         self.held.push(Held::Writing {
             first,
-            hash: header.hash(),
+            hash: h_hash,
         });
         let sector = record_for(frame);
         let bytes = Bytes::copy_from_slice(frame);
@@ -4416,6 +4438,7 @@ impl SegmentStore {
         let after = After::ParkWrite {
             first,
             header,
+            marked,
             intact,
             bytes: BATCH_AT + frame.len() as u64,
             wrote,
@@ -4445,7 +4468,7 @@ impl SegmentStore {
         }
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
-        let header = decode_batch_header(&frame).map_err(refuse)?;
+        let (header, marked) = decode_replica_batch_header(&frame).map_err(refuse)?;
         let units = layout.frame_units(header.len());
         let next = self.segs[si]
             .batches
@@ -4503,12 +4526,12 @@ impl SegmentStore {
         }
         self.held.push(Held::Writing {
             first,
-            hash: header.hash(),
+            hash: batch_header_hash(&header, marked),
         });
         // Park the replacement via a temporary part alongside any later
         // segment batches before cutting so no crash ever leaves a gap at
         // `first`.
-        let intact = check_batch(&frame).is_ok_and(|h| h == header);
+        let intact = check_replica_batch(&frame).is_ok_and(|p| p == (header, marked));
         let sector = record_for(&frame);
         let mark = self.disk.should_mark_park(false, first);
         let mut ios = vec![Io::ParkPart {
@@ -4521,6 +4544,7 @@ impl SegmentStore {
             first,
             park::Parked {
                 header: Some(header),
+                marked,
                 intact,
                 bytes: BATCH_AT + frame.len() as u64,
                 since: self.stats.appended,
@@ -4561,7 +4585,7 @@ impl SegmentStore {
     ) -> io::Result<(Vec<Io>, After)> {
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
-        let header = decode_batch_header(frame).map_err(refuse)?;
+        let (header, marked) = decode_replica_batch_header(frame).map_err(refuse)?;
         let units = layout.frame_units(header.len());
         let follows = self
             .last
@@ -4617,7 +4641,7 @@ impl SegmentStore {
             .encode(layout, &mut bytes);
         }
         mark(shape, seq, at, after_frame, before, parent, false).encode(layout, &mut bytes);
-        encode_replica_frame(&mut bytes, layout, frame).map_err(refuse)?;
+        encode_replica_frame_marked(&mut bytes, layout, frame).map_err(refuse)?;
         ios.push(Io::Write {
             seq,
             at: if fresh { 0 } else { at },
@@ -4629,12 +4653,13 @@ impl SegmentStore {
             after_frame,
             after_frame + 1,
             header.last().0,
-            header.hash(),
+            batch_header_hash(&header, marked),
             false,
         );
         covers.copies.push(HeaderCopy {
             unit: frame_at,
             header,
+            marked,
         });
         let mut bytes = Vec::with_capacity(shape.unit());
         covers.encode(layout, &mut bytes);
@@ -4652,6 +4677,7 @@ impl SegmentStore {
             at: frame_at,
             units,
             header: Some(header),
+            marked,
         };
         let after = After::Append {
             seq,
@@ -4935,10 +4961,12 @@ impl SegmentStore {
             (None, _) => (None, None, false),
             (
                 Some(Batch {
-                    header: Some(h), ..
+                    header: Some(h),
+                    marked,
+                    ..
                 }),
                 _,
-            ) => (Some(h.last().0), Some(h.hash()), false),
+            ) => (Some(h.last().0), Some(batch_header_hash(&h, marked)), false),
             (Some(_), Some(next)) if cut.first.saturating_sub(1) == after => {
                 (Some(after), Some(next.parent), false)
             }
@@ -5070,11 +5098,11 @@ impl SegmentStore {
             if self.trusted_sb && self.superblock.state().base.0 == base {
                 self.base_hash = Some(self.superblock.state().base_chain_hash);
             } else {
-                self.base_hash = self
-                    .segs
-                    .iter()
-                    .flat_map(|seg| &seg.batches)
-                    .find_map(|b| b.header.filter(|h| h.last().0 == base).map(|h| h.hash()));
+                self.base_hash = self.segs.iter().flat_map(|seg| &seg.batches).find_map(|b| {
+                    b.header
+                        .filter(|h| h.last().0 == base)
+                        .map(|h| batch_header_hash(&h, b.marked))
+                });
             }
         }
         self.base = base;
@@ -5253,7 +5281,9 @@ impl SegmentStore {
         let shape = self.disk.shape;
         let (layout, n) = (shape.layout, shape.segment_units);
         let mut encoded = Vec::new();
-        let header = encode_replica_frame(&mut encoded, layout, frame).map_err(refuse)?;
+        let (header, marked) =
+            encode_replica_frame_marked(&mut encoded, layout, frame).map_err(refuse)?;
+        let h_hash = batch_header_hash(&header, marked);
         let units = layout.frame_units(header.len());
         let Some((si, bi)) = self.find(first) else {
             return Err(refuse("a repair of a batch the store does not hold"));
@@ -5284,7 +5314,9 @@ impl SegmentStore {
         let mut rest = None;
         let fits = match batch.header {
             Some(known) => {
-                units == batch.units && header.hash() == known.hash() && last == known.last().0
+                units == batch.units
+                    && h_hash == batch_header_hash(&known, batch.marked)
+                    && last == known.last().0
             }
             None => {
                 let end = match next {
@@ -5299,6 +5331,7 @@ impl SegmentStore {
                         at: batch.at + units,
                         units: batch.units - units,
                         header: None,
+                        marked: false,
                     });
                 }
                 batch.units != 0
@@ -5345,7 +5378,13 @@ impl SegmentStore {
             let mut copies: Vec<HeaderCopy> = self.segs[si].batches[..bi]
                 .iter()
                 .rev()
-                .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+                .filter_map(|b| {
+                    b.header.map(|header| HeaderCopy {
+                        unit: b.at,
+                        header,
+                        marked: b.marked,
+                    })
+                })
                 .take(room)
                 .collect();
             // A mark holds its copies in the order of their frames.
@@ -5386,9 +5425,13 @@ impl SegmentStore {
             at: if head { at - 1 } else { at },
             bytes,
         });
-        let copy = HeaderCopy { unit: at, header };
+        let copy = HeaderCopy {
+            unit: at,
+            header,
+            marked,
+        };
         let covers = |at: u32| {
-            let mut covers = mark(shape, seq, at, at + 1, last, header.hash(), false);
+            let mut covers = mark(shape, seq, at, at + 1, last, h_hash, false);
             covers.copies.push(copy);
             let mut bytes = Vec::with_capacity(shape.unit());
             covers.encode(layout, &mut bytes);
@@ -5426,7 +5469,13 @@ impl SegmentStore {
             let mut copies: Vec<HeaderCopy> = self.segs[si].batches[..bi]
                 .iter()
                 .rev()
-                .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+                .filter_map(|b| {
+                    b.header.map(|header| HeaderCopy {
+                        unit: b.at,
+                        header,
+                        marked: b.marked,
+                    })
+                })
                 .take(layout.copies().saturating_sub(1))
                 .collect();
             // A mark holds its copies in the order of their frames.
@@ -5434,8 +5483,7 @@ impl SegmentStore {
             copies.push(copy);
             let mut bytes = Vec::with_capacity(count as usize * shape.unit());
             for i in 0..count {
-                let mut end_mark =
-                    mark(shape, seq, end + i, end + i + 1, last, header.hash(), false);
+                let mut end_mark = mark(shape, seq, end + i, end + i + 1, last, h_hash, false);
                 end_mark.copies = if i == 0 { vec![copy] } else { copies.clone() };
                 end_mark.encode(layout, &mut bytes);
             }
@@ -5473,12 +5521,13 @@ impl SegmentStore {
         }
         self.held.push(Held::Writing {
             first,
-            hash: header.hash(),
+            hash: h_hash,
         });
         let after = After::Repair {
             si,
             bi,
             header,
+            marked,
             units,
             rest,
             closes,
@@ -5564,12 +5613,13 @@ impl SegmentStore {
                     self.publish();
                 }
                 if let Some(header) = batch.header {
+                    let h_hash = batch_header_hash(&header, batch.marked);
                     self.last = Some(header.last().0);
-                    self.hash = Some(header.hash());
+                    self.hash = Some(h_hash);
                     if kind != AppendAs::Unpark {
                         self.held.push(Held::Durable {
                             first: batch.first,
-                            hash: header.hash(),
+                            hash: h_hash,
                         });
                     }
                 }
@@ -5603,6 +5653,7 @@ impl SegmentStore {
             After::ParkWrite {
                 first,
                 header,
+                marked,
                 intact,
                 bytes,
                 wrote,
@@ -5631,6 +5682,7 @@ impl SegmentStore {
                     first,
                     park::Parked {
                         header: Some(header),
+                        marked,
                         intact,
                         bytes,
                         since,
@@ -5639,13 +5691,14 @@ impl SegmentStore {
                 self.publish_park();
                 self.held.push(Held::Durable {
                     first,
-                    hash: header.hash(),
+                    hash: batch_header_hash(&header, marked),
                 });
             }
             After::Repair {
                 si,
                 bi,
                 header,
+                marked,
                 units,
                 rest,
                 closes,
@@ -5660,6 +5713,7 @@ impl SegmentStore {
                 {
                     list = batch.units != units || rest.is_some();
                     batch.header = Some(header);
+                    batch.marked = marked;
                     batch.units = units;
                     if let Some(rest) = rest {
                         seg.batches.insert(bi + 1, rest);
@@ -5676,13 +5730,14 @@ impl SegmentStore {
                 if list {
                     self.publish();
                 }
+                let h_hash = batch_header_hash(&header, marked);
                 if closes {
                     self.last = Some(header.last().0);
-                    self.hash = Some(header.hash());
+                    self.hash = Some(h_hash);
                     self.open = false;
                     self.publish_end();
                 } else if ends && rest.is_none() && self.last == Some(header.last().0) {
-                    self.hash = Some(header.hash());
+                    self.hash = Some(h_hash);
                 }
                 if over {
                     self.stats.overwritten += 1;
@@ -5691,7 +5746,7 @@ impl SegmentStore {
                 }
                 self.held.push(Held::Durable {
                     first: header.first.0,
-                    hash: header.hash(),
+                    hash: h_hash,
                 });
                 if let Some(cleared) = cleared {
                     self.closed(cleared);
@@ -6036,7 +6091,8 @@ impl SegmentStore {
         if frame.is_empty() || !read_full(&*file, shape.at(batch.at), &mut frame)? {
             return Ok(DiskDone::Read(Some(Bytes::new())));
         }
-        let names = |b: &Vec<u8>| decode_batch_header(b).is_ok_and(|h| h.first.0 == first);
+        let names =
+            |b: &Vec<u8>| decode_replica_batch_header(b).is_ok_and(|(h, _)| h.first.0 == first);
         let bytes = replica_frame_batch(&frame, shape.layout)
             .filter(names)
             .unwrap_or(frame);
@@ -6165,8 +6221,8 @@ impl SegmentReader {
         };
         let bytes = read_all(&*file)?;
         let frame = frame_of(&bytes);
-        match check_batch(frame) {
-            Ok(header) if header.first.0 == first => {
+        match check_replica_batch(frame) {
+            Ok((header, _)) if header.first.0 == first => {
                 self.frame.clear();
                 self.frame.extend_from_slice(frame);
                 Ok(Got::Hit(header))
@@ -6597,7 +6653,7 @@ pub fn verify_segments(
         .collect();
     seqs.sort_unstable();
 
-    let mut batches: BTreeMap<u64, (BatchHeader, String, u64)> = BTreeMap::new();
+    let mut batches: BTreeMap<u64, (BatchHeader, bool, String, u64)> = BTreeMap::new();
 
     if !seqs.is_empty() {
         let mut layout: Option<(Layout, u32, u64)> = None;
@@ -6717,7 +6773,11 @@ pub fn verify_segments(
                     let offset = u64::from(item.at) * layout.unit() as u64;
                     match &item.kind {
                         ItemKind::Zero | ItemKind::Mark(_) => {}
-                        ItemKind::Frame { header, whole } => {
+                        ItemKind::Frame {
+                            header,
+                            marked,
+                            whole,
+                        } => {
                             if !whole {
                                 report.findings.push(StoreFinding::new(
                                     name,
@@ -6761,7 +6821,10 @@ pub fn verify_segments(
                                         ));
                                     }
                                 } else {
-                                    batches.insert(header.first.0, (*header, name.clone(), offset));
+                                    batches.insert(
+                                        header.first.0,
+                                        (*header, *marked, name.clone(), offset),
+                                    );
                                 }
                             }
                         }
@@ -6854,7 +6917,7 @@ pub fn verify_segments(
                     &mut buf,
                     &mut report.bytes_checked,
                 )? {
-                    Ok(h) => {
+                    Ok((h, marked)) => {
                         let Some(last) = h
                             .count
                             .checked_sub(1)
@@ -6885,7 +6948,7 @@ pub fn verify_segments(
                                 ));
                             }
                         } else {
-                            batches.insert(first, (h, rel, BATCH_AT));
+                            batches.insert(first, (h, marked, rel, BATCH_AT));
                         }
                     }
                     Err((offset, detail)) => {
@@ -6915,9 +6978,9 @@ pub fn verify_segments(
         let commit_target = (!sb.recovering && sb.commit_lsn > sb.base)
             .then_some((sb.commit_lsn.0, sb.commit_chain_hash));
 
-        for (&first, (h, file_label, off)) in &batches {
+        for (&first, (h, marked, file_label, off)) in &batches {
             let last = first + u64::from(h.count - 1);
-            let hash = h.hash();
+            let hash = batch_header_hash(h, *marked);
             if first <= base {
                 if last > base {
                     report.findings.push(StoreFinding::new(
@@ -7017,7 +7080,7 @@ pub fn verify_segments(
                 ));
             }
             expected_next = last.checked_add(1);
-            expected_parent = Some(h.hash());
+            expected_parent = Some(hash);
         }
     }
 
@@ -7032,7 +7095,7 @@ mod tests {
     use zr_base::Rng;
     use zr_core::Records;
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
-    use zr_wal::segments::MAX_UNIT;
+    use zr_wal::segments::{MAX_UNIT, encode_replica_frame};
     use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, check_batch, encode_batch};
 
     const LOG: &str = "log";
@@ -11499,7 +11562,14 @@ mod tests {
                     shape.at(covering),
                 );
                 let covers = covers.expect("the mark that covers the frame");
-                assert_eq!(covers.copies, vec![HeaderCopy { unit: at, header }]);
+                assert_eq!(
+                    covers.copies,
+                    vec![HeaderCopy {
+                        unit: at,
+                        header,
+                        marked: false,
+                    }]
+                );
                 let records = [
                     shape.at(at - 1)..shape.at(at),
                     shape.at(at)..shape.at(covering),
@@ -11693,7 +11763,11 @@ mod tests {
                 covers.unwrap_or_else(|| panic!("{lost:?}: the covering mark is not whole"));
             assert_eq!(
                 covers.copies,
-                vec![HeaderCopy { unit: 11, header }],
+                vec![HeaderCopy {
+                    unit: 11,
+                    header,
+                    marked: false,
+                }],
                 "{lost:?}"
             );
             let (_, found, _) = boot(&disk);

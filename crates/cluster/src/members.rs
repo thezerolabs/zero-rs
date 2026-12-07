@@ -12,11 +12,15 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_base::{Rng, batch_chain_hash, crc32c};
+use zr_base::Rng;
 use zr_core::record::{GROUP_BODY_MAX, RecordView, put_group_record};
 use zr_core::{Lsn, Timestamp};
 use zr_wal::GROUP_AREA_MAX;
-use zr_wal::batch::{BATCH_HEADER, BatchError, BatchHeader, check_batch, decode_batch_header};
+pub use zr_wal::batch::{
+    BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION_RESERVED, check_replica_batch,
+    decode_replica_batch_header,
+};
+use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_header_hash};
 
 use crate::config::MAX_REPLICAS;
 use crate::replica::LAST_VIEW;
@@ -37,12 +41,6 @@ pub const MAX_AREA_ADDRESSES: usize = 4;
 /// payload): 29 fixed bytes plus up to 15 members of up to 401 bytes each.
 pub const GROUP_RECORD_WIRE_MAX: usize =
     29 + (MAX_REPLICAS as usize) * (2 + 8 + 1 + 3 * (2 + MAX_ADDRESS_LEN));
-
-/// Batch header flag bit 0: marks a standalone membership-change entry batch.
-pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
-
-/// Batch header flag bit 1: reserved for incarnation entries and refused here.
-pub const BATCH_FLAG_INCARNATION_RESERVED: u32 = 1 << 1;
 
 /// Maximum size in bytes of an encoded [`EntryBody`]: 21 fixed bytes plus up
 /// to 15 members of up to 401 bytes each (3 addresses of up to 128 bytes).
@@ -70,9 +68,6 @@ pub const AREA_FLAG_HEALING: u8 = 1 << 1;
 const _: () = assert!(ENTRY_BODY_MAX == 6_036);
 const _: () = assert!(GROUP_AREA_ENCODED_MAX == 8_026);
 const _: () = assert!(GROUP_AREA_ENCODED_MAX <= GROUP_AREA_MAX);
-
-/// Magic bytes of a standalone format-2 batch frame header.
-const BATCH_V2_MAGIC: [u8; 4] = *b"ZRB2";
 
 /// Role a node holds for a single partition in its durable superblock group
 /// area.
@@ -394,17 +389,7 @@ pub(crate) fn read_u64(bytes: &[u8], at: &mut usize) -> Result<u64, &'static str
 /// hash chain.
 #[inline]
 pub fn header_hash(header: &BatchHeader, marked: bool) -> u64 {
-    if marked {
-        batch_chain_hash(
-            header.parent,
-            header.view,
-            header.first.0,
-            header.count | (1u32 << 31),
-            header.body_crc,
-        )
-    } else {
-        header.hash()
-    }
+    batch_header_hash(header, marked)
 }
 
 /// Encodes a standalone format-2 group-entry batch with flag bit 0 set and
@@ -416,116 +401,7 @@ pub fn encode_marked_batch(
     parent: u64,
     record: &[u8],
 ) -> u64 {
-    let body_len = (4 + record.len()) as u32;
-    let start = out.len();
-    out.resize(start + BATCH_HEADER, 0);
-    out.extend_from_slice(&(record.len() as u32).to_le_bytes());
-    out.extend_from_slice(record);
-    let body_crc = crc32c(&out[start + BATCH_HEADER..]);
-    let h = &mut out[start..start + BATCH_HEADER];
-    h[0..4].copy_from_slice(&BATCH_V2_MAGIC);
-    h[4..8].copy_from_slice(&1u32.to_le_bytes());
-    h[8..16].copy_from_slice(&first.to_le_bytes());
-    h[16..24].copy_from_slice(&view.to_le_bytes());
-    h[24..32].copy_from_slice(&parent.to_le_bytes());
-    h[32..36].copy_from_slice(&body_len.to_le_bytes());
-    h[36..40].copy_from_slice(&body_crc.to_le_bytes());
-    h[40..44].copy_from_slice(&BATCH_FLAG_GROUP.to_le_bytes());
-    let check = crc32c(&h[..44]);
-    h[44..48].copy_from_slice(&check.to_le_bytes());
-    batch_chain_hash(parent, view, first, 1u32 | (1u32 << 31), body_crc)
-}
-
-/// Decodes the header of a standalone replica batch frame, returning
-/// `(header, marked)` where `marked` indicates flag bit 0 (group entry).
-/// Reserved bit 1 and bits 2..15 remain refused.
-pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
-    if bytes.len() < BATCH_HEADER {
-        return Err(BatchError("shorter than a batch header"));
-    }
-    let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
-    let low = flags & 0xffff;
-    if low == 0 {
-        return decode_batch_header(bytes).map(|h| (h, false));
-    }
-    if low != BATCH_FLAG_GROUP {
-        return Err(BatchError(
-            "batch header has flags this version does not know",
-        ));
-    }
-    if bytes[0..4] != BATCH_V2_MAGIC {
-        return Err(BatchError("not a batch header"));
-    }
-    let stored = u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]);
-    if crc32c(&bytes[..44]) != stored {
-        return Err(BatchError("batch header fails its checksum"));
-    }
-    if (flags >> 16) != 0 {
-        return Err(BatchError("a batch on its own names padding"));
-    }
-    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let first = u64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    let view = u64::from_le_bytes([
-        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
-    ]);
-    let parent = u64::from_le_bytes([
-        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
-    ]);
-    let body_len = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-    let body_crc = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
-    if first == 0 {
-        return Err(BatchError("batch at position 0"));
-    }
-    if count != 1 {
-        return Err(BatchError("a marked entry batch must hold one record"));
-    }
-    if first.checked_add(u64::from(count)).is_none() {
-        return Err(BatchError("batch runs past the last position"));
-    }
-    Ok((
-        BatchHeader {
-            first: Lsn(first),
-            count,
-            view,
-            parent,
-            body_len,
-            body_crc,
-        },
-        true,
-    ))
-}
-
-/// Verifies a standalone replica batch frame (header, length, body CRC, and
-/// record framing), returning `(header, marked)`.
-///
-/// For ordinary unmarked batches (`flags & 0xffff == 0`), delegates directly
-/// to [`check_batch`] without verifying the header checksum twice.
-pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
-    if bytes.len() < BATCH_HEADER {
-        return Err(BatchError("shorter than a batch header"));
-    }
-    let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
-    if (flags & 0xffff) == 0 {
-        return check_batch(bytes).map(|hdr| (hdr, false));
-    }
-    let (h, _) = decode_replica_batch_header(bytes)?;
-    if bytes.len() != h.len() {
-        return Err(BatchError("batch is not as long as its header says"));
-    }
-    let body = &bytes[BATCH_HEADER..];
-    if crc32c(body) != h.body_crc {
-        return Err(BatchError("batch body fails its checksum"));
-    }
-    if body.len() < 4 {
-        return Err(BatchError("batch body does not hold its records"));
-    }
-    let rec_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-    if 4usize.checked_add(rec_len) != Some(body.len()) {
-        return Err(BatchError("batch body does not hold its records"));
-    }
-    Ok((h, true))
+    zr_wal::batch::encode_marked_batch(out, Lsn(first), view, parent, record)
 }
 
 /// Kind tag carried in a membership-change [`EntryBody`].

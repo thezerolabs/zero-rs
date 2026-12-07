@@ -3,15 +3,19 @@
 
 use std::sync::Arc;
 
-use zero_rs_store::batches::BatchStore;
+use bytes::Bytes;
+use zero_rs_store::batches::{BatchReader, BatchStore, verify_batches};
 use zero_rs_store::segments::{SegmentStore, Shape};
 use zr_cluster::{
-    AddressUse, AreaMark, Config, DiskDone, DiskOp, GroupArea, GroupRecord, HealingMark, Member,
-    MemberAddress, MemberRole, Members, Output, Replica,
+    AddressUse, AreaMark, ChangeKind, Config, DiskDone, DiskOp, EntryBody, GroupArea, GroupRecord,
+    HealingMark, Member, MemberAddress, MemberRole, Members, Output, Replica,
+    encode_group_entry_batch, header_hash, parse_marked_batch_body,
 };
-use zr_core::Lsn;
+use zr_core::{LogReader, Lsn, Records, Timestamp};
 use zr_io::{SimClock, SimDisk};
-use zr_wal::{LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState};
+use zr_wal::{
+    LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, encode_batch,
+};
 
 const LOG: &str = "log";
 const META: &str = "meta";
@@ -447,4 +451,173 @@ fn format4_copy_damage_learner_healing_mark_and_single_member_idle() {
     assert!(!idle.is_anchored());
     assert!(idle.wait_reason().is_some());
     assert!(!out.iter().any(|o| matches!(o, Output::Disk(_))));
+}
+
+/// Real `BatchStore` and `SegmentStore` round-trip for marked group-entry
+/// batches: persist marked batch + subsequent batch chained onto its marked
+/// hash, reopen with `Found { marked: true, intact: true }`, recover `marked`
+/// from a segment completion mark's `HeaderCopy` when the frame header unit is
+/// damaged, read the group record through `LogReader`, and verify `Replica`
+/// boots with the marked batch intact.
+#[test]
+fn marked_group_entry_batch_round_trips_batch_and_segment_stores() {
+    let m0 = addressed(&[(10, 0), (20, 0), (30, 0)]);
+    let m1 = addressed(&[(10, 0), (20, 0), (30, 0), (40, 1)]);
+    let entry = EntryBody {
+        kind: ChangeKind::Add,
+        epoch: 1,
+        first_view: 3,
+        members: m1.clone(),
+    };
+    let mut r1 = Records::new();
+    r1.push(b"plain-one");
+    let mut f1 = Vec::new();
+    let h1 = encode_batch(&mut f1, Lsn(1), 1, 0, &r1);
+
+    let mut f2 = Vec::new();
+    let h2 = encode_group_entry_batch(&mut f2, 2, 1, h1, Timestamp(42), &entry)
+        .expect("encode marked batch");
+
+    let mut r3 = Records::new();
+    r3.push(b"plain-three");
+    let mut f3 = Vec::new();
+    let h3 = encode_batch(&mut f3, Lsn(3), 3, h2, &r3);
+
+    // 1. BatchStore round-trip, readback, and verify.
+    let bdisk = SimDisk::new(501, SimClock::new(0));
+    BatchStore::format(&*bdisk.dir(LOG), bdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut bstore, _, _) = BatchStore::boot(bdisk.dir(LOG), bdisk.dir(META)).expect("boot 0");
+    for (first, frame) in [(1, &f1), (2, &f2), (3, &f3)] {
+        assert_eq!(
+            bstore.run(DiskOp::Append {
+                first,
+                frame: Bytes::from(frame.clone()),
+            }),
+            DiskDone::Done
+        );
+    }
+    let rec1 = GroupRecord {
+        epoch: 1,
+        q: 2,
+        hash: h2,
+        first_view: 3,
+        members: m1.clone(),
+    };
+    let a1 = area_bytes(10, 0, MemberRole::Member, AreaMark::None, rec1.clone());
+    let sb3 = state(3, 3, h3, 0, 0);
+    assert_eq!(
+        bstore.run(DiskOp::SuperblockWithArea(sb3, a1.clone())),
+        DiskDone::Done
+    );
+    let mut reader = BatchReader::new(bdisk.dir(LOG));
+    let mut seen = Vec::new();
+    let next = reader
+        .read(Lsn(1), 10, &mut |lsn, bytes| {
+            seen.push((lsn, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("read");
+    assert_eq!(next, Lsn(4));
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].1, b"plain-one");
+    assert_eq!(seen[2].1, b"plain-three");
+    drop(reader);
+    drop(bstore);
+
+    let (mut bstore2, bboot, _) =
+        BatchStore::boot(bdisk.dir(LOG), bdisk.dir(META)).expect("boot 1");
+    assert_eq!(bboot.batches.len(), 3);
+    assert!(!bboot.batches[0].marked && bboot.batches[0].intact);
+    assert!(bboot.batches[1].marked && bboot.batches[1].intact);
+    assert_eq!(
+        header_hash(&bboot.batches[1].header.expect("hdr"), true),
+        h2
+    );
+    assert!(!bboot.batches[2].marked && bboot.batches[2].intact);
+    match bstore2.run(DiskOp::Read { first: 2 }) {
+        DiskDone::Read(Some(raw)) => {
+            let (_, ts, parsed) = parse_marked_batch_body(&raw).expect("parse marked");
+            assert_eq!(ts, Timestamp(42));
+            assert_eq!(parsed, entry);
+        }
+        other => panic!("unexpected read: {other:?}"),
+    }
+    let vrep = verify_batches(&*bdisk.dir(LOG), Some(&sb3)).expect("verify_batches");
+    assert!(vrep.findings.is_empty(), "findings: {:?}", vrep.findings);
+    let mut out = Vec::new();
+    let mut cfg = Config::new(CLUSTER, PARTITION, 10, 1, 501);
+    cfg.members = Some(m0.as_slice().to_vec());
+    let rep = Replica::new(cfg.clone(), bboot, 0, &mut out).expect("replica boots");
+    assert_eq!(rep.epoch(), 1);
+    assert_eq!(rep.hash_at(Lsn(2)), Some(h2));
+    assert_eq!(rep.hash_at(Lsn(3)), Some(h3));
+
+    // 2. SegmentStore round-trip, readback, and damaged frame header recovered from mark copy.
+    let sdisk = SimDisk::new(502, SimClock::new(0));
+    SegmentStore::format(&*sdisk.dir(LOG), sdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut sstore, _, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot 0");
+    for (first, frame) in [(1, &f1), (2, &f2), (3, &f3)] {
+        assert_eq!(
+            sstore.run(DiskOp::Append {
+                first,
+                frame: Bytes::from(frame.clone()),
+            }),
+            DiskDone::Done
+        );
+    }
+    assert_eq!(
+        sstore.run(DiskOp::SuperblockWithArea(sb3, a1)),
+        DiskDone::Done
+    );
+    let mut sreader = sstore.reader();
+    let mut sseen = Vec::new();
+    let snext = sreader
+        .read(Lsn(1), 10, &mut |lsn, bytes| {
+            sseen.push((lsn, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("seg read");
+    assert_eq!(snext, Lsn(4));
+    assert_eq!(sseen, seen);
+    drop(sreader);
+    drop(sstore);
+
+    let (mut sstore2, sboot, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot 1");
+    assert_eq!(sboot.batches.len(), 3);
+    assert!(!sboot.batches[0].marked && sboot.batches[0].intact);
+    assert!(sboot.batches[1].marked && sboot.batches[1].intact);
+    assert!(!sboot.batches[2].marked && sboot.batches[2].intact);
+    match sstore2.run(DiskOp::Read { first: 2 }) {
+        DiskDone::Read(Some(raw)) => assert_eq!(&raw[..], &f2[..]),
+        other => panic!("unexpected seg read: {other:?}"),
+    }
+    drop(sstore2);
+    out.clear();
+    let srep = Replica::new(cfg, sboot, 0, &mut out).expect("replica boots on segments");
+    assert_eq!(srep.epoch(), 1);
+    assert_eq!(srep.hash_at(Lsn(2)), Some(h2));
+    assert_eq!(srep.hash_at(Lsn(3)), Some(h3));
+
+    // Corrupt frame 2's header unit (unit 5 in segment 1: hdr=0, m0=1, f1=2, c1=3, m1=4, f2=5)
+    // and verify the covering mark's HeaderCopy restores `marked: true` and faulty `intact: false`.
+    let seg_name = sdisk
+        .dir(LOG)
+        .list()
+        .expect("list")
+        .into_iter()
+        .find(|n| n.ends_with(".seg"))
+        .expect("segment file");
+    assert!(sdisk.corrupt(LOG, &seg_name, 5 * 4096, 0xff));
+    let (_, dmg_boot, _) =
+        SegmentStore::boot(sdisk.dir(LOG), sdisk.dir(META), shape()).expect("seg boot damaged");
+    assert_eq!(dmg_boot.batches.len(), 3);
+    assert_eq!(dmg_boot.batches[1].first, 2);
+    assert!(dmg_boot.batches[1].marked, "mark copy must preserve bit 0");
+    assert!(!dmg_boot.batches[1].intact, "damaged frame must be faulty");
+    assert_eq!(
+        header_hash(&dmg_boot.batches[1].header.expect("copied hdr"), true),
+        h2
+    );
 }

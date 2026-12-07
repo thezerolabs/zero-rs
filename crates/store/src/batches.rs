@@ -47,7 +47,10 @@ use bytes::Bytes;
 use zr_cluster::{Boot, DiskDone, DiskOp, OpenReader};
 use zr_core::{LogError, LogReader, Lsn};
 use zr_io::{Dir, File};
-use zr_wal::batch::{BATCH_HEADER, batch_records, check_batch, decode_batch_header};
+use zr_wal::batch::{
+    BATCH_HEADER, batch_header_hash, batch_records, check_replica_batch,
+    decode_replica_batch_header,
+};
 use zr_wal::{StoreKind, Superblock, SuperblockState};
 
 use crate::snapshot::HEADER as SNAPSHOT_HEADER;
@@ -804,7 +807,7 @@ impl LogReader for BatchReader {
             let Some((first, frame)) = self.batch(at.0)? else {
                 break;
             };
-            let header = check_batch(&frame).map_err(|e| LogError::Corrupt {
+            let (header, _) = check_replica_batch(&frame).map_err(|e| LogError::Corrupt {
                 lsn: Lsn(first),
                 detail: e.to_string(),
             })?;
@@ -859,7 +862,7 @@ impl LogReader for BatchReader {
             if offset == 0 && start + 1 == firsts.len() && from.0 > first {
                 let mut head = [0u8; BATCH_HEADER];
                 if file.read_at(BATCH_AT, &mut head).ok() == Some(BATCH_HEADER)
-                    && let Ok(header) = decode_batch_header(&head)
+                    && let Ok((header, _)) = decode_replica_batch_header(&head)
                     && header.last() < from
                 {
                     return Some(0);
@@ -883,7 +886,7 @@ pub fn inspect_batch_file(
 ) -> io::Result<Result<zr_wal::BatchHeader, (u64, String)>> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut counted = 0u64;
-    verify_one_batch_file(file, first, &mut buf, &mut counted)
+    Ok(verify_one_batch_file(file, first, &mut buf, &mut counted)?.map(|(h, _)| h))
 }
 
 /// Checks `doubt.mark` in `dir` strictly read-only, prefixing any reported
@@ -1038,7 +1041,7 @@ pub fn verify_batches(
         let file = dir.open(&name)?;
         report.files_checked += 1;
         match verify_one_batch_file(&*file, first, &mut buf, &mut report.bytes_checked)? {
-            Ok(h) => {
+            Ok((h, marked)) => {
                 if let Some(want_first) = expected_next
                     && h.first.0 != want_first
                 {
@@ -1074,7 +1077,7 @@ pub fn verify_batches(
                     expected_parent = None;
                     continue;
                 };
-                let hash = h.hash();
+                let hash = batch_header_hash(&h, marked);
                 if let Some((c_lsn, c_hash)) = commit_target
                     && batch_last == c_lsn
                 {
@@ -1129,8 +1132,8 @@ pub(crate) fn verify_one_batch_file(
     first: u64,
     buf: &mut [u8],
     bytes_checked: &mut u64,
-) -> io::Result<Result<zr_wal::BatchHeader, (u64, String)>> {
-    use zr_wal::batch::{BATCH_HEADER, decode_batch_header};
+) -> io::Result<Result<(zr_wal::BatchHeader, bool), (u64, String)>> {
+    use zr_wal::batch::{BATCH_HEADER, decode_replica_batch_header};
 
     let len = file.len()?;
     if len == 0 {
@@ -1147,8 +1150,8 @@ pub(crate) fn verify_one_batch_file(
         )));
     }
     *bytes_checked += SECTOR as u64;
-    let persist = match files::record_of(&sector, first) {
-        files::Record::Whole(h) => h,
+    let (persist, persist_marked) = match files::record_of(&sector, first) {
+        files::Record::Whole(h, marked) => (h, marked),
         files::Record::Zero => {
             return Ok(Err((
                 0,
@@ -1167,8 +1170,8 @@ pub(crate) fn verify_one_batch_file(
         )));
     }
     *bytes_checked += BATCH_HEADER as u64;
-    let h = match decode_batch_header(&frame_hdr) {
-        Ok(h) => h,
+    let (h, marked) = match decode_replica_batch_header(&frame_hdr) {
+        Ok(pair) => pair,
         Err(e) => return Ok(Err((BATCH_AT, format!("batch header is damaged: {e}")))),
     };
     if h.first.0 != first {
@@ -1180,7 +1183,7 @@ pub(crate) fn verify_one_batch_file(
             ),
         )));
     }
-    if h != persist {
+    if h != persist || marked != persist_marked {
         return Ok(Err((
             0,
             "persist record header does not match batch frame header".to_string(),
@@ -1251,7 +1254,7 @@ pub(crate) fn verify_one_batch_file(
             "batch body is not valid framed records".to_string(),
         )));
     }
-    Ok(Ok(h))
+    Ok(Ok((h, marked)))
 }
 
 #[cfg(test)]
@@ -1260,7 +1263,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use zr_core::{Lsn, Records};
     use zr_io::{Faults, IoBuf, SimClock, SimDisk};
-    use zr_wal::batch::BATCH_HEADER;
+    use zr_wal::batch::{BATCH_HEADER, check_batch};
     use zr_wal::{SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, encode_batch};
 
     const LOG: &str = "log";

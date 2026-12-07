@@ -679,6 +679,7 @@ pub(crate) fn encode_frame(
         body_len,
         body_crc,
         pad: pad as u32,
+        marked: false,
     };
     out[start..start + FRAME_HEADER].copy_from_slice(&encode_frame_header(seal, &header));
     batch_chain_hash(parent, view, first.0, count, body_crc)
@@ -693,8 +694,15 @@ pub(crate) fn encode_frame_header(seal: Seal, header: &FrameHeader) -> [u8; FRAM
     h[24..32].copy_from_slice(&header.parent.to_le_bytes());
     h[32..36].copy_from_slice(&header.body_len.to_le_bytes());
     h[36..40].copy_from_slice(&header.body_crc.to_le_bytes());
-    // Bytes 40..44 are flags: the length of the padding, in the high half.
-    h[40..44].copy_from_slice(&(header.pad << PAD_SHIFT).to_le_bytes());
+    // Bytes 40..44 are flags: the length of the padding in the high half, and
+    // the group-entry mark in bit 0 for replica frames (bit 1 reserved).
+    let flags = (header.pad << PAD_SHIFT)
+        | if header.marked {
+            batch::BATCH_FLAG_GROUP
+        } else {
+            0
+        };
+    h[40..44].copy_from_slice(&flags.to_le_bytes());
     // Nothing is written under a seal whose secret is not known.
     seal_frame_header(&mut h, seal);
     h
@@ -736,6 +744,9 @@ pub(crate) struct FrameHeader {
     pub body_crc: u32,
     /// The zero bytes after the body. Always 0 in format 1.
     pub pad: u32,
+    /// Whether bit 0 ([`batch::BATCH_FLAG_GROUP`]) is set. Always `false` in
+    /// single-node logs and in format 1.
+    pub marked: bool,
 }
 
 /// What the bytes where a batch header would be turned out to hold.
@@ -751,6 +762,17 @@ pub(crate) enum Peek {
 }
 
 pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
+    peek_frame_inner(h, seal, false)
+}
+
+/// Replica variant of [`peek_frame`] that accepts [`batch::BATCH_FLAG_GROUP`]
+/// (bit 0) on single-record frames while continuing to refuse reserved bit 1
+/// and bits 2..=15.
+pub(crate) fn peek_frame_replica(h: &[u8], seal: Seal) -> Peek {
+    peek_frame_inner(h, seal, true)
+}
+
+fn peek_frame_inner(h: &[u8], seal: Seal, allow_group_mark: bool) -> Peek {
     let format = seal.format;
     let len = format.frame_header();
     debug_assert_eq!(h.len(), len);
@@ -789,12 +811,18 @@ pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
             body_len: u32_at(h, 16),
             body_crc: u32_at(h, 20),
             pad: 0,
+            marked: false,
         },
         Format::V2 | Format::V3 | Format::V5 => {
             let flags = u32_at(h, 40);
-            if flags & ((1 << PAD_SHIFT) - 1) != 0 {
+            let low = flags & ((1 << PAD_SHIFT) - 1);
+            let marked = if low == 0 {
+                false
+            } else if allow_group_mark && low == batch::BATCH_FLAG_GROUP {
+                true
+            } else {
                 return Peek::Wrong("batch header has flags this version does not know");
-            }
+            };
             FrameHeader {
                 count: u32_at(h, 4),
                 first: Lsn(u64_at(h, 8)),
@@ -803,11 +831,15 @@ pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
                 body_len: u32_at(h, 32),
                 body_crc: u32_at(h, 36),
                 pad: flags >> PAD_SHIFT,
+                marked,
             }
         }
     };
     if header.count == 0 {
         return Peek::Wrong("batch with no records");
+    }
+    if header.marked && header.count != 1 {
+        return Peek::Wrong("a marked entry batch must hold one record");
     }
     // The position after a batch's last record is one there is: the log
     // writes no batch that would run past it (D475).
@@ -1539,9 +1571,10 @@ impl ReplicaSegment {
     }
 }
 
-/// Writes the 48 bytes of the header of a batch that says `f` and is
-/// followed by `pad` zero bytes after its body, under `seal`.
-fn put_frame_header(h: &mut [u8], seal: Seal, f: &BatchHeader, pad: u32) {
+/// Writes the 48 bytes of the header of a batch that says `f`, carries
+/// [`batch::BATCH_FLAG_GROUP`] when `marked` is `true`, and is followed by
+/// `pad` zero bytes after its body, under `seal`.
+fn put_frame_header(h: &mut [u8], seal: Seal, f: &BatchHeader, pad: u32, marked: bool) {
     h[0..4].copy_from_slice(&seal.format.frame_magic());
     h[4..8].copy_from_slice(&f.count.to_le_bytes());
     h[8..16].copy_from_slice(&f.first.0.to_le_bytes());
@@ -1549,7 +1582,8 @@ fn put_frame_header(h: &mut [u8], seal: Seal, f: &BatchHeader, pad: u32) {
     h[24..32].copy_from_slice(&f.parent.to_le_bytes());
     h[32..36].copy_from_slice(&f.body_len.to_le_bytes());
     h[36..40].copy_from_slice(&f.body_crc.to_le_bytes());
-    h[40..44].copy_from_slice(&(pad << PAD_SHIFT).to_le_bytes());
+    let flags = (pad << PAD_SHIFT) | if marked { batch::BATCH_FLAG_GROUP } else { 0 };
+    h[40..44].copy_from_slice(&flags.to_le_bytes());
     let check = seal.check(&h[..44]);
     debug_assert!(check.is_some());
     h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
@@ -1562,15 +1596,16 @@ fn frame_pad(layout: Layout, f: &BatchHeader) -> u32 {
 }
 
 /// Appends the frame a replica's log keeps for `batch`, a batch of format
-/// 2 as replicas send it: the same header sealed under the log's secret,
-/// the same body, and zeros to the next boundary (DX15203). The body is
-/// not checked. Returns what the batch's header says.
-pub fn encode_replica_frame(
+/// 2 as replicas send it: the same header (preserving
+/// [`batch::BATCH_FLAG_GROUP`] when set) sealed under the log's secret, the
+/// same body, and zeros to the next boundary (DX15203). The body is not
+/// checked. Returns `(header, marked)`.
+pub fn encode_replica_frame_marked(
     out: &mut Vec<u8>,
     layout: Layout,
     batch: &[u8],
-) -> Result<BatchHeader, BatchError> {
-    let h = batch::decode_batch_header(batch)?;
+) -> Result<(BatchHeader, bool), BatchError> {
+    let (h, marked) = batch::decode_replica_batch_header(batch)?;
     if batch.len() != h.len() {
         return Err(BatchError("batch is not as long as its header says"));
     }
@@ -1583,14 +1618,26 @@ pub fn encode_replica_frame(
         layout.frames(),
         &h,
         pad,
+        marked,
     );
-    Ok(h)
+    Ok((h, marked))
+}
+
+/// Appends the frame a replica's log keeps for `batch`, preserving any
+/// group-entry batch mark. Returns what the batch's header says.
+pub fn encode_replica_frame(
+    out: &mut Vec<u8>,
+    layout: Layout,
+    batch: &[u8],
+) -> Result<BatchHeader, BatchError> {
+    encode_replica_frame_marked(out, layout, batch).map(|(h, _)| h)
 }
 
 /// What the header at the start of `head` says of a frame of a replica's
-/// log, and the units the frame takes. `None` if it is not such a header.
-fn peek_replica_frame(head: &[u8], layout: Layout) -> Option<(BatchHeader, u32)> {
-    let Peek::Header(h) = peek_frame(head.get(..FRAME_HEADER)?, layout.frames()) else {
+/// log, whether it carries [`batch::BATCH_FLAG_GROUP`], and the units the
+/// frame takes. `None` if it is not such a header.
+fn peek_replica_frame(head: &[u8], layout: Layout) -> Option<(BatchHeader, bool, u32)> {
+    let Peek::Header(h) = peek_frame_replica(head.get(..FRAME_HEADER)?, layout.frames()) else {
         return None;
     };
     let header = BatchHeader {
@@ -1605,31 +1652,38 @@ fn peek_replica_frame(head: &[u8], layout: Layout) -> Option<(BatchHeader, u32)>
     if h.first.0 == 0 || h.pad != frame_pad(layout, &header) {
         return None;
     }
-    Some((header, layout.frame_units(header.len())))
+    Some((header, h.marked, layout.frame_units(header.len())))
 }
 
 /// Checks `frame`, every unit of one frame of a replica's log: its header
-/// seals, it is as long as the header says, its body passes its checksum
-/// and holds its records, and its padding is zero. Returns what the header
-/// says.
-pub fn check_replica_frame(frame: &[u8], layout: Layout) -> Option<BatchHeader> {
-    let (h, units) = peek_replica_frame(frame, layout)?;
+/// seals (accepting [`batch::BATCH_FLAG_GROUP`] on single-record frames), it
+/// is as long as the header says, its body passes its checksum and holds its
+/// records, and its padding is zero. Returns `(header, marked)`.
+pub fn check_replica_frame_marked(frame: &[u8], layout: Layout) -> Option<(BatchHeader, bool)> {
+    let (h, marked, units) = peek_replica_frame(frame, layout)?;
     if frame.len() != units as usize * layout.unit() {
         return None;
     }
     let (body, pad) = frame[FRAME_HEADER..].split_at(h.body_len as usize);
     let whole =
         crc32c(body) == h.body_crc && check_body(body, h.count) && pad.iter().all(|b| *b == 0);
-    whole.then_some(h)
+    whole.then_some((h, marked))
+}
+
+/// Checks `frame`, every unit of one frame of a replica's log. Returns what
+/// the header says.
+pub fn check_replica_frame(frame: &[u8], layout: Layout) -> Option<BatchHeader> {
+    check_replica_frame_marked(frame, layout).map(|(h, _)| h)
 }
 
 /// The batch of format 2 that `frame`, every unit of one whole frame of a
-/// replica's log, holds: what was given to [`encode_replica_frame`].
+/// replica's log, holds: what was given to [`encode_replica_frame`], with any
+/// group-entry batch mark preserved.
 pub fn replica_frame_batch(frame: &[u8], layout: Layout) -> Option<Vec<u8>> {
-    let h = check_replica_frame(frame, layout)?;
+    let (h, marked) = check_replica_frame_marked(frame, layout)?;
     let mut out = frame[..h.len()].to_vec();
     let plain = Seal::new(Format::V2, LogSecret::PUBLIC);
-    put_frame_header(&mut out[..FRAME_HEADER], plain, &h, 0);
+    put_frame_header(&mut out[..FRAME_HEADER], plain, &h, 0, marked);
     Some(out)
 }
 
@@ -1640,6 +1694,8 @@ pub struct HeaderCopy {
     pub unit: u32,
     /// What the frame's header says.
     pub header: BatchHeader,
+    /// Whether the frame carries [`batch::BATCH_FLAG_GROUP`].
+    pub marked: bool,
 }
 
 /// A completion mark: one unit between frames which says that, when it was
@@ -1694,6 +1750,7 @@ impl Mark {
                 layout.frames(),
                 &copy.header,
                 pad,
+                copy.marked,
             );
         }
         let seal = layout.seal_mark(&m[..unit - MARK_SEAL]);
@@ -1741,7 +1798,7 @@ impl Mark {
         let mut from = 1u64;
         for i in 0..count {
             let o = MARK_HEAD + i * MARK_COPY;
-            let (header, units) = peek_replica_frame(&unit[o + 4..o + MARK_COPY], layout)?;
+            let (header, marked, units) = peek_replica_frame(&unit[o + 4..o + MARK_COPY], layout)?;
             let first = u64::from(u32_at(unit, o));
             let end = first + u64::from(units);
             if first < from || end * len as u64 > at {
@@ -1751,6 +1808,7 @@ impl Mark {
             mark.copies.push(HeaderCopy {
                 unit: first as u32,
                 header,
+                marked,
             });
         }
         let rest = &unit[MARK_HEAD + count * MARK_COPY..len - MARK_SEAL];
@@ -1769,6 +1827,8 @@ pub enum ItemKind {
     Frame {
         /// What its header says.
         header: BatchHeader,
+        /// Whether the frame carries [`batch::BATCH_FLAG_GROUP`].
+        marked: bool,
         /// Whether its body and padding pass their checks; true for a body
         /// that was not read.
         whole: bool,
@@ -1904,7 +1964,7 @@ pub fn scan_segment<E>(
             continue;
         }
         let taken = match peek_replica_frame(&buf, layout) {
-            Some((header, taken))
+            Some((header, marked, taken))
                 if taken <= units - at && taken <= segment_units.saturating_sub(at) =>
             {
                 let whole = if header.first.0 < bodies_from {
@@ -1920,7 +1980,11 @@ pub fn scan_segment<E>(
                 items.push(Item {
                     at,
                     units: taken,
-                    kind: ItemKind::Frame { header, whole },
+                    kind: ItemKind::Frame {
+                        header,
+                        marked,
+                        whole,
+                    },
                 });
                 taken
             }
@@ -1953,6 +2017,8 @@ pub struct Kept {
     /// What its header says, from the frame or from a mark's copy; `None`
     /// if neither is left.
     pub header: Option<BatchHeader>,
+    /// Whether the frame carries [`batch::BATCH_FLAG_GROUP`].
+    pub marked: bool,
     /// Whether the frame is whole.
     pub intact: bool,
     /// Which of the files given holds it.
@@ -2152,6 +2218,7 @@ impl Walk {
                 Some((seg, at, units)) => self.batches.push(Kept {
                     first: pos + 1,
                     header: None,
+                    marked: false,
                     intact: false,
                     seg,
                     at,
@@ -2205,6 +2272,7 @@ impl Walk {
         seg: usize,
         item: &Item,
         header: &BatchHeader,
+        marked: bool,
         whole: bool,
     ) -> Result<(), Unsound> {
         let first = header.first.0;
@@ -2229,13 +2297,14 @@ impl Walk {
         self.batches.push(Kept {
             first,
             header: Some(*header),
+            marked,
             intact: whole,
             seg,
             at: item.at,
             units: item.units,
         });
         self.pos = Some(header.last().0);
-        self.hash = Some(header.hash());
+        self.hash = Some(batch::batch_header_hash(header, marked));
         self.open = false;
         self.merged = false;
         self.settle();
@@ -2333,7 +2402,11 @@ impl Walk {
     fn all(&mut self, seg: usize, items: &[Item]) -> Result<(), Unsound> {
         for item in items {
             match &item.kind {
-                ItemKind::Frame { header, whole } => self.frame(seg, item, header, *whole)?,
+                ItemKind::Frame {
+                    header,
+                    marked,
+                    whole,
+                } => self.frame(seg, item, header, *marked, *whole)?,
                 ItemKind::Mark(mark) => self.mark(mark)?,
                 ItemKind::Zero | ItemKind::Other => {
                     self.pass(seg, item.at, item.units, item.kind == ItemKind::Other);
@@ -2372,10 +2445,10 @@ impl Walk {
 /// from the copies the file's marks hold: each is a frame that is not
 /// whole, in the units its copy names.
 fn with_copies(scan: &Scanned, layout: Layout) -> Vec<Item> {
-    let mut copies: BTreeMap<u32, BatchHeader> = BTreeMap::new();
+    let mut copies: BTreeMap<u32, (BatchHeader, bool)> = BTreeMap::new();
     for item in &scan.items {
         if let ItemKind::Mark(mark) = &item.kind {
-            copies.extend(mark.copies.iter().map(|c| (c.unit, c.header)));
+            copies.extend(mark.copies.iter().map(|c| (c.unit, (c.header, c.marked))));
         }
     }
     if copies.is_empty() {
@@ -2402,7 +2475,7 @@ fn with_copies(scan: &Scanned, layout: Layout) -> Vec<Item> {
                     kind: item.kind.clone(),
                 });
             }
-            let Some((unit, header)) = next else {
+            let Some((unit, (header, marked))) = next else {
                 break;
             };
             let units = layout.frame_units(header.len());
@@ -2411,6 +2484,7 @@ fn with_copies(scan: &Scanned, layout: Layout) -> Vec<Item> {
                 units,
                 kind: ItemKind::Frame {
                     header,
+                    marked,
                     whole: false,
                 },
             });
@@ -2760,9 +2834,10 @@ pub fn class_log_with(
             match &item.kind {
                 ItemKind::Frame {
                     header,
+                    marked,
                     whole: true,
                 } if walk.chains(header) => {
-                    walk.frame(ms, item, header, true)?;
+                    walk.frame(ms, item, header, *marked, true)?;
                     end = (ms, item.at + item.units);
                 }
                 _ => break,
@@ -3000,6 +3075,7 @@ fn chain_on(
             match &item.kind {
                 ItemKind::Frame {
                     header,
+                    marked,
                     whole: true,
                 } if walk.chains(header) => {
                     for (t, taken) in waiting.drain(..) {
@@ -3011,7 +3087,7 @@ fn chain_on(
                             Some(i) => walk.pass(t, i.at, i.units, i.kind != ItemKind::Zero),
                         }
                     }
-                    walk.frame(s, item, header, true)?;
+                    walk.frame(s, item, header, *marked, true)?;
                     end = Some((s, item.at + item.units));
                 }
                 ItemKind::Frame { .. } | ItemKind::Mark(_) => return Ok(end),
@@ -3051,11 +3127,14 @@ fn commit_claim(
     let whole = |i: &Item| match &i.kind {
         ItemKind::Frame {
             header,
+            marked,
             whole: true,
-        } => Some(*header),
+        } => Some((*header, *marked)),
         _ => None,
     };
-    let at_commit = |h: BatchHeader| h.last().0 == c && h.hash() == hc;
+    let at_commit = |(h, marked): (BatchHeader, bool)| {
+        h.last().0 == c && batch::batch_header_hash(&h, marked) == hc
+    };
     let Some(found) = after
         .iter()
         .position(|(_, i)| whole(i).is_some_and(at_commit))
@@ -3066,12 +3145,12 @@ fn commit_claim(
     // the next, back to the first past what is kept.
     let above = walk.pos.unwrap_or(walk.floor);
     let mut chain = vec![found];
-    let mut next = whole(after[found].1).ok_or(Unsound("a frame at the commit point"))?;
+    let (mut next, _) = whole(after[found].1).ok_or(Unsound("a frame at the commit point"))?;
     for j in (0..found).rev() {
-        let Some(h) = whole(after[j].1) else {
+        let Some((h, marked)) = whole(after[j].1) else {
             continue;
         };
-        if h.hash() != next.parent
+        if batch::batch_header_hash(&h, marked) != next.parent
             || h.last().0.checked_add(1) != Some(next.first.0)
             || h.first.0 <= above
         {
@@ -3091,7 +3170,9 @@ fn commit_claim(
         }
         inside = inside.max(*s);
         match (&item.kind, chain.contains(&j)) {
-            (ItemKind::Frame { header, .. }, true) => walk.frame(*s, item, header, true)?,
+            (ItemKind::Frame { header, marked, .. }, true) => {
+                walk.frame(*s, item, header, *marked, true)?
+            }
             _ => walk.pass(*s, item.at, item.units, item.kind != ItemKind::Zero),
         }
     }
@@ -3150,6 +3231,7 @@ fn open_after(
         walk.batches.push(Kept {
             first,
             header: None,
+            marked: false,
             intact: false,
             seg: s,
             at,
@@ -3183,7 +3265,7 @@ fn stray_frame(walk: &Walk, segs: &[Scanned], end: (usize, u32)) -> bool {
             .items
             .iter()
             .filter(|i| s > fs || i.at >= fu)
-            .any(|i| matches!(&i.kind, ItemKind::Frame { header, whole: true } if bad(header)))
+            .any(|i| matches!(&i.kind, ItemKind::Frame { header, whole: true, .. } if bad(header)))
     })
 }
 
@@ -3251,6 +3333,7 @@ fn copies_of(batches: &[Kept], seg: usize) -> Vec<HeaderCopy> {
         Some(HeaderCopy {
             unit: b.at,
             header: b.header?,
+            marked: b.marked,
         })
     };
     batches
