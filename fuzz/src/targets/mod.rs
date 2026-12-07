@@ -18,5 +18,7 @@ pub mod replica_segment;
 pub mod seal_envelope;
 pub mod smtp;
 pub mod snapshot_blob;
+pub mod view_manifest;
+pub mod view_run;
 pub mod wire;
 pub mod ws;

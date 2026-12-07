@@ -236,6 +236,22 @@ pub const RDMA_RING: Target = Target {
     time: millis(200, 60),
 };
 
+/// Sorted run files and block decoders of the disk-backed view store.
+pub const VIEW_RUN: Target = Target {
+    name: "fuzz_view_run",
+    run: targets::view_run::run,
+    seeds: targets::view_run::seeds,
+    time: millis(300, 120),
+};
+
+/// Manifest files of the disk-backed view store.
+pub const VIEW_MANIFEST: Target = Target {
+    name: "fuzz_view_manifest",
+    run: targets::view_manifest::run,
+    seeds: targets::view_manifest::seeds,
+    time: millis(300, 120),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -258,4 +274,6 @@ pub const TARGETS: &[Target] = &[
     AUTH_TOKEN,
     SEAL_ENVELOPE,
     RDMA_RING,
+    VIEW_RUN,
+    VIEW_MANIFEST,
 ];

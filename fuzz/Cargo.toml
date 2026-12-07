@@ -270,3 +270,17 @@ path = "fuzz_targets/fuzz_rdma_ring.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_view_run"
+path = "fuzz_targets/fuzz_view_run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_view_manifest"
+path = "fuzz_targets/fuzz_view_manifest.rs"
+test = false
+doc = false
+bench = false
