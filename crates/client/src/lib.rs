@@ -234,9 +234,10 @@ pub use promise::{ClientError, ClientEvent, OutboundExt, PromisedReply};
 #[cfg(feature = "tls")]
 pub use rustls;
 
+pub use zr_core::placement::MAX_HOPS;
 pub use zr_core::{
     BlobRef, Fact, Follow, IdemKey, Lsn, Mark, Next, PartitionId, Place, Position, Promise,
-    Refusal, RefusalCode, Run, RunKind,
+    Refusal, RefusalCode, RefusalRoute, Run, RunKind,
 };
 pub use zr_gateway::message::Promised;
 pub use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};

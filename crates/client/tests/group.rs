@@ -7,15 +7,16 @@
 //! answers, so that what it has taken is known once a call returns.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::mpsc;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bytes::Bytes;
 use zero_rs_client::{
-    FrameLimits, GroupClient, IdemKey, Kind, Lsn, Message, Outbound, Position, Refusal,
-    RefusalCode, Reply,
+    FrameLimits, GroupClient, IdemKey, Kind, Lsn, MAX_HOPS, Message, Outbound, Position, Refusal,
+    RefusalCode, RefusalRoute, Reply,
 };
 use zr_wire::PREFACE;
 use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
@@ -260,4 +261,358 @@ fn a_command_with_an_idempotency_key_refused_not_leader_is_sent_once_to_the_node
     let command = Message::command(0, "deposit", "k", "1").with_idem(IdemKey(7));
     let reply = sent_again_once(command);
     assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
+}
+
+/// Flexible scripted node supporting closures, custom server capability bits,
+/// legacy hint-only code 13 output, and clean shutdown even when never dialed.
+struct ScriptNode {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    seen: mpsc::Receiver<Message>,
+}
+
+impl ScriptNode {
+    fn start(
+        capabilities: u32,
+        hint_only_not_leader: bool,
+        mut answer: impl FnMut(&Message) -> Reply + Send + 'static,
+    ) -> ScriptNode {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a local port");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let (saw, seen) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            loop {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                stream.set_read_timeout(Some(PATIENCE)).unwrap();
+                stream.set_write_timeout(Some(PATIENCE)).unwrap();
+                stream.set_nodelay(true).unwrap();
+                let mut conn = Conn {
+                    stream,
+                    decoder: FrameDecoder::new(Direction::ToServer, FrameLimits::default()),
+                    buf: vec![0; 64 * 1024],
+                    at: 0,
+                    len: 0,
+                };
+                let mut opening = [0u8; 4];
+                if conn.stream.read_exact(&mut opening).is_err() {
+                    continue;
+                }
+                assert_eq!(opening, PREFACE);
+                let Some(ClientFrame::Ping(body)) = conn.next() else {
+                    panic!("the client's hello comes first");
+                };
+                let client_hello = ClientHello::parse(&body).expect("the client's hello");
+                assert_ne!(client_hello.capabilities & frame::CAP_NOT_LEADER, 0);
+                assert_ne!(client_hello.capabilities & frame::CAP_MOVED, 0);
+                let mut out = Vec::new();
+                let server = ServerHello {
+                    capabilities,
+                    ..ServerHello::new()
+                };
+                frame::put_server_hello(&mut out, &server).unwrap();
+                conn.write(&out);
+
+                while let Some(frame) = conn.next() {
+                    let mut out = Vec::new();
+                    match frame {
+                        ClientFrame::Message(message) => {
+                            let request = message.request;
+                            let reply = answer(&message);
+                            saw.send(message).unwrap();
+                            let outbound = Outbound::new(request, reply);
+                            if hint_only_not_leader {
+                                let mut payload = Vec::new();
+                                zr_gateway::codec::encode_outbound_hint_only(
+                                    &outbound,
+                                    &mut payload,
+                                );
+                                let frame_len = (payload.len() + 1) as u32;
+                                out.extend_from_slice(&frame_len.to_le_bytes());
+                                out.push(frame::OUTBOUND);
+                                out.extend_from_slice(&payload);
+                            } else {
+                                let max = FrameLimits::default().max_outbound();
+                                frame::put_outbound(&mut out, &outbound, max).unwrap();
+                            }
+                        }
+                        ClientFrame::Ping(body) => frame::put_pong(&mut out, &body).unwrap(),
+                        other => panic!("the client sent {other:?}"),
+                    }
+                    conn.write(&out);
+                }
+            }
+        });
+        ScriptNode {
+            addr,
+            stop,
+            thread: Some(thread),
+            seen,
+        }
+    }
+
+    fn done(mut self) -> Vec<Message> {
+        self.shutdown();
+        self.seen.try_iter().collect()
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("the scripted node panicked");
+        }
+    }
+}
+
+impl Drop for ScriptNode {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn answer_at(partition: u32, lsn: u64, msg: &Message) -> Reply {
+    let position = Position {
+        partition,
+        lsn: Lsn(lsn),
+    };
+    match msg.kind {
+        Kind::Query => Reply::Answer {
+            position,
+            body: Bytes::from_static(b"ok"),
+        },
+        Kind::Command => Reply::Accepted {
+            position,
+            body: Bytes::new(),
+        },
+        other => panic!("unexpected kind {other:?}"),
+    }
+}
+
+#[test]
+fn not_leader_tlv_address_redirects_to_learned_node_outside_initial_list() {
+    let target = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(5, 1, m));
+    let target_addr = target.addr;
+    let entry = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+        let route = RefusalRoute::default()
+            .with_address(target_addr.to_string())
+            .with_epoch(4)
+            .with_view(2)
+            .with_members(vec![(9, target_addr.to_string())])
+            .with_own(true);
+        Reply::Refused(
+            Refusal::not_leader(Some(9), "non-holder")
+                .with_partition(5)
+                .with_route(route),
+        )
+    });
+
+    let mut client = GroupClient::new(vec![entry.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let reply = client.query("get", "k", "").unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Answer {
+            position: Position { partition: 5, .. },
+            ..
+        }
+    ));
+    assert_eq!(client.hops(), 1);
+
+    // Next request goes straight to the learned address with no extra hop.
+    let second = client.command("put", "k", "v").unwrap();
+    assert!(matches!(second, Reply::Accepted { .. }));
+    assert_eq!(client.hops(), 1);
+    drop(client);
+    assert_eq!(entry.done().len(), 1);
+    assert_eq!(target.done().len(), 2);
+}
+
+#[test]
+fn moved_and_not_leader_share_one_hop_bound_and_learn_partition_hints() {
+    let n2 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(7, 1, m));
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::not_leader(Some(2), "backup").with_partition(7))
+    });
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(7), "key moved"))
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr, n2.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert_eq!(client.max_hops(), MAX_HOPS);
+
+    // n0 -> Moved(7) -> n1 -> NotLeader(2, partition 7) -> n2 -> Accepted (2 hops).
+    let reply = client.command("put", "k", "v").unwrap();
+    assert!(matches!(reply, Reply::Accepted { .. }));
+    assert_eq!(client.hops(), 2);
+    assert_eq!(client.node(), 2);
+
+    // Forced back to n0, Moved(7) now jumps straight to n2 via learned hint (1 hop).
+    client.set_node(0);
+    let reply = client.query("get", "k", "").unwrap();
+    assert!(matches!(reply, Reply::Answer { .. }));
+    assert_eq!(client.hops(), 3);
+    assert_eq!(client.node(), 2);
+
+    drop(client);
+    assert_eq!(n0.done().len(), 2);
+    assert_eq!(n1.done().len(), 1);
+    assert_eq!(n2.done().len(), 2);
+}
+
+#[test]
+fn moved_without_partition_rotates_multi_node_and_stops_on_single_node() {
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(1, 1, m));
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(None, "moved elsewhere"))
+    });
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(matches!(
+        client.query("get", "k", "").unwrap(),
+        Reply::Answer { .. }
+    ));
+    assert_eq!(client.hops(), 1);
+    drop(client);
+    assert_eq!(n0.done().len(), 1);
+    assert_eq!(n1.done().len(), 1);
+
+    let solo = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(None, "moved elsewhere"))
+    });
+    let mut one = GroupClient::new(vec![solo.addr]);
+    one.set_read_timeout(Some(PATIENCE)).unwrap();
+    let Reply::Refused(r) = one.query("get", "k", "").unwrap() else {
+        panic!("expected Moved refusal");
+    };
+    assert_eq!(r.code, RefusalCode::Moved);
+    assert_eq!(r.partition, None);
+    assert_eq!(one.hops(), 0);
+    drop(one);
+    assert_eq!(solo.done().len(), 1);
+}
+
+#[test]
+fn shared_hop_bound_stops_at_max_hops_and_returns_last_refusal() {
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(3), "hop-from-0"))
+    });
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::not_leader(Some(2), "hop-from-1"))
+    });
+    let n2 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::moved(Some(3), "hop-from-2"))
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr, n2.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    // Initial try on n0 -> hop 1 to n1 -> hop 2 to n2 -> hop 3 to n0 -> returns n0's refusal.
+    let Reply::Refused(last) = client.query("get", "k", "").unwrap() else {
+        panic!("expected refusal once hop bound is exhausted");
+    };
+    assert_eq!(last.code, RefusalCode::Moved);
+    assert_eq!(last.partition, Some(3));
+    assert_eq!(last.detail, "hop-from-0");
+    assert_eq!(client.hops(), u64::from(MAX_HOPS));
+    drop(client);
+    assert_eq!(n0.done().len(), 2);
+    assert_eq!(n1.done().len(), 1);
+    assert_eq!(n2.done().len(), 1);
+}
+
+#[test]
+fn moved_and_tlv_not_leader_are_never_retried_when_unsafe_and_other_refusals_stop() {
+    for unsafe_msg in [
+        Message::command(0, "deposit", "k", "1"),
+        Message::signal(0, "note", "k", "hi"),
+    ] {
+        // Moved refusal on unsafe message: returned immediately, steers next call.
+        let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(4, 1, m));
+        let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+            Reply::Refused(Refusal::moved(Some(4), "key moved"))
+        });
+        let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let Reply::Refused(r) = client.call(unsafe_msg.clone()).unwrap() else {
+            panic!("expected Moved");
+        };
+        assert_eq!(r.code, RefusalCode::Moved);
+        assert_eq!(r.partition, Some(4));
+        assert_eq!(client.hops(), 0);
+        assert_eq!(client.node(), 1);
+        drop(client);
+        assert_eq!(n0.done().len(), 1);
+        assert!(n1.done().is_empty(), "unsafe message must not be retried");
+
+        // TLV NotLeader with field 1 address on unsafe message: never retried.
+        let remote = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(4, 1, m));
+        let remote_addr = remote.addr;
+        let entry = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+            Reply::Refused(
+                Refusal::not_leader(Some(7), "elsewhere")
+                    .with_leader_address(remote_addr.to_string()),
+            )
+        });
+        let mut client = GroupClient::new(vec![entry.addr]);
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let Reply::Refused(r) = client.call(unsafe_msg).unwrap() else {
+            panic!("expected NotLeader");
+        };
+        assert_eq!(r.code, RefusalCode::NotLeader);
+        assert_eq!(client.hops(), 0);
+        drop(client);
+        assert_eq!(entry.done().len(), 1);
+        assert!(
+            remote.done().is_empty(),
+            "unsafe message must not be retried"
+        );
+    }
+
+    // Non-redirectable refusals are never retried even for safe queries.
+    for refusal in [Refusal::overloaded(50), Refusal::no_such_position()] {
+        let expected_code = refusal.code;
+        let n1 = ScriptNode::start(frame::CAPABILITIES, false, |m| answer_at(0, 1, m));
+        let n0 = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+            Reply::Refused(refusal.clone())
+        });
+        let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let Reply::Refused(r) = client.query("get", "k", "").unwrap() else {
+            panic!("expected refusal");
+        };
+        assert_eq!(r.code, expected_code);
+        assert_eq!(client.hops(), 0);
+        drop(client);
+        assert_eq!(n0.done().len(), 1);
+        assert!(n1.done().is_empty());
+    }
+}
+
+#[test]
+fn client_interoperates_with_older_server_lacking_cap_moved_and_sending_hint_only_code_13() {
+    let old_caps = frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_MARKS;
+    let n1 = ScriptNode::start(old_caps, true, |m| answer_at(0, 1, m));
+    let n0 = ScriptNode::start(old_caps, true, |_| {
+        Reply::Refused(Refusal::not_leader(Some(1), "backup"))
+    });
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let reply = client.query("get", "k", "").unwrap();
+    assert!(matches!(reply, Reply::Answer { .. }));
+    assert_eq!(client.hops(), 1);
+    assert_eq!(client.node(), 1);
+    drop(client);
+    assert_eq!(n0.done().len(), 1);
+    assert_eq!(n1.done().len(), 1);
 }
