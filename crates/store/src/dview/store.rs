@@ -1,6 +1,7 @@
 //! The store itself: a commit, step by step, and the bounds that hold
 //! whatever the store behind the table does.
 
+use std::io;
 use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,14 +9,20 @@ use std::time::Instant;
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Clock, Dir, SystemClock};
 
-use super::back::{Back, BackError, Damage, FoundBy, Identity, JournalMark};
+use super::back::{Back, BackError, BackupInfo, Damage, FoundBy, Identity, JournalMark, LogAnchor};
+use super::backup::{
+    self, BackupMailbox, BackupResult, BackupTarget, DiskViewHandle, OnlineJournalMeta,
+    backup_dir_name,
+};
+use super::check::{self, CheckReport, LogPositionConfirmation};
 use super::config::DiskViewConfig;
 use super::journal::{self, AppendError, Journal, JournalSettings};
-use super::manifest::MAX_LEVELS;
+use super::manifest::{MAX_LEVELS, parse_manifest_name};
 use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::pace::Pacer;
 use super::reader::{Reader, Shared, State};
+use super::restore::{self, LogOracle, RestoreReport};
 use super::runs::{RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings};
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
@@ -81,6 +88,52 @@ fn replay(record: &[u8], table: &mut Table) -> Option<Lsn> {
         rest = &rest[key..];
     }
     rest.is_empty().then_some(Lsn(checkpoint))
+}
+
+/// Validates the binary encoding of a journal record without allocating a
+/// table, returning its checkpoint on success.
+pub(crate) fn validate_record(record: &[u8]) -> Option<Lsn> {
+    if record.len() < RECORD_FIXED {
+        return None;
+    }
+    let checkpoint = le_u64(record, 0);
+    let puts = le_u32(record, 8);
+    let deletes = le_u32(record, 12);
+    let mut rest = &record[RECORD_FIXED..];
+    for _ in 0..puts {
+        if rest.len() < 8 {
+            return None;
+        }
+        let key = le_u32(rest, 0) as usize;
+        let value = le_u32(rest, 4) as usize;
+        rest = &rest[8..];
+        if rest.len() < key || rest.len() - key < value {
+            return None;
+        }
+        rest = &rest[key + value..];
+    }
+    for _ in 0..deletes {
+        if rest.len() < 4 {
+            return None;
+        }
+        let key = le_u32(rest, 0) as usize;
+        rest = &rest[4..];
+        if rest.len() < key {
+            return None;
+        }
+        rest = &rest[key..];
+    }
+    rest.is_empty().then_some(Lsn(checkpoint))
+}
+
+fn clone_store_error(err: &StoreError) -> StoreError {
+    match err {
+        StoreError::Io(e) => StoreError::Io(io::Error::new(e.kind(), e.to_string())),
+        StoreError::Corrupt(s) => StoreError::Corrupt(s.clone()),
+        StoreError::NotFound => StoreError::NotFound,
+        StoreError::Invalid(s) => StoreError::Invalid(s.clone()),
+        StoreError::Full(s) => StoreError::Full(s.clone()),
+    }
 }
 
 /// The view as an error names it.
@@ -179,6 +232,9 @@ pub struct DiskViewStats {
     /// The times damage was found in the view, a mark found at open
     /// counting as one. Only the first is written down.
     pub findings: u64,
+    /// Cumulative count of damage marks removed offline after a clean full
+    /// check and log chain-hash confirmation (`MARKS_CLEARED`), read at open.
+    pub marks_cleared: u64,
 }
 
 /// A [`ViewStore`] for a view larger than memory.
@@ -216,12 +272,22 @@ pub struct DiskViewStore {
     /// What the store shares with its readers: the tables, and what is
     /// known of damage.
     shared: Arc<Shared>,
+    /// Bounded single-slot request mailbox shared with [`DiskViewHandle`].
+    mailbox: Arc<BackupMailbox>,
+    /// Immutable journal metadata shared with [`DiskViewHandle`] for online checks.
+    journal_meta: OnlineJournalMeta,
     /// All that takes a commit. A store has none when it reads nothing of
     /// its view: the view was marked as damaged, or was found damaged
     /// while it was opened.
     front: Option<Front>,
     /// The commits this store has taken since it was opened.
     commits: u64,
+}
+
+impl Drop for DiskViewStore {
+    fn drop(&mut self) {
+        self.mailbox.close();
+    }
 }
 
 /// The journal, the store behind and the bounds: all of a store that takes
@@ -339,10 +405,13 @@ impl DiskViewStore {
         clock: Arc<dyn Clock>,
     ) -> Result<DiskViewStore, StoreError> {
         config.check()?;
-        // The mark first: of a view that is marked nothing else is read.
+        // The mark first: of a view that is marked nothing else is read except
+        // its backup header (for the log pin) and the marks-cleared counter.
         let (health, marked) = Health::open(Arc::clone(&dir), clock, view_name(&config))?;
         if let Some(checkpoint) = marked {
-            return Ok(DiskViewStore::unread(health, checkpoint, &config));
+            return Ok(DiskViewStore::unread_from_dir(
+                health, checkpoint, &config, &*dir, None,
+            ));
         }
 
         // Reject invalid journal segment sizes before the backend creates files.
@@ -366,7 +435,13 @@ impl DiskViewStore {
             Err(BackError::Store(e)) => return Err(e),
             Err(BackError::Damage(damage)) => {
                 health.record(damage, Lsn(0));
-                return Ok(DiskViewStore::unread(health, Lsn(0), &config));
+                return Ok(DiskViewStore::unread_from_dir(
+                    health,
+                    Lsn(0),
+                    &config,
+                    &*dir,
+                    None,
+                ));
             }
         };
         let (position, mark) = back.position();
@@ -401,7 +476,13 @@ impl DiskViewStore {
                 // Every record before the damage was whole: the view stood
                 // at the checkpoint of the last of them.
                 health.record(damage, checkpoint);
-                return Ok(DiskViewStore::unread(health, checkpoint, &config));
+                return Ok(DiskViewStore::unread_from_dir(
+                    health,
+                    checkpoint,
+                    &config,
+                    &*dir,
+                    back.manifest_generation(),
+                ));
             }
         };
         // Guard against a directory wrapper that cannot probe `journal/`
@@ -420,8 +501,45 @@ impl DiskViewStore {
                 },
                 Lsn(0),
             );
-            return Ok(DiskViewStore::unread(health, Lsn(0), &config));
+            return Ok(DiskViewStore::unread_from_dir(
+                health,
+                Lsn(0),
+                &config,
+                &*dir,
+                back.manifest_generation(),
+            ));
         }
+
+        let marks_cleared = match mark::read_marks_cleared(&*dir) {
+            Ok(count) => count,
+            Err(StoreError::Corrupt(_)) => {
+                health.record(
+                    Damage {
+                        found_by: FoundBy::Open,
+                        file: 0,
+                        unit: 0,
+                        first: Lsn(0),
+                        last: checkpoint,
+                        expected: 0,
+                        found: 0,
+                    },
+                    checkpoint,
+                );
+                return Ok(DiskViewStore::unread_from_dir(
+                    health,
+                    checkpoint,
+                    &config,
+                    &*dir,
+                    back.manifest_generation(),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let pin = if back.created_fresh() {
+            None
+        } else {
+            backup::probe_latest_pin(&*dir, back.manifest_generation()).0
+        };
 
         // What the journal held when none of it went back into the table
         // is not behind the table: the store behind holds all of it.
@@ -432,13 +550,26 @@ impl DiskViewStore {
         };
         let account = Arc::new(Account::default());
         account.set_active(active.bytes());
+        let journal_meta = OnlineJournalMeta {
+            secret: config.journal_secret,
+            segment_bytes: config.journal_segment_bytes,
+        };
         let state = State {
             active,
             frozen: None,
             version: back.version(),
             checkpoint,
+            journal_seq: journal.last(),
+            back_mark: mark,
         };
-        let shared = Arc::new(Shared::new(state, account, health, config.scan_page_bytes));
+        let shared = Arc::new(Shared::new(
+            state,
+            account,
+            health,
+            config.scan_page_bytes,
+            pin,
+            marks_cleared,
+        ));
         let pacer = Pacer::new(config.pace, config.step_cap_bytes);
         let mut front = Front {
             shared: Arc::clone(&shared),
@@ -471,23 +602,53 @@ impl DiskViewStore {
         front.note_peaks();
         Ok(DiskViewStore {
             shared,
+            mailbox: Arc::new(BackupMailbox::default()),
+            journal_meta,
             front: Some(front),
             commits: 0,
         })
     }
 
     /// A store over a view of which nothing is read, because `health`
-    /// knows it to be damaged. It answers `checkpoint` and refuses every
-    /// other call.
-    fn unread(health: Health, checkpoint: Lsn, config: &DiskViewConfig) -> DiskViewStore {
+    /// knows it to be damaged. It answers `checkpoint`, `damage`, `pin`, and
+    /// `marks_cleared` and refuses every other call. Reads only the backup
+    /// header (for the pin) and `MARKS_CLEARED`, never runs or the journal,
+    /// and never fails on corrupt metadata.
+    fn unread_from_dir(
+        health: Health,
+        checkpoint: Lsn,
+        config: &DiskViewConfig,
+        dir: &dyn Dir,
+        known_gen: Option<u64>,
+    ) -> DiskViewStore {
+        let (marks_cleared, mc_note) = mark::read_marks_cleared_best_effort(dir);
+        let fallback_gen = known_gen.or_else(|| {
+            dir.list()
+                .ok()
+                .and_then(|names| names.iter().filter_map(|n| parse_manifest_name(n)).max())
+        });
+        let (pin, pin_note) = backup::probe_latest_pin(dir, fallback_gen);
+        if let Some(note) = mc_note {
+            health.append_note(&note);
+        }
+        if let Some(note) = pin_note {
+            health.append_note(&note);
+        }
         let shared = Shared::new(
             State::unread(checkpoint),
             Arc::new(Account::default()),
             health,
             config.scan_page_bytes,
+            pin,
+            marks_cleared,
         );
         DiskViewStore {
             shared: Arc::new(shared),
+            mailbox: Arc::new(BackupMailbox::default()),
+            journal_meta: OnlineJournalMeta {
+                secret: config.journal_secret,
+                segment_bytes: config.journal_segment_bytes,
+            },
             front: None,
             commits: 0,
         }
@@ -519,7 +680,7 @@ impl DiskViewStore {
     }
 
     /// The store's figures. A store that reads nothing of its view has
-    /// none but the findings of damage.
+    /// none but the findings of damage and the count of marks cleared offline.
     pub fn stats(&self) -> DiskViewStats {
         let stats = match &self.front {
             Some(front) => front.stats(),
@@ -527,8 +688,42 @@ impl DiskViewStore {
         };
         DiskViewStats {
             findings: self.shared.health.findings(),
+            marks_cleared: self.shared.marks_cleared(),
             ..stats
         }
+    }
+
+    /// Returns a cloneable, thread-safe handle for requesting online backups
+    /// and running online uncached checks on this store.
+    ///
+    /// Applications take this handle inside the view constructor closure before
+    /// handing the store to the runtime.
+    pub fn handle(&self) -> DiskViewHandle {
+        DiskViewHandle {
+            shared: Arc::clone(&self.shared),
+            mailbox: Arc::clone(&self.mailbox),
+            journal_meta: self.journal_meta,
+        }
+    }
+
+    /// Checkpoint position `P` of the newest complete hard-linked backup in
+    /// the view directory, or `None` when none exists (or its header failed its
+    /// check). Available even on a marked store so the log pin holds while out
+    /// of service.
+    pub fn pin(&self) -> Option<Lsn> {
+        self.shared.pin()
+    }
+
+    /// Cumulative durable count of damage marks removed via offline full check
+    /// (`MARKS_CLEARED`), read at open (including when marked).
+    pub fn marks_cleared(&self) -> u64 {
+        self.shared.marks_cleared()
+    }
+
+    /// Reads the durable count of damage marks cleared offline in `dir` without
+    /// opening the view. Returns `0` when `MARKS_CLEARED` is absent.
+    pub fn marks_cleared_at(dir: &dyn Dir) -> Result<u64, StoreError> {
+        mark::read_marks_cleared(dir)
     }
 
     /// Reads everything the store behind the table holds and checks it.
@@ -544,6 +739,53 @@ impl DiskViewStore {
         Ok(version.position())
     }
 
+    /// Runs a full online uncached check of the manifest, every run of a fixed
+    /// pinned version (one run at a time), and the journal, returning exact
+    /// counts read and the first finding. Writes `DAMAGE` before returning when
+    /// new damage is found.
+    pub fn check_online(&self) -> Result<CheckReport, StoreError> {
+        check::check_online(&self.shared, self.journal_meta)
+    }
+
+    /// Runs a full offline uncached check on a stopped view directory, reading
+    /// the manifest, every block of every named run outside the cache, and the
+    /// journal. Writes `DAMAGE` on the first finding if not already marked.
+    ///
+    /// Continues reading even on an already-marked view so operators can obtain
+    /// a clean [`CheckReport`] for [`DiskViewStore::clear_damage_mark`]; passing
+    /// never removes a mark on its own.
+    pub fn check_dir(dir: &dyn Dir) -> Result<CheckReport, StoreError> {
+        check::check_view_dir(dir)
+    }
+
+    /// Runs [`DiskViewStore::check_dir`] with an explicit `clock` for
+    /// timestamping any newly written `DAMAGE` mark.
+    pub fn check_dir_with_clock(
+        dir: &dyn Dir,
+        clock: &dyn Clock,
+    ) -> Result<CheckReport, StoreError> {
+        check::check_view_dir_with_clock(dir, clock)
+    }
+
+    /// Runs a full uncached check over a backup directory (manifest, `BACKUP`
+    /// record, and every block of every named run). Never writes `DAMAGE`.
+    pub fn check_backup(backup_dir: &dyn Dir) -> Result<CheckReport, StoreError> {
+        check::check_backup_dir(backup_dir)
+    }
+
+    /// Removes `DAMAGE` and `DAMAGE.tmp` from a stopped view directory when
+    /// given a clean whole-view offline [`CheckReport`] and caller confirmation
+    /// that the view's checkpoint matches the partition log's chain hash where
+    /// the log still reaches it. Durably increments `MARKS_CLEARED` and returns
+    /// the new count.
+    pub fn clear_damage_mark(
+        dir: &dyn Dir,
+        report: &CheckReport,
+        confirmation: LogPositionConfirmation,
+    ) -> Result<u64, StoreError> {
+        check::clear_damage_mark(dir, report, confirmation)
+    }
+
     /// Copies what the store behind the table holds durably into `to` and
     /// syncs it. Returns the position the copy stands at: it holds every
     /// change up to that position and none after it. The commits after it
@@ -553,6 +795,203 @@ impl DiskViewStore {
     /// that holds one replaces it once it is whole.
     pub fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
         self.front()?.backup(to)
+    }
+
+    /// Flushes both the frozen and active tables and waits until the backend's
+    /// durable position equals the view's checkpoint `P`, then creates a
+    /// hard-linked backup in `backup-<generation>/` recording `replica`, `P`,
+    /// and `anchor` in `BACKUP`. Updates [`DiskViewStore::pin`] on completion.
+    pub fn backup_linked(
+        &mut self,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        let cp = self.shared.checkpoint();
+        if let Some(a) = anchor
+            && !a.contains(cp)
+        {
+            return Err(StoreError::Invalid(format!(
+                "backup log anchor (first={}, count={}) does not contain checkpoint position {cp}",
+                a.first, a.count
+            )));
+        }
+        self.backup_linked_with(replica, |_| anchor)
+    }
+
+    fn backup_linked_with(
+        &mut self,
+        replica: u64,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        let res = self
+            .front_mut()?
+            .backup_linked_flushed(replica, anchor_at)?;
+        self.shared.set_pin(Some(res.position));
+        Ok(res)
+    }
+
+    /// Flushes both tables and waits until the backend's durable position
+    /// equals the view's checkpoint `P`, then copies all runs, a `BACKUP`
+    /// record carrying `replica` and `anchor`, and the manifest into `to`.
+    pub fn backup_copy(
+        &mut self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        let cp = self.shared.checkpoint();
+        if let Some(a) = anchor
+            && !a.contains(cp)
+        {
+            return Err(StoreError::Invalid(format!(
+                "backup log anchor (first={}, count={}) does not contain checkpoint position {cp}",
+                a.first, a.count
+            )));
+        }
+        self.backup_copy_with(to, replica, |_| anchor)
+    }
+
+    fn backup_copy_with(
+        &mut self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        self.front_mut()?
+            .backup_copy_flushed(to, replica, anchor_at)
+    }
+
+    /// Serves at most one pending online backup requested through
+    /// [`DiskViewHandle`], returning `Ok(None)` immediately (with a single
+    /// atomic load) when no request is waiting.
+    ///
+    /// Flushes both tables first so `position()` equals the view's checkpoint
+    /// `P`, calls `anchor_at(P)` once to obtain the partition log's anchor at
+    /// `P`, executes the backup, and delivers the outcome to the waiting
+    /// [`super::BackupTicket`].
+    pub fn serve(
+        &mut self,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<Option<BackupResult>, StoreError> {
+        let Some(req) = self.mailbox.take() else {
+            return Ok(None);
+        };
+        let outcome = match self.shared.health.refuse() {
+            Err(e) => Err(e),
+            Ok(()) => match &req.target {
+                BackupTarget::Linked { replica } => self.backup_linked_with(*replica, anchor_at),
+                BackupTarget::Copy { to, replica } => {
+                    self.backup_copy_with(&**to, *replica, anchor_at)
+                }
+            },
+        };
+        match outcome {
+            Ok(res) => {
+                req.complete(Ok(res.clone()));
+                Ok(Some(res))
+            }
+            Err(err) => {
+                let copy = clone_store_error(&err);
+                req.complete(Err(copy));
+                Err(err)
+            }
+        }
+    }
+
+    /// Takes a hard-linked backup of a stopped view in `dir`, replaying the
+    /// journal, flushing both tables so `position()` equals the checkpoint `P`,
+    /// calling `anchor_at(P)` once, and linking `backup-<generation>/`.
+    ///
+    /// Refuses an empty directory without creating files and refuses any marked
+    /// or damaged view with `StoreError::Corrupt`.
+    pub fn backup_offline(
+        dir: Arc<dyn Dir>,
+        config: &DiskViewConfig,
+        replica: u64,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        Self::backup_offline_with_clock(
+            dir,
+            config,
+            replica,
+            Arc::new(SystemClock::new()),
+            anchor_at,
+        )
+    }
+
+    /// Takes an offline hard-linked backup using an explicit `clock` for any
+    /// damage mark timestamp.
+    pub fn backup_offline_with_clock(
+        dir: Arc<dyn Dir>,
+        config: &DiskViewConfig,
+        replica: u64,
+        clock: Arc<dyn Clock>,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        config.check()?;
+        if let Some(text) = mark::text_at(&*dir, &view_name(config))? {
+            return Err(StoreError::Corrupt(text));
+        }
+        let has_files = !dir.list()?.is_empty();
+        let has_journal = dir.open_subdir("journal")?.is_some();
+        if !has_files && !has_journal {
+            return Err(StoreError::Invalid(
+                "directory holds no disk-backed view to back up".into(),
+            ));
+        }
+        let mut store = Self::open_runs_with_clock(dir, config.clone(), clock)?;
+        if let Some(text) = store.damage() {
+            return Err(StoreError::Corrupt(text));
+        }
+        store.backup_linked_with(replica, anchor_at)
+    }
+
+    /// **Restore path (a):** restores a stopped view from its own hard-linked
+    /// backup `backup-<generation>/` inside `view_dir`.
+    pub fn restore_from_backup(
+        view_dir: &dyn Dir,
+        generation: u64,
+        config: &DiskViewConfig,
+        local_replica: u64,
+        log: &dyn LogOracle,
+    ) -> Result<RestoreReport, StoreError> {
+        restore::restore_from_backup(view_dir, generation, config, local_replica, log)
+    }
+
+    /// **Restore path (b):** restores a stopped view from an off-device copy
+    /// of one of its own backups in `from_dir`.
+    pub fn restore_from_copy(
+        view_dir: &dyn Dir,
+        from_dir: &dyn Dir,
+        config: &DiskViewConfig,
+        local_replica: u64,
+        log: &dyn LogOracle,
+    ) -> Result<RestoreReport, StoreError> {
+        restore::restore_from_copy(view_dir, from_dir, config, local_replica, log)
+    }
+
+    /// **Restore path (b'):** replaces one sorted-run file `run_number` in
+    /// `view_dir` from an off-device copy in `from_dir`, keeping the view's own
+    /// position with no partition log required.
+    pub fn put_run(
+        view_dir: &dyn Dir,
+        from_dir: &dyn Dir,
+        run_number: u64,
+    ) -> Result<RestoreReport, StoreError> {
+        restore::put_run(view_dir, from_dir, run_number)
+    }
+
+    /// **Restore path (c):** restores a stopped view from a backup taken on
+    /// another replica of the same group after checking all peer conditions
+    /// (including the receiver's chain-hash anchor at `P`) before mutating
+    /// `view_dir`.
+    pub fn restore_from_peer(
+        view_dir: &dyn Dir,
+        from_dir: &dyn Dir,
+        config: &DiskViewConfig,
+        log: &dyn LogOracle,
+    ) -> Result<RestoreReport, StoreError> {
+        restore::restore_from_peer(view_dir, from_dir, config, log)
     }
 
     /// Has the store behind the table do its share of work when no commit
@@ -638,15 +1077,11 @@ impl Front {
             open_files: back.open_files,
             open_file_evictions: back.open_file_evictions,
             findings: 0,
+            marks_cleared: 0,
         }
     }
 
-    /// Copies what the store behind the table holds durably into `to`.
-    fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
-        let info = self
-            .back
-            .backup(to, None)
-            .map_err(|e| self.shared.tell(e))?;
+    fn verify_backup_mark(&self, info: BackupInfo) -> Result<(), StoreError> {
         if info.mark.epoch != self.epoch || info.mark.seq > self.journal.last() {
             // The store behind says it holds a record of the journal that
             // the journal never held: what it keeps of where it stands is
@@ -661,7 +1096,196 @@ impl Front {
                 found: 0,
             })));
         }
+        Ok(())
+    }
+
+    /// Copies what the store behind the table holds durably into `to`.
+    fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
+        let info = self
+            .back
+            .backup(to, None)
+            .map_err(|e| self.shared.tell(e))?;
+        self.verify_backup_mark(info)?;
         Ok(info.position)
+    }
+
+    /// Flushes both frozen and active tables and waits until the backend's
+    /// durable position equals the view's checkpoint and latest journal record.
+    fn flush_all(&mut self) -> Result<Lsn, StoreError> {
+        if self.failed || self.back.is_stopped() {
+            return Err(stopped("view"));
+        }
+        if let Err(e) = self.settle() {
+            self.failed = true;
+            return Err(e);
+        }
+        while self.owed.is_some() || !self.back.ready() {
+            self.wait_for_back()?;
+        }
+        let checkpoint = self.shared.checkpoint();
+        let journal_last = self.journal.last();
+        let (back_pos, back_mark) = self.back.position();
+        if back_mark.epoch != self.epoch || back_mark.seq > journal_last {
+            return Err(self.shared.tell(BackError::Damage(Damage {
+                found_by: FoundBy::Backup,
+                file: back_mark.seq,
+                unit: back_mark.epoch,
+                first: Lsn(0),
+                last: back_pos,
+                expected: 0,
+                found: 0,
+            })));
+        }
+        let need_active = back_pos < checkpoint
+            || back_mark.seq < journal_last
+            || self.shared.account.active() > 0;
+        if need_active {
+            match self.hand_on() {
+                Ok(()) => {}
+                Err(BackError::Store(e)) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+                Err(BackError::Damage(damage)) => {
+                    return Err(self.shared.health.record(damage, checkpoint));
+                }
+            }
+            while self.owed.is_some() {
+                self.wait_for_back()?;
+            }
+        }
+        let (final_pos, final_mark) = self.back.position();
+        if final_mark.epoch != self.epoch || final_mark.seq > self.journal.last() {
+            return Err(self.shared.tell(BackError::Damage(Damage {
+                found_by: FoundBy::Backup,
+                file: final_mark.seq,
+                unit: final_mark.epoch,
+                first: Lsn(0),
+                last: final_pos,
+                expected: 0,
+                found: 0,
+            })));
+        }
+        let now_cp = self.shared.checkpoint();
+        if final_pos != now_cp || final_mark.seq != self.journal.last() {
+            self.failed = true;
+            return Err(StoreError::Invalid(format!(
+                "backend position ({final_pos}, seq {}) did not reach checkpoint ({now_cp}, seq \
+                 {}) after flushing both tables",
+                final_mark.seq,
+                self.journal.last()
+            )));
+        }
+        self.note_peaks();
+        Ok(final_pos)
+    }
+
+    fn backup_linked_flushed(
+        &mut self,
+        replica: u64,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        let pos = self.flush_all()?;
+        let anchor = anchor_at(pos);
+        let info = self
+            .back
+            .backup_linked(replica, anchor)
+            .map_err(|e| self.shared.tell(e))?;
+        self.verify_backup_mark(info)?;
+        Ok(BackupResult {
+            generation: info.generation,
+            dir_name: (info.generation > 0).then(|| backup_dir_name(info.generation)),
+            replica,
+            position: info.position,
+            journal_epoch: info.mark.epoch,
+            journal_seq: info.mark.seq,
+            runs: info.runs,
+            anchor,
+        })
+    }
+
+    fn backup_copy_flushed(
+        &mut self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
+    ) -> Result<BackupResult, StoreError> {
+        let pos = self.flush_all()?;
+        let anchor = anchor_at(pos);
+        let info = self
+            .back
+            .backup_copy(to, replica, anchor)
+            .map_err(|e| self.shared.tell(e))?;
+        self.verify_backup_mark(info)?;
+        Ok(BackupResult {
+            generation: info.generation,
+            dir_name: None,
+            replica,
+            position: info.position,
+            journal_epoch: info.mark.epoch,
+            journal_seq: info.mark.seq,
+            runs: info.runs,
+            anchor,
+        })
+    }
+
+    /// Runs `Back::wait` with full wait/work accounting and settles any table
+    /// made durable. Leaves `self.failed` false on retryable `Full`/`Io` while
+    /// the backend stays running, and records damage before returning `Corrupt`.
+    fn wait_for_back(&mut self) -> Result<(), StoreError> {
+        let current = self.shared.checkpoint();
+        let before_work = {
+            let s = self.back.stats();
+            s.work_read_bytes.saturating_add(s.work_written_bytes)
+        };
+        let began = Instant::now();
+        let waited = self.back.wait();
+        let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.waits += 1;
+        self.wait_nanos = self.wait_nanos.saturating_add(nanos);
+        let after = self.back.stats();
+        let delta = after
+            .work_read_bytes
+            .saturating_add(after.work_written_bytes)
+            .saturating_sub(before_work);
+        self.owed_bytes = after.owed_bytes;
+        self.pacer.record_work(delta, after.owed_bytes);
+        let settled = match waited {
+            Ok(()) => self.settle().and_then(|()| match self.owed {
+                // The wait said the table it owed is durable, and the store
+                // behind does not name it: a second table would be one more
+                // than the bound.
+                Some(seq) => Err(StoreError::Invalid(format!(
+                    "the store behind returned from its wait and does not hold record {seq} of \
+                     the journal, which it owes"
+                ))),
+                None => Ok(()),
+            }),
+            // No room on the disk or transient merge read error while the
+            // backend stayed running: nothing was written, and the store goes
+            // on. The wait may have made the table it owed durable before the
+            // error; if so, it is let go of here.
+            Err(BackError::Store(e))
+                if !self.back.is_stopped()
+                    && matches!(e, StoreError::Full(_) | StoreError::Io(_)) =>
+            {
+                match self.settle() {
+                    Ok(()) => return Err(e),
+                    Err(settle_error) => Err(settle_error),
+                }
+            }
+            Err(BackError::Store(e)) => Err(e),
+            // Recorded before it is told. Nothing was written, and every call
+            // from now on is refused by its name.
+            Err(BackError::Damage(damage)) => {
+                return Err(self.shared.health.record(damage, current));
+            }
+        };
+        if let Err(e) = settled {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Checks `batch` against the limits and returns the size of its
@@ -765,6 +1389,7 @@ impl Front {
                 let version = self.back.version();
                 let freed = {
                     let mut state = self.shared.write();
+                    state.back_mark = mark;
                     (
                         mem::replace(&mut state.version, version),
                         state.frozen.take(),
@@ -785,8 +1410,10 @@ impl Front {
                 Arc::as_ptr(&latest),
             );
             if !same {
+                let (_, mark) = self.back.position();
                 let old = {
                     let mut state = self.shared.write();
+                    state.back_mark = mark;
                     mem::replace(&mut state.version, latest)
                 };
                 drop(old);
@@ -901,72 +1528,23 @@ impl Front {
         let record_bytes = self.journal.record_bytes(size);
         let blocked = self.owed.is_some() || !self.back.ready();
         if blocked && self.would_fill(batch_growth, record_bytes) {
-            let before_work = {
-                let s = self.back.stats();
-                s.work_read_bytes.saturating_add(s.work_written_bytes)
-            };
-            let began = Instant::now();
-            let waited = self.back.wait();
-            let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.waits += 1;
-            self.wait_nanos = self.wait_nanos.saturating_add(nanos);
-            let after = self.back.stats();
-            let delta = after
-                .work_read_bytes
-                .saturating_add(after.work_written_bytes)
-                .saturating_sub(before_work);
-            self.owed_bytes = after.owed_bytes;
-            self.pacer.record_work(delta, after.owed_bytes);
-            let settled = match waited {
-                Ok(()) => self.settle().and_then(|()| match self.owed {
-                    // The wait said the table it owed is durable, and the
-                    // store behind does not name it: a second table would
-                    // be one more than the bound.
-                    Some(seq) => Err(StoreError::Invalid(format!(
-                        "the store behind returned from its wait and does not hold record {seq} \
-                         of the journal, which it owes"
-                    ))),
-                    None => Ok(()),
-                }),
-                // No room on the disk or transient merge read error while the
-                // backend stayed running: nothing was written, and the store
-                // goes on. The wait may have made the table it owed durable
-                // before the error; if so, it is let go of here.
-                Err(BackError::Store(e))
-                    if !self.back.is_stopped()
-                        && matches!(e, StoreError::Full(_) | StoreError::Io(_)) =>
-                {
-                    match self.settle() {
-                        Ok(()) => return Err(e),
-                        Err(settle_error) => Err(settle_error),
-                    }
-                }
-                Err(BackError::Store(e)) => Err(e),
-                // Recorded before it is told. Nothing was written, and
-                // every call from now on is refused by its name.
-                Err(BackError::Damage(damage)) => {
-                    return Err(self.shared.health.record(damage, current));
-                }
-            };
-            if let Err(e) = settled {
-                self.failed = true;
-                return Err(e);
-            }
+            self.wait_for_back()?;
         }
 
         let written = self.journal.append(|out| encode(out, batch, checkpoint));
-        match written {
-            Ok(_) => {}
+        let seq = match written {
+            Ok(seq) => seq,
             Err(AppendError::Refused(e)) => return Err(e),
             Err(AppendError::Failed(e)) => {
                 self.failed = true;
                 return Err(e);
             }
-        }
+        };
         {
             let mut state = self.shared.write();
             state.active.apply(batch);
             state.checkpoint = checkpoint;
+            state.journal_seq = seq;
             self.shared.account.set_active(state.active.bytes());
         }
         self.note_peaks();

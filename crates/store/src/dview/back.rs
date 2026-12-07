@@ -20,6 +20,7 @@ use zr_core::{Lsn, PartitionId, StoreError};
 use zr_io::Dir;
 
 use super::manifest::MAX_LEVELS;
+use super::run::RunCheckCounts;
 use super::table::{Change, Table};
 use crate::util::le_u64;
 
@@ -146,13 +147,28 @@ pub(crate) struct BackStats {
 /// The batch of the log that holds a position: where a backup taken at
 /// that position stands in the log's chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LogAnchor {
+pub struct LogAnchor {
     /// The position of the batch's first record.
     pub first: Lsn,
     /// How many records it holds.
     pub count: u32,
     /// Its chain hash.
     pub chain_hash: u64,
+}
+
+impl LogAnchor {
+    /// Returns `true` when this anchor describes a non-empty batch containing
+    /// `position`.
+    #[inline]
+    pub fn contains(&self, position: Lsn) -> bool {
+        self.count > 0
+            && position >= self.first
+            && self
+                .first
+                .0
+                .checked_add(u64::from(self.count))
+                .is_some_and(|end| position.0 < end)
+    }
 }
 
 /// Where a backup stands.
@@ -162,6 +178,10 @@ pub(crate) struct BackupInfo {
     pub position: Lsn,
     /// Every journal record up to this one is in the backup.
     pub mark: JournalMark,
+    /// Manifest generation recorded by the backup (`0` for non-manifest backs).
+    pub generation: u64,
+    /// Number of sorted run files included in the backup (`0` for non-run backs).
+    pub runs: u64,
 }
 
 /// What found damage.
@@ -336,6 +356,40 @@ pub(crate) trait Back: Send {
     /// a `to` that holds one replaces it once it is whole.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError>;
 
+    /// Links a consistent set of the back's durable files into
+    /// `backup-<generation>/` inside the view's own directory, writes and
+    /// syncs the `BACKUP` record carrying `replica` and `anchor`, then links
+    /// and syncs the manifest and clears older complete backups.
+    fn backup_linked(
+        &self,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        let _ = (replica, anchor);
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this backend does not support hard-linked backups",
+        ))
+        .into())
+    }
+
+    /// Copies a consistent set of the back's durable files into `to` along
+    /// with a `BACKUP` record carrying `replica` and `anchor`.
+    fn backup_copy(
+        &self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        let _ = replica;
+        self.backup(to, anchor)
+    }
+
+    /// Current durable manifest generation, if this back keeps manifests on disk.
+    fn manifest_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Figures for health and for measurements.
     fn stats(&self) -> BackStats;
 
@@ -381,6 +435,39 @@ pub(crate) trait BackVersion: Send + Sync {
     /// Reads all of part `part` and checks it; says where the first
     /// damage is.
     fn check(&self, part: usize) -> Result<(), BackError>;
+
+    /// Reads and verifies all of part `part` outside any cache, accumulating
+    /// exact read counts into `counts` even if an error is encountered partway
+    /// through.
+    fn check_counted(&self, part: usize, counts: &mut RunCheckCounts) -> Result<(), BackError> {
+        let _ = counts;
+        self.check(part)
+    }
+
+    /// Display file name and numeric file identifier of `part` for check reports.
+    fn part_file(&self, part: usize) -> (String, u64) {
+        (format!("part-{part}"), part as u64 + 1)
+    }
+
+    /// Manifest generation that produced this version, if manifest-backed.
+    fn manifest_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Journal mark recorded by this version's manifest, if manifest-backed.
+    fn journal_mark(&self) -> Option<JournalMark> {
+        None
+    }
+
+    /// On-disk storage unit size in bytes recorded by this version, if any.
+    fn unit_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Journal secret (64-bit) recorded by this version's manifest, if any.
+    fn journal_secret(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]

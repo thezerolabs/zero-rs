@@ -41,6 +41,7 @@ use super::back::{
     Back, BackError, BackStats, BackVersion, BackupInfo, ChangeIter, Damage, Entry, FoundBy,
     Identity, JournalMark, LogAnchor, Owed,
 };
+use super::backup;
 use super::cache::RunCaches;
 use super::levels::{LevelPicker, LevelPolicy, MergePlan};
 use super::manifest::{
@@ -52,23 +53,20 @@ use super::merge::{
 };
 use super::pace::StepBudget;
 use super::run::{
-    FinishError, FinishStep, RunConfig, RunMeta, RunWriter, parse_run_name, parse_run_tmp_name,
-    run_file_name, run_tmp_name, unit_for_dir,
+    FinishError, FinishStep, RunCheckCounts, RunConfig, RunMeta, RunWriter, parse_run_name,
+    parse_run_tmp_name, run_file_name, run_tmp_name, unit_for_dir,
 };
 use super::table::{Change, Table};
 use super::under_test::BackUnderTest;
 use super::version::{LazyRun, RunVersion};
 use super::{DiskViewConfig, DiskViewStore};
-use crate::util::{no_room as io_no_room, parse_number, read_full, remove_if_present, zeroed};
+use crate::util::{no_room as io_no_room, parse_number, remove_if_present};
 
 /// Default level-0 hard stop count (`l0_stop`).
 pub const DEFAULT_L0_STOP: usize = 12;
 
 /// Subdirectory name used by the view store's journal.
 const JOURNAL_DIR: &str = "journal";
-
-/// Copy buffer size used when copying run files into a backup directory.
-const BACKUP_COPY_BYTES: usize = 1 << 20;
 
 /// Settings needed to open [`RunBack`].
 #[derive(Clone, Copy, Debug)]
@@ -181,11 +179,11 @@ fn open_damage(file: u64, last: Lsn) -> Damage {
     }
 }
 
-fn is_zero_run_name(name: &str) -> bool {
+pub(crate) fn is_zero_run_name(name: &str) -> bool {
     name == "00000000000000000000.run" || name == "00000000000000000000.run.tmp"
 }
 
-fn is_map_view_file(name: &str) -> bool {
+pub(crate) fn is_map_view_file(name: &str) -> bool {
     if name == "view.open" {
         return true;
     }
@@ -1384,155 +1382,29 @@ impl Back for RunBack {
         Arc::clone(&self.version) as Arc<dyn BackVersion>
     }
 
-    fn backup(&self, to: &dyn Dir, _anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
-        let mut copy_manifest = self.manifest.clone();
-        let encoded = copy_manifest.encode()?;
-        let unit_bytes = u64::from(copy_manifest.header.unit_bytes);
-        let backup_damage = |entry: &ManifestRun, unit: u64| Damage {
-            found_by: FoundBy::Backup,
-            file: entry.meta.header.run,
-            unit,
-            first: entry.meta.header.first_lsn,
-            last: entry.meta.header.last_lsn,
-            expected: 0,
-            found: 0,
-        };
-        let mut buf = Vec::new();
+    fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
+        backup::copy_backup_dir(&*self.dir, to, &self.manifest, 0, anchor)
+    }
 
-        let mut keep_runs = BTreeSet::new();
-        for entry in &copy_manifest.runs {
-            let num = entry.meta.header.run;
-            keep_runs.insert(num);
-            let final_name = run_file_name(num);
-            if buf.is_empty() {
-                buf = zeroed(BACKUP_COPY_BYTES)?;
-            }
-            let tmp_name = run_tmp_name(num);
-            if to.exists(&tmp_name)? {
-                remove_if_present(to, &tmp_name)?;
-            }
-            let src = match self.dir.open(&final_name) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Err(BackError::Damage(backup_damage(entry, 0)));
-                }
-                Err(e) => return Err(BackError::Store(StoreError::Io(e))),
-            };
-            let expected_len = u64::from(entry.meta.header.units)
-                .checked_mul(unit_bytes)
-                .ok_or_else(|| BackError::Damage(backup_damage(entry, 0)))?;
-            let len = src.len()?;
-            if len != expected_len {
-                return Err(BackError::Damage(backup_damage(entry, 0)));
-            }
-            let mut dst = to.create(&tmp_name)?;
-            let copied: Result<(), BackError> = (|| {
-                let mut offset = 0u64;
-                while offset < len {
-                    let chunk = (len - offset).min(buf.len() as u64) as usize;
-                    match read_full(&*src, offset, &mut buf[..chunk]) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return Err(BackError::Damage(backup_damage(
-                                entry,
-                                offset / unit_bytes,
-                            )));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                            return Err(BackError::Damage(backup_damage(
-                                entry,
-                                offset / unit_bytes,
-                            )));
-                        }
-                        Err(e) => return Err(BackError::Store(StoreError::Io(e))),
-                    }
-                    dst.write_at(offset, &buf[..chunk])?;
-                    offset += chunk as u64;
-                }
-                dst.sync()?;
-                Ok(())
-            })();
-            drop(dst);
-            if let Err(err) = copied {
-                let _ = remove_if_present(to, &tmp_name);
-                return Err(err);
-            }
-            to.rename(&tmp_name, &final_name)?;
-        }
-        to.sync()?;
+    fn backup_linked(
+        &self,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        backup::link_backup(&*self.dir, &self.manifest, replica, anchor)
+    }
 
-        if to.exists(MANIFEST_TMP)? {
-            remove_if_present(to, MANIFEST_TMP)?;
-        }
-        let mut mf = to.create(MANIFEST_TMP)?;
-        if let Err(e) = mf.write_at(0, &encoded).and_then(|()| mf.sync()) {
-            drop(mf);
-            let _ = remove_if_present(to, MANIFEST_TMP);
-            return Err(BackError::Store(StoreError::Io(e)));
-        }
-        drop(mf);
-        let gen_num = copy_manifest.header.generation;
-        to.rename(MANIFEST_TMP, &manifest_file_name(gen_num))?;
-        to.sync()?;
+    fn backup_copy(
+        &self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        backup::copy_backup_dir(&*self.dir, to, &self.manifest, replica, anchor)
+    }
 
-        // Clean up superseded manifests and runs in the target backup directory,
-        // highest number first.
-        let mut old_manifests = Vec::new();
-        let mut old_runs = Vec::new();
-        let mut old_tmps = Vec::new();
-        let mut zero_names = Vec::new();
-        let mut has_manifest_tmp = false;
-        for name in to.list()? {
-            if name == MANIFEST_TMP {
-                has_manifest_tmp = true;
-            } else if is_zero_manifest_name(&name) || is_zero_run_name(&name) {
-                zero_names.push(name);
-            } else if let Some(g) = parse_manifest_name(&name)
-                && g != gen_num
-            {
-                old_manifests.push(g);
-            } else if let Some(r) = parse_run_name(&name)
-                && !keep_runs.contains(&r)
-            {
-                old_runs.push(r);
-            } else if let Some(r) = parse_run_tmp_name(&name) {
-                old_tmps.push(r);
-            }
-        }
-        old_manifests.sort_unstable();
-        old_runs.sort_unstable();
-        old_tmps.sort_unstable();
-        zero_names.sort();
-
-        let mut removed = false;
-        if has_manifest_tmp {
-            remove_if_present(to, MANIFEST_TMP)?;
-            removed = true;
-        }
-        for g in old_manifests.into_iter().rev() {
-            remove_if_present(to, &manifest_file_name(g))?;
-            removed = true;
-        }
-        for r in old_runs.into_iter().rev() {
-            remove_if_present(to, &run_file_name(r))?;
-            removed = true;
-        }
-        for r in old_tmps.into_iter().rev() {
-            remove_if_present(to, &run_tmp_name(r))?;
-            removed = true;
-        }
-        for name in zero_names {
-            remove_if_present(to, &name)?;
-            removed = true;
-        }
-        if removed {
-            to.sync()?;
-        }
-
-        Ok(BackupInfo {
-            position: copy_manifest.header.position,
-            mark: copy_manifest.header.journal_mark(),
-        })
+    fn manifest_generation(&self) -> Option<u64> {
+        Some(self.manifest.header.generation)
     }
 
     fn stats(&self) -> BackStats {
@@ -1996,6 +1868,37 @@ impl Back for TestRunBack {
         Ok(info)
     }
 
+    fn backup_linked(
+        &self,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        let misplaced = mem::take(&mut self.hooks.lock().misplaced_backup);
+        let mut info = self.inner.backup_linked(replica, anchor)?;
+        if misplaced {
+            info.mark.seq = info.mark.seq.saturating_add(1_000_000);
+        }
+        Ok(info)
+    }
+
+    fn backup_copy(
+        &self,
+        to: &dyn Dir,
+        replica: u64,
+        anchor: Option<LogAnchor>,
+    ) -> Result<BackupInfo, BackError> {
+        let misplaced = mem::take(&mut self.hooks.lock().misplaced_backup);
+        let mut info = self.inner.backup_copy(to, replica, anchor)?;
+        if misplaced {
+            info.mark.seq = info.mark.seq.saturating_add(1_000_000);
+        }
+        Ok(info)
+    }
+
+    fn manifest_generation(&self) -> Option<u64> {
+        self.inner.manifest_generation()
+    }
+
     fn stats(&self) -> BackStats {
         self.inner.stats()
     }
@@ -2058,6 +1961,40 @@ impl BackVersion for TestRunVersion {
         } else {
             Ok(())
         }
+    }
+
+    fn check_counted(&self, part: usize, counts: &mut RunCheckCounts) -> Result<(), BackError> {
+        self.hooks
+            .check_spoiled(&*self.inner, None, FoundBy::Check)?;
+        if part < self.inner.parts() {
+            self.inner.check_counted(part, counts)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn part_file(&self, part: usize) -> (String, u64) {
+        if part < self.inner.parts() {
+            self.inner.part_file(part)
+        } else {
+            (format!("part-{part}"), 1)
+        }
+    }
+
+    fn manifest_generation(&self) -> Option<u64> {
+        self.inner.manifest_generation()
+    }
+
+    fn journal_mark(&self) -> Option<JournalMark> {
+        self.inner.journal_mark()
+    }
+
+    fn unit_bytes(&self) -> Option<usize> {
+        self.inner.unit_bytes()
+    }
+
+    fn journal_secret(&self) -> Option<u64> {
+        self.inner.journal_secret()
     }
 }
 

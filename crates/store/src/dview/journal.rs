@@ -79,7 +79,7 @@ use std::time::Duration;
 
 use zr_base::crc32c;
 use zr_core::{Lsn, Records, StoreError};
-use zr_io::{Dir, File, Pending};
+use zr_io::{Dir, File, MAX_WRITE_UNIT, Pending};
 use zr_wal::batch::BATCH_HEADER;
 use zr_wal::segments::{
     Item, ItemKind, Layout, MIN_SEGMENT_UNITS, Mark, ReplicaSegment, check_replica_frame,
@@ -89,7 +89,7 @@ use zr_wal::{BatchHeader, LogSecret, encode_batch};
 
 use super::back::{BackError, Damage, FoundBy};
 use crate::segments::Shape;
-use crate::util::{parse_number, read_full, remove_if_present};
+use crate::util::{parse_number, read_full, remove_if_present, zeroed};
 
 /// The directory of the journal, under the view's.
 const JOURNAL_DIR: &str = "journal";
@@ -110,6 +110,11 @@ const PREPARE_WAIT: Duration = Duration::from_micros(100);
 /// The name of the file of segment `seq`.
 fn segment_name(seq: u64) -> String {
     format!("{seq:020}{SEGMENT_SUFFIX}")
+}
+
+/// Relative display path of segment `seq` under the view directory.
+pub(crate) fn segment_display_name(seq: u64) -> String {
+    format!("{JOURNAL_DIR}/{}", segment_name(seq))
 }
 
 /// The number of the segment a file of this name holds, if it is one.
@@ -204,8 +209,459 @@ pub(crate) struct Journal {
 
 /// Validates journal segment sizing against `view`'s write unit without touching disk.
 pub(crate) fn check_settings(view: &dyn Dir, settings: &JournalSettings) -> Result<(), StoreError> {
-    let layout = layout_for(view.write_unit(), LogSecret::new(settings.secret))?;
+    check_settings_with_unit(view.write_unit(), settings)
+}
+
+/// Validates journal segment sizing against an explicit `unit_bytes` without
+/// touching disk.
+pub(crate) fn check_settings_with_unit(
+    unit_bytes: usize,
+    settings: &JournalSettings,
+) -> Result<(), StoreError> {
+    let layout = layout_for(unit_bytes, LogSecret::new(settings.secret))?;
     let _ = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
+    Ok(())
+}
+
+/// Counts accumulated while verifying the view's journal read-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JournalCheckCounts {
+    /// Segment files opened and scanned.
+    pub segments_read: u64,
+    /// Valid journal records verified after the manifest's journal mark.
+    pub records_read: u64,
+    /// Actual bytes read from journal segment files.
+    pub bytes_read: u64,
+    /// Highest valid journal sequence observed (at least `after`).
+    pub last_seq: u64,
+    /// Highest valid checkpoint observed across manifest and replayed records.
+    pub last_checkpoint: Lsn,
+}
+
+/// Tail handling policy for [`check_journal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JournalCheckMode {
+    /// Offline check of a stopped view: any corrupt or torn trailing unit is damage.
+    Strict,
+    /// Online check beside a writer: records at or below `durable_seq` were already
+    /// synced and must be intact; bytes strictly after `durable_seq` may be in flight.
+    Online { durable_seq: u64 },
+}
+
+/// Failure produced by [`check_journal`].
+#[derive(Debug)]
+pub(crate) enum JournalCheckError {
+    /// A segment returned `NotFound` when opened (may race with concurrent release online).
+    SegmentVanished(u64),
+    /// A storage I/O or configuration error (not corruption).
+    Store(StoreError),
+    /// Verified journal corruption with its location and reason.
+    Damage(Damage, &'static str),
+}
+
+impl From<io::Error> for JournalCheckError {
+    fn from(e: io::Error) -> Self {
+        Self::Store(StoreError::Io(e))
+    }
+}
+
+impl From<StoreError> for JournalCheckError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// Parameters for a read-only full verification of `journal/`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JournalCheckParams {
+    /// Fixed unit size from the manifest.
+    pub unit_bytes: usize,
+    /// 64-bit journal secret from the manifest.
+    pub secret: u64,
+    /// Journal epoch from the manifest.
+    pub epoch: u64,
+    /// Last journal sequence already covered by the manifest.
+    pub after: u64,
+    /// Expected segment size in bytes if known from config; otherwise discovered
+    /// from the first headed segment and checked equal across all segments.
+    pub expected_segment_bytes: Option<u64>,
+    /// Strict (offline) or concurrent-safe (online) tail verification.
+    pub mode: JournalCheckMode,
+}
+
+/// Reads and verifies every segment in `view/journal/` without creating,
+/// modifying, or removing any directory or file.
+pub(crate) fn check_journal(
+    view: &dyn Dir,
+    params: JournalCheckParams,
+    counts: &mut JournalCheckCounts,
+    validate: &mut dyn FnMut(u64, &[u8]) -> Option<Lsn>,
+) -> Result<(), JournalCheckError> {
+    let Some(dir) = view.open_subdir(JOURNAL_DIR)? else {
+        if params.after > 0 {
+            return Err(JournalCheckError::Damage(
+                damage_at(0, 0, 0, 0),
+                "journal directory is missing while manifest covers journal records",
+            ));
+        }
+        return Ok(());
+    };
+    let mut numbers: Vec<u64> = dir
+        .list()?
+        .iter()
+        .filter_map(|name| parse_segment_name(name.as_str()))
+        .collect();
+    numbers.sort_unstable();
+    if numbers.is_empty() {
+        if params.after > 0 {
+            return Err(JournalCheckError::Damage(
+                damage_at(0, 0, 0, 0),
+                "journal has no segments while manifest covers journal records",
+            ));
+        }
+        return Ok(());
+    }
+    let layout = layout_for(params.unit_bytes, LogSecret::new(params.secret))?;
+    let unit = layout.unit();
+    let unit_u64 = unit as u64;
+    let mut inferred_seg_bytes = params.expected_segment_bytes;
+    let mut walk = Walk {
+        epoch: params.epoch,
+        after: params.after,
+        kept: None,
+        hash: 0,
+        suspect: None,
+        vouched: false,
+    };
+    let mut frame = Vec::new();
+    let mut head = zeroed(unit)?;
+    let mut holding = 0u64;
+    let mut last_seg = 0u64;
+
+    for seq in numbers {
+        last_seg = seq;
+        let file = match dir.open(&segment_name(seq)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(JournalCheckError::SegmentVanished(seq));
+            }
+            Err(e) => return Err(JournalCheckError::Store(StoreError::Io(e))),
+        };
+        let len = file.len()?;
+        if len > MAX_SEGMENT_BYTES {
+            return Err(JournalCheckError::Damage(
+                damage_at(seq, 0, 0, 0),
+                "journal segment exceeds maximum allowed size",
+            ));
+        }
+        let mut window = Window {
+            file: &*file,
+            len,
+            start: 0,
+            held: Vec::new(),
+            bytes_read: 0,
+        };
+        let mut nonzero_bad_head = false;
+        if len >= unit_u64 {
+            window.read(0, &mut head)?;
+            if ReplicaSegment::foreign(&head, layout) {
+                counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                return Err(JournalCheckError::Damage(
+                    damage_at(seq, 0, 0, 0),
+                    "journal segment header does not match manifest secret or unit size",
+                ));
+            }
+            if let Some(hdr) = ReplicaSegment::decode(&head, layout) {
+                if hdr.seq != seq {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    return Err(JournalCheckError::Damage(
+                        damage_at(seq, 0, 0, 0),
+                        "journal segment header sequence does not match file name",
+                    ));
+                }
+                let valid_size = hdr.size.is_multiple_of(unit_u64)
+                    && hdr.size >= u64::from(MIN_SEGMENT_UNITS).saturating_mul(unit_u64)
+                    && hdr.size <= MAX_SEGMENT_BYTES
+                    && u32::try_from(hdr.size / unit_u64).is_ok();
+                if !valid_size {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    return Err(JournalCheckError::Damage(
+                        damage_at(seq, 0, 0, 0),
+                        "journal segment header declares an invalid segment size",
+                    ));
+                }
+                if let Some(expected) = inferred_seg_bytes {
+                    if hdr.size != expected {
+                        counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                        return Err(JournalCheckError::Damage(
+                            damage_at(seq, 0, 0, 0),
+                            "journal segment size disagrees with other segments",
+                        ));
+                    }
+                } else {
+                    inferred_seg_bytes = Some(hdr.size);
+                }
+                if hdr.cluster_id != params.epoch {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    return Err(JournalCheckError::Damage(
+                        damage_at(seq, 0, 0, 0),
+                        "journal segment epoch does not match manifest epoch",
+                    ));
+                }
+                if len != hdr.size {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    return Err(JournalCheckError::Damage(
+                        damage_at(seq, 0, 0, 0),
+                        "journal segment file length does not match its header",
+                    ));
+                }
+            } else if head.iter().any(|&b| b != 0) {
+                nonzero_bad_head = true;
+            }
+        } else if len > 0 {
+            let short = len as usize;
+            window.read(0, &mut head[..short])?;
+            if head[..short].iter().any(|&b| b != 0) {
+                counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                return Err(JournalCheckError::Damage(
+                    damage_at(seq, 0, 0, 0),
+                    "truncated journal segment header contains nonzero bytes",
+                ));
+            }
+        }
+
+        let scan_units = inferred_seg_bytes
+            .and_then(|b| u32::try_from(b / unit_u64).ok())
+            .unwrap_or_else(|| len.div_ceil(unit_u64).min(u64::from(u32::MAX)) as u32);
+        let scanned = scan_segment(layout, scan_units, seq, len, u64::MAX, |offset, out| {
+            window.read(offset, out)
+        })?;
+        if scanned.header.is_none() {
+            let mut has_other = false;
+            let mut top: Option<u64> = None;
+            for item in &scanned.items {
+                match &item.kind {
+                    ItemKind::Zero => {}
+                    ItemKind::Other => has_other = true,
+                    ItemKind::Mark(mark) => top = top.max(Some(mark.through)),
+                    ItemKind::Frame { header, .. } => top = top.max(Some(header.first.0)),
+                }
+            }
+            let allow_online_head = matches!(
+                params.mode,
+                JournalCheckMode::Online { durable_seq } if walk.top() >= durable_seq
+            );
+            let bad = if nonzero_bad_head {
+                !allow_online_head || has_other || top.is_some()
+            } else {
+                match top {
+                    None => has_other,
+                    Some(t) => t > params.after,
+                }
+            };
+            counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+            if bad {
+                return Err(JournalCheckError::Damage(
+                    damage_at(seq, 0, 0, 0),
+                    "journal segment header is missing or corrupt",
+                ));
+            }
+            counts.segments_read = counts.segments_read.saturating_add(1);
+            continue;
+        }
+
+        let mut seg_holds = false;
+        for item in &scanned.items {
+            let (mut whole, mut found) = (true, 0);
+            if let ItemKind::Frame { header, .. } = &item.kind {
+                let frame_len = (item.units as usize).checked_mul(unit).ok_or_else(|| {
+                    JournalCheckError::Damage(
+                        damage_at(seq, item.at, 0, 0),
+                        "journal frame length overflows memory",
+                    )
+                })?;
+                if frame.capacity() < frame_len {
+                    frame = zeroed(frame_len)?;
+                } else {
+                    frame.resize(frame_len, 0);
+                }
+                window.read(u64::from(item.at) * unit_u64, &mut frame)?;
+                whole = check_replica_frame(&frame, layout).as_ref() == Some(header);
+                if !whole {
+                    found = usize::try_from(header.body_len)
+                        .ok()
+                        .and_then(|n| BATCH_HEADER.checked_add(n))
+                        .and_then(|end| frame.get(BATCH_HEADER..end))
+                        .map_or(0, crc32c);
+                }
+            }
+            let kept = match walk.item(seq, item, whole, found) {
+                Ok(k) => k,
+                Err(BackError::Damage(d)) => {
+                    counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                    return Err(JournalCheckError::Damage(
+                        d,
+                        "journal record or mark failed verification",
+                    ));
+                }
+                Err(BackError::Store(e)) => return Err(JournalCheckError::Store(e)),
+            };
+            if let ItemKind::Frame { header, .. } = &item.kind
+                && kept
+                && header.first.0 > params.after
+            {
+                let parsed = usize::try_from(header.body_len)
+                    .ok()
+                    .and_then(|n| BATCH_HEADER.checked_add(n))
+                    .and_then(|end| frame.get(BATCH_HEADER + 4..end))
+                    .and_then(|record| validate(header.first.0, record));
+                match parsed {
+                    Some(at) if at >= counts.last_checkpoint => {
+                        counts.last_checkpoint = at;
+                        counts.records_read = counts.records_read.saturating_add(1);
+                    }
+                    _ => {
+                        counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+                        return Err(JournalCheckError::Damage(
+                            damage_at(seq, item.at, 0, 0),
+                            "journal record payload is corrupt or checkpoint regressed",
+                        ));
+                    }
+                }
+            }
+            if !matches!(item.kind, ItemKind::Zero) {
+                seg_holds = true;
+            }
+        }
+        if frame.capacity() > KEEP_BUFFER {
+            frame = Vec::new();
+        }
+        if seg_holds {
+            holding = holding.saturating_add(1);
+        }
+        counts.bytes_read = counts.bytes_read.saturating_add(window.bytes_read);
+        counts.segments_read = counts.segments_read.saturating_add(1);
+        counts.last_seq = walk.top();
+    }
+
+    if holding == 0 && params.after > 0 {
+        return Err(JournalCheckError::Damage(
+            damage_at(0, 0, 0, 0),
+            "journal holds no records while manifest covers journal records",
+        ));
+    }
+    match params.mode {
+        JournalCheckMode::Strict => {
+            if let Some(dmg) = walk.suspect {
+                return Err(JournalCheckError::Damage(
+                    dmg,
+                    "journal tail contains a corrupt or torn record",
+                ));
+            }
+        }
+        JournalCheckMode::Online { durable_seq } => {
+            if walk.top() < durable_seq {
+                let dmg = walk.suspect.unwrap_or_else(|| damage_at(last_seg, 0, 0, 0));
+                return Err(JournalCheckError::Damage(
+                    dmg,
+                    "journal is missing or corrupt before committed sequence",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Scans `view/journal/` headers best-effort and returns the highest journal
+/// epoch recorded in any readable segment header, or `0` if none exist.
+pub(crate) fn max_epoch_in_journal(view: &dyn Dir) -> Result<u64, StoreError> {
+    let Some(dir) = view.open_subdir(JOURNAL_DIR)? else {
+        return Ok(0);
+    };
+    let mut max_epoch = 0u64;
+    let mut buf = Vec::new();
+    for name in dir.list()? {
+        if parse_segment_name(&name).is_none() {
+            continue;
+        }
+        let Ok(file) = dir.open(&name) else {
+            continue;
+        };
+        let Ok(len) = file.len() else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let take = len.min(MAX_WRITE_UNIT as u64) as usize;
+        if buf.len() < take {
+            buf = zeroed(take)?;
+        }
+        if let Ok(true) = read_full(&*file, 0, &mut buf[..take])
+            && let Some((hdr, named_unit, _)) = ReplicaSegment::inspect(&buf[..take])
+            && len >= u64::from(named_unit)
+        {
+            max_epoch = max_epoch.max(hdr.cluster_id);
+        }
+    }
+    Ok(max_epoch)
+}
+
+/// Replaces `view/journal/` with a fresh prepared segment `1` sealed under
+/// `settings.epoch` (step 2 of restore).
+///
+/// Safe to re-run after a crash at any point: removes existing `.jseg` files
+/// highest-first, syncs `journal/`, prepares segment `1` filled with durable
+/// zeros, writes and syncs its epoch header, and syncs `journal/`.
+pub(crate) fn reset_for_restore(
+    view: &dyn Dir,
+    unit_bytes: usize,
+    settings: &JournalSettings,
+) -> Result<(), StoreError> {
+    if settings.epoch == 0 {
+        return Err(StoreError::Invalid(
+            "restore journal epoch must be nonzero".into(),
+        ));
+    }
+    let layout = layout_for(unit_bytes, LogSecret::new(settings.secret))?;
+    let _ = segment_units(layout, settings.segment_bytes, settings.max_batch_bytes)?;
+    let dir = view.subdir(JOURNAL_DIR)?;
+    view.sync()?;
+
+    let mut existing: Vec<String> = dir
+        .list()?
+        .into_iter()
+        .filter(|name| name.ends_with(SEGMENT_SUFFIX))
+        .collect();
+    existing.sort();
+    let had_existing = !existing.is_empty();
+    for name in existing.into_iter().rev() {
+        remove_if_present(&*dir, &name)?;
+    }
+    if had_existing {
+        dir.sync()?;
+    }
+
+    let first = segment_name(1);
+    let mut making = dir.begin_prepare(&first, settings.segment_bytes);
+    let made = loop {
+        match making.poll() {
+            Some(done) => break done,
+            None => making.wait(PREPARE_WAIT),
+        }
+    };
+    made?;
+    let mut file = dir.open(&first)?;
+    let mut out = Vec::new();
+    write_header(
+        &mut *file,
+        layout,
+        1,
+        (settings.segment_bytes, settings.epoch),
+        &mut out,
+    )?;
+    drop(file);
+    dir.sync()?;
     Ok(())
 }
 
@@ -308,6 +764,8 @@ struct Window<'a> {
     /// The offset of the first byte held.
     start: u64,
     held: Vec<u8>,
+    /// Cumulative bytes actually read from `file`.
+    bytes_read: u64,
 }
 
 impl Window<'_> {
@@ -316,11 +774,15 @@ impl Window<'_> {
         let within = offset >= self.start && offset + want <= self.start + self.held.len() as u64;
         if !within {
             if out.len() >= READ_AHEAD {
-                return read_exact(self.file, offset, out);
+                read_exact(self.file, offset, out)?;
+                self.bytes_read = self.bytes_read.saturating_add(want);
+                return Ok(());
             }
             let ahead = self.len.saturating_sub(offset).min(READ_AHEAD as u64);
             if ahead < want {
-                return read_exact(self.file, offset, out);
+                read_exact(self.file, offset, out)?;
+                self.bytes_read = self.bytes_read.saturating_add(want);
+                return Ok(());
             }
             self.held.clear();
             self.held.resize(ahead as usize, 0);
@@ -329,6 +791,7 @@ impl Window<'_> {
                 self.held.clear();
                 return Err(e);
             }
+            self.bytes_read = self.bytes_read.saturating_add(ahead);
         }
         let from = (offset - self.start) as usize;
         out.copy_from_slice(&self.held[from..from + out.len()]);
@@ -1014,6 +1477,7 @@ impl Reading<'_> {
             len,
             start: 0,
             held: Vec::new(),
+            bytes_read: 0,
         };
         if len >= unit as u64 {
             let mut head = vec![0u8; unit];

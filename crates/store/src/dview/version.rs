@@ -16,19 +16,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zr_core::{Lsn, StoreError};
 use zr_io::Dir;
 
-use super::back::{BackError, BackVersion, ChangeIter, Damage, FoundBy};
+use super::back::{BackError, BackVersion, ChangeIter, Damage, FoundBy, JournalMark};
 use super::block::{DataBlock, FilterBlock, IndexBlock, TopIndexBlock};
 use super::cache::{RunCaches, RunFile};
 use super::filter::key_hash;
 use super::iter::{MergeIter, range_overlaps};
 use super::manifest::{MAX_LEVELS, Manifest};
 use super::run::{
-    DataCheckCtx, OwnedRunIter, RunBlockSource, RunError, RunHeader, RunMeta, RunReader,
-    SourcedRunIter, decode_data_block, decode_filter_block, decode_index_block, decode_top_block,
-    read_run_units, run_file_name, validate_data_against_index, validate_index_against_top,
-    verify_run_file_header, verify_run_file_len,
+    DataCheckCtx, OwnedRunIter, RunBlockSource, RunCheckCounts, RunError, RunHeader, RunMeta,
+    RunReader, SourcedRunIter, decode_data_block, decode_filter_block, decode_index_block,
+    decode_top_block, read_run_units, run_file_name, validate_data_against_index,
+    validate_index_against_top, verify_run_file_header, verify_run_file_len,
 };
 use super::table::Change;
+use crate::util::le_u64;
 
 /// Converts a [`RunError`] into a [`BackError`], attributing corruption and
 /// vanished manifest-named run files to [`BackError::Damage`].
@@ -443,17 +444,28 @@ impl LazyRun {
 
     /// Reads and verifies every block of this run on a fresh uncached file handle.
     pub(crate) fn check(&self) -> Result<(), BackError> {
+        let mut counts = RunCheckCounts::default();
+        self.check_counted_into(&mut counts)
+    }
+
+    /// Reads and verifies every block of this run on a fresh uncached file
+    /// handle, accumulating verified block and byte counts into `counts`.
+    pub(crate) fn check_counted_into(&self, counts: &mut RunCheckCounts) -> Result<(), BackError> {
         let reader = RunReader::open_expected(&*self.dir, &self.meta, self.unit_bytes)
             .map_err(|e| map_run_error(e, &self.meta, FoundBy::Check))?;
         reader
-            .check(&self.filter_key)
+            .check_counted_into(&self.filter_key, counts)
             .map_err(|e| map_run_error(e, &self.meta, FoundBy::Check))
     }
 }
 
 /// Fixed snapshot of all sorted runs in one durable manifest generation.
 pub(crate) struct RunVersion {
+    generation: u64,
     position: Lsn,
+    journal_mark: JournalMark,
+    unit_bytes: usize,
+    journal_secret: u64,
     caches: Arc<RunCaches>,
     levels: Vec<Vec<Arc<LazyRun>>>,
     all_runs: Vec<Arc<LazyRun>>,
@@ -494,7 +506,11 @@ impl RunVersion {
             all_runs.push(shared);
         }
         Arc::new(Self {
+            generation: manifest.header.generation,
             position: manifest.header.position,
+            journal_mark: manifest.header.journal_mark(),
+            unit_bytes,
+            journal_secret: le_u64(&manifest.header.journal_secret, 0),
             caches: Arc::clone(caches),
             levels,
             all_runs,
@@ -573,6 +589,11 @@ impl BackVersion for RunVersion {
     }
 
     fn check(&self, part: usize) -> Result<(), BackError> {
+        let mut counts = RunCheckCounts::default();
+        self.check_counted(part, &mut counts)
+    }
+
+    fn check_counted(&self, part: usize, counts: &mut RunCheckCounts) -> Result<(), BackError> {
         let Some(run) = self.all_runs.get(part) else {
             return Err(StoreError::Invalid(format!(
                 "run part {part} is out of range (version has {} runs)",
@@ -580,6 +601,29 @@ impl BackVersion for RunVersion {
             ))
             .into());
         };
-        run.check()
+        run.check_counted_into(counts)
+    }
+
+    fn part_file(&self, part: usize) -> (String, u64) {
+        match self.all_runs.get(part) {
+            Some(run) => (run_file_name(run.run()), run.run()),
+            None => (format!("part-{part}"), 0),
+        }
+    }
+
+    fn manifest_generation(&self) -> Option<u64> {
+        Some(self.generation)
+    }
+
+    fn journal_mark(&self) -> Option<JournalMark> {
+        Some(self.journal_mark)
+    }
+
+    fn unit_bytes(&self) -> Option<usize> {
+        Some(self.unit_bytes)
+    }
+
+    fn journal_secret(&self) -> Option<u64> {
+        Some(self.journal_secret)
     }
 }

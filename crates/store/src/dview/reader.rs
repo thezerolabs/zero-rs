@@ -13,11 +13,11 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Bound;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zr_core::{Lsn, StoreError, ViewReader};
 
-use super::back::{BackError, BackVersion, ChangeIter, Entry};
+use super::back::{BackError, BackVersion, ChangeIter, Entry, JournalMark};
 use super::mark::Health;
 use super::table::{Account, Change, Table, entry_size};
 
@@ -32,6 +32,10 @@ pub(crate) struct State {
     pub version: Arc<dyn BackVersion>,
     /// The position of the last commit.
     pub checkpoint: Lsn,
+    /// Highest synced journal record sequence applied to `active`/`frozen`/`version`.
+    pub journal_seq: u64,
+    /// Journal mark covered durably by `version`.
+    pub back_mark: JournalMark,
 }
 
 impl State {
@@ -44,6 +48,8 @@ impl State {
             frozen: None,
             version: Arc::new(Unread),
             checkpoint,
+            journal_seq: 0,
+            back_mark: JournalMark { epoch: 1, seq: 0 },
         }
     }
 }
@@ -97,6 +103,10 @@ pub(crate) struct Shared {
     /// What is known of damage to the view.
     pub health: Health,
     scan_page_bytes: usize,
+    /// Checkpoint position `P` of the newest complete hard-linked backup, if any.
+    pin: Mutex<Option<Lsn>>,
+    /// Durable count of damage marks cleared via offline full check, read at open.
+    marks_cleared: u64,
 }
 
 /// What a scan is after.
@@ -301,13 +311,39 @@ impl Shared {
         account: Arc<Account>,
         health: Health,
         scan_page_bytes: usize,
+        pin: Option<Lsn>,
+        marks_cleared: u64,
     ) -> Shared {
         Shared {
             state: RwLock::new(state),
             account,
             health,
             scan_page_bytes,
+            pin: Mutex::new(pin),
+            marks_cleared,
         }
+    }
+
+    /// Checkpoint position `P` of the newest complete backup, if any.
+    pub(crate) fn pin(&self) -> Option<Lsn> {
+        *self
+            .pin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the cached backup pin after a newer hard-linked backup commits.
+    pub(crate) fn set_pin(&self, pin: Option<Lsn>) {
+        *self
+            .pin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pin;
+    }
+
+    /// Durable count of damage marks cleared via full offline check, read at open.
+    #[inline]
+    pub(crate) fn marks_cleared(&self) -> u64 {
+        self.marks_cleared
     }
 
     /// The error a caller is given for what the store behind reported.

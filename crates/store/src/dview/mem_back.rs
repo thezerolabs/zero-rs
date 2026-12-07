@@ -537,6 +537,8 @@ impl Back for MemBack {
             let info = BackupInfo {
                 position: durable.position,
                 mark: durable.mark(),
+                generation: 0,
+                runs: 0,
             };
             (bytes, info)
         };

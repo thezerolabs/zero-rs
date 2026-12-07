@@ -1779,20 +1779,76 @@ impl RunReader {
     /// ordering, separator bounds, filter membership for every key, and exact
     /// entry and delete counts.
     pub fn check(&self, filter_key: &[u8; 16]) -> Result<(), RunError> {
+        let mut counts = RunCheckCounts::default();
+        self.check_counted_into(filter_key, &mut counts)
+    }
+
+    /// Reads and validates every block in the run outside any cache, returning
+    /// exact counts of blocks, entries, delete marks, and bytes verified
+    /// (including unit 0 and the top index block verified when opening this
+    /// reader).
+    pub fn check_counted(&self, filter_key: &[u8; 16]) -> Result<RunCheckCounts, RunError> {
+        let mut counts = RunCheckCounts::default();
+        self.check_counted_into(filter_key, &mut counts)?;
+        Ok(counts)
+    }
+
+    /// Reads and validates every block in the run, accumulating verified block
+    /// and byte counts into `counts` progressively so partial counts remain
+    /// available if corruption or an I/O error interrupts verification.
+    pub fn check_counted_into(
+        &self,
+        filter_key: &[u8; 16],
+        counts: &mut RunCheckCounts,
+    ) -> Result<(), RunError> {
+        let unit_u64 = self.unit_bytes as u64;
+        // Unit 0 (run header) and the top index block were verified on open.
+        counts.blocks_read = counts.blocks_read.saturating_add(2);
+        counts.bytes_read = counts
+            .bytes_read
+            .saturating_add((1u64 + u64::from(self.header.top_units)).saturating_mul(unit_u64));
+
         let mut expected_data_unit = 1u32;
         let mut prev_last_key: Option<Vec<u8>> = None;
         let mut total_entries = 0u64;
         let mut total_deletes = 0u64;
 
         for top_idx in 0..self.top.len() {
-            let te = self.top.entry(top_idx).expect("valid top index");
+            let te = self.top.entry(top_idx).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    self.run,
+                    self.header.top_unit,
+                    self.header.first_lsn,
+                    self.header.last_lsn,
+                    "top index entry out of range",
+                )
+            })?;
             let filter = if te.filter_units > 0 {
-                Some(self.read_filter_block(te.filter_unit, te.filter_units)?)
+                let flt = self.read_filter_block(te.filter_unit, te.filter_units)?;
+                counts.blocks_read = counts.blocks_read.saturating_add(1);
+                counts.filter_blocks_read = counts.filter_blocks_read.saturating_add(1);
+                counts.bytes_read = counts
+                    .bytes_read
+                    .saturating_add(u64::from(te.filter_units).saturating_mul(unit_u64));
+                Some(flt)
             } else {
                 None
             };
             let index = self.read_index_block(te.index_unit, te.index_units)?;
-            let first_ie = index.entry(0).expect("non-empty index block");
+            counts.blocks_read = counts.blocks_read.saturating_add(1);
+            counts.index_blocks_read = counts.index_blocks_read.saturating_add(1);
+            counts.bytes_read = counts
+                .bytes_read
+                .saturating_add(u64::from(te.index_units).saturating_mul(unit_u64));
+            let first_ie = index.entry(0).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    self.run,
+                    te.index_unit,
+                    self.header.first_lsn,
+                    self.header.last_lsn,
+                    "index block has no entries",
+                )
+            })?;
             if first_ie.key != te.first_key {
                 return Err(RunError::corrupt_reason(
                     self.run,
@@ -1813,6 +1869,11 @@ impl RunReader {
                     ));
                 }
                 let data = self.read_data_block(ie.unit, ie.units)?;
+                counts.blocks_read = counts.blocks_read.saturating_add(1);
+                counts.data_blocks_read = counts.data_blocks_read.saturating_add(1);
+                counts.bytes_read = counts
+                    .bytes_read
+                    .saturating_add(u64::from(ie.units).saturating_mul(unit_u64));
                 if pos == 0 {
                     if data.first_key() != ie.key {
                         return Err(RunError::corrupt_reason(
@@ -1869,8 +1930,10 @@ impl RunReader {
                         ));
                     }
                     total_entries = total_entries.saturating_add(1);
+                    counts.entries_read = counts.entries_read.saturating_add(1);
                     if value.is_none() {
                         total_deletes = total_deletes.saturating_add(1);
+                        counts.deletes_read = counts.deletes_read.saturating_add(1);
                     }
                 }
                 let buf = prev_last_key.get_or_insert_with(Vec::new);
@@ -1927,6 +1990,26 @@ impl RunReader {
         }
         Ok(())
     }
+}
+
+/// Counts accumulated while checking one or more sorted run files directly from
+/// disk outside the block cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunCheckCounts {
+    /// Total verified blocks read (header unit, top index, filters, indexes, and data).
+    pub blocks_read: u64,
+    /// Verified data blocks read.
+    pub data_blocks_read: u64,
+    /// Verified index blocks read.
+    pub index_blocks_read: u64,
+    /// Verified Bloom filter blocks read.
+    pub filter_blocks_read: u64,
+    /// Total entries verified across data blocks.
+    pub entries_read: u64,
+    /// Total delete marks verified across data blocks.
+    pub deletes_read: u64,
+    /// Total verified run bytes read from disk.
+    pub bytes_read: u64,
 }
 
 /// Block-loading interface shared by direct uncached [`RunReader`] iterators

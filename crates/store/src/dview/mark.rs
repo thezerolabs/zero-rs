@@ -30,21 +30,33 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::crc32c;
 use zr_core::{Lsn, StoreError, Timestamp};
-use zr_io::{Clock, Dir};
+use zr_io::{Clock, Dir, MAX_WRITE_UNIT, MIN_WRITE_UNIT};
 
 use super::back::{Damage, FoundBy};
-use crate::util::{le_u32, le_u64, read_full};
+use super::block::is_valid_unit;
+use crate::util::{le_u32, le_u64, read_full, remove_if_present, zeroed};
 
 /// The name of the mark in the view's directory.
-const MARK_NAME: &str = "DAMAGE";
+pub(crate) const MARK_NAME: &str = "DAMAGE";
 /// The name the mark is written under before it is given its own.
-const MARK_TMP: &str = "DAMAGE.tmp";
+pub(crate) const MARK_TMP: &str = "DAMAGE.tmp";
 const MAGIC: [u8; 4] = *b"ZRVD";
 const VERSION: u32 = 1;
 /// The size of the mark.
 const MARK_BYTES: usize = 4096;
 /// The bytes of the mark its checksum covers; the checksum follows them.
 const SEALED: usize = 72;
+
+/// The durable counter file tracking damage marks cleared via full offline check.
+pub(crate) const MARKS_CLEARED_NAME: &str = "MARKS_CLEARED";
+/// Temporary staging file written before renaming to [`MARKS_CLEARED_NAME`].
+pub(crate) const MARKS_CLEARED_TMP: &str = "MARKS_CLEARED.tmp";
+const CLEARED_MAGIC: [u8; 4] = *b"ZRVC";
+const CLEARED_VERSION: u32 = 1;
+/// Bytes of the marks-cleared record covered by CRC-32C (`magic | version | count`).
+const CLEARED_SEALED: usize = 16;
+/// Total encoded header length of the marks-cleared record including CRC-32C.
+const CLEARED_HEADER_BYTES: usize = CLEARED_SEALED + 4;
 
 /// The number the mark holds for what found the damage.
 fn code(found_by: FoundBy) -> u32 {
@@ -284,6 +296,182 @@ pub(crate) fn text_at(dir: &dyn Dir, view: &str) -> io::Result<Option<String>> {
     Ok(read(dir, view)?.map(|(text, _)| text))
 }
 
+/// Returns `true` when either `DAMAGE` or `DAMAGE.tmp` is present in `dir`.
+pub(crate) fn has_mark(dir: &dyn Dir) -> io::Result<bool> {
+    Ok(dir.exists(MARK_NAME)? || dir.exists(MARK_TMP)?)
+}
+
+/// Formats `damage` with its timestamp and checkpoint as human-readable text.
+pub(crate) fn format_finding(view: &str, damage: Damage, checkpoint: Lsn, at: Timestamp) -> String {
+    let finding = Finding {
+        damage,
+        checkpoint,
+        at,
+    };
+    finding.place(view)
+}
+
+/// Writes `DAMAGE` atomically for an offline check when the directory is not
+/// already marked. Returns `(mark_written, detail_text)`.
+pub(crate) fn write_offline(
+    dir: &dyn Dir,
+    view: &str,
+    damage: Damage,
+    checkpoint: Lsn,
+    at: Timestamp,
+) -> (bool, String) {
+    let finding = Finding {
+        damage,
+        checkpoint,
+        at,
+    };
+    match write(dir, &finding) {
+        Ok(()) => (true, finding.recorded(view, MARK_NAME)),
+        Err(e) => (false, finding.unrecorded(view, &e)),
+    }
+}
+
+/// Writes a durable `DAMAGE` guard before a restore mutates an unmarked view,
+/// so a crash partway through restore always leaves the directory marked.
+pub(crate) fn write_restore_guard(dir: &dyn Dir, checkpoint: Lsn, at: Timestamp) -> io::Result<()> {
+    let finding = Finding {
+        damage: Damage {
+            found_by: FoundBy::Backup,
+            file: 0,
+            unit: 0,
+            first: Lsn(0),
+            last: checkpoint,
+            expected: 0,
+            found: 0,
+        },
+        checkpoint,
+        at,
+    };
+    write(dir, &finding)
+}
+
+/// Removes both `DAMAGE.tmp` and `DAMAGE` (if present) and syncs `dir`.
+///
+/// Removing `DAMAGE.tmp` before `DAMAGE` ensures that a crash between the two
+/// unlinks preserves the full readable `DAMAGE` record when both existed.
+pub(crate) fn remove_marks(dir: &dyn Dir) -> io::Result<()> {
+    let had_tmp = dir.exists(MARK_TMP)?;
+    let had_mark = dir.exists(MARK_NAME)?;
+    if had_tmp {
+        remove_if_present(dir, MARK_TMP)?;
+    }
+    if had_mark {
+        remove_if_present(dir, MARK_NAME)?;
+    }
+    if had_tmp || had_mark {
+        dir.sync()?;
+    }
+    Ok(())
+}
+
+/// Encodes a one-unit `MARKS_CLEARED` record of length `unit_bytes`.
+fn encode_marks_cleared(count: u64, unit_bytes: usize) -> Result<Vec<u8>, StoreError> {
+    if !is_valid_unit(unit_bytes) {
+        return Err(StoreError::Invalid(format!(
+            "invalid unit size {unit_bytes} for {MARKS_CLEARED_NAME}"
+        )));
+    }
+    let mut out = zeroed(unit_bytes)?;
+    out[0..4].copy_from_slice(&CLEARED_MAGIC);
+    out[4..8].copy_from_slice(&CLEARED_VERSION.to_le_bytes());
+    out[8..16].copy_from_slice(&count.to_le_bytes());
+    let crc = crc32c(&out[..CLEARED_SEALED]);
+    out[CLEARED_SEALED..CLEARED_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+/// Decodes and validates a one-unit `MARKS_CLEARED` record.
+fn decode_marks_cleared(raw: &[u8]) -> Result<u64, &'static str> {
+    if !is_valid_unit(raw.len()) {
+        return Err("MARKS_CLEARED length is not a valid storage unit");
+    }
+    if raw[0..4] != CLEARED_MAGIC {
+        return Err("bad MARKS_CLEARED magic");
+    }
+    if le_u32(raw, 4) != CLEARED_VERSION {
+        return Err("unsupported MARKS_CLEARED version");
+    }
+    let stored = le_u32(raw, CLEARED_SEALED);
+    let computed = crc32c(&raw[..CLEARED_SEALED]);
+    if stored != computed {
+        return Err("MARKS_CLEARED checksum mismatch");
+    }
+    if raw[CLEARED_HEADER_BYTES..].iter().any(|&b| b != 0) {
+        return Err("nonzero trailing padding in MARKS_CLEARED");
+    }
+    Ok(le_u64(raw, 8))
+}
+
+/// Reads the durable count of damage marks cleared via full offline check.
+/// Returns `0` when `MARKS_CLEARED` is absent.
+pub(crate) fn read_marks_cleared(dir: &dyn Dir) -> Result<u64, StoreError> {
+    if !dir.exists(MARKS_CLEARED_NAME)? {
+        return Ok(0);
+    }
+    let file = dir.open(MARKS_CLEARED_NAME)?;
+    let len = file.len()?;
+    if len < MIN_WRITE_UNIT as u64 || len > MAX_WRITE_UNIT as u64 {
+        return Err(StoreError::Corrupt(format!(
+            "{MARKS_CLEARED_NAME} length {len} is not a valid storage unit"
+        )));
+    }
+    let len_usize = usize::try_from(len).map_err(|_| {
+        StoreError::Corrupt(format!(
+            "{MARKS_CLEARED_NAME} length {len} overflows memory"
+        ))
+    })?;
+    let mut raw = zeroed(len_usize)?;
+    if !read_full(&*file, 0, &mut raw)? {
+        return Err(StoreError::Corrupt(format!(
+            "unexpected end of {MARKS_CLEARED_NAME}"
+        )));
+    }
+    decode_marks_cleared(&raw).map_err(|reason| StoreError::Corrupt(reason.into()))
+}
+
+/// Best-effort read of `MARKS_CLEARED` used during marked open so a corrupt
+/// counter file is reported without failing the open.
+pub(crate) fn read_marks_cleared_best_effort(dir: &dyn Dir) -> (u64, Option<String>) {
+    match read_marks_cleared(dir) {
+        Ok(count) => (count, None),
+        Err(e) => (
+            0,
+            Some(format!(
+                "the {MARKS_CLEARED_NAME} counter could not be read ({e})"
+            )),
+        ),
+    }
+}
+
+/// Durably increments `MARKS_CLEARED` by 1 using write-sync-rename-dir-sync
+/// and returns the new count.
+pub(crate) fn increment_marks_cleared(dir: &dyn Dir, unit_bytes: usize) -> Result<u64, StoreError> {
+    let current = read_marks_cleared(dir)?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Full("marks cleared counter overflowed".into()))?;
+    let write_unit = unit_bytes.max(dir.write_unit()).max(MIN_WRITE_UNIT);
+    let encoded = encode_marks_cleared(next, write_unit)?;
+    if dir.exists(MARKS_CLEARED_TMP)? {
+        remove_if_present(dir, MARKS_CLEARED_TMP)?;
+    }
+    let mut file = dir.create(MARKS_CLEARED_TMP)?;
+    if let Err(e) = file.write_at(0, &encoded).and_then(|()| file.sync()) {
+        drop(file);
+        let _ = remove_if_present(dir, MARKS_CLEARED_TMP);
+        return Err(StoreError::Io(e));
+    }
+    drop(file);
+    dir.rename(MARKS_CLEARED_TMP, MARKS_CLEARED_NAME)?;
+    dir.sync()?;
+    Ok(next)
+}
+
 /// What is known under the mark lock.
 #[derive(Default)]
 struct Known {
@@ -371,6 +559,21 @@ impl Health {
     /// The times damage was found, a mark found at open counting as one.
     pub(crate) fn findings(&self) -> u64 {
         self.lock().findings
+    }
+
+    /// Appends a diagnostic note to an already-marked store's refusal text
+    /// during marked open (for example, when a backup header failed its check).
+    pub(crate) fn append_note(&self, note: &str) {
+        let mut known = self.lock();
+        if let Some(text) = &mut known.text {
+            text.push_str("; ");
+            text.push_str(note);
+        }
+    }
+
+    /// The view directory where damage marks are recorded.
+    pub(crate) fn dir(&self) -> &Arc<dyn Dir> {
+        &self.dir
     }
 
     /// Records `damage`, found with the view at `checkpoint`, and returns

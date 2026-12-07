@@ -31,8 +31,10 @@
 //! [`MemBackDisk`] and [`RunsUnderTest`].
 
 mod back;
+pub mod backup;
 pub mod block;
 mod cache;
+pub mod check;
 mod config;
 pub mod filter;
 mod iter;
@@ -44,6 +46,7 @@ mod mem_back;
 mod merge;
 mod pace;
 mod reader;
+pub mod restore;
 pub mod run;
 mod runs;
 mod store;
@@ -51,11 +54,19 @@ mod table;
 mod under_test;
 mod version;
 
+pub use back::LogAnchor;
+pub use backup::{
+    BackupRecord, BackupRecordError, BackupResult, BackupTicket, DiskViewHandle, backup_dir_name,
+    is_complete_backup, list_complete_backups, parse_backup_dir_name,
+};
 pub use cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES};
+pub use check::{CheckFileKind, CheckFinding, CheckReport, LogPositionConfirmation};
 pub use config::DiskViewConfig;
 pub use levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
 pub use mem_back::MemBackDisk;
 pub use pace::DEFAULT_PACE;
+pub use restore::{LogOracle, PEER_AHEAD_GUIDANCE, RestorePath, RestoreReport, StaticLogOracle};
+pub use run::RunCheckCounts;
 pub use runs::{DEFAULT_L0_STOP, RunsUnderTest};
 pub use store::{DiskViewStats, DiskViewStore};
 pub use under_test::BackUnderTest;
