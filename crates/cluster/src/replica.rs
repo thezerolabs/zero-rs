@@ -1398,10 +1398,14 @@ pub struct Replica {
     /// Pending incarnation cross-check from `StartView` or `RecoveryResponse`:
     /// `(view, head, incarnation, incarnation_at)`.
     view_inc_check: Option<(u64, u64, u32, u64)>,
-    /// Highest incarnation named by the current view's `StartView` or
-    /// `RecoveryResponse` over a v2 link (used only to permit cross-incarnation
-    /// snapshot install past volatile `commit_mem`).
-    followed_view_incarnation: u32,
+    /// Incarnation `(incarnation, decided_at_ms)` named by the current view's
+    /// `StartView` or `RecoveryResponse` over a v2 link (`None` when following
+    /// via heartbeat or `Prepare` without having seen either message).
+    followed_view_incarnation: Option<(u32, u64)>,
+    /// Unnoted divergent snapshot install `(base, prev_at_base, prev_head)`
+    /// waiting for [`Replica::note_time`] to determine whether the snapshot
+    /// crossed an incarnation boundary (missed `StartView` path).
+    pending_install_inc_check: Option<(u64, (u32, u64), (u32, u64))>,
     /// Structured history of incarnation changes decided by this replica as
     /// view-change collector.
     incarnation_changes: Vec<IncarnationChange>,
@@ -1661,6 +1665,12 @@ impl Replica {
         let mut init_incarnations: BTreeMap<u64, IncarnationBody> = BTreeMap::new();
         let mut prev_inc: Option<u32> = (base == 0).then_some(0);
         for b in &found[..check_end] {
+            if b.header.is_none() {
+                // A headerless batch may have been an incarnation entry; suspend
+                // dense `+1` comparison until a known intact entry resets it.
+                prev_inc = None;
+                continue;
+            }
             let Some(&maybe_body) = inc_map.get(&b.first) else {
                 continue;
             };
@@ -1669,6 +1679,12 @@ impl Replica {
                 break;
             };
             let Some(body) = maybe_body else {
+                if !b.intact {
+                    // Faulty incarnation batch whose body is not yet intact:
+                    // keep anchored and wait for repair instead of distrusting.
+                    prev_inc = None;
+                    continue;
+                }
                 broken = broken.or(Some("an incarnation batch in the log is malformed"));
                 break;
             };
@@ -1797,7 +1813,8 @@ impl Replica {
             sb_incarnation_at: 0,
             noted_list: Vec::new(),
             view_inc_check: None,
-            followed_view_incarnation: 0,
+            followed_view_incarnation: None,
+            pending_install_inc_check: None,
             incarnation_changes: Vec::new(),
             barred: false,
             deadline: now,
@@ -4109,6 +4126,7 @@ impl Replica {
         self.sb_incarnation = inc;
         self.sb_incarnation_at = inc_at;
         self.incarnations_taken_since_log_view.clear();
+        self.pending_install_inc_check = None;
         let base_at = self.log.base();
         let (state, commit_at, commit_hash, base_hash) = match self.log.base_hash() {
             Some(bh) => {
@@ -4307,6 +4325,7 @@ impl Replica {
         self.sb_incarnation = inc;
         self.sb_incarnation_at = inc_at;
         self.incarnations_taken_since_log_view.clear();
+        self.pending_install_inc_check = None;
         self.desired_exposed = false;
         self.desired_q_rec = 0;
         self.max_sent_mem_ack = 0;
@@ -4367,7 +4386,7 @@ impl Replica {
         self.dvcs = vec![None; n];
         self.install = None;
         self.view_inc_check = None;
-        self.followed_view_incarnation = 0;
+        self.followed_view_incarnation = None;
         self.answers = vec![None; n];
         self.fetch.clear();
         self.arrived.clear();
@@ -4905,18 +4924,31 @@ impl Replica {
     /// strictly below the log's base, or `(0, 0)` when no entry precedes it.
     pub fn note_time(&mut self, lsn: Lsn, time: Timestamp, list: &[(u32, Lsn, u64)]) {
         if self.noted.is_some_and(|(prev, _)| lsn < prev) {
-            return;
+            let new_inc = list
+                .last()
+                .map_or(0, |&(ended, _, _)| ended.saturating_add(1));
+            let prev_inc = self
+                .noted_list
+                .last()
+                .map_or(0, |&(ended, _, _)| ended.saturating_add(1));
+            let advances_or_diverges = new_inc > prev_inc || !self.noted_list.starts_with(list);
+            if !advances_or_diverges {
+                return;
+            }
         }
         self.noted = Some((lsn, time));
         self.noted_list = list.to_vec();
         let base = self.log.base();
-        self.base_incarnation = list
-            .iter()
-            .rev()
-            .find(|&&(_, boundary, _)| boundary.0 < base)
-            .map_or((0, 0), |&(ended, _, decided_at)| {
-                (ended.saturating_add(1), decided_at)
-            });
+        self.base_incarnation = Self::incarnation_from_list(list, base);
+        if let Some((inst_base, prev_at_base, prev_head)) = self.pending_install_inc_check
+            && lsn.0 >= inst_base
+        {
+            self.pending_install_inc_check = None;
+            let at_inst = Self::incarnation_from_list(list, inst_base);
+            if at_inst != prev_at_base || at_inst != prev_head {
+                self.incarnations_taken_since_log_view.insert(inst_base);
+            }
+        }
         if let Some(inst) = self.install.as_mut()
             && inst.head == base
             && lsn.0 == base
@@ -6324,6 +6356,9 @@ impl Replica {
             return false;
         }
         self.record_log_incarnation(first, body);
+        if first > self.commit && self.commit_mem >= first {
+            self.lower_memory_floor_for_incarnation(first.saturating_sub(1));
+        }
         true
     }
 
@@ -6358,17 +6393,44 @@ impl Replica {
         self.log_incarnations = kept;
     }
 
+    fn incarnation_from_list(list: &[(u32, Lsn, u64)], base: u64) -> (u32, u64) {
+        list.iter()
+            .rev()
+            .find(|&&(_, boundary, _)| boundary.0 < base)
+            .map_or((0, 0), |&(ended, _, decided_at)| {
+                (ended.saturating_add(1), decided_at)
+            })
+    }
+
+    fn note_followed_view_incarnation(&mut self, incarnation: u32, incarnation_at: u64) {
+        self.followed_view_incarnation = match self.followed_view_incarnation {
+            Some(prev) if prev.0 > incarnation => Some(prev),
+            _ => Some((incarnation, incarnation_at)),
+        };
+    }
+
+    fn snapshot_crosses_incarnation(&self, base: u64) -> (bool, bool) {
+        let prev_at_base = self.incarnation_at(base);
+        let prev_head = self.log_incarnation();
+        let from_view = self
+            .followed_view_incarnation
+            .is_some_and(|f_inc| f_inc != prev_head);
+        let from_noted = self.noted.is_some_and(|(lsn, _)| lsn.0 >= base) && {
+            let noted_at = Self::incarnation_from_list(&self.noted_list, base);
+            noted_at != prev_at_base || noted_at != prev_head
+        };
+        let known_diff = from_view || from_noted;
+        let known_same = self
+            .followed_view_incarnation
+            .is_some_and(|f_inc| f_inc == prev_head)
+            && !from_noted;
+        (known_diff, known_same)
+    }
+
     fn refresh_base_incarnation_from_noted(&mut self) {
         let base = self.log.base();
         if self.noted.is_some_and(|(lsn, _)| lsn.0 >= base) {
-            self.base_incarnation = self
-                .noted_list
-                .iter()
-                .rev()
-                .find(|&&(_, boundary, _)| boundary.0 < base)
-                .map_or((0, 0), |&(ended, _, decided_at)| {
-                    (ended.saturating_add(1), decided_at)
-                });
+            self.base_incarnation = Self::incarnation_from_list(&self.noted_list, base);
         }
     }
 
@@ -6441,9 +6503,9 @@ impl Replica {
                 .max();
             let window_ok = match latest_prior {
                 None => true,
-                Some(max_at) => {
-                    self.wall_ms >= max_at.saturating_add(self.cfg.incarnation_auto_window_ms)
-                }
+                Some(max_at) => max_at
+                    .checked_add(self.cfg.incarnation_auto_window_ms)
+                    .is_some_and(|ready_at| self.wall_ms >= ready_at),
             };
             if window_ok {
                 return Some(IncarnationCause::Automatic);
@@ -7372,7 +7434,7 @@ impl Replica {
         self.early.clear();
         self.install = None;
         self.view_inc_check = None;
-        self.followed_view_incarnation = 0;
+        self.followed_view_incarnation = None;
         self.svc = 0;
         self.svc_sent = None;
         self.dvc_sent = None;
@@ -8331,7 +8393,7 @@ impl Replica {
             return;
         }
         if !self.v1_peers.contains(&from) {
-            self.followed_view_incarnation = self.followed_view_incarnation.max(incarnation);
+            self.note_followed_view_incarnation(incarnation, incarnation_at);
             if self
                 .view_inc_check
                 .is_none_or(|(v, h, _, _)| v < view || (v == view && head >= h))
@@ -8394,6 +8456,15 @@ impl Replica {
         if !s.want.is_empty() || s.matched < s.goal || s.matched < self.commit {
             return;
         }
+        if self
+            .view_inc_check
+            .is_some_and(|(v, h, _, _)| v == self.view && h <= s.matched)
+        {
+            return;
+        }
+        if self.pending_install_inc_check.is_some() && self.requires_noted_base() {
+            return;
+        }
         if s.matched < self.commit_mem {
             self.counters.anomalies += 1;
             return;
@@ -8435,9 +8506,13 @@ impl Replica {
             self.counters.truncated += self.past.len() as u64;
             self.past.clear();
         }
-        self.recorded = None;
+        let prev_log_view = self.log_view;
         self.log_view = self.view;
-        let _ = self.write_log_view_superblock(out);
+        if !self.write_log_view_superblock(out) {
+            self.log_view = prev_log_view;
+            return;
+        }
+        self.recorded = None;
     }
 
     fn ack(&mut self, now: Nanos, out: &mut Vec<Output>) {
@@ -8837,12 +8912,16 @@ impl Replica {
                         {
                             if prev.whole && !d.whole {
                                 Dvc {
-                                    flags: prev.flags | (d.flags & Body::DVC_FLAG_ACCEPT_LOSS),
+                                    flags: prev.flags
+                                        | (d.flags
+                                            & (Body::DVC_FLAG_LOST | Body::DVC_FLAG_ACCEPT_LOSS)),
                                     ..prev
                                 }
                             } else {
                                 Dvc {
-                                    flags: d.flags | (prev.flags & Body::DVC_FLAG_ACCEPT_LOSS),
+                                    flags: d.flags
+                                        | (prev.flags
+                                            & (Body::DVC_FLAG_LOST | Body::DVC_FLAG_ACCEPT_LOSS)),
                                     ..d
                                 }
                             }
@@ -8982,14 +9061,29 @@ impl Replica {
         if got.len() < q {
             return;
         }
+        let mem_aware = self.cfg.memory_acks.is_on()
+            || self.sb_durable.exposed
+            || self.lost_memory
+            || got.iter().any(|(_, d)| d.q_rec > 0);
         let kept_count = |offered: &[(u16, Dvc)]| {
             offered
                 .iter()
-                .filter(|(_, d)| d.flags & Body::DVC_FLAG_LOST == 0)
+                .filter(|(node, d)| {
+                    d.flags & Body::DVC_FLAG_LOST == 0
+                        && (!mem_aware || !self.v1_peers.contains(node))
+                })
                 .count()
         };
         let n = self.members.len();
-        let k = Self::required_kept(n, &got);
+        let conservative_k = n.saturating_sub(q).saturating_add(1).max(1);
+        let required_k = |offered: &[(u16, Dvc)]| {
+            let mut req = Self::required_kept(n, offered);
+            if mem_aware && offered.iter().any(|(node, _)| self.v1_peers.contains(node)) {
+                req = req.max(conservative_k);
+            }
+            req
+        };
+        let k = required_k(&got);
         let mut waiver_cause = if kept_count(&got) < k {
             match self.check_waiver(&got) {
                 Some(cause) => Some(cause),
@@ -9019,7 +9113,7 @@ impl Replica {
             if whole.len() < q {
                 return;
             }
-            let k_whole = Self::required_kept(n, &whole).max(k);
+            let k_whole = required_k(&whole).max(k);
             if kept_count(&whole) < k_whole {
                 match self.check_waiver(&whole) {
                     Some(cause) => waiver_cause = Some(cause),
@@ -9205,7 +9299,15 @@ impl Replica {
                     return;
                 }
             };
-            if !self.room() || self.log.len() >= self.cfg.max_batches {
+            if !self.room()
+                || self.log.len() >= self.cfg.max_batches
+                || self.adopting.is_some()
+                || self
+                    .log
+                    .hash_at(self.r9_cap(commit).max(self.commit))
+                    .is_none()
+                || self.log.base_hash().is_none()
+            {
                 return;
             }
             let Some(next_inc) = cur_inc.checked_add(1) else {
@@ -9266,11 +9368,15 @@ impl Replica {
         } else if commit > self.commit {
             self.set_commit(commit, out);
         }
+        let prev_log_view = self.log_view;
         self.log_view = self.view;
+        if !self.write_log_view_superblock(out) {
+            self.log_view = prev_log_view;
+            return;
+        }
         self.sync = None;
         self.fetch.retain(|_, f| f.kind != Kind::Append);
         self.arrived.clear();
-        let _ = self.write_log_view_superblock(out);
         if let Some(i) = self.install.as_mut() {
             i.written = true;
         }
@@ -9472,7 +9578,7 @@ impl Replica {
             && from == self.primary_of(view)
         {
             if is_v2 {
-                self.followed_view_incarnation = self.followed_view_incarnation.max(incarnation);
+                self.note_followed_view_incarnation(incarnation, incarnation_at);
                 if self
                     .view_inc_check
                     .is_none_or(|(v, h, _, _)| v < view || (v == view && head >= h))
@@ -9555,7 +9661,7 @@ impl Replica {
         self.clear_view_state(out);
         self.become_backup(now, out);
         if top_v2 {
-            self.followed_view_incarnation = top_inc;
+            self.followed_view_incarnation = Some((top_inc, top_inc_at));
             self.view_inc_check = Some((top, head, top_inc, top_inc_at));
         }
         if self.lost_memory {
@@ -9638,7 +9744,7 @@ impl Replica {
         self.sync = Some(s);
         self.primary_commit = commit;
         if is_v2 {
-            self.followed_view_incarnation = incarnation;
+            self.followed_view_incarnation = Some((incarnation, incarnation_at));
             self.view_inc_check = Some((view, head, incarnation, incarnation_at));
         }
     }
@@ -9728,6 +9834,15 @@ impl Replica {
         if self.status == Status::Stopped {
             return;
         }
+        if self
+            .view_inc_check
+            .is_some_and(|(v, h, _, _)| v == pr.view && h <= pr.head)
+        {
+            return;
+        }
+        if self.pending_install_inc_check.is_some() && self.requires_noted_base() {
+            return;
+        }
         if pr.head < self.commit.max(self.commit_mem) {
             self.counters.anomalies += 1;
             return;
@@ -9774,23 +9889,37 @@ impl Replica {
                 lsn: Lsn(next_commit),
             });
         }
-        self.recorded = None;
+        let prev_log_view = self.log_view;
+        let prev_view = self.view;
+        let prev_anchored = self.anchored;
+        let prev_area_dirty = self.area_dirty;
+        let prev_mark = self.mark;
+        let taken_mark = self.pending_mark.take();
         self.log_view = pr.log_view;
         self.view = target_view;
-        self.sync = None;
-        self.fetch.retain(|_, f| f.kind != Kind::Append);
-        self.arrived.clear();
-        if !self.epoch_durable() || self.pending_mark.is_some() {
+        if !self.epoch_durable() || taken_mark.is_some() {
             self.area_dirty = true;
         }
         self.anchored = true;
-        self.hint_only = false;
-        self.wait_reason = None;
-        if let Some(m) = self.pending_mark.take() {
+        if let Some(m) = taken_mark {
             self.mark = AreaMark::Mark(m);
             self.area_dirty = true;
         }
-        let _ = self.write_log_view_superblock(out);
+        if !self.write_log_view_superblock(out) {
+            self.log_view = prev_log_view;
+            self.view = prev_view;
+            self.anchored = prev_anchored;
+            self.area_dirty = prev_area_dirty;
+            self.mark = prev_mark;
+            self.pending_mark = taken_mark;
+            return;
+        }
+        self.recorded = None;
+        self.sync = None;
+        self.fetch.retain(|_, f| f.kind != Kind::Append);
+        self.arrived.clear();
+        self.hint_only = false;
+        self.wait_reason = None;
         if let Some(p) = self.pair_recovery.as_mut() {
             p.anchored_written = true;
         }
@@ -10091,7 +10220,7 @@ impl Replica {
                 .iter()
                 .any(|w| w.is_group() && w.header.first.0 > floor && first > w.header.first.0)
         });
-        if open_in_log || open_in_want {
+        if !mark.is_incarnation() && (open_in_log || open_in_want) {
             self.counters.marked_refused += 1;
             self.counters.anomalies += 1;
             return false;
@@ -12204,10 +12333,16 @@ impl Replica {
         }
         let head = self.log.head();
         let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
-        let crosses_inc = self.followed_view_incarnation > self.log_incarnation().0;
+        let prev_at_base = self.incarnation_at(id.base);
+        let prev_head = self.log_incarnation();
+        let (known_diff, known_same) = self.snapshot_crosses_incarnation(id.base);
+        let missed_start_view_mem = !known_same
+            && self.followed_view_incarnation.is_none()
+            && (self.cfg.memory_acks.is_on() || self.sb_durable.exposed);
+        let allow_cross_inc = known_diff || missed_start_view_mem;
         if !follows
             && head > id.base
-            && (self.commit > id.base || (self.commit_mem > id.base && !crosses_inc))
+            && (self.commit > id.base || (self.commit_mem > id.base && !allow_cross_inc))
         {
             // A committed batch (or memory-committed batch in the same
             // incarnation) after the base whose chain does not reach it: the
@@ -12215,7 +12350,7 @@ impl Replica {
             self.counters.anomalies += 1;
             return;
         }
-        if !follows && self.commit_mem > id.base && crosses_inc {
+        if !follows && self.commit_mem > id.base && allow_cross_inc {
             self.lower_memory_floor_for_incarnation(id.base);
         }
         // On an unanchored replica an install cuts nothing on disk: entries
@@ -12257,21 +12392,22 @@ impl Replica {
         let gone = self.log.rebase(id.base, id.base_hash);
         if follows {
             self.release_incarnations(id.base);
-        } else if self.anchored && kept {
-            self.log_incarnations = self
-                .log_incarnations
-                .split_off(&(id.base.saturating_add(1)));
-            self.incarnations_taken_since_log_view
-                .retain(|&p| p > id.base);
-            if crosses_inc {
-                self.incarnations_taken_since_log_view.insert(id.base);
-            }
-            self.refresh_base_incarnation_from_noted();
         } else {
-            self.log_incarnations.clear();
-            self.incarnations_taken_since_log_view.clear();
-            if crosses_inc {
+            if self.anchored && kept {
+                self.log_incarnations = self
+                    .log_incarnations
+                    .split_off(&(id.base.saturating_add(1)));
+                self.incarnations_taken_since_log_view
+                    .retain(|&p| p > id.base);
+            } else {
+                self.log_incarnations.clear();
+                self.incarnations_taken_since_log_view.clear();
+            }
+            if known_diff {
                 self.incarnations_taken_since_log_view.insert(id.base);
+                self.pending_install_inc_check = None;
+            } else {
+                self.pending_install_inc_check = Some((id.base, prev_at_base, prev_head));
             }
             self.refresh_base_incarnation_from_noted();
         }
@@ -12381,9 +12517,21 @@ impl Replica {
             };
         let head = self.log.head();
         let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
-        if ((!follows && head > id.base) || can_r4) && self.commit.max(self.commit_mem) > id.base {
+        let prev_at_base = self.incarnation_at(id.base);
+        let prev_head = self.log_incarnation();
+        let (known_diff, _) = self.snapshot_crosses_incarnation(id.base);
+        // A higher-epoch snapshot may have crossed an incarnation inside the
+        // new epoch even if `followed_view_incarnation` came from the old epoch.
+        let allow_cross_inc =
+            !follows && (known_diff || self.cfg.memory_acks.is_on() || self.sb_durable.exposed);
+        if ((!follows && head > id.base) || can_r4)
+            && (self.commit > id.base || (self.commit_mem > id.base && !allow_cross_inc))
+        {
             self.counters.anomalies += 1;
             return;
+        }
+        if !follows && self.commit_mem > id.base && allow_cross_inc {
+            self.lower_memory_floor_for_incarnation(id.base);
         }
         let gone = self.log.rebase(id.base, id.base_hash);
         if follows {
@@ -12391,6 +12539,12 @@ impl Replica {
         } else {
             self.log_incarnations.clear();
             self.incarnations_taken_since_log_view.clear();
+            if known_diff {
+                self.incarnations_taken_since_log_view.insert(id.base);
+                self.pending_install_inc_check = None;
+            } else {
+                self.pending_install_inc_check = Some((id.base, prev_at_base, prev_head));
+            }
             self.refresh_base_incarnation_from_noted();
         }
         self.held = self.held.min(id.base);

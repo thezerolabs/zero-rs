@@ -30,14 +30,15 @@ pub const BATCH_HEADER: usize = FRAME_HEADER;
 
 /// Batch header flag bit 0: marks a standalone membership-change entry batch.
 ///
-/// Only replica decoders accept this bit; single-node WAL logs continue to
-/// refuse all low 16 flag bits.
+/// Only replica decoders accept this bit; single-node WAL logs interpret the
+/// low 16 flag bits strictly under their own format rules (zero in formats 1 to
+/// 3, in-flight `(c, k)` counts in format 5).
 pub const BATCH_FLAG_GROUP: u32 = 1 << 0;
 
 /// Batch header flag bit 1: marks a standalone incarnation-change entry batch.
 ///
 /// Only replica decoders aware of [`BatchMark`] accept this bit; single-node
-/// WAL logs refuse all low 16 flag bits, and bits 0 and 1 are never both set.
+/// WAL logs never accept control marks, and bits 0 and 1 are never both set.
 pub const BATCH_FLAG_INCARNATION: u32 = 1 << 1;
 
 /// Compatibility alias for [`BATCH_FLAG_INCARNATION`].
@@ -294,6 +295,10 @@ fn encode_single_control_batch(
     record: &[u8],
     mark: BatchMark,
 ) -> u64 {
+    assert!(
+        record.len() <= u32::MAX as usize - 4,
+        "control batch record length overflows u32 frame body"
+    );
     let body_len = (4 + record.len()) as u32;
     let start = out.len();
     out.resize(start + BATCH_HEADER, 0);

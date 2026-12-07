@@ -1758,7 +1758,7 @@ fn set_whole(disk: &SimDisk, copy: usize, at: usize, value: u8) {
 #[test]
 fn a_byte_set_in_the_area_that_must_be_understood_stops_the_open_and_nothing_is_written() {
     for copy in 0..2 {
-        for at in (88..2048).step_by(97).chain([2047]) {
+        for at in (96..2048).step_by(97).chain([2047]) {
             let disk = written(28, &state(2));
             set_whole(&disk, copy, at, 0x01);
             refused(&disk, &format!("byte {at} of {}", name(copy)));

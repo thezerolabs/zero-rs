@@ -810,8 +810,8 @@ pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
 }
 
 /// Replica variant of [`peek_frame`] that accepts [`batch::BATCH_FLAG_GROUP`]
-/// (bit 0) on single-record frames while continuing to refuse reserved bit 1
-/// and bits 2..=15.
+/// (bit 0) or [`batch::BATCH_FLAG_INCARNATION`] (bit 1), never both, on
+/// single-record frames while continuing to refuse bits 2..=15.
 pub(crate) fn peek_frame_replica(h: &[u8], seal: Seal) -> Peek {
     peek_frame_inner(h, seal, true)
 }

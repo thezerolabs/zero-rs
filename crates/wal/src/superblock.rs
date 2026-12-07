@@ -675,8 +675,8 @@ enum Opening {
 /// understand, in either file, stops the open with [`LogError::Io`] of kind
 /// [`io::ErrorKind::Unsupported`] before anything is written: a store's
 /// byte above 1, a state bit other than bits 0 and 1, an exposed bit that
-/// disagrees with `q_rec`, byte 31, the
-/// incarnation, `incarnation_at`, a byte of 96..2048, a group area longer
+/// disagrees with `q_rec`, byte 31, a non-zero `incarnation_at` with
+/// `incarnation == 0`, a byte of 96..2048, a group area longer
 /// than 8,192 bytes or
 /// a byte past it, and, under [`Superblock::open`], any group area. So
 /// does a file of formats 1 to 3, in any layout they had, and a copy

@@ -1380,7 +1380,7 @@ fn the_incarnation_entry_is_placed_by_the_collector_alone_in_its_batch_with_its_
     );
     let view = RecordView::parse(rec_bytes).expect("parses");
     assert_eq!(view.incarnation.unwrap().decided_at, 777_000);
-    assert!(view.group.is_none());
+    assert!(view.body.is_none());
     assert!(view.system.is_none());
 }
 
@@ -1989,7 +1989,22 @@ fn an_abandoned_incarnation_number_is_decided_again_and_the_logs_incarnation_goe
     let sb = net.nodes[&collector].store.superblock.expect("sb");
     assert_eq!((sb.incarnation, sb.incarnation_at), (0, 0));
 
-    // Now crash all 3 exposed at a later wall clock and decide incarnation 1 AGAIN at boundary 2!
+    // Re-expose all three replicas (collector cleared exposure when declaring view with inc 1)
+    // before crashing all three exposed at a later wall clock.
+    let lsn3 = net
+        .submit_at(p2, 13_080, b"d3-reexpose", Promise::Replicated)
+        .unwrap();
+    assert_eq!(lsn3, Lsn(3));
+    net.step_ms(160);
+    for id in [0, 1, 2] {
+        assert!(
+            net.r(id).exposed(),
+            "node {id} should be exposed before crash"
+        );
+        assert_eq!(net.r(id).commit(), Lsn(3));
+    }
+
+    // Now crash all 3 exposed at a later wall clock and decide incarnation 1 AGAIN at boundary 3!
     net.set_wall_all(5_000_000);
     for id in [0, 1, 2] {
         net.restart_with(id, None, |c| {
@@ -1999,16 +2014,16 @@ fn an_abandoned_incarnation_number_is_decided_again_and_the_logs_incarnation_goe
     net.step_ms(400);
     let p3 = net
         .leader()
-        .expect("incarnation 1 re-decided at boundary 2");
+        .expect("incarnation 1 re-decided at boundary 3");
     assert_eq!(net.r(p3).incarnation(), 1);
     assert_eq!(net.r(p3).incarnation_at_ms(), 5_000_000);
     let change = net.r(p3).incarnation_changes()[0];
     assert_eq!(change.incarnation, 1);
-    assert_eq!(change.boundary, Lsn(2));
+    assert_eq!(change.boundary, Lsn(3));
     assert_eq!(change.decided_at, 5_000_000);
     for id in [0, 1, 2] {
         assert_eq!(net.r(id).incarnation(), 1);
-        assert_eq!(net.r(id).commit(), Lsn(3));
+        assert_eq!(net.r(id).commit(), Lsn(4));
     }
 }
 
@@ -2558,6 +2573,10 @@ fn v1_link_suppresses_incarnation_fields_and_blocks_waiver() {
     net.set_link_version(1, 2, 1);
     net.sent.clear();
     net.step_ms(400);
+    assert!(
+        net.leader().is_none(),
+        "exposed cluster with all links at v1 must not count stripped DVCs as kept memory"
+    );
 
     // Every wire message encoded at v1 succeeded (checked in Net::ingest) and carried zeros.
     for &(_, _, ref m) in &net.sent {
@@ -2595,4 +2614,608 @@ fn v1_link_suppresses_incarnation_fields_and_blocks_waiver() {
     net2.step_ms(500);
     let leader = net2.leader().expect("upgraded v2 links elect leader");
     assert_eq!(net2.r(leader).incarnation(), 1);
+}
+
+#[test]
+fn incarnation_entry_after_uncommitted_group_entry_syncs_and_adopts_cleanly() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::All);
+        c.on_loss = OnLoss::Automatic;
+    });
+    let p = net.elect();
+    net.submit_at(p, 70_000, b"seed", Promise::Replicated)
+        .unwrap();
+    net.step_ms(120);
+    for id in [0, 1, 2] {
+        assert!(net.r(id).exposed());
+        assert_eq!(net.r(id).commit(), Lsn(1));
+    }
+
+    // Register learner 3 and wait for the primary to hand out the epoch-1 group entry.
+    let rec0 = net.r(p).members().record.clone();
+    net.join_learner(3, 1, rec0);
+    let now = net.now;
+    let mut cout = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .unwrap()
+        .replica
+        .change(now, MemberChange::Add(make_member(3, 1)), 0, &mut cout)
+        .expect("register learner 3");
+    net.ingest(p, cout);
+    let mut hand_out = None;
+    for _ in 0..100 {
+        net.step_ms(20);
+        if let Some((_, body)) = net.nodes.get_mut(&p).unwrap().hand_outs.pop() {
+            hand_out = Some(body);
+            break;
+        }
+    }
+    let body = hand_out.expect("primary emitted group entry hand-out");
+
+    // Hold voting backups' disks and isolate learner 3 so the group entry at q = 2
+    // becomes durable ONLY on primary `p` and stays uncommitted at the power cut.
+    net.isolate(3, true);
+    let backups: Vec<u16> = [0, 1, 2].into_iter().filter(|&id| id != p).collect();
+    for &b in &backups {
+        net.nodes.get_mut(&b).unwrap().hold_disk = true;
+    }
+    let raw = group_record_bytes(70_050, &body);
+    let mut sout = Vec::new();
+    let q = net
+        .nodes
+        .get_mut(&p)
+        .unwrap()
+        .replica
+        .submit_change(&raw, &mut sout)
+        .expect("submit uncommitted group entry");
+    net.ingest(p, sout);
+    assert_eq!(q, Lsn(2));
+    net.flush_disk_all(p, true);
+    assert_eq!(net.r(p).head(), Lsn(2));
+    assert_eq!(net.r(p).commit(), Lsn(1));
+
+    // Unclean restart of all 3 voting members: collector chooses `p`'s log (head = 2,
+    // uncommitted Group entry) and places Incarnation at q + 1 = 3.
+    net.wire.clear();
+    for id in [0, 1, 2] {
+        net.restart(id);
+        assert!(net.r(id).lost_memory());
+    }
+    net.step_ms(600);
+
+    // Backups accepted Incarnation at q + 1 (zero `marked_refused`!), synced q = 2,
+    // committed q = 2, cut uncommitted 3 during R4 adoption, and entered epoch 1 cleanly.
+    for id in [0, 1, 2] {
+        assert_eq!(
+            net.r(id).counters().marked_refused,
+            0,
+            "node {id} must not reject incarnation entry following open group entry"
+        );
+        assert_eq!(
+            net.r(id).members().record.epoch,
+            1,
+            "node {id} adopted epoch 1"
+        );
+        assert_eq!(net.r(id).commit(), Lsn(2));
+        assert!(!net.r(id).exposed());
+    }
+    // Reconnect learner 3: it adopts epoch 1 as a full voting member too.
+    net.isolate(3, false);
+    net.step_ms(400);
+    assert_eq!(net.r(3).members().record.epoch, 1);
+    assert_eq!(net.r(3).members().role, MemberRole::Member);
+}
+
+#[test]
+fn missed_start_view_and_redecided_incarnation_snapshot_install_succeeds() {
+    // Part A: live returning leader holds commit=1, commit_mem=3, head=3 in incarnation 0,
+    // misses StartView (follows strictly via heartbeat Commit), installs a divergent snapshot
+    // at base=2 (< commit_mem=3) across incarnation 1, holds declare() until note_time runs,
+    // then clears exposed and persists sb.incarnation = 1.
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::Majority);
+        c.on_loss = OnLoss::Operator;
+        c.catch_up_room = Some(0);
+    });
+    net.set_wall_all(700_000);
+    let p = net.elect();
+    net.submit_at(p, 80_000, b"d1", Promise::Replicated)
+        .unwrap();
+    net.step_ms(120);
+    net.hold_all_disks(true);
+    net.submit_at(p, 80_010, b"m2", Promise::Replicated)
+        .unwrap();
+    net.submit_at(p, 80_020, b"m3", Promise::Replicated)
+        .unwrap();
+    net.drain();
+    assert_eq!(net.r(p).commit(), Lsn(1));
+    assert_eq!(net.r(p).commit_mem(), Lsn(3));
+    assert_eq!(net.r(p).head(), Lsn(3));
+
+    // Isolate live leader `p`; crash and operator-waive the other two into incarnation 1.
+    net.isolate(p, true);
+    let others: Vec<u16> = [0, 1, 2].into_iter().filter(|&id| id != p).collect();
+    for &id in &others {
+        net.restart(id);
+    }
+    net.step_ms(400);
+    for &id in &others {
+        net.accept_loss(id).unwrap();
+    }
+    net.step_ms(400);
+    let new_p = others
+        .iter()
+        .copied()
+        .find(|&id| net.r(id).role() == Role::Primary)
+        .expect("new primary in incarnation 1");
+    assert_eq!(net.r(new_p).incarnation(), 1);
+    assert_eq!(net.r(new_p).commit(), Lsn(2));
+
+    // Snapshot & release at LSN 2 (< p.commit_mem = 3) on both quorum nodes.
+    let snap_list = vec![(0u32, Lsn(1), 700_000u64)];
+    for &id in &others {
+        net.record_snapshot(id, 2, 80_000, &snap_list);
+        net.release(id, 2);
+    }
+    net.step_ms(100);
+    assert_eq!(net.r(new_p).base(), Lsn(2));
+
+    // Drop every StartView to `p` so it follows purely via heartbeat Commit.
+    net.drop_start_view_to.insert(p);
+    net.nodes.get_mut(&p).unwrap().hold_disk = false;
+    net.isolate(p, false);
+    let mut installed_lsn = None;
+    for _ in 0..200 {
+        net.step_ms(10);
+        if let Some(lsn) = net.nodes.get_mut(&p).unwrap().installed.pop() {
+            installed_lsn = Some(lsn);
+            break;
+        }
+    }
+    assert_eq!(installed_lsn, Some(Lsn(2)));
+    assert_eq!(net.r(p).base(), Lsn(2));
+    assert_eq!(net.r(p).commit(), Lsn(2));
+    assert_eq!(net.r(p).commit_mem(), Lsn(2));
+
+    // Before note_time is called, declare() holds so sb.incarnation = 0 is never persisted.
+    net.step_ms(60);
+    assert!(
+        net.r(p).log_view() < net.r(p).view(),
+        "declare must wait for note_time after unnoted divergent snapshot install"
+    );
+    assert!(net.r(p).exposed());
+
+    // Once note_time hands the snapshot's boundary list, declare() completes, clears
+    // exposure, and records incarnation (1, 700_000) in the superblock.
+    net.nodes
+        .get_mut(&p)
+        .unwrap()
+        .replica
+        .note_time(Lsn(2), Timestamp(80_000), &snap_list);
+    net.step_ms(160);
+    assert_eq!(net.r(p).log_view(), net.r(p).view());
+    assert_eq!(net.r(p).incarnation(), 1);
+    assert_eq!(net.r(p).incarnation_at_ms(), 700_000);
+    let sb = net.nodes[&p].store.superblock.expect("sb");
+    assert!(
+        !sb.exposed,
+        "declare after cross-incarnation install clears exposure"
+    );
+    assert_eq!((sb.incarnation, sb.incarnation_at), (1, 700_000));
+
+    // Part B: note_time accepts lsn < prev on strictly higher incarnation or divergent
+    // re-decided boundary prefix, while still ignoring older same-chain snapshots.
+    let r = &mut net.nodes.get_mut(&p).unwrap().replica;
+    r.note_time(Lsn(10), Timestamp(100), &[(0, Lsn(1), 700_000)]);
+    assert_eq!(r.noted_time(), Some((Lsn(10), Timestamp(100))));
+    // Same chain, lower LSN -> ignored.
+    r.note_time(Lsn(8), Timestamp(80), &[(0, Lsn(1), 700_000)]);
+    assert_eq!(r.noted_time(), Some((Lsn(10), Timestamp(100))));
+    // Empty prefix of current list, lower LSN -> ignored.
+    r.note_time(Lsn(7), Timestamp(70), &[]);
+    assert_eq!(r.noted_time(), Some((Lsn(10), Timestamp(100))));
+    // Strictly higher incarnation at lower LSN -> accepted.
+    r.note_time(
+        Lsn(8),
+        Timestamp(85),
+        &[(0, Lsn(1), 700_000), (1, Lsn(6), 800_000)],
+    );
+    assert_eq!(r.noted_time(), Some((Lsn(8), Timestamp(85))));
+    // Divergent re-decided boundary at lower LSN -> accepted.
+    r.note_time(
+        Lsn(6),
+        Timestamp(65),
+        &[(0, Lsn(1), 700_000), (1, Lsn(5), 900_000)],
+    );
+    assert_eq!(r.noted_time(), Some((Lsn(6), Timestamp(65))));
+}
+
+#[test]
+fn split_headerless_run_overwritten_by_incarnation_declares_cleanly() {
+    let mut b1 = Vec::new();
+    let r1 = make_record_at(100, b"k1");
+    let h1_hash = encode_batch(&mut b1, Lsn(1), 1, 0, &r1);
+    let (h1, _) = decode_replica_batch_header_mark(&b1).unwrap();
+
+    let inc_body = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1_hash,
+        decided_at: 5_000,
+    };
+    let mut inc_frame = Vec::new();
+    let inc_hash =
+        encode_incarnation_entry_batch(&mut inc_frame, 2, 3, h1_hash, Timestamp(100), inc_body)
+            .unwrap();
+    let (h2, _) = decode_replica_batch_header_mark(&inc_frame).unwrap();
+
+    // Node 1 starts anchored in view 1 with commit=1 and a headerless faulty run spanning 2..=3.
+    let mut cfg = Config::new(CLUSTER, 0, 1, 3, 91);
+    quick_base(&mut cfg);
+    cfg.memory_acks = mem_on(MemoryQuorum::All);
+    cfg.members = Some([0, 1, 2].into_iter().map(|id| make_member(id, 0)).collect());
+    let sb = SuperblockState {
+        cluster_id: CLUSTER,
+        partition: 0,
+        view: 1,
+        voted_view: 1,
+        commit_lsn: Lsn(1),
+        commit_chain_hash: h1_hash,
+        base: Lsn(0),
+        base_chain_hash: 0,
+        recovering: false,
+        exposed: true,
+        q_rec: 3,
+        incarnation: 0,
+        incarnation_at: 0,
+    };
+    let boot = Boot {
+        superblock: Some(sb),
+        area: None,
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 2,
+                header: None,
+                intact: false,
+                marked: false,
+            },
+            Found {
+                first: 4,
+                header: None,
+                intact: false,
+                marked: false,
+            },
+        ],
+        repairs: true,
+    };
+    let now = 1_000 * MS;
+    let mut out = Vec::new();
+    let mut r = Replica::new(cfg, boot, now, &mut out).expect("anchored boot");
+    // Follow primary 0 in view 3 (StartView head = 2, incarnation = 1).
+    out.clear();
+    r.receive(
+        now + MS,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            3,
+            Body::StartView {
+                commit: 1,
+                head: 2,
+                incarnation: 1,
+                incarnation_at: 5_000,
+            },
+        ),
+        &mut out,
+    );
+    for o in out.drain(..) {
+        if matches!(o, Output::Disk(_)) {
+            r.disk_done(now + 2 * MS, DiskDone::Done, &mut Vec::new());
+        }
+    }
+    // Deliver header for incarnation entry at 2 (splits headerless run 2..=3 via Overwrite).
+    r.receive(
+        now + 3 * MS,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            3,
+            Body::Headers {
+                normal: true,
+                log_view: 3,
+                head: 2,
+                head_hash: inc_hash,
+                after: 1,
+                after_hash: h1_hash,
+                base: 0,
+                base_hash: 0,
+                headers: vec![MarkedHeader::incarnation(h2)],
+            },
+        ),
+        &mut out,
+    );
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Send { message, .. }
+            if matches!(message.body, Body::RepairRequest { first: 2, hash } if hash == inc_hash)
+    )));
+    out.clear();
+    r.receive(
+        now + 4 * MS,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            3,
+            Body::Repair {
+                first: 2,
+                hash: inc_hash,
+                base: 0,
+                frame: Some(Bytes::from(inc_frame)),
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::Overwrite { first: 2, .. })))
+    );
+    let mut pending_ops = out
+        .drain(..)
+        .filter(|o| matches!(o, Output::Disk(_)))
+        .count();
+    while pending_ops > 0 {
+        pending_ops -= 1;
+        let mut next = Vec::new();
+        r.disk_done(now + 5 * MS, DiskDone::Done, &mut next);
+        pending_ops += next
+            .into_iter()
+            .filter(|o| matches!(o, Output::Disk(_)))
+            .count();
+    }
+    assert_eq!(r.incarnation(), 1);
+    assert_eq!(r.incarnation_at_ms(), 5_000);
+    assert_eq!(r.commit_mem(), Lsn(1));
+    // Re-send header so sync advances matched to 2, truncates stale 3.., and declares view 3.
+    r.receive(
+        now + 6 * MS,
+        Message::new(
+            CLUSTER,
+            0,
+            0,
+            3,
+            Body::Headers {
+                normal: true,
+                log_view: 3,
+                head: 2,
+                head_hash: inc_hash,
+                after: 1,
+                after_hash: h1_hash,
+                base: 0,
+                base_hash: 0,
+                headers: vec![MarkedHeader::incarnation(h2)],
+            },
+        ),
+        &mut out,
+    );
+    let mut more = out
+        .drain(..)
+        .filter(|o| matches!(o, Output::Disk(_)))
+        .count();
+    while more > 0 {
+        more -= 1;
+        let mut next = Vec::new();
+        r.disk_done(now + 7 * MS, DiskDone::Done, &mut next);
+        more += next
+            .into_iter()
+            .filter(|o| matches!(o, Output::Disk(_)))
+            .count();
+    }
+    assert_eq!(r.log_view(), 3);
+    assert_eq!(r.head(), Lsn(2));
+    assert!(!r.exposed());
+    assert_ne!(r.role(), Role::Stopped);
+}
+
+#[test]
+fn anchored_boot_tolerates_headerless_or_faulty_incarnation_batch_before_intact_incarnation() {
+    let mut b1 = Vec::new();
+    let r1 = make_record_at(100, b"k1");
+    let h1_hash = encode_batch(&mut b1, Lsn(1), 1, 0, &r1);
+    let (h1, _) = decode_replica_batch_header_mark(&b1).unwrap();
+
+    let inc1 = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1_hash,
+        decided_at: 1_000,
+    };
+    let mut b2 = Vec::new();
+    let h2_hash =
+        encode_incarnation_entry_batch(&mut b2, 2, 2, h1_hash, Timestamp(100), inc1).unwrap();
+    let (h2, _) = decode_replica_batch_header_mark(&b2).unwrap();
+
+    let mut b3 = Vec::new();
+    let r3 = make_record_at(110, b"k3");
+    let h3_hash = encode_batch(&mut b3, Lsn(3), 2, h2_hash, &r3);
+    let (h3, _) = decode_replica_batch_header_mark(&b3).unwrap();
+
+    let inc2 = IncarnationBody {
+        incarnation: 2,
+        boundary: Lsn(3),
+        hash: h3_hash,
+        decided_at: 2_000,
+    };
+    let mut b4 = Vec::new();
+    encode_incarnation_entry_batch(&mut b4, 4, 3, h3_hash, Timestamp(110), inc2).unwrap();
+    let (h4, _) = decode_replica_batch_header_mark(&b4).unwrap();
+
+    let make_cfg = || {
+        let mut cfg = Config::new(CLUSTER, 0, 1, 3, 95);
+        quick_base(&mut cfg);
+        cfg.memory_acks = mem_on(MemoryQuorum::All);
+        cfg.members = Some([0, 1, 2].into_iter().map(|id| make_member(id, 0)).collect());
+        cfg
+    };
+    let sb = SuperblockState {
+        cluster_id: CLUSTER,
+        partition: 0,
+        view: 3,
+        voted_view: 3,
+        commit_lsn: Lsn(1),
+        commit_chain_hash: h1_hash,
+        base: Lsn(0),
+        base_chain_hash: 0,
+        recovering: false,
+        exposed: false,
+        q_rec: 0,
+        incarnation: 2,
+        incarnation_at: 2_000,
+    };
+
+    // Sub-case A: batch 2 lost its header (faulty, headerless) before intact inc-2 at 4.
+    let boot_a = Boot {
+        superblock: Some(sb),
+        area: None,
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 2,
+                header: None,
+                intact: false,
+                marked: false,
+            },
+            Found {
+                first: 3,
+                header: Some(h3),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 4,
+                header: Some(h4),
+                intact: true,
+                marked: false,
+            },
+        ],
+        repairs: true,
+    };
+    let mut out = Vec::new();
+    let ra = Replica::new_with_incarnations(
+        make_cfg(),
+        boot_a,
+        &[FoundIncarnation {
+            first: 4,
+            body: Some(inc2),
+        }],
+        1_000 * MS,
+        &mut out,
+    )
+    .expect("headerless gap stays anchored");
+    assert_eq!(ra.role(), Role::ViewChange);
+    assert_eq!(ra.counters().distrusted_logs, 0);
+    assert_eq!(ra.incarnation(), 2);
+
+    // Sub-case B: batch 2 has intact incarnation header but torn body (!intact, body: None).
+    let boot_b = Boot {
+        superblock: Some(sb),
+        area: None,
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 2,
+                header: Some(h2),
+                intact: false,
+                marked: false,
+            },
+            Found {
+                first: 3,
+                header: Some(h3),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 4,
+                header: Some(h4),
+                intact: true,
+                marked: false,
+            },
+        ],
+        repairs: true,
+    };
+    out.clear();
+    let rb = Replica::new_with_incarnations(
+        make_cfg(),
+        boot_b,
+        &[
+            FoundIncarnation {
+                first: 2,
+                body: None,
+            },
+            FoundIncarnation {
+                first: 4,
+                body: Some(inc2),
+            },
+        ],
+        1_000 * MS,
+        &mut out,
+    )
+    .expect("corrupt-body faulty incarnation batch stays anchored");
+    assert_eq!(rb.role(), Role::ViewChange);
+    assert_eq!(rb.counters().distrusted_logs, 0);
+    assert_eq!(rb.incarnation(), 2);
+
+    // Sub-case C: intact incarnation batch with malformed body (body: None) is still distrusted.
+    let boot_c = Boot {
+        superblock: Some(sb),
+        area: None,
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 2,
+                header: Some(h2),
+                intact: true,
+                marked: false,
+            },
+        ],
+        repairs: true,
+    };
+    out.clear();
+    let rc = Replica::new_with_incarnations(
+        make_cfg(),
+        boot_c,
+        &[FoundIncarnation {
+            first: 2,
+            body: None,
+        }],
+        1_000 * MS,
+        &mut out,
+    )
+    .expect("distrusts malformed intact incarnation batch");
+    assert_eq!(rc.role(), Role::Recovering);
+    assert_eq!(rc.counters().distrusted_logs, 1);
 }

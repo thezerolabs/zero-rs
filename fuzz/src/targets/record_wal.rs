@@ -2695,7 +2695,7 @@ fn superblock_seeds(seeds: &mut Vec<Vec<u8>>) {
     let mut commit = both.clone();
     seeds.push(test_state(both.byte(0)).build());
     seeds.push(commit.byte(1).u64(1002).u64(0xabad_cafe).build());
-    // The newer copy with its incarnation set.
+    // The newer copy with `incarnation_at` set while `incarnation == 0`.
     let mut lie = Script::new();
     lie.byte(6).byte(1);
     test_copy(&mut lie, 4, 0, 0);
