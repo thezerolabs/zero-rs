@@ -229,7 +229,7 @@ pub struct NvmeAdminCmd {
 const _: () = {
     assert!(size_of::<NvmeUringCmd>() == NVME_URING_CMD_BYTES);
     assert!(size_of::<NvmeUringCmd>() <= URING_CMD_SQE_BYTES);
-    assert!(align_of::<NvmeUringCmd>() == 8);
+    assert!(align_of::<NvmeUringCmd>() == align_of::<u64>());
     assert!(offset_of!(NvmeUringCmd, opcode) == 0);
     assert!(offset_of!(NvmeUringCmd, flags) == 1);
     assert!(offset_of!(NvmeUringCmd, rsvd1) == 2);
@@ -250,7 +250,7 @@ const _: () = {
     assert!(offset_of!(NvmeUringCmd, rsvd2) == 68);
 
     assert!(size_of::<NvmeAdminCmd>() == 72);
-    assert!(align_of::<NvmeAdminCmd>() == 8);
+    assert!(align_of::<NvmeAdminCmd>() == align_of::<u64>());
     assert!(offset_of!(NvmeAdminCmd, result) == 68);
 
     assert!(NVME_IOCTL_ID == 0x0000_4e40);
@@ -678,10 +678,31 @@ pub struct NvmeNamespaceIdentity {
     pub metadata_bytes: u16,
     /// `true` if metadata is transferred as extended data LBA (`FLBAS` bit 4).
     pub extended_lba: bool,
+    /// End-to-end protection information type (`DPS` bits `2:0`, `0` = disabled,
+    /// `1..=3` = Type 1/2/3 protection information).
+    pub protection_type: u8,
     /// Active LBA format index selected by `FLBAS`.
     pub active_lbaf: u8,
     /// Number of supported LBA formats (`NLBAF + 1`, in `1..=64`).
     pub num_lbafs: u8,
+}
+
+impl NvmeNamespaceIdentity {
+    /// Checks that the namespace is formatted for plain data blocks with no
+    /// per-LBA metadata, extended LBA transfer, or end-to-end protection
+    /// information (`DPS` bits `2:0`).
+    pub fn check_plain_data(&self) -> io::Result<()> {
+        if self.metadata_bytes != 0 || self.extended_lba || self.protection_type != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported NVMe namespace LBA format (ms={}, extended={}, pi_type={})",
+                    self.metadata_bytes, self.extended_lba, self.protection_type
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Parses a 4096-byte NVMe Identify Namespace (`CNS = 0x00`) buffer per NVMe
@@ -707,6 +728,12 @@ pub fn parse_identify_namespace(buf: &[u8]) -> io::Result<NvmeNamespaceIdentity>
         ));
     }
     let flbas = buf[26];
+    if (flbas & 0x80) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Identify Namespace FLBAS {flbas:#04x} has reserved bit 7 set"),
+        ));
+    }
     let active_lbaf = ((flbas & 0x60) >> 1) | (flbas & 0x0f);
     if active_lbaf > nlbaf {
         return Err(io::Error::new(
@@ -715,6 +742,13 @@ pub fn parse_identify_namespace(buf: &[u8]) -> io::Result<NvmeNamespaceIdentity>
         ));
     }
     let extended_lba = (flbas & 0x10) != 0;
+    let protection_type = buf[29] & 0x07;
+    if protection_type > 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Identify Namespace DPS protection type {protection_type} is reserved"),
+        ));
+    }
     let lbaf_off = 128 + usize::from(active_lbaf) * 4;
     let metadata_bytes = u16::from_le_bytes([buf[lbaf_off], buf[lbaf_off + 1]]);
     let lbads = buf[lbaf_off + 2];
@@ -734,6 +768,7 @@ pub fn parse_identify_namespace(buf: &[u8]) -> io::Result<NvmeNamespaceIdentity>
         block_bytes,
         metadata_bytes,
         extended_lba,
+        protection_type,
         active_lbaf,
         num_lbafs: nlbaf + 1,
     })
@@ -1038,16 +1073,25 @@ mod linux {
         }
 
         fn as_slice(&self, len: usize) -> &[u8] {
-            debug_assert!(len <= self.layout.size());
+            assert!(
+                len <= self.layout.size(),
+                "DMA slice length {len} exceeds allocation {}",
+                self.layout.size()
+            );
             // SAFETY: The allocation contains `self.layout.size()` initialized
             // bytes (zero-allocated and only mutated through `&mut self` or
-            // completed kernel DMA before borrowing). Caller guarantees no
-            // in-flight kernel DMA targets this buffer while borrowed.
+            // completed kernel DMA before borrowing), and `len <= self.layout.size()`
+            // is asserted above. Caller guarantees no in-flight kernel DMA targets
+            // this buffer while borrowed.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
         }
 
         fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
-            debug_assert!(len <= self.layout.size());
+            assert!(
+                len <= self.layout.size(),
+                "DMA slice length {len} exceeds allocation {}",
+                self.layout.size()
+            );
             // SAFETY: Same as `as_slice`, plus `&mut self` ensures exclusive access.
             unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
         }
@@ -1208,17 +1252,12 @@ mod linux {
             let nsid = query_nsid(&file)?;
             let id_ns_buf = admin_identify_ioctl(&file, nsid, NVME_IDENTIFY_CNS_NS)?;
             let id_ns = parse_identify_namespace(id_ns_buf.as_slice(NVME_IDENTIFY_BYTES))?;
-            if id_ns.metadata_bytes != 0 || id_ns.extended_lba {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "NVMe namespace {} has unsupported LBA metadata (ms={}, extended={})",
-                        path.display(),
-                        id_ns.metadata_bytes,
-                        id_ns.extended_lba
-                    ),
-                ));
-            }
+            id_ns.check_plain_data().map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("NVMe namespace {}: {err}", path.display()),
+                )
+            })?;
             let max_transfer_bytes = match admin_identify_ioctl(&file, 0, NVME_IDENTIFY_CNS_CTRL) {
                 Ok(ctrl_buf) => {
                     match parse_identify_controller_mdts(ctrl_buf.as_slice(NVME_IDENTIFY_BYTES))? {
@@ -1302,7 +1341,9 @@ mod linux {
 
         /// Writes `data.len() / geometry().block_bytes` contiguous native
         /// logical blocks starting at `slba` via a single `NVME_URING_CMD_IO`
-        /// Write with `FUA` enabled. Never retries on error.
+        /// Write with `FUA` enabled. Never retries on error; direct callers
+        /// must treat any error as leaving the addressed blocks in an unknown
+        /// state and stop without retrying or issuing a compensating flush.
         pub fn write_blocks_fua(&mut self, slba: u64, data: &[u8]) -> io::Result<()> {
             if !self.writable {
                 return Err(io::Error::new(

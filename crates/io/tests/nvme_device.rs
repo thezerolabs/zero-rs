@@ -53,7 +53,7 @@ fn nvme_uring_cmd_and_admin_cmd_layouts_and_ioctl_numbers() {
     assert_eq!(NVME_URING_CMD_BYTES, 72);
     assert_eq!(URING_CMD_SQE_BYTES, 80);
     assert_eq!(size_of::<NvmeUringCmd>(), 72);
-    assert_eq!(align_of::<NvmeUringCmd>(), 8);
+    assert_eq!(align_of::<NvmeUringCmd>(), align_of::<u64>());
     assert_eq!(offset_of!(NvmeUringCmd, opcode), 0);
     assert_eq!(offset_of!(NvmeUringCmd, flags), 1);
     assert_eq!(offset_of!(NvmeUringCmd, rsvd1), 2);
@@ -74,7 +74,7 @@ fn nvme_uring_cmd_and_admin_cmd_layouts_and_ioctl_numbers() {
     assert_eq!(offset_of!(NvmeUringCmd, rsvd2), 68);
 
     assert_eq!(size_of::<NvmeAdminCmd>(), 72);
-    assert_eq!(align_of::<NvmeAdminCmd>(), 8);
+    assert_eq!(align_of::<NvmeAdminCmd>(), align_of::<u64>());
     assert_eq!(offset_of!(NvmeAdminCmd, result), 68);
 
     // Linux asm-generic/ioctl.h bit layout:
@@ -267,16 +267,19 @@ fn encode_and_parse_identify_namespace_and_controller() {
     assert_eq!(id.block_bytes, 4096);
     assert_eq!(id.metadata_bytes, 0);
     assert!(!id.extended_lba);
+    assert_eq!(id.protection_type, 0);
     assert_eq!(id.active_lbaf, 1);
     assert_eq!(id.num_lbafs, 2);
+    assert!(id.check_plain_data().is_ok());
 
     // NVMe 2.0 6-bit FLBAS index 35 (0b10_0011 -> bits 6:5 = 0b10 (0x40), bits 3:0 = 3)
-    // plus extended LBA bit 4 (0x10) and 64-byte metadata.
+    // plus extended LBA bit 4 (0x10), 64-byte metadata, and Type 2 PI (DPS = 2).
     let mut ns2 = vec![0u8; NVME_IDENTIFY_BYTES];
     ns2[0..8].copy_from_slice(&512u64.to_le_bytes());
     ns2[8..16].copy_from_slice(&512u64.to_le_bytes());
     ns2[25] = 63; // 64 formats
     ns2[26] = 0x40 | 0x10 | 0x03; // index 35, extended_lba = true
+    ns2[29] = 0x02; // DPS Type 2 protection information
     let off = 128 + 35 * 4;
     ns2[off..off + 2].copy_from_slice(&64u16.to_le_bytes());
     ns2[off + 2] = 16; // 65,536 B
@@ -285,13 +288,41 @@ fn encode_and_parse_identify_namespace_and_controller() {
     assert_eq!(id2.num_lbafs, 64);
     assert_eq!(id2.metadata_bytes, 64);
     assert!(id2.extended_lba);
+    assert_eq!(id2.protection_type, 2);
     assert_eq!(id2.block_bytes, 65_536);
+    assert_eq!(
+        id2.check_plain_data().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
 
-    // Reject short buffer, NLBAF >= 64, FLBAS > NLBAF, and unsupported LBADS.
+    // Non-zero DPS alone (without metadata or extended LBA) is rejected by check_plain_data.
+    let mut pi_only = ns_buf.clone();
+    pi_only[29] = 0x01; // Type 1 PI
+    let id_pi = parse_identify_namespace(&pi_only).unwrap();
+    assert_eq!(id_pi.protection_type, 1);
+    assert_eq!(
+        id_pi.check_plain_data().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    // Reject short buffer, NLBAF >= 64, FLBAS reserved bit 7, FLBAS > NLBAF,
+    // reserved DPS protection types (4..=7), and unsupported LBADS.
     assert!(parse_identify_namespace(&ns_buf[..NVME_IDENTIFY_BYTES - 1]).is_err());
     let mut bad = ns_buf.clone();
     bad[25] = 64;
     assert!(parse_identify_namespace(&bad).is_err());
+    let mut bad = ns_buf.clone();
+    bad[26] = 0x81; // reserved bit 7 set
+    assert_eq!(
+        parse_identify_namespace(&bad).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    let mut bad = ns_buf.clone();
+    bad[29] = 0x04; // reserved DPS protection type 4
+    assert_eq!(
+        parse_identify_namespace(&bad).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     let mut bad = ns_buf.clone();
     bad[26] = 2; // > NLBAF (1)
     assert!(parse_identify_namespace(&bad).is_err());
@@ -552,10 +583,11 @@ fn layout_matches_linux_nvme_ioctl_header() {
     let obj = dir.0.join("probe.o");
     let c_probe = r#"
 #include <stddef.h>
+#include <linux/ioctl.h>
 #include <linux/nvme_ioctl.h>
 
 _Static_assert(sizeof(struct nvme_uring_cmd) == 72, "nvme_uring_cmd size");
-_Static_assert(_Alignof(struct nvme_uring_cmd) == 8, "nvme_uring_cmd align");
+_Static_assert(_Alignof(struct nvme_uring_cmd) == _Alignof(unsigned long long), "nvme_uring_cmd align");
 _Static_assert(offsetof(struct nvme_uring_cmd, opcode) == 0, "opcode");
 _Static_assert(offsetof(struct nvme_uring_cmd, flags) == 1, "flags");
 _Static_assert(offsetof(struct nvme_uring_cmd, rsvd1) == 2, "rsvd1");
@@ -576,6 +608,7 @@ _Static_assert(offsetof(struct nvme_uring_cmd, timeout_ms) == 64, "timeout_ms");
 _Static_assert(offsetof(struct nvme_uring_cmd, rsvd2) == 68, "rsvd2");
 
 _Static_assert(sizeof(struct nvme_admin_cmd) == 72, "nvme_admin_cmd size");
+_Static_assert(_Alignof(struct nvme_admin_cmd) == _Alignof(unsigned long long), "nvme_admin_cmd align");
 _Static_assert(offsetof(struct nvme_admin_cmd, result) == 68, "result");
 
 _Static_assert((unsigned int)NVME_IOCTL_ID == 0x00004e40U, "NVME_IOCTL_ID");
