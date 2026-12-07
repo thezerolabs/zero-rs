@@ -1129,7 +1129,7 @@ fn find_crlfcrlf(data: &[u8]) -> Option<usize> {
 /// Reads an HTTP/1.1 response head up to and including `\r\n\r\n`, capped at
 /// [`MAX_HTTP_HEAD`], returning the head bytes and any trailing body bytes
 /// already read from the stream.
-fn read_http_head(stream: &mut ByteStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn read_http_head(stream: &mut impl Read) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(256);
     let mut chunk = [0u8; 1024];
     loop {
@@ -1149,6 +1149,12 @@ fn read_http_head(stream: &mut ByteStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let scan_from = prev.saturating_sub(3);
         if let Some(pos) = find_crlfcrlf(&buf[scan_from..]) {
             let end = scan_from + pos + 4;
+            if end > MAX_HTTP_HEAD {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP/1.1 response head exceeded limit",
+                ));
+            }
             let rest = buf.split_off(end);
             return Ok((buf, rest));
         }
@@ -1928,7 +1934,7 @@ fn open(
                     refused += 1;
                     attempt += 1;
                     let delay =
-                        Duration::from_millis(1u64 << attempt.min(5)).min(STORM_BACKOFF_MAX);
+                        Duration::from_millis(1u64 << attempt.min(6)).min(STORM_BACKOFF_MAX);
                     std::thread::sleep(delay);
                     if watch.stopped() {
                         return (held, refused, None);
@@ -2246,6 +2252,74 @@ fn end_of(socket: &TcpStream) -> End {
     match socket.read(&mut byte) {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => End::Open,
         _ => End::Over,
+    }
+}
+
+/// Drains unsolicited server WebSocket Ping control frames (`0x89`, unmasked,
+/// payload length `<= 125`) from a non-blocking reader so `--idle-sweep` does
+/// not count a live connection answering or ignoring a keep-alive ping as
+/// closed. Close frames (`0x8`), EOF, errors, and unexpected non-Ping frames
+/// count as [`End::Over`].
+fn ws_end_from_reader(reader: &mut impl Read) -> End {
+    let mut buf = [0u8; 256];
+    let mut skip = 0usize;
+    let mut pending_b0: Option<u8> = None;
+    for _ in 0..32 {
+        match reader.read(&mut buf) {
+            Ok(0) => return End::Over,
+            Ok(n) => {
+                let mut i = 0;
+                while i < n {
+                    if skip > 0 {
+                        let take = skip.min(n - i);
+                        skip -= take;
+                        i += take;
+                        continue;
+                    }
+                    let b0 = match pending_b0.take() {
+                        Some(first) => first,
+                        None => {
+                            let first = buf[i];
+                            i += 1;
+                            if i == n {
+                                pending_b0 = Some(first);
+                                break;
+                            }
+                            first
+                        }
+                    };
+                    let b1 = buf[i];
+                    i += 1;
+                    let masked = (b1 & 0x80) != 0;
+                    let len = (b1 & 0x7f) as usize;
+                    if b0 == 0x89 && !masked && len <= 125 {
+                        skip = len;
+                    } else {
+                        // Close frame (opcode 0x8) or unexpected non-Ping frame.
+                        return End::Over;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return End::Open,
+            Err(_) => return End::Over,
+        }
+    }
+    End::Open
+}
+
+/// Checks whether a held WebSocket connection was actually closed during
+/// `--idle-sweep`, ignoring unsolicited server keep-alive Ping frames.
+fn ws_end_after_sweep(one: &mut Held) -> End {
+    if one.socket.set_nonblocking(true).is_err() {
+        return End::Over;
+    }
+    if let Some(ConnClient::Ws(ws)) = one.client.as_mut() {
+        let mut reader = ws.pending.as_slice().chain(&mut ws.stream);
+        ws_end_from_reader(&mut reader)
+    } else {
+        let mut socket = &one.socket;
+        ws_end_from_reader(&mut socket)
     }
 }
 
@@ -2661,7 +2735,12 @@ pub fn hold(options: &HoldOptions) -> Outcome {
     // Measure busy connections while held silent connections hit the idle timeout.
     if !options.idle_sweep.is_zero() {
         if busy_ones.is_empty() {
-            let _ = wait(options.idle_sweep, &watch);
+            if !wait(options.idle_sweep, &watch) {
+                finish_probe(probe, &mut outcome);
+                gave_up(&watch);
+                outcome.gave_up = true;
+                return outcome;
+            }
         } else {
             outcome.failed += busy(
                 "during the idle sweep",
@@ -2676,8 +2755,15 @@ pub fn hold(options: &HoldOptions) -> Outcome {
     finish_probe(probe, &mut outcome);
 
     outcome.open = held
-        .iter()
-        .filter(|one| end_of(&one.socket) == End::Open)
+        .iter_mut()
+        .filter(|one| {
+            let end = if !options.idle_sweep.is_zero() && options.kind == Kind::Ws {
+                ws_end_after_sweep(one)
+            } else {
+                end_of(&one.socket)
+            };
+            end == End::Open
+        })
         .count();
     if !options.idle_sweep.is_zero() {
         outcome.swept = outcome.made.saturating_sub(outcome.open);
@@ -2809,7 +2895,7 @@ fn ping_rounds(
     let (mut failed, mut first) = (0, None);
     'rounds: for _ in 0..rounds {
         for (n, one) in held.iter_mut().enumerate() {
-            if watch.stopped() || (n % LOOK_EVERY == 0 && watch.low()) {
+            if watch.stopped() || (n.is_multiple_of(LOOK_EVERY) && watch.low()) {
                 break 'rounds;
             }
             let Some(client) = one.client.as_mut() else {
@@ -3008,7 +3094,7 @@ fn shake(
 ) -> Shaken {
     let mut shaken = Shaken::default();
     for n in 0..count {
-        if watch.stopped() || (n % LOOK_EVERY == 0 && watch.low()) {
+        if watch.stopped() || (n.is_multiple_of(LOOK_EVERY) && watch.low()) {
             break;
         }
         let at = to[(first + n) % to.len()];
@@ -3975,5 +4061,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 3), (3, 3), (6, 2)]
         );
+    }
+
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.steps.pop_front() {
+                None => Ok(0),
+                Some(Err(e)) => Err(e),
+                Some(Ok(mut chunk)) => {
+                    let take = chunk.len().min(buf.len());
+                    buf[..take].copy_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.steps.push_front(Ok(chunk.split_off(take)));
+                    }
+                    Ok(take)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_head_rejects_terminator_past_limit_and_ws_sweep_ignores_pings() {
+        let mut exact = vec![b'a'; MAX_HTTP_HEAD - 4];
+        exact.extend_from_slice(b"\r\n\r\nbody");
+        let mut input = exact.as_slice();
+        let (head, rest) = read_http_head(&mut input).unwrap();
+        assert_eq!(head.len(), MAX_HTTP_HEAD);
+        assert_eq!(rest, b"body");
+
+        let mut too_long = vec![b'a'; MAX_HTTP_HEAD - 3];
+        too_long.extend_from_slice(b"\r\n\r\n");
+        let mut input = too_long.as_slice();
+        let err = read_http_head(&mut input).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let wb = || Err(io::Error::from(io::ErrorKind::WouldBlock));
+        let mut ping_then_wait = ScriptedReader {
+            steps: [Ok(vec![0x89]), Ok(vec![0x02, b'h']), Ok(vec![b'i']), wb()].into(),
+        };
+        assert_eq!(ws_end_from_reader(&mut ping_then_wait), End::Open);
+
+        let mut ping_then_close = ScriptedReader {
+            steps: [Ok(vec![0x89, 0x00, 0x88, 0x00])].into(),
+        };
+        assert_eq!(ws_end_from_reader(&mut ping_then_close), End::Over);
+
+        let mut ping_then_eof = ScriptedReader {
+            steps: [Ok(vec![0x89, 0x01, b'!']), Ok(Vec::new())].into(),
+        };
+        assert_eq!(ws_end_from_reader(&mut ping_then_eof), End::Over);
     }
 }

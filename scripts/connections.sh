@@ -57,7 +57,7 @@ die_usage() {
 
 is_uint() {
   case "$1" in
-    '' | *[!0-9]*) return 1 ;;
+    '' | *[!0-9]* | 0?* | ??????????*) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -115,8 +115,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --unshared-host)
       need_arg "$@"
-      case "$2" in
-        -*) die_usage "--unshared-host requires a host name, got $2" ;;
+      trimmed="$(printf '%s' "$2" | tr -d ' \t\r\n')"
+      case "$trimmed" in
+        '' | -*) die_usage "--unshared-host requires a host name, got '$2'" ;;
       esac
       unshared_host="$2"
       shift 2
@@ -260,9 +261,11 @@ esac
 
 if [ "$count" -gt "$MAX_SHARED_COUNT" ]; then
   trimmed="$(printf '%s' "$unshared_host" | tr -d ' \t\r\n')"
-  if [ -z "$trimmed" ]; then
-    die_usage "refused count $count above $MAX_SHARED_COUNT: pass --unshared-host <name> to confirm this machine is not a shared build server"
-  fi
+  case "$trimmed" in
+    '' | -*)
+      die_usage "refused count $count above $MAX_SHARED_COUNT: pass --unshared-host <name> to confirm this machine is not a shared build server"
+      ;;
+  esac
 fi
 
 # Ensure open-file descriptor headroom for the holder (two fds per connection
@@ -336,8 +339,20 @@ if [ -z "$addresses" ]; then
   done
 fi
 
-# Leave room on each edge for the active busy and probe connections alongside count.
-per_edge_max=$((count + 2))
+# Size each edge's connection cap from its share of count plus skew headroom
+# (and room for the busy and probe sockets), capped at count + 2 so small runs
+# tolerate all sockets hashing to one edge while large multi-edge runs avoid
+# over-allocating per-edge queues.
+if [ "$edges" -le 1 ]; then
+  per_edge_max=$((count + 2))
+else
+  share=$(((count + edges - 1) / edges))
+  skew=$((share / 4 + 64))
+  per_edge_max=$((share + skew))
+  if [ "$per_edge_max" -gt $((count + 2)) ]; then
+    per_edge_max=$((count + 2))
+  fi
+fi
 server_stop="$(awk -v s="$stop_after" 'BEGIN { printf "%d", int(s) + 60 }')"
 cert="$work/server.der"
 
@@ -365,7 +380,7 @@ server=$!
 
 n=0
 while :; do
-  if grep -q 'connections: the server, process ' "$work/server.log" 2> /dev/null; then
+  if grep -q '; stops after ' "$work/server.log" 2> /dev/null; then
     if [ "$use_tls" = no ] || [ -s "$cert" ]; then
       break
     fi
@@ -379,7 +394,7 @@ while :; do
   n=$((n + 1))
 done
 
-bound="$(sed -n '/connections: the server, process /{
+bound="$(sed -n '/; stops after /{
   s/.* over plain TCP at //
   s/.* over TLS at //
   s/;.*//

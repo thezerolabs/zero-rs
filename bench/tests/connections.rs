@@ -325,6 +325,12 @@ fn connections_script_enforces_shared_host_guardrail_and_passes_small_smoke_runs
 
     for bad in [
         &["200000", "plain", "--unshared-host", "--edges"][..],
+        &["200000", "plain", "--unshared-host", " -foo"][..],
+        &["200000", "plain", "--unshared-host", "   "][..],
+        &["08", "plain"][..],
+        &["09", "plain"][..],
+        &["0100000", "plain"][..],
+        &["1000000000", "plain", "--unshared-host", "dedicated"][..],
         &["10", "bogus"][..],
         &["0", "plain"][..],
     ] {

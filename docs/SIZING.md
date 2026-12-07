@@ -196,8 +196,10 @@ where:
 - `I_p`: keep-alive ping interval in seconds for protocol `p`:
   - Native TCP: `WireConfig::idle_timeout = 60 s` default; `zr_client` defaults
     to `20 s` (capped at `idle_timeout / 3`, sent while a call waits unless the
-    caller invokes keep-alive/ping). Raising `idle_timeout` to `180 s` (`I = 60 s`)
-    cuts ping CPU by **3×**; raising to `540 s` (`I = 180 s`) cuts it by **9×**.
+    caller invokes keep-alive/ping). Raising `WireConfig::idle_timeout` to
+    `180 s` together with `Client::set_keepalive` (`I = 60 s`) cuts ping CPU by
+    **3×**; raising both to `540 s` / `180 s` cuts it by **9×** (raising
+    `idle_timeout` alone leaves `zr_client` at its `20 s` default).
   - HTTP/1.1: `H1Config::idle_timeout = 60 s` default, no periodic ping (`1 / I = 0`).
   - WebSocket: `WebLimits::keep_alive = 15 s` default (closes after 2 missed pongs).
   - MQTT: `MqttConfig::idle_timeout = 1.5 × keep_alive` (or `98,302.5 s` when
@@ -454,8 +456,8 @@ Adding fixed node allocations (`M_os = 4.0 GiB`, `M_base = 0.2 GiB`,
 
 **Host limits:** `LimitNOFILE >= 1,002,048` (set `1,200,000` with failover
 margin), aggregate listen backlog `128 × 18 = 2,304`, and `EngineConfig`
-defaults (`max_subscriptions = 1,048,576`) cover 100,000 single-key
-subscriptions unless more than `65,536` share one key (raise
+defaults (`max_subscriptions = 1,048,576`) cover 100,000 single-subscription
+connections unless more than `65,536` share one key (raise
 `max_subscriptions_per_key` and `max_pushes` if so).
 
 ### (c) 10,000,000 concurrent connections
@@ -487,10 +489,10 @@ subscriptions unless more than `65,536` share one key (raise
   TLS fresh user RSS + `3.68 GiB` kernel slab per node).
 - After losing **1 node**, each of the `10` survivors climbs to `1,000,000`
   connections (`N_absorb = 90,909` onto `E = 18` edges):
-  - Plain TCP (`80.6–133.0 µs/conn`, `u_avail = 1.0`): **`0.41–0.67 s`** CPU
-    floor per survivor.
-  - TLS 1.3 full ECDSA P-256 (`275.8–360.8 µs/conn`, `u_avail = 1.0`):
-    **`1.39–1.82 s`** CPU floor per survivor.
+  - Plain TCP (`112.0–133.0 µs/conn`, 4-edge measured range, `u_avail = 1.0`):
+    **`0.57–0.67 s`** CPU floor per survivor.
+  - TLS 1.3 full ECDSA P-256 (`304.2–360.8 µs/conn`, 4-edge measured range,
+    `u_avail = 1.0`): **`1.54–1.82 s`** CPU floor per survivor.
 - **Full fleet cold rebuild** (all 10,000,000 onto `10 × 18 = 180` surviving
   edges, `u_avail = 1.0`): **`7.39 s`** plain (`133.0 µs`), **`20.04 s`** TLS
   (`360.8 µs`).
@@ -514,27 +516,35 @@ your host's numbers:
 
 ```sh
 # 1. Server (repeat --kind for native, http1, ws, mqtt, sub;
-#    add --cert <file> to both server and holder for TLS, except mqtt)
-zr-bench connections --listen <host>:<port> --kind <kind> --edges 4 \
-  --max-connections 100004 --idle-timeout 60
+#    add --cert <file> to both server and holder for TLS, except mqtt).
+#    Pass 5 addresses for 100,000 connections (the holder caps at 20,000 per address).
+#    Use --idle-timeout 3600 for commands #2, #3, and #5; restart with
+#    --idle-timeout 60 specifically for command #4 (--idle-sweep 70).
+zr-bench connections \
+  --listen <host>:<p1>,<host>:<p2>,<host>:<p3>,<host>:<p4>,<host>:<p5> \
+  --kind <kind> --edges 4 --max-connections 35000 --idle-timeout 3600
 
 # 2. Holder: fresh RSS, post-exchange RSS, 60 s idle hold, busy probe, connect rate
 #    Pass --server-pid <pid> when server and holder run on the same host.
-zr-bench connections --to <host>:<port> --kind <kind> --count 100000 \
-  --threads 4 --exchange 65536 --hold 60 --busy 4 --busy-seconds 10 \
-  --probe-interval 2
+zr-bench connections \
+  --to <host>:<p1>,<host>:<p2>,<host>:<p3>,<host>:<p4>,<host>:<p5> \
+  --kind <kind> --count 100000 --threads 4 --exchange 65536 --hold 60 \
+  --busy 4 --busy-seconds 10 --probe-interval 2
 
 # 3. Subscriber fan-out delivery latency and server CPU per push
-zr-bench connections --to <host>:<port> --kind sub --count 100000 \
-  --sub-keys 1 --delivery 10 --busy 1 --busy-seconds 5
+zr-bench connections \
+  --to <host>:<p1>,<host>:<p2>,<host>:<p3>,<host>:<p4>,<host>:<p5> \
+  --kind sub --count 100000 --sub-keys 1 --delivery 10 --busy 1 --busy-seconds 5
 
-# 4. Idle sweep cost to 4 active connections
-zr-bench connections --to <host>:<port> --kind native --count 100000 \
-  --idle-sweep 70 --busy 4
+# 4. Idle sweep cost to 4 active connections (restart server with --idle-timeout 60)
+zr-bench connections \
+  --to <host>:<p1>,<host>:<p2>,<host>:<p3>,<host>:<p4>,<host>:<p5> \
+  --kind native --count 100000 --idle-sweep 70 --busy 4
 
-# 5. Reconnect storm past the 128 listen backlog (with bounded retry backoff)
-zr-bench connections --to <host>:<port> --kind native --count 50000 \
-  --threads 4 --storm 256 --storm-retries 20
+# 5. Reconnect storm past the 128 listen backlog (3 addresses for 50,000 connections)
+zr-bench connections \
+  --to <host>:<p1>,<host>:<p2>,<host>:<p3> \
+  --kind native --count 50000 --threads 4 --storm 256 --storm-retries 20
 ```
 
 For a repeatable single-command rung (default `100,000` plain TCP with the
