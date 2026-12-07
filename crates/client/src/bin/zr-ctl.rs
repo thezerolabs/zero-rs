@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 mod archive_cli;
+mod members_cli;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -21,6 +22,8 @@ fn main() {
             && raw_args.get(1).and_then(|a| a.to_str()) == Some("archive")
         {
             archive_cli::run(&raw_args[2..], true, &mut out, &mut err)
+        } else if members_cli::matches(&raw_args) {
+            members_cli::run(&raw_args, &mut out, &mut err)
         } else {
             let args = raw_args
                 .into_iter()
