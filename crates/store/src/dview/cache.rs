@@ -214,7 +214,15 @@ impl<K: Copy + Eq + Hash, V> LruList<K, V> {
             .map(|node| node.value.clone())
     }
 
+    /// Inserts a fresh `(key, value)` entry at the front (MRU) of the list.
+    ///
+    /// Callers must ensure `key` is not already present; inserting a duplicate
+    /// key would overwrite its map index and orphan the earlier slot.
     fn insert_new(&mut self, key: K, value: V, bytes: u64) -> Result<(), V> {
+        debug_assert!(
+            !self.map.contains_key(&key),
+            "LruList::insert_new called with duplicate key"
+        );
         let node = LruNode {
             key,
             value,
@@ -423,6 +431,7 @@ impl CacheShard {
     ) -> MetaBlock {
         if let Some(existing) = self.meta.get_cloned(&key) {
             if existing.same_kind(&block) {
+                dropped_meta.push(block);
                 return existing;
             }
             if let Some((old, old_bytes)) = self.meta.remove(&key) {
@@ -505,6 +514,7 @@ impl CacheShard {
         dropped_data: &mut Vec<Arc<DataBlock>>,
     ) -> Arc<DataBlock> {
         if let Some(existing) = self.data.get_cloned(&key) {
+            dropped_data.push(block);
             return existing;
         }
         let size = block.as_bytes().len() as u64;

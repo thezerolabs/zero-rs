@@ -2452,22 +2452,22 @@ impl RunIterCore {
         }
     }
 
-    fn next_entry<'a, S: RunBlockSource>(
-        &'a mut self,
+    fn next_entry<S: RunBlockSource>(
+        &mut self,
         reader: &S,
-    ) -> Result<Option<RunEntry<'a>>, RunError> {
+    ) -> Result<Option<RunEntry<'_>>, RunError> {
         match self.next_entry_budgeted(reader, u64::MAX, true)? {
             BudgetedEntry::Entry { entry, .. } => Ok(Some(entry)),
             BudgetedEntry::Paused { .. } | BudgetedEntry::Done { .. } => Ok(None),
         }
     }
 
-    fn next_entry_budgeted<'a, S: RunBlockSource>(
-        &'a mut self,
+    fn next_entry_budgeted<S: RunBlockSource>(
+        &mut self,
         reader: &S,
         remaining: u64,
         allow_oversized: bool,
-    ) -> Result<BudgetedEntry<'a>, RunError> {
+    ) -> Result<BudgetedEntry<'_>, RunError> {
         let mut read = 0u64;
         let mut allow = allow_oversized;
         loop {

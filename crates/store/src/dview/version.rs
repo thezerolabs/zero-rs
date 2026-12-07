@@ -224,20 +224,32 @@ impl LazyRun {
         }
     }
 
+    fn check_cached_len(&self, unit: u32, units: u16, actual: usize) -> Result<(), RunError> {
+        if usize::from(units).checked_mul(self.unit_bytes) != Some(actual) {
+            return Err(RunError::corrupt_reason(
+                self.meta.header.run,
+                unit,
+                self.meta.header.first_lsn,
+                self.meta.header.last_lsn,
+                "cached block length does not match expected units",
+            ));
+        }
+        Ok(())
+    }
+
     fn load_top_cached(&self, disk_reads: &mut u32) -> Result<Arc<TopIndexBlock>, RunError> {
         let run = self.run();
         let unit = self.meta.header.top_unit;
+        let units = self.meta.header.top_units;
         if let Some(cached) = self.caches.get_top(run, unit) {
+            self.check_cached_len(unit, units, cached.as_bytes().len())?;
             return Ok(cached);
         }
-        let raw = self.read_units_pooled(
-            self.meta.header.units,
-            unit,
-            self.meta.header.top_units,
-            disk_reads,
-        )?;
+        let raw = self.read_units_pooled(self.meta.header.units, unit, units, disk_reads)?;
         let top = Arc::new(decode_top_block(raw, &self.meta, self.unit_bytes)?);
-        Ok(self.caches.insert_top(run, unit, top))
+        let cached = self.caches.insert_top(run, unit, top);
+        self.check_cached_len(unit, units, cached.as_bytes().len())?;
+        Ok(cached)
     }
 
     fn load_filter_cached(
@@ -248,6 +260,7 @@ impl LazyRun {
     ) -> Result<Arc<FilterBlock>, RunError> {
         let run = self.run();
         if let Some(cached) = self.caches.get_filter(run, unit) {
+            self.check_cached_len(unit, units, cached.as_bytes().len())?;
             return Ok(cached);
         }
         let raw = self.read_units_pooled(self.meta.header.units, unit, units, disk_reads)?;
@@ -257,7 +270,9 @@ impl LazyRun {
             unit,
             self.unit_bytes,
         )?);
-        Ok(self.caches.insert_filter(run, unit, filter))
+        let cached = self.caches.insert_filter(run, unit, filter);
+        self.check_cached_len(unit, units, cached.as_bytes().len())?;
+        Ok(cached)
     }
 
     fn load_index_cached(
@@ -269,6 +284,7 @@ impl LazyRun {
     ) -> Result<Arc<IndexBlock>, RunError> {
         let run = self.run();
         if let Some(cached) = self.caches.get_index(run, unit) {
+            self.check_cached_len(unit, units, cached.as_bytes().len())?;
             return Ok(cached);
         }
         let raw = self.read_units_pooled(self.meta.header.units, unit, units, disk_reads)?;
@@ -279,7 +295,9 @@ impl LazyRun {
             unit,
             self.unit_bytes,
         )?);
-        Ok(self.caches.insert_index(run, unit, index))
+        let cached = self.caches.insert_index(run, unit, index);
+        self.check_cached_len(unit, units, cached.as_bytes().len())?;
+        Ok(cached)
     }
 
     fn load_data_cached(
@@ -291,6 +309,7 @@ impl LazyRun {
     ) -> Result<Arc<DataBlock>, RunError> {
         let run = self.run();
         if let Some(cached) = self.caches.get_data(run, unit) {
+            self.check_cached_len(unit, units, cached.as_bytes().len())?;
             return Ok(cached);
         }
         let raw = self.read_units_pooled(data_end_unit, unit, units, disk_reads)?;
@@ -300,7 +319,9 @@ impl LazyRun {
             unit,
             self.unit_bytes,
         )?);
-        Ok(self.caches.insert_data(run, unit, data))
+        let cached = self.caches.insert_data(run, unit, data);
+        self.check_cached_len(unit, units, cached.as_bytes().len())?;
+        Ok(cached)
     }
 
     /// Looks up `key` in this run through the two-share block cache and Bloom

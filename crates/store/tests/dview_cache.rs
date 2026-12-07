@@ -1358,12 +1358,14 @@ fn single_threaded_cache_eviction_and_reads_are_deterministic() {
     assert!(st1.open_file_evictions > 0);
 }
 
+type ModelMap = BTreeMap<Vec<u8>, Vec<u8>>;
+
 #[derive(Default)]
 struct PositionHistory {
     /// Committed reference states indexed directly by `Lsn.0` (`0..=commits`).
     /// Each state is inserted before `store.commit` starts so any reader that
     /// observes it under the store lock is guaranteed to find it in `maps`.
-    maps: Mutex<Vec<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    maps: Mutex<Vec<ModelMap>>,
     done: AtomicUsize,
     stop: AtomicBool,
 }
@@ -1377,19 +1379,14 @@ impl PositionHistory {
         })
     }
 
-    fn lock_maps(&self) -> std::sync::MutexGuard<'_, Vec<BTreeMap<Vec<u8>, Vec<u8>>>> {
+    fn lock_maps(&self) -> std::sync::MutexGuard<'_, Vec<ModelMap>> {
         self.maps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-fn verify_multipage_scan(
-    got: &BTreeMap<Vec<u8>, Vec<u8>>,
-    maps: &[BTreeMap<Vec<u8>, Vec<u8>>],
-    lo: usize,
-    hi: usize,
-) {
+fn verify_multipage_scan(got: &ModelMap, maps: &[ModelMap], lo: usize, hi: usize) {
     // Each yielded (k, v) must come from a monotonically non-decreasing commit position.
     let mut pos = lo;
     for (k, v) in got {
@@ -1417,8 +1414,8 @@ fn verify_multipage_scan(
 
 fn verify_single_page_prefix_scan(
     prefix: &[u8],
-    got: &BTreeMap<Vec<u8>, Vec<u8>>,
-    maps: &[BTreeMap<Vec<u8>, Vec<u8>>],
+    got: &ModelMap,
+    maps: &[ModelMap],
     lo: usize,
     hi: usize,
 ) {
@@ -1611,18 +1608,22 @@ fn concurrent_multithreaded_readers_match_position_indexed_model() {
         ..StdOptions::default()
     };
     let os_dir: Arc<dyn Dir> = StdDir::open(&path, opts).expect("open std dir");
+    let u = os_dir.write_unit();
     let os_cfg = DiskViewConfig {
         table_bytes: 2 << 10,
         scan_page_bytes: 512,
         max_batch_bytes: 64 << 10,
-        journal_segment_bytes: 128 << 10,
-        run_bytes: 16 << 10,
+        journal_segment_bytes: ((64 << 10) + (u as u64) * 2)
+            .max(128 << 10)
+            .max((u as u64) * 6),
+        block_bytes: u,
+        run_bytes: (u as u64) * 4,
         level0_runs: 2,
         level_ratio: 2,
         l0_stop: 8,
-        step_bytes: 4096,
-        step_cap_bytes: 64 << 10,
-        cache_bytes: 32 << 10,
+        step_bytes: u,
+        step_cap_bytes: (u as u64) * 16,
+        cache_bytes: (u as u64) * 8,
         cache_meta_share: 75,
         open_files: 2,
         ..base_config()
