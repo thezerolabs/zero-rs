@@ -155,6 +155,8 @@
 mod admin;
 pub mod archive;
 mod blob;
+#[cfg(feature = "latency-breakdown")]
+mod breakdown;
 mod catchup;
 mod config;
 pub mod dir_tools;
@@ -197,6 +199,11 @@ pub use archive::{
     ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, DEFAULT_ARCHIVE_CHUNK_BYTES,
     DEFAULT_ARCHIVE_SCRUB_INTERVAL, MAX_ARCHIVE_CHUNK_BYTES, MAX_REPAIR_SEGMENT_BYTES,
     PartitionArchive, PeerFetchOutcome, PeerFetchTarget, archive_overloaded_refusal,
+};
+#[cfg(feature = "latency-breakdown")]
+pub use breakdown::{
+    AtomicLatencyBreakdown, BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT,
+    STEP_NAMES, StepLatency, stamp_now,
 };
 pub use config::{
     DEFAULT_VIEW_PIN_BYTES, LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile,

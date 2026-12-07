@@ -15,6 +15,8 @@ use zr_base::mpsc;
 use zr_core::{App, Hooks, Nanos, PartitionId, Promise, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
+#[cfg(feature = "latency-breakdown")]
+use crate::breakdown::stamp_now;
 use crate::config::Profile;
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
@@ -86,6 +88,10 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// Optional partition-resident driver serving attached connections on this
     /// thread.
     resident: Option<MountedResident>,
+    /// Monotonic timestamp recorded when the engine released the outcome
+    /// currently being delivered (`0` when delivering without an engine release).
+    #[cfg(feature = "latency-breakdown")]
+    engine_at: Nanos,
 }
 
 /// Resolves an inbound command's optional promise before handing it to the
@@ -151,6 +157,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             tables: None,
             system: (id == 0).then(SystemSide::default),
             resident: None,
+            #[cfg(feature = "latency-breakdown")]
+            engine_at: 0,
         }
     }
 
@@ -734,6 +742,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let mut intake_now: Option<Nanos> = None;
             while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
                 let Some(request) = self.rx.pop() else { break };
+                #[cfg(feature = "latency-breakdown")]
+                self.stamp_dequeue_partition(&request);
                 if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
                     self.read_time();
                     intake_now = None;
@@ -913,6 +923,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let mut release_now: Option<Nanos> = None;
         let incarnation = self.engine.incarnation();
         while let Some((token, outcome, release)) = self.engine.next_released() {
+            #[cfg(feature = "latency-breakdown")]
+            {
+                self.engine_at = stamp_now();
+            }
             any = true;
             let released = Some(EdgeRelease {
                 incarnation,
@@ -1057,6 +1071,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
     }
 
+    #[cfg(feature = "latency-breakdown")]
+    fn stamp_dequeue_partition(&self, request: &Request<A>) {
+        if let Token::Edge {
+            edge,
+            generation,
+            conn,
+            request,
+        } = request.to()
+            && let Some(port) = self.shared.edge(*edge)
+        {
+            port.stamps
+                .stamp_dequeue_partition(*generation, *conn, *request, stamp_now());
+        }
+    }
+
     fn deliver(
         &mut self,
         stamped: Stamped<A>,
@@ -1064,6 +1093,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         released: Option<EdgeRelease>,
         release_now: &mut Option<Nanos>,
     ) {
+        #[cfg(feature = "latency-breakdown")]
+        let engine_at = std::mem::replace(&mut self.engine_at, 0);
         if stamped.arrived != 0 && outcome.is_answer() {
             let now = *release_now.get_or_insert_with(|| self.shared.clock.now());
             if let Some(elapsed) = stamped.elapsed(now) {
@@ -1118,6 +1149,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     return;
                 }
                 if outcome.is_answer() {
+                    #[cfg(feature = "latency-breakdown")]
+                    port.stamps.stamp_engine_and_reply_enqueue(
+                        generation,
+                        conn,
+                        request,
+                        engine_at,
+                        stamp_now(),
+                    );
                     port.answer_released_from(
                         Some(self.id),
                         Some(&self.shared.parts[self.id as usize].path_counts),

@@ -215,6 +215,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
+#[cfg(feature = "latency-breakdown")]
+use zr_core::Nanos;
 use zr_core::{
     App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, PartitionRule, Promise, ReadSet, Refusal,
     RefusalCode, Release,
@@ -222,6 +224,8 @@ use zr_core::{
 use zr_engine::Outcome;
 
 use crate::blob::{BlobJob, EmbeddedBlobs, LoadTo, StoreTo, too_large};
+#[cfg(feature = "latency-breakdown")]
+use crate::breakdown::{InFlightStamps, RequestStamps, stamp_now};
 use crate::request::{CommandMeta, QueryMeta, Request, Token};
 use crate::resident::{AtomicPathCounts, PathCounts};
 use crate::shared::Shared;
@@ -304,6 +308,12 @@ pub struct EdgeRelease {
 
 type Queued<A> = (EdgeEvent<A>, Option<EdgeRelease>, u16);
 
+#[cfg(feature = "latency-breakdown")]
+type PolledEvent<A> = (EdgeEvent<A>, Option<EdgeRelease>, Option<RequestStamps>);
+
+#[cfg(not(feature = "latency-breakdown"))]
+type PolledEvent<A> = (EdgeEvent<A>, Option<EdgeRelease>);
+
 /// The part of a port that other threads write to.
 pub(crate) struct EdgeShared<A: App> {
     tx: mpsc::Sender<Queued<A>>,
@@ -324,6 +334,10 @@ pub(crate) struct EdgeShared<A: App> {
     resident_partition: Option<PartitionId>,
     /// Cross-thread hand-off and wake-up counts for this port.
     path_counts: AtomicPathCounts,
+    /// Per-request monotonic timestamp table populated when
+    /// `latency-breakdown` is enabled.
+    #[cfg(feature = "latency-breakdown")]
+    pub(crate) stamps: Box<InFlightStamps>,
 }
 
 impl<A: App> EdgeShared<A> {
@@ -666,6 +680,10 @@ pub struct EdgePort<A: App> {
     /// reusable pool (so dropping it during runtime shutdown does not
     /// double-decrement live port counts or mark it lost).
     in_pool: bool,
+    /// Edge-side `(conn, request, read, decode)` stamps armed for the next
+    /// partition request sent through this port.
+    #[cfg(feature = "latency-breakdown")]
+    pending_stamps: Option<(u64, u64, Nanos, Nanos)>,
 }
 
 impl<A: App> EdgePort<A> {
@@ -712,6 +730,8 @@ impl<A: App> EdgePort<A> {
             item_limit: (capacity - limit).saturating_sub(slack).max(1),
             resident_partition,
             path_counts: AtomicPathCounts::default(),
+            #[cfg(feature = "latency-breakdown")]
+            stamps: InFlightStamps::new(),
         });
         let places = Places::new(
             parts,
@@ -746,6 +766,8 @@ impl<A: App> EdgePort<A> {
                 generation: 0,
                 resident_partition,
                 in_pool: false,
+                #[cfg(feature = "latency-breakdown")]
+                pending_stamps: None,
             },
             me,
         )
@@ -785,6 +807,20 @@ impl<A: App> EdgePort<A> {
         Arc::ptr_eq(&self.shared, shared)
     }
 
+    /// Arms edge-side `read` and `decode` monotonic timestamps for the next
+    /// partition request sent with `(conn, request)` through this port.
+    #[cfg(feature = "latency-breakdown")]
+    pub fn set_next_stamps(&mut self, conn: u64, request: u64, read: Nanos, decode: Nanos) {
+        self.pending_stamps = Some((conn, request, read, decode));
+    }
+
+    /// Clears any armed edge-side timestamps that were not consumed by a sent
+    /// request (for example after an immediate local refusal).
+    #[cfg(feature = "latency-breakdown")]
+    pub fn clear_next_stamps(&mut self) {
+        self.pending_stamps = None;
+    }
+
     /// Advances the lending generation, drains any already-queued events from
     /// the retiring resident (queueing `Request::Drop` for any stale
     /// subscription pushes), flushes all partitions, and parks the port in the
@@ -794,8 +830,16 @@ impl<A: App> EdgePort<A> {
         let Some(next) = self.generation.checked_add(1) else {
             return false;
         };
+        #[cfg(feature = "latency-breakdown")]
+        let old_gen = self.generation;
         self.generation = next;
+        #[cfg(feature = "latency-breakdown")]
+        {
+            self.pending_stamps = None;
+        }
         while self.next_event().is_some() {}
+        #[cfg(feature = "latency-breakdown")]
+        self.me.stamps.clear_generation(old_gen);
         if self.held_count > 0 {
             self.send_all_held();
         }
@@ -972,6 +1016,17 @@ impl<A: App> EdgePort<A> {
         waiting: Option<SmallBytes>,
         request: Request<A>,
     ) -> Result<(), Refusal> {
+        #[cfg(feature = "latency-breakdown")]
+        let stamped = match self.pending_stamps.take() {
+            Some((conn, req, read, decode)) if conn == id.0 && req == id.1 => {
+                let enqueue = stamp_now();
+                self.me
+                    .stamps
+                    .insert(self.generation, id.0, id.1, read, decode, enqueue);
+                true
+            }
+            _ => false,
+        };
         match self.shared.enqueue(partition, request) {
             Ok(()) => {
                 self.count_request_handoff(partition);
@@ -983,6 +1038,10 @@ impl<A: App> EdgePort<A> {
                 Ok(())
             }
             Err((_, refusal)) => {
+                #[cfg(feature = "latency-breakdown")]
+                if stamped {
+                    self.me.stamps.remove(self.generation, id.0, id.1);
+                }
                 self.places.unused(partition, slot);
                 Err(refusal)
             }
@@ -1478,7 +1537,23 @@ impl<A: App> EdgePort<A> {
         let partition = self.shared.route_local(&key)?;
         let ports = self.ports();
         let slot = self.places.slot_to_hold(partition, &tenant.into(), ports);
-        self.put(partition, slot, Request::Unsubscribe { to, key })?;
+        #[cfg(feature = "latency-breakdown")]
+        let stamped = match self.pending_stamps.take() {
+            Some((c, r, read, decode)) if c == conn && r == request => {
+                let enqueue = stamp_now();
+                self.me
+                    .stamps
+                    .insert(self.generation, conn, request, read, decode, enqueue);
+                true
+            }
+            _ => false,
+        };
+        let put = self.put(partition, slot, Request::Unsubscribe { to, key });
+        #[cfg(feature = "latency-breakdown")]
+        if put.is_err() && stamped {
+            self.me.stamps.remove(self.generation, conn, request);
+        }
+        put?;
         self.outstanding += 1;
         Ok(())
     }
@@ -1876,6 +1951,31 @@ impl<A: App> EdgePort<A> {
     /// The next event together with its partition incarnation and durability
     /// release metadata, if one is waiting.
     pub fn poll_released(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
+        #[cfg(feature = "latency-breakdown")]
+        {
+            self.poll_released_stamped()
+                .map(|(event, released, _)| (event, released))
+        }
+        #[cfg(not(feature = "latency-breakdown"))]
+        {
+            let item = self.next_event();
+            if item.is_none() {
+                if self.held_count > 0 {
+                    self.send_all_held();
+                }
+                self.flush();
+            }
+            item
+        }
+    }
+
+    /// The next event together with its partition incarnation, durability
+    /// release metadata, and per-request monotonic timestamps, if one is
+    /// waiting.
+    #[cfg(feature = "latency-breakdown")]
+    pub fn poll_released_stamped(
+        &mut self,
+    ) -> Option<(EdgeEvent<A>, Option<EdgeRelease>, Option<RequestStamps>)> {
         let item = self.next_event();
         if item.is_none() {
             if self.held_count > 0 {
@@ -1886,7 +1986,7 @@ impl<A: App> EdgePort<A> {
         item
     }
 
-    fn next_event(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
+    fn next_event(&mut self) -> Option<PolledEvent<A>> {
         loop {
             let (event, released, generation) = match self.rx.pop() {
                 Some(item) => item,
@@ -1905,6 +2005,16 @@ impl<A: App> EdgePort<A> {
                     }
                     item?
                 }
+            };
+            #[cfg(feature = "latency-breakdown")]
+            let stamps = if event.is_answer()
+                && let EdgeEvent::Outcome { conn, request, .. } = &event
+            {
+                self.me
+                    .stamps
+                    .take_dequeue_edge(generation, *conn, *request, stamp_now())
+            } else {
+                None
             };
             if event.is_answer() {
                 self.outstanding = self.outstanding.saturating_sub(1);
@@ -1937,6 +2047,9 @@ impl<A: App> EdgePort<A> {
                 }
                 continue;
             }
+            #[cfg(feature = "latency-breakdown")]
+            return Some((event, released, stamps));
+            #[cfg(not(feature = "latency-breakdown"))]
             return Some((event, released));
         }
     }
