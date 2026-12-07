@@ -5944,6 +5944,42 @@ fn boot_partition_store(
         None => false,
     };
     let formatted = BatchStore::formatted(&*dirs.meta).map_err(io)?;
+    if formatted {
+        let report = verify_superblock(&*dirs.meta).map_err(io)?;
+        let log_empty = !dir_has_files(&*dirs.log).map_err(io)?;
+        let snaps_empty = match &dirs.snapshots {
+            Some(dir) => !dir_has_files(&**dir).map_err(io)?,
+            None => true,
+        };
+        // Read-only retired short-circuit: when both superblock copies are
+        // intact (`report.is_clean()`), `Superblock::open_with_area` performs
+        // zero writes, so checking `area.role == MemberRole::Retired` here
+        // avoids booting the log store on a forgotten retired tombstone (where
+        // `dirs.log` is empty while the superblock still holds its last commit
+        // position) and never masks a damaged copy from active store boot.
+        if (report.is_clean()
+            || (log_empty
+                && snaps_empty
+                && report
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, _, st, _)| st.commit_lsn > Lsn::ZERO)))
+            && let Ok(Some(Some(area))) = read_disk_area(partition, dirs)
+        {
+            if area.node != group.me {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: superblock group area is for node {}, not {}",
+                    area.node, group.me
+                )));
+            }
+            if area.role == MemberRole::Retired {
+                return Ok(BootedStore::Retired {
+                    area,
+                    forgotten: log_empty && snaps_empty,
+                });
+            }
+        }
+    }
     if may_format && !formatted {
         if held || !dirs.log.list().map_err(io)?.is_empty() {
             return Err(RuntimeError::Config(format!(

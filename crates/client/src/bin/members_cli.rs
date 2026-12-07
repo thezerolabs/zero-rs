@@ -1009,18 +1009,25 @@ fn resolve_primary(
 ) -> Result<(String, JsonVal), (i32, String)> {
     let _ = client.get_node(seed_addr, deadline)?;
     let mut current_addr = seed_addr.to_string();
-    for _ in 0..8 {
+    let mut hops = 0u32;
+    loop {
         let snap = client.get_members(&current_addr, partition, deadline)?;
-        if snap.str_field("state") == Some("active")
-            && snap.str_field("consensus_role") == Some("primary")
-        {
+        if snap.str_field("state") != Some("active") {
+            return Ok((current_addr, snap));
+        }
+        if snap.str_field("consensus_role") == Some("primary") {
             return Ok((current_addr, snap));
         }
         if let Some(leader_admin) = snap.str_field("leader_admin")
             && leader_admin != current_addr
+            && Instant::now() < deadline
         {
             let _ = client.get_node(leader_admin, deadline)?;
             current_addr = leader_admin.to_string();
+            hops = hops.saturating_add(1);
+            if hops > 4 {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             continue;
         }
         // Try any other member's admin address if leader is not known yet.
@@ -1044,8 +1051,6 @@ fn resolve_primary(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let snap = client.get_members(&current_addr, partition, deadline)?;
-    Ok((current_addr, snap))
 }
 
 fn parse_duration(raw: &str) -> Result<Duration, String> {
