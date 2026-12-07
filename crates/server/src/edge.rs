@@ -1416,15 +1416,29 @@ impl<A: App> Edge<A> {
                             // carrier. Only a listener that asks for one
                             // can have one.
                             let certs = self.shared.recheck[conn.listener].as_ref();
-                            if certs.is_some() {
-                                info.client_certificate = conn.link.client_chain().is_some();
-                            }
                             let app_cert = self
                                 .shared
                                 .config
                                 .client_auth
                                 .iter()
                                 .any(|&(at, _)| at == conn.listener);
+                            let mut admin_cert_denied = false;
+                            if certs.is_some() {
+                                let chain = conn.link.client_chain();
+                                if app_cert {
+                                    info.client_certificate = chain.is_some();
+                                } else if let Some(chain) = chain {
+                                    let allowed = self
+                                        .shared
+                                        .admin_cert_policy
+                                        .as_ref()
+                                        .is_some_and(|policy| {
+                                            chain.first().is_some_and(|leaf| policy.allows(leaf))
+                                        });
+                                    info.client_certificate = allowed;
+                                    admin_cert_denied = !allowed;
+                                }
+                            }
                             info.verified_name = if app_cert {
                                 taken_name(&self.shared, conn.link.verified_name()).map(Arc::new)
                             } else {
@@ -1434,11 +1448,13 @@ impl<A: App> Edge<A> {
                             // A certificate checked before a reload whose
                             // sweep came while the handshake went on is
                             // checked again now, against what replaced it.
-                            let untrusted = !self.recheck_later.is_empty()
-                                && self.recheck_later.remove(&id)
-                                && certs
-                                    .zip(conn.link.client_chain())
-                                    .is_some_and(|(certs, chain)| !certs.trusts(chain));
+                            let recheck =
+                                !self.recheck_later.is_empty() && self.recheck_later.remove(&id);
+                            let untrusted = admin_cert_denied
+                                || (recheck
+                                    && certs
+                                        .zip(conn.link.client_chain())
+                                        .is_some_and(|(certs, chain)| !certs.trusts(chain)));
                             if untrusted {
                                 conn.link.close(0, UNTRUSTED);
                                 conn.phase = Phase::Closing;

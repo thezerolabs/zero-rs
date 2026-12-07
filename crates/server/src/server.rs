@@ -25,7 +25,10 @@ use zr_runtime::Runtime;
 use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
-use crate::admin::{Admin, AdminBinding, Certificates};
+use crate::admin::{
+    Admin, AdminBinding, AdminCertPolicy, AdminCertVerifier, AdminRuntime, Certificates,
+    FnAdminRuntime, NO_NODE, NodeSnapshot, PartitionRole,
+};
 use crate::config::{AdminToken, Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
@@ -83,6 +86,10 @@ pub(crate) struct Shared {
     /// for the HTTPS listeners of the operator's path, `None` for the
     /// rest. A reload's sweep checks only these again.
     pub(crate) recheck: Box<[Option<Arc<ClientCerts>>]>,
+    /// Identity policy enforced on client certificates presented on HTTPS
+    /// listeners in [`ServerConfig::admin_listeners`]; `None` when no admin
+    /// listener is configured.
+    pub(crate) admin_cert_policy: Option<Arc<AdminCertPolicy>>,
     /// The changes sent to each edge's checks, by edge.
     pub(crate) inboxes: Box<[CachePadded<Inbox>]>,
     /// The number of partitions, which every native client is told.
@@ -693,6 +700,7 @@ pub struct ServerBuilder<'r, A: App> {
     bindings: Vec<Arc<dyn HttpBinding>>,
     peer: Option<PeerTls>,
     token_keys_loader: Option<KeyLoader>,
+    admin_runtime: Option<Arc<dyn AdminRuntime>>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -725,10 +733,11 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     }
 
     /// Adds a listener that also serves the operator's admin paths
-    /// (`/admin/reload-tls`, `/admin/rotate-token-keys`,
+    /// (`/admin/node`, `/admin/reload-tls`, `/admin/rotate-token-keys`,
     /// `/admin/retire-token-keys`, `/admin/revoke-token`, and
     /// `/admin/unrevoke-token`). It must speak HTTP: [`Protocol::Http`],
-    /// [`Protocol::Https`] or [`Protocol::Http3`]. See
+    /// [`Protocol::Https`] or [`Protocol::Http3`], and must bind to a loopback
+    /// address or speak HTTPS with [`TlsSettings::with_admin_roots`]. See
     /// [`ServerConfig::admin_listeners`].
     pub fn listen_with_admin(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
         let at = self.config.listeners.len();
@@ -768,6 +777,48 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// [`ServerConfig::admin_token`].
     pub fn admin_token(mut self, token: AdminToken) -> Self {
         self.config.admin_token = Some(token);
+        self
+    }
+
+    /// Sets the cluster DNS suffix authorizing `n<number>.<suffix>` node
+    /// client certificates on HTTPS admin listeners. See
+    /// [`ServerConfig::admin_cluster_suffix`].
+    pub fn admin_cluster_suffix(mut self, suffix: impl Into<String>) -> Self {
+        self.config.admin_cluster_suffix = Some(suffix.into());
+        self
+    }
+
+    /// Adds an authorized operator DNS name for client certificates presented
+    /// on HTTPS admin listeners. See [`ServerConfig::admin_operators`].
+    pub fn admin_operator(mut self, name: impl Into<String>) -> Self {
+        self.config.admin_operators.push(name.into());
+        self
+    }
+
+    /// Supplies a non-blocking snapshot function used by `GET /admin/node` on
+    /// [`ServerConfig::admin_listeners`] to report this node's number
+    /// (`0..=65,534`), cluster identity, and held partitions with their roles.
+    ///
+    /// When unset, `GET /admin/node` reports the node number from
+    /// [`ServerBuilder::peer_tls`] (if any), no cluster identity, and each
+    /// partition from the runtime's last-published snapshot (`"member"` when
+    /// replicated, `"standalone"` otherwise). The function runs on an edge
+    /// thread and must never block or perform I/O.
+    pub fn node_snapshot<F>(mut self, snapshot: F) -> Self
+    where
+        F: Fn() -> (Option<u16>, Option<u64>, Vec<(u32, String)>) + Send + Sync + 'static,
+    {
+        self.admin_runtime = Some(Arc::new(FnAdminRuntime::new(move || {
+            let (node, cluster, partitions) = snapshot();
+            NodeSnapshot {
+                node,
+                cluster,
+                partitions: partitions
+                    .into_iter()
+                    .map(|(partition, role)| PartitionRole { partition, role })
+                    .collect(),
+            }
+        })));
         self
     }
 
@@ -873,18 +924,6 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 "HTTPS, HTTP/3 and SMTPS listeners need a certificate: call tls()".into(),
             ));
         }
-        let named = [
-            (
-                "metrics_listeners",
-                "GET /metrics",
-                &config.metrics_listeners,
-            ),
-            (
-                "admin_listeners",
-                crate::admin::RELOAD_TLS,
-                &config.admin_listeners,
-            ),
-        ];
         for &at in &config.tell_routing {
             match config.listeners.get(at) {
                 None => {
@@ -905,55 +944,42 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 Some(_) => {}
             }
         }
-        for (setting, path, listeners) in named {
-            for &at in listeners {
-                match config.listeners.get(at) {
-                    None => {
-                        return Err(ServerError::Config(format!(
-                            "{setting} names listener {at}, but there are only {}",
-                            config.listeners.len()
-                        )));
-                    }
-                    Some(listener)
-                        if !matches!(
-                            listener.protocol,
-                            Protocol::Http | Protocol::Https | Protocol::Http3
-                        ) =>
-                    {
-                        return Err(ServerError::Config(format!(
-                            "listener {at} speaks {:?}, which cannot answer {path}",
-                            listener.protocol
-                        )));
-                    }
-                    Some(_) => {}
+        for &at in &config.metrics_listeners {
+            match config.listeners.get(at) {
+                None => {
+                    return Err(ServerError::Config(format!(
+                        "metrics_listeners names listener {at}, but there are only {}",
+                        config.listeners.len()
+                    )));
                 }
+                Some(listener)
+                    if !matches!(
+                        listener.protocol,
+                        Protocol::Http | Protocol::Https | Protocol::Http3
+                    ) =>
+                {
+                    return Err(ServerError::Config(format!(
+                        "listener {at} speaks {:?}, which cannot answer GET /metrics",
+                        listener.protocol
+                    )));
+                }
+                Some(_) => {}
             }
         }
         let policies = origin_policies(&config)?;
-        // Every request on the operator's path needs a credential: the
-        // token, or, over HTTPS, a client certificate of the admin roots.
-        // A listener that cannot ask for either has no way to tell the
-        // operator from anyone else, and the server does not start.
-        let admin_roots = config
-            .tls
-            .as_ref()
-            .is_some_and(TlsSettings::has_admin_roots);
-        for &at in &config.admin_listeners {
-            let protocol = config.listeners[at].protocol;
-            if config.client_auth.iter().any(|&(was, _)| was == at) {
-                return Err(ServerError::Config(format!(
-                    "listener {at} serves the operator's path, which checks the admin roots, \
-                     not those of client_auth: give the operator a listener of its own"
-                )));
-            }
-            if config.admin_token.is_none() && !(admin_roots && protocol == Protocol::Https) {
-                return Err(ServerError::Config(format!(
-                    "listener {at} serves the operator's path ({:?}) and has no credential to \
-                     ask for: give admin_token, or admin roots on an HTTPS listener",
-                    protocol
-                )));
-            }
-        }
+        // Every admin listener must bind to a loopback address or require a
+        // client certificate (HTTPS with admin roots), and must have a
+        // credential to verify before any socket is bound.
+        config.check_admin_listeners()?;
+        let admin_cert_policy = (!config.admin_listeners.is_empty())
+            .then(|| {
+                AdminCertPolicy::from_config(
+                    config.admin_cluster_suffix.as_deref(),
+                    &config.admin_operators,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         for (i, &(at, _)) in config.client_auth.iter().enumerate() {
             match config.listeners.get(at) {
                 None => {
@@ -1032,9 +1058,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             Some(tls) if !config.client_auth.is_empty() => Some(Arc::new(tls.client_certs()?)),
             _ => None,
         };
-        // The HTTPS listeners of the operator's path ask for a client
-        // certificate of the admin roots, where there are some, and take a
-        // connection without one, which then needs the token.
+        // Loopback HTTPS admin listeners request an admin client certificate
+        // optionally (so clients without one receive HTTP 401 on `/admin/*` or
+        // authenticate with `admin_token`); non-loopback HTTPS admin listeners
+        // require a verified, authorized client certificate at the handshake.
         let admin_certs = match &config.tls {
             Some(tls) => tls.admin_certs()?.map(Arc::new),
             None => None,
@@ -1043,6 +1070,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             config.admin_listeners.contains(&at)
                 && config.listeners[at].protocol == Protocol::Https
                 && admin_certs.is_some()
+        };
+        let admin_auth = |at: usize| -> Option<ClientAuth> {
+            admin_https(at).then(|| {
+                if config.listeners[at].addr.ip().is_loopback() {
+                    ClientAuth::Optional
+                } else {
+                    ClientAuth::Required
+                }
+            })
         };
         let recheck: Box<[Option<Arc<ClientCerts>>]> = (0..config.listeners.len())
             .map(|at| {
@@ -1093,13 +1129,21 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .find(|&&(was, _)| was == at)
                 .map(|&(_, auth)| auth);
             let admin = admin_https(at);
-            let key = (kind, auth, admin);
+            let effective_auth = admin_auth(at).or(auth);
+            let key = (kind, effective_auth, admin);
             if let Some((_, made)) = made.iter().find(|(made, _)| *made == key) {
                 tls.push(Some(made.clone()));
                 continue;
             }
-            let verifier = match admin_certs.as_ref().filter(|_| admin) {
-                Some(admin) => Some(admin.verifier(ClientAuth::Optional)),
+            let verifier = match admin_certs
+                .as_ref()
+                .zip(admin_auth(at))
+                .zip(admin_cert_policy.as_ref())
+            {
+                Some(((admin_certs, mode), policy)) => Some(AdminCertVerifier::new(
+                    admin_certs.verifier(mode),
+                    policy.clone(),
+                )),
                 None => auth
                     .zip(clients.as_ref())
                     .map(|(auth, clients)| clients.verifier(auth)),
@@ -1191,20 +1235,85 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // Nor for the operator's path, and then no admin thread is started.
         let admin = (!config.admin_listeners.is_empty())
             .then(|| Arc::new(Admin::new(certificates.clone())));
-        let admin_binding = admin.as_ref().map(|admin| {
-            let binding = AdminBinding::new(admin.clone(), config.admin_token.clone());
-            Arc::new(binding) as Arc<dyn HttpBinding>
+        let admin_runtime = admin.as_ref().map(|_| {
+            self.admin_runtime.take().unwrap_or_else(|| {
+                let handle = self.runtime.handle();
+                let node = certificates
+                    .peer()
+                    .map(PeerTls::me)
+                    .filter(|&n| n != NO_NODE);
+                Arc::new(FnAdminRuntime::new(move || {
+                    let count = handle.partitions();
+                    let mut partitions = Vec::with_capacity(count as usize);
+                    for partition in 0..count {
+                        let role = match handle.stats_snapshot(partition) {
+                            Some(stats) if stats.group.is_some() => "member",
+                            _ => "standalone",
+                        };
+                        partitions.push(PartitionRole {
+                            partition,
+                            role: role.to_string(),
+                        });
+                    }
+                    NodeSnapshot {
+                        node,
+                        cluster: None,
+                        partitions,
+                    }
+                }))
+            })
         });
-        let mut made: [Option<Arc<Router>>; 4] = Default::default();
+        let has_local_admin = config
+            .admin_listeners
+            .iter()
+            .any(|&at| config.listeners[at].addr.ip().is_loopback());
+        let has_remote_admin = config
+            .admin_listeners
+            .iter()
+            .any(|&at| !config.listeners[at].addr.ip().is_loopback());
+        let admin_local = if has_local_admin {
+            admin
+                .as_ref()
+                .zip(admin_runtime.as_ref())
+                .map(|(admin, runtime)| {
+                    let binding = AdminBinding::new(
+                        admin.clone(),
+                        runtime.clone(),
+                        config.admin_token.clone(),
+                        false,
+                    );
+                    Arc::new(binding) as Arc<dyn HttpBinding>
+                })
+        } else {
+            None
+        };
+        let admin_remote = if has_remote_admin {
+            admin
+                .as_ref()
+                .zip(admin_runtime.as_ref())
+                .map(|(admin, runtime)| {
+                    let binding = AdminBinding::new(admin.clone(), runtime.clone(), None, true);
+                    Arc::new(binding) as Arc<dyn HttpBinding>
+                })
+        } else {
+            None
+        };
+        let mut made: [Option<Arc<Router>>; 6] = Default::default();
         let routers = (0..config.listeners.len())
             .map(|at| {
                 let metrics = metrics
                     .as_ref()
                     .filter(|_| config.metrics_listeners.contains(&at));
-                let admin = admin_binding
-                    .as_ref()
-                    .filter(|_| config.admin_listeners.contains(&at));
-                let which = usize::from(metrics.is_some()) | (usize::from(admin.is_some()) << 1);
+                let (admin_mode, admin) = if config.admin_listeners.contains(&at) {
+                    if config.listeners[at].addr.ip().is_loopback() {
+                        (1usize, admin_local.as_ref())
+                    } else {
+                        (2usize, admin_remote.as_ref())
+                    }
+                } else {
+                    (0usize, None)
+                };
+                let which = usize::from(metrics.is_some()) + admin_mode * 2;
                 made[which]
                     .get_or_insert_with(|| router_with(metrics, admin))
                     .clone()
@@ -1220,6 +1329,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             policies,
             certificates: certificates.clone(),
             recheck,
+            admin_cert_policy,
             inboxes: (0..config.edges)
                 .map(|_| CachePadded::new(Inbox::default()))
                 .collect(),
@@ -1520,6 +1630,7 @@ impl Server {
             bindings: Vec::new(),
             peer: None,
             token_keys_loader: None,
+            admin_runtime: None,
         }
     }
 

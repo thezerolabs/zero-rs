@@ -882,28 +882,40 @@ pub struct ServerConfig {
     /// Zero is taken as one nanosecond.
     pub h3_reset_window: zr_core::Nanos,
     /// The listeners, by their place in [`ServerConfig::listeners`], that
-    /// also serve the operator's admin paths: `/admin/reload-tls`,
-    /// `/admin/rotate-token-keys`, `/admin/retire-token-keys`,
-    /// `/admin/revoke-token`, and `/admin/unrevoke-token`. A `POST` submits
-    /// work to the server's `zr-admin` thread and answers `202` at once with
-    /// the reload or job number; a `GET` reports its outcome (with `?id=N` on
-    /// token admin routes). Matching `zr-ctl` subcommands call them. Only
-    /// HTTP, HTTPS and HTTP/3 listeners can serve them.
+    /// also serve the operator's admin paths: `/admin/node`,
+    /// `/admin/reload-tls`, `/admin/rotate-token-keys`,
+    /// `/admin/retire-token-keys`, `/admin/revoke-token`, and
+    /// `/admin/unrevoke-token`. A `GET /admin/node` answers immediately from
+    /// last-published runtime state with the node's number, cluster identity,
+    /// and held partitions with their roles. A `POST` on a mutating route
+    /// submits work to the server's `zr-admin` thread and answers `202` at
+    /// once with the reload or job number; a `GET` reports its outcome (with
+    /// `?id=N` on token admin routes). Matching `zr-ctl` subcommands call
+    /// them. Only HTTP, HTTPS and HTTP/3 listeners can serve them.
     ///
-    /// None does by default. Every request to the path needs a credential:
-    /// the token of [`ServerConfig::admin_token`], or, on an HTTPS
-    /// listener, a client certificate that chains to the admin roots
-    /// ([`TlsSettings::with_admin_roots`]); without one the answer is `401`.
-    /// A `POST` needs the header `x-zr-admin` as well, and a request with
-    /// an `Origin` header is refused, so that a page in a browser cannot
-    /// send one: both are answered `403`. A server with admin listeners
-    /// and neither a token nor admin roots on an HTTPS one does
-    /// not start, and an admin listener cannot be one of
-    /// [`ServerConfig::client_auth`]. A `POST` may name new files for the
-    /// revocation lists, `?client-crls=<path>` and `?peer-crls=<path>`,
-    /// paths on the server, read with the rest. A `GET` tells why the last
-    /// reload was refused, file names included. Name a listener only the
-    /// operator can reach all the same. See also
+    /// None does by default. Every admin listener must be bound to a loopback
+    /// address (`127.0.0.0/8` or `::1`) or require a client certificate
+    /// (HTTPS with [`TlsSettings::with_admin_roots`]); a server refuses to
+    /// start with an admin listener that is neither. Non-loopback HTTPS admin
+    /// listeners enforce mandatory mutual TLS and do not accept a bearer token
+    /// alone. On loopback listeners, every request still needs a credential:
+    /// the token of [`ServerConfig::admin_token`], or, on an HTTPS listener,
+    /// an authorized client certificate chaining to the admin roots; without
+    /// one the answer is `401`. Presented client certificates are checked for
+    /// a strictly valid canonical DER DNS subject alternative name matching
+    /// [`ServerConfig::admin_cluster_suffix`] or
+    /// [`ServerConfig::admin_operators`] when configured, or a non-wildcard
+    /// DNS SAN otherwise, and unauthorized certificates are refused during the
+    /// TLS handshake before any request bytes are read. A `POST` needs the
+    /// header `x-zr-admin` as well, and a request with an `Origin` header is
+    /// refused, so that a page in a browser cannot send one: both are answered
+    /// `403`. A server with admin listeners and neither a token nor admin
+    /// roots on an HTTPS one does not start, and an admin listener cannot be
+    /// one of [`ServerConfig::client_auth`]. A `POST` to `/admin/reload-tls`
+    /// may name new files for the revocation lists, `?client-crls=<path>` and
+    /// `?peer-crls=<path>`, paths on the server, read with the rest. A `GET`
+    /// tells why the last reload was refused, file names included. Name a
+    /// listener only the operator can reach all the same. See also
     /// [`ServerBuilder::listen_with_admin`](crate::ServerBuilder::listen_with_admin).
     pub admin_listeners: Vec<usize>,
     /// The listeners, by their place in [`ServerConfig::listeners`], that
@@ -947,6 +959,22 @@ pub struct ServerConfig {
     /// passed the end. 1 second by default; a group whose clocks may differ
     /// by more must say so here.
     pub clock_skew: Duration,
+    /// Optional cluster DNS suffix (for example `"zr.example.net"`) used on
+    /// HTTPS listeners in [`ServerConfig::admin_listeners`] to authorize node
+    /// client certificates naming `n<number>.<suffix>` (`0..=65,534`,
+    /// canonical decimal without leading zeros, exactly one such DNS SAN, and
+    /// no wildcard directly under the suffix). `None` by default.
+    pub admin_cluster_suffix: Option<String>,
+    /// Explicit DNS names of authorized operator client certificates accepted
+    /// on HTTPS listeners in [`ServerConfig::admin_listeners`] (non-wildcard
+    /// DNS names, compared without regard to ASCII case; a certificate must
+    /// carry exactly one matching DNS SAN and no wildcard). Empty by default.
+    ///
+    /// When both `admin_cluster_suffix` and `admin_operators` are unset, any
+    /// client certificate chaining to [`TlsSettings::with_admin_roots`] with
+    /// at least one strictly valid canonical DER non-wildcard DNS SAN (and no
+    /// wildcard DNS SAN) is accepted.
+    pub admin_operators: Vec<String>,
 }
 
 impl ServerConfig {
@@ -1093,6 +1121,66 @@ impl ServerConfig {
                  (limits.max_blob {}, max_credential {}), more than wire.max_blob_frame {}",
                 limits.max_blob, limits.max_credential, frame.max_blob_frame
             )));
+        }
+        Ok(())
+    }
+
+    /// Checks [`ServerConfig::admin_listeners`], [`ServerConfig::admin_cluster_suffix`],
+    /// and [`ServerConfig::admin_operators`].
+    ///
+    /// Every admin listener must refer to a configured HTTP, HTTPS, or HTTP/3
+    /// listener, must not also appear in [`ServerConfig::client_auth`], must
+    /// be bound to a loopback address (`127.0.0.0/8` or `::1`) or require a
+    /// client certificate (HTTPS with [`TlsSettings::with_admin_roots`]), and
+    /// must have a credential to verify (`admin_token` on loopback, or HTTPS
+    /// admin roots).
+    pub fn check_admin_listeners(&self) -> Result<(), ServerError> {
+        let _ = crate::admin::AdminCertPolicy::from_config(
+            self.admin_cluster_suffix.as_deref(),
+            &self.admin_operators,
+        )?;
+        let admin_roots = self.tls.as_ref().is_some_and(TlsSettings::has_admin_roots);
+        for &at in &self.admin_listeners {
+            let Some(listener) = self.listeners.get(at) else {
+                return Err(ServerError::Config(format!(
+                    "admin_listeners names listener {at}, but there are only {}",
+                    self.listeners.len()
+                )));
+            };
+            if !matches!(
+                listener.protocol,
+                Protocol::Http | Protocol::Https | Protocol::Http3
+            ) {
+                return Err(ServerError::Config(format!(
+                    "listener {at} speaks {:?}, which cannot answer {}",
+                    listener.protocol,
+                    crate::admin::RELOAD_TLS
+                )));
+            }
+            if self.client_auth.iter().any(|&(was, _)| was == at) {
+                return Err(ServerError::Config(format!(
+                    "listener {at} serves the operator's path, which checks the admin roots, \
+                     not those of client_auth: give the operator a listener of its own"
+                )));
+            }
+            let is_loopback = listener.addr.ip().is_loopback();
+            let has_mtls = admin_roots && listener.protocol == Protocol::Https;
+            if !is_loopback && !has_mtls {
+                return Err(ServerError::Config(format!(
+                    "admin listener {at} ({:?} on {}) is neither bound to a loopback address nor \
+                     configured to require a client certificate: every admin listener must bind \
+                     to a loopback address (127.0.0.0/8 or ::1) or speak HTTPS with admin roots \
+                     (with_admin_roots())",
+                    listener.protocol, listener.addr
+                )));
+            }
+            if self.admin_token.is_none() && !has_mtls {
+                return Err(ServerError::Config(format!(
+                    "listener {at} serves the operator's path ({:?}) and has no credential to \
+                     ask for: give admin_token, or admin roots on an HTTPS listener",
+                    listener.protocol
+                )));
+            }
         }
         Ok(())
     }
@@ -1257,6 +1345,8 @@ impl Default for ServerConfig {
             client_common_name: false,
             admin_token: None,
             clock_skew: Duration::from_secs(1),
+            admin_cluster_suffix: None,
+            admin_operators: Vec::new(),
         }
     }
 }
@@ -1495,5 +1585,112 @@ mod tests {
         config.edges = 4;
         config.buffer_pool = usize::MAX / 2;
         assert!(config.check_limits().is_err());
+    }
+
+    #[test]
+    fn admin_listeners_require_loopback_or_client_certificate_and_credential() {
+        let cert = TlsSettings::self_signed(&["localhost"]).unwrap();
+        let root = cert.cert_chain[0].clone();
+        let tls_no_admin = cert.clone();
+        let tls_mtls = cert.with_admin_roots(vec![root]);
+        let token = AdminToken::new("admin-config-test-token-0123456789").unwrap();
+
+        let check = |addr: &str, protocol: Protocol, tls: Option<TlsSettings>, with_token: bool| {
+            let mut config = ServerConfig {
+                listeners: vec![Listener {
+                    protocol,
+                    addr: addr.parse().unwrap(),
+                }],
+                admin_listeners: vec![0],
+                tls,
+                admin_token: with_token.then(|| token.clone()),
+                ..ServerConfig::default()
+            };
+            let res = config.check_admin_listeners();
+            // Ensure default new fields preserve clean defaults.
+            assert_eq!(config.admin_cluster_suffix, None);
+            assert!(config.admin_operators.is_empty());
+            config.admin_listeners.clear();
+            assert!(config.check_admin_listeners().is_ok());
+            res
+        };
+
+        // Allowed: IPv4 & IPv6 loopback plain HTTP with token, loopback HTTPS with mTLS or token.
+        for loopback in ["127.0.0.1:8080", "127.0.0.2:8080", "[::1]:8080"] {
+            assert!(
+                check(loopback, Protocol::Http, None, true).is_ok(),
+                "{loopback}"
+            );
+            assert!(
+                check(loopback, Protocol::Https, Some(tls_mtls.clone()), false).is_ok(),
+                "{loopback}"
+            );
+            assert!(
+                check(loopback, Protocol::Https, Some(tls_mtls.clone()), true).is_ok(),
+                "{loopback}"
+            );
+            assert!(
+                check(loopback, Protocol::Https, Some(tls_no_admin.clone()), true).is_ok(),
+                "{loopback}"
+            );
+            // Loopback without any credential is refused.
+            assert!(
+                check(loopback, Protocol::Http, None, false).is_err(),
+                "{loopback}"
+            );
+            assert!(
+                check(loopback, Protocol::Https, Some(tls_no_admin.clone()), false).is_err(),
+                "{loopback}"
+            );
+        }
+
+        // Allowed: non-loopback IPv4 & IPv6 HTTPS with admin roots (mTLS).
+        for remote in [
+            "0.0.0.0:8443",
+            "192.0.2.1:8443",
+            "[::]:8443",
+            "[2001:db8::1]:8443",
+            "[::ffff:127.0.0.1]:8443",
+        ] {
+            assert!(
+                check(remote, Protocol::Https, Some(tls_mtls.clone()), false).is_ok(),
+                "{remote}"
+            );
+            assert!(
+                check(remote, Protocol::Https, Some(tls_mtls.clone()), true).is_ok(),
+                "{remote}"
+            );
+
+            // Refused: non-loopback plain HTTP (with or without token / admin roots).
+            for (tls, tok) in [(None, false), (None, true), (Some(tls_mtls.clone()), true)] {
+                let err = check(remote, Protocol::Http, tls, tok)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("loopback") && err.contains("client certificate"),
+                    "{remote} HTTP: {err}"
+                );
+            }
+
+            // Refused: non-loopback HTTPS without admin roots (even with admin_token).
+            for tok in [false, true] {
+                let err = check(remote, Protocol::Https, Some(tls_no_admin.clone()), tok)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("loopback") && err.contains("client certificate"),
+                    "{remote} HTTPS no mTLS: {err}"
+                );
+            }
+
+            // Refused: non-loopback HTTP/3 (even with admin roots and token).
+            let err = check(remote, Protocol::Http3, Some(tls_mtls.clone()), true)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("loopback") && err.contains("client certificate"),
+                "{remote} HTTP/3: {err}"
+            );
+        }
     }
 }

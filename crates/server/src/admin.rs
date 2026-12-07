@@ -3,6 +3,9 @@
 //! the operator's paths served only on the listeners named in
 //! [`ServerConfig::admin_listeners`](crate::ServerConfig::admin_listeners):
 //!
+//! * `/admin/node`: report this node's number, cluster identity, and held
+//!   partitions with their roles from last-published runtime state (read-only,
+//!   never blocks an edge thread).
 //! * `/admin/reload-tls`: re-read TLS certificates, roots, and revocation lists
 //!   from their configured files.
 //! * `/admin/rotate-token-keys`: re-read token signing keys through the loader
@@ -37,7 +40,14 @@ use mio::Waker;
 use zr_core::Timestamp;
 use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_transport::{CertTable, ClientCerts, ServerCerts};
+use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
+use zr_transport::rustls;
+use zr_transport::rustls::client::danger::HandshakeSignatureValid;
+use zr_transport::rustls::client::verify_server_name;
+use zr_transport::rustls::server::ParsedCertificate;
+use zr_transport::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use zr_transport::rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use zr_transport::{CertTable, ClientCerts, ServerCerts, certificate_dns_names};
 use zr_web::error::{error_response, json_string, refusal_name};
 
 use crate::config::{AdminToken, TlsSettings};
@@ -45,6 +55,9 @@ use crate::error::ServerError;
 use crate::peer::{LAST_UNTRUSTED, PeerState, PeerTls};
 use crate::server::{Applied, ChangeError, ReloadKeysError, TokenOps};
 
+/// The operator's path that reports this node's number, cluster identity, and
+/// held partitions with their roles.
+pub(crate) const NODE: &str = "/admin/node";
 /// The operator's path that reloads the certificates from their files.
 pub(crate) const RELOAD_TLS: &str = "/admin/reload-tls";
 /// The operator's path that reloads token signing keys via the configured loader.
@@ -55,6 +68,9 @@ pub(crate) const RETIRE_TOKEN_KEYS: &str = "/admin/retire-token-keys";
 pub(crate) const REVOKE_TOKEN: &str = "/admin/revoke-token";
 /// The operator's path that clears a token id revocation.
 pub(crate) const UNREVOKE_TOKEN: &str = "/admin/unrevoke-token";
+
+/// Node number reserved to mean no node (65,535).
+pub(crate) const NO_NODE: u16 = u16::MAX;
 
 /// The header a request that changes something must carry: a form or a
 /// link on a page in a browser cannot send it.
@@ -101,9 +117,361 @@ impl TokenOpKind {
     }
 }
 
+/// One partition held by this node and its current membership role, as
+/// answered by `GET /admin/node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionRole {
+    /// Partition index.
+    pub(crate) partition: u32,
+    /// Role label (for example `"member"`, `"learner"`, `"retired"`,
+    /// `"primary"`, `"backup"`, or `"standalone"`).
+    pub(crate) role: String,
+}
+
+/// Non-blocking snapshot of this node's identity and held partitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NodeSnapshot {
+    /// Operator-assigned node number (`0..=65,534`), or `None` when not
+    /// configured as a numbered cluster node.
+    pub(crate) node: Option<u16>,
+    /// Cluster identity, or `None` when running standalone.
+    pub(crate) cluster: Option<u64>,
+    /// Partitions held by this node and their roles.
+    pub(crate) partitions: Vec<PartitionRole>,
+}
+
+/// Binding seam through which [`AdminBinding`] reads last-published runtime
+/// state without blocking an edge thread.
+///
+/// Membership-change endpoints attach the runtime's administration handle in
+/// `server.rs` by implementing this trait.
+pub(crate) trait AdminRuntime: Send + Sync {
+    /// Returns the latest published node identity and held partitions without
+    /// waiting on any partition thread or performing I/O.
+    fn node_snapshot(&self) -> NodeSnapshot;
+}
+
+/// [`AdminRuntime`] backed by a non-blocking snapshot closure.
+pub(crate) struct FnAdminRuntime<F>(F);
+
+impl<F> FnAdminRuntime<F>
+where
+    F: Fn() -> NodeSnapshot + Send + Sync,
+{
+    pub(crate) fn new(snapshot: F) -> Self {
+        Self(snapshot)
+    }
+}
+
+impl<F> AdminRuntime for FnAdminRuntime<F>
+where
+    F: Fn() -> NodeSnapshot + Send + Sync,
+{
+    fn node_snapshot(&self) -> NodeSnapshot {
+        (self.0)()
+    }
+}
+
+/// Authorization policy checked against the leaf client certificate presented
+/// on an HTTPS administration listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdminCertPolicy {
+    /// Lowercased cluster DNS suffix authorizing `n<number>.<suffix>` nodes.
+    cluster_suffix: Option<String>,
+    /// Lowercased explicit operator DNS names (non-wildcard, distinct).
+    operators: Vec<DnsName<'static>>,
+}
+
+impl AdminCertPolicy {
+    /// Validates and builds the administration client-certificate policy from
+    /// configuration fields.
+    pub(crate) fn from_config(
+        cluster_suffix: Option<&str>,
+        operators: &[String],
+    ) -> Result<AdminCertPolicy, ServerError> {
+        let cluster_suffix = match cluster_suffix {
+            Some(suffix) => Some(validate_cluster_suffix(suffix)?),
+            None => None,
+        };
+        let mut parsed_ops: Vec<DnsName<'static>> = Vec::with_capacity(operators.len());
+        for raw in operators {
+            let name = validate_operator_name(raw)?;
+            if parsed_ops
+                .iter()
+                .any(|existing| existing.as_ref().eq_ignore_ascii_case(name.as_ref()))
+            {
+                return Err(ServerError::Config(format!(
+                    "admin_operators lists {raw:?} more than once"
+                )));
+            }
+            if let Some(suffix) = &cluster_suffix
+                && label_under_suffix(name.as_ref(), suffix)
+                    .and_then(parse_node_label)
+                    .is_some()
+            {
+                return Err(ServerError::Config(format!(
+                    "admin_operators entry {raw:?} overlaps the node name namespace under \
+                     admin_cluster_suffix {suffix:?}"
+                )));
+            }
+            parsed_ops.push(name);
+        }
+        Ok(AdminCertPolicy {
+            cluster_suffix,
+            operators: parsed_ops,
+        })
+    }
+
+    /// Whether `cert` names an authorized node or operator identity using
+    /// strict canonical DER subject alternative name parsing and `rustls`
+    /// name verification.
+    pub(crate) fn allows(&self, cert: &CertificateDer<'_>) -> bool {
+        let Ok(parsed) = ParsedCertificate::try_from(cert) else {
+            return false;
+        };
+        let Some(dns_names) = certificate_dns_names(cert) else {
+            return false;
+        };
+        let has_any_wildcard = dns_names.iter().any(|dns| dns.contains('*'));
+
+        if self.cluster_suffix.is_none() && self.operators.is_empty() {
+            if dns_names.is_empty() || has_any_wildcard {
+                return false;
+            }
+            let mut verified_any = false;
+            for dns in &dns_names {
+                let trimmed = dns.strip_suffix('.').unwrap_or(dns);
+                let Ok(name) = DnsName::try_from(trimmed) else {
+                    return false;
+                };
+                let lower = name.to_lowercase_owned();
+                if verify_server_name(&parsed, &ServerName::DnsName(lower)).is_ok() {
+                    verified_any = true;
+                }
+            }
+            return verified_any;
+        }
+
+        let mut node_found: Option<u16> = None;
+        if let Some(suffix) = &self.cluster_suffix {
+            for dns in &dns_names {
+                let Some(label) = label_under_suffix(dns, suffix) else {
+                    continue;
+                };
+                if label.contains('*') {
+                    return false;
+                }
+                if let Some(node) = parse_node_label(label) {
+                    if node_found.is_some() {
+                        return false;
+                    }
+                    node_found = Some(node);
+                }
+            }
+        }
+
+        let mut op_found: Option<&DnsName<'static>> = None;
+        if !self.operators.is_empty() {
+            for dns in &dns_names {
+                let trimmed = dns.strip_suffix('.').unwrap_or(dns);
+                if let Some(op) = self
+                    .operators
+                    .iter()
+                    .find(|op| trimmed.eq_ignore_ascii_case(op.as_ref()))
+                {
+                    if op_found.is_some() {
+                        return false;
+                    }
+                    op_found = Some(op);
+                }
+                if dns.contains('*')
+                    && self.operators.iter().any(|op| {
+                        op.as_ref().split_once('.').is_some_and(|(_, parent)| {
+                            label_under_suffix(dns, parent).is_some_and(|label| label.contains('*'))
+                        })
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+
+        match (node_found, op_found) {
+            (Some(node), None) => {
+                let Some(suffix) = self.cluster_suffix.as_deref() else {
+                    return false;
+                };
+                let Ok(expected) = DnsName::try_from(format!("n{node}.{suffix}")) else {
+                    return false;
+                };
+                verify_server_name(&parsed, &ServerName::DnsName(expected)).is_ok()
+            }
+            (None, Some(op)) => {
+                !has_any_wildcard
+                    && verify_server_name(&parsed, &ServerName::DnsName(op.clone())).is_ok()
+            }
+            (Some(_), Some(_)) | (None, None) => false,
+        }
+    }
+}
+
+/// Wraps a reloadable [`ClientCertVerifier`] for HTTPS administration
+/// listeners so any presented client certificate must both chain to the admin
+/// roots and satisfy [`AdminCertPolicy`] during the TLS handshake before any
+/// request bytes are read.
+#[derive(Debug)]
+pub(crate) struct AdminCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: Arc<AdminCertPolicy>,
+}
+
+impl AdminCertVerifier {
+    pub(crate) fn new(
+        inner: Arc<dyn ClientCertVerifier>,
+        policy: Arc<AdminCertPolicy>,
+    ) -> Arc<dyn ClientCertVerifier> {
+        Arc::new(Self { inner, policy })
+    }
+}
+
+impl ClientCertVerifier for AdminCertVerifier {
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        if !self.policy.allows(end_entity) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Validates a cluster DNS suffix and returns its lowercased form.
+fn validate_cluster_suffix(suffix: &str) -> Result<String, ServerError> {
+    if suffix.is_empty() || suffix.contains('*') || suffix.starts_with('.') || suffix.ends_with('.')
+    {
+        return Err(ServerError::Config(format!(
+            "{suffix:?} is not a valid cluster DNS suffix"
+        )));
+    }
+    let dns = DnsName::try_from(suffix)
+        .map_err(|_| ServerError::Config(format!("{suffix:?} is not a DNS name")))?
+        .to_lowercase_owned();
+    let lower = dns.as_ref();
+    if DnsName::try_from(format!("n{}.{lower}", NO_NODE - 1)).is_err() {
+        return Err(ServerError::Config(format!(
+            "cluster DNS suffix {suffix:?} is too long for node names"
+        )));
+    }
+    Ok(lower.to_string())
+}
+
+/// Validates an explicit operator DNS name and returns its lowercased form.
+fn validate_operator_name(name: &str) -> Result<DnsName<'static>, ServerError> {
+    if name.is_empty() || name.contains('*') || name.starts_with('.') || name.ends_with('.') {
+        return Err(ServerError::Config(format!(
+            "{name:?} is not a valid operator DNS name"
+        )));
+    }
+    DnsName::try_from(name)
+        .map(DnsName::to_lowercase_owned)
+        .map_err(|_| ServerError::Config(format!("{name:?} is not a DNS name")))
+}
+
+/// The single leftmost label of `dns` when `dns` lies directly under `suffix`
+/// (case-insensitive ASCII, ignoring one optional trailing dot).
+fn label_under_suffix<'a>(dns: &'a str, suffix: &str) -> Option<&'a str> {
+    let dns = dns.strip_suffix('.').unwrap_or(dns);
+    let (label, rest) = dns.split_once('.')?;
+    (!label.is_empty() && rest.eq_ignore_ascii_case(suffix)).then_some(label)
+}
+
+/// Parses a canonical node label `n<number>` (case-insensitive `n`, decimal
+/// digits without leading zeros, `0..=65,534`).
+fn parse_node_label(label: &str) -> Option<u16> {
+    let digits = label.strip_prefix(['n', 'N'])?;
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    let node: u16 = digits.parse().ok()?;
+    (node != NO_NODE).then_some(node)
+}
+
+/// Formats `snapshot` as the JSON payload returned by `GET /admin/node`.
+fn format_node_report(mut snapshot: NodeSnapshot) -> String {
+    snapshot.partitions.sort_by_key(|p| p.partition);
+    let mut out = String::with_capacity(64 + snapshot.partitions.len().saturating_mul(32));
+    out.push_str("{\"node\":");
+    match snapshot.node.filter(|&n| n != NO_NODE) {
+        Some(node) => {
+            let _ = write!(out, "{node}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"cluster\":");
+    match snapshot.cluster {
+        Some(cluster) => {
+            let _ = write!(out, "{cluster}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"partitions\":[");
+    for (i, part) in snapshot.partitions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"partition\":{},\"role\":", part.partition);
+        json_string(&mut out, &part.role);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 /// Which operator route an HTTP request matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
+    Node,
     ReloadTls,
     Token(TokenOpKind),
 }
@@ -111,6 +479,7 @@ enum Route {
 impl Route {
     fn from_path(path: &str) -> Option<Route> {
         match path {
+            NODE => Some(Route::Node),
             RELOAD_TLS => Some(Route::ReloadTls),
             ROTATE_TOKEN_KEYS => Some(Route::Token(TokenOpKind::Rotate)),
             RETIRE_TOKEN_KEYS => Some(Route::Token(TokenOpKind::Retire)),
@@ -908,27 +1277,41 @@ fn format_token_report(state: &TokenState, job: Option<u64>, outcome: &TokenOutc
     out
 }
 
-/// The operator's path, `/admin/reload-tls`.
+/// The operator's administration binding mounted on `admin_listeners`.
 pub(crate) struct AdminBinding {
     admin: Arc<Admin>,
-    /// The token a request may prove itself with.
+    runtime: Arc<dyn AdminRuntime>,
+    /// The token a request may prove itself with on loopback listeners.
     token: Option<AdminToken>,
+    /// Whether this listener is bound to a non-loopback address and therefore
+    /// requires an authorized client certificate rather than a bearer token.
+    require_cert: bool,
 }
 
 impl AdminBinding {
-    pub(crate) fn new(admin: Arc<Admin>, token: Option<AdminToken>) -> AdminBinding {
-        AdminBinding { admin, token }
+    pub(crate) fn new(
+        admin: Arc<Admin>,
+        runtime: Arc<dyn AdminRuntime>,
+        token: Option<AdminToken>,
+        require_cert: bool,
+    ) -> AdminBinding {
+        AdminBinding {
+            admin,
+            runtime,
+            token,
+            require_cert,
+        }
     }
 
-    /// Whether the request carries a credential: the token, as
-    /// `authorization: Bearer <token>`, or a client certificate the
-    /// handshake checked against the admin roots. Only the HTTPS listeners
-    /// of the operator's path ask for a certificate, and only against the
-    /// admin roots, so any certificate on a connection here is one of
-    /// theirs.
+    /// Whether the request carries a credential: an authorized client
+    /// certificate checked against the admin roots and [`AdminCertPolicy`], or
+    /// (on loopback listeners only) `authorization: Bearer <token>`.
     fn proved(&self, request: &HttpRequest, conn: &ConnInfo) -> bool {
         if conn.client_certificate {
             return true;
+        }
+        if self.require_cert {
+            return false;
         }
         let (Some(token), Some(given)) = (&self.token, request.headers.get("authorization")) else {
             return false;
@@ -1293,13 +1676,43 @@ impl AdminBinding {
             .header("cache-control", "no-store"));
         }
         if !self.proved(head, conn) {
-            return Err(error_response(
-                401,
-                "unauthorized",
-                "the operator's path needs the operator's token or certificate",
-            )
-            .header("www-authenticate", "Bearer")
-            .header("cache-control", "no-store"));
+            let response = if self.require_cert {
+                error_response(
+                    401,
+                    "unauthorized",
+                    "a non-loopback administration listener requires an authorized client \
+                     certificate",
+                )
+            } else {
+                error_response(
+                    401,
+                    "unauthorized",
+                    "the operator's path needs the operator's token or certificate",
+                )
+                .header("www-authenticate", "Bearer")
+            };
+            return Err(response.header("cache-control", "no-store"));
+        }
+        if route == Route::Node {
+            return match head.method_str() {
+                "GET" | "HEAD" => {
+                    if !head.query.is_empty() {
+                        Err(
+                            error_response(400, "badrequest", "node takes no query parameters")
+                                .header("cache-control", "no-store"),
+                        )
+                    } else {
+                        Ok(route)
+                    }
+                }
+                _ => Err(error_response(
+                    405,
+                    "methodnotallowed",
+                    "use GET or HEAD to read node identity and partition roles",
+                )
+                .header("allow", "GET, HEAD")
+                .header("cache-control", "no-store")),
+            };
         }
         match head.method_str() {
             "POST" => {
@@ -1364,7 +1777,7 @@ impl HttpBinding for AdminBinding {
             return Some(0);
         }
         match Route::from_path(head.path_str()) {
-            Some(Route::ReloadTls | Route::Token(TokenOpKind::Rotate)) => Some(0),
+            Some(Route::Node | Route::ReloadTls | Route::Token(TokenOpKind::Rotate)) => Some(0),
             Some(Route::Token(TokenOpKind::Retire)) => Some(MAX_RETIRE_BODY),
             Some(Route::Token(TokenOpKind::Revoke)) => Some(MAX_REVOKE_BODY),
             Some(Route::Token(TokenOpKind::Unrevoke)) => Some(MAX_UNREVOKE_BODY),
@@ -1377,39 +1790,36 @@ impl HttpBinding for AdminBinding {
             Ok(route) => route,
             Err(resp) => return Step::Respond(resp),
         };
-        let answer = match request.method_str() {
-            "POST" => match route {
-                Route::ReloadTls => match job_of(&request) {
-                    Err(refused) => refused,
-                    Ok(job) => match self.admin.ask_tls(job) {
-                        Some(number) => HttpResponse::json(202, format!("{{\"reload\":{number}}}")),
-                        None => error_response(
-                            503,
-                            "unavailable",
-                            "too many reloads with files of their own wait already",
-                        ),
-                    },
-                },
-                Route::Token(kind) => match token_job_of(kind, &request) {
-                    Err(refused) => refused,
-                    Ok(job) => match self.admin.ask_token(kind, job) {
-                        Some(number) => HttpResponse::json(202, format!("{{\"job\":{number}}}")),
-                        None => error_response(
-                            503,
-                            "unavailable",
-                            "too many token admin jobs wait already",
-                        ),
-                    },
+        let answer = match (request.method_str(), route) {
+            ("POST", Route::ReloadTls) => match job_of(&request) {
+                Err(refused) => refused,
+                Ok(job) => match self.admin.ask_tls(job) {
+                    Some(number) => HttpResponse::json(202, format!("{{\"reload\":{number}}}")),
+                    None => error_response(
+                        503,
+                        "unavailable",
+                        "too many reloads with files of their own wait already",
+                    ),
                 },
             },
-            "GET" | "HEAD" => match route {
-                Route::ReloadTls => HttpResponse::json(200, self.admin.report_tls()),
-                Route::Token(kind) => match query_job_id(&request) {
-                    Err(refused) => refused,
-                    Ok(id) => self.admin.report_token(kind, id),
+            ("POST", Route::Token(kind)) => match token_job_of(kind, &request) {
+                Err(refused) => refused,
+                Ok(job) => match self.admin.ask_token(kind, job) {
+                    Some(number) => HttpResponse::json(202, format!("{{\"job\":{number}}}")),
+                    None => {
+                        error_response(503, "unavailable", "too many token admin jobs wait already")
+                    }
                 },
             },
-            _ => unreachable!("validated by check_head"),
+            ("GET" | "HEAD", Route::Node) => {
+                HttpResponse::json(200, format_node_report(self.runtime.node_snapshot()))
+            }
+            ("GET" | "HEAD", Route::ReloadTls) => HttpResponse::json(200, self.admin.report_tls()),
+            ("GET" | "HEAD", Route::Token(kind)) => match query_job_id(&request) {
+                Err(refused) => refused,
+                Ok(id) => self.admin.report_token(kind, id),
+            },
+            _ => error_response(405, "methodnotallowed", "method not allowed"),
         };
         Step::Respond(answer.header("cache-control", "no-store"))
     }
@@ -1779,5 +2189,171 @@ mod tests {
         assert_eq!(clients.lookups(), 3);
         server.shutdown();
         runtime.shutdown();
+    }
+
+    #[test]
+    fn admin_cert_policy_validates_node_operator_and_canonical_der_rules() {
+        use super::{AdminCertPolicy, NO_NODE, NodeSnapshot, PartitionRole, format_node_report};
+        use rcgen::SanType;
+
+        let ia5 = |text: &str| rcgen::Ia5String::try_from(text).unwrap();
+        let ca = authority();
+        let cert_for = |names: &[&str]| issue(&ca, names).0.remove(0);
+
+        // Suffix-only policy: accepts canonical n<0..=65534>.<suffix> once without wildcards.
+        let suffix = AdminCertPolicy::from_config(Some("ZR.Example.Test"), &[]).unwrap();
+        assert!(suffix.allows(&cert_for(&["n0.zr.example.test"])));
+        assert!(suffix.allows(&cert_for(&["N42.ZR.EXAMPLE.TEST"])));
+        assert!(suffix.allows(&cert_for(&["n65534.zr.example.test"])));
+        assert!(suffix.allows(&cert_for(&[
+            "n7.zr.example.test",
+            "api.zr.example.test",
+            "other.example.net",
+            "*.other.example.net",
+            "sub.n8.zr.example.test",
+        ])));
+        for bad in [
+            &[][..],
+            &["ops.zr.example.test"],
+            &["n0.other.example.test"],
+            &["n0.zr.example.test", "n1.zr.example.test"],
+            &["n0.zr.example.test", "N1.ZR.EXAMPLE.TEST"],
+            &["n0.zr.example.test", "n0.zr.example.test"],
+            &["*.zr.example.test"],
+            &["n0.zr.example.test", "*.zr.example.test"],
+            &["n0.zr.example.test", "n*.zr.example.test"],
+            &["n65535.zr.example.test"],
+            &["n65536.zr.example.test"],
+            &["n00.zr.example.test"],
+            &["n01.zr.example.test"],
+            &["n.zr.example.test"],
+            &["127.0.0.1"],
+        ] {
+            assert!(
+                !suffix.allows(&cert_for(bad)),
+                "expected suffix policy refusal for {bad:?}"
+            );
+        }
+
+        // Substring traps: literal node name in CN, URI SAN, or RFC822 SAN must never authorize.
+        let cn_only = issue_with(&ca, &[], |params| {
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "n0.zr.example.test");
+        })
+        .0
+        .remove(0);
+        assert!(!suffix.allows(&cn_only));
+        let non_dns_sans = issue_with(&ca, &[], |params| {
+            params.subject_alt_names = vec![
+                SanType::URI(ia5("https://n0.zr.example.test/admin")),
+                SanType::Rfc822Name(ia5("ops@n0.zr.example.test")),
+                SanType::IpAddress("127.0.0.1".parse().unwrap()),
+            ];
+        })
+        .0
+        .remove(0);
+        assert!(!suffix.allows(&non_dns_sans));
+
+        // Malformed / non-canonical DER blobs fail closed without panicking.
+        assert!(!suffix.allows(&CertificateDer::from(Vec::new())));
+        assert!(!suffix.allows(&CertificateDer::from(b"n0.zr.example.test".to_vec())));
+        let mut truncated = cert_for(&["n0.zr.example.test"]).as_ref().to_vec();
+        truncated.pop();
+        assert!(!suffix.allows(&CertificateDer::from(truncated)));
+
+        // Operator-only policy: exact single match, case-insensitive, zero wildcards.
+        let ops = AdminCertPolicy::from_config(
+            None,
+            &["Alice.Ops.Test".to_string(), "bob.ops.test".to_string()],
+        )
+        .unwrap();
+        assert!(ops.allows(&cert_for(&["alice.ops.test"])));
+        assert!(ops.allows(&cert_for(&["BOB.OPS.TEST"])));
+        assert!(ops.allows(&cert_for(&["alice.ops.test", "extra.other.test"])));
+        for bad in [
+            &[][..],
+            &["carol.ops.test"],
+            &["n0.zr.example.test"],
+            &["alice.ops.test", "bob.ops.test"],
+            &["alice.ops.test", "alice.ops.test"],
+            &["*.ops.test"],
+            &["alice.ops.test", "*.ops.test"],
+            &["alice.ops.test", "*.other.test"],
+        ] {
+            assert!(
+                !ops.allows(&cert_for(bad)),
+                "expected operator policy refusal for {bad:?}"
+            );
+        }
+
+        // Combined policy accepts either one node or one operator, never both or wildcard overlap.
+        let combined =
+            AdminCertPolicy::from_config(Some("zr.example.test"), &["ops.admin.test".to_string()])
+                .unwrap();
+        assert!(combined.allows(&cert_for(&["n3.zr.example.test"])));
+        assert!(combined.allows(&cert_for(&["ops.admin.test"])));
+        assert!(!combined.allows(&cert_for(&["n3.zr.example.test", "ops.admin.test"])));
+        assert!(!combined.allows(&cert_for(&["n3.zr.example.test", "*.admin.test"])));
+        assert!(!combined.allows(&cert_for(&["ops.admin.test", "*.zr.example.test"])));
+
+        // Default policy (neither suffix nor operators): requires valid non-wildcard DNS SAN.
+        let default = AdminCertPolicy::from_config(None, &[]).unwrap();
+        assert!(default.allows(&cert_for(&["ops.clients.test"])));
+        assert!(!default.allows(&cert_for(&["*.clients.test"])));
+        assert!(!default.allows(&cn_only));
+        assert!(!default.allows(&non_dns_sans));
+
+        // Configuration validation errors.
+        for bad_suffix in ["", "*.zr.test", ".zr.test", "zr.test.", "127.0.0.1"] {
+            assert!(AdminCertPolicy::from_config(Some(bad_suffix), &[]).is_err());
+        }
+        let label = "a".repeat(61);
+        let long_suffix = format!("{label}.{label}.{label}.{label}");
+        assert!(AdminCertPolicy::from_config(Some(&long_suffix), &[]).is_err());
+        for bad_op in ["", "*.ops.test", ".ops.test", "ops.test.", "127.0.0.1"] {
+            assert!(AdminCertPolicy::from_config(None, &[bad_op.to_string()]).is_err());
+        }
+        assert!(
+            AdminCertPolicy::from_config(None, &["ops.test".to_string(), "OPS.TEST".to_string()],)
+                .is_err()
+        );
+        assert!(
+            AdminCertPolicy::from_config(
+                Some("zr.example.test"),
+                &["n12.zr.example.test".to_string()],
+            )
+            .is_err()
+        );
+
+        // Node report formatting sorts partitions, escapes role strings, and masks NO_NODE.
+        let json = format_node_report(NodeSnapshot {
+            node: Some(7),
+            cluster: Some(42),
+            partitions: vec![
+                PartitionRole {
+                    partition: 2,
+                    role: "learner".to_string(),
+                },
+                PartitionRole {
+                    partition: 0,
+                    role: "primary".to_string(),
+                },
+            ],
+        });
+        assert_eq!(
+            json,
+            "{\"node\":7,\"cluster\":42,\"partitions\":[{\"partition\":0,\"role\":\"primary\"},{\"partition\":2,\"role\":\"learner\"}]}"
+        );
+        let standalone = format_node_report(NodeSnapshot {
+            node: Some(NO_NODE),
+            cluster: None,
+            partitions: Vec::new(),
+        });
+        assert_eq!(
+            standalone,
+            "{\"node\":null,\"cluster\":null,\"partitions\":[]}"
+        );
     }
 }
