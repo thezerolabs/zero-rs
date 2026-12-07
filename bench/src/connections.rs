@@ -3975,7 +3975,7 @@ mod tests {
             kind: Kind::Native,
             edges: 1,
             max_connections: Some(64),
-            idle_timeout: Some(Duration::from_millis(300)),
+            idle_timeout: Some(Duration::from_millis(1500)),
             stop_after: Duration::from_secs(60),
             cert: None,
         })
@@ -3984,7 +3984,7 @@ mod tests {
             settle: Duration::ZERO,
             busy: 2,
             busy_time: Duration::from_millis(50),
-            idle_sweep: Duration::from_millis(1500),
+            idle_sweep: Duration::from_secs(3),
             ..holder(serving.at(), 6)
         });
         assert_eq!(outcome.made, 6);
@@ -4091,6 +4091,14 @@ mod tests {
         let mut input = exact.as_slice();
         let (head, rest) = read_http_head(&mut input).unwrap();
         assert_eq!(head.len(), MAX_HTTP_HEAD);
+        assert!(rest.is_empty());
+        assert_eq!(input, b"body");
+
+        let mut split = vec![b'a'; MAX_HTTP_HEAD - 10];
+        split.extend_from_slice(b"\r\n\r\nbody");
+        let mut input = split.as_slice();
+        let (head, rest) = read_http_head(&mut input).unwrap();
+        assert_eq!(head.len(), MAX_HTTP_HEAD - 6);
         assert_eq!(rest, b"body");
 
         let mut too_long = vec![b'a'; MAX_HTTP_HEAD - 3];

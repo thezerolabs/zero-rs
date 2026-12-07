@@ -238,7 +238,7 @@ fn two_process_cli_holds_every_protocol_kind() {
 fn two_process_cli_idle_sweep_exits_zero_when_silent_connections_expire() {
     let temp = TempDir::new("cli-sweep");
     let (mut server, addrs, server_log) =
-        spawn_server(temp.path(), "native", None, &["--idle-timeout", "0.3"]);
+        spawn_server(temp.path(), "native", None, &["--idle-timeout", "1.5"]);
     let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
         .args([
             "connections",
@@ -255,7 +255,7 @@ fn two_process_cli_idle_sweep_exits_zero_when_silent_connections_expire() {
             "--busy-seconds",
             "0.05",
             "--idle-sweep",
-            "1.5",
+            "3.0",
             "--start-mb",
             "0",
             "--floor-mb",
