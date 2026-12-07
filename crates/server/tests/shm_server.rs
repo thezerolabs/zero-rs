@@ -600,9 +600,36 @@ fn shm_enforces_uid_policy_symlink_safety_invalid_handshake_and_slowloris_timeou
         .unwrap();
     assert!(Client::connect_shm_timeout(&uid_sock, Duration::from_secs(2)).is_err());
     wait_for("UID-rejected connection leaves 0 open slots", || {
-        total_open_connections(&uid_server) == 0 && uid_server.edge_stats()[0].accept_errors >= 1
+        let accept_errors: u64 = uid_server
+            .edge_stats()
+            .iter()
+            .map(|s| s.accept_errors)
+            .sum();
+        total_open_connections(&uid_server) == 0 && accept_errors >= 1
     });
     uid_server.shutdown();
+
+    // 2b. Default Frugal server refuses client-requested busy-poll (`ShmWakeMode::None`)
+    //     so clients cannot force 100% CPU spinning on frugal edges.
+    let frugal_sock = dir.socket("frugal-no-spin.sock");
+    let frugal_server = Server::builder(&rt)
+        .listen_shm(&frugal_sock)
+        .start()
+        .unwrap();
+    assert!(
+        Client::connect_shm_configured(
+            &frugal_sock,
+            ClientConfig::default(),
+            ShmWakeMode::None,
+            PeerUidRule::SameAsOwner,
+            Duration::from_secs(2),
+        )
+        .is_err()
+    );
+    wait_for("rejected no-wake client leaves 0 open slots", || {
+        total_open_connections(&frugal_server) == 0
+    });
+    frugal_server.shutdown();
 
     // 3. Invalid handshake magic, unexpected SCM_RIGHTS fd, and slowloris timeout.
     let hs_sock = dir.socket("hs.sock");

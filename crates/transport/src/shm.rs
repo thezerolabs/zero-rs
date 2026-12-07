@@ -1127,6 +1127,7 @@ pub fn accept_shm(
     let raw_cfg = ShmRawServerConfig {
         shm: config.shm,
         wake: config.wake,
+        allow_no_wake: true,
         peer_uid: config.peer_uid,
         dir: config.dir.clone(),
     };

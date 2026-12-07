@@ -14,7 +14,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::time::Duration;
 
@@ -63,14 +63,49 @@ pub(crate) struct UnixSocketId {
     ino: u64,
 }
 
+/// Whether `err` indicates a non-blocking Unix `connect` probe is still in
+/// flight (a live listener exists at the path).
+fn is_connect_in_progress(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const EINPROGRESS: i32 = 115;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    const EINPROGRESS: i32 = 36;
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    if err.raw_os_error() == Some(EINPROGRESS) {
+        return true;
+    }
+    false
+}
+
 /// Binds a non-blocking Unix-domain stream listener at `path` with POSIX
 /// permission mode `mode` (applied before `listen`) and listen queue length
 /// `backlog`.
 ///
 /// Refuses symlinks and non-socket files without modifying them. When a Unix
-/// socket already exists at `path`, probes it via `connect`: refuses with
-/// `AddrInUse` if a live listener responds (or cannot be proved stale), and
-/// removes only a stale socket (`ConnectionRefused` / `NotFound`).
+/// socket already exists at `path`, probes it via a non-blocking `connect`:
+/// refuses with `AddrInUse` if a live listener responds or the probe is in
+/// progress, and removes only a stale socket (`ConnectionRefused` / `NotFound`).
+/// Callers should place `path` inside an owner-only (`0o700`) directory so
+/// other local users cannot race path replacements between `bind` and `chmod`.
 pub(crate) fn unix(
     path: &Path,
     backlog: i32,
@@ -90,8 +125,11 @@ pub(crate) fn unix(
                     "refusing to bind shared-memory socket over a non-socket file",
                 ));
             }
-            match UnixStream::connect(path) {
-                Ok(_) => {
+            let probe_addr = SockAddr::unix(path)?;
+            let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            probe.set_nonblocking(true)?;
+            match probe.connect(&probe_addr) {
+                Ok(()) => {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         "shared-memory socket is already in use",
@@ -103,13 +141,30 @@ pub(crate) fn unix(
                         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
                     ) =>
                 {
-                    match fs::remove_file(path) {
-                        Ok(()) => {}
+                    match fs::symlink_metadata(path) {
+                        Ok(cur)
+                            if !cur.file_type().is_symlink()
+                                && cur.file_type().is_socket()
+                                && cur.dev() == meta.dev()
+                                && cur.ino() == meta.ino() =>
+                        {
+                            match fs::remove_file(path) {
+                                Ok(()) => {}
+                                Err(rm) if rm.kind() == io::ErrorKind::NotFound => {}
+                                Err(rm) => return Err(rm),
+                            }
+                        }
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "shared-memory socket path changed while removing stale socket",
+                            ));
+                        }
                         Err(rm) if rm.kind() == io::ErrorKind::NotFound => {}
                         Err(rm) => return Err(rm),
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                Err(err) if is_connect_in_progress(&err) => {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         "shared-memory socket is already in use",
@@ -125,36 +180,52 @@ pub(crate) fn unix(
     let addr = SockAddr::unix(path)?;
     let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     sock.bind(&addr)?;
-    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        let _ = fs::remove_file(path);
-        return Err(err);
-    }
-    if let Err(err) = sock.listen(backlog) {
-        let _ = fs::remove_file(path);
-        return Err(err);
-    }
-    if let Err(err) = sock.set_nonblocking(true) {
-        let _ = fs::remove_file(path);
-        return Err(err);
-    }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_socket() => meta,
+    // Capture the bound socket's `(dev, ino)` immediately before changing
+    // permissions so error cleanup only ever unlinks the socket we bound.
+    let id = match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_socket() => {
+            UnixSocketId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
         Ok(_) => {
-            let _ = fs::remove_file(path);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "bound shared-memory path is not a socket",
             ));
         }
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        remove_unix(path, id);
+        return Err(err);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta)
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_socket()
+                && meta.dev() == id.dev
+                && meta.ino() == id.ino => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared-memory socket path changed during bind",
+            ));
+        }
         Err(err) => {
-            let _ = fs::remove_file(path);
+            remove_unix(path, id);
             return Err(err);
         }
-    };
-    let id = UnixSocketId {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    };
+    }
+    if let Err(err) = sock.listen(backlog) {
+        remove_unix(path, id);
+        return Err(err);
+    }
+    if let Err(err) = sock.set_nonblocking(true) {
+        remove_unix(path, id);
+        return Err(err);
+    }
     Ok((UnixListener::from(sock), id))
 }
 

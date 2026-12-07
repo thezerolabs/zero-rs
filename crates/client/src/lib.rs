@@ -618,14 +618,23 @@ impl ShmStream {
                     Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
                         // Peer closed its wake write end; drain any final frame
                         // already published before reporting clean EOF.
-                        self.rx_pos = 0;
-                        return match self.rx.try_read(&mut self.rx_buf) {
-                            Ok(ReadStatus::Frame) if !self.rx_buf.is_empty() => {
-                                Ok(self.take_staged(dst))
+                        loop {
+                            self.rx_pos = 0;
+                            match self.rx.try_read(&mut self.rx_buf) {
+                                Ok(ReadStatus::Frame) if self.rx_buf.is_empty() => {
+                                    empty_frames += 1;
+                                    if empty_frames >= Self::MAX_EMPTY_FRAMES {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "peer sent too many consecutive empty shared-memory frames",
+                                        ));
+                                    }
+                                }
+                                Ok(ReadStatus::Frame) => return Ok(self.take_staged(dst)),
+                                Ok(ReadStatus::Closed | ReadStatus::Empty) => return Ok(0),
+                                Err(e) => return Err(shm_to_io(e)),
                             }
-                            Ok(ReadStatus::Frame | ReadStatus::Closed | ReadStatus::Empty) => Ok(0),
-                            Err(e) => Err(shm_to_io(e)),
-                        };
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -671,8 +680,12 @@ impl ShmStream {
                     if written > 0 {
                         break;
                     }
-                    if let Some(wake) = &self.wake {
-                        let _ = wake.notify();
+                    if (spins == 0 || spins > 64)
+                        && let Some(wake) = &self.wake
+                        && let Err(err) = wake.notify()
+                        && err.kind() == io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
                     }
                     if self.nonblocking {
                         return Err(io::Error::new(
@@ -1106,8 +1119,19 @@ impl Client {
     ) -> io::Result<Client> {
         let path = path.as_ref();
         let deadline = Instant::now().checked_add(timeout);
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(timed_out("timed out during shared-memory handshake"));
+        }
         let sock = UnixStream::connect(path)?;
-        let hs_wait = deadline.map(|dl| left_until(dl).min(SOCKET_WAIT_MOST));
+        let hs_wait = match deadline {
+            Some(dl) => {
+                if Instant::now() >= dl {
+                    return Err(timed_out("timed out during shared-memory handshake"));
+                }
+                Some(left_until(dl).min(SOCKET_WAIT_MOST))
+            }
+            None => None,
+        };
         sock.set_read_timeout(hs_wait)?;
         sock.set_write_timeout(hs_wait)?;
         let raw_cfg = ShmRawClientConfig {
@@ -1115,8 +1139,18 @@ impl Client {
             peer_uid,
             ..ShmRawClientConfig::default()
         };
-        let raw = connect_shm_raw(&sock, &raw_cfg).map_err(shm_to_io)?;
+        let raw = connect_shm_raw(&sock, &raw_cfg).map_err(|err| {
+            let io_err = shm_to_io(err);
+            if deadline.is_some() && is_timeout(&io_err) {
+                timed_out("timed out during shared-memory handshake")
+            } else {
+                io_err
+            }
+        })?;
         drop(sock);
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(timed_out("timed out during shared-memory handshake"));
+        }
         let (tx, rx) = raw.mapping.split();
         let stream = ClientStream::Shm(Box::new(ShmStream::new(tx, rx, raw.wake)));
         let hello_wait = deadline.map_or(timeout, left_until);

@@ -1149,7 +1149,9 @@ pub struct ServerConfig {
     /// symlinks or non-socket files at the path, removes only stale sockets
     /// with no live listener, authenticates peers with
     /// [`ServerConfig::shm_peer_uid`], and serves the unchanged native (`zr1`)
-    /// protocol over per-connection shared-memory ring pairs.
+    /// protocol over per-connection shared-memory ring pairs. Operators should
+    /// place `shm_path` inside an owner-only (`0o700`) directory so other local
+    /// users cannot race path replacements between `bind` and `chmod`.
     pub shm_path: Option<PathBuf>,
     /// Per-ring byte capacity (`c2s` and `s2c`) for shared-memory connections
     /// accepted on [`ServerConfig::shm_path`]. Must be a power of two in

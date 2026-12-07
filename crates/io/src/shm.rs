@@ -1953,9 +1953,13 @@ impl fmt::Debug for ShmWake {
 }
 
 #[cfg(target_os = "linux")]
-fn check_pipe_access(fd: RawFd, expected: libc::c_int, msg: &'static str) -> io::Result<()> {
+fn check_pipe_access(
+    fd: BorrowedFd<'_>,
+    expected: libc::c_int,
+    msg: &'static str,
+) -> io::Result<()> {
     // SAFETY: `F_GETFL` reads flags on an open descriptor owned by the caller.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -2083,12 +2087,12 @@ impl ShmWake {
         #[cfg(target_os = "linux")]
         {
             check_pipe_access(
-                read_fd.as_raw_fd(),
+                read_fd.as_fd(),
                 libc::O_RDONLY,
                 "wake read descriptor is not read-only",
             )?;
             check_pipe_access(
-                write_fd.as_raw_fd(),
+                write_fd.as_fd(),
                 libc::O_WRONLY,
                 "wake write descriptor is not write-only",
             )?;
@@ -2327,10 +2331,16 @@ pub enum ShmWakeMode {
     /// [`ShmWake::pipe_pair`], where each endpoint holds only its own read
     /// end and write end).
     ///
-    /// Because the read and write ends of a Unix pipe refer to distinct kernel
-    /// open file descriptions, an untrusted peer cannot clear `O_NONBLOCK` on
-    /// the local endpoint's polled descriptors. This is the safe default on
-    /// both Linux and non-Linux Unix platforms.
+    /// On the server side, the server creates both pipes and transfers only
+    /// `c2s_write` and `s2c_read` to the client, dropping its copies
+    /// immediately; because the read and write ends of a Unix pipe refer to
+    /// distinct kernel open file descriptions, an untrusted client cannot
+    /// clear `O_NONBLOCK` on the server's polled `c2s_read` or `s2c_write`
+    /// descriptors. On the client side, a trusted server provides distinct
+    /// pipe ends with the same isolation (a hostile server that deliberately
+    /// retained a duplicate of the transferred fd would still share that end's
+    /// open file description). This is the safe default on both Linux and
+    /// non-Linux Unix platforms.
     #[default]
     Enabled,
     /// Linux `eventfd` wakeup pair (`[map, c2s_eventfd, s2c_eventfd]`) when
@@ -2383,7 +2393,7 @@ enum LinkWakeKind {
 /// on both Linux and non-Linux Unix platforms so each endpoint holds only its
 /// own read and write pipe ends (distinct kernel open file descriptions). On
 /// Linux, trusted peers may also construct an `eventfd`-backed pair via
-/// [`ShmLinkWake::pair_eventfd`] or [`ShmLinkWake::from_eventfds`].
+/// `ShmLinkWake::pair_eventfd` or `ShmLinkWake::from_eventfds`.
 #[derive(Debug)]
 pub struct ShmLinkWake {
     kind: LinkWakeKind,
@@ -2437,7 +2447,7 @@ impl ShmLinkWake {
     pub fn rx_fd(&self) -> BorrowedFd<'_> {
         match &self.kind {
             #[cfg(target_os = "linux")]
-            LinkWakeKind::EventFd { rx, .. } => rx.as_fd(),
+            LinkWakeKind::EventFd { rx, .. } => rx.read_fd(),
             LinkWakeKind::Pipe(inner) => inner.read_fd(),
         }
     }
@@ -2446,7 +2456,7 @@ impl ShmLinkWake {
     pub fn tx_fd(&self) -> BorrowedFd<'_> {
         match &self.kind {
             #[cfg(target_os = "linux")]
-            LinkWakeKind::EventFd { tx, .. } => tx.as_fd(),
+            LinkWakeKind::EventFd { tx, .. } => tx.write_fd(),
             LinkWakeKind::Pipe(inner) => inner.write_fd(),
         }
     }
@@ -2487,6 +2497,13 @@ pub struct ShmRawServerConfig {
     pub shm: ShmConfig,
     /// Maximum wake mode offered by the server.
     pub wake: ShmWakeMode,
+    /// Whether a client requesting [`ShmWakeMode::None`] (busy-poll) is
+    /// accepted when [`ShmRawServerConfig::wake`] is not [`ShmWakeMode::None`].
+    ///
+    /// Defaults to `true` for standalone handshake callers; event-loop servers
+    /// running a frugal profile should set this to `false` so local clients
+    /// cannot force an edge thread into busy-polling.
+    pub allow_no_wake: bool,
     /// Peer UID authorization rule checked before transmitting the mapping fd.
     pub peer_uid: PeerUidRule,
     /// Optional directory for an unlinked file-backed mapping created with
@@ -2499,6 +2516,7 @@ impl Default for ShmRawServerConfig {
         ShmRawServerConfig {
             shm: ShmConfig::default(),
             wake: ShmWakeMode::Enabled,
+            allow_no_wake: true,
             peer_uid: PeerUidRule::SameAsOwner,
             dir: None,
         }
@@ -2566,11 +2584,38 @@ fn negotiate_wake_mode(server: ShmWakeMode, client: ShmWakeMode) -> ShmWakeMode 
     }
 }
 
+fn check_server_peer_uid_early(rule: PeerUidRule, peer_cred: PeerCred) -> Result<(), ShmError> {
+    match rule {
+        PeerUidRule::Exact(expected) if peer_cred.uid != expected => {
+            Err(ShmError::Permissions("peer uid rejected by server policy"))
+        }
+        PeerUidRule::SameAsOwner => {
+            // SAFETY: `geteuid` takes no pointers and always succeeds on Unix.
+            #[allow(
+                clippy::unnecessary_cast,
+                reason = "uid_t width may vary across Unix platforms"
+            )]
+            let euid = unsafe { libc::geteuid() } as u32;
+            if peer_cred.uid != euid {
+                return Err(ShmError::Permissions(
+                    "peer uid does not match server effective uid",
+                ));
+            }
+            Ok(())
+        }
+        PeerUidRule::Exact(_) | PeerUidRule::Any => Ok(()),
+    }
+}
+
 fn prepare_server_response(
     config: &ShmRawServerConfig,
     peer_cred: PeerCred,
     client_wake: ShmWakeMode,
 ) -> Result<PreparedServerResponse, ShmError> {
+    if client_wake == ShmWakeMode::None && config.wake != ShmWakeMode::None && !config.allow_no_wake
+    {
+        return Err(ShmError::Protocol("server requires wakeup descriptors"));
+    }
     let (mapping, map_fd) = match &config.dir {
         Some(dir) => ShmMapping::create_in(dir, config.shm)?,
         None => ShmMapping::create(config.shm)?,
@@ -2653,11 +2698,7 @@ pub fn accept_shm_raw(
 ) -> Result<ShmRawHandshake, ShmError> {
     let _ = config.shm.validate()?;
     let peer_cred = peer_credentials(stream)?;
-    if let PeerUidRule::Exact(expected) = config.peer_uid
-        && peer_cred.uid != expected
-    {
-        return Err(ShmError::Permissions("peer uid rejected by server policy"));
-    }
+    check_server_peer_uid_early(config.peer_uid, peer_cred)?;
 
     let req = read_exact_no_fds(stream)?;
     let client_wake = decode_request(&req)?;
@@ -2719,17 +2760,14 @@ impl ShmServerHandshake {
     /// Starts a non-blocking server handshake over `stream`.
     ///
     /// Validates `config.shm`, ensures `stream` is non-blocking, queries
-    /// kernel [`peer_credentials`], and enforces [`PeerUidRule::Exact`]
+    /// kernel [`peer_credentials`], and enforces [`PeerUidRule::Exact`] and
+    /// [`PeerUidRule::SameAsOwner`] (against the process's effective UID)
     /// immediately before reading any client bytes or allocating a mapping.
     pub fn new(stream: UnixStream, config: ShmRawServerConfig) -> Result<Self, ShmError> {
         let _ = config.shm.validate()?;
         stream.set_nonblocking(true)?;
         let peer_cred = peer_credentials(&stream)?;
-        if let PeerUidRule::Exact(expected) = config.peer_uid
-            && peer_cred.uid != expected
-        {
-            return Err(ShmError::Permissions("peer uid rejected by server policy"));
-        }
+        check_server_peer_uid_early(config.peer_uid, peer_cred)?;
         Ok(ShmServerHandshake {
             stream,
             config,
@@ -2762,8 +2800,20 @@ impl ShmServerHandshake {
     ///
     /// Returns `Ok(None)` when waiting for more socket readiness,
     /// `Ok(Some(handshake))` once the response and descriptors have been sent,
-    /// or `Err` on protocol, permission, or I/O failure.
+    /// or `Err` on protocol, permission, or I/O failure. Any non-`WouldBlock`
+    /// error latches the handshake permanently finished and releases any
+    /// staged descriptors.
     pub fn step(&mut self) -> Result<Option<ShmRawHandshake>, ShmError> {
+        match self.step_inner() {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.phase = ServerHandshakePhase::Done;
+                Err(err)
+            }
+        }
+    }
+
+    fn step_inner(&mut self) -> Result<Option<ShmRawHandshake>, ShmError> {
         loop {
             match &mut self.phase {
                 ServerHandshakePhase::ReadReq { buf, filled } => {
@@ -2941,12 +2991,17 @@ pub fn connect_shm_raw(
         .next()
         .ok_or(ShmError::Protocol("missing mapping descriptor"))?;
 
-    // Pre-validate descriptor type, owner UID, and exact byte length via
-    // `fstat` strictly before calling `mmap` so a hostile server cannot coax
-    // the client into mapping an oversized or foreign-owned file. Post-attach
-    // header and owner UID checks below remain authoritative (after Linux
-    // `F_GET_SEALS` verification inside `ShmMapping::attach`).
+    // On Linux (unless unsealed mappings were explicitly allowed), verify
+    // `memfd` size seals strictly before calling `fstat` so a hostile server
+    // cannot shrink the file between size validation and `mmap`. Pre-validate
+    // descriptor type, owner UID, and exact byte length via `fstat` strictly
+    // before calling `mmap` so a hostile server cannot coax the client into
+    // mapping an oversized or foreign-owned file.
     let map_file = File::from(map_fd);
+    #[cfg(target_os = "linux")]
+    if !config.allow_unsealed {
+        verify_size_seals(map_file.as_fd())?;
+    }
     let meta = map_file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(ShmError::Permissions("mapping fd is not a regular file"));
@@ -3596,5 +3651,45 @@ mod tests {
         assert!(cli_done.wake.is_some());
         // Calling step() again after completion returns a protocol error.
         assert!(matches!(hs.step(), Err(ShmError::Protocol(_))));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn nonblocking_server_handshake_refuses_no_wake_when_disallowed_and_latches_done() {
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let mut hs = ShmServerHandshake::new(
+            srv_sock,
+            ShmRawServerConfig {
+                wake: ShmWakeMode::Enabled,
+                allow_no_wake: false,
+                ..ShmRawServerConfig::default()
+            },
+        )
+        .unwrap();
+
+        let cli_handle = std::thread::spawn(move || {
+            connect_shm_raw(
+                &cli_sock,
+                &ShmRawClientConfig {
+                    wake: ShmWakeMode::None,
+                    ..ShmRawClientConfig::default()
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let first_err = loop {
+            assert!(Instant::now() < deadline, "server handshake timed out");
+            match hs.step() {
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(Some(_)) => panic!("expected server to refuse ShmWakeMode::None"),
+                Err(err) => break err,
+            }
+        };
+        assert!(matches!(first_err, ShmError::Protocol(_)));
+        // Error latches Done: subsequent step() fails immediately without re-reading.
+        assert!(matches!(hs.step(), Err(ShmError::Protocol(_))));
+        drop(hs);
+        assert!(cli_handle.join().unwrap().is_err());
     }
 }

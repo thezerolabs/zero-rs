@@ -33,7 +33,8 @@ use zr_base::slab::slot;
 use zr_core::{App, Nanos, Refusal, RefusalCode};
 use zr_gateway::{
     Budget, Carrier, Charge, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
-    Outbound, Reply, RequestId, StreamId, Taken, Transport, VerifiedName,
+    Outbound, Read as StreamRead, Reply, RequestId, StreamError, StreamId, StreamKind, Taken,
+    Transport, VerifiedName,
 };
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
@@ -44,7 +45,9 @@ use zr_mqtt::MqttCarrier;
 use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::pki_types::CertificateDer;
-use zr_transport::shm::{ShmHandshake, ShmLink, ShmRawServerConfig, ShmServerHandshake};
+use zr_transport::shm::{
+    ShmHandshake, ShmLink, ShmRawServerConfig, ShmServerHandshake, ShmWakeMode,
+};
 use zr_transport::{BlockPool, ByteLink, ClientCerts, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
 use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
@@ -310,6 +313,8 @@ struct ShmConn {
     phase: ShmPhase,
     state: ConnState,
     share: Budget,
+    /// Events buffered while `ShmHeld` suppresses reads in write-only turns.
+    held: VecDeque<ConnEvent>,
     /// Whether `counts.opened(Label::Zr1)` was recorded.
     counted: bool,
     closing: bool,
@@ -323,21 +328,148 @@ struct ShmConn {
     filed: Option<Nanos>,
     queued: bool,
     write_queued: bool,
+    /// Whether a carrier write was cut short by a turn plaintext allowance and
+    /// needs a synthetic `Writable` event once budget is renewed.
+    budget_writable: bool,
+    /// Whether a carrier read was suppressed during a write-only hand-out pass
+    /// and needs a synthetic `Readable` event on the next take-in turn.
+    budget_readable: bool,
     /// Whether the inbound wake pipe reported peer hangup (`EPOLLHUP`/`EV_EOF`).
     wake_peer_closed: bool,
 }
 
-impl ShmConn {
-    fn is_over(&self, now: Nanos) -> bool {
-        if self.hard_deadline.is_some_and(|at| now >= at) {
-            return true;
+/// A shared-memory connection as its carrier sees it during a budgeted or
+/// write-only turn: enforces `allow_read` and optional turn plaintext
+/// `write_budget`, buffering non-`Writable` events for the next take-in turn.
+struct ShmHeld<'a> {
+    link: &'a mut ShmLink,
+    events: &'a mut VecDeque<ConnEvent>,
+    allow_read: bool,
+    write_budget: Option<&'a mut usize>,
+    plaintext_written: usize,
+    budget_write_blocked: bool,
+    budget_read_blocked: bool,
+}
+
+impl Connection for ShmHeld<'_> {
+    fn info(&self) -> &ConnInfo {
+        self.link.info()
+    }
+
+    fn is_multi_stream(&self) -> bool {
+        self.link.is_multi_stream()
+    }
+
+    fn in_early_data(&self) -> bool {
+        self.link.in_early_data()
+    }
+
+    fn poll_event(&mut self) -> Option<ConnEvent> {
+        if self.allow_read {
+            return self.events.pop_front().or_else(|| self.link.poll_event());
         }
+        if let Some(pos) = self
+            .events
+            .iter()
+            .position(|ev| matches!(ev, ConnEvent::Writable { .. }))
+        {
+            let ev = self.events.remove(pos);
+            if self
+                .events
+                .iter()
+                .any(|rest| !matches!(rest, ConnEvent::Writable { .. }))
+            {
+                self.budget_read_blocked = true;
+            }
+            return ev;
+        }
+        if !self.events.is_empty() {
+            self.budget_read_blocked = true;
+        }
+        while let Some(ev) = self.link.poll_event() {
+            if matches!(ev, ConnEvent::Writable { .. }) {
+                return Some(ev);
+            }
+            self.events.push_back(ev);
+            self.budget_read_blocked = true;
+        }
+        None
+    }
+
+    fn open(&mut self, kind: StreamKind) -> Result<StreamId, StreamError> {
+        self.link.open(kind)
+    }
+
+    fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<StreamRead, StreamError> {
+        if !self.allow_read {
+            self.budget_read_blocked = true;
+            return Ok(StreamRead::Blocked);
+        }
+        self.link.read(stream, buf)
+    }
+
+    fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+        let cap = match self.write_budget.as_deref() {
+            Some(&avail) if !data.is_empty() && avail == 0 => {
+                // Validate stream state (Closed, Unknown, Finished) without
+                // queueing bytes into the link.
+                let _ = self.link.write(stream, &[])?;
+                self.budget_write_blocked = true;
+                return Ok(0);
+            }
+            Some(&avail) => data.len().min(avail),
+            None => data.len(),
+        };
+        let offered = &data[..cap];
+        let result = self.link.write(stream, offered);
+        if let Ok(n) = result {
+            self.plaintext_written = self.plaintext_written.saturating_add(n);
+            if let Some(remaining) = self.write_budget.as_deref_mut() {
+                *remaining = remaining.saturating_sub(n);
+                if cap < data.len() && n == cap {
+                    self.budget_write_blocked = true;
+                }
+            }
+        }
+        result
+    }
+
+    fn finish(&mut self, stream: StreamId) -> Result<(), StreamError> {
+        self.link.finish(stream)
+    }
+
+    fn reset(&mut self, stream: StreamId, code: u64) {
+        self.link.reset(stream, code)
+    }
+
+    fn stop(&mut self, stream: StreamId, code: u64) {
+        self.link.stop(stream, code)
+    }
+
+    fn close(&mut self, code: u64, reason: &[u8]) {
+        self.link.close(code, reason)
+    }
+}
+
+impl ShmConn {
+    fn running_is_over(
+        hard_deadline: Option<Nanos>,
+        closing: bool,
+        link: &ShmLink,
+        carrier: &WireCarrier,
+        now: Nanos,
+    ) -> bool {
+        hard_deadline.is_some_and(|at| now >= at)
+            || link.is_faulted()
+            || (link.wants_shutdown() && (carrier.is_done() || closing))
+            || (closing && !link.has_output() && link.tx_ring_closed())
+    }
+
+    fn is_over(&self, now: Nanos) -> bool {
         match &self.phase {
-            ShmPhase::Handshake { .. } => false,
+            ShmPhase::Handshake { .. } => self.hard_deadline.is_some_and(|at| now >= at),
             ShmPhase::Running { link, carrier, .. } => {
-                link.is_faulted()
-                    || (link.wants_shutdown() && (carrier.is_done() || self.closing))
-                    || (self.closing && !link.has_output() && link.tx_ring_closed())
+                Self::running_is_over(self.hard_deadline, self.closing, link, carrier, now)
             }
         }
     }
@@ -1466,9 +1598,11 @@ impl<A: App> Edge<A> {
             return;
         };
         let profile = self.shared.config.profile.unwrap_or(Profile::Frugal);
+        let effective_wake = self.shared.config.effective_shm_wake(profile);
         let raw_cfg = ShmRawServerConfig {
             shm: self.shared.config.shm_config(),
-            wake: self.shared.config.effective_shm_wake(profile),
+            wake: effective_wake,
+            allow_no_wake: effective_wake == ShmWakeMode::None,
             peer_uid: self.shared.config.shm_peer_uid,
             dir: None,
         };
@@ -1496,6 +1630,7 @@ impl<A: App> Edge<A> {
             },
             state: ConnState::new(ConnInfo::memory(id)),
             share,
+            held: VecDeque::new(),
             counted: false,
             closing: false,
             hard_deadline: Some(deadline),
@@ -1504,14 +1639,20 @@ impl<A: App> Edge<A> {
             filed: None,
             queued: true,
             write_queued: false,
+            budget_writable: false,
+            budget_readable: false,
             wake_peer_closed: false,
         };
-        let taken = self.conns.insert(Entry::Shm(Box::new(shm))).ok();
-        debug_assert_eq!(taken, Some(id));
-        if taken.is_none() {
-            let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
-            self.counts.accept_errors += 1;
-            return;
+        match self.conns.insert(Entry::Shm(Box::new(shm))) {
+            Ok(taken) => {
+                debug_assert_eq!(taken, id);
+            }
+            Err(entry) => {
+                let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+                drop(entry);
+                self.counts.accept_errors += 1;
+                return;
+            }
         }
         self.ready.push_back(id);
     }
@@ -1897,9 +2038,18 @@ impl<A: App> Edge<A> {
                 };
                 if let ShmPhase::Running { link, carrier, .. } = &mut shm.phase {
                     link.uncharge_buffers();
+                    let mut held = ShmHeld {
+                        link: link.as_mut(),
+                        events: &mut shm.held,
+                        allow_read: !ctl.to_write_ready,
+                        write_budget: ctl.write_remaining.as_mut(),
+                        plaintext_written: 0,
+                        budget_write_blocked: false,
+                        budget_read_blocked: false,
+                    };
                     let before = mark(&self.gateway, &self.web);
                     carrier.deliver(
-                        link.as_mut(),
+                        &mut held,
                         &mut gate(
                             &mut self.gateway,
                             &mut shm.state,
@@ -1909,8 +2059,23 @@ impl<A: App> Edge<A> {
                         out,
                         now,
                     );
+                    let plaintext = held.plaintext_written;
+                    let write_blocked = held.budget_write_blocked;
+                    let read_blocked = held.budget_read_blocked;
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::Zr1), before, after);
+                    ctl.report.plaintext_written =
+                        ctl.report.plaintext_written.saturating_add(plaintext);
+                    if write_blocked {
+                        shm.budget_writable = true;
+                    }
+                    if read_blocked {
+                        shm.budget_readable = true;
+                        if !shm.queued {
+                            shm.queued = true;
+                            self.ready.push_back(id);
+                        }
+                    }
                     if link.is_faulted() {
                         self.finished.clear();
                         self.pending_writes.drop_conn(id);
@@ -2081,8 +2246,36 @@ impl<A: App> Edge<A> {
                 scanned += 1;
                 let conn = match self.conns.get(id) {
                     Some(Entry::Tcp(conn)) => conn,
-                    Some(Entry::Shm(_)) => {
-                        self.serve_shm(id, now, true);
+                    Some(Entry::Shm(shm)) => {
+                        if read_rem == 0
+                            && let ShmPhase::Running { link, .. } = &shm.phase
+                        {
+                            let can_write_more =
+                                shm.budget_writable && write_rem.is_some_and(|r| r > 0);
+                            let can_flush_more = flush_rem > 0 && link.has_output();
+                            let due_now = shm.due().is_some_and(|at| at <= now);
+                            let needs_non_read = shm.is_over(now)
+                                || can_write_more
+                                || can_flush_more
+                                || shm.budget_readable
+                                || shm.wake_peer_closed
+                                || due_now
+                                || !shm.held.is_empty();
+                            if !needs_non_read {
+                                deferred.push(id);
+                                continue;
+                            }
+                        }
+                        self.serve_shm(
+                            id,
+                            now,
+                            Some(ServeAllowance {
+                                read: &mut read_rem,
+                                write: &mut write_rem,
+                                flush: &mut flush_rem,
+                            }),
+                            report,
+                        );
                         served += 1;
                         continue;
                     }
@@ -2162,8 +2355,22 @@ impl<A: App> Edge<A> {
             scanned += 1;
             let conn = match self.conns.get(id) {
                 Some(Entry::Tcp(conn)) => conn,
-                Some(Entry::Shm(_)) => {
-                    self.flush_shm(id, now);
+                Some(Entry::Shm(shm)) => {
+                    let w_rem = write_remaining.unwrap_or(usize::MAX);
+                    let has_output = match &shm.phase {
+                        ShmPhase::Running { link, .. } => link.has_output(),
+                        ShmPhase::Handshake { .. } => false,
+                    };
+                    let can_drive_write = shm.budget_writable && w_rem > 0;
+                    let can_flush = flush_rem > 0 && has_output;
+                    let blocked_on_write =
+                        w_rem == 0 && !can_flush && shm.budget_writable && !shm.is_over(now);
+                    let blocked_on_flush = flush_rem == 0 && !can_drive_write && !shm.is_over(now);
+                    if blocked_on_write || blocked_on_flush {
+                        deferred.push(id);
+                        continue;
+                    }
+                    self.flush_shm(id, now, write_remaining, &mut flush_rem, report);
                     served += 1;
                     continue;
                 }
@@ -2433,7 +2640,7 @@ impl<A: App> Edge<A> {
         let budgeted = allowance.is_some();
         let rounds = if budgeted { 1 } else { ROUNDS };
         if matches!(self.conns.get(id), Some(Entry::Shm(_))) {
-            self.serve_shm(id, now, budgeted);
+            self.serve_shm(id, now, allowance, report);
             return;
         }
         let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
@@ -2877,16 +3084,23 @@ impl<A: App> Edge<A> {
     /// `ZRSHMHS1` Unix-socket handshake or polls its inbound ring, drives the
     /// unchanged `WireCarrier`, flushes outbound frames into shared memory,
     /// and updates timers and backpressure retry scheduling.
-    fn serve_shm(&mut self, id: u64, now: Nanos, budgeted: bool) {
+    fn serve_shm(
+        &mut self,
+        id: u64,
+        now: Nanos,
+        mut allowance: Option<ServeAllowance<'_>>,
+        report: &mut edge_turn::TurnReport,
+    ) {
         enum HandshakeOutcome {
             None,
             Pending,
             Drop,
-            Done(zr_transport::shm::ShmRawHandshake),
+            Done(Box<zr_transport::shm::ShmRawHandshake>),
         }
 
         let close_at = self.close_deadline(now);
         let draining = self.draining.is_some();
+        let budgeted = allowance.is_some();
         let rounds = if budgeted { 1 } else { ROUNDS };
 
         let handshake_outcome = {
@@ -2934,7 +3148,7 @@ impl<A: App> Edge<A> {
                             let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
                             *registered = false;
                         }
-                        HandshakeOutcome::Done(raw)
+                        HandshakeOutcome::Done(Box::new(raw))
                     }
                 }
             } else {
@@ -2967,13 +3181,19 @@ impl<A: App> Edge<A> {
                     self.drop_shm_conn(id, now);
                     return;
                 }
+                let profile = self.shared.config.profile.unwrap_or(Profile::Frugal);
+                let effective_wake = self.shared.config.effective_shm_wake(profile);
+                if raw.wake.is_none() && effective_wake != ShmWakeMode::None {
+                    self.drop_shm_conn(id, now);
+                    return;
+                }
                 let share = match self.conns.get(id) {
                     Some(Entry::Shm(shm)) => shm.share.clone(),
                     _ => return,
                 };
                 let link = ShmHandshake::from_raw(
                     ConnInfo::memory(id),
-                    raw,
+                    *raw,
                     self.shared.config.link,
                     share,
                 )
@@ -3027,29 +3247,81 @@ impl<A: App> Edge<A> {
         {
             let spinning = *spinning;
             let mut again = false;
+            let mut write_failed = false;
+            let mut flush_budget_stopped = false;
+            // Release link buffer charge once across the serve rounds so
+            // `link.read_paused()` stays consistent with `charging_paused`
+            // and budgeted mode never spins when `budget.room() == 0`.
+            link.uncharge_buffers();
             for round in 0..rounds {
                 // Drain edge-triggered wakeup notifications strictly BEFORE
                 // polling the ring so concurrent peer writes never lose a wake.
                 if round == 0 {
                     let _ = link.drain_wake();
                 }
+                let allow_rx = allowance.as_ref().is_none_or(|a| *a.read > 0);
                 let paused = link.read_paused();
-                let polled_rx = link.poll_rx();
-                if shm.wake_peer_closed
+                let before_rx = link.buffered();
+                let polled_rx = if allow_rx { link.poll_rx() } else { false };
+                let read_bytes = if link.is_faulted() {
+                    0
+                } else {
+                    link.buffered().saturating_sub(before_rx)
+                };
+                if let Some(a) = allowance.as_mut() {
+                    *a.read = a.read.saturating_sub(read_bytes);
+                }
+                report.bytes_read = report.bytes_read.saturating_add(read_bytes);
+                if allow_rx
+                    && shm.wake_peer_closed
                     && !polled_rx
                     && !link.read_paused()
                     && !link.is_recv_eof()
                     && !link.is_closed()
                 {
                     link.fail("shared-memory peer closed wakeup channel");
+                    write_failed = true;
+                }
+                if shm.budget_readable {
+                    shm.budget_readable = false;
+                    if !shm.held.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            ConnEvent::Readable {
+                                stream: StreamId::SINGLE
+                            }
+                        )
+                    }) {
+                        shm.held.push_front(ConnEvent::Readable {
+                            stream: StreamId::SINGLE,
+                        });
+                    }
+                }
+                let write_room = allowance
+                    .as_ref()
+                    .and_then(|a| *a.write)
+                    .is_none_or(|rem| rem > 0);
+                if shm.budget_writable && write_room {
+                    shm.budget_writable = false;
+                    shm.held.push_back(ConnEvent::Writable {
+                        stream: StreamId::SINGLE,
+                    });
                 }
                 if link.budget_write_blocked() {
                     link.notify_budget_writable();
                 }
-                link.uncharge_buffers();
+                let mut held = ShmHeld {
+                    link: link.as_mut(),
+                    events: &mut shm.held,
+                    allow_read: true,
+                    write_budget: allowance.as_mut().and_then(|a| a.write.as_mut()),
+                    plaintext_written: 0,
+                    budget_write_blocked: false,
+                    budget_read_blocked: false,
+                };
                 let before = mark(&self.gateway, &self.web);
                 carrier.drive(
-                    link.as_mut(),
+                    &mut held,
                     &mut gate(
                         &mut self.gateway,
                         &mut shm.state,
@@ -3058,16 +3330,42 @@ impl<A: App> Edge<A> {
                     ),
                     now,
                 );
+                let write_blocked = held.budget_write_blocked;
+                report.plaintext_written = report
+                    .plaintext_written
+                    .saturating_add(held.plaintext_written);
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(Some(Label::Zr1), before, after);
+                if write_blocked {
+                    shm.budget_writable = true;
+                }
                 if carrier.is_done() && !shm.closing {
                     shm.closing = true;
                     link.close(0, b"");
                     shm.hard_deadline = Some(close_at);
                 }
                 shm.carrier_due = carrier.next_timeout();
-                let flushed_tx = link.flush_tx();
-                if link.is_faulted() {
+                let allow_flush =
+                    allowance.as_ref().is_none_or(|a| *a.flush > 0) || !link.has_output();
+                let flushed_tx = if allow_flush {
+                    let before_tx = link.buffered();
+                    let progressed = link.flush_tx();
+                    let flushed_bytes = if link.is_faulted() {
+                        0
+                    } else {
+                        before_tx.saturating_sub(link.buffered())
+                    };
+                    if let Some(a) = allowance.as_mut() {
+                        *a.flush = a.flush.saturating_sub(flushed_bytes);
+                    }
+                    report.socket_written = report.socket_written.saturating_add(flushed_bytes);
+                    progressed
+                } else {
+                    flush_budget_stopped = true;
+                    false
+                };
+                if write_failed || link.is_faulted() {
+                    write_failed = true;
                     self.finished.clear();
                     self.pending_writes.drop_conn(id);
                 } else if !link.has_output() {
@@ -3083,10 +3381,18 @@ impl<A: App> Edge<A> {
                     self.pending_writes.push_in_link(id, &mut self.finished);
                 }
                 let unpaused = paused && !link.read_paused();
-                if link.is_faulted() || shm.is_over(now) {
+                if write_failed
+                    || link.is_faulted()
+                    || ShmConn::running_is_over(shm.hard_deadline, shm.closing, link, carrier, now)
+                {
                     break;
                 }
-                if !(polled_rx || flushed_tx || unpaused) {
+                if !(polled_rx
+                    || flushed_tx
+                    || unpaused
+                    || shm.budget_writable
+                    || flush_budget_stopped)
+                {
                     break;
                 }
                 if round + 1 == rounds {
@@ -3094,10 +3400,15 @@ impl<A: App> Edge<A> {
                 }
             }
 
-            if shm.is_over(now) {
+            if ShmConn::running_is_over(shm.hard_deadline, shm.closing, link, carrier, now) {
                 drop_now = true;
             } else {
-                if !again && !link.has_output() && link.buffered() == 0 {
+                if !again
+                    && !link.has_output()
+                    && link.buffered() == 0
+                    && !shm.budget_writable
+                    && !shm.budget_readable
+                {
                     link.reclaim_idle();
                 }
                 link.charge_buffers();
@@ -3109,7 +3420,7 @@ impl<A: App> Edge<A> {
                     None
                 };
                 let due = shm.due();
-                let should_queue = due.is_some_and(|at| at <= now) || again;
+                let should_queue = due.is_some_and(|at| at <= now) || again || shm.budget_readable;
                 if due != shm.filed {
                     if let Some(old) = shm.filed.take() {
                         self.timers.remove(&(old, id));
@@ -3118,6 +3429,10 @@ impl<A: App> Edge<A> {
                         self.timers.insert((at, id));
                         shm.filed = Some(at);
                     }
+                }
+                if (shm.budget_writable || flush_budget_stopped) && !shm.write_queued {
+                    shm.write_queued = true;
+                    self.write_ready.push_back(id);
                 }
                 if should_queue && !shm.queued {
                     shm.queued = true;
@@ -3130,9 +3445,17 @@ impl<A: App> Edge<A> {
         }
     }
 
-    /// Flushes queued outbound frames on a shared-memory connection during a
-    /// budgeted hand-out turn without reading new inbound frames.
-    fn flush_shm(&mut self, id: u64, now: Nanos) {
+    /// Drives one shared-memory connection in write-only mode
+    /// (`allow_read = false`) and flushes queued outbound frames into shared
+    /// memory during a budgeted hand-out turn.
+    fn flush_shm(
+        &mut self,
+        id: u64,
+        now: Nanos,
+        write_remaining: &mut Option<usize>,
+        flush_rem: &mut usize,
+        report: &mut edge_turn::TurnReport,
+    ) {
         let close_at = self.close_deadline(now);
         let mut drop_now = false;
         if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
@@ -3145,13 +3468,76 @@ impl<A: App> Edge<A> {
             } = &mut shm.phase
             {
                 let spinning = *spinning;
-                let _ = link.flush_tx();
-                if carrier.is_done() && !shm.closing {
-                    shm.closing = true;
-                    link.close(0, b"");
-                    shm.hard_deadline = Some(close_at);
-                    let _ = link.flush_tx();
+                link.uncharge_buffers();
+                let mut write_blocked = false;
+                let mut read_blocked = false;
+                let can_drive_write = !shm.budget_writable || write_remaining.is_none_or(|r| r > 0);
+                if can_drive_write && shm.budget_writable {
+                    shm.budget_writable = false;
+                    shm.held.push_back(ConnEvent::Writable {
+                        stream: StreamId::SINGLE,
+                    });
                 }
+                if can_drive_write {
+                    if link.budget_write_blocked() {
+                        link.notify_budget_writable();
+                    }
+                    let mut held = ShmHeld {
+                        link: link.as_mut(),
+                        events: &mut shm.held,
+                        allow_read: false,
+                        write_budget: write_remaining.as_mut(),
+                        plaintext_written: 0,
+                        budget_write_blocked: false,
+                        budget_read_blocked: false,
+                    };
+                    let before = mark(&self.gateway, &self.web);
+                    carrier.drive(
+                        &mut held,
+                        &mut gate(
+                            &mut self.gateway,
+                            &mut shm.state,
+                            &shm.share,
+                            &mut self.finished,
+                        ),
+                        now,
+                    );
+                    write_blocked = held.budget_write_blocked;
+                    read_blocked = held.budget_read_blocked;
+                    report.plaintext_written = report
+                        .plaintext_written
+                        .saturating_add(held.plaintext_written);
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(Some(Label::Zr1), before, after);
+                    if carrier.is_done() && !shm.closing {
+                        shm.closing = true;
+                        link.close(0, b"");
+                        shm.hard_deadline = Some(close_at);
+                    }
+                    shm.carrier_due = carrier.next_timeout();
+                }
+                if write_blocked {
+                    shm.budget_writable = true;
+                }
+                if read_blocked {
+                    shm.budget_readable = true;
+                }
+                let mut flush_budget_stopped = false;
+                let flushed_tx = if *flush_rem > 0 || !link.has_output() {
+                    let before_buf = link.buffered();
+                    let progressed = link.flush_tx();
+                    let flushed_bytes = if link.is_faulted() {
+                        0
+                    } else {
+                        before_buf.saturating_sub(link.buffered())
+                    };
+                    *flush_rem = flush_rem.saturating_sub(flushed_bytes);
+                    report.socket_written = report.socket_written.saturating_add(flushed_bytes);
+                    progressed
+                } else {
+                    flush_budget_stopped = true;
+                    false
+                };
                 if link.is_faulted() {
                     self.finished.clear();
                     self.pending_writes.drop_conn(id);
@@ -3167,14 +3553,24 @@ impl<A: App> Edge<A> {
                 } else {
                     self.pending_writes.push_in_link(id, &mut self.finished);
                 }
-                if shm.is_over(now) {
+                let over =
+                    ShmConn::running_is_over(shm.hard_deadline, shm.closing, link, carrier, now);
+                let more_write = flushed_tx || shm.budget_writable || flush_budget_stopped;
+                if over {
                     drop_now = true;
                 } else {
-                    if !link.has_output() && link.buffered() == 0 {
+                    if !more_write
+                        && !link.has_output()
+                        && link.buffered() == 0
+                        && !shm.budget_readable
+                    {
                         link.reclaim_idle();
                     }
                     link.charge_buffers();
-                    shm.tx_retry = if !spinning && link.has_output() {
+                    shm.tx_retry = if !spinning
+                        && (link.has_output()
+                            || (link.budget_write_blocked() && shm.share.room() > 0))
+                    {
                         Some(now.saturating_add(SHM_TX_RETRY_NS))
                     } else {
                         None
@@ -3188,6 +3584,14 @@ impl<A: App> Edge<A> {
                             self.timers.insert((at, id));
                             shm.filed = Some(at);
                         }
+                    }
+                    if more_write && !shm.write_queued {
+                        shm.write_queued = true;
+                        self.write_ready.push_back(id);
+                    }
+                    if (shm.budget_readable || due.is_some_and(|at| at <= now)) && !shm.queued {
+                        shm.queued = true;
+                        self.ready.push_back(id);
                     }
                 }
             }

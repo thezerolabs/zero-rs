@@ -606,30 +606,6 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 /// duration above zero sends from each client as many commands as `depth`
 /// holds, in whole batches when it sends batches. The report's time runs
 /// from the call to the last answer.
-#[derive(Clone)]
-enum NetworkTarget {
-    Tcp(SocketAddr),
-    Shm(PathBuf),
-}
-
-impl NetworkTarget {
-    fn label(&self) -> &'static str {
-        match self {
-            NetworkTarget::Tcp(_) => "network",
-            NetworkTarget::Shm(_) => "network (shm)",
-        }
-    }
-
-    fn connect(&self) -> Client {
-        match self {
-            NetworkTarget::Tcp(addr) => Client::connect(addr).expect("could not connect"),
-            NetworkTarget::Shm(path) => {
-                Client::connect_shm(path).expect("could not connect over shared memory")
-            }
-        }
-    }
-}
-
 pub fn network(
     addr: SocketAddr,
     clients: usize,
@@ -666,6 +642,30 @@ pub fn network_shm(
         depth,
         batch,
     )
+}
+
+#[derive(Clone)]
+enum NetworkTarget {
+    Tcp(SocketAddr),
+    Shm(PathBuf),
+}
+
+impl NetworkTarget {
+    fn label(&self) -> &'static str {
+        match self {
+            NetworkTarget::Tcp(_) => "network",
+            NetworkTarget::Shm(_) => "network (shm)",
+        }
+    }
+
+    fn connect(&self) -> Client {
+        match self {
+            NetworkTarget::Tcp(addr) => Client::connect(addr).expect("could not connect"),
+            NetworkTarget::Shm(path) => {
+                Client::connect_shm(path).expect("could not connect over shared memory")
+            }
+        }
+    }
 }
 
 fn network_over(
