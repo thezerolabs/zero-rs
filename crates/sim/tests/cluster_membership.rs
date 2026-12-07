@@ -862,31 +862,51 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
         cfg_l.disk_latency = (500_000, 1_000_000);
         let mut wl = ClusterWorld::served(cfg_l);
         deposit(&mut wl, b"l", 1, 20, 5_000 * MS);
-        let a = wl.primary_node().expect("primary A");
-        let rest: Vec<u16> = [0u16, 1, 2].into_iter().filter(|&n| n != a).collect();
-        let (b, c) = (rest[0], rest[1]);
         let rec0 = wl.active_record().expect("rec0").clone();
         let s3 = wl.next_stint();
         assert_eq!(wl.join_learner(3, s3, rec0), Ok(JoinDecision::Fresh));
         wl.advance(150 * MS);
+        let mut a = wl.primary_node().expect("primary A");
         let add3 = MemberChange::Add(ClusterConfig::member_for(3, s3));
         assert_eq!(
             wl.propose_change(a, add3.clone(), 50 * MS),
             Ok(ChangeAccepted::UnderWay)
         );
-        // Step finely so we catch the moment A opens the marked entry and hold
-        // learner 3 before `quorum(4) = 3` acknowledges it, letting B lose its
-        // disk and heal from A in view V while A's entry is open.
+        // Step finely so we catch the moment the active primary opens the marked
+        // entry and hold learner 3 before `quorum(4) = 3` acknowledges it,
+        // letting B lose its disk and heal from A in view V while A's entry is open.
         let mut b_healed = false;
         let mut b_anchored_with_mark = false;
-        let bslot = wl.slot(b).expect("slot B");
-        let cslot = wl.slot(c).expect("slot C");
-        for _ in 0..10_000 {
+        let mut b = [0u16, 1, 2]
+            .into_iter()
+            .find(|&n| n != a)
+            .expect("backup B");
+        let mut c = [0u16, 1, 2]
+            .into_iter()
+            .find(|&n| n != a && n != b)
+            .expect("backup C");
+        for step in 0..10_000u32 {
+            if let Some(cur) = wl.primary_node()
+                && cur != a
+            {
+                a = cur;
+                let rest: Vec<u16> = [0u16, 1, 2].into_iter().filter(|&n| n != a).collect();
+                (b, c) = (rest[0], rest[1]);
+                let _ = wl.propose_change(a, add3.clone(), 50 * MS);
+            } else if step > 0
+                && step.is_multiple_of(500)
+                && wl.replica_by_id(a).is_some_and(|r| {
+                    r.members().pending.is_none() && r.members().open_entry.is_none()
+                })
+            {
+                let _ = wl.propose_change(a, add3.clone(), 50 * MS);
+            }
             if !b_healed
                 && wl
                     .replica_by_id(a)
                     .is_some_and(|r| r.members().open_entry.is_some())
             {
+                let bslot = wl.slot(b).expect("slot B");
                 wl.isolate_node(3, true);
                 wl.lose_disk(bslot);
                 wl.restart(bslot);
@@ -907,6 +927,7 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
             }
             wl.advance(100_000);
         }
+        let cslot = wl.slot(c).expect("slot C");
         assert!(
             b_healed,
             "Test 25 Part B (lose_c_disk={lose_c_disk}): primary {a} never held open_entry for B to heal against (a={:?}, l3={:?})",
