@@ -40,6 +40,7 @@ use std::fmt;
 ///         RefusalCode::NotCaughtUp => 15,
 ///         RefusalCode::Damaged => 16,
 ///         RefusalCode::Unavailable => 17,
+///         RefusalCode::Moved => 18,
 ///         RefusalCode::Unknown => 255,
 ///     }
 /// }
@@ -105,6 +106,12 @@ pub enum RefusalCode {
     /// cause is a token check on a node that has not heard recently enough
     /// from the primary of partition 0, which holds the revoked tokens.
     Unavailable = 17,
+    /// The message's key belongs to another partition than the one reached.
+    /// [`Refusal::partition`] names the partition to go to when it is known
+    /// and may be revealed for the caller's own key. Sent only to a client
+    /// that named `CAP_MOVED`; any other client is sent [`RefusalCode::Stopped`]
+    /// with the partition named in the detail and the outcome unknown.
+    Moved = 18,
     /// A code this version does not know, as a decoder sees one from a newer
     /// peer: decoders take any code they do not know as this one rather than
     /// fail (D303). Nothing in this version refuses with it. Treat it as a
@@ -151,7 +158,8 @@ impl RefusalCode {
         RefusalRow::code(15, RefusalCode::NotCaughtUp, "NotCaughtUp", "0.3.0"),
         RefusalRow::code(16, RefusalCode::Damaged, "Damaged", "0.3.0"),
         RefusalRow::code(17, RefusalCode::Unavailable, "Unavailable", "0.3.0"),
-        RefusalRow::free(18, 254, "free: the next codes, lowest first", "0.3.0"),
+        RefusalRow::code(18, RefusalCode::Moved, "Moved", "0.3.0"),
+        RefusalRow::free(19, 254, "free: the next codes, lowest first", "0.3.0"),
         RefusalRow::code(255, RefusalCode::Unknown, "Unknown", "0.3.0"),
     ];
 
@@ -176,6 +184,7 @@ impl RefusalCode {
             15 => NotCaughtUp,
             16 => Damaged,
             17 => Unavailable,
+            18 => Moved,
             255 => Unknown,
             _ => return None,
         })
@@ -235,6 +244,81 @@ impl RefusalRow {
     }
 }
 
+/// Extended routing fields carried in a [`RefusalCode::NotLeader`] field block.
+///
+/// Kept boxed inside [`Refusal::route`] so ordinary refusals do not grow or
+/// allocate. Built with [`RefusalRoute::default`] and mutated or supplied via
+/// [`Refusal::with_route`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusalRoute {
+    /// Field 1: the hinted leader's client address, when known.
+    pub address: Option<String>,
+    /// Field 3: the partition's committed membership epoch, when known.
+    pub epoch: Option<u64>,
+    /// Field 4: the view in which the leader was heard as primary, when known.
+    pub view: Option<u64>,
+    /// Field 5: the partition's members as `(node, client_address)` pairs, in
+    /// record order.
+    pub members: Vec<(u16, String)>,
+    /// Field 6: `true` when answered from a member's own committed record in
+    /// normal status, `false` when relayed from a placement table or answered
+    /// by a non-normal replica.
+    pub own: bool,
+    /// Field 7: the placement entry's correction count (omitted on the wire
+    /// when `0`).
+    pub count: u64,
+}
+
+impl RefusalRoute {
+    /// Whether none of the extended routing fields carries a value.
+    pub fn is_empty(&self) -> bool {
+        self.address.is_none()
+            && self.epoch.is_none()
+            && self.view.is_none()
+            && self.members.is_empty()
+            && !self.own
+            && self.count == 0
+    }
+
+    /// Sets the hinted leader's client address (field 1).
+    pub fn with_address(mut self, address: impl Into<String>) -> RefusalRoute {
+        self.address = Some(address.into());
+        self
+    }
+
+    /// Sets the partition's committed membership epoch (field 3).
+    pub fn with_epoch(mut self, epoch: u64) -> RefusalRoute {
+        self.epoch = Some(epoch);
+        self
+    }
+
+    /// Sets the view in which the leader was heard as primary (field 4).
+    pub fn with_view(mut self, view: u64) -> RefusalRoute {
+        self.view = Some(view);
+        self
+    }
+
+    /// Sets the partition's members in record order (field 5).
+    pub fn with_members(mut self, members: Vec<(u16, String)>) -> RefusalRoute {
+        self.members = members;
+        self
+    }
+
+    /// Sets whether the answer came from a member's own committed record in
+    /// normal status (field 6).
+    pub fn with_own(mut self, own: bool) -> RefusalRoute {
+        self.own = own;
+        self
+    }
+
+    /// Sets the placement entry's correction count (field 7).
+    pub fn with_count(mut self, count: u64) -> RefusalRoute {
+        self.count = count;
+        self
+    }
+}
+
 /// A refusal with its details.
 ///
 /// Built outside this crate with [`Refusal::new`] and the specialized
@@ -257,6 +341,8 @@ impl RefusalRow {
 ///     leader: None,
 ///     incarnation: None,
 ///     boundary: None,
+///     partition: None,
+///     route: None,
 /// };
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +366,14 @@ pub struct Refusal {
     /// of the position refused kept; for [`RefusalCode::Damaged`], the
     /// position where the damage was met. `None` for every other code.
     pub boundary: Option<Lsn>,
+    /// For [`RefusalCode::Moved`], the partition to go to when known for the
+    /// caller's own key; for [`RefusalCode::NotLeader`], field 2 of the field
+    /// block when present. `None` for every other code.
+    pub partition: Option<PartitionId>,
+    /// For [`RefusalCode::NotLeader`], optional extended routing fields
+    /// carried in the wire field block. `None` when empty or for every other
+    /// code.
+    pub route: Option<Box<RefusalRoute>>,
 }
 
 impl Refusal {
@@ -292,6 +386,8 @@ impl Refusal {
             leader: None,
             incarnation: None,
             boundary: None,
+            partition: None,
+            route: None,
         }
     }
 
@@ -304,6 +400,8 @@ impl Refusal {
             leader: None,
             incarnation: None,
             boundary: None,
+            partition: None,
+            route: None,
         }
     }
 
@@ -326,7 +424,41 @@ impl Refusal {
             leader,
             incarnation: None,
             boundary: None,
+            partition: None,
+            route: None,
         }
+    }
+
+    /// A refusal saying the caller's key belongs to another partition, naming
+    /// `partition` when known.
+    ///
+    /// Pass `Some(partition)` only when the message's key is the caller's own
+    /// key; cross-tenant position lookups must keep using
+    /// [`Refusal::no_such_position`], which reveals no partition.
+    pub fn moved(partition: Option<PartitionId>, detail: impl Into<String>) -> Refusal {
+        Refusal {
+            partition,
+            ..Refusal::new(RefusalCode::Moved, detail)
+        }
+    }
+
+    /// Attaches a partition identifier to this refusal.
+    pub fn with_partition(mut self, partition: PartitionId) -> Refusal {
+        self.partition = Some(partition);
+        self
+    }
+
+    /// Attaches field 1 (the hinted leader's client address) to this refusal.
+    pub fn with_leader_address(mut self, address: impl Into<String>) -> Refusal {
+        self.route.get_or_insert_with(Box::default).address = Some(address.into());
+        self
+    }
+
+    /// Attaches extended routing fields to this refusal, clearing
+    /// [`Refusal::route`] when `route` is empty.
+    pub fn with_route(mut self, route: RefusalRoute) -> Refusal {
+        self.route = (!route.is_empty()).then(|| Box::new(route));
+        self
     }
 
     /// The refusal of a position of incarnation `incarnation`, above
@@ -380,7 +512,35 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.code)?;
         if let Some(leader) = self.leader {
-            write!(f, " (the primary is replica {leader})")?;
+            match self.route.as_deref().and_then(|r| r.address.as_deref()) {
+                Some(addr) if !addr.is_empty() => {
+                    write!(f, " (the primary is replica {leader} at {addr})")?
+                }
+                _ => write!(f, " (the primary is replica {leader})")?,
+            }
+        } else if let Some(addr) = self.route.as_deref().and_then(|r| r.address.as_deref())
+            && !addr.is_empty()
+        {
+            write!(f, " (at {addr})")?;
+        }
+        if let Some(partition) = self.partition {
+            write!(f, " (partition {partition})")?;
+        }
+        if let Some(route) = self.route.as_deref()
+            && !route.members.is_empty()
+        {
+            f.write_str(" (members: ")?;
+            for (i, (node, addr)) in route.members.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                if addr.is_empty() {
+                    write!(f, "{node}")?;
+                } else {
+                    write!(f, "{node}={addr}")?;
+                }
+            }
+            f.write_str(")")?;
         }
         match (self.incarnation, self.boundary) {
             (Some(incarnation), Some(boundary)) => {
@@ -453,7 +613,7 @@ pub enum LogError {
     },
 }
 
-use crate::ids::Lsn;
+use crate::ids::{Lsn, PartitionId};
 
 impl fmt::Display for LogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -548,7 +708,8 @@ mod tests {
         assert_eq!(RefusalCode::from_u8(15), Some(RefusalCode::NotCaughtUp));
         assert_eq!(RefusalCode::from_u8(16), Some(RefusalCode::Damaged));
         assert_eq!(RefusalCode::from_u8(17), Some(RefusalCode::Unavailable));
-        assert_eq!(RefusalCode::from_u8(18), None);
+        assert_eq!(RefusalCode::from_u8(18), Some(RefusalCode::Moved));
+        assert_eq!(RefusalCode::from_u8(19), None);
         assert_eq!(RefusalCode::from_u8(0), None);
     }
 
@@ -626,10 +787,57 @@ mod tests {
 
     #[test]
     fn a_code_this_version_does_not_know_is_read_from_the_wire_as_unknown() {
-        for b in 18..255 {
+        for b in 19..255 {
             assert_eq!(RefusalCode::from_wire(b), Some(RefusalCode::Unknown));
         }
         assert_eq!(RefusalCode::from_wire(0), None);
+    }
+
+    #[test]
+    fn a_moved_refusal_names_its_partition_and_no_such_position_never_does() {
+        let with = Refusal::moved(Some(7), "key moved");
+        assert_eq!(with.code, RefusalCode::Moved);
+        assert_eq!(with.partition, Some(7));
+        assert_eq!(with.route, None);
+        assert_eq!(with.to_string(), "Moved (partition 7): key moved");
+
+        let without = Refusal::moved(None, "key moved");
+        assert_eq!(without.code, RefusalCode::Moved);
+        assert_eq!(without.partition, None);
+        assert_eq!(without.to_string(), "Moved: key moved");
+
+        let cross_tenant = Refusal::no_such_position();
+        assert_eq!(cross_tenant.code, RefusalCode::BadMessage);
+        assert_eq!(cross_tenant.partition, None);
+        assert_eq!(cross_tenant.route, None);
+        assert!(!cross_tenant.detail.contains("partition"));
+        assert!(!cross_tenant.detail.chars().any(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn with_route_drops_empty_route_and_formats_address_and_members() {
+        let plain = Refusal::not_leader(Some(1), "backup").with_route(RefusalRoute::default());
+        assert_eq!(plain.route, None);
+        assert_eq!(
+            plain.to_string(),
+            "NotLeader (the primary is replica 1): backup"
+        );
+
+        let route = RefusalRoute::default()
+            .with_address("node1.example:7071")
+            .with_members(vec![
+                (0, "node0.example:7070".into()),
+                (1, "node1.example:7071".into()),
+                (2, String::new()),
+            ]);
+        let full = Refusal::not_leader(Some(1), "backup")
+            .with_partition(3)
+            .with_route(route);
+        assert_eq!(
+            full.to_string(),
+            "NotLeader (the primary is replica 1 at node1.example:7071) (partition 3) \
+             (members: 0=node0.example:7070, 1=node1.example:7071, 2): backup"
+        );
     }
 
     #[test]

@@ -92,6 +92,7 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::Unsupported => ("554 5.7.1 ", "Not supported"),
         RefusalCode::NotLeader => ("451 4.3.2 ", "Not the primary, try again later"),
         RefusalCode::Unavailable => ("451 4.3.2 ", "Not available here now, try again later"),
+        RefusalCode::Moved => ("451 4.3.2 ", "Key moved, try again later"),
         RefusalCode::Unknown => ("451 4.3.2 ", "Refused, try again later"),
         _ => ("451 4.3.2 ", "Refused, try again later"),
     };
@@ -129,6 +130,7 @@ pub(crate) fn may_pass(code: RefusalCode) -> bool {
             | RefusalCode::TooEarly
             | RefusalCode::NotLeader
             | RefusalCode::Unavailable
+            | RefusalCode::Moved
             | RefusalCode::Unknown
     )
 }
@@ -328,6 +330,7 @@ mod tests {
             (RefusalCode::TooEarly, "451 4.3.2 "),
             (RefusalCode::NotLeader, "451 4.3.2 "),
             (RefusalCode::Unavailable, "451 4.3.2 "),
+            (RefusalCode::Moved, "451 4.3.2 "),
             (RefusalCode::Unknown, "451 4.3.2 "),
         ] {
             let reply = recipient_refused(&Refusal::new(code, "why"), true);
@@ -350,6 +353,7 @@ mod tests {
         for code in [
             RefusalCode::NotLeader,
             RefusalCode::Unavailable,
+            RefusalCode::Moved,
             RefusalCode::Unknown,
         ] {
             let reply = refused(&Refusal::new(code, ""));

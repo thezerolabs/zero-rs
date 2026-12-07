@@ -243,6 +243,7 @@ fn refusal_doc_name(code: RefusalCode) -> &'static str {
         RefusalCode::NotCaughtUp => "NotCaughtUp",
         RefusalCode::Damaged => "Damaged",
         RefusalCode::Unavailable => "Unavailable",
+        RefusalCode::Moved => "Moved",
         RefusalCode::Unknown => "Unknown",
         _ => panic!("undocumented RefusalCode variant: {code:?}"),
     }

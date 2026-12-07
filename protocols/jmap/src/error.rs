@@ -45,6 +45,7 @@ pub(crate) fn refusal_status(code: RefusalCode) -> u16 {
         | RefusalCode::ShuttingDown
         | RefusalCode::NotLeader
         | RefusalCode::Unavailable
+        | RefusalCode::Moved
         | RefusalCode::Unknown => 503,
         _ => 503,
     }
@@ -109,6 +110,7 @@ impl MethodError {
             | RefusalCode::TooEarly
             | RefusalCode::NotLeader
             | RefusalCode::Unavailable
+            | RefusalCode::Moved
             | RefusalCode::Unknown => "serverUnavailable",
             RefusalCode::Unauthorized | RefusalCode::Forbidden => "forbidden",
             RefusalCode::TooLarge if method.ends_with("/get") || method.ends_with("/set") => {
@@ -212,6 +214,7 @@ mod tests {
         for code in [
             RefusalCode::NotLeader,
             RefusalCode::Unavailable,
+            RefusalCode::Moved,
             RefusalCode::Unknown,
         ] {
             let error = MethodError::refused("Foo/get", code, "why");
@@ -228,6 +231,7 @@ mod tests {
             (RefusalCode::RateLimited, "serverUnavailable"),
             (RefusalCode::TooEarly, "serverUnavailable"),
             (RefusalCode::Unavailable, "serverUnavailable"),
+            (RefusalCode::Moved, "serverUnavailable"),
             (RefusalCode::Unauthorized, "forbidden"),
             (RefusalCode::Forbidden, "forbidden"),
             (RefusalCode::TooLarge, "requestTooLarge"),

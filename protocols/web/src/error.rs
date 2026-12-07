@@ -33,6 +33,7 @@ pub fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::PositionLost | RefusalCode::NotCaughtUp | RefusalCode::Damaged => 500,
         RefusalCode::NotLeader => 503,
         RefusalCode::Unavailable => 503,
+        RefusalCode::Moved => 503,
         RefusalCode::Unknown => 503,
         _ => 503,
     }
@@ -59,6 +60,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
         RefusalCode::Damaged => "damaged",
         RefusalCode::NotLeader => "notleader",
         RefusalCode::Unavailable => "unavailable",
+        RefusalCode::Moved => "moved",
         RefusalCode::Unknown => "unknown",
         _ => "unknown",
     }
@@ -82,6 +84,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
 /// | `Internal` | 500 | |
 /// | `NotLeader` | 503 | `zr-leader` |
 /// | `Unavailable` | 503 | `retry-after`, `zr-retry-after-ms` |
+/// | `Moved` | 503 | |
 /// | `Unknown` | 503 | |
 ///
 /// `retry-after` is the refusal's retry hint in whole seconds, rounded up
@@ -219,7 +222,7 @@ pub fn json_string(out: &mut String, text: &str) {
 mod tests {
     use super::*;
 
-    const CODES: [(RefusalCode, u16, &str); 18] = [
+    const CODES: [(RefusalCode, u16, &str); 19] = [
         (RefusalCode::Overloaded, 503, "overloaded"),
         (RefusalCode::Stopped, 503, "stopped"),
         (RefusalCode::Unauthorized, 401, "unauthorized"),
@@ -237,6 +240,7 @@ mod tests {
         (RefusalCode::NotCaughtUp, 500, "notcaughtup"),
         (RefusalCode::Damaged, 500, "damaged"),
         (RefusalCode::Unavailable, 503, "unavailable"),
+        (RefusalCode::Moved, 503, "moved"),
         (RefusalCode::Unknown, 503, "unknown"),
     ];
 
@@ -259,12 +263,12 @@ mod tests {
             );
         }
         // Every code there is has been covered.
-        assert!((1..=17).chain([255]).all(|b| {
+        assert!((1..=18).chain([255]).all(|b| {
             CODES
                 .iter()
                 .any(|(code, ..)| RefusalCode::from_u8(b) == Some(*code))
         }));
-        assert_eq!(RefusalCode::from_u8(18), None);
+        assert_eq!(RefusalCode::from_u8(19), None);
     }
 
     #[test]

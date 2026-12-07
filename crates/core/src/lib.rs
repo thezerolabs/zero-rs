@@ -22,7 +22,9 @@ pub use app::{
     App, ApplyCtx, CodecCtx, DecideCtx, DecodeOutcome, Hooks, Publish, PublishBuf, PublishIter,
     PublishWriter, QueryCtx, SnapshotCtx, Timer, TimerChange, TimerOps, TimerPlan,
 };
-pub use error::{CodecError, LogError, Refusal, RefusalCode, RefusalRow, SinkError, StoreError};
+pub use error::{
+    CodecError, LogError, Refusal, RefusalCode, RefusalRoute, RefusalRow, SinkError, StoreError,
+};
 #[allow(deprecated)]
 pub use ids::partition_of;
 pub use ids::{
