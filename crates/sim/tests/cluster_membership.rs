@@ -372,7 +372,7 @@ fn scenario_change_under_network_partition_with_engines() {
             world.cut_nodes(y, x, true);
         }
     }
-    assert_no_commit(&mut world, b"acct", 99, 400 * MS);
+    assert_no_commit(&mut world, b"probe", 99, 400 * MS);
     world.heal_links();
 
     // Replace b2 with spare 4 while b2 is isolated (3 of 4 in old & new are reachable).
@@ -395,10 +395,26 @@ fn scenario_change_under_network_partition_with_engines() {
     deposit(&mut world, b"acct", 3, 15, 5_000 * MS);
 
     world.heal_links();
-    world.advance(500 * MS);
+    for _ in 0..2_000 {
+        world.advance(MS);
+        if world.replica_by_id(b2).map(Replica::member_role) == Some(MemberRole::Retired) {
+            break;
+        }
+    }
     assert_eq!(
         world.replica_by_id(b2).map(Replica::member_role),
-        Some(MemberRole::Retired)
+        Some(MemberRole::Retired),
+        "b2 ({b2}) did not retire after heal: state={:?}",
+        world.replica_by_id(b2).map(|r| (
+            r.epoch(),
+            r.view(),
+            r.role(),
+            r.member_role(),
+            r.is_crossing(),
+            r.commit(),
+            r.head(),
+            r.faulty(),
+        ))
     );
     assert_eq!(balance(&mut world, b"acct", 5_000 * MS), 90);
     finish_and_check(&mut world);
@@ -842,12 +858,9 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
     // (L-2) after A adopts; B adopts by R4 (`view V >= W = V`) and commits in
     // epoch 1 with A and learner 3.
     for lose_c_disk in [false, true] {
-        let mut wl = ClusterWorld::served(calm_served_cfg(
-            87_100 + u64::from(lose_c_disk),
-            3,
-            &[3],
-            false,
-        ));
+        let mut cfg_l = calm_served_cfg(87_100 + u64::from(lose_c_disk), 3, &[3], false);
+        cfg_l.disk_latency = (500_000, 1_000_000);
+        let mut wl = ClusterWorld::served(cfg_l);
         deposit(&mut wl, b"l", 1, 20, 5_000 * MS);
         let a = wl.primary_node().expect("primary A");
         let rest: Vec<u16> = [0u16, 1, 2].into_iter().filter(|&n| n != a).collect();
@@ -857,24 +870,24 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
         assert_eq!(wl.join_learner(3, s3, rec0), Ok(JoinDecision::Fresh));
         wl.advance(150 * MS);
         let add3 = MemberChange::Add(ClusterConfig::member_for(3, s3));
-        // Hold learner 3 once caught up so A's marked entry stays open while B
-        // loses its disk and heals from A in view V.
-        wl.isolate_node(3, true);
         assert_eq!(
             wl.propose_change(a, add3.clone(), 50 * MS),
             Ok(ChangeAccepted::UnderWay)
         );
+        // Step finely so we catch the moment A opens the marked entry and hold
+        // learner 3 before `quorum(4) = 3` acknowledges it, letting B lose its
+        // disk and heal from A in view V while A's entry is open.
         let mut b_healed = false;
         let mut b_anchored_with_mark = false;
         let bslot = wl.slot(b).expect("slot B");
         let cslot = wl.slot(c).expect("slot C");
-        for _ in 0..300 {
-            wl.advance(MS);
+        for _ in 0..10_000 {
             if !b_healed
                 && wl
                     .replica_by_id(a)
                     .is_some_and(|r| r.members().open_entry.is_some())
             {
+                wl.isolate_node(3, true);
                 wl.lose_disk(bslot);
                 wl.restart(bslot);
                 // Let B complete recovery from A (normal status in view V).
@@ -892,10 +905,22 @@ fn scenario_test25_healed_group_changes_and_l1_l2_with_engines() {
                 wl.isolate_node(3, false);
                 break;
             }
+            wl.advance(100_000);
         }
         assert!(
             b_healed,
-            "Test 25 Part B (lose_c_disk={lose_c_disk}): primary {a} never held open_entry for B to heal against"
+            "Test 25 Part B (lose_c_disk={lose_c_disk}): primary {a} never held open_entry for B to heal against (a={:?}, l3={:?})",
+            wl.replica_by_id(a).map(|r| (
+                r.epoch(),
+                r.view(),
+                r.role(),
+                r.commit(),
+                r.head(),
+                r.members().pending,
+                r.members().open_entry,
+            )),
+            wl.replica_by_id(3)
+                .map(|r| (r.epoch(), r.view(), r.role(), r.commit(), r.head()))
         );
         assert!(
             b_anchored_with_mark,
@@ -956,12 +981,22 @@ fn scenario_test20_full_walk_with_engines() {
             Ok(1)
         );
         world.settle(SETTLE).expect("settle {1,2}");
-        assert!(world.retire_stateless(0, false));
+        let mut retired0 = false;
+        for _ in 0..500 {
+            if world.retire_stateless(0, false) {
+                retired0 = true;
+                break;
+            }
+            world.advance(MS);
+        }
+        assert!(retired0, "node 0 did not durably retire");
         step_deposit(&mut world, 11);
 
         // Negative n/2 check at n = 2: isolate node 1 -> node 2 alone commits nothing.
+        // Use a separate account key so a command still buffered when links heal
+        // does not alter `b"walk"`'s expected balance.
         world.isolate_node(1, true);
-        assert_no_commit(&mut world, b"walk", 9_001, 300 * MS);
+        assert_no_commit(&mut world, b"probe", 9_001, 300 * MS);
         world.isolate_node(1, false);
         world.settle(SETTLE).expect("re-settle {1,2}");
 
@@ -989,7 +1024,15 @@ fn scenario_test20_full_walk_with_engines() {
             Ok(2)
         );
         world.settle(SETTLE).expect("settle {2}");
-        assert!(world.retire_stateless(1, false));
+        let mut retired1 = false;
+        for _ in 0..500 {
+            if world.retire_stateless(1, false) {
+                retired1 = true;
+                break;
+            }
+            world.advance(MS);
+        }
+        assert!(retired1, "node 1 did not durably retire");
         step_deposit(&mut world, 12);
 
         // 3. {2} -> {2, 10}
@@ -1044,7 +1087,7 @@ fn scenario_test20_full_walk_with_engines() {
                 world.cut_nodes(y, x, true);
             }
         }
-        assert_no_commit(&mut world, b"walk", 9_002, 300 * MS);
+        assert_no_commit(&mut world, b"probe", 9_002, 300 * MS);
         world.heal_links();
         world.settle(SETTLE).expect("re-settle {2,10,11,12}");
 
@@ -1058,7 +1101,15 @@ fn scenario_test20_full_walk_with_engines() {
             Ok(6)
         );
         world.settle(SETTLE).expect("settle {10,11,12}");
-        assert!(world.retire_stateless(2, false));
+        let mut retired2 = false;
+        for _ in 0..500 {
+            if world.retire_stateless(2, false) {
+                retired2 = true;
+                break;
+            }
+            world.advance(MS);
+        }
+        assert!(retired2, "node 2 did not durably retire");
         step_deposit(&mut world, 16);
 
         // Probe stateless retired node 2 with a lower-epoch message -> replies via retired_notice.

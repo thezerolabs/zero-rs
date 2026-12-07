@@ -1981,7 +1981,9 @@ impl ClusterWorld {
                                 scanned_to = cur.saturating_sub(1);
                                 break;
                             };
-                            if let Some(bh) = b.hash {
+                            if b.intact
+                                && let Some(bh) = b.hash
+                            {
                                 history
                                     .note_committed_batch(active, b.first.0, b.last.0, bh, node_id);
                             } else {
