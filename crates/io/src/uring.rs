@@ -61,10 +61,22 @@ const WRITE: u64 = 1;
 const SYNC: u64 = 2;
 /// The completion of the poll that watches the thread's bell.
 const BELL: u64 = 3;
+/// Tag in the low byte of `user_data` for a one-shot poll watching an external
+/// poller descriptor (high bits carry `watch_seq` so stale completions from a
+/// detached descriptor are ignored).
+const WATCH_TAG: u64 = 4;
+/// Completion of a `PollRemove` cancelling an armed `WATCH_TAG` poll.
+const WATCH_CANCEL: u64 = 5;
+
+/// Encodes `seq` into a `WATCH_TAG` `user_data` value.
+const fn watch_user_data(seq: u32) -> u64 {
+    ((seq as u64) << 8) | WATCH_TAG
+}
 
 /// The `user_data` of an entry of kind `kind` (`WRITE` or `SYNC`) of the
 /// write in slot `slot`: the slot above the low byte, so that the entries
-/// of slot 0 carry their kind alone, and none is taken for `BELL`.
+/// of slot 0 carry their kind alone, and none is taken for `BELL`,
+/// `WATCH_TAG` or `WATCH_CANCEL`.
 const fn tag(slot: usize, kind: u64) -> u64 {
     ((slot as u64) << 8) | kind
 }
@@ -79,12 +91,13 @@ const fn untag(data: u64) -> (usize, u64) {
 const ENTRIES: u32 = 8;
 
 /// The size of the submission queue of a ring for a file with `slots`
-/// writes in flight: a write and a sync for each, and the bell's poll,
-/// rounded up to a power of two, and [`ENTRIES`] at least; 64 for the most
-/// writes in flight. The kernel makes the completion queue twice as large,
-/// room for every completion owed and the bell's.
+/// writes in flight: a write and a sync for each, plus the bell's poll and
+/// an optional one-shot poll on an external descriptor, rounded up to a power
+/// of two, and [`ENTRIES`] at least; 64 for the most writes in flight. The
+/// kernel makes the completion queue twice as large, room for every
+/// completion owed plus the polls.
 fn entries(slots: usize) -> u32 {
-    ((2 * slots + 2).next_power_of_two() as u32).max(ENTRIES)
+    ((2 * slots + 3).next_power_of_two() as u32).max(ENTRIES)
 }
 
 /// The least memory kept for direct writes, so that it is seldom made again.
@@ -462,6 +475,17 @@ pub(crate) struct UringFile {
     bell_armed: bool,
     /// Whether the bell rang since the last wait ended.
     bell_rang: bool,
+    /// Optional external descriptor (such as a resident's poller fd) watched
+    /// with a one-shot poll whenever this ring waits. The caller owns the
+    /// descriptor and clears it via [`File::watch_fd`] before closing it.
+    watch_fd: Option<RawFd>,
+    /// Whether a one-shot poll on `watch_fd` is currently armed in the ring.
+    watch_armed: bool,
+    /// Whether the watched descriptor poll completed since the last wait ended.
+    watch_fired: bool,
+    /// Generation counter for `watch_fd` so completions from a cancelled or
+    /// previously watched descriptor are ignored.
+    watch_seq: u32,
     /// Whether the file opened for direct writes is registered with the
     /// ring, at index 0, and its descriptions for the other slots after it,
     /// each at the index of its slot.
@@ -562,6 +586,10 @@ impl UringFile {
             bell: None,
             bell_armed: false,
             bell_rang: false,
+            watch_fd: None,
+            watch_armed: false,
+            watch_fired: false,
+            watch_seq: 0,
             fixed_file: false,
             fixed_buf: false,
             staging: None,
@@ -711,6 +739,9 @@ impl UringFile {
         self.owner = Some(me);
         self.bell_armed = false;
         self.bell_rang = false;
+        self.watch_armed = false;
+        self.watch_fired = false;
+        self.watch_seq = self.watch_seq.wrapping_add(1);
         if let Some(bell) = Doorbell::current() {
             if self.watch(&bell) {
                 self.bell = Some(bell);
@@ -1140,6 +1171,16 @@ impl UringFile {
                 }
                 continue;
             }
+            if (data & 0xff) == WATCH_TAG {
+                if (data >> 8) as u32 == self.watch_seq {
+                    self.watch_armed = false;
+                    self.watch_fired = true;
+                }
+                continue;
+            }
+            if data == WATCH_CANCEL {
+                continue;
+            }
             let (slot, _) = untag(data);
             if !self.slots.get(slot).is_some_and(Option::is_some) {
                 continue;
@@ -1371,6 +1412,20 @@ impl File for UringFile {
         self.count > 0 && self.bell_armed && self.can_wait_in_ring()
     }
 
+    fn watch_fd(&mut self, fd: Option<RawFd>) -> bool {
+        if self.watch_fd == fd {
+            return fd.is_some();
+        }
+        if self.watch_armed {
+            self.cancel_watch();
+        } else {
+            self.watch_seq = self.watch_seq.wrapping_add(1);
+            self.watch_fired = false;
+        }
+        self.watch_fd = fd;
+        fd.is_some()
+    }
+
     /// As many as it was asked to carry until its first asynchronous write;
     /// from then on, as many as it has slots, one where it could not open
     /// itself again for more.
@@ -1440,6 +1495,47 @@ const RING_WAIT: Duration = Duration::from_micros(10);
 /// the kernel takes no timeout beyond what a `timespec` holds.
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
+/// Waits via `ppoll(2)` on `watch_fd` (and optionally `bell`'s eventfd) for at
+/// most `timeout`. Used instead of parking whenever `wait_in_ring` cannot
+/// enter the ring while a resident's poller descriptor is watched.
+fn poll_fallback(watch_fd: RawFd, bell: Option<&Doorbell>, timeout: Duration) {
+    if let Some(bell) = bell
+        && bell.wait(Duration::ZERO)
+    {
+        return;
+    }
+    if timeout.is_zero() {
+        return;
+    }
+    let mut fds = [
+        libc::pollfd {
+            fd: watch_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: bell.map_or(-1, Doorbell::fd),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if bell.is_some() { 2 } else { 1 };
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    // SAFETY: `ppoll` reads `nfds` (1 or 2) entries from `fds` (length 2) and
+    // `ts`, and writes only `revents`; both live across the call. No signal
+    // mask is passed.
+    let n = unsafe { libc::ppoll(fds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
+    if n > 0
+        && let Some(bell) = bell
+        && (fds[1].revents & libc::POLLIN) != 0
+    {
+        bell.wait(Duration::ZERO);
+    }
+}
+
 impl UringFile {
     /// Whether the calling thread can wait in the ring: it made the ring,
     /// the ring took no failed submission, and its kernel takes a timeout.
@@ -1455,12 +1551,39 @@ impl UringFile {
                 .is_some_and(|ring| ring.params().is_feature_ext_arg())
     }
 
+    /// Cancels an armed one-shot `WATCH_TAG` poll before switching or clearing
+    /// `watch_fd`, bumping `watch_seq` so any late completion is ignored.
+    fn cancel_watch(&mut self) {
+        if self.on_owner() {
+            self.collect();
+        }
+        if self.watch_armed && self.can_wait_in_ring() && self.ring().submission().is_empty() {
+            let cancel = opcode::PollRemove::new(watch_user_data(self.watch_seq))
+                .build()
+                .user_data(WATCH_CANCEL);
+            // SAFETY: `PollRemove` references no user-space memory; it only
+            // names the `user_data` of an earlier `PollAdd` on this ring.
+            let queued = unsafe { self.ring().submission().push(&cancel).is_ok() };
+            if queued {
+                if self.submit_queued().is_err() {
+                    self.spoiled = true;
+                }
+                self.collect();
+            }
+        }
+        self.watch_seq = self.watch_seq.wrapping_add(1);
+        self.watch_armed = false;
+        self.watch_fired = false;
+    }
+
     /// Waits in the kernel for the completions still owed, for at most
     /// `timeout`. A ring that watches the thread's bell waits until the
-    /// next completion or the bell; one that does not, for at most
-    /// [`RING_WAIT`]. Nothing but the kernel wakes the thread when the
-    /// completions come, so parking would sleep the whole timeout every
-    /// time.
+    /// next completion or the bell; one that watches an external descriptor
+    /// arms a one-shot poll of that descriptor in the same enter (or falls
+    /// back to `ppoll(2)` whenever the ring cannot be waited in); one that
+    /// watches neither waits for at most [`RING_WAIT`]. Nothing but the kernel
+    /// wakes the thread when the completions come, so parking would sleep the
+    /// whole timeout every time.
     fn wait_in_ring(&mut self, timeout: Duration) {
         // Only the thread that made the ring collects from it; on any other
         // thread `poll_write_sync` fails immediately without waiting.
@@ -1468,9 +1591,12 @@ impl UringFile {
             return;
         }
         self.collect();
-        // The bell rang since the last wait: whoever rang it has something
-        // for this thread, which looks at once.
+        // The bell rang or the watched descriptor fired since the last wait:
+        // whoever signalled it has something for this thread to check at once.
         if std::mem::take(&mut self.bell_rang) {
+            return;
+        }
+        if std::mem::take(&mut self.watch_fired) {
             return;
         }
         // What is waited for is the oldest write, whose outcome is given
@@ -1483,15 +1609,48 @@ impl UringFile {
         if owed == 0 {
             return;
         }
+        // Check submission queue emptiness BEFORE pushing any one-shot poll so
+        // the poll entry itself never trips the fallback path.
         if !self.can_wait_in_ring() || !self.ring().submission().is_empty() {
-            std::thread::park_timeout(timeout);
+            if let Some(fd) = self.watch_fd {
+                let bell = self.bell_armed.then(|| self.bell.as_deref()).flatten();
+                poll_fallback(fd, bell, timeout);
+            } else {
+                std::thread::park_timeout(timeout);
+            }
             return;
         }
+        let watching = if let Some(fd) = self.watch_fd {
+            if !self.watch_armed {
+                let poll = opcode::PollAdd::new(types::Fd(fd), libc::POLLIN as u32)
+                    .build()
+                    .user_data(watch_user_data(self.watch_seq));
+                // SAFETY: `PollAdd` reads and writes no user-space memory, and
+                // the caller keeps `fd` open until `watch_fd(None)` clears it.
+                let pushed = unsafe { self.ring().submission().push(&poll).is_ok() };
+                if pushed {
+                    self.watch_armed = true;
+                    true
+                } else {
+                    let bell = self.bell_armed.then(|| self.bell.as_deref()).flatten();
+                    poll_fallback(fd, bell, timeout);
+                    return;
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         let with_bell = self.bell_armed;
         let (want, timeout) = if with_bell {
-            // The bell's completion counts as one, so the wait is for one:
-            // the next completion of the write, or the bell.
+            // The bell's or watched descriptor's completion counts as one, so
+            // wait for one: a write completion, the bell, or the watched fd.
             (1, timeout.min(LONGEST_WAIT))
+        } else if watching {
+            // Without a bell, wait for one completion (write or watched fd)
+            // for at most `RING_WAIT`.
+            (1, timeout.min(RING_WAIT))
         } else {
             (owed, timeout.min(RING_WAIT))
         };
@@ -1501,11 +1660,16 @@ impl UringFile {
         // a signal. Whatever it returns, `poll_write_sync` says how things
         // stand.
         let _ = self.ring().submitter().submit_with_args(want, &args);
-        if with_bell {
-            // A ring that ended this wait is taken by it; one that comes
-            // later ends the next wait at once.
+        if watching && !self.ring().submission().is_empty() && self.submit_queued().is_err() {
+            self.spoiled = true;
+            self.watch_armed = false;
+        }
+        if with_bell || watching {
+            // A ring or watched-descriptor event that ended this wait is taken
+            // by it; one that comes later ends the next wait at once.
             self.collect();
             self.bell_rang = false;
+            self.watch_fired = false;
         }
     }
 
@@ -3283,6 +3447,175 @@ mod tests {
             assert!(!f.wait_ends_on_bell(), "nothing is in flight");
             drop(f);
         }
+    }
+
+    /// Creates a real Linux `epoll` fd watching a non-blocking `eventfd` so
+    /// tests pin the kernel assumption that an `io_uring` `PollAdd` on an
+    /// epoll descriptor completes both when already ready and when signalled
+    /// mid-wait.
+    fn epoll_over_eventfd() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+        use std::os::fd::FromRawFd;
+        // SAFETY: `eventfd` takes no pointers and returns a fresh descriptor.
+        let ev = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(ev >= 0, "eventfd failed");
+        // SAFETY: `ev` is newly created and owned by nothing else.
+        let ev = unsafe { std::os::fd::OwnedFd::from_raw_fd(ev) };
+        // SAFETY: `epoll_create1` takes no pointers and returns a fresh fd.
+        let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(ep >= 0, "epoll_create1 failed");
+        // SAFETY: `ep` is newly created and owned by nothing else.
+        let ep = unsafe { std::os::fd::OwnedFd::from_raw_fd(ep) };
+        let mut event = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: 1,
+        };
+        // SAFETY: `ep` and `ev` are open descriptors owned above and `event`
+        // lives across the call.
+        let rc = unsafe {
+            libc::epoll_ctl(
+                ep.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                ev.as_raw_fd(),
+                &mut event,
+            )
+        };
+        assert_eq!(rc, 0, "epoll_ctl ADD failed");
+        (ep, ev)
+    }
+
+    fn signal_eventfd(fd: RawFd) {
+        let one: u64 = 1;
+        // SAFETY: writes 8 bytes from `one` (valid across call) to open eventfd.
+        let n = unsafe { libc::write(fd, (&raw const one).cast(), 8) };
+        assert_eq!(n, 8);
+    }
+
+    fn drain_eventfd(fd: RawFd) {
+        let mut val: u64 = 0;
+        // SAFETY: reads at most 8 bytes into `val` from non-blocking eventfd.
+        let _ = unsafe { libc::read(fd, (&raw mut val).cast(), 8) };
+    }
+
+    #[test]
+    fn a_wait_in_a_ring_watching_an_epoll_fd_ends_when_it_is_ready_before_or_during_the_wait() {
+        let Some((dir, probe)) = file("watch-epoll") else {
+            return;
+        };
+        drop(probe);
+        fs::remove_dir_all(dir).unwrap();
+        let bell = Doorbell::install().expect("a bell");
+        for setup in SETUPS {
+            bell.wait(Duration::ZERO);
+            let (ep, ev) = epoll_over_eventfd();
+            let ev_raw = ev.as_raw_fd();
+            let (mut f, mut read, full) = stuck_pipe(setup);
+            assert!(f.watch_fd(Some(ep.as_raw_fd())));
+            f.begin_write_sync(0, vec![1; 4096]).unwrap();
+            assert!(f.wait_ends_on_bell(), "{setup:?}");
+
+            // Nothing ready: wait lasts its timeout.
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_millis(80));
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(40), "{setup:?}: {waited:?}");
+
+            // Becomes ready during a 30s wait: wakes promptly.
+            let thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(40));
+                signal_eventfd(ev_raw);
+            });
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_secs(30));
+            let waited = start.elapsed();
+            thread.join().unwrap();
+            assert!(waited < Duration::from_secs(10), "{setup:?}: {waited:?}");
+
+            // Already ready before the next wait arms its one-shot poll: ends at once.
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_secs(30));
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(10), "{setup:?}: {waited:?}");
+
+            // Drain eventfd: wait lasts its time again.
+            drain_eventfd(ev.as_raw_fd());
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_millis(80));
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(40), "{setup:?}: {waited:?}");
+
+            // Clear watched descriptor before dropping `ep` / `ev`.
+            assert!(!f.watch_fd(None));
+            let mut room = vec![0u8; full];
+            std::io::Read::read_exact(&mut read, &mut room).unwrap();
+            assert!(wait_done(&mut f).is_err());
+            drop(f);
+            drop(ep);
+            drop(ev);
+        }
+    }
+
+    #[test]
+    fn a_ring_that_cannot_be_waited_in_waits_on_the_watched_descriptor_and_does_not_park() {
+        let Some((dir, probe)) = file("watch-fallback") else {
+            return;
+        };
+        drop(probe);
+        fs::remove_dir_all(dir).unwrap();
+        let bell = Doorbell::install().expect("a bell");
+        bell.wait(Duration::ZERO);
+        let (ep, ev) = epoll_over_eventfd();
+        let ev_raw = ev.as_raw_fd();
+        let (mut f, mut read, full) = stuck_pipe(RingSetup::default());
+        assert!(f.watch_fd(Some(ep.as_raw_fd())));
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+
+        // Push an unsubmitted Nop into the submission queue so `wait_in_ring`
+        // sees `!sq.is_empty()` and cannot enter the ring.
+        let nop = opcode::Nop::new().build().user_data(99);
+        // SAFETY: `Nop` touches no memory; pushed solely to exercise the
+        // non-empty SQ fallback path in `wait_in_ring`.
+        assert!(unsafe { f.ring().submission().push(&nop).is_ok() });
+        assert!(!f.ring().submission().is_empty());
+
+        // Woken by the watched epoll descriptor via `ppoll(2)` (not parked).
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            signal_eventfd(ev_raw);
+        });
+        let start = Instant::now();
+        f.wait_write_sync(Duration::from_secs(30));
+        let waited = start.elapsed();
+        thread.join().unwrap();
+        assert!(
+            waited < Duration::from_secs(10),
+            "fallback parked instead of polling watch_fd: {waited:?}"
+        );
+        drain_eventfd(ev.as_raw_fd());
+
+        // Also woken by the doorbell via `ppoll(2)` on the same fallback path.
+        let ringer = bell.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            ringer.ring();
+        });
+        let start = Instant::now();
+        f.wait_write_sync(Duration::from_secs(30));
+        let waited = start.elapsed();
+        thread.join().unwrap();
+        assert!(
+            waited < Duration::from_secs(10),
+            "fallback did not wake on bell: {waited:?}"
+        );
+
+        assert!(!f.watch_fd(None));
+        // Clean up the stuck pipe so `drop(f)` drains cleanly without entering
+        // `wait_write_sync` while the test's unsubmitted `Nop` sits in the SQ.
+        let mut room = vec![0u8; full];
+        std::io::Read::read_exact(&mut read, &mut room).unwrap();
+        assert!(finish(&mut f).expect("write ended").is_err());
+        drop(f);
+        drop(ep);
+        drop(ev);
     }
 
     #[test]

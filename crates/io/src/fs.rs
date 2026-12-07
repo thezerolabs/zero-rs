@@ -1,6 +1,7 @@
 //! The storage interfaces: a directory of files, and a file.
 
 use std::io;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -455,6 +456,27 @@ pub trait File: Send {
     /// or when the thread is unparked.
     fn wait_ends_on_bell(&self) -> bool {
         false
+    }
+
+    /// Installs (or clears, with `None`) a file descriptor that
+    /// [`File::wait_write_sync`] watches alongside any write-and-sync in
+    /// flight, returning whether waits on this file will watch it.
+    ///
+    /// A file backed by an `io_uring` ring returns `true` and watches the
+    /// descriptor with a one-shot poll in the ring (or `ppoll(2)` whenever
+    /// the wait cannot enter the ring). False by default, where the caller
+    /// waits on the descriptor directly instead of calling
+    /// [`File::wait_write_sync`].
+    fn watch_fd(&mut self, fd: Option<RawFd>) -> bool {
+        let _ = fd;
+        false
+    }
+
+    /// Installs (or clears, with `None`) a wake callback invoked by any helper
+    /// thread completing a write-and-sync for this file after unparking the
+    /// calling thread. The default does nothing.
+    fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let _ = wake;
     }
 
     /// The alignment, in bytes, that an asynchronous write's offset and

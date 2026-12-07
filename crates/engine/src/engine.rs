@@ -1803,6 +1803,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         !self.flying.is_empty() && self.log.wait_ends_on_bell()
     }
 
+    /// Installs (or clears, with `None`) a Unix file descriptor that
+    /// [`Engine::wait`] watches alongside any append in flight, returning
+    /// whether the underlying log will watch it ([`Log::watch_fd`]).
+    pub fn watch_fd(&mut self, fd: Option<i32>) -> bool {
+        self.log.watch_fd(fd)
+    }
+
+    /// Installs (or clears, with `None`) a wake callback invoked by any helper
+    /// thread completing appends for this engine's log ([`Log::set_wake`]).
+    pub fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.log.set_wake(wake);
+    }
+
     /// Whether the batch being built is held back for more commands, as a
     /// log whose appends wait for a shared full flush asks (D419). It is
     /// written once it holds as many records as the last append carried,

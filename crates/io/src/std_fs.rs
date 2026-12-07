@@ -1512,6 +1512,7 @@ impl StdDir {
             offset: 0,
             buf: IoBuf::new(),
             owner: std::thread::current(),
+            wake: None,
             reply,
             dir: true,
             #[cfg(test)]
@@ -1606,6 +1607,9 @@ struct Job {
     buf: IoBuf,
     /// The thread to unpark when it is done.
     owner: Thread,
+    /// Optional wake callback called after unparking `owner` (for example,
+    /// to wake a partition resident's poller when the owner does not park).
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Where the outcome goes: the file's own channel, whose one sender
     /// travels with the write and comes back with its outcome. While it is
     /// away the file holds none, so a helper that dies with the write
@@ -1686,6 +1690,7 @@ impl Syncer {
                     offset,
                     buf,
                     owner,
+                    wake,
                     reply,
                     dir,
                     #[cfg(test)]
@@ -1715,6 +1720,9 @@ impl Syncer {
                     .is_ok()
                 {
                     owner.unpark();
+                    if let Some(wake) = wake {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(wake));
+                    }
                 }
             }
         })?;
@@ -1768,6 +1776,8 @@ pub(crate) struct StdFile {
     syncer: Arc<Syncer>,
     /// Its reads past the page cache, where it was given its path.
     direct_read: Option<DirectReader>,
+    /// Optional wake callback invoked by the helper thread after unparking.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Its write unit, its directory's.
     unit: usize,
 }
@@ -1790,6 +1800,7 @@ impl StdFile {
             flush,
             syncer,
             direct_read: None,
+            wake: None,
             unit,
         }
     }
@@ -1911,12 +1922,14 @@ impl File for StdFile {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let file = self.file.clone();
+        let wake = self.wake.clone();
         let worker = self.worker()?;
         let job = Job {
             file,
             offset,
             buf,
             owner: std::thread::current(),
+            wake,
             reply: worker
                 .reply
                 .take()
@@ -1976,6 +1989,10 @@ impl File for StdFile {
                 Some((IoBuf::new(), Err(io::Error::other("the sync thread died"))))
             }
         }
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wake = wake;
     }
 }
 
@@ -3170,5 +3187,37 @@ mod tests {
         assert!(sync.poll().is_none(), "told once");
         let stats = dir.stats();
         assert_eq!(stats.ring_dir_syncs + stats.thread_dir_syncs, 0);
+    }
+
+    #[test]
+    fn set_wake_invokes_callback_when_helper_finishes_write() {
+        let root = temp_dir("std-file-wake");
+        let plain = StdOptions {
+            uring: false,
+            ..opts()
+        };
+        let dir = StdDir::open(&root, plain).unwrap();
+        let mut file = dir.create("log").unwrap();
+        let woke = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let signal = woke.clone();
+        file.set_wake(Some(Arc::new(move || {
+            let mut flag = signal.0.lock().unwrap();
+            *flag = true;
+            signal.1.notify_all();
+        })));
+        file.begin_write_sync(0, vec![7u8; 4096]).unwrap();
+        let mut flag = woke.0.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !*flag {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "helper thread never invoked wake callback");
+            flag = woke.1.wait_timeout(flag, rem).unwrap().0;
+        }
+        drop(flag);
+        let outcome = file.poll_write_sync().expect("write done after wake");
+        assert!(outcome.1.is_ok());
+        file.set_wake(None);
+        drop(file);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -231,6 +231,26 @@ pub trait Log: Send + 'static {
         false
     }
 
+    /// Installs (or clears, with `None`) a Unix file descriptor that
+    /// [`Log::wait_append`] watches alongside any append in flight, returning
+    /// whether waits on this log will watch it.
+    ///
+    /// A log backed by an `io_uring` ring returns `true` and watches the
+    /// descriptor so readiness ends the wait. False by default, where the
+    /// caller waits on the descriptor directly instead of calling
+    /// [`Log::wait_append`].
+    fn watch_fd(&mut self, fd: Option<i32>) -> bool {
+        let _ = fd;
+        false
+    }
+
+    /// Installs (or clears, with `None`) a wake callback that any helper
+    /// thread completing appends for this log invokes after unparking the
+    /// owning thread. The default does nothing.
+    fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let _ = wake;
+    }
+
     /// Whether each append waits for a full flush of a device that other
     /// logs share, which takes about as long however much the append
     /// carries. Then a writer gains by holding its next append back a

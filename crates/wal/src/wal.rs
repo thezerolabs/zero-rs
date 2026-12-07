@@ -479,6 +479,12 @@ pub struct Wal {
     /// The damage the open kept rather than refuse to open, with the
     /// number of the segment it is in ([`Wal::open_deferring`]).
     open_damage: Option<(u64, OpenDamage)>,
+    /// External descriptor watched by the active segment file's waits
+    /// ([`Log::watch_fd`]), carried forward across segment rolls.
+    watch_fd: Option<i32>,
+    /// Wake callback installed on the active segment file ([`Log::set_wake`]),
+    /// carried forward across segment rolls.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for Wal {
@@ -492,6 +498,8 @@ impl Drop for Wal {
     /// it afterwards. The wait is as long as what is left of preparing one
     /// segment (DX11325).
     fn drop(&mut self) {
+        self.active.file.watch_fd(None);
+        self.active.file.set_wake(None);
         if let Spare::Preparing { pending, .. } = std::mem::replace(&mut self.spare, Spare::None) {
             let _ = wait(pending);
         }
@@ -2546,6 +2554,8 @@ impl Wal {
             keyed: on_disk.is_some() || !found,
             marked: kept_mark,
             open_damage,
+            watch_fd: None,
+            wake: None,
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -2766,6 +2776,14 @@ impl Wal {
             kind,
             prev_chain_hash: self.chain,
         });
+        self.active.file.watch_fd(None);
+        self.active.file.set_wake(None);
+        if let Some(fd) = self.watch_fd {
+            file.watch_fd(Some(fd));
+        }
+        if let Some(wake) = &self.wake {
+            file.set_wake(Some(wake.clone()));
+        }
         self.active = Active {
             file,
             seq,
@@ -3081,6 +3099,16 @@ impl Log for Wal {
             }
             _ => false,
         }
+    }
+
+    fn watch_fd(&mut self, fd: Option<i32>) -> bool {
+        self.watch_fd = fd;
+        self.active.file.watch_fd(fd)
+    }
+
+    fn set_wake(&mut self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wake = wake.clone();
+        self.active.file.set_wake(wake);
     }
 
     fn shares_full_flushes(&self) -> bool {
