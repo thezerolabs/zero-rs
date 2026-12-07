@@ -18,13 +18,14 @@ use zr_core::{
 use zr_engine::{
     EngineError, Follower, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_scan,
 };
-use zr_io::Dir;
+use zr_io::{Clock, Dir};
+use zr_store::dview::{DiskViewConfig, DiskViewStore};
 
 use crate::SimError;
 use crate::history::Rule;
 
 /// The directory of the simulated disk under which the views keep their
-/// files: the first view in `view/0`, the next in `view/1`, and so on.
+/// files: the first view in `view/0`, the next in `view/1`, and on.
 pub const VIEW_DIR: &str = "view";
 
 /// The directory under which the sinks keep their files, numbered as the
@@ -32,9 +33,20 @@ pub const VIEW_DIR: &str = "view";
 pub const SINK_DIR: &str = "sink";
 
 type MakeProjection<A> = Box<dyn FnMut() -> Box<dyn Projection<A>>>;
-type OpenView = Box<dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError>>;
+type OpenView =
+    Box<dyn FnMut(Arc<dyn Dir>, Arc<dyn Clock>) -> Result<Box<dyn ViewStore>, StoreError>>;
 type OpenSink = Box<dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Sink>, SinkError>>;
 type ReadSink = Box<dyn FnMut(&dyn Dir) -> Result<Vec<Delivered>, String>>;
+
+/// Outcome of checking one follower slot against the log.
+pub(crate) enum SlotCheck {
+    /// The slot was closed or skipped (for example a sink whose last step failed).
+    Skipped,
+    /// The slot was checked; any rule violations were appended to `bad`.
+    Checked,
+    /// A view refused to scan with a corruption error after durable media damage.
+    Damaged(String),
+}
 
 /// A record as a sink holds it, read back from where the sink keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +96,40 @@ impl<A: App> Followers<A> {
     pub fn view(
         mut self,
         projection: impl FnMut() -> Box<dyn Projection<A>> + 'static,
-        open: impl FnMut(Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError> + 'static,
+        mut open: impl FnMut(Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError> + 'static,
+    ) -> Followers<A> {
+        self.views
+            .push((Box::new(projection), Box::new(move |dir, _| open(dir))));
+        self
+    }
+
+    /// Like [`Followers::view`], and passes the world's clock to `open` so a
+    /// store that timestamps damage marks stays deterministic.
+    pub fn view_with_clock(
+        mut self,
+        projection: impl FnMut() -> Box<dyn Projection<A>> + 'static,
+        open: impl FnMut(Arc<dyn Dir>, Arc<dyn Clock>) -> Result<Box<dyn ViewStore>, StoreError>
+        + 'static,
     ) -> Followers<A> {
         self.views.push((Box::new(projection), Box::new(open)));
         self
+    }
+
+    /// Adds a view backed by [`DiskViewStore`], opened over sorted runs in its
+    /// directory with `config` and the world's clock at every start, recovery,
+    /// and reopen.
+    pub fn disk_view(
+        self,
+        projection: impl FnMut() -> Box<dyn Projection<A>> + 'static,
+        config: DiskViewConfig,
+    ) -> Followers<A> {
+        self.view_with_clock(projection, move |dir, clock| {
+            Ok(Box::new(DiskViewStore::open_runs_with_clock(
+                dir,
+                config.clone(),
+                clock,
+            )?))
+        })
     }
 
     /// Adds a sink. `open` opens it in the directory it is given, and
@@ -193,6 +235,7 @@ impl<A: App> Slot<A> {
         app: &Arc<A>,
         partition: PartitionId,
         dir: Arc<dyn Dir>,
+        clock: Arc<dyn Clock>,
         reader: Box<dyn LogReader>,
     ) -> Result<(), SimError> {
         let failed = |error| SimError::Follower {
@@ -205,7 +248,7 @@ impl<A: App> Slot<A> {
                 open,
                 store,
             } => {
-                let opened = open(dir).map_err(|e| failed(EngineError::Store(e)))?;
+                let opened = open(dir, clock).map_err(|e| failed(EngineError::Store(e)))?;
                 let shared = SharedView::new(opened);
                 *store = Some(shared.clone());
                 Box::new(ViewFollower::new(app.clone(), projection(), shared, reader))
@@ -231,6 +274,11 @@ impl<A: App> Slot<A> {
         self.failed = false;
     }
 
+    /// Whether this slot holds a view rather than a sink.
+    pub(crate) fn is_view(&self) -> bool {
+        matches!(self.make, Make::View { .. })
+    }
+
     /// The view's store, if this is a view and it runs.
     pub(crate) fn store(&self) -> Option<&SharedView> {
         match &self.make {
@@ -239,10 +287,11 @@ impl<A: App> Slot<A> {
         }
     }
 
-    /// Where the follower has settled now, if it runs: the log must hold
-    /// everything after it.
+    /// Where the follower has settled now: the log must hold everything after
+    /// it. A view temporarily closed by a failed reopen still holds the log at
+    /// its last settled position so records it needs are never released.
     pub(crate) fn position(&self) -> Option<Lsn> {
-        self.follower.as_ref().map(|f| f.settled())
+        Some(self.follower.as_ref().map_or(self.settled, |f| f.settled()))
     }
 
     /// One step of the follower, if it runs. Returns the error it failed
@@ -266,23 +315,28 @@ impl<A: App> Slot<A> {
     }
 
     /// Checks the view or the sink against the log. `dir` is its directory.
-    /// Pushes what is wrong to `bad`. Returns whether it looked: a sink
-    /// whose last step failed is looked at only once it has tried again.
+    /// Pushes what is wrong to `bad`. When `media_damage` is true (the disk
+    /// flipped a bit in, lost, or misdirected a synced write) and a view
+    /// refuses to scan with [`StoreError::Corrupt`], returns
+    /// [`SlotCheck::Damaged`] instead of recording a rule violation, since a
+    /// refusing view reports detected durable damage rather than serving wrong
+    /// data.
     pub(crate) fn check(
         &mut self,
         app: &A,
         partition: PartitionId,
         dir: Arc<dyn Dir>,
         log: &Held<'_>,
+        media_damage: bool,
         bad: &mut Vec<(Rule, String)>,
-    ) -> bool {
+    ) -> SlotCheck {
         let Held {
             written,
             first,
             last,
         } = *log;
         if self.follower.is_none() {
-            return false;
+            return SlotCheck::Skipped;
         }
         let name = &self.name;
         let settled = self.settled;
@@ -291,8 +345,16 @@ impl<A: App> Slot<A> {
                 projection, store, ..
             } => {
                 let Some(store) = store else {
-                    return false;
+                    return SlotCheck::Skipped;
                 };
+                let mut got = BTreeMap::new();
+                let scanned = view_scan(store, b"", &mut |key, value| {
+                    got.insert(key.to_vec(), value.to_vec());
+                    true
+                });
+                if media_damage && let Err(StoreError::Corrupt(msg)) = scanned {
+                    return SlotCheck::Damaged(msg);
+                }
                 let checkpoint = view_checkpoint(store);
                 if checkpoint < settled {
                     bad.push((
@@ -312,11 +374,6 @@ impl<A: App> Slot<A> {
                 }
                 needs(Rule::View, name, checkpoint, first, last, bad);
                 let want = replay(app, projection().as_mut(), written, checkpoint, name, bad);
-                let mut got = BTreeMap::new();
-                let scanned = view_scan(store, b"", &mut |key, value| {
-                    got.insert(key.to_vec(), value.to_vec());
-                    true
-                });
                 match (scanned, want) {
                     (Err(e), _) => {
                         bad.push((Rule::View, format!("{name} cannot be read: {e}")));
@@ -330,11 +387,11 @@ impl<A: App> Slot<A> {
                     )),
                     (Ok(()), _) => {}
                 }
-                true
+                SlotCheck::Checked
             }
             Make::Sink { read, .. } => {
                 if self.failed {
-                    return false;
+                    return SlotCheck::Skipped;
                 }
                 let held = match read(&*dir) {
                     Ok(held) => held,
@@ -343,14 +400,14 @@ impl<A: App> Slot<A> {
                             Rule::Sink,
                             format!("what {name} holds cannot be read back: {e}"),
                         ));
-                        return true;
+                        return SlotCheck::Checked;
                     }
                 };
                 let mut at = Lsn::ZERO;
                 for record in &held {
                     if let Some(wrong) = compare(record, at, partition, written, last) {
                         bad.push((Rule::Sink, format!("{name} {wrong}")));
-                        return true;
+                        return SlotCheck::Checked;
                     }
                     at = record.lsn;
                 }
@@ -363,7 +420,7 @@ impl<A: App> Slot<A> {
                     ));
                 }
                 needs(Rule::Sink, name, at, first, last, bad);
-                true
+                SlotCheck::Checked
             }
         }
     }

@@ -11,14 +11,18 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use zero_rs_sim::{Followers, VIEW_DIR};
 use zr_core::{App, Projection, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore};
-use zr_engine::{Follower, view_checkpoint, view_get, view_scan};
-use zr_io::Dir;
+use zr_engine::{EngineError, Follower, view_checkpoint, view_get, view_scan};
+use zr_io::{Dir, DirLock, File, IoBuf, Pending, SimDisk};
+use zr_store::dview::manifest::parse_manifest_name;
+use zr_store::dview::run::parse_run_name;
+use zr_store::dview::{DEFAULT_PACE, DiskViewConfig, DiskViewStore};
 use zr_store::{FileViewStore, ViewConfig};
 use zr_testkit::ledger::Fact;
 
@@ -311,17 +315,16 @@ fn ok_world(seed: u64, open: Open) -> World<Ledger> {
 /// A view store that says a batch is committed before it is: it keeps each
 /// batch in memory and hands it to the store on the disk only with the next
 /// one. Until a restart, what it reads back is what it said it committed.
-struct Hasty {
-    inner: FileViewStore,
+struct Hasty<S: ViewStore> {
+    inner: S,
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
     checkpoint: Lsn,
     held: Option<(ViewBatch, Lsn)>,
     commits: u64,
 }
 
-impl Hasty {
-    fn open(dir: Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError> {
-        let inner = FileViewStore::open(dir, view_config())?;
+impl<S: ViewStore + 'static> Hasty<S> {
+    fn wrap(inner: S) -> Result<Box<dyn ViewStore>, StoreError> {
         let mut entries = BTreeMap::new();
         inner.scan(b"", &mut |key, value| {
             entries.insert(key.to_vec(), value.to_vec());
@@ -337,7 +340,13 @@ impl Hasty {
     }
 }
 
-impl ViewStore for Hasty {
+impl Hasty<FileViewStore> {
+    fn open(dir: Arc<dyn Dir>) -> Result<Box<dyn ViewStore>, StoreError> {
+        Hasty::wrap(FileViewStore::open(dir, view_config())?)
+    }
+}
+
+impl<S: ViewStore> ViewStore for Hasty<S> {
     fn checkpoint(&self) -> Lsn {
         self.checkpoint
     }
@@ -384,7 +393,7 @@ impl ViewStore for Hasty {
 fn the_run_that_passes_with_the_real_store_fails_at_every_seed_with_one_that_lies() {
     // The same seeds, configuration, plan and load as the test at the top.
     let runs = each(seeds(31_000, SEEDS), |seed| {
-        let mut world = ok_world(seed, Hasty::open);
+        let mut world = ok_world(seed, Hasty::<FileViewStore>::open);
         let mut load = Load::new(Mix::all());
         let error = match drive(&mut world, &plan(), &mut load) {
             Err(failure) => failure.error,
@@ -541,4 +550,1338 @@ fn a_projection_that_reads_its_view_is_replayed_by_the_check_as_the_engine_proje
             );
         }
     });
+}
+
+// ---- disk-backed view store tests
+
+/// Small disk-view settings so flushes, manifest advances, leveled merges,
+/// cache evictions, open-file evictions, and journal rolls occur within a few
+/// commits.
+fn small_disk_config(seed: u64, projection: &str) -> DiskViewConfig {
+    DiskViewConfig {
+        partition: 0,
+        projection: projection.into(),
+        app_version: "1".into(),
+        cluster: 0,
+        reads_only_through_step: true,
+        journal_secret: seed ^ 0x7669_6577_7365_6372,
+        max_batch_bytes: 64 << 10,
+        journal_segment_bytes: 19 * 4096,
+        scan_page_bytes: 128,
+        table_bytes: 1 << 10,
+        block_bytes: 4096,
+        run_bytes: 16 << 10,
+        filter_bits: 10,
+        filter_key: *b"sim-view-filter!",
+        level0_runs: 2,
+        level_ratio: 2,
+        l0_stop: 8,
+        pace: DEFAULT_PACE,
+        step_bytes: 4096,
+        step_cap_bytes: 24 << 10,
+        cache_bytes: 32 << 10,
+        open_files: 4,
+        ..DiskViewConfig::default()
+    }
+}
+
+fn disk_followers(seed: u64) -> Followers<Ledger> {
+    Followers::new().disk_view(|| Box::new(Accounts), small_disk_config(seed, "accounts"))
+}
+
+fn ok_disk_world(seed: u64, followers: Followers<Ledger>) -> World<Ledger> {
+    match World::with_followers(Ledger, cfg(seed), followers) {
+        Ok(world) => world,
+        Err(e) => panic!("seed {seed}: the world could not be made: {e}"),
+    }
+}
+
+/// Fault settings with every non-corrupting fault of the simulated disk turned
+/// on at once, layered over `base`.
+fn all_non_corrupting_faults(base: Faults) -> Faults {
+    Faults {
+        dir_sync_fail: (1, 25),
+        create_fail: (1, 30),
+        rename_fail: (1, 16),
+        remove_fail: (1, 25),
+        set_len_fail: (1, 16),
+        full: (1, 150),
+        read_fail: (1, 30),
+        short_read: (1, 8),
+        crash_keep_cache: (1, 4),
+        crash_scramble: (1, 2),
+        crash_tear_block: (1, 4),
+        crash_lose_dir: (1, 2),
+        stall: (1, 20),
+        stall_for: (1_000_000, 500_000_000),
+        hang: (1, 80),
+        ..base
+    }
+}
+
+/// Fault settings with chance failures switched off so recovery, final
+/// settlement, and catch-up finish cleanly.
+fn sound_faults(base: Faults) -> Faults {
+    Faults {
+        dir_sync_fail: (0, 1),
+        create_fail: (0, 1),
+        rename_fail: (0, 1),
+        remove_fail: (0, 1),
+        set_len_fail: (0, 1),
+        full: (0, 1),
+        read_fail: (0, 1),
+        short_read: (0, 1),
+        hang: (0, 1),
+        rot: (0, 1),
+        lost_write: (0, 1),
+        misdirected_write: (0, 1),
+        ..base
+    }
+}
+
+/// Drives [`Load`] while also aiming sync and write failures into each disk
+/// view's `journal/` subdirectory and reopening views at random points.
+struct DiskViewLoad {
+    inner: Load,
+    views: usize,
+    reopen_chance: (u64, u64),
+    journal_sync_fail: (u64, u64),
+    journal_write_fail: (u64, u64),
+    allow_damage_reopen: bool,
+    reopens: u64,
+}
+
+impl DiskViewLoad {
+    fn new(
+        views: usize,
+        reopen_chance: (u64, u64),
+        journal_sync_fail: (u64, u64),
+        journal_write_fail: (u64, u64),
+    ) -> DiskViewLoad {
+        DiskViewLoad {
+            inner: Load::new(Mix::all()),
+            views,
+            reopen_chance,
+            journal_sync_fail,
+            journal_write_fail,
+            allow_damage_reopen: false,
+            reopens: 0,
+        }
+    }
+}
+
+impl Workload<Ledger> for DiskViewLoad {
+    fn step(&mut self, world: &mut World<Ledger>, rng: &mut Rng, step: u64) {
+        self.inner.step(world, rng, step);
+        for i in 0..self.views {
+            let need_reopen = world.view(i).is_none();
+            let roll_reopen =
+                self.reopen_chance.0 > 0 && rng.chance(self.reopen_chance.0, self.reopen_chance.1);
+            if need_reopen || roll_reopen {
+                match world.reopen_view(i) {
+                    Ok(true) => self.reopens += 1,
+                    Ok(false) => {}
+                    Err(e) if e.is_io() => {}
+                    Err(e) if self.allow_damage_reopen && e.is_damage() => {}
+                    Err(e) => fail(world, format!("reopen view {i} failed unexpectedly: {e}")),
+                }
+            }
+            if self.journal_sync_fail.0 > 0
+                && rng.chance(self.journal_sync_fail.0, self.journal_sync_fail.1)
+            {
+                world.fail_next_syncs_in(&format!("{VIEW_DIR}/{i}/journal"), 1);
+            }
+            if self.journal_write_fail.0 > 0
+                && rng.chance(self.journal_write_fail.0, self.journal_write_fail.1)
+            {
+                world.fail_next_writes_in(&format!("{VIEW_DIR}/{i}/journal"), 1);
+            }
+        }
+    }
+
+    fn outcome(&mut self, token: u64, outcome: &Outcome<Ledger>) {
+        self.inner.outcome(token, outcome);
+    }
+
+    fn recovered(&mut self, world: &mut World<Ledger>) {
+        self.inner.recovered(world);
+    }
+}
+
+/// Clears aimed failures on every follower directory and its `journal/`
+/// subdirectory, restores a sound disk, writes a final deposit per account,
+/// crashes, settles, and runs the world check.
+fn finish_disk(world: &mut World<Ledger>, views: usize) -> Result<Checked, SimError> {
+    let faults = sound_faults(world.disk().faults());
+    world.disk().set_faults(faults);
+    world.disk().set_room(None);
+    for dir in world.follower_dirs() {
+        world.fail_next_syncs_in(&dir, 0);
+        world.fail_next_writes_in(&dir, 0);
+        let journal = format!("{dir}/journal");
+        world.fail_next_syncs_in(&journal, 0);
+        world.fail_next_writes_in(&journal, 0);
+    }
+    world.fail_next_syncs(0);
+    world.fail_next_writes(0);
+    if !world.is_up() {
+        world.restart()?;
+    }
+    for i in 0..views {
+        if world.view(i).is_none() {
+            world.reopen_view(i)?;
+        }
+    }
+    for account in ACCOUNTS {
+        world.command(account, None, Command::Deposit(1));
+    }
+    world.settle();
+    world.crash()?;
+    world.settle();
+    world.check()
+}
+
+/// Highest manifest generation present in `dir`, or `0` if none.
+fn manifest_generation(disk: &SimDisk, dir: &str) -> u64 {
+    disk.undisturbed(|| {
+        disk.dir(dir)
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| parse_manifest_name(name))
+            .max()
+            .unwrap_or(0)
+    })
+}
+
+/// Reads every file in `path` and its `journal/` subdirectory into a sorted map
+/// keyed by relative path, holding off disk faults while inspecting.
+fn snapshot_view_dir(disk: &SimDisk, path: &str) -> BTreeMap<String, Vec<u8>> {
+    disk.undisturbed(|| {
+        let mut out = BTreeMap::new();
+        for name in disk.dir(path).list().expect("view directory lists") {
+            let bytes = disk
+                .read_file(path, &name)
+                .unwrap_or_else(|| panic!("listed file {path}/{name} is readable"));
+            out.insert(name, bytes);
+        }
+        let journal = format!("{path}/journal");
+        if disk.is_dir(&journal) {
+            for name in disk.dir(&journal).list().expect("journal directory lists") {
+                let bytes = disk
+                    .read_file(&journal, &name)
+                    .unwrap_or_else(|| panic!("listed file {journal}/{name} is readable"));
+                out.insert(format!("journal/{name}"), bytes);
+            }
+        }
+        out
+    })
+}
+
+/// Asserts two directory snapshots have identical file names and identical
+/// bytes in every file, pointing to the first difference if they diverge.
+#[track_caller]
+fn assert_same_dir_bytes(
+    seed: u64,
+    what: &str,
+    first: &BTreeMap<String, Vec<u8>>,
+    again: &BTreeMap<String, Vec<u8>>,
+) {
+    let first_names: Vec<&str> = first.keys().map(String::as_str).collect();
+    let again_names: Vec<&str> = again.keys().map(String::as_str).collect();
+    assert_eq!(
+        first_names, again_names,
+        "seed {seed}: {what}: file lists differ"
+    );
+    for (name, a) in first {
+        let b = &again[name];
+        if a != b {
+            let offset = a
+                .iter()
+                .zip(b)
+                .position(|(x, y)| x != y)
+                .unwrap_or_else(|| a.len().min(b.len()));
+            panic!(
+                "seed {seed}: {what}: file {name} differs at byte {offset} (len {} vs {})",
+                a.len(),
+                b.len()
+            );
+        }
+    }
+}
+
+/// Whether `error` holds only last-record tail-truncation violations permitted
+/// after post-sync media damage (never a wrong projected value, early ack, or
+/// invented record).
+fn is_tail_truncation_only(error: &SimError) -> bool {
+    let vs = error.violations();
+    !vs.is_empty()
+        && vs.iter().all(|v| match v.rule {
+            Rule::Lost => true,
+            Rule::View => {
+                !v.detail
+                    .contains("is not what its projection makes of the log up to there")
+                    && (v.detail.contains("had committed up to position")
+                        || v.detail.contains("needs position"))
+            }
+            _ => false,
+        })
+}
+
+/// Replays `Accounts` over `records` up to `checkpoint` without touching the
+/// view store or mutating its block cache.
+fn replay_accounts(records: &[(Lsn, Vec<u8>)], checkpoint: Lsn) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut projection = Accounts;
+    let mut view = BTreeMap::new();
+    let mut batch = ViewBatch::new();
+    for (lsn, payload) in records {
+        if *lsn > checkpoint {
+            break;
+        }
+        let record = RecordView::parse(payload).expect("record parses");
+        for bytes in record.facts() {
+            let fact = Ledger.decode_fact(bytes).expect("fact decodes");
+            batch.clear();
+            projection.project(*lsn, record.at, record.key, &fact, &mut batch);
+            for (k, v) in batch.puts.drain(..) {
+                view.insert(k, v);
+            }
+            for k in batch.deletes.drain(..) {
+                view.remove(&k);
+            }
+        }
+    }
+    view
+}
+
+#[test]
+fn a_disk_view_holds_what_its_projection_makes_of_the_log_whatever_the_disk_does() {
+    let all = soak_seeds(31_000, SEEDS);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        let mut world = ok_disk_world(seed, disk_followers(seed));
+        let mut load = DiskViewLoad::new(1, (1, 25), (1, 20), (1, 30));
+        let report = passed(drive(&mut world, &plan(), &mut load));
+        let finished = finish_disk(&mut world, 1);
+        let last = ok(&world, finished);
+        let view_dir = format!("{VIEW_DIR}/0");
+        let cfg = small_disk_config(seed, "accounts");
+        assert_eq!(
+            DiskViewStore::damage_at(&*world.disk().dir(&view_dir), &cfg).expect("damage_at"),
+            None,
+            "seed {seed}: unexpected damage mark without media damage"
+        );
+        let checkpoint = view_checkpoint(world.view(0).expect("the view runs"));
+        let durable = world.engine().durable();
+        let missed = changing(&mut world, checkpoint);
+        if checkpoint > durable || !missed.is_empty() {
+            fail(
+                &world,
+                format!(
+                    "the disk view did not catch up: checkpoint is {checkpoint}, log durable is {durable}, missed {missed:?}"
+                ),
+            );
+        }
+        let stats = world.stats();
+        let manifest_advances = manifest_generation(world.disk(), &view_dir).saturating_sub(1);
+        [
+            stats.crashes,
+            stats.follower_errors,
+            stats.held_back,
+            report.checked.views + last.views,
+            again(&mut world),
+            manifest_advances,
+            load.reopens,
+        ]
+    });
+    let [
+        crashes,
+        errors,
+        held_back,
+        views,
+        again,
+        manifest_advances,
+        reopens,
+    ] = total(&runs);
+    println!(
+        "disk view: {crashes} crashes, {errors} failed steps, {held_back} releases held back, {views} views compared, {again} reminders re-set in same record, {manifest_advances} manifest advances, {reopens} live reopens"
+    );
+    if one_seed() {
+        return;
+    }
+    assert!(crashes >= 5 * count, "only {crashes} crashes");
+    assert!(
+        errors >= 2 * count,
+        "only {errors} steps of the disk view failed"
+    );
+    assert!(
+        held_back >= count,
+        "the disk view held the release back only {held_back} times"
+    );
+    assert!(
+        views >= 5 * count,
+        "only {views} disk views were compared with the log"
+    );
+    assert!(
+        again >= count / 4,
+        "only {again} records removed a key and put it back"
+    );
+    assert!(
+        manifest_advances >= count,
+        "the disk view advanced its manifest only {manifest_advances} times"
+    );
+    assert!(
+        reopens >= count,
+        "the disk view reopened live only {reopens} times"
+    );
+}
+
+#[test]
+fn a_disk_view_in_the_world_keeps_its_rule_under_every_fault_and_random_reopens() {
+    let all = soak_seeds(34_000, SEEDS);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        let followers = Followers::new()
+            .disk_view(|| Box::new(Accounts), small_disk_config(seed, "accounts"))
+            .disk_view(|| Box::new(Counts), small_disk_config(seed, "counts"));
+        let mut world = ok_disk_world(seed, followers);
+        let faults = all_non_corrupting_faults(world.disk().faults());
+        world.disk().set_faults(faults);
+        let mut load = DiskViewLoad::new(2, (1, 20), (1, 30), (1, 45));
+        let report = passed(drive(&mut world, &plan(), &mut load));
+        let finished = finish_disk(&mut world, 2);
+        let last = ok(&world, finished);
+        let durable = world.engine().durable();
+        for (i, name) in [(0, "accounts"), (1, "counts")] {
+            let dir = format!("{VIEW_DIR}/{i}");
+            let view_cfg = small_disk_config(seed, name);
+            assert_eq!(
+                DiskViewStore::damage_at(&*world.disk().dir(&dir), &view_cfg).expect("damage_at"),
+                None,
+                "seed {seed}: view {i} marked damaged with no media damage"
+            );
+            let cp = view_checkpoint(world.view(i).expect("view runs"));
+            let missed = changing(&mut world, cp);
+            if cp > durable || !missed.is_empty() {
+                fail(
+                    &world,
+                    format!(
+                        "view {i} did not catch up: checkpoint {cp}, durable {durable}, missed {missed:?}"
+                    ),
+                );
+            }
+        }
+        let disk = world.disk().stats();
+        let advances = manifest_generation(world.disk(), &format!("{VIEW_DIR}/0"))
+            .saturating_sub(1)
+            + manifest_generation(world.disk(), &format!("{VIEW_DIR}/1")).saturating_sub(1);
+        [
+            report.checked.views + last.views,
+            advances,
+            load.reopens,
+            disk.process_crashes,
+            disk.failed_dir_syncs,
+            disk.failed_creates + disk.failed_renames + disk.failed_removes + disk.failed_set_lens,
+            disk.no_room,
+            disk.failed_reads,
+            disk.short_reads,
+            disk.scrambled_sectors,
+            disk.torn_blocks,
+            disk.stalls,
+            disk.hung_write_syncs,
+        ]
+    });
+    let [
+        views,
+        advances,
+        reopens,
+        process_crashes,
+        dir_syncs,
+        calls,
+        no_room,
+        failed_reads,
+        short_reads,
+        scrambled,
+        torn_blocks,
+        stalls,
+        hung,
+    ] = total(&runs);
+    println!(
+        "disk view every-fault ({count} seeds): {views} checks, {advances} manifest advances, {reopens} reopens, {process_crashes} process crashes, {dir_syncs} dir sync fails, {calls} meta fails, {no_room} full, {failed_reads} read fails, {short_reads} short reads, {scrambled} scrambled, {torn_blocks} torn blocks, {stalls} stalls, {hung} hangs"
+    );
+    if one_seed() {
+        return;
+    }
+    for (what, n) in [
+        ("live view reopens", reopens),
+        ("process crashes", process_crashes),
+        ("failed directory syncs", dir_syncs),
+        ("failed creations, renames, removals and resizes", calls),
+        ("full-disk calls", no_room),
+        ("failed reads", failed_reads),
+        ("short reads", short_reads),
+        ("scrambled sectors", scrambled),
+        ("torn 4 KiB blocks", torn_blocks),
+        ("stalled calls", stalls),
+        ("hanging write-and-syncs", hung),
+    ] {
+        assert!(n > 0, "no {what} in {count} seeds");
+    }
+    assert!(
+        advances >= count,
+        "only {advances} manifest advances across {count} seeds"
+    );
+    assert!(
+        views >= 10 * count,
+        "only {views} view checks across {count} seeds"
+    );
+}
+
+#[test]
+fn a_disk_view_under_corrupting_faults_reports_damage_and_never_serves_wrong_values() {
+    // Part A: targeted corruption of a finalized run block and of a manifest in
+    // World::with_followers writes the damage mark and keeps refusing across restart.
+    let view_dir = format!("{VIEW_DIR}/0");
+    for corrupt_manifest in [false, true] {
+        let seed = 35_900 + u64::from(corrupt_manifest);
+        let view_cfg = small_disk_config(seed, "accounts");
+        let mut world = ok_disk_world(seed, disk_followers(seed));
+        for round in 0..8u64 {
+            for (idx, account) in ACCOUNTS.iter().enumerate() {
+                world.command(account, None, Command::Deposit(round * 10 + idx as u64 + 1));
+            }
+            world.settle();
+        }
+        check(&mut world);
+        let recovered = world.crash_and(|disk| {
+            let names = disk.dir(&view_dir).list().expect("view dir lists");
+            if corrupt_manifest {
+                let gen_num = names
+                    .iter()
+                    .filter_map(|n| parse_manifest_name(n))
+                    .max()
+                    .expect("manifest exists");
+                let name = format!("MANIFEST-{gen_num:020}");
+                assert!(disk.corrupt(&view_dir, &name, 0, 0x01), "corrupt {name}");
+            } else {
+                let mut runs: Vec<String> = names
+                    .into_iter()
+                    .filter(|n| parse_run_name(n).is_some())
+                    .collect();
+                runs.sort();
+                let target = runs.first().expect("at least one finalized run exists");
+                let bytes = disk.read_file(&view_dir, target).expect("run readable");
+                assert!(bytes.len() >= 4 * 4096, "run shorter than 4 units");
+                assert!(
+                    disk.corrupt(&view_dir, target, 4096, 0x01),
+                    "corrupt {target} data block"
+                );
+            }
+        });
+        ok(&world, recovered);
+        let view = world.view(0).expect("marked view opens in refusing state");
+        let scan_err =
+            view_scan(view, b"", &mut |_, _| true).expect_err("corrupt disk view must refuse scan");
+        let StoreError::Corrupt(msg) = scan_err else {
+            panic!("expected Corrupt from scan, got {scan_err:?}");
+        };
+        let mark = DiskViewStore::damage_at(&*world.disk().dir(&view_dir), &view_cfg)
+            .expect("damage_at")
+            .expect("damage mark written");
+        assert_eq!(msg, mark, "scan error text must match durable mark");
+        let get_err = view_get(view, b"last/alice").expect_err("marked view must refuse get");
+        assert!(
+            matches!(get_err, StoreError::Corrupt(ref m) if m == &mark),
+            "expected Corrupt matching mark on get, got {get_err:?}"
+        );
+        // Restart keeps the view refusing with the exact same durable mark.
+        let restarted = world.restart();
+        ok(&world, restarted);
+        let view_after = world.view(0).expect("restarted marked view opens refusing");
+        let scan_after = view_scan(view_after, b"", &mut |_, _| true)
+            .expect_err("restarted marked view refuses scan");
+        assert!(
+            matches!(scan_after, StoreError::Corrupt(ref m) if m == &mark),
+            "expected same mark after restart, got {scan_after:?}"
+        );
+    }
+
+    // Part B: seeded rot, lost_write, and misdirected_write combined with
+    // non-corrupting faults and random reopens.
+    let all = soak_seeds(35_000, 24);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        let mut world = ok_disk_world(seed, disk_followers(seed));
+        let faults = Faults {
+            rot: (1, 180),
+            lost_write: (1, 100),
+            misdirected_write: (1, 100),
+            crash_scramble: (1, 2),
+            crash_tear_block: (1, 6),
+            crash_keep_cache: (1, 4),
+            crash_lose_dir: (1, 2),
+            dir_sync_fail: (1, 40),
+            read_fail: (1, 40),
+            short_read: (1, 8),
+            full: (1, 200),
+            ..world.disk().faults()
+        };
+        world.disk().set_faults(faults);
+        let mut load = DiskViewLoad::new(1, (1, 25), (1, 40), (1, 60));
+        load.allow_damage_reopen = true;
+        let outcome = drive(&mut world, &plan(), &mut load);
+        let disk = world.disk().stats();
+        let media = disk.rotted_bits + disk.lost_writes + disk.misdirected_writes;
+        let (kept, halted, tail_cut) = match outcome {
+            Ok(_) => (1, 0, 0),
+            Err(failure) if failure.error.is_damage() && media > 0 => {
+                if let SimError::Follower {
+                    name,
+                    error: EngineError::Store(StoreError::Corrupt(msg)),
+                } = &failure.error
+                    && name == "view 0"
+                {
+                    let view_cfg = small_disk_config(seed, "accounts");
+                    let disk_ref = world.disk().clone();
+                    let mark = disk_ref.undisturbed(|| {
+                        DiskViewStore::damage_at(&*disk_ref.dir(&view_dir), &view_cfg)
+                    });
+                    if let Ok(Some(mark)) = mark {
+                        assert_eq!(msg, &mark, "seed {seed}: mark text mismatch");
+                        let calm = sound_faults(world.disk().faults());
+                        world.disk().set_faults(calm);
+                        world.disk().set_room(None);
+                        if world.is_up() && world.reopen_view(0).is_ok() {
+                            let view = world.view(0).expect("marked view reopens refusing");
+                            let err = view_get(view, b"last/alice")
+                                .expect_err("reopened marked view refuses get");
+                            assert!(
+                                matches!(err, StoreError::Corrupt(ref m) if m == &mark),
+                                "seed {seed}: unexpected error after reopen: {err:?}"
+                            );
+                        }
+                    }
+                }
+                (0, 1, 0)
+            }
+            Err(failure) if media > 0 && is_tail_truncation_only(&failure.error) => (0, 0, 1),
+            Err(failure) => return Err(failed(failure)),
+        };
+        Ok([
+            kept,
+            halted,
+            tail_cut,
+            disk.rotted_bits,
+            disk.lost_writes + disk.misdirected_writes,
+        ])
+    });
+    let runs = all_passed(runs);
+    let [kept, halted, tail_cut, rotted, lied] = total(&runs);
+    println!(
+        "disk view corrupting faults ({count} seeds): {kept} kept, {halted} halted on damage, {tail_cut} unvouched tail cuts; {rotted} rotted bits, {lied} lost/misdirected writes"
+    );
+    if one_seed() {
+        return;
+    }
+    assert!(rotted > 0, "no rotted bits in {count} seeds");
+    assert!(lied > 0, "no lost or misdirected writes in {count} seeds");
+    assert!(
+        halted > 0,
+        "no seed halted with reported damage across {count} seeds"
+    );
+}
+
+#[test]
+fn the_same_seed_gives_the_same_run_view_and_directory_bytes_on_disk() {
+    let view_dir = format!("{VIEW_DIR}/0");
+    each(seeds(31_000, 8), |seed| {
+        let one = || {
+            let mut world = ok_disk_world(seed, disk_followers(seed));
+            let faults = all_non_corrupting_faults(world.disk().faults());
+            world.disk().set_faults(faults);
+            let mut load = DiskViewLoad::new(1, (1, 20), (1, 25), (1, 35));
+            let report = passed(drive(&mut world, &plan(), &mut load));
+            for dir in world.follower_dirs() {
+                world.fail_next_syncs_in(&dir, 0);
+                world.fail_next_writes_in(&dir, 0);
+                world.fail_next_syncs_in(&format!("{dir}/journal"), 0);
+                world.fail_next_writes_in(&format!("{dir}/journal"), 0);
+            }
+            if world.view(0).is_none() {
+                world
+                    .reopen_view(0)
+                    .expect("disk view reopens on sound disk");
+            }
+            let mut entries = Vec::new();
+            let view = world.view(0).expect("the view runs");
+            view_scan(view, b"", &mut |key, value| {
+                entries.push((key.to_vec(), value.to_vec()));
+                true
+            })
+            .expect("the disk view scans");
+            let files = snapshot_view_dir(world.disk(), &view_dir);
+            (report, entries, files)
+        };
+        let (first, first_view, first_files) = one();
+        let (again, again_view, again_files) = one();
+        if let Some(line) = first
+            .transcript
+            .iter()
+            .zip(&again.transcript)
+            .position(|(a, b)| a != b)
+        {
+            panic!(
+                "seed {seed}: two runs differ at line {line} of the transcript:\n  first: {}\n  again: {}",
+                first.transcript[line], again.transcript[line]
+            );
+        }
+        assert_eq!(
+            first.transcript.len(),
+            again.transcript.len(),
+            "seed {seed}"
+        );
+        assert_eq!(first.stats, again.stats, "seed {seed}");
+        assert_eq!(first.disk, again.disk, "seed {seed}");
+        assert_eq!(first.checked, again.checked, "seed {seed}");
+        assert!(!first_view.is_empty(), "seed {seed}: the view is empty");
+        assert_eq!(first_view, again_view, "seed {seed}: the views differ");
+        assert!(
+            first_files
+                .keys()
+                .filter_map(|n| parse_manifest_name(n))
+                .any(|g| g >= 2),
+            "seed {seed}: expected flushed manifest generation >= 2 in {:?}",
+            first_files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            first_files.keys().any(|n| parse_run_name(n).is_some()),
+            "seed {seed}: expected at least one finalized run file"
+        );
+        assert!(
+            first_files
+                .keys()
+                .any(|n| n.starts_with("journal/") && n.ends_with(".jseg")),
+            "seed {seed}: expected at least one journal segment file"
+        );
+        assert_same_dir_bytes(seed, "view directory", &first_files, &again_files);
+    });
+
+    // Damage marks written through the world's simulated clock are also
+    // byte-for-byte identical across identical runs.
+    let damaged_once = || {
+        let seed = 31_999;
+        let mut world = ok_disk_world(seed, disk_followers(seed));
+        for round in 0..6u64 {
+            for account in ACCOUNTS {
+                world.command(account, None, Command::Deposit(round + 1));
+            }
+            world.settle();
+        }
+        let recovered = world.crash_and(|disk| {
+            let mut runs: Vec<String> = disk
+                .dir(&view_dir)
+                .list()
+                .expect("list")
+                .into_iter()
+                .filter(|n| parse_run_name(n).is_some())
+                .collect();
+            runs.sort();
+            let first_run = runs.first().expect("run exists");
+            assert!(disk.corrupt(&view_dir, first_run, 4096, 0x80));
+        });
+        ok(&world, recovered);
+        let view = world.view(0).expect("view open");
+        assert!(matches!(
+            view_scan(view, b"", &mut |_, _| true),
+            Err(StoreError::Corrupt(_))
+        ));
+        snapshot_view_dir(world.disk(), &view_dir)
+    };
+    let a = damaged_once();
+    let b = damaged_once();
+    assert!(a.contains_key("DAMAGE"), "expected DAMAGE file in snapshot");
+    assert_same_dir_bytes(31_999, "damaged view directory", &a, &b);
+}
+
+#[test]
+fn the_run_that_passes_with_the_disk_store_fails_at_every_seed_with_one_that_lies() {
+    let runs = each(seeds(31_000, SEEDS), |seed| {
+        let view_cfg = small_disk_config(seed, "accounts");
+        let followers = Followers::new().view_with_clock(
+            || Box::new(Accounts),
+            move |dir, clock| {
+                Hasty::wrap(DiskViewStore::open_runs_with_clock(
+                    dir,
+                    view_cfg.clone(),
+                    clock,
+                )?)
+            },
+        );
+        let mut world = ok_disk_world(seed, followers);
+        let mut load = Load::new(Mix::all());
+        let error = match drive(&mut world, &plan(), &mut load) {
+            Err(failure) => failure.error,
+            Ok(_) => match finish_disk(&mut world, 1) {
+                Err(e) => e,
+                Ok(_) => fail(
+                    &world,
+                    "the run passed with a disk view store that says a batch is committed before it is",
+                ),
+            },
+        };
+        if !error.breaks(Rule::View) {
+            fail(
+                &world,
+                format!("the run failed for another reason: {error}"),
+            );
+        }
+        u64::from(error.violations().iter().all(|v| v.rule == Rule::View))
+    });
+    let only_view = runs.iter().sum::<u64>();
+    println!(
+        "disk view hasty: of {} seeds, {only_view} broke no rule but the view's",
+        runs.len()
+    );
+}
+
+#[test]
+fn the_log_is_kept_for_a_disk_view_that_lags_behind_the_snapshots() {
+    let cfg = SimConfig {
+        seed: 3,
+        segment_size: 4096,
+        snapshot_every: 4,
+        release: true,
+        ..SimConfig::default()
+    };
+    let mut world = World::with_followers(Ledger, cfg, disk_followers(3)).unwrap();
+    let pad = |world: &mut World<Ledger>, n: usize| {
+        for i in 0..n {
+            world.command(ACCOUNTS[i % ACCOUNTS.len()], None, Command::Pad(1_500));
+            world.settle();
+        }
+    };
+    pad(&mut world, 12);
+    let caught_up = view_checkpoint(world.view(0).unwrap());
+    assert_eq!(caught_up, world.engine().durable());
+
+    // Fail the next journal sync so the disk view stops until recovery while
+    // the replica keeps saving snapshots.
+    world.fail_next_syncs_in(&format!("{VIEW_DIR}/0/journal"), 1);
+    pad(&mut world, 30);
+    let checkpoint = view_checkpoint(world.view(0).unwrap());
+    let covered = world.replica().unwrap().settled();
+    assert_eq!(checkpoint, caught_up, "the disk view stopped where it was");
+    assert!(
+        covered.0 > checkpoint.0 + 10,
+        "the snapshots cover {covered}, well past the view at {checkpoint}"
+    );
+    let first = world.first_held().unwrap();
+    assert!(
+        first <= checkpoint.next(),
+        "the log holds from {first}, and the disk view needs {} next",
+        checkpoint.next()
+    );
+    assert!(world.stats().held_back > 0);
+    check(&mut world);
+
+    // After a restart the disk view goes on from where it was, and catches up.
+    restart(&mut world);
+    world.settle();
+    let checked = check(&mut world);
+    assert_eq!(checked.views, 1);
+    assert_eq!(
+        view_checkpoint(world.view(0).unwrap()),
+        world.engine().durable()
+    );
+    // Once it has caught up, the log is released past where it was.
+    pad(&mut world, 12);
+    assert!(world.first_held().unwrap() > checkpoint.next());
+    check(&mut world);
+}
+
+#[test]
+fn a_projection_that_reads_its_disk_view_is_replayed_by_the_check_as_the_engine_projects_it() {
+    each(seeds(33_000, 4), |seed| {
+        let followers =
+            Followers::new().disk_view(|| Box::new(Counts), small_disk_config(seed, "counts"));
+        let mut world = ok_disk_world(seed, followers);
+        for round in 0..3u8 {
+            for account in ACCOUNTS {
+                world.command(account, None, Command::Memo(vec![round; 8]));
+            }
+            world.settle();
+            if round == 1 {
+                // Reopen mid-run so round 3 reads counts back from flushed runs.
+                assert!(
+                    world.reopen_view(0).expect("disk view reopens"),
+                    "seed {seed}"
+                );
+            }
+        }
+        let checked = world.check();
+        let checked = ok(&world, checked);
+        assert_eq!(checked.views, 1, "seed {seed}: the view was compared");
+        let view = world.view(0).expect("the view runs");
+        for account in ACCOUNTS {
+            let key = format!("count/{}", String::from_utf8_lossy(account));
+            assert_eq!(
+                view_get(view, key.as_bytes()).expect("the disk view reads"),
+                Some(b"6".to_vec()),
+                "seed {seed}: {key}"
+            );
+        }
+    });
+}
+
+/// One low-level `File::read_at` call recorded against a disk view directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskReadCall {
+    file: String,
+    offset: u64,
+    requested: usize,
+    outcome: Result<usize, io::ErrorKind>,
+}
+
+type ReadLog = Arc<Mutex<Vec<DiskReadCall>>>;
+
+/// Directory wrapper recording every `read_at` issued on files inside the view
+/// directory (not subdirectories) without altering any I/O behavior.
+struct TracingReadDir {
+    inner: Arc<dyn Dir>,
+    log: ReadLog,
+}
+
+impl Dir for TracingReadDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let file = self.inner.open(name)?;
+        Ok(Box::new(TracingReadFile {
+            inner: file,
+            name: name.to_string(),
+            log: Arc::clone(&self.log),
+        }))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let file = self.inner.create(name)?;
+        Ok(Box::new(TracingReadFile {
+            inner: file,
+            name: name.to_string(),
+            log: Arc::clone(&self.log),
+        }))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        self.inner.open_subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct TracingReadFile {
+    inner: Box<dyn File>,
+    name: String,
+    log: ReadLog,
+}
+
+impl File for TracingReadFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let res = self.inner.read_at(offset, buf);
+        let outcome = res.as_ref().copied().map_err(io::Error::kind);
+        self.log.lock().expect("read log lock").push(DiskReadCall {
+            file: self.name.clone(),
+            offset,
+            requested: buf.len(),
+            outcome,
+        });
+        res
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.inner.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReadResult {
+    Get(Result<Option<Vec<u8>>, io::ErrorKind>),
+    Scan(Result<Vec<(Vec<u8>, Vec<u8>)>, io::ErrorKind>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReaderTraceEntry {
+    checkpoint: Lsn,
+    target: Vec<u8>,
+    result: ReadResult,
+    calls: Vec<DiskReadCall>,
+    delta_failed_reads: u64,
+    delta_short_reads: u64,
+}
+
+struct ReaderReplayRun {
+    trace: Vec<ReaderTraceEntry>,
+    full_log: Vec<DiskReadCall>,
+    files: BTreeMap<String, Vec<u8>>,
+    stats: [u64; 8],
+}
+
+fn run_reader_replay(seed: u64) -> ReaderReplayRun {
+    let view_dir = format!("{VIEW_DIR}/0");
+    let read_log: ReadLog = Arc::new(Mutex::new(Vec::new()));
+    let log_for_open = Arc::clone(&read_log);
+    let mut view_cfg = small_disk_config(seed, "accounts");
+    view_cfg.cache_bytes = 64 << 10;
+    view_cfg.open_files = 2;
+    view_cfg.scan_page_bytes = 64;
+    let cfg_for_open = view_cfg.clone();
+
+    let followers = Followers::new().view_with_clock(
+        || Box::new(Accounts),
+        move |dir, clock| {
+            let traced: Arc<dyn Dir> = Arc::new(TracingReadDir {
+                inner: dir,
+                log: Arc::clone(&log_for_open),
+            });
+            Ok(Box::new(DiskViewStore::open_runs_with_clock(
+                traced,
+                cfg_for_open.clone(),
+                clock,
+            )?))
+        },
+    );
+    let sim_cfg = SimConfig {
+        seed,
+        segment_size: 8192,
+        snapshot_every: 20,
+        release: false,
+        ..SimConfig::default()
+    };
+    let mut world = World::with_followers(Ledger, sim_cfg, followers)
+        .unwrap_or_else(|e| panic!("seed {seed}: world start failed: {e}"));
+
+    // Populate alice and a spread of reminders first, then flush further rounds
+    // on bob..frank so alice and early reminders reside solely in sorted runs.
+    world.command(b"alice", None, Command::Deposit(42));
+    for id in 1..=24u64 {
+        let account = ACCOUNTS[(id as usize) % ACCOUNTS.len()];
+        world.command(
+            account,
+            None,
+            Command::Remind {
+                id,
+                after: 900_000_000,
+                note: format!("item-{id:02}-payload").into_bytes(),
+            },
+        );
+        if id.is_multiple_of(4) {
+            world.settle();
+        }
+    }
+    for round in 1..=4u64 {
+        for account in &ACCOUNTS[1..] {
+            world.command(account, None, Command::Deposit(round * 5));
+        }
+        world.settle();
+    }
+    assert!(
+        manifest_generation(world.disk(), &view_dir) >= 2,
+        "seed {seed}: expected flushed sorted runs"
+    );
+
+    // Reopen cold and confirm zero reads occur while the clock advances idle.
+    assert!(world.reopen_view(0).expect("cold reopen"));
+    let idle_before = read_log.lock().expect("lock").len();
+    world.clock().advance(25_000);
+    assert_eq!(
+        read_log.lock().expect("lock").len(),
+        idle_before,
+        "seed {seed}: idle clock advance must trigger zero disk reads"
+    );
+
+    // A cold point lookup performs disk reads at the call site; an immediate
+    // repeat hits the block cache with zero disk reads.
+    let view = world.view(0).expect("view open");
+    let before_cold = read_log.lock().expect("lock").len();
+    let alice_val = view_get(view, b"last/alice").expect("cold get succeeds");
+    let after_cold = read_log.lock().expect("lock").len();
+    let cold_reads = (after_cold - before_cold) as u64;
+    assert!(alice_val.is_some(), "seed {seed}: last/alice missing");
+    assert!(
+        cold_reads > 0,
+        "seed {seed}: expected cold get of flushed key to read disk at call site"
+    );
+    let repeat_val = view_get(view, b"last/alice").expect("hot get succeeds");
+    let after_hot = read_log.lock().expect("lock").len();
+    assert_eq!(repeat_val, alice_val);
+    let cache_hits = u64::from(after_hot == after_cold);
+    assert_eq!(
+        after_hot, after_cold,
+        "seed {seed}: repeat lookup of cached key should do zero disk reads"
+    );
+
+    let read_faults = Faults {
+        read_fail: (1, 4),
+        short_read: (1, 3),
+        ..Faults::default()
+    };
+    world.disk().set_faults(read_faults.clone());
+
+    let mut rng = Rng::new(seed ^ 0x7265_6164_7300_0001);
+    let mut trace = Vec::with_capacity(48);
+    let mut total_reads = cold_reads;
+    let mut ok_gets = 0u64;
+    let mut failed_gets = 0u64;
+    let mut ok_scans = 0u64;
+    let mut failed_scans = 0u64;
+    let mut short_reads = 0u64;
+
+    let keys: Vec<Vec<u8>> = {
+        let mut list = vec![
+            b"last/alice".to_vec(),
+            b"last/bob".to_vec(),
+            b"last/carol".to_vec(),
+            b"last/absent-key".to_vec(),
+            b"reminder/999999".to_vec(),
+        ];
+        for id in (1..=24u64).step_by(3) {
+            list.push(format!("reminder/{id:06}").into_bytes());
+        }
+        list
+    };
+    let prefixes: [&[u8]; 4] = [b"", b"last/", b"reminder/", b"reminder/00001"];
+
+    for step in 0..48u64 {
+        if step > 0 && step.is_multiple_of(8) {
+            // Reopen cold under sound faults so subsequent get/scan calls read
+            // fresh run blocks and keep drawing read faults deterministically.
+            world.disk().set_faults(Faults::default());
+            assert!(world.reopen_view(0).expect("periodic cold reopen"));
+            world.disk().set_faults(read_faults.clone());
+        }
+        let log_before_idle = read_log.lock().expect("lock").len();
+        world.clock().advance(1_000);
+        assert_eq!(
+            read_log.lock().expect("lock").len(),
+            log_before_idle,
+            "seed {seed}: no background reads between calls"
+        );
+
+        let records = world.records().expect("records");
+        let view = world.view(0).expect("view open");
+        let cp = view_checkpoint(view);
+        let expected = replay_accounts(&records, cp);
+        let stats_before = world.disk().stats_in(&view_dir);
+        let log_start = read_log.lock().expect("lock").len();
+
+        let (target, result) = if step % 3 != 2 {
+            let key = keys[rng.below(keys.len() as u64) as usize].clone();
+            match view_get(view, &key) {
+                Ok(val) => {
+                    assert_eq!(
+                        val.as_ref(),
+                        expected.get(&key),
+                        "seed {seed} step {step}: wrong value for {}",
+                        String::from_utf8_lossy(&key)
+                    );
+                    ok_gets += 1;
+                    (key, ReadResult::Get(Ok(val)))
+                }
+                Err(StoreError::Io(e)) => {
+                    failed_gets += 1;
+                    (key, ReadResult::Get(Err(e.kind())))
+                }
+                Err(other) => {
+                    panic!("seed {seed} step {step}: unexpected get error under read_fail: {other}")
+                }
+            }
+        } else {
+            let prefix = prefixes[rng.below(prefixes.len() as u64) as usize];
+            let limit = [1usize, 3, 8, usize::MAX][rng.below(4) as usize];
+            let mut got = Vec::new();
+            match view_scan(view, prefix, &mut |k, v| {
+                got.push((k.to_vec(), v.to_vec()));
+                got.len() < limit
+            }) {
+                Ok(()) => {
+                    let want: Vec<(Vec<u8>, Vec<u8>)> = expected
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(prefix))
+                        .take(limit)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    assert_eq!(
+                        got, want,
+                        "seed {seed} step {step}: wrong scan entries for prefix {prefix:?}"
+                    );
+                    ok_scans += 1;
+                    (prefix.to_vec(), ReadResult::Scan(Ok(got)))
+                }
+                Err(StoreError::Io(e)) => {
+                    failed_scans += 1;
+                    (prefix.to_vec(), ReadResult::Scan(Err(e.kind())))
+                }
+                Err(other) => {
+                    panic!(
+                        "seed {seed} step {step}: unexpected scan error under read_fail: {other}"
+                    )
+                }
+            }
+        };
+
+        let calls = read_log.lock().expect("lock")[log_start..].to_vec();
+        let stats_after = world.disk().stats_in(&view_dir);
+        let delta_failed = stats_after.failed_reads - stats_before.failed_reads;
+        let delta_short = stats_after.short_reads - stats_before.short_reads;
+        total_reads += calls.len() as u64;
+        short_reads += delta_short;
+        trace.push(ReaderTraceEntry {
+            checkpoint: cp,
+            target,
+            result,
+            calls,
+            delta_failed_reads: delta_failed,
+            delta_short_reads: delta_short,
+        });
+    }
+
+    // Transient read failures must never mark the view damaged.
+    let mark = world.disk().undisturbed(|| {
+        DiskViewStore::damage_at(&*world.disk().dir(&view_dir), &view_cfg).expect("damage_at")
+    });
+    assert_eq!(mark, None, "seed {seed}: transient read_fail wrote DAMAGE");
+
+    let full_log = read_log.lock().expect("lock").clone();
+    let files = snapshot_view_dir(world.disk(), &view_dir);
+    ReaderReplayRun {
+        trace,
+        full_log,
+        files,
+        stats: [
+            total_reads,
+            ok_gets,
+            failed_gets,
+            ok_scans,
+            failed_scans,
+            short_reads,
+            cold_reads,
+            cache_hits,
+        ],
+    }
+}
+
+#[test]
+fn simulated_disk_view_reads_run_at_call_sites_and_draw_faults_identically_on_replay() {
+    let all = seeds(36_000, 8);
+    let results = each(all, |seed| {
+        let first = run_reader_replay(seed);
+        let replay = run_reader_replay(seed);
+        assert_eq!(
+            first.trace, replay.trace,
+            "seed {seed}: reader call trace diverged on replay"
+        );
+        assert_eq!(
+            first.full_log, replay.full_log,
+            "seed {seed}: low-level disk read_at sequence diverged on replay"
+        );
+        assert_same_dir_bytes(seed, "reader replay directory", &first.files, &replay.files);
+        let fault_pattern: Vec<bool> = first
+            .trace
+            .iter()
+            .map(|e| matches!(e.result, ReadResult::Get(Err(_)) | ReadResult::Scan(Err(_))))
+            .collect();
+        (first.stats, fault_pattern)
+    });
+    let counts: Vec<[u64; 8]> = results.iter().map(|(s, _)| *s).collect();
+    let [
+        reads,
+        ok_gets,
+        failed_gets,
+        ok_scans,
+        failed_scans,
+        short_reads,
+        cold_reads,
+        cache_hits,
+    ] = total(&counts);
+    println!(
+        "simulated reader replay: {reads} read_at calls ({cold_reads} initial cold, {cache_hits} hot hits), {ok_gets} ok gets, {failed_gets} failed gets, {ok_scans} ok scans, {failed_scans} failed scans, {short_reads} short reads"
+    );
+    if one_seed() {
+        return;
+    }
+    assert!(reads > 0, "no disk reads recorded");
+    assert!(ok_gets > 0, "no succeeding gets");
+    assert!(failed_gets > 0, "no failing gets under read_fail");
+    assert!(ok_scans > 0, "no succeeding scans");
+    assert!(failed_scans > 0, "no failing scans under read_fail");
+    assert!(short_reads > 0, "no short reads observed");
+    let patterns: BTreeSet<&Vec<bool>> = results.iter().map(|(_, p)| p).collect();
+    assert!(
+        patterns.len() > 1,
+        "expected fault draw order to vary across distinct seeds"
+    );
 }

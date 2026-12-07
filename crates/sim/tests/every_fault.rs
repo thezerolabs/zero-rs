@@ -33,7 +33,124 @@
 mod common;
 
 use common::*;
-use zero_rs_sim::{ClusterConfig, ClusterPlan, NetFaults, run_cluster};
+use zero_rs_sim::{ClusterConfig, ClusterPlan, Followers, NetFaults, VIEW_DIR, run_cluster};
+use zr_core::{Projection, StoreError, Timestamp, ViewBatch, ViewRead};
+use zr_store::dview::manifest::parse_manifest_name;
+use zr_store::dview::{DEFAULT_PACE, DiskViewConfig};
+use zr_testkit::ledger::Fact;
+
+/// View projection attached to the single-node soak: mixes blind puts,
+/// deletes, delete-and-reinsert in a single record, and read-modify-write
+/// counters through `project_read`.
+struct SoakAccounts;
+
+struct EmptyView;
+
+impl ViewRead for EmptyView {
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(None)
+    }
+}
+
+impl Projection<Ledger> for SoakAccounts {
+    fn name(&self) -> &str {
+        "soak_accounts"
+    }
+
+    fn project(&mut self, lsn: Lsn, at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        let _ = self.project_read(&EmptyView, lsn, at, key, fact, out);
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        fact: &Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        let account = String::from_utf8_lossy(key);
+        let count_key = format!("count/{account}");
+        let next = match view.get(count_key.as_bytes())? {
+            Some(bytes) => {
+                String::from_utf8_lossy(&bytes)
+                    .parse::<u64>()
+                    .expect("count is a decimal integer")
+                    + 1
+            }
+            None => 1,
+        };
+        out.put(count_key, next.to_string());
+        match fact {
+            Fact::Deposited(n) => out.put(format!("last/{account}"), format!("{lsn} +{n}")),
+            Fact::Withdrawn(n) => out.put(format!("last/{account}"), format!("{lsn} -{n}")),
+            Fact::ReminderSet { id, due, note } => out.put(
+                format!("reminder/{id:06}"),
+                format!("{account} {due} {}", String::from_utf8_lossy(note)),
+            ),
+            Fact::ReminderForgotten { id } => out.delete(format!("reminder/{id:06}")),
+            Fact::Reminded { id, note } => {
+                out.delete(format!("reminder/{id:06}"));
+                out.put(
+                    format!("reminded/{account}"),
+                    format!("{lsn} {id} {}", String::from_utf8_lossy(note)),
+                );
+            }
+            Fact::Padded(bytes) => out.put(
+                format!("padded/{account}"),
+                format!("{lsn} {}", bytes.len()),
+            ),
+        }
+        Ok(())
+    }
+}
+
+/// Small disk-view settings for the single-node every-fault soak, sized so
+/// even a full 1024-record catch-up step fits within one journal batch.
+fn soak_disk_view_config(seed: u64) -> DiskViewConfig {
+    DiskViewConfig {
+        partition: 0,
+        projection: "soak_accounts".into(),
+        app_version: "1".into(),
+        cluster: 0,
+        reads_only_through_step: true,
+        journal_secret: seed ^ 0x736f_616b_7669_6577,
+        max_batch_bytes: 256 << 10,
+        journal_segment_bytes: 68 * 4096,
+        scan_page_bytes: 128,
+        table_bytes: 1 << 10,
+        block_bytes: 4096,
+        run_bytes: 16 << 10,
+        filter_bits: 10,
+        filter_key: *b"soak-disk-view!!",
+        level0_runs: 2,
+        level_ratio: 2,
+        l0_stop: 8,
+        pace: DEFAULT_PACE,
+        step_bytes: 4096,
+        step_cap_bytes: 24 << 10,
+        cache_bytes: 32 << 10,
+        open_files: 4,
+        ..DiskViewConfig::default()
+    }
+}
+
+fn disk_view_manifest_advances(world: &World<Ledger>) -> u64 {
+    let dir = format!("{VIEW_DIR}/0");
+    world.disk().undisturbed(|| {
+        world
+            .disk()
+            .dir(&dir)
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| parse_manifest_name(name))
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1)
+    })
+}
 
 /// The seeds of each test unless `ZR_SIM_SEEDS` says otherwise.
 const SEEDS_OF_ONE: u64 = 240;
@@ -143,8 +260,12 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
     let count = all.len() as u64;
     let steps = soak_steps(STEPS_OF_ONE);
     let runs = each(all, |seed| {
-        // The world starts on a sound disk. The faults begin with the load.
-        let mut world = world(node(seed));
+        // The world starts on a sound disk with a disk-backed view follower.
+        // The faults begin with the load.
+        let followers =
+            Followers::new().disk_view(|| Box::new(SoakAccounts), soak_disk_view_config(seed));
+        let mut world = World::with_followers(Ledger, node(seed), followers)
+            .unwrap_or_else(|e| panic!("seed {seed}: the world could not start: {e}"));
         world
             .disk()
             .set_faults(faults_of_a_node(world.disk().faults()));
@@ -155,19 +276,29 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         };
         let outcome = drive(&mut world, &plan, &mut load);
         let disk = world.disk().stats();
-        let (kept, halted, acknowledged, looked_up) = match outcome {
-            Ok(report) => {
-                if let Err(e) = load.one_answer_each() {
-                    fail(&world, e);
+        let (kept, halted, acknowledged, looked_up, views_checked, manifest_advances) =
+            match outcome {
+                Ok(report) => {
+                    if let Err(e) = load.one_answer_each() {
+                        fail(&world, e);
+                    }
+                    let looked_up = load.acknowledged_are_in_the_log(&mut world);
+                    (
+                        1,
+                        0,
+                        report.checked.acknowledged,
+                        looked_up,
+                        report.checked.views,
+                        disk_view_manifest_advances(&world),
+                    )
                 }
-                let looked_up = load.acknowledged_are_in_the_log(&mut world);
-                (1, 0, report.checked.acknowledged, looked_up)
-            }
-            // The node refused to go on and said that what it holds is
-            // damaged, on a disk that did damage it.
-            Err(failure) if failure.error.is_damage() && disk.damage() > 0 => (0, 1, 0, 0),
-            Err(failure) => return Err(failed(failure)),
-        };
+                // The node refused to go on and said that what it holds is
+                // damaged, on a disk that did damage it.
+                Err(failure) if failure.error.is_damage() && disk.damage() > 0 => {
+                    (0, 1, 0, 0, 0, 0)
+                }
+                Err(failure) => return Err(failed(failure)),
+            };
         Ok([
             kept,
             halted,
@@ -186,6 +317,8 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
             acknowledged,
             looked_up,
             disk.short_reads,
+            views_checked,
+            manifest_advances,
         ])
     });
     let runs = all_passed(runs);
@@ -207,6 +340,8 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         acknowledged,
         looked_up,
         short_reads,
+        views_checked,
+        manifest_advances,
     ] = total(&runs);
     println!(
         "one node, {count} seeds of {steps} steps: {kept} kept every rule, {halted} halted and said the disk damaged what they held"
@@ -218,7 +353,7 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
         "  {scrambled} sectors and {torn_blocks} blocks left as noise, {stalls} calls stalled, {hung} write-and-syncs hung, {rotted} bits rotted, {lied} synced writes lost or misdirected"
     );
     println!(
-        "  checked: {acknowledged} acknowledged commands against the history, {looked_up} looked up in the log"
+        "  checked: {acknowledged} acknowledged commands against the history, {looked_up} looked up in the log, {views_checked} disk view comparisons, {manifest_advances} disk view manifest advances"
     );
     if one_seed() || chosen() {
         return;
@@ -244,6 +379,14 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
     assert!(
         looked_up >= 5 * kept,
         "only {looked_up} acknowledged commands were looked up"
+    );
+    assert!(
+        views_checked >= kept,
+        "only {views_checked} disk view checks ran across {kept} seeds"
+    );
+    assert!(
+        manifest_advances >= kept,
+        "disk view advanced its manifest only {manifest_advances} times across {kept} seeds"
     );
 }
 

@@ -9,7 +9,7 @@ use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, S
 use zr_io::{Clock, SimClock, SimDisk, SimStats};
 use zr_wal::{LogSecret, Wal, WalConfig};
 
-use crate::follow::{Followers, Held, Slot};
+use crate::follow::{Followers, Held, Slot, SlotCheck};
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
 use crate::readers::{ReaderSteps, ReaderStepsOf};
 use crate::snapshots::SnapshotFiles;
@@ -504,6 +504,49 @@ where
     /// The store of the view added `i`-th, while the world is up.
     pub fn view(&self, i: usize) -> Option<&SharedView> {
         self.slots.get(i).and_then(Slot::store)
+    }
+
+    /// Closes and reopens the view added `i`-th without restarting the engine
+    /// or the other followers.
+    ///
+    /// Returns `Ok(false)` when `i` does not name a view. If reopening fails,
+    /// the view stays closed while continuing to hold the log at its last
+    /// settled position until a later reopen or recovery succeeds.
+    pub fn reopen_view(&mut self, i: usize) -> Result<bool, SimError> {
+        let Some(engine) = self.engine.as_ref() else {
+            return Err(SimError::Down);
+        };
+        let Some(slot) = self.slots.get_mut(i) else {
+            return Ok(false);
+        };
+        if !slot.is_view() {
+            return Ok(false);
+        }
+        let name = slot.name.clone();
+        slot.close();
+        let reader = match engine.reader().map_err(SimError::Log) {
+            Ok(reader) => reader,
+            Err(e) => {
+                self.note_struck();
+                self.note(format!("reopen {name} failed: {e}"));
+                return Err(e);
+            }
+        };
+        let partition = self.cfg.engine.partition;
+        let dir = self.disk.dir(&slot.dir);
+        let clock = Arc::new(self.clock.clone());
+        let opened = slot.open(&self.app, partition, dir, clock, reader);
+        self.note_struck();
+        match opened {
+            Ok(()) => {
+                self.note(format!("reopened {name}"));
+                Ok(true)
+            }
+            Err(e) => {
+                self.note(format!("reopen {name} failed: {e}"));
+                Err(e)
+            }
+        }
     }
 
     /// The directories of the views and then of the sinks, as
@@ -1131,9 +1174,16 @@ where
     /// of `engine`.
     fn open_followers(&mut self, engine: &Engine<A, u64, H>) -> Result<(), SimError> {
         let partition = self.cfg.engine.partition;
+        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
         for slot in &mut self.slots {
             let reader = engine.reader().map_err(SimError::Log)?;
-            slot.open(&self.app, partition, self.disk.dir(&slot.dir), reader)?;
+            slot.open(
+                &self.app,
+                partition,
+                self.disk.dir(&slot.dir),
+                Arc::clone(&clock),
+                reader,
+            )?;
         }
         Ok(())
     }
@@ -1284,6 +1334,11 @@ where
     /// log refuses to read as corrupt is damage that was reported, not a
     /// record lost unseen: the check ends with [`SimError::Unreadable`] and
     /// records no violation for it (DX16017).
+    ///
+    /// Likewise, when the disk has flipped a bit in, lost, or misdirected a
+    /// synced write and a view refuses to scan as corrupt with no other rule
+    /// broken, the check ends with [`SimError::Follower`] carrying that
+    /// corruption error.
     pub fn check(&mut self) -> Result<Checked, SimError> {
         let disk = self.disk.clone();
         disk.undisturbed(|| self.check_what_is_there())
@@ -1345,7 +1400,12 @@ where
         }
         let last = reader.last();
         let mut checked = self.history.check(reader.as_mut(), first, core, &snapshots);
+        let disk_stats = self.disk.stats();
+        let media_damage = disk_stats.rotted_bits > 0
+            || disk_stats.lost_writes > 0
+            || disk_stats.misdirected_writes > 0;
         let mut bad = Vec::new();
+        let mut damaged_view: Option<(String, String)> = None;
         {
             let written = self.history.written();
             let written = lock(&written);
@@ -1357,16 +1417,34 @@ where
             let partition = self.cfg.engine.partition;
             for slot in &mut self.slots {
                 let dir = self.disk.dir(&slot.dir);
-                if slot.check(&self.app, partition, dir, &log, &mut bad) {
-                    match slot.store() {
+                match slot.check(&self.app, partition, dir, &log, media_damage, &mut bad) {
+                    SlotCheck::Skipped => {}
+                    SlotCheck::Checked => match slot.store() {
                         Some(_) => checked.views += 1,
                         None => checked.sinks += 1,
+                    },
+                    SlotCheck::Damaged(msg) => {
+                        checked.views += 1;
+                        damaged_view.get_or_insert_with(|| (slot.name.clone(), msg));
                     }
                 }
             }
         }
         for (rule, detail) in bad {
             self.history.violate(rule, detail);
+        }
+        if let Some((name, msg)) = damaged_view
+            && self.history.violations().is_empty()
+        {
+            let line = format!(
+                "{:>12} check: {name} reports damage where it is read: {msg}",
+                self.clock.now()
+            );
+            self.transcript.push(line);
+            return Err(SimError::Follower {
+                name,
+                error: EngineError::Store(StoreError::Corrupt(msg)),
+            });
         }
         if let (true, Some(oracle)) = (quiet, self.oracle.as_mut()) {
             oracle.advance(engine.durable());
