@@ -39,9 +39,9 @@ use zr_state::merge::{DeviceScheduler, SweepHold};
 use zr_state::transfer::{
     CL5_SEAL_RING_CAP, ChunkOutcome, Cl5Outcome, DEFAULT_MOVE_WAIT_NS, DEFAULT_TRANSFER_PIN_MAX_NS,
     DEFAULT_TRANSFER_QUEUE_TIME_NS, DiskRoomLedger, INCOMING_SUBDIR, InstallCleanup, MeterGrant,
-    PROMOTE_TEMP_SUFFIX, PacingEndReason, PacingPlan, PinYieldReason, ReceiverError,
-    RoomReservation, RoundDecision, SenderConfig, StorePositionReport, SweepHoldDecision,
-    TransferFigures, TransferMode, WAIT_REPORT_INTERVAL_NS, evaluate_conditions,
+    PROMOTE_TEMP_SUFFIX, PacingEndReason, PacingPlan, PinYieldReason, ReceiverConfig,
+    ReceiverError, RoomReservation, RoundDecision, SenderConfig, SenderError, StorePositionReport,
+    SweepHoldDecision, TransferFigures, TransferMode, WAIT_REPORT_INTERVAL_NS, evaluate_conditions,
 };
 use zr_state::{DiskStore, DiskStoreConfig, MemStore};
 
@@ -1243,25 +1243,53 @@ fn transfer_mode_now_pacing_refusal_resets_and_when_able_round_tracking() {
         &tight_figs,
     );
     assert!(matches!(w_to, ModeDecision::TimedOut(ref r) if r.is_move));
+    assert!(drv.wait_tracker().is_none());
 
-    // (b) Catch-up (is_move = false) NEVER paces and NEVER times out even past DEFAULT_MOVE_WAIT_NS.
-    drv.clear_wait_tracker();
-    let cu = drv.evaluate_transfer_mode(TransferMode::Now, false, 0, &tight_figs);
+    // (b) Catch-up (is_move = false) directly after a timed-out move (WITHOUT manual
+    // `clear_wait_tracker()`) gets a fresh catch-up tracker that never paces or times out.
+    let cu = drv.evaluate_transfer_mode(
+        TransferMode::Now,
+        false,
+        4 * WAIT_REPORT_INTERVAL_NS,
+        &tight_figs,
+    );
     assert!(matches!(cu, ModeDecision::Wait(None)));
     let cu_late = drv.evaluate_transfer_mode(
         TransferMode::Now,
         false,
-        10 * DEFAULT_MOVE_WAIT_NS,
+        4 * WAIT_REPORT_INTERVAL_NS + 10 * DEFAULT_MOVE_WAIT_NS,
         &tight_figs,
     );
     assert!(matches!(cu_late, ModeDecision::Wait(Some(ref r)) if !r.is_move));
-    drv.clear_wait_tracker();
 
-    // (c) TransferMode::Now move produces a PacingPlan and paces admission with `transfer_paced`.
+    // Switching from a waiting catch-up back to a `WhenAble` move (WITHOUT manual
+    // `clear_wait_tracker()`) replaces the tracker with a move tracker honoring `move_wait`.
+    let move_t0 = 20 * DEFAULT_MOVE_WAIT_NS;
+    assert!(matches!(
+        drv.evaluate_transfer_mode(TransferMode::WhenAble, true, move_t0, &tight_figs),
+        ModeDecision::Wait(None)
+    ));
+    assert!(matches!(
+        drv.evaluate_transfer_mode(
+            TransferMode::WhenAble,
+            true,
+            move_t0 + 3 * WAIT_REPORT_INTERVAL_NS,
+            &tight_figs,
+        ),
+        ModeDecision::TimedOut(ref r) if r.is_move
+    ));
+
+    // (c) TransferMode::Now move clears any waiting tracker and produces a PacingPlan.
+    assert!(matches!(
+        drv.evaluate_transfer_mode(TransferMode::WhenAble, true, move_t0 + SEC_NS, &tight_figs),
+        ModeDecision::Wait(None)
+    ));
+    assert!(drv.wait_tracker().is_some());
     let plan = match drv.evaluate_transfer_mode(TransferMode::Now, true, 0, &tight_figs) {
         ModeDecision::PaceNow { plan, .. } => plan,
         other => panic!("expected PaceNow, got {other:?}"),
     };
+    assert!(drv.wait_tracker().is_none());
     drv.start_now_pacing(plan, 7, 100 * SEC_NS, DEFAULT_TRANSFER_PIN_MAX_NS, 4096);
     assert!(drv.is_pacing_now());
     assert_eq!(
@@ -1588,4 +1616,476 @@ fn cancel_receive_preserves_concurrent_scrub_tmp_and_refreshes_incoming_pins() {
     assert_eq!(f.len().unwrap(), b"active-scrub-repair".len() as u64);
 
     src_drv.finish_sender(offer.stream_id, &mut src);
+}
+
+// ---------------------------------------------------------------------------
+// 8. max_window == 1 receive meter recovery on StorageFull & dropped pulls
+// ---------------------------------------------------------------------------
+
+#[test]
+fn receive_window_no_leak_on_storage_full_and_dropped_pull() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(700 * SEC_NS));
+    let src_disk = SimDisk::new(260, (*clock).clone());
+    let dst_disk = SimDisk::new(261, (*clock).clone());
+    let cfg = test_config(&tables, 24 * 1024, 500);
+
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let b1 = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"win-b1");
+
+    let src_hub = DiskTransferHub::with_ledger(
+        DeviceTransferConfig::default(),
+        Arc::new(DiskRoomLedger::new(GIB, 0)),
+    );
+    let dst_hub = DiskTransferHub::with_ledger(
+        DeviceTransferConfig::default(),
+        Arc::new(DiskRoomLedger::new(GIB, 0)),
+    );
+
+    let fault_state = FaultState::new();
+    let fault_dir = CountingFaultDir::wrap(dst_disk.dir("part"), fault_state.clone());
+    let mut dst = DiskStore::open(
+        fault_dir,
+        dst_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        2,
+    )
+    .unwrap();
+
+    let mut src_drv = PartitionTransferDriver::new(4, src_hub);
+    let mut dst_drv = PartitionTransferDriver::new(4, dst_hub.clone());
+    let offer = src_drv
+        .open_sender(
+            &src,
+            b1,
+            SenderConfig {
+                rate_bps: 0,
+                ..SenderConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Configure receiver with `max_window: 1` and unpaced rate so any leaked slot blocks permanently.
+    let recv_cfg = ReceiverConfig {
+        max_window: 1,
+        rate_bps: 0,
+        ..dst_hub.default_receiver_config_for(&dst)
+    };
+    dst_drv.begin_receive(&dst, offer.total, recv_cfg).unwrap();
+
+    // Dropped pull: acquire fills the sole slot, `release_receive_window` restores it cleanly.
+    assert_eq!(
+        dst_drv
+            .try_acquire_receive_window(clock.now(), 8 * 1024)
+            .unwrap(),
+        MeterGrant::Granted
+    );
+    assert_eq!(
+        dst_drv
+            .try_acquire_receive_window(clock.now(), 8 * 1024)
+            .unwrap(),
+        MeterGrant::WindowFull
+    );
+    dst_drv.release_receive_window(clock.now());
+    assert_eq!(dst_drv.receiver().unwrap().meter().in_flight(), 0);
+
+    // Acquire sole window slot, then hit retryable `StorageFull` in `accept_frame`:
+    // window slot must be released so the retry can immediately re-acquire and finish!
+    assert_eq!(
+        dst_drv
+            .try_acquire_receive_window(clock.now(), 8 * 1024)
+            .unwrap(),
+        MeterGrant::Granted
+    );
+    let ServeOutcome::Chunk(frame0, permit0) = src_drv
+        .serve_chunk(offer.stream_id, 0, 8 * 1024, clock.now())
+        .unwrap()
+    else {
+        panic!("expected chunk 0");
+    };
+    {
+        let mut st = fault_state.lock().unwrap();
+        st.mode = FaultMode::FailWrite(io::ErrorKind::StorageFull);
+        st.only_file = None;
+        st.armed_after_writes = st.write_calls.load(Ordering::SeqCst);
+    }
+    let err = dst_drv.accept_frame(&frame0, clock.now()).unwrap_err();
+    assert!(err.is_retryable());
+    assert_eq!(dst_drv.receiver().unwrap().meter().in_flight(), 0);
+
+    // Re-acquiring the single window slot succeeds immediately and the transfer installs cleanly.
+    assert_eq!(
+        dst_drv
+            .try_acquire_receive_window(clock.now(), frame0.chunk.data.len() as u64)
+            .unwrap(),
+        MeterGrant::Granted
+    );
+    dst_drv.accept_frame(&frame0, clock.now()).unwrap();
+    permit0.release();
+    assert_eq!(dst_drv.receiver().unwrap().meter().in_flight(), 0);
+
+    drive_transfer_to_ready(
+        &mut src_drv,
+        offer.stream_id,
+        &mut dst_drv,
+        16 * 1024,
+        &clock,
+    );
+    dst_drv
+        .install_received(&mut dst, &*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    src_drv.finish_sender(offer.stream_id, &mut src);
+
+    drop(dst);
+    let reopened = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock,
+        3,
+    )
+    .unwrap();
+    assert_store_matches_oracle(&reopened, &oracle);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Auto-removed sender reconciles DiskStore::sweep_hold on EOF & PinExpired
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auto_removed_sender_reconciles_store_sweep_hold_on_eof_and_pin_expiry() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(800 * SEC_NS));
+    let src_disk = SimDisk::new(270, (*clock).clone());
+    let cfg = test_config(&tables, 16 * 1024, 500);
+
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+
+    let last_level = src.levels().last_level();
+    let mut b_hold = 0u64;
+    for phase in 0..12u64 {
+        let b = populate_phase(&mut src, &mut oracle, &mut lsn, phase, b"seed");
+        let has_last = src
+            .levels()
+            .kept_seals()
+            .last()
+            .is_some_and(|s| s.files.iter().any(|f| f.level == last_level));
+        if has_last {
+            b_hold = b;
+            break;
+        }
+    }
+    assert!(b_hold > 0);
+
+    let sched = Arc::new(Mutex::new(DeviceScheduler::new(4, 64 * 1024)));
+    let hub = DiskTransferHub::with_sweep_sink(
+        DeviceTransferConfig::default(),
+        Arc::new(DiskRoomLedger::new(GIB, 0)),
+        sched,
+    );
+    let partition = 9u64;
+    let mut drv = PartitionTransferDriver::from_store(partition, hub.clone(), &src);
+
+    let offer_eof = drv
+        .open_sender(
+            &src,
+            b_hold,
+            SenderConfig {
+                transfer_pin_bytes: 1,
+                rate_bps: 0,
+                ..SenderConfig::default()
+            },
+            Some(30 * SEC_NS),
+        )
+        .unwrap();
+    let offer_exp = drv
+        .open_sender(
+            &src,
+            b_hold,
+            SenderConfig {
+                transfer_pin_bytes: 1,
+                transfer_hold_ns: 5 * SEC_NS,
+                rate_bps: 0,
+                ..SenderConfig::default()
+            },
+            Some(30 * SEC_NS),
+        )
+        .unwrap();
+
+    for phase in 20..26u64 {
+        let _ = populate_phase(&mut src, &mut oracle, &mut lsn, phase, b"later");
+    }
+
+    let cond = evaluate_conditions(&TransferFigures {
+        remaining_bytes: 30 * GIB,
+        transfer_rate_bps: GIB,
+        receiver_apply_rate_bps: 100 * MIB,
+        ..TransferFigures::default()
+    });
+    assert!(cond.sweep_hold_eligible);
+    let t0 = clock.now();
+
+    // (a) Engage hold on `offer_eof`, then auto-remove via `EndOfStream` in `serve_chunk`:
+    // `hub` clears immediately, `needs_store_sweep_hold_sync` flips true, and `finish_sender`
+    // reconciles `src.sweep_hold()` back to `SweepHold::none()`.
+    assert!(matches!(
+        drv.evaluate_sweep_hold(
+            offer_eof.stream_id,
+            &mut src,
+            SweepHoldEvalParams {
+                now_ns: t0,
+                disk_free_bytes: Some(10 * GIB),
+                store_reserves_bytes: Some(GIB),
+                conditions: &cond,
+                admission_bounded: true,
+                l0_hard: Some(DEFAULT_L0_HARD),
+            },
+        )
+        .unwrap(),
+        SweepHoldDecision::Hold(ref h) if h.is_active()
+    ));
+    assert!(src.sweep_hold().is_active());
+    assert!(!drv.needs_store_sweep_hold_sync());
+
+    assert!(matches!(
+        drv.serve_chunk(offer_eof.stream_id, offer_eof.total, 4096, t0)
+            .unwrap(),
+        ServeOutcome::EndOfStream
+    ));
+    assert_eq!(hub.sweep_hold_for(partition), SweepHold::none());
+    assert!(drv.needs_store_sweep_hold_sync());
+    assert!(!drv.finish_sender(offer_eof.stream_id, &mut src));
+    assert_eq!(src.sweep_hold(), &SweepHold::none());
+    assert!(!drv.needs_store_sweep_hold_sync());
+
+    // (b) Engage hold on `offer_exp`, then auto-remove via `PinExpired` in `serve_chunk`:
+    // `expire_stale_pins` reconciles `src.sweep_hold()` even when `expired` is empty.
+    assert!(matches!(
+        drv.evaluate_sweep_hold(
+            offer_exp.stream_id,
+            &mut src,
+            SweepHoldEvalParams {
+                now_ns: t0,
+                disk_free_bytes: Some(10 * GIB),
+                store_reserves_bytes: Some(GIB),
+                conditions: &cond,
+                admission_bounded: true,
+                l0_hard: Some(DEFAULT_L0_HARD),
+            },
+        )
+        .unwrap(),
+        SweepHoldDecision::Hold(ref h) if h.is_active()
+    ));
+    assert!(src.sweep_hold().is_active());
+
+    let expired_err = drv
+        .serve_chunk(offer_exp.stream_id, 0, 4096, t0 + 6 * SEC_NS)
+        .unwrap_err();
+    assert!(matches!(
+        expired_err,
+        TransferDriverError::Sender(SenderError::PinExpired)
+    ));
+    assert_eq!(hub.sweep_hold_for(partition), SweepHold::none());
+    assert!(drv.needs_store_sweep_hold_sync());
+
+    let evicted = drv.expire_stale_pins(&mut src, t0 + 6 * SEC_NS);
+    assert!(evicted.is_empty());
+    assert_eq!(src.sweep_hold(), &SweepHold::none());
+    assert!(!drv.needs_store_sweep_hold_sync());
+    assert_eq!(src.transfer_pins().active_leases(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Corrupt held live file disables RoundTracker exemption & recovers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn corrupt_held_live_file_disables_round_exemption_and_recovers_on_refetch() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(900 * SEC_NS));
+    let src_disk = SimDisk::new(280, (*clock).clone());
+    let dst_disk = SimDisk::new(281, (*clock).clone());
+    let cfg = test_config(&tables, 24 * 1024, 500);
+
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let b1 = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"held-b1");
+
+    let src_hub = DiskTransferHub::with_ledger(
+        DeviceTransferConfig::default(),
+        Arc::new(DiskRoomLedger::new(GIB, 0)),
+    );
+    let dst_hub = DiskTransferHub::with_ledger(
+        DeviceTransferConfig::default(),
+        Arc::new(DiskRoomLedger::new(GIB, 0)),
+    );
+
+    let mut dst = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        2,
+    )
+    .unwrap();
+
+    // First transfer installs `b1` onto `dst` so every listed run sits live in `dst.dir()`.
+    let mut src_drv = PartitionTransferDriver::new(6, src_hub);
+    let mut dst_drv = PartitionTransferDriver::new(6, dst_hub.clone());
+    let offer1 = src_drv
+        .open_sender(
+            &src,
+            b1,
+            SenderConfig {
+                rate_bps: 0,
+                ..SenderConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+    dst_drv
+        .begin_receive(
+            &dst,
+            offer1.total,
+            dst_hub.default_receiver_config_for(&dst),
+        )
+        .unwrap();
+    drive_transfer_to_ready(
+        &mut src_drv,
+        offer1.stream_id,
+        &mut dst_drv,
+        16 * 1024,
+        &clock,
+    );
+    dst_drv
+        .install_received(&mut dst, &*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    src_drv.finish_sender(offer1.stream_id, &mut src);
+
+    // Second transfer of `b1` reuses those live files as `held_files` and reaches ready state.
+    let offer2 = src_drv
+        .open_sender(
+            &src,
+            b1,
+            SenderConfig {
+                rate_bps: 0,
+                ..SenderConfig::default()
+            },
+            None,
+        )
+        .unwrap();
+    dst_drv
+        .begin_receive(
+            &dst,
+            offer2.total,
+            dst_hub.default_receiver_config_for(&dst),
+        )
+        .unwrap();
+    drive_transfer_to_ready(
+        &mut src_drv,
+        offer2.stream_id,
+        &mut dst_drv,
+        16 * 1024,
+        &clock,
+    );
+    assert!(dst_drv.is_ready_to_install());
+    assert!(!dst_drv.round_tracker().held_check_failed());
+    let held_id = *dst_drv
+        .receiver_progress()
+        .unwrap()
+        .held_files
+        .iter()
+        .next()
+        .expect("destination must hold at least one live run");
+
+    // Corrupt 1 byte in that held live run right before `install_received`.
+    let held_name = held_id.file_name();
+    {
+        let mut f = dst.dir().open(&held_name).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(f.read_at(0, &mut b).unwrap(), 1);
+        b[0] ^= 0xFF;
+        f.write_at(0, &b).unwrap();
+        f.sync().unwrap();
+    }
+
+    let err = dst_drv
+        .install_received(&mut dst, &*clock, InstallCleanup::PruneSuperseded)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TransferDriverError::Receiver(ReceiverError::FileVerificationFailed {
+            file,
+            was_held: true,
+            ..
+        }) if file == held_id
+    ));
+    assert!(dst_drv.round_tracker().held_check_failed());
+    assert_eq!(
+        dst_drv.record_lost_round(500, 1000),
+        RoundDecision::Spaced {
+            non_shrinking_streak: 0,
+            held_check_failed: true,
+        }
+    );
+
+    // Receiver rewound to re-fetch only the damaged file; pulling it heals and installs cleanly.
+    assert!(dst_drv.is_receiving());
+    drive_transfer_to_ready(
+        &mut src_drv,
+        offer2.stream_id,
+        &mut dst_drv,
+        16 * 1024,
+        &clock,
+    );
+    dst_drv
+        .install_received(&mut dst, &*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    src_drv.finish_sender(offer2.stream_id, &mut src);
+
+    drop(dst);
+    let reopened = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock,
+        3,
+    )
+    .unwrap();
+    assert_store_matches_oracle(&reopened, &oracle);
 }

@@ -101,7 +101,7 @@ pub fn decode_store_position(
 }
 
 /// Converts a cluster [`StorePosition`] into a validated state
-/// [`StorePositionReport`] via the canonical 49-byte little-endian encoding.
+/// [`StorePositionReport`], rejecting reserved flag bits.
 pub fn store_position_to_report(pos: &StorePosition) -> Result<StorePositionReport, FormatError> {
     if pos.flags & !StorePositionReport::FLAGS_MASK != 0 {
         return Err(FormatError::Damaged {
@@ -109,25 +109,35 @@ pub fn store_position_to_report(pos: &StorePosition) -> Result<StorePositionRepo
             why: "reserved flag bits are set",
         });
     }
-    let candidate = StorePositionReport {
+    Ok(StorePositionReport {
         applied: pos.applied,
         runs_owed: pos.runs_owed,
         sealed_boundary: pos.sealed_boundary,
         sealed_position: pos.sealed_position,
         seal_hash: pos.seal_hash,
         flags: pos.flags,
-    };
-    let wire = candidate.encode()?;
-    StorePositionReport::decode(&wire)
+    })
 }
 
 /// Converts a state [`StorePositionReport`] into a validated cluster
-/// [`StorePosition`] via the canonical 49-byte little-endian encoding.
+/// [`StorePosition`], rejecting reserved flag bits.
 pub fn report_to_store_position(
     report: &StorePositionReport,
 ) -> Result<StorePosition, FormatError> {
-    let wire = report.encode()?;
-    decode_store_position(&wire)
+    if report.flags & !StorePosition::FLAGS_MASK != 0 {
+        return Err(FormatError::Refused {
+            what: "a store position report",
+            why: "reserved flag bits are set",
+        });
+    }
+    Ok(StorePosition {
+        applied: report.applied,
+        runs_owed: report.runs_owed,
+        sealed_boundary: report.sealed_boundary,
+        sealed_position: report.sealed_position,
+        seal_hash: report.seal_hash,
+        flags: report.flags,
+    })
 }
 
 /// Builds a peer acknowledgement [`StorePosition`] snapshot directly from
@@ -375,8 +385,11 @@ impl DiskTransferHub {
     /// Attaches, replaces, or clears the [`SweepHoldSink`] receiving partition
     /// sweep-hold updates.
     ///
-    /// When attaching a new sink, any currently active partition sweep holds are
-    /// replayed onto it immediately after releasing the hub lock.
+    /// Intended to be configured once during startup before concurrent transfer
+    /// drivers mutate holds. When attaching a sink, any currently active
+    /// partition sweep holds are replayed onto the new sink immediately after
+    /// releasing the hub lock; holds previously forwarded to an earlier sink
+    /// are not retroactively cleared.
     pub fn set_sweep_sink(&self, sink: Option<Arc<dyn SweepHoldSink>>) {
         let snapshot: Vec<(MergePartitionId, SweepHold)> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -906,12 +919,13 @@ pub struct PartitionTransferDriver {
     hub: Arc<DiskTransferHub>,
     next_stream_id: u64,
     senders: BTreeMap<u64, ActiveSender>,
+    store_sweep_hold_dirty: bool,
     receiver: Option<TransferReceiver>,
     cl5: Cl5Comparator,
     pacer: Option<TransferPacer>,
     last_pacing_outcome: Option<PacingOutcome>,
     total_refused_transfer_paced: u64,
-    wait_tracker: Option<WhenAbleTracker>,
+    wait_tracker: Option<(bool, WhenAbleTracker)>,
     rounds: RoundTracker,
 }
 
@@ -923,6 +937,7 @@ impl PartitionTransferDriver {
             hub,
             next_stream_id: 1,
             senders: BTreeMap::new(),
+            store_sweep_hold_dirty: false,
             receiver: None,
             cl5: Cl5Comparator::new(),
             pacer: None,
@@ -951,6 +966,7 @@ impl PartitionTransferDriver {
             hub,
             next_stream_id: 1,
             senders: BTreeMap::new(),
+            store_sweep_hold_dirty: false,
             receiver: None,
             cl5: Cl5Comparator::from_ring(ring, latest_boundary),
             pacer: None,
@@ -999,17 +1015,34 @@ impl PartitionTransferDriver {
         combine_sweep_holds(self.senders.values().map(|s| &s.hold))
     }
 
+    /// Whether an auto-removed sender left [`DiskStore::sweep_hold`] out of
+    /// date until [`Self::sync_sweep_hold`] (or a `&mut DiskStore` sender
+    /// lifecycle call) reconciles it.
+    pub fn needs_store_sweep_hold_sync(&self) -> bool {
+        self.store_sweep_hold_dirty
+    }
+
     /// Re-synchronizes `store` and the device hub's [`SweepHoldSink`] with this
     /// partition's aggregate [`SweepHold`].
-    pub fn sync_sweep_hold(&self, store: &mut DiskStore) {
+    pub fn sync_sweep_hold(&mut self, store: &mut DiskStore) {
         let hold = self.current_sweep_hold();
         store.set_sweep_hold(hold.clone());
         self.hub.apply_sweep_hold(self.partition, hold);
+        self.store_sweep_hold_dirty = false;
     }
 
     fn sync_hub_sweep_hold(&self) {
         self.hub
             .apply_sweep_hold(self.partition, self.current_sweep_hold());
+    }
+
+    fn remove_sender_without_store(&mut self, stream_id: u64) {
+        if let Some(removed) = self.senders.remove(&stream_id)
+            && removed.hold.is_active()
+        {
+            self.store_sweep_hold_dirty = true;
+        }
+        self.sync_hub_sweep_hold();
     }
 
     // -----------------------------------------------------------------------
@@ -1076,8 +1109,7 @@ impl PartitionTransferDriver {
                     err,
                     SenderError::PinExpired | SenderError::PinYielded(_) | SenderError::Closed
                 ) {
-                    self.senders.remove(&stream_id);
-                    self.sync_hub_sweep_hold();
+                    self.remove_sender_without_store(stream_id);
                 }
                 Err(TransferDriverError::Sender(err))
             }
@@ -1116,8 +1148,7 @@ impl PartitionTransferDriver {
                     .ok_or(TransferDriverError::UnknownStream(stream_id))?;
                 active.sender.read_chunk(offset, max_len.max(1), now_ns)
             };
-            self.senders.remove(&stream_id);
-            self.sync_hub_sweep_hold();
+            self.remove_sender_without_store(stream_id);
             return match res {
                 Ok(None | Some(_)) => Ok(ServeOutcome::EndOfStream),
                 Err(e) => Err(TransferDriverError::Sender(e)),
@@ -1189,8 +1220,7 @@ impl PartitionTransferDriver {
             }
             Ok(None) => {
                 permit.release();
-                self.senders.remove(&stream_id);
-                self.sync_hub_sweep_hold();
+                self.remove_sender_without_store(stream_id);
                 Ok(ServeOutcome::EndOfStream)
             }
             Err(err) => {
@@ -1199,8 +1229,7 @@ impl PartitionTransferDriver {
                     err,
                     SenderError::PinExpired | SenderError::PinYielded(_) | SenderError::Closed
                 ) {
-                    self.senders.remove(&stream_id);
-                    self.sync_hub_sweep_hold();
+                    self.remove_sender_without_store(stream_id);
                 }
                 Err(TransferDriverError::Sender(err))
             }
@@ -1220,6 +1249,12 @@ impl PartitionTransferDriver {
         store: &mut DiskStore,
         params: SweepHoldEvalParams<'_>,
     ) -> Result<SweepHoldDecision, TransferDriverError> {
+        if !self.senders.contains_key(&stream_id) {
+            if self.store_sweep_hold_dirty {
+                self.sync_sweep_hold(store);
+            }
+            return Err(TransferDriverError::UnknownStream(stream_id));
+        }
         let live_and_kept = store.levels().retained_files(&BTreeSet::new());
         let reserves = params
             .store_reserves_bytes
@@ -1256,9 +1291,13 @@ impl PartitionTransferDriver {
     }
 
     /// Marks outbound `stream_id` finished, releasing its pin and refreshing
-    /// sweep holds on `store` and the device hub.
+    /// sweep holds on `store` and the device hub (also reconciling any pending
+    /// store sweep-hold cleanup from an earlier auto-removed sender).
     pub fn finish_sender(&mut self, stream_id: u64, store: &mut DiskStore) -> bool {
         let Some(active) = self.senders.remove(&stream_id) else {
+            if self.store_sweep_hold_dirty {
+                self.sync_sweep_hold(store);
+            }
             return false;
         };
         active.sender.finish();
@@ -1267,9 +1306,13 @@ impl PartitionTransferDriver {
     }
 
     /// Cancels outbound `stream_id`, releasing its pin and refreshing sweep holds
-    /// on `store` and the device hub.
+    /// on `store` and the device hub (also reconciling any pending store
+    /// sweep-hold cleanup from an earlier auto-removed sender).
     pub fn cancel_sender(&mut self, stream_id: u64, store: &mut DiskStore) -> bool {
         let Some(active) = self.senders.remove(&stream_id) else {
+            if self.store_sweep_hold_dirty {
+                self.sync_sweep_hold(store);
+            }
             return false;
         };
         active.sender.cancel();
@@ -1279,7 +1322,8 @@ impl PartitionTransferDriver {
 
     /// Expires stale leases in `store`'s [`TransferPinRegistry`] at `now_ns`,
     /// pruning any locally tracked senders whose leases expired and refreshing
-    /// sweep holds on `store` and the device hub.
+    /// sweep holds on `store` and the device hub (also reconciling any pending
+    /// store sweep-hold cleanup from an earlier auto-removed sender).
     pub fn expire_stale_pins(&mut self, store: &mut DiskStore, now_ns: Nanos) -> Vec<u64> {
         let expired = store.transfer_pins().expire_stale(now_ns);
         if !expired.is_empty() {
@@ -1290,6 +1334,8 @@ impl PartitionTransferDriver {
                     .lease_id()
                     .is_none_or(|id| !expired_set.contains(&id))
             });
+            self.sync_sweep_hold(store);
+        } else if self.store_sweep_hold_dirty {
             self.sync_sweep_hold(store);
         }
         expired
@@ -1365,11 +1411,22 @@ impl PartitionTransferDriver {
         Ok(recv.meter_mut().try_acquire(now_ns, bytes))
     }
 
+    /// Releases one in-flight chunk window slot from the active receiver's
+    /// self-meter without crediting bytes (for example when a pull request
+    /// timed out or was dropped before any chunk arrived).
+    pub fn release_receive_window(&mut self, now_ns: Nanos) {
+        if let Some(ref mut recv) = self.receiver {
+            recv.meter_mut().complete(now_ns, 0);
+        }
+    }
+
     /// Feeds one incoming byte chunk at `offset` into the active receiver.
     ///
-    /// Any held live file failing verification automatically disables the
-    /// immediate-resume exemption in [`RoundTracker`]. Transient `StorageFull`
-    /// and `InsufficientDiskRoom` errors leave the receiver active and unhalted.
+    /// Releases the receiver's in-flight meter window slot on both success and
+    /// error so retryable failures never leak window capacity. Any held live
+    /// file failing verification automatically disables the immediate-resume
+    /// exemption in [`RoundTracker`]. Transient `StorageFull` and
+    /// `InsufficientDiskRoom` errors leave the receiver active and unhalted.
     pub fn accept_chunk(
         &mut self,
         offset: u64,
@@ -1386,6 +1443,7 @@ impl PartitionTransferDriver {
                 Ok(outcome)
             }
             Err(err) => {
+                recv.meter_mut().complete(now_ns, 0);
                 if matches!(
                     err,
                     ReceiverError::FileVerificationFailed { was_held: true, .. }
@@ -1552,20 +1610,34 @@ impl PartitionTransferDriver {
         if is_move && mode == TransferMode::Now {
             let report = evaluate_conditions(figures);
             return match report.now_plan {
-                NowPlan::Unneeded => ModeDecision::ProceedUnpaced(report),
-                NowPlan::Pace(plan) => ModeDecision::PaceNow { report, plan },
+                NowPlan::Unneeded => {
+                    self.wait_tracker = None;
+                    ModeDecision::ProceedUnpaced(report)
+                }
+                NowPlan::Pace(plan) => {
+                    self.wait_tracker = None;
+                    ModeDecision::PaceNow { report, plan }
+                }
                 NowPlan::RefusedExceedsPinMax { .. } | NowPlan::RefusedZeroCapacity { .. } => {
                     ModeDecision::RefusedNow(report)
                 }
             };
         }
 
-        let tracker = self.wait_tracker.get_or_insert_with(|| {
-            if is_move {
+        if self
+            .wait_tracker
+            .as_ref()
+            .is_some_and(|(tracked_is_move, _)| *tracked_is_move != is_move)
+        {
+            self.wait_tracker = None;
+        }
+        let (_, tracker) = self.wait_tracker.get_or_insert_with(|| {
+            let wt = if is_move {
                 WhenAbleTracker::new_move(now_ns, figures.move_wait_ns)
             } else {
                 WhenAbleTracker::new_catch_up(now_ns)
-            }
+            };
+            (is_move, wt)
         });
         match tracker.poll(now_ns, figures) {
             WhenAbleStatus::Proceed(report) => {
@@ -1573,7 +1645,10 @@ impl PartitionTransferDriver {
                 ModeDecision::ProceedUnpaced(report)
             }
             WhenAbleStatus::Waiting(report) => ModeDecision::Wait(report),
-            WhenAbleStatus::TimedOut(report) => ModeDecision::TimedOut(report),
+            WhenAbleStatus::TimedOut(report) => {
+                self.wait_tracker = None;
+                ModeDecision::TimedOut(report)
+            }
         }
     }
 
@@ -1710,7 +1785,7 @@ impl PartitionTransferDriver {
 
     /// Read-only access to any active [`WhenAbleTracker`].
     pub fn wait_tracker(&self) -> Option<&WhenAbleTracker> {
-        self.wait_tracker.as_ref()
+        self.wait_tracker.as_ref().map(|(_, tracker)| tracker)
     }
 
     /// Clears any active [`WhenAbleTracker`] (for example when cancelling a queued move).
