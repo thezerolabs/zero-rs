@@ -1045,7 +1045,6 @@ fn startview_drops_and_snapshot_installs_across_incarnation_entries() {
             duplicate: (1, 10),
             hold: (1, 10),
             max_hold: 15 * MS,
-            ..NetFaults::default()
         };
         cfg.disk = drop_unsynced_faults();
         cfg.disk_latency = (5 * MS, 15 * MS);
