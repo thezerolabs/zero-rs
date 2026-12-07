@@ -475,7 +475,7 @@ fn seven_node_fleet_seeded_with_one_node_reaches_every_partition_within_two_hops
         for (p, key) in keys.iter().enumerate() {
             let p = p as u32;
             let before = client.hops();
-            let reply = if p % 2 == 0 {
+            let reply = if p.is_multiple_of(2) {
                 client.command("put", key.as_str(), "v").unwrap()
             } else {
                 client.query("get", key.as_str(), "").unwrap()
@@ -504,7 +504,7 @@ fn seven_node_fleet_seeded_with_one_node_reaches_every_partition_within_two_hops
         for round in 0..2 {
             for (p, key) in keys.iter().enumerate() {
                 let p = p as u32;
-                let reply = if (p + round) % 2 == 0 {
+                let reply = if (p + round).is_multiple_of(2) {
                     client.query("get", key.as_str(), "").unwrap()
                 } else {
                     client.command("put", key.as_str(), "v2").unwrap()
@@ -807,7 +807,7 @@ fn combined_moved_and_not_leader_loop_stops_at_max_hops_and_returns_last_refusal
     let n0_calls_ref = Arc::clone(&n0_calls);
     let n0 = CustomNode::start(hello, move |_| {
         let step = n0_calls_ref.fetch_add(1, Ordering::AcqRel);
-        if step % 2 == 0 {
+        if step.is_multiple_of(2) {
             let route = RefusalRoute::default()
                 .with_address(n1_addr.to_string())
                 .with_epoch(2)
@@ -982,7 +982,7 @@ fn record_members_and_update_route_steer_calls_with_zero_hops() {
             .iter()
             .map(|&n| (n, fleet.addr(n).to_string()))
             .collect();
-        if p % 2 == 0 {
+        if p.is_multiple_of(2) {
             let borrowed: Vec<(NodeId, &str)> =
                 pairs.iter().map(|(n, a)| (*n, a.as_str())).collect();
             client.record_members(p, truth.epoch, truth.leader, &borrowed);
@@ -1015,6 +1015,84 @@ fn record_members_and_update_route_steer_calls_with_zero_hops() {
         );
     }
     assert_eq!(client.hops(), hops_after_bootstrap);
+}
+
+#[test]
+fn legacy_not_leader_dead_leader_recovers_on_next_call() {
+    // Dedicated one-shot listener for node 2 that answers one query for
+    // partition 7 and then closes its socket and drops its listener.
+    let n2_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let n2_addr = n2_listener.local_addr().unwrap();
+    let hello = ServerHello::new();
+    let n2_thread = thread::spawn(move || {
+        let (stream, _) = n2_listener.accept().unwrap();
+        let mut conn = Conn::open(stream, &hello).expect("client handshake");
+        if let Some(ClientFrame::Message(msg)) = conn.next() {
+            let mut out = Vec::new();
+            let reply = Reply::Answer {
+                position: Position {
+                    partition: 7,
+                    lsn: Lsn(1),
+                },
+                body: Bytes::from_static(b"from-n2"),
+            };
+            frame::put_outbound(
+                &mut out,
+                &Outbound::new(msg.request, reply),
+                FrameLimits::default().max_outbound(),
+            )
+            .unwrap();
+            conn.write(&out);
+        }
+        drop(conn);
+        drop(n2_listener);
+    });
+
+    // Live standby node 1 serves partition 7 after node 2 shuts down.
+    let n1 = CustomNode::start(hello, |_| {
+        Some(Reply::Answer {
+            position: Position {
+                partition: 7,
+                lsn: Lsn(2),
+            },
+            body: Bytes::from_static(b"from-n1"),
+        })
+    });
+    // Node 0 sends a legacy hint-only `NotLeader(Some(2)).with_partition(7)`
+    // (no TLV `RefusalRoute`) on the first call, then `Moved(Some(7))` once
+    // node 2 has failed.
+    let n0_step = Arc::new(AtomicUsize::new(0));
+    let n0_step_ref = Arc::clone(&n0_step);
+    let n0 = CustomNode::start(hello, move |_| {
+        if n0_step_ref.fetch_add(1, Ordering::AcqRel) == 0 {
+            Some(Reply::Refused(
+                Refusal::not_leader(Some(2), "backup").with_partition(7),
+            ))
+        } else {
+            Some(Reply::Refused(Refusal::moved(Some(7), "moved")))
+        }
+    });
+
+    let mut client = GroupClient::new(vec![n0.addr, n1.addr, n2_addr]);
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+
+    // Call 1: n0 -> legacy NotLeader(Some(2), partition=7) -> n2 answers.
+    let r1 = client.query("get", "k", "").unwrap();
+    assert!(matches!(r1, Reply::Answer { body, .. } if body.as_ref() == b"from-n2"));
+    assert_eq!(client.hops(), 1);
+    assert_eq!(client.route(7).and_then(|r| r.leader()), Some(2));
+    n2_thread.join().unwrap();
+
+    // Call 2: direct call to dead node 2 fails and marks node 2 failed in
+    // `Routes` so subsequent routing does not stay wedged on node 2.
+    assert!(client.query("get", "k", "").is_err());
+    assert!(client.route(7).is_some_and(|r| r.stale() && r.failed()));
+
+    // Call 3: n0 sends Moved(7); client bypasses dead node 2 and reaches live n1.
+    client.set_node(0);
+    let r3 = client.query("get", "k", "").unwrap();
+    assert!(matches!(r3, Reply::Answer { body, .. } if body.as_ref() == b"from-n1"));
+    assert_eq!(client.node(), 1);
 }
 
 #[cfg(feature = "tls")]
@@ -1085,6 +1163,7 @@ mod tls_redirects {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
+        accepts: Arc<AtomicUsize>,
         handshakes: Arc<AtomicUsize>,
     }
 
@@ -1098,6 +1177,8 @@ mod tls_redirects {
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = Arc::clone(&stop);
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let acc_ref = Arc::clone(&accepts);
             let handshakes = Arc::new(AtomicUsize::new(0));
             let hs_ref = Arc::clone(&handshakes);
             let thread = thread::spawn(move || {
@@ -1111,6 +1192,7 @@ mod tls_redirects {
                     if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
+                    acc_ref.fetch_add(1, Ordering::AcqRel);
                     let _ = stream.set_read_timeout(Some(PATIENCE));
                     let _ = stream.set_write_timeout(Some(PATIENCE));
                     let _ = stream.set_nodelay(true);
@@ -1248,6 +1330,7 @@ mod tls_redirects {
                 addr,
                 stop,
                 thread: Some(thread),
+                accepts,
                 handshakes,
             }
         }
@@ -1381,6 +1464,8 @@ mod tls_redirects {
         // (d) Plain-TCP listener at node 4 (verifies no plaintext downgrade).
         let plain_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let plain_addr = plain_listener.local_addr().unwrap();
+        let plain_accepts = Arc::new(AtomicUsize::new(0));
+        let plain_accepts_ref = Arc::clone(&plain_accepts);
         let saw_plaintext_preface = Arc::new(AtomicBool::new(false));
         let saw_plain_ref = Arc::clone(&saw_plaintext_preface);
         let plain_stop = Arc::new(AtomicBool::new(false));
@@ -1393,13 +1478,18 @@ mod tls_redirects {
                 if plain_stop_ref.load(Ordering::Acquire) {
                     break;
                 }
+                plain_accepts_ref.fetch_add(1, Ordering::AcqRel);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut first = [0u8; 4];
                 if stream.read_exact(&mut first).is_ok() && first == PREFACE {
                     saw_plain_ref.store(true, Ordering::Release);
                 }
-                // Respond with non-TLS junk and close so rustls fails closed immediately.
+                // Respond with non-TLS bytes and wait for the client to drop so
+                // rustls deterministically reports InvalidData rather than EOF.
                 let _ = stream.write_all(b"NOT-TLS-PLAIN\r\n");
+                let _ = stream.flush();
+                let mut drain = [0u8; 64];
+                let _ = stream.read(&mut drain);
             }
         });
 
@@ -1445,7 +1535,8 @@ mod tls_redirects {
         assert_eq!(client.hops(), 1);
         assert_eq!(good_n1.handshakes.load(Ordering::Acquire), 1);
 
-        // (b) Untrusted CA fails closed with InvalidCertificate.
+        // (b) Untrusted CA fails closed with InvalidCertificate and bars the
+        // address so a re-query takes 0 extra hops and 0 extra TCP accepts.
         mode.store(1, Ordering::Release);
         client.set_node(0);
         let err = client.query("get", "k", "").unwrap_err();
@@ -1453,8 +1544,26 @@ mod tls_redirects {
             matches!(tls_err(&err), Some(rustls::Error::InvalidCertificate(_))),
             "expected untrusted cert rejection, got {err:?}"
         );
+        let hops_after_untrusted = client.hops();
+        let accepts_after_untrusted = untrusted_n2.accepts.load(Ordering::Acquire);
+        assert_eq!(accepts_after_untrusted, 1);
+        client.set_node(0);
+        let retry = client.query("get", "k", "").unwrap();
+        assert!(matches!(
+            retry,
+            Reply::Refused(Refusal {
+                code: RefusalCode::NotLeader,
+                ..
+            })
+        ));
+        assert_eq!(client.hops(), hops_after_untrusted);
+        assert_eq!(
+            untrusted_n2.accepts.load(Ordering::Acquire),
+            accepts_after_untrusted,
+            "barred untrusted TLS address must not be re-dialed"
+        );
 
-        // (c) Wrong certificate name fails closed with InvalidCertificate.
+        // (c) Wrong certificate name fails closed and bars the address.
         mode.store(2, Ordering::Release);
         client.set_node(0);
         let err = client.query("get", "k", "").unwrap_err();
@@ -1462,8 +1571,27 @@ mod tls_redirects {
             matches!(tls_err(&err), Some(rustls::Error::InvalidCertificate(_))),
             "expected wrong-name cert rejection, got {err:?}"
         );
+        let hops_after_wrong = client.hops();
+        let accepts_after_wrong = wrong_name_n3.accepts.load(Ordering::Acquire);
+        assert_eq!(accepts_after_wrong, 1);
+        client.set_node(0);
+        let retry = client.query("get", "k", "").unwrap();
+        assert!(matches!(
+            retry,
+            Reply::Refused(Refusal {
+                code: RefusalCode::NotLeader,
+                ..
+            })
+        ));
+        assert_eq!(client.hops(), hops_after_wrong);
+        assert_eq!(
+            wrong_name_n3.accepts.load(Ordering::Acquire),
+            accepts_after_wrong,
+            "barred wrong-name TLS address must not be re-dialed"
+        );
 
-        // (d) Plain-TCP redirect fails closed without sending plaintext preface.
+        // (d) Plain-TCP redirect fails closed without sending plaintext preface
+        // and bars the address from future dials.
         mode.store(3, Ordering::Release);
         client.set_node(0);
         let err = client.query("get", "k", "").unwrap_err();
@@ -1474,6 +1602,24 @@ mod tls_redirects {
         assert!(
             !saw_plaintext_preface.load(Ordering::Acquire),
             "TLS client must never downgrade a learned redirect to plain TCP"
+        );
+        let hops_after_plain = client.hops();
+        let accepts_after_plain = plain_accepts.load(Ordering::Acquire);
+        assert_eq!(accepts_after_plain, 1);
+        client.set_node(0);
+        let retry = client.query("get", "k", "").unwrap();
+        assert!(matches!(
+            retry,
+            Reply::Refused(Refusal {
+                code: RefusalCode::NotLeader,
+                ..
+            })
+        ));
+        assert_eq!(client.hops(), hops_after_plain);
+        assert_eq!(
+            plain_accepts.load(Ordering::Acquire),
+            accepts_after_plain,
+            "barred plain-TCP redirect address must not be re-dialed"
         );
 
         plain_stop.store(true, Ordering::Release);
