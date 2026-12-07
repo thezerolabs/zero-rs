@@ -7,7 +7,7 @@ use zero_rs_store::batches::BatchStore;
 use zero_rs_store::segments::{SegmentStore, Shape};
 use zr_cluster::{
     AddressUse, AreaMark, Config, DiskDone, DiskOp, GroupArea, GroupRecord, HealingMark, Member,
-    MemberAddress, MemberRole, Members, Replica,
+    MemberAddress, MemberRole, Members, Output, Replica,
 };
 use zr_core::Lsn;
 use zr_io::{SimClock, SimDisk};
@@ -112,26 +112,26 @@ fn superblock_group_area_two_copy_pair_repairs_and_round_trips_both_stores() {
     let st0 = state(1, 0, 0, 0, 0);
     let st1 = state(5, 2, rec1.hash, 2, rec1.hash);
 
-    // 1. Pair advances generation by 2; commit-only write preserves group area.
+    // 1. Format writes gens 1 & 2; each pair advances generation by 2.
     let disk = SimDisk::new(1, SimClock::new(0));
     BatchStore::format(&*disk.dir(LOG), disk.dir(META), CLUSTER, PARTITION).expect("format");
     let mut sb = Superblock::open_with_area(disk.dir(META)).expect("open");
     let g0 = finish_sb_write(&mut sb, &st0, Some(&a0));
-    assert_eq!(g0, 2, "area write must write both superblock copies");
+    assert_eq!(g0, 4, "area write must write both superblock copies");
     assert_eq!(sb.area(), &*a0);
 
     let g1 = finish_sb_write(&mut sb, &st1, Some(&a1));
-    assert_eq!(g1, 4, "adopting pair must advance generation by 2");
+    assert_eq!(g1, 6, "adopting pair must advance generation by 2");
     assert_eq!(sb.area(), &*a1);
     drop(sb);
 
-    // 2. Crash between first and second write of adopting pair (gen 3 whole in twin, gen 2 in primary).
+    // 2. Crash between first and second write of adopting pair (gen 5 whole in twin, gen 4 in primary).
     let disk_mid = SimDisk::new(2, SimClock::new(0));
     BatchStore::format(&*disk_mid.dir(LOG), disk_mid.dir(META), CLUSTER, PARTITION)
         .expect("format");
     let mut sb = Superblock::open_with_area(disk_mid.dir(META)).expect("open");
     let base_gen = finish_sb_write(&mut sb, &st0, Some(&a0));
-    assert_eq!(base_gen, 2);
+    assert_eq!(base_gen, 4);
     let first_new_file = copy_name_for_gen(base_gen + 1);
     let second_new_file = copy_name_for_gen(base_gen + 2);
     let before_second = disk_mid

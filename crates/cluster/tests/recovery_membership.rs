@@ -9,10 +9,11 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 use support::{CLUSTER, MS, Store, VERSION};
 use zero_rs_cluster::{
-    AddressUse, AreaMark, Body, Boot, ChangeKind, Config, DiskDone, DiskOp, EntryBody, GroupArea,
-    GroupRecord, HealingMark, LAST_VIEW, MarkedHeader, Member, MemberAddress, MemberRole, Members,
-    Message, Output, Replica, Role, check_replica_batch, compute_first_view,
-    encode_group_entry_batch, quorum, recovery_quorum,
+    AddressUse, AreaMark, Body, Boot, ChangeKind, Config, DiskDone, DiskOp, EntryBody, Found,
+    GroupArea, GroupRecord, HealingMark, LAST_VIEW, MarkedHeader, Member, MemberAddress,
+    MemberRole, Members, Message, Output, Replica, Role, StorePosition, check_replica_batch,
+    compute_first_view, encode_group_entry_batch, encode_marked_batch, header_hash, quorum,
+    recovery_quorum,
 };
 use zr_base::crc32c;
 use zr_core::{Lsn, Records, Timestamp};
@@ -527,34 +528,39 @@ fn test14_cross_epoch_snapshot_b1_schedule_and_r4_branch() {
         ),
         &mut out,
     );
-    // Complete SnapWrite, then SnapInstall -> must emit Truncate { after: 4 } FIRST, NO SuperblockWithArea yet.
-    let write_op = out
+    // Complete SnapWrite, then SnapInstall via VecDeque so no follow-up DiskOp is dropped.
+    let mut snap_ops: VecDeque<DiskOp> = out
         .drain(..)
-        .find_map(|o| match o {
-            Output::Disk(op @ DiskOp::SnapWrite { .. }) => Some(op),
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
             _ => None,
         })
-        .expect("SnapWrite");
-    let wd = apply_op(&mut r4_store, write_op);
-    r4.disk_done(4 * MS, wd, &mut out);
-    let inst_op = out
-        .drain(..)
-        .find_map(|o| match o {
-            Output::Disk(op @ DiskOp::SnapInstall { .. }) => Some(op),
-            _ => None,
-        })
-        .expect("SnapInstall");
-    let id_done = apply_op(&mut r4_store, inst_op);
-    r4.disk_done(5 * MS, id_done, &mut out);
-    assert!(
-        out.iter()
-            .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 4 })))
-    );
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Disk(DiskOp::SuperblockWithArea(..)))),
-        "must cut suffix above snapshot base before issuing adopting superblock pair"
-    );
+        .collect();
+    let mut saw_truncate = false;
+    while let Some(op) = snap_ops.pop_front() {
+        if matches!(op, DiskOp::Truncate { after: 4 }) {
+            saw_truncate = true;
+            assert!(
+                !snap_ops
+                    .iter()
+                    .any(|pending| matches!(pending, DiskOp::SuperblockWithArea(..))),
+                "must cut suffix above snapshot base before issuing adopting superblock pair"
+            );
+            break;
+        }
+        assert!(
+            !matches!(op, DiskOp::SuperblockWithArea(..)),
+            "must not write SuperblockWithArea before Truncate"
+        );
+        let done = apply_op(&mut r4_store, op);
+        r4.disk_done(4 * MS, done, &mut out);
+        for o in out.drain(..) {
+            if let Output::Disk(next) = o {
+                snap_ops.push_back(next);
+            }
+        }
+    }
+    assert!(saw_truncate, "expected Truncate {{ after: 4 }} first");
     // Crash before Truncate -> still epoch 0 with batch 5.
     let pre_cut = Replica::new(cfg.clone(), r4_store.boot(), 5 * MS, &mut Vec::new()).expect("ok");
     assert_eq!(pre_cut.epoch(), 0);
@@ -2351,6 +2357,2073 @@ fn test32_premises_p1_p2_d313_handover_and_last_view_bar() {
     let mut wire = Vec::new();
     let sample = Message::in_epoch(CLUSTER, 0, 0, 0, 0, 1, Body::Recovery { nonce: 7 });
     sample.encode_at(VERSION, &mut wire).expect("encode");
-    let decoded = Message::decode_at(VERSION, &wire).expect("decode");
+    let decoded = Message::decode_at(VERSION, &Bytes::from(wire)).expect("decode");
     assert_eq!(decoded.view, 1);
+}
+
+/// Regression S1: fake notices with `rec.q <= self.record.q`, aimed at a
+/// committed unmarked batch, or answered with `base == rec.q` / empty `Headers`
+/// are rejected without adopting.
+#[test]
+fn s1_empty_headers_and_lower_q_fake_notices_are_refused() {
+    let m0 = addressed_members(&[(10, 0), (20, 0), (30, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"one");
+    let (b2_ord, h2_ord) = ord_batch(2, 0, h1, b"two-unmarked");
+    let (_, rec1, _, _) = make_add_entry(&m0, (40, 1), 20, 2, 1, h1, 1);
+
+    // 1. In epoch 1 (q = 2), notice for epoch 2 with q = 2 <= record.q is rejected.
+    let mut cfg = Config::new(CLUSTER, 0, 10, 1, 801);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r_ep1 = Replica::new(
+        cfg.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: rec1.first_view,
+                voted_view: rec1.first_view,
+                base: Lsn(2),
+                base_chain_hash: rec1.hash,
+                commit_lsn: Lsn(2),
+                commit_chain_hash: rec1.hash,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec1)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts in epoch 1");
+    r_ep1.note_time(Lsn(2), Timestamp(20), &[]);
+    let bad_q = GroupRecord {
+        epoch: 2,
+        q: 2,
+        hash: rec1.hash,
+        first_view: rec1.first_view + 4,
+        members: rec1.members.clone(),
+    };
+    out.clear();
+    r_ep1.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            2,
+            0,
+            bad_q.first_view,
+            Body::Epoch {
+                record: bad_q.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(r_ep1.epoch(), 1);
+    assert_eq!(r_ep1.counters().bad_notices, 1);
+
+    // 2. Uncommitted unmarked batch b2 at LSN 2: base == 2 jump must NOT adopt via empty Headers.
+    let mut store = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    store.batches.insert(1, b1);
+    store.batches.insert(2, b2_ord.clone());
+    out.clear();
+    let mut r = Replica::new(cfg, store.boot(), 0, &mut out).expect("starts");
+    let fake_u = GroupRecord {
+        epoch: 1,
+        q: 2,
+        hash: h2_ord,
+        first_view: rec1.first_view,
+        members: rec1.members,
+    };
+    out.clear();
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fake_u.first_view,
+            Body::Epoch {
+                record: fake_u.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(r.is_crossing());
+    // Peer tries base == rec.q with empty headers -> must NOT advance shown to 2 or adopt.
+    out.clear();
+    r.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fake_u.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: fake_u.first_view,
+                head: 2,
+                head_hash: h2_ord,
+                after: 1,
+                after_hash: h1,
+                base: 2,
+                base_hash: h2_ord,
+                headers: Vec::new(),
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(r.epoch(), 0);
+    // Peer delivers unmarked header for b2 -> rejected with bad_notices += 1.
+    let bad_before = r.counters().bad_notices;
+    out.clear();
+    r.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fake_u.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: fake_u.first_view,
+                head: 2,
+                head_hash: h2_ord,
+                after: 1,
+                after_hash: h1,
+                base: 0,
+                base_hash: 0,
+                headers: vec![make_marked_header(&b2_ord)],
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(r.epoch(), 0);
+    assert!(!r.is_crossing());
+    assert_eq!(r.counters().bad_notices, bad_before + 1);
+}
+
+/// Regression S2: stale `sb_durable` after R8+R10, `echo` before anchor in
+/// `epoch > 0`, and `blank.recovering = true` on lost-disk start all prevent
+/// sending `PrepareOk`, votes, pre-vote answers, or `RecoveryResponse` prematurely.
+#[test]
+fn s2_stale_sb_durable_echo_and_blank_recovering_block_premature_epoch_action() {
+    let m0 = addressed_members(&[(10, 0), (20, 0), (30, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"one");
+    // Entry at view 1 names first_view = 5 (lower than old epoch's view 8!).
+    let (_, rec1, e_frame, hq) = make_add_entry(&m0, (40, 1), 20, 2, 1, h1, 1);
+    assert_eq!(rec1.first_view, 5);
+
+    let mut store = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 8,
+            voted_view: 8,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(
+            10,
+            0,
+            MemberRole::Member,
+            AreaMark::Mark(HealingMark {
+                view: 9,
+                position: 2,
+            }),
+            &rec0,
+        )),
+        ..Store::default()
+    };
+    store.batches.insert(1, b1.clone());
+    store.batches.insert(2, e_frame);
+
+    let mut cfg = Config::new(CLUSTER, 0, 10, 1, 802);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r = Replica::new(cfg, store.boot(), 0, &mut out).expect("starts");
+    out.clear();
+
+    // Notice enters epoch 1 via R10; hold SuperblockWithArea IN FLIGHT (stale sb_durable.view == 8!).
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    let sb_op = out
+        .iter()
+        .find_map(|o| match o {
+            Output::Disk(op @ DiskOp::SuperblockWithArea(..)) => Some(op.clone()),
+            _ => None,
+        })
+        .expect("R10 recovering SuperblockWithArea queued");
+    let nonce = recovery_nonce(&out).expect("Recovery sent");
+    out.clear();
+
+    // Finish R10 recovery round in view 8 (8 % 4 == 0 -> primary 10? Use view 5: primary 20).
+    for peer in [20u16, 30] {
+        r.receive(
+            2 * MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                peer,
+                1,
+                0,
+                5,
+                Body::RecoveryResponse {
+                    nonce,
+                    commit: 2,
+                    head: 2,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: 5,
+                    head_hash: hq,
+                },
+            ),
+            &mut out,
+        );
+    }
+    // Deliver Commit (sets echo = true), PreVote, StartViewChange, Recovery BEFORE superblock completes.
+    r.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Commit {
+                commit: 2,
+                commit_mem: 2,
+                head: 2,
+                round: 1,
+            },
+        ),
+        &mut out,
+    );
+    r.receive(
+        4 * MS,
+        Message::in_epoch(CLUSTER, 0, 30, 1, 0, 5, Body::PreVote { nonce: 99 }),
+        &mut out,
+    );
+    r.receive(
+        4 * MS,
+        Message::in_epoch(CLUSTER, 0, 30, 1, 0, 6, Body::StartViewChange),
+        &mut out,
+    );
+    r.receive(
+        4 * MS,
+        Message::in_epoch(CLUSTER, 0, 30, 1, 0, 0, Body::Recovery { nonce: 88 }),
+        &mut out,
+    );
+    let check_no_action = |ev: &[Output], why: &str| {
+        assert!(
+            !sent(ev).iter().any(|(_, m)| matches!(
+                m.body,
+                Body::PrepareOk { .. }
+                    | Body::PreVoteAnswer { .. }
+                    | Body::StartViewChange
+                    | Body::DoViewChange { .. }
+                    | Body::RecoveryResponse { .. }
+            )),
+            "{why}"
+        );
+    };
+    check_no_action(
+        &out,
+        "must not act in epoch 1 while epoch-1 superblock is un-durable",
+    );
+
+    // Even AFTER recovering SuperblockWithArea finishes, replica is still unanchored in epoch 1 -> still NO echo/vote!
+    let done = apply_op(&mut store, sb_op);
+    out.clear();
+    r.disk_done(5 * MS, done, &mut out);
+    r.receive(
+        6 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Commit {
+                commit: 2,
+                commit_mem: 2,
+                head: 2,
+                round: 2,
+            },
+        ),
+        &mut out,
+    );
+    check_no_action(
+        &out,
+        "must not echo PrepareOk in epoch 1 before anchor is durable",
+    );
+
+    // Lost-disk start (`boot.superblock = None`) in epoch 0 view 0: sends ZERO PrepareOk!
+    let mut cfg0 = Config::new(CLUSTER, 0, 1, 3, 803);
+    quick(&mut cfg0);
+    let mut lout = Vec::new();
+    let mut rl = Replica::new(
+        cfg0,
+        Boot {
+            superblock: None,
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut lout,
+    )
+    .expect("starts");
+    let ln = recovery_nonce(&lout).expect("Recovery sent");
+    lout.clear();
+    for peer in [0u16, 2] {
+        rl.receive(
+            MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                peer,
+                0,
+                0,
+                0,
+                Body::RecoveryResponse {
+                    nonce: ln,
+                    commit: 1,
+                    head: 1,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: 0,
+                    head_hash: h1,
+                },
+            ),
+            &mut lout,
+        );
+    }
+    rl.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Body::Prepare {
+                commit: 1,
+                commit_mem: 1,
+                want: 0,
+                frame: b1,
+            },
+        ),
+        &mut lout,
+    );
+    rl.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Body::Commit {
+                commit: 1,
+                commit_mem: 1,
+                head: 1,
+                round: 1,
+            },
+        ),
+        &mut lout,
+    );
+    let mut lstore = Store::default();
+    let lobs = drain_disk(&mut rl, &mut lstore, 3 * MS, &mut lout);
+    check_no_action(
+        &lobs,
+        "lost-disk replica with blank.recovering must not ack in view 0",
+    );
+}
+
+/// Regressions S3 and S4: a higher-epoch notice arriving mid-adoption is
+/// ignored until the active adoption pair completes cleanly with `crossing == None`,
+/// and a superseded `SuperblockWithArea` completion never marks a newer
+/// un-durable epoch record as whole/sendable.
+#[test]
+fn s3_s4_higher_epoch_notice_mid_adoption_and_superseded_superblock_with_area() {
+    let m0 = addressed_members(&[(0, 0), (1, 0), (2, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"one");
+    let (_, rec1, e2, h2) = make_add_entry(&m0, (3, 1), 1, 2, 1, h1, 1);
+    let (b3_old, _) = ord_batch(3, 1, h2, b"cut-me");
+    let (_, rec2, _, _) = make_add_entry(&rec1.members, (4, 2), 1, 4, rec1.first_view, h2, 2);
+
+    // S3: higher-epoch notice mid-adoption (during Cutting and during Writing).
+    let mut store = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(0, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    store.batches.insert(1, b1);
+    store.batches.insert(2, e2);
+    store.batches.insert(3, b3_old);
+    let mut cfg = Config::new(CLUSTER, 0, 0, 1, 804);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r = Replica::new(cfg, store.boot(), 0, &mut out).expect("starts");
+    out.clear();
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            1,
+            0,
+            rec1.first_view,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    // Complete cold-cache VerifyNotice read -> enters AdoptPhase::Cutting.
+    let rd = apply_op(&mut store, DiskOp::Read { first: 2 });
+    out.clear();
+    r.disk_done(MS, rd, &mut out);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { after: 2 })))
+    );
+    // Higher-epoch notice during Cutting is ignored.
+    out.clear();
+    r.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            2,
+            0,
+            rec2.first_view,
+            Body::Epoch {
+                record: rec2.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        out.is_empty(),
+        "S3: must ignore higher-epoch notice during Cutting"
+    );
+    // Complete Truncate -> AdoptPhase::Writing.
+    let td = apply_op(&mut store, DiskOp::Truncate { after: 2 });
+    r.disk_done(3 * MS, td, &mut out);
+    let sb_op = out
+        .drain(..)
+        .find_map(|o| match o {
+            Output::Disk(op @ DiskOp::SuperblockWithArea(..)) => Some(op),
+            _ => None,
+        })
+        .expect("SuperblockWithArea");
+    // Higher-epoch notice during Writing is ignored.
+    r.receive(
+        4 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            2,
+            0,
+            rec2.first_view,
+            Body::Epoch {
+                record: rec2.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        out.is_empty(),
+        "S3: must ignore higher-epoch notice during Writing"
+    );
+    let sbd = apply_op(&mut store, sb_op);
+    r.disk_done(5 * MS, sbd, &mut out);
+    assert_eq!(r.epoch(), 1);
+    assert!(!r.is_crossing());
+    assert_eq!(r.commit(), Lsn(2));
+
+    // S4: superseded SuperblockWithArea for epoch 1 completing after R10 jumped to epoch 2.
+    let mut cfg4 = Config::new(CLUSTER, 0, 0, 3, 805);
+    quick(&mut cfg4);
+    let mut s4 = Store::default();
+    out.clear();
+    let mut r4 = Replica::new(
+        cfg4,
+        Boot {
+            superblock: None,
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    out.clear();
+    r4.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            1,
+            0,
+            rec1.first_view,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    let sb1 = out
+        .drain(..)
+        .find_map(|o| match o {
+            Output::Disk(op @ DiskOp::SuperblockWithArea(..)) => Some(op),
+            _ => None,
+        })
+        .expect("epoch-1 SuperblockWithArea");
+    // Before sb1 completes, epoch-2 notice arrives and queues sb2.
+    r4.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            1,
+            2,
+            0,
+            rec2.first_view,
+            Body::Epoch {
+                record: rec2.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    let sb2 = out
+        .drain(..)
+        .find_map(|o| match o {
+            Output::Disk(op @ DiskOp::SuperblockWithArea(..)) => Some(op),
+            _ => None,
+        })
+        .expect("epoch-2 SuperblockWithArea");
+    assert_eq!(r4.epoch(), 2);
+
+    // Complete superseded sb1 -> must NOT send any epoch-2 notice yet!
+    let d1 = apply_op(&mut s4, sb1);
+    r4.disk_done(3 * MS, d1, &mut out);
+    out.clear();
+    r4.receive(
+        100 * MS,
+        Message::in_epoch(CLUSTER, 0, 2, 0, 0, 1, Body::StartViewChange),
+        &mut out,
+    );
+    assert!(
+        !sent(&out)
+            .iter()
+            .any(|(_, m)| matches!(m.body, Body::Epoch { .. })),
+        "S4: superseded epoch-1 write must not mark epoch-2 record sendable"
+    );
+
+    // Complete sb2 -> NOW epoch-2 notice is durable and sent!
+    let d2 = apply_op(&mut s4, sb2);
+    r4.disk_done(101 * MS, d2, &mut out);
+    out.clear();
+    r4.receive(
+        200 * MS,
+        Message::in_epoch(CLUSTER, 0, 2, 0, 0, 1, Body::StartViewChange),
+        &mut out,
+    );
+    assert!(sent(&out).iter().any(|(_, m)| {
+        m.epoch == 2 && matches!(&m.body, Body::Epoch { record } if *record == rec2.to_bytes())
+    }));
+}
+
+/// Regression S5: `install_cross_epoch` preserves committed matching tails above
+/// `id.base` in the R10 branch without emitting `Truncate`, and a stale
+/// `SnapInstall` completing after `retire_to` does not fall through to same-epoch install.
+#[test]
+fn s5_install_cross_epoch_preserves_committed_tail_and_ignores_retired_snap() {
+    let m0 = addressed_members(&[(10, 0), (20, 0), (30, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"b1");
+    let (b2, h2) = ord_batch(2, 0, h1, b"b2");
+    let (b3, h3) = ord_batch(3, 0, h2, b"b3");
+    let (b4, h4) = ord_batch(4, 0, h3, b"b4");
+    let (_, rec1, _, h5) = make_add_entry(&m0, (40, 1), 20, 5, 1, h4, 1);
+    let (_, rec2_drop10, _, _) =
+        make_remove_entry(&rec1.members, 10, 20, 6, rec1.first_view, h5, 2);
+
+    // Part A: committed b1..b4 with b2 faulty (hash h2 known); peer answers Repair(2) with
+    // frame=None, base=2 so snapshot at base=2 installs under rec1 (q=5 > 2 -> R10 branch).
+    let (h1_hdr, _) = check_replica_batch(&b1).expect("h1");
+    let (h2_hdr, _) = check_replica_batch(&b2).expect("h2");
+    let (h3_hdr, _) = check_replica_batch(&b3).expect("h3");
+    let (h4_hdr, _) = check_replica_batch(&b4).expect("h4");
+    let mut cfg = Config::new(CLUSTER, 0, 10, 1, 806);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r = Replica::new(
+        cfg.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(4),
+                commit_chain_hash: h4,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1_hdr),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(h2_hdr),
+                    intact: false,
+                    marked: false,
+                },
+                Found {
+                    first: 3,
+                    header: Some(h3_hdr),
+                    intact: true,
+                    marked: false,
+                },
+                Found {
+                    first: 4,
+                    header: Some(h4_hdr),
+                    intact: true,
+                    marked: false,
+                },
+            ],
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    let (_, _, e5, _) = make_add_entry(&m0, (40, 1), 20, 5, 1, h4, 1);
+    out.clear();
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(r.is_crossing());
+    // Crossing started at anchor_pos = 1 (before faulty b2).
+    out.clear();
+    r.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: rec1.first_view,
+                head: 5,
+                head_hash: h5,
+                after: 1,
+                after_hash: h1,
+                base: 0,
+                base_hash: 0,
+                headers: vec![
+                    make_marked_header(&b2),
+                    make_marked_header(&b3),
+                    make_marked_header(&b4),
+                    make_marked_header(&e5),
+                ],
+            },
+        ),
+        &mut out,
+    );
+    // Peer reports it already released batch 2 (base = 2), triggering snapshot transfer at base = 2.
+    out.clear();
+    r.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::Repair {
+                first: 2,
+                hash: h2,
+                base: 2,
+                frame: None,
+            },
+        ),
+        &mut out,
+    );
+    let snap2 = Bytes::from_static(b"snap-at-2");
+    out.clear();
+    r.receive(
+        4 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::InstallSnap {
+                snap_lsn: 2,
+                total_len: snap2.len() as u64,
+                base: 2,
+                base_hash: h2,
+                offset: 0,
+                crc: crc32c(&snap2),
+                chunk: snap2,
+            },
+        ),
+        &mut out,
+    );
+    let mut st = Store::default();
+    let obs = drain_disk(&mut r, &mut st, 5 * MS, &mut out);
+    assert!(
+        !obs.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::Truncate { .. }))),
+        "S5: R10 snapshot install must preserve matching committed tail without Truncate"
+    );
+    assert_eq!(r.epoch(), 1);
+    assert_eq!(r.commit(), Lsn(4));
+    assert_eq!(r.hash_at(Lsn(4)), Some(h4));
+
+    // Part B: retire_to clears transfer while SnapInstall is in flight -> stale SnapInstall ignored.
+    let mut st_b = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    st_b.batches.insert(1, b1);
+    out.clear();
+    let mut rb = Replica::new(cfg, st_b.boot(), 0, &mut out).expect("starts");
+    out.clear();
+    rb.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    out.clear();
+    rb.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: rec1.first_view,
+                head: 5,
+                head_hash: h5,
+                after: 1,
+                after_hash: h1,
+                base: 3,
+                base_hash: h3,
+                headers: Vec::new(),
+            },
+        ),
+        &mut out,
+    );
+    let snap3 = Bytes::from_static(b"snap-at-3");
+    out.clear();
+    rb.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1.first_view,
+            Body::InstallSnap {
+                snap_lsn: 3,
+                total_len: snap3.len() as u64,
+                base: 3,
+                base_hash: h3,
+                offset: 0,
+                crc: crc32c(&snap3),
+                chunk: snap3,
+            },
+        ),
+        &mut out,
+    );
+    // Complete SnapWrite so SnapInstall is now in flight.
+    let mut q: VecDeque<DiskOp> = out
+        .drain(..)
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    let w = q.pop_front().expect("SnapWrite");
+    let wd = apply_op(&mut st_b, w);
+    rb.disk_done(4 * MS, wd, &mut out);
+    for o in out.drain(..) {
+        if let Output::Disk(next) = o {
+            q.push_back(next);
+        }
+    }
+    assert!(matches!(q.front(), Some(DiskOp::SnapInstall { .. })));
+
+    // Now epoch-2 notice removes node 10; peer answers Headers base > after -> retire_to runs!
+    rb.receive(
+        5 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            2,
+            0,
+            rec2_drop10.first_view,
+            Body::Epoch {
+                record: rec2_drop10.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    rb.receive(
+        6 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            2,
+            0,
+            rec2_drop10.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: rec2_drop10.first_view,
+                head: 6,
+                head_hash: rec2_drop10.hash,
+                after: 1,
+                after_hash: h1,
+                base: 3,
+                base_hash: h3,
+                headers: Vec::new(),
+            },
+        ),
+        &mut out,
+    );
+    // Queue now holds SnapInstall followed by SuperblockWithArea(Retired).
+    for o in out.drain(..) {
+        if let Output::Disk(next) = o {
+            q.push_back(next);
+        }
+    }
+    let inst_op = q.pop_front().expect("stale SnapInstall");
+    let id_done = apply_op(&mut st_b, inst_op);
+    rb.disk_done(7 * MS, id_done, &mut out);
+    assert!(
+        !out.iter().any(|o| matches!(o, Output::Installed { .. })),
+        "S5: stale SnapInstall after retire_to must not run same-epoch install"
+    );
+    assert_eq!(rb.base(), Lsn(0));
+    while let Some(op) = q.pop_front() {
+        let d = apply_op(&mut st_b, op);
+        rb.disk_done(8 * MS, d, &mut out);
+    }
+    assert_eq!(rb.epoch(), 2);
+    assert_eq!(rb.member_role(), MemberRole::Retired);
+}
+
+/// Regression S6: unparseable marked batch payload on disk (`parse_marked_batch_body`
+/// returning `Err`) rejects the notice instead of silently skipping validation.
+#[test]
+fn s6_unparseable_marked_batch_on_disk_rejects_notice() {
+    let m0 = addressed_members(&[(10, 0), (20, 0), (30, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"one");
+    let mut bad_buf = Vec::new();
+    let bad_hash = encode_marked_batch(&mut bad_buf, 2, 1, h1, b"not-a-group-record");
+    let bad_frame = Bytes::from(bad_buf);
+    let (bad_hdr, is_marked) = check_replica_batch(&bad_frame).expect("valid framing");
+    assert!(is_marked);
+    assert_eq!(header_hash(&bad_hdr, true), bad_hash);
+
+    let rec1 = GroupRecord {
+        epoch: 1,
+        q: 2,
+        hash: bad_hash,
+        first_view: 5,
+        members: addressed_members(&[(10, 0), (20, 0), (30, 0), (40, 1)]),
+    };
+    let mut store = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    store.batches.insert(1, b1);
+    store.batches.insert(2, bad_frame);
+
+    let mut cfg = Config::new(CLUSTER, 0, 10, 1, 807);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r = Replica::new(cfg, store.boot(), 0, &mut out).expect("starts");
+    out.clear();
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Epoch {
+                record: rec1.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    let obs = drain_disk(&mut r, &mut store, 2 * MS, &mut out);
+    assert!(
+        obs.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::Read { first: 2 })))
+    );
+    assert_eq!(r.epoch(), 0);
+    assert_eq!(r.counters().bad_notices, 1);
+}
+
+/// Regression S7: same-epoch protocol messages with `view < first_view` (and
+/// `DoViewChange.log_view < first_view`) are rejected as anomalies, while
+/// `Recovery` and read-only requests at `view == 0` stay accepted.
+#[test]
+fn s7_same_epoch_messages_below_first_view_rejected_while_recovery_and_ro_allowed() {
+    let rec2 = GroupRecord {
+        epoch: 2,
+        q: 10,
+        hash: 0xfeed,
+        first_view: 5,
+        members: addressed_members(&[(10, 1), (20, 5), (30, 9)]),
+    };
+    let mut cfg = Config::new(CLUSTER, 0, 20, 1, 808);
+    quick(&mut cfg);
+    let mut out = Vec::new();
+    let mut r = Replica::new(
+        cfg,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 5,
+                voted_view: 5,
+                base: Lsn(10),
+                base_chain_hash: 0xfeed,
+                commit_lsn: Lsn(10),
+                commit_chain_hash: 0xfeed,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(20, 5, MemberRole::Member, AreaMark::None, &rec2)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    r.note_time(Lsn(10), Timestamp(100), &[]);
+
+    let rejected: Vec<(u64, Body)> = vec![
+        (
+            4,
+            Body::Prepare {
+                commit: 10,
+                commit_mem: 10,
+                want: 0,
+                frame: Bytes::new(),
+            },
+        ),
+        (
+            4,
+            Body::PrepareOk {
+                head: 10,
+                hash: 0xfeed,
+                round: 1,
+                lease: 0,
+                memory: 10,
+                memory_hash: 0xfeed,
+                low_water: 0,
+                store: StorePosition::NONE,
+            },
+        ),
+        (
+            4,
+            Body::Commit {
+                commit: 10,
+                commit_mem: 10,
+                head: 10,
+                round: 1,
+            },
+        ),
+        (4, Body::StartViewChange),
+        (
+            4,
+            Body::DoViewChange {
+                log_view: 4,
+                commit: 10,
+                head: 10,
+                head_hash: 0xfeed,
+                whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+        (
+            5,
+            Body::DoViewChange {
+                log_view: 4,
+                commit: 10,
+                head: 10,
+                head_hash: 0xfeed,
+                whole: true,
+                flags: 0,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+        (
+            4,
+            Body::StartView {
+                commit: 10,
+                head: 10,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+        (4, Body::PreVote { nonce: 1 }),
+        (
+            4,
+            Body::PreVoteAnswer {
+                nonce: 1,
+                yes: true,
+            },
+        ),
+        (
+            4,
+            Body::RecoveryResponse {
+                nonce: 1,
+                commit: 10,
+                head: 10,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 4,
+                head_hash: 0xfeed,
+            },
+        ),
+    ];
+    let before = r.counters().anomalies;
+    for (v, body) in rejected {
+        out.clear();
+        r.receive(
+            MS,
+            Message::in_epoch(CLUSTER, 0, 10, 2, 1, v, body),
+            &mut out,
+        );
+        assert!(sent(&out).is_empty());
+    }
+    assert_eq!(r.counters().anomalies, before + 10);
+
+    // Recovery and read-only frames at view 0 are NOT counted as anomalies.
+    let anom_after_rejects = r.counters().anomalies;
+    for body in [
+        Body::Recovery { nonce: 7 },
+        Body::HeadersRequest { after: 10 },
+        Body::RepairRequest { first: 11, hash: 1 },
+        Body::SnapRequest {
+            snap_lsn: 0,
+            offset: 0,
+        },
+    ] {
+        out.clear();
+        r.receive(
+            2 * MS,
+            Message::in_epoch(CLUSTER, 0, 10, 2, 1, 0, body),
+            &mut out,
+        );
+    }
+    assert_eq!(r.counters().anomalies, anom_after_rejects);
+}
+
+/// Regressions S8 and B18: R10 sync passes historical marked entries (`<= record.q`)
+/// while verifying exact `(marked, hash)` at `record.q`; stale minority marked
+/// entries above `s.matched` trigger no false anomaly on out-of-order `Prepare`;
+/// R2 blocks `q + 1` via both `Headers` and `early` `Prepare` buffering.
+#[test]
+fn s8_b18_r2_historical_mark_stale_minority_headers_and_early() {
+    let m0 = addressed_members(&[(10, 0), (20, 0), (30, 0)]);
+    let rec0 = GroupRecord::formation(m0.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"b1");
+    let (_, rec1, e2, h2) = make_add_entry(&m0, (40, 1), 20, 2, 1, h1, 1);
+    let (b3_after_e, h3_e) = ord_batch(3, rec1.first_view, h2, b"b3-ep1");
+    let (b2_ord, h2_ord) = ord_batch(2, 2, h1, b"b2-ord");
+    let (b3_after_ord, _h3_ord) = ord_batch(3, 2, h2_ord, b"b3-ord");
+
+    // Part A (S8): R10 sync in epoch 1 (commit = 0 < record.q = 2) past historical mark at LSN 2.
+    let mut cfg = Config::new(CLUSTER, 0, 10, 1, 809);
+    quick(&mut cfg);
+    let mut st_a = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            recovering: true,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec1)),
+        ..Store::default()
+    };
+    let mut out = Vec::new();
+    let mut ra = Replica::new(cfg.clone(), st_a.boot(), 0, &mut out).expect("starts");
+    let na = recovery_nonce(&out).expect("Recovery");
+    out.clear();
+    let fv = rec1.first_view;
+    for peer in [20u16, 30] {
+        ra.receive(
+            MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                peer,
+                1,
+                0,
+                fv,
+                Body::RecoveryResponse {
+                    nonce: na,
+                    commit: 0,
+                    head: 3,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: fv,
+                    head_hash: h3_e,
+                },
+            ),
+            &mut out,
+        );
+    }
+    ra.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fv,
+            Body::Headers {
+                normal: true,
+                log_view: fv,
+                head: 3,
+                head_hash: h3_e,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![
+                    make_marked_header(&b1),
+                    make_marked_header(&e2),
+                    make_marked_header(&b3_after_e),
+                ],
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut ra, &mut st_a, 2 * MS, &mut out);
+    for (first, frame, hash) in [
+        (1, b1.clone(), h1),
+        (2, e2.clone(), h2),
+        (3, b3_after_e.clone(), h3_e),
+    ] {
+        ra.receive(
+            3 * MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                20,
+                1,
+                0,
+                fv,
+                Body::Repair {
+                    first,
+                    hash,
+                    base: 0,
+                    frame: Some(frame),
+                },
+            ),
+            &mut out,
+        );
+        let _ = drain_disk(&mut ra, &mut st_a, 3 * MS, &mut out);
+    }
+    assert_eq!(ra.head(), Lsn(3));
+    assert_eq!(ra.counters().marked_refused, 0);
+    assert_eq!(ra.counters().anomalies, 0);
+
+    // Part B (B18): R10 sync in epoch 1 rejects unmarked batch at LSN 2 == record.q.
+    out.clear();
+    let mut rb = Replica::new(
+        cfg.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                recovering: true,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec1)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    let nb = recovery_nonce(&out).expect("Recovery");
+    out.clear();
+    for peer in [20u16, 30] {
+        rb.receive(
+            MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                peer,
+                1,
+                0,
+                fv,
+                Body::RecoveryResponse {
+                    nonce: nb,
+                    commit: 0,
+                    head: 2,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                    normal: true,
+                    log_view: fv,
+                    head_hash: h2_ord,
+                },
+            ),
+            &mut out,
+        );
+    }
+    rb.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fv,
+            Body::Headers {
+                normal: true,
+                log_view: fv,
+                head: 2,
+                head_hash: h2_ord,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![make_marked_header(&b1), make_marked_header(&b2_ord)],
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(rb.counters().marked_refused, 1);
+    assert_eq!(rb.counters().anomalies, 1);
+
+    // Part C (S8): stale minority mark at LSN 2 > s.matched (1) does NOT fire false anomaly
+    // when primary of view 2 (node 30) sends out-of-order Prepare(3) before Prepare(2).
+    let mut st_c = Store {
+        superblock: Some(SuperblockState {
+            cluster_id: CLUSTER,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1,
+            ..SuperblockState::default()
+        }),
+        area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+        ..Store::default()
+    };
+    st_c.batches.insert(1, b1.clone());
+    st_c.batches.insert(2, e2.clone());
+    out.clear();
+    let mut rc = Replica::new(cfg.clone(), st_c.boot(), 0, &mut out).expect("starts");
+    out.clear();
+    rc.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Prepare {
+                commit: 1,
+                commit_mem: 1,
+                want: 0,
+                frame: b3_after_ord,
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(rc.counters().marked_refused, 0);
+    assert_eq!(rc.counters().anomalies, 0);
+    rc.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Prepare {
+                commit: 1,
+                commit_mem: 1,
+                want: 0,
+                frame: b2_ord,
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut rc, &mut st_c, 2 * MS, &mut out);
+    assert_eq!(rc.head(), Lsn(3));
+    assert_eq!(rc.hash_at(Lsn(2)), Some(h2_ord));
+    assert_eq!(rc.counters().anomalies, 0);
+
+    // Part D (S8): R2 blocks LSN 3 after open marked LSN 2 via Headers AND via early Prepare.
+    let (b3_bad, h3_bad) = ord_batch(3, 2, h2, b"illegal-after-mark");
+    let make_ep0 = || {
+        let mut st = Store {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+            ..Store::default()
+        };
+        st.batches.insert(1, b1.clone());
+        let r = Replica::new(cfg.clone(), st.boot(), 0, &mut Vec::new()).expect("starts");
+        (r, st)
+    };
+    let (mut rh, mut sth) = make_ep0();
+    out.clear();
+    rh.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Commit {
+                commit: 1,
+                commit_mem: 1,
+                head: 3,
+                round: 1,
+            },
+        ),
+        &mut out,
+    );
+    rh.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Headers {
+                normal: true,
+                log_view: 2,
+                head: 3,
+                head_hash: h3_bad,
+                after: 1,
+                after_hash: h1,
+                base: 0,
+                base_hash: 0,
+                headers: vec![make_marked_header(&e2), make_marked_header(&b3_bad)],
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut rh, &mut sth, 2 * MS, &mut out);
+    assert_eq!(rh.counters().marked_refused, 1);
+    assert_eq!(rh.counters().anomalies, 1);
+
+    let (mut re, mut ste) = make_ep0();
+    out.clear();
+    // Out-of-order Prepare(3) goes into early, then Prepare(2=marked) drains early -> rejected!
+    re.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Prepare {
+                commit: 1,
+                commit_mem: 1,
+                want: 0,
+                frame: b3_bad,
+            },
+        ),
+        &mut out,
+    );
+    re.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            30,
+            0,
+            0,
+            2,
+            Body::Prepare {
+                commit: 1,
+                commit_mem: 1,
+                want: 0,
+                frame: e2,
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut re, &mut ste, 2 * MS, &mut out);
+    assert_eq!(re.head(), Lsn(2));
+    assert_eq!(re.counters().marked_refused, 1);
+    assert_eq!(re.counters().anomalies, 1);
+}
+
+/// Focused regressions covering crossing faulty committed batch repair (B8),
+/// removal-to-1 crossing source fallback (B9), learner following 1-member group
+/// (B10), same-view recovery response non-regression (B14), higher-epoch probe
+/// before wrong-stint drop (B15), Boot marked validation (B16), retired
+/// `confirmed() == None` & learner silent on `Recovery` (B17), and
+/// `Crossing::headers` bound at `max_batches` (P2).
+#[test]
+fn b8_b9_b10_b14_b15_b16_b17_p2_regression_checks() {
+    let m2 = addressed_members(&[(10, 0), (20, 0)]);
+    let rec0 = GroupRecord::formation(m2.clone());
+    let (b1, h1) = ord_batch(1, 0, 0, b"b1");
+    let (_, rec1_solo, e2, h2) = make_remove_entry(&m2, 20, 10, 2, 1, h1, 1);
+    let (h1_hdr, _) = check_replica_batch(&b1).expect("h1");
+    let (e2_hdr, _) = check_replica_batch(&e2).expect("e2");
+
+    // B8 + B9: removal-to-1 `[10, 20] -> [10]` notice from departed node 20 while b1 is faulty.
+    let mut cfg10 = Config::new(CLUSTER, 0, 10, 1, 810);
+    quick(&mut cfg10);
+    let mut st = Store::default();
+    st.batches.insert(2, e2.clone());
+    let mut out = Vec::new();
+    let mut r10 = Replica::new(
+        cfg10.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+            batches: vec![
+                Found {
+                    first: 1,
+                    header: Some(h1_hdr),
+                    intact: false,
+                    marked: false,
+                },
+                Found {
+                    first: 2,
+                    header: Some(e2_hdr),
+                    intact: true,
+                    marked: true,
+                },
+            ],
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    out.clear();
+    r10.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1_solo.first_view,
+            Body::Epoch {
+                record: rec1_solo.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    let obs = drain_disk(&mut r10, &mut st, 2 * MS, &mut out);
+    assert!(
+        r10.is_crossing(),
+        "B8+B9: must cross via departed member 20 to repair faulty b1"
+    );
+    assert!(sent(&obs).iter().any(|&(to, m)| {
+        to == 20 && m.epoch == 0 && matches!(m.body, Body::HeadersRequest { after: 0 })
+    }));
+    out.clear();
+    r10.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1_solo.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: rec1_solo.first_view,
+                head: 2,
+                head_hash: h2,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![make_marked_header(&b1), make_marked_header(&e2)],
+            },
+        ),
+        &mut out,
+    );
+    assert!(sent(&out).iter().any(|&(to, m)| {
+        to == 20 && matches!(m.body, Body::RepairRequest { first: 1, hash } if hash == h1)
+    }));
+    out.clear();
+    r10.receive(
+        4 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            rec1_solo.first_view,
+            Body::Repair {
+                first: 1,
+                hash: h1,
+                base: 0,
+                frame: Some(b1.clone()),
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut r10, &mut st, 5 * MS, &mut out);
+    assert_eq!(
+        r10.epoch(),
+        1,
+        "B8+B9: repairs faulty committed b1 and adopts solo epoch 1"
+    );
+    assert_eq!(r10.commit(), Lsn(2));
+
+    // B10: learner following 1-member group boots with damaged log & asks sole member for repair.
+    let mut cfgl = Config::new(CLUSTER, 0, 99, 1, 811);
+    quick(&mut cfgl);
+    out.clear();
+    let mut learner = Replica::new(
+        cfgl,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: rec1_solo.first_view,
+                voted_view: rec1_solo.first_view,
+                commit_lsn: Lsn(1),
+                commit_chain_hash: h1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(
+                99,
+                0,
+                MemberRole::Learner,
+                AreaMark::None,
+                &rec1_solo,
+            )),
+            batches: vec![Found {
+                first: 1,
+                header: Some(h1_hdr),
+                intact: false,
+                marked: false,
+            }],
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("B10: learner following 1-member group starts");
+    assert!(
+        sent(&out)
+            .iter()
+            .any(|&(to, m)| { to == 10 && matches!(m.body, Body::RepairRequest { first: 1, .. }) })
+    );
+    // B17: learner never answers Recovery with normal: true.
+    out.clear();
+    learner.receive(
+        MS,
+        Message::in_epoch(CLUSTER, 0, 10, 1, 0, 0, Body::Recovery { nonce: 42 }),
+        &mut out,
+    );
+    assert!(
+        sent(&out).is_empty(),
+        "B17: learner must not answer Recovery"
+    );
+
+    // B17: retired node returns confirmed() == None.
+    out.clear();
+    let retired = Replica::new(
+        Config::new(CLUSTER, 0, 20, 1, 812),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: rec1_solo.first_view,
+                voted_view: rec1_solo.first_view,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(
+                20,
+                0,
+                MemberRole::Retired,
+                AreaMark::None,
+                &rec1_solo,
+            )),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("retired starts");
+    assert_eq!(
+        retired.confirmed(),
+        None,
+        "B17: retired node has no confirmed time"
+    );
+
+    // B14: same-view RecoveryResponse regression ignored (head 5 kept over late head 1).
+    let mut cfg_r = Config::new(CLUSTER, 0, 1, 3, 813);
+    quick(&mut cfg_r);
+    out.clear();
+    let mut rr = Replica::new(
+        cfg_r,
+        Boot {
+            superblock: None,
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    let rn = recovery_nonce(&out).expect("Recovery");
+    out.clear();
+    rr.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            0,
+            0,
+            3,
+            Body::RecoveryResponse {
+                nonce: rn,
+                commit: 4,
+                head: 5,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0x55,
+            },
+        ),
+        &mut out,
+    );
+    // Late smaller (commit=1, head=1) in same view 3 must NOT overwrite (4, 5).
+    rr.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            0,
+            0,
+            3,
+            Body::RecoveryResponse {
+                nonce: rn,
+                commit: 1,
+                head: 1,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0x11,
+            },
+        ),
+        &mut out,
+    );
+    rr.receive(
+        3 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            2,
+            0,
+            0,
+            3,
+            Body::RecoveryResponse {
+                nonce: rn,
+                commit: 4,
+                head: 5,
+                incarnation: 0,
+                incarnation_at: 0,
+                normal: true,
+                log_view: 3,
+                head_hash: 0x55,
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(rr.role(), Role::Backup);
+    // Anchoring after syncing 5 batches yields mark position 5 (not regressed 1).
+    let (s1, sh1) = ord_batch(1, 3, 0, b"1");
+    let (s2, sh2) = ord_batch(2, 3, sh1, b"2");
+    let (s3, sh3) = ord_batch(3, 3, sh2, b"3");
+    let (s4, sh4) = ord_batch(4, 3, sh3, b"4");
+    let (s5, sh5) = ord_batch(5, 3, sh4, b"5");
+    let mut rst = Store::default();
+    rr.receive(
+        4 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            0,
+            0,
+            0,
+            3,
+            Body::Headers {
+                normal: true,
+                log_view: 3,
+                head: 5,
+                head_hash: sh5,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![
+                    make_marked_header(&s1),
+                    make_marked_header(&s2),
+                    make_marked_header(&s3),
+                    make_marked_header(&s4),
+                    make_marked_header(&s5),
+                ],
+            },
+        ),
+        &mut out,
+    );
+    let _ = drain_disk(&mut rr, &mut rst, 4 * MS, &mut out);
+    for (first, frame, hash) in [
+        (1, s1, sh1),
+        (2, s2, sh2),
+        (3, s3, sh3),
+        (4, s4, sh4),
+        (5, s5, sh5),
+    ] {
+        rr.receive(
+            5 * MS,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                0,
+                0,
+                0,
+                3,
+                Body::Repair {
+                    first,
+                    hash,
+                    base: 0,
+                    frame: Some(frame),
+                },
+            ),
+            &mut out,
+        );
+        let _ = drain_disk(&mut rr, &mut rst, 5 * MS, &mut out);
+    }
+    assert_eq!(
+        rr.healing_mark(),
+        Some(HealingMark {
+            view: 3,
+            position: 5
+        }),
+        "B14: same-view lower head must not regress recovery answer"
+    );
+
+    // B15: higher-epoch read-only request from re-added member with new stint still triggers probe.
+    let mut rp = Replica::new(
+        cfg10.clone(),
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    out.clear();
+    rp.receive(
+        cfg10.heartbeat,
+        Message::in_epoch(CLUSTER, 0, 20, 2, 99, 5, Body::HeadersRequest { after: 0 }),
+        &mut out,
+    );
+    assert_eq!(rp.counters().stint_mismatches, 1);
+    assert!(
+        sent(&out)
+            .iter()
+            .any(|&(to, m)| to == 20 && matches!(m.body, Body::HeadersRequest { .. })),
+        "B15: must probe higher epoch even when sender carries a newer stint"
+    );
+    assert!(
+        !sent(&out)
+            .iter()
+            .any(|(_, m)| matches!(m.body, Body::Headers { .. })),
+        "B15: still must not serve read-only reply on wrong stint"
+    );
+
+    // B16: Boot rejects marked batch without header and marked batch with count != 1.
+    let mut bad_hdr_two = h1_hdr;
+    bad_hdr_two.count = 2;
+    for bad_found in [
+        Found {
+            first: 1,
+            header: None,
+            intact: false,
+            marked: true,
+        },
+        Found {
+            first: 1,
+            header: Some(bad_hdr_two),
+            intact: true,
+            marked: true,
+        },
+    ] {
+        assert!(
+            Replica::new(
+                Config::new(CLUSTER, 0, 0, 3, 814),
+                Boot {
+                    superblock: Some(SuperblockState {
+                        cluster_id: CLUSTER,
+                        ..SuperblockState::default()
+                    }),
+                    area: None,
+                    batches: vec![bad_found],
+                    repairs: true,
+                },
+                0,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+    }
+
+    // P2: Crossing::headers capped at cfg.max_batches.
+    let mut cfg_cap = Config::new(CLUSTER, 0, 10, 1, 815);
+    quick(&mut cfg_cap);
+    cfg_cap.max_batches = 2;
+    let mut rcap = Replica::new(
+        cfg_cap,
+        Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 1,
+                voted_view: 1,
+                ..SuperblockState::default()
+            }),
+            area: Some(area_for(10, 0, MemberRole::Member, AreaMark::None, &rec0)),
+            batches: Vec::new(),
+            repairs: true,
+        },
+        0,
+        &mut out,
+    )
+    .expect("starts");
+    let (p2, ph2) = ord_batch(2, 0, h1, b"p2");
+    let (p3, ph3) = ord_batch(3, 0, ph2, b"p3");
+    let big_rec = GroupRecord {
+        epoch: 1,
+        q: 4,
+        hash: 0x9999,
+        first_view: 5,
+        members: rec1_solo.members,
+    };
+    out.clear();
+    rcap.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Epoch {
+                record: big_rec.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(rcap.is_crossing());
+    out.clear();
+    rcap.receive(
+        2 * MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            5,
+            Body::Headers {
+                normal: true,
+                log_view: 5,
+                head: 3,
+                head_hash: ph3,
+                after: 0,
+                after_hash: 0,
+                base: 0,
+                base_hash: 0,
+                headers: vec![
+                    make_marked_header(&b1),
+                    make_marked_header(&p2),
+                    make_marked_header(&p3),
+                ],
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        !rcap.is_crossing(),
+        "P2: crossing headers exceeding max_batches must exit"
+    );
+    assert_eq!(rcap.counters().bad_notices, 1);
 }

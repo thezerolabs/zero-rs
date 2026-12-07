@@ -1628,7 +1628,8 @@ fn r4_adoption_cuts_above_q_before_superblock_pair_and_survives_crash_points() {
     assert_eq!(r.head(), Lsn(3));
     assert_eq!(r.commit(), Lsn(1));
 
-    // Fake notice pointing at ordinary unmarked batch b1 at LSN 1 must NOT adopt.
+    // Fake notice pointing at ordinary committed unmarked batch b1 at LSN 1 is rejected
+    // immediately (even if a peer later sends an empty Headers reply).
     let fake_rec = GroupRecord {
         epoch: 1,
         q: 1,
@@ -1636,6 +1637,7 @@ fn r4_adoption_cuts_above_q_before_superblock_pair_and_survives_crash_points() {
         first_view: rec1.first_view,
         members: rec1.members.clone(),
     };
+    let bad_before = r.counters().bad_notices;
     out.clear();
     r.receive(
         MS,
@@ -1653,13 +1655,77 @@ fn r4_adoption_cuts_above_q_before_superblock_pair_and_survives_crash_points() {
         &mut out,
     );
     assert_eq!(r.epoch(), 0);
+    assert!(!r.is_crossing());
+    assert_eq!(r.counters().bad_notices, bad_before + 1);
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            fake_rec.first_view,
+            Body::Headers {
+                normal: true,
+                log_view: fake_rec.first_view,
+                head: 1,
+                head_hash: h1,
+                after: 1,
+                after_hash: h1,
+                base: 0,
+                base_hash: 0,
+                headers: Vec::new(),
+            },
+        ),
+        &mut out,
+    );
+    assert_eq!(r.epoch(), 0);
     assert!(
         !out.iter()
             .any(|o| matches!(o, Output::Disk(DiskOp::SuperblockWithArea(..)))),
         "notice pointing at an ordinary batch must not trigger adoption"
     );
 
-    // Real notice for epoch 1 (q = 2, hq): restart cleanly first so crossing state is clear.
+    // Fake notice with matching (q = 2, hash = hq) of local marked batch on cold reboot
+    // (cache miss) but tampered first_view is caught by disk verification read.
+    let tampered_rec = GroupRecord {
+        first_view: rec1.first_view + 4,
+        ..rec1.clone()
+    };
+    let bad_before = r.counters().bad_notices;
+    out.clear();
+    r.receive(
+        MS,
+        Message::in_epoch(
+            CLUSTER,
+            0,
+            20,
+            1,
+            0,
+            tampered_rec.first_view,
+            Body::Epoch {
+                record: tampered_rec.to_bytes(),
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Disk(DiskOp::Read { first: 2 }))),
+        "cold reboot must read marked batch from disk to verify notice body"
+    );
+    let read_done = apply_store_op(&mut store, DiskOp::Read { first: 2 });
+    out.clear();
+    r.disk_done(MS, read_done, &mut out);
+    assert_eq!(r.epoch(), 0);
+    assert_eq!(r.counters().bad_notices, bad_before + 1);
+    assert!(!out.iter().any(|o| matches!(
+        o,
+        Output::Disk(DiskOp::Truncate { .. } | DiskOp::SuperblockWithArea(..))
+    )));
+
+    // Real notice for epoch 1 (q = 2, hq): restart cleanly (cold cache).
     out.clear();
     let mut r = Replica::new(cfg.clone(), store.boot(), 0, &mut out).expect("restarts");
     out.clear();
@@ -1678,6 +1744,20 @@ fn r4_adoption_cuts_above_q_before_superblock_pair_and_survives_crash_points() {
         ),
         &mut out,
     );
+    // Cold cache issues DiskOp::Read { first: 2 } first to verify EntryBody before cutting.
+    let verify_ops: Vec<&DiskOp> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Disk(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verify_ops.len(), 1);
+    assert!(matches!(verify_ops[0], DiskOp::Read { first: 2 }));
+    let verify_done = apply_store_op(&mut store, DiskOp::Read { first: 2 });
+    out.clear();
+    r.disk_done(MS, verify_done, &mut out);
+
     // Phase 1: ONLY Truncate { after: 2 } is issued; zero superblock write, zero epoch-1 frame.
     let disk_ops: Vec<&DiskOp> = out
         .iter()
@@ -2037,6 +2117,16 @@ fn release_stops_below_unadopted_marked_entry_including_in_flight_adoption() {
         ),
         &mut out,
     );
+    // Cold reboot issues verification DiskOp::Read { first: 3 } before SuperblockWithArea.
+    let read_op = out
+        .drain(..)
+        .find_map(|o| match o {
+            Output::Disk(op @ DiskOp::Read { first: 3 }) => Some(op),
+            _ => None,
+        })
+        .expect("verification read of marked entry 3");
+    let read_done = apply_store_op(&mut store, read_op);
+    r.disk_done(4 * MS, read_done, &mut out);
     let adopt_ops: Vec<DiskOp> = out
         .drain(..)
         .filter_map(|o| match o {
@@ -2189,16 +2279,21 @@ fn crossing_discards_headers_above_q_rejects_bad_hash_and_steps_down_primary() {
             ),
             &mut out,
         );
-        let ops: Vec<DiskOp> = out
+        let mut queue: VecDeque<DiskOp> = out
             .drain(..)
             .filter_map(|o| match o {
                 Output::Disk(op) => Some(op),
                 _ => None,
             })
             .collect();
-        for op in ops {
+        while let Some(op) = queue.pop_front() {
             let d = apply_store_op(&mut store, op);
             r.disk_done(now, d, &mut out);
+            for o in out.drain(..) {
+                if let Output::Disk(next) = o {
+                    queue.push_back(next);
+                }
+            }
         }
         now += MS;
         assert!(now < 20 * MS, "node 10 must become primary of view 3");
