@@ -3097,6 +3097,59 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         Ok(lsn)
     }
 
+    /// Appends an empty record stamped with the engine's current time (no
+    /// idempotency key, timer, routing key, reply, or facts) so that an idle
+    /// partition's committed log timestamp moves forward for staged-blob
+    /// sweeping in a replication group.
+    ///
+    /// Refused, with nothing changed: when the engine has stopped; when the
+    /// log has no position left; `TooLarge` when the empty record exceeds the
+    /// hard batch byte limit; and `Overloaded`, with the retry hint, when the
+    /// batch being built has no room for it.
+    pub fn stamp(&mut self) -> Result<Lsn, Refusal> {
+        self.check();
+        if let Some(refusal) = &self.stopped {
+            return Err(refusal.clone());
+        }
+        if self.assigned.0 >= u64::MAX - 1 {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log has no position left for another record",
+            ));
+        }
+        let mut record = Vec::with_capacity(20);
+        RecordWriter::begin(&mut record, self.now, None, None, b"", b"").finish();
+        let framed = record.len() + 4;
+        if framed > self.hard {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                format!(
+                    "the record would be {framed} bytes and the most is {}",
+                    self.hard
+                ),
+            ));
+        }
+        if self.building.len() >= self.cfg.max_batch_records
+            || self.building.framed_len() + framed > self.hard
+        {
+            return Err(Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        let lsn = self.assigned.next();
+        self.core
+            .commit(lsn, self.now, b"", None, None, b"", &[], false, None, None);
+        self.building.push(&record);
+        self.assigned = lsn;
+        self.stats.records += 1;
+        if H::AFTER_COMMIT {
+            self.commits.push_back(Commit {
+                lsn,
+                key: Vec::new(),
+                facts: Vec::new(),
+            });
+        }
+        Ok(lsn)
+    }
+
     /// Keeps, from now on, each system record this engine writes, to hand
     /// out once durable with [`Engine::next_system`]. What the partition
     /// held before is in [`Core::system`].

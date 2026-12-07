@@ -1,13 +1,13 @@
 //! Pinning: keeping every blob a committed fact names, and knowing how far
 //! a sweep of staged blobs may go. [`BlobPins`] sets out the rule.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::CachePadded;
 use zr_core::record::RecordView;
-use zr_core::{App, BlobPin, BlobRef, BlobStore, LogReader, Lsn, PartitionId, Timestamp};
+use zr_core::{App, BlobPin, BlobRef, BlobStore, LogError, LogReader, Lsn, PartitionId, Timestamp};
 
 use crate::error::EngineError;
 use crate::follow::{Follower, read_records};
@@ -212,6 +212,369 @@ fn lock(store: &SharedBlobStore) -> MutexGuard<'_, Box<dyn BlobStore>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Canonical deterministic map key for a [`BlobRef`].
+type BlobKey = ([u8; 32], u64);
+
+fn blob_key(blob: &BlobRef) -> BlobKey {
+    (blob.hash, blob.len)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WantState {
+    Pending { submitted: bool },
+    Fetched,
+    Absent,
+}
+
+struct WantEntry {
+    blob: BlobRef,
+    state: WantState,
+    waiters: BTreeSet<PartitionId>,
+}
+
+#[derive(Default)]
+struct SyncTargets {
+    pending: BTreeMap<PartitionId, Lsn>,
+    required: BTreeMap<PartitionId, Lsn>,
+}
+
+/// Outcome of consulting [`Wanted`] for a blob missing from the local store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WantOutcome {
+    /// Still being fetched or checked across the group's peers.
+    Pending,
+    /// Confirmed absent by a quorum of whole replicas.
+    Absent,
+    /// The bounded wanted table is full; keep waiting without advancing.
+    Full,
+}
+
+/// Bounded sans-IO coordination set shared between group [`BlobPinFollower`]s
+/// and the peer blob copier.
+///
+/// Does no I/O and reads no clock.
+pub struct Wanted {
+    cap: usize,
+    track_sync: bool,
+    entries: Mutex<BTreeMap<BlobKey, WantEntry>>,
+    count: AtomicUsize,
+    dirty: AtomicBool,
+    resolved: AtomicBool,
+    pins: Box<[AtomicU64]>,
+    sync: Mutex<SyncTargets>,
+}
+
+impl Wanted {
+    /// Creates a bounded table for `partitions` partitions holding at most
+    /// `cap` distinct wanted blobs. Set `track_sync` to `true` for groups with
+    /// peers (`replicas > 1`) and `false` for single-replica groups.
+    pub fn new(partitions: u32, cap: usize, track_sync: bool) -> Wanted {
+        Wanted {
+            cap: cap.max(1),
+            track_sync,
+            entries: Mutex::new(BTreeMap::new()),
+            count: AtomicUsize::new(0),
+            dirty: AtomicBool::new(false),
+            resolved: AtomicBool::new(false),
+            pins: (0..partitions).map(|_| AtomicU64::new(0)).collect(),
+            sync: Mutex::new(SyncTargets::default()),
+        }
+    }
+
+    /// Whether skipped pin checkpoints require persisting `sync-<partition>.lsn`
+    /// and running wholeness sync against peers.
+    pub fn tracks_sync(&self) -> bool {
+        self.track_sync
+    }
+
+    /// Maximum distinct blobs held at once.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Number of distinct blobs pin followers are currently waiting on.
+    pub fn len(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Whether no blob is currently awaited.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of partitions tracked.
+    pub fn partitions(&self) -> u32 {
+        self.pins.len() as u32
+    }
+
+    /// Whether unsubmitted blob requests or new wholeness sync targets are
+    /// waiting for the copier.
+    pub fn has_news(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Clears and returns whether any wanted blob transitioned to `Fetched` or
+    /// `Absent` since the last check.
+    pub fn take_resolved(&self) -> bool {
+        self.resolved.swap(false, Ordering::AcqRel)
+    }
+
+    /// Advances the durable pin progress reported for `partition`.
+    pub fn set_pin(&self, partition: PartitionId, upto: Lsn) {
+        if let Some(slot) = self.pins.get(partition as usize) {
+            slot.fetch_max(upto.0, Ordering::AcqRel);
+        }
+    }
+
+    /// Latest pin progress reported for `partition`.
+    pub fn pin(&self, partition: PartitionId) -> Lsn {
+        self.pins
+            .get(partition as usize)
+            .map_or(Lsn::ZERO, |slot| Lsn(slot.load(Ordering::Acquire)))
+    }
+
+    /// Registers a blob missing locally on `partition`, returning whether it
+    /// is still pending, already confirmed absent by a whole quorum, or
+    /// deferred because the table is full.
+    pub fn request(&self, partition: PartitionId, blob: BlobRef) -> WantOutcome {
+        let key = blob_key(&blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key) {
+            match entry.state {
+                WantState::Absent => {
+                    entry.waiters.remove(&partition);
+                    if entry.waiters.is_empty() {
+                        entries.remove(&key);
+                        self.count.store(entries.len(), Ordering::Release);
+                    }
+                    return WantOutcome::Absent;
+                }
+                WantState::Fetched => {
+                    // The copier reported it present earlier, yet pinning just
+                    // found it absent (for example a late upload swept before
+                    // pin ran). Re-ask the copier cleanly.
+                    entry.waiters.insert(partition);
+                    entry.state = WantState::Pending { submitted: false };
+                    self.dirty.store(true, Ordering::Release);
+                    return WantOutcome::Pending;
+                }
+                WantState::Pending { .. } => {
+                    entry.waiters.insert(partition);
+                    return WantOutcome::Pending;
+                }
+            }
+        }
+        if entries.len() >= self.cap {
+            return WantOutcome::Full;
+        }
+        let mut waiters = BTreeSet::new();
+        waiters.insert(partition);
+        entries.insert(
+            key,
+            WantEntry {
+                blob,
+                state: WantState::Pending { submitted: false },
+                waiters,
+            },
+        );
+        self.count.store(entries.len(), Ordering::Release);
+        self.dirty.store(true, Ordering::Release);
+        WantOutcome::Pending
+    }
+
+    /// Removes `partition`'s wait on `blob` once the local store holds it.
+    pub fn release(&self, partition: PartitionId, blob: &BlobRef) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.waiters.remove(&partition);
+            if entry.waiters.is_empty() {
+                entries.remove(&key);
+                self.count.store(entries.len(), Ordering::Release);
+            }
+        }
+    }
+
+    /// Removes all waits belonging to `partition` (for example after a peer
+    /// snapshot moves the partition's checkpoint forward).
+    pub fn clear_partition(&self, partition: PartitionId) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, entry| {
+            entry.waiters.remove(&partition);
+            !entry.waiters.is_empty()
+        });
+        self.count.store(entries.len(), Ordering::Release);
+    }
+
+    /// Moves every unsubmitted blob into `out` and marks it submitted to the
+    /// copier.
+    pub fn drain_unsubmitted(&self, out: &mut Vec<BlobRef>) {
+        self.dirty.store(false, Ordering::AcqRel);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in entries.values_mut() {
+            if matches!(entry.state, WantState::Pending { submitted: false }) {
+                entry.state = WantState::Pending { submitted: true };
+                out.push(entry.blob);
+            }
+        }
+    }
+
+    /// Marks `blob` unsubmitted again when the copier temporarily lacked room
+    /// to accept it.
+    pub fn requeue(&self, blob: &BlobRef) {
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key)
+            && matches!(entry.state, WantState::Pending { submitted: true })
+        {
+            entry.state = WantState::Pending { submitted: false };
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records that the copier made `blob` durable locally.
+    pub fn mark_fetched(&self, blob: &BlobRef) {
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.state = WantState::Fetched;
+            self.resolved.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records that a quorum of whole replicas confirmed `blob` absent.
+    ///
+    /// Ignores entries whose current wait has not yet been submitted so a late
+    /// `Absent` from an earlier waiter cannot resolve a newer request.
+    pub fn mark_absent(&self, blob: &BlobRef) {
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key)
+            && matches!(entry.state, WantState::Pending { submitted: true })
+        {
+            entry.state = WantState::Absent;
+            self.resolved.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records a startup `sync-<partition>.lsn` position already passed to the
+    /// copier's initial `NotWhole` state.
+    pub fn record_initial_sync(&self, partition: PartitionId, upto: Lsn) {
+        let mut sync = self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = sync.required.entry(partition).or_insert(Lsn::ZERO);
+        if upto > *slot {
+            *slot = upto;
+        }
+    }
+
+    /// Records a new wholeness sync target raised after a live peer snapshot
+    /// skipped records on `partition`.
+    pub fn raise_sync(&self, partition: PartitionId, upto: Lsn) {
+        let mut sync = self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let req = sync.required.entry(partition).or_insert(Lsn::ZERO);
+        if upto > *req {
+            *req = upto;
+        }
+        let pend = sync.pending.entry(partition).or_insert(Lsn::ZERO);
+        if upto > *pend {
+            *pend = upto;
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Takes any pending wholeness sync targets to pass to
+    /// `enter_not_whole`, ordered by partition id.
+    pub fn take_pending_sync(&self) -> Vec<(u32, u64)> {
+        let mut sync = self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut sync.pending)
+            .into_iter()
+            .map(|(p, lsn)| (p, lsn.0))
+            .collect()
+    }
+
+    /// Returns whether any pending sync target has not yet been taken by the
+    /// copier.
+    pub fn has_pending_sync(&self) -> bool {
+        !self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .is_empty()
+    }
+
+    /// Removes and returns every durable sync target whose required position is
+    /// still at or below the matching `covered` target and has no pending
+    /// update waiting.
+    pub fn take_clearable_sync(&self, covered: &BTreeMap<PartitionId, Lsn>) -> Vec<PartitionId> {
+        let mut sync = self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut clear = Vec::new();
+        for (&partition, &req) in &sync.required {
+            if sync.pending.contains_key(&partition) {
+                continue;
+            }
+            if covered.get(&partition).is_some_and(|&cov| cov >= req) {
+                clear.push(partition);
+            }
+        }
+        for &partition in &clear {
+            sync.required.remove(&partition);
+        }
+        clear
+    }
+}
+
+struct GroupPins {
+    wanted: Arc<Wanted>,
+    /// Optional lock serializing `sync-<partition>.lsn` writes against clears
+    /// in the copier thread.
+    sync_io: Option<Arc<Mutex<()>>>,
+    /// Single record currently blocked on missing blobs, with the distinct
+    /// blobs of that record already confirmed absent by a whole quorum.
+    blocked: Option<(Lsn, BTreeSet<BlobKey>)>,
+    /// Records gathered in the current step: `(lsn, stamp, blob_start, blob_end)`.
+    records: Vec<(Lsn, Timestamp, usize, usize)>,
+}
+
 /// Pins the blobs the committed facts of one partition name, and raises the
 /// partition's horizon as it goes. [`BlobPins`] says how far that lets a
 /// sweep go.
@@ -227,6 +590,16 @@ pub struct BlobPinFollower<A: App> {
     store: SharedBlobStore,
     reader: Box<dyn LogReader>,
     pins: Arc<BlobPins>,
+    /// Present in replication group mode: stalls before records with missing
+    /// blobs until peers supply them or a whole quorum confirms absence, and
+    /// raises the horizon from committed record stamps.
+    group: Option<GroupPins>,
+    /// When `true` without peer replication (for example a group-shared blob
+    /// store), raises the partition's horizon from committed record stamps
+    /// directly so backups need no engine.
+    commit_horizon: bool,
+    /// Stamp of the last record gathered in single-node/shared-store mode.
+    last_stamp: Option<Timestamp>,
     /// How far every named blob has been pinned.
     at: Lsn,
     /// The checkpoint in the store.
@@ -285,6 +658,9 @@ impl<A: App> BlobPinFollower<A> {
             store,
             reader,
             pins,
+            group: None,
+            commit_horizon: false,
+            last_stamp: None,
             at: start,
             saved: start,
             floor: None,
@@ -298,13 +674,91 @@ impl<A: App> BlobPinFollower<A> {
         })
     }
 
+    /// A follower for `partition` running in replication group mode.
+    ///
+    /// When the saved pin checkpoint is behind `first - 1` (records were
+    /// skipped by a release or snapshot), keeps all staged blobs, writes
+    /// `sync-<partition>.lsn` durably when `wanted.tracks_sync()` is true, and
+    /// then advances `pinned-<partition>.lsn`. Returns the follower together
+    /// with whether records were skipped (`start > saved`).
+    pub fn new_group(
+        app: Arc<A>,
+        partition: PartitionId,
+        store: SharedBlobStore,
+        reader: Box<dyn LogReader>,
+        pins: Arc<BlobPins>,
+        wanted: Arc<Wanted>,
+        first: Lsn,
+    ) -> Result<(BlobPinFollower<A>, bool), EngineError> {
+        let saved = lock(&store).pinned(partition)?;
+        let start = saved.min(reader.last()).max(Lsn(first.0.saturating_sub(1)));
+        let skipped = start > saved;
+        if skipped {
+            let mut guard = lock(&store);
+            guard.keep_staged()?;
+            if wanted.tracks_sync() {
+                guard.save_sync_mark(partition, start)?;
+                wanted.record_initial_sync(partition, start);
+            }
+        }
+        if start != saved {
+            lock(&store).save_pinned(partition, start)?;
+        }
+        wanted.set_pin(partition, start);
+        Ok((
+            BlobPinFollower {
+                app,
+                partition,
+                store,
+                reader,
+                pins,
+                group: Some(GroupPins {
+                    wanted,
+                    sync_io: None,
+                    blocked: None,
+                    records: Vec::new(),
+                }),
+                commit_horizon: true,
+                last_stamp: None,
+                at: start,
+                saved: start,
+                floor: None,
+                max: 1024,
+                max_blobs: 4096,
+                slack: 4096,
+                named: Vec::new(),
+                blobs: Vec::new(),
+                lsns: Vec::new(),
+                found: Vec::new(),
+            },
+            skipped,
+        ))
+    }
+
+    /// Attaches a lock that serializes `sync-<partition>.lsn` writes in this
+    /// follower against removals in the peer copier thread.
+    pub fn with_sync_io(mut self, sync_io: Arc<Mutex<()>>) -> Self {
+        if let Some(group) = &mut self.group {
+            group.sync_io = Some(sync_io);
+        }
+        self
+    }
+
+    /// Raises the partition's horizon from the timestamp of each committed
+    /// record pinned (and publishes it as the partition floor), for group
+    /// replicas using a shared blob store where backups run no engine.
+    pub fn with_commit_horizon(mut self) -> Self {
+        self.commit_horizon = true;
+        self
+    }
+
     /// How far every named blob has been pinned, saved or not.
     pub fn pinned_to(&self) -> Lsn {
         self.at
     }
 
     /// Changes the most records and blobs one step takes, and how far the
-    /// follower may run ahead of its saved checkpoint. For tests.
+    /// follower may run ahead of its saved checkpoint.
     pub fn set_limits(&mut self, max: usize, max_blobs: usize, slack: u64) {
         self.max = max.max(1);
         self.max_blobs = max_blobs.max(1);
@@ -316,18 +770,25 @@ impl<A: App> BlobPinFollower<A> {
     fn gather(&mut self, from: Lsn) -> Result<Option<Lsn>, EngineError> {
         self.blobs.clear();
         self.lsns.clear();
+        self.last_stamp = None;
+        if let Some(group) = &mut self.group {
+            group.records.clear();
+        }
         let app = &self.app;
         let named = &mut self.named;
         let blobs = &mut self.blobs;
         let lsns = &mut self.lsns;
+        let mut records = self.group.as_mut().map(|g| &mut g.records);
         let max_blobs = self.max_blobs;
         let mut last = None;
+        let mut last_stamp = None;
         read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
             if blobs.len() >= max_blobs {
                 return Ok(());
             }
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+            let start = blobs.len();
             for bytes in view.facts() {
                 let fact = app
                     .decode_fact(bytes)
@@ -339,10 +800,147 @@ impl<A: App> BlobPinFollower<A> {
                     lsns.push(lsn);
                 }
             }
+            if let Some(recs) = records.as_deref_mut() {
+                recs.push((lsn, view.at, start, blobs.len()));
+            }
             last = Some(lsn);
+            last_stamp = Some(view.at);
             Ok(())
         })?;
+        self.last_stamp = last_stamp;
         Ok(last)
+    }
+
+    /// Advances the group pin checkpoint past records removed by a peer
+    /// snapshot install, persisting `sync-<partition>.lsn` before updating
+    /// `pinned-<partition>.lsn`.
+    fn skip_to(&mut self, skipped_to: Lsn) -> Result<(), EngineError> {
+        let Some(group) = &mut self.group else {
+            return Ok(());
+        };
+        let sync_io = group.sync_io.clone();
+        let wanted = group.wanted.clone();
+        {
+            let _io = sync_io
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            let mut store = lock(&self.store);
+            store.keep_staged()?;
+            if wanted.tracks_sync() {
+                store.save_sync_mark(self.partition, skipped_to)?;
+                wanted.raise_sync(self.partition, skipped_to);
+            }
+            store.save_pinned(self.partition, skipped_to)?;
+        }
+        self.at = skipped_to;
+        self.saved = skipped_to;
+        group.blocked = None;
+        wanted.clear_partition(self.partition);
+        wanted.set_pin(self.partition, self.at);
+        Ok(())
+    }
+
+    fn step_group(&mut self) -> Result<bool, EngineError> {
+        if let Some(first) = self.reader.first()
+            && first > self.at.next()
+        {
+            self.skip_to(Lsn(first.0 - 1))?;
+            return Ok(true);
+        }
+        let gathered = match self.gather(self.at.next()) {
+            Ok(last) => last,
+            Err(EngineError::Log(LogError::OutOfRange(_))) => {
+                if let Some(first) = self.reader.first()
+                    && first > self.at.next()
+                {
+                    self.skip_to(Lsn(first.0 - 1))?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        if gathered.is_none() {
+            if self.at.0 - self.saved.0 >= self.slack.max(1) {
+                lock(&self.store).save_pinned(self.partition, self.at)?;
+                self.saved = self.at;
+            }
+            return Ok(false);
+        }
+        if !self.blobs.is_empty() {
+            self.found.clear();
+            lock(&self.store).pin(&self.blobs, &mut self.found)?;
+            for found in &self.found {
+                if *found == BlobPin::Pinned {
+                    self.pins.pinned.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut advanced_to: Option<(Lsn, Timestamp)> = None;
+        let partition = self.partition;
+        if let Some(group) = &mut self.group {
+            for &(lsn, stamp, start, end) in &group.records {
+                let mut confirmed = match group.blocked.take() {
+                    Some((blocked_lsn, set)) if blocked_lsn == lsn => set,
+                    _ => BTreeSet::new(),
+                };
+                let mut record_blocked = false;
+                for idx in start..end {
+                    let blob = self.blobs[idx];
+                    match self.found[idx] {
+                        BlobPin::Pinned | BlobPin::Kept => {
+                            group.wanted.release(partition, &blob);
+                        }
+                        BlobPin::Missing => {
+                            let key = blob_key(&blob);
+                            if confirmed.contains(&key) {
+                                continue;
+                            }
+                            match group.wanted.request(partition, blob) {
+                                WantOutcome::Absent => {
+                                    confirmed.insert(key);
+                                }
+                                WantOutcome::Pending | WantOutcome::Full => {
+                                    record_blocked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if record_blocked {
+                    group.blocked = Some((lsn, confirmed));
+                    break;
+                }
+                for idx in start..end {
+                    if self.found[idx] == BlobPin::Missing {
+                        self.pins.note_missing(MissingBlob {
+                            partition,
+                            lsn,
+                            blob: self.blobs[idx],
+                        });
+                    }
+                }
+                advanced_to = Some((lsn, stamp));
+            }
+        }
+        if let Some((last_lsn, last_stamp)) = advanced_to {
+            self.at = last_lsn;
+            // In a group each replica raises its horizon from the committed
+            // record stamp it just pinned and publishes that stamp as its floor
+            // so backups need no engine.
+            self.pins
+                .publish(self.partition, last_lsn.next(), last_stamp);
+            self.pins.raise(self.partition, last_stamp);
+            if let Some(group) = &self.group {
+                group.wanted.set_pin(self.partition, self.at);
+            }
+            if self.at.0 - self.saved.0 >= self.slack.max(1) {
+                lock(&self.store).save_pinned(self.partition, self.at)?;
+                self.saved = self.at;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -352,6 +950,9 @@ impl<A: App> Follower for BlobPinFollower<A> {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
+        if self.group.is_some() {
+            return self.step_group();
+        }
         let floor = *self
             .floor
             .get_or_insert_with(|| self.pins.floor(self.partition));
@@ -376,10 +977,17 @@ impl<A: App> Follower for BlobPinFollower<A> {
             }
             self.at = last;
         }
-        let (next, at) = floor;
-        if self.at.next() >= next {
-            self.pins.raise(self.partition, at);
-            self.floor = None;
+        if self.commit_horizon {
+            if let Some(stamp) = self.last_stamp {
+                self.pins.publish(self.partition, self.at.next(), stamp);
+                self.pins.raise(self.partition, stamp);
+            }
+        } else {
+            let (next, at) = floor;
+            if self.at.next() >= next {
+                self.pins.raise(self.partition, at);
+                self.floor = None;
+            }
         }
         // Pins are durable when `pin` returns, so the checkpoint is only
         // what a restart starts from and how far the log may be released.
@@ -468,5 +1076,37 @@ mod tests {
             recent[RECENT_MISSING - 1].lsn,
             Lsn(RECENT_MISSING as u64 + 3)
         );
+    }
+
+    #[test]
+    fn wanted_enforces_bound_and_ignores_stale_absent_for_unsubmitted_request() {
+        let wanted = Wanted::new(2, 2, true);
+        let b1 = blob(1);
+        let b2 = blob(2);
+        let b3 = blob(3);
+
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+        assert_eq!(wanted.request(0, b2), WantOutcome::Pending);
+        assert_eq!(wanted.request(0, b3), WantOutcome::Full);
+        assert_eq!(wanted.len(), 2);
+
+        // Late Absent arriving before b1 was drained/submitted must not poison it.
+        wanted.mark_absent(&b1);
+        assert_eq!(wanted.request(0, b1), WantOutcome::Pending);
+
+        let mut drained = Vec::new();
+        wanted.drain_unsubmitted(&mut drained);
+        assert_eq!(drained.len(), 2);
+
+        // Once submitted, Absent resolves b1 cleanly and release frees capacity.
+        wanted.mark_absent(&b1);
+        assert_eq!(wanted.request(0, b1), WantOutcome::Absent);
+        wanted.release(0, &b1);
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted.request(1, b3), WantOutcome::Pending);
+        wanted.mark_fetched(&b2);
+        wanted.release(0, &b2);
+        wanted.release(1, &b3);
+        assert!(wanted.is_empty());
     }
 }

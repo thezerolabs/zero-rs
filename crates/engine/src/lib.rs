@@ -64,5 +64,7 @@ pub use follow::{
 pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
 pub use part::Core;
-pub use pins::{BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore};
+pub use pins::{
+    BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore, WantOutcome, Wanted,
+};
 pub use system::{SYSTEM_ENTRIES_MAX, SystemApplied, SystemTable};

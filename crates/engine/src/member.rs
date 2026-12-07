@@ -609,6 +609,18 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
     }
 
+    /// Appends an empty timestamp record through the active engine, if this
+    /// member currently leads with an engine mounted.
+    pub fn stamp(&mut self) -> Result<Lsn, Refusal> {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.stamp(),
+            None => {
+                self.stats.refused_without_engine += 1;
+                Err(self.refusal.clone())
+            }
+        }
+    }
+
     /// Passes a signal to the engine, or refuses it.
     pub fn signal(&mut self, token: T, key: &[u8], payload: Bytes) {
         match self.seat.as_mut() {
