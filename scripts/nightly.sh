@@ -46,6 +46,7 @@ set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${NIGHTLY_LOGS:-$root/target/nightly}"
 fuzz_seconds="${NIGHTLY_FUZZ_SECONDS:-300}"
+fuzz_jobs="${NIGHTLY_FUZZ_JOBS:-4}"
 soak_seeds="${NIGHTLY_SOAK_SEEDS:-20000}"
 soak_steps="${NIGHTLY_SOAK_STEPS:-600}"
 cluster_seeds="${NIGHTLY_CLUSTER_SEEDS:-240}"
@@ -57,7 +58,7 @@ steps() {
   cat << 'EOF'
 miri     scripts/miri.sh
 loom     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-base --lib --release --target-dir target/loom -- model::
-fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
+fuzz     FUZZ_JOBS="$fuzz_jobs" scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture

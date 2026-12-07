@@ -107,9 +107,22 @@ step_clippy() {
   cargo clippy --workspace --all-targets --all-features -- -D warnings
 }
 
-step_test() {
+# run_tests [env-args...]: runs the workspace test suite using cargo-nextest when installed
+# (falling back to cargo test, or when GATE_USE_CARGO_TEST=1), plus doc-tests.
+run_tests() {
   raise_open_files
-  limited cargo test --workspace --all-features --no-fail-fast
+  if [ "${GATE_USE_CARGO_TEST:-0}" != 1 ] && command -v cargo-nextest > /dev/null 2>&1; then
+    _rt_rc=0
+    limited "$@" cargo nextest run --workspace --all-features --no-fail-fast --color=never \
+      --status-level=fail --final-status-level=slow || _rt_rc=$?
+    limited "$@" cargo test --workspace --all-features --doc --no-fail-fast || _rt_rc=$?
+    return "$_rt_rc"
+  fi
+  limited "$@" cargo test --workspace --all-features --no-fail-fast
+}
+
+step_test() {
+  run_tests env
 }
 
 step_doc() {
@@ -160,19 +173,32 @@ step_msrv() {
     return 1
   fi
   active="$(rustc --version 2> /dev/null | awk '{ print $2 }')"
-  if [ "$test_passed" = yes ] && [ "$active" = "$have" ]; then
-    echo "msrv: the test step ran under rustc $have, which is the rust-version: not run again"
+  if [ "$test_ran" = yes ] && [ "$active" = "$have" ]; then
+    if [ "$test_passed" = yes ]; then
+      echo "msrv: the test step ran under rustc $have, which is the rust-version: not run again"
+    else
+      echo "msrv: the test step already ran and failed under rustc $have, which is the rust-version: not run again"
+    fi
     return 0
   fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
-  raise_open_files
-  limited env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
+  run_tests env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use"
 }
 
 # counts <log>: the tests a log reports, summed over its test binaries, if it reports any.
 counts() {
-  awk '/^test result:/ { p += $4; f += $6; i += $8; n += 1 }
-    END { if (n) printf ", %d passed, %d failed, %d ignored in %d binaries", p, f, i, n }' "$1"
+  awk '
+    /^test result:/ { p += $4; f += $6; i += $8; n += 1 }
+    /^[[:space:]]*Starting [0-9]+ tests? across [0-9]+ binar/ { n += $5 }
+    /^[[:space:]]*Summary \[/ {
+      s = $0
+      if (match(s, /[0-9]+ passed/)) { p += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ failed/)) { f += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ timed out/)) { f += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ skipped/)) { i += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+    }
+    END { if (n || seen) printf ", %d passed, %d failed, %d ignored in %d binaries", p, f, i, n }
+  ' "$1"
 }
 
 # run <step>: one step, and its line.
@@ -181,7 +207,10 @@ run() {
   start="$(date +%s)"
   (cd "$root" && "step_$1") > "$log" 2>&1
   code=$?
-  [ "$1" = test ] && [ "$code" -eq 0 ] && test_passed=yes
+  if [ "$1" = test ]; then
+    test_ran=yes
+    [ "$code" -eq 0 ] && test_passed=yes
+  fi
   took=$(($(date +%s) - start))
   if [ "$code" -eq 0 ]; then
     echo "gate: $1: ok, ${took}s$(counts "$log")"
@@ -194,7 +223,7 @@ run() {
       tail -n 6 "$log" | cut -c1-300
       ;;
   esac
-  grep -E '^(error|warning)|^test .* FAILED$|panicked at|^Diff in ' "$log" | head -n 40
+  grep -E '^(error|warning)|^test .* FAILED$|^[[:space:]]*(FAIL|TIMEOUT) \[|panicked at|^Diff in ' "$log" | head -n 40
   # The test harness gives back what a failed test printed between `---- <name> stdout ----`
   # and the list that starts with `failures:`.
   awk '/^---- .* stdout ----$/ { p = 1 } /^failures:$/ { p = 0 } p' "$log" | head -n 200
@@ -205,8 +234,18 @@ run() {
 
 # tests <log>: the one line of totals the coordinator reads.
 tests() {
-  awk '/^test result:/ { p += $4; f += $6; i += $8; n += 1 }
-    END { if (n) printf "gate: tests: binaries %d passed %d failed %d ignored %d\n", n, p, f, i }' "$1"
+  awk '
+    /^test result:/ { p += $4; f += $6; i += $8; n += 1 }
+    /^[[:space:]]*Starting [0-9]+ tests? across [0-9]+ binar/ { n += $5 }
+    /^[[:space:]]*Summary \[/ {
+      s = $0
+      if (match(s, /[0-9]+ passed/)) { p += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ failed/)) { f += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ timed out/)) { f += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+      if (match(s, /[0-9]+ skipped/)) { i += substr(s, RSTART, RLENGTH) + 0; seen = 1 }
+    }
+    END { if (n || seen) printf "gate: tests: binaries %d passed %d failed %d ignored %d\n", n, p, f, i }
+  ' "$1"
 }
 
 [ "$#" -gt 0 ] || set -- ${GATE_STEPS:-$steps}
@@ -222,6 +261,7 @@ done
 mkdir -p "$logs"
 failed=""
 report=""
+test_ran=no
 test_passed=no
 rm -f "$logs/test.counts"
 for step in "$@"; do
