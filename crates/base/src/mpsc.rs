@@ -228,9 +228,9 @@ impl<T> Sender<T> {
     }
 
     /// Whether the receiver has closed the queue. A closed queue takes no
-    /// more values.
+    /// more values until [`Receiver::reopen`] opens it again.
     pub fn is_closed(&self) -> bool {
-        self.queue.tail.load(Ordering::Relaxed) & CLOSED != 0
+        self.queue.tail.load(Ordering::Acquire) & CLOSED != 0
     }
 
     /// Whether nothing is waiting, by the count of [`Sender::len`], and as
@@ -294,10 +294,11 @@ impl<T> Receiver<T> {
 
     /// Closes the queue and hands every value still in it to `each`.
     ///
-    /// From the moment this is called no `push` can succeed, and when it
-    /// returns the queue is empty for good. So a value is either handed to
-    /// `each` here, was popped before, or was given back to its sender:
-    /// nothing is left behind unseen.
+    /// From the moment this is called no `push` can succeed until
+    /// [`Receiver::reopen`] opens the queue again, and when it returns the
+    /// queue is empty. So a value is either handed to `each` here, was popped
+    /// before, or was given back to its sender: nothing pushed before the
+    /// close is left behind unseen or seen after a later reopen.
     pub fn close(&mut self, mut each: impl FnMut(T)) {
         let q = &*self.queue;
         // After this no producer can win the exchange on `tail`: one that
@@ -311,6 +312,38 @@ impl<T> Receiver<T> {
                 None => spin_loop(),
             }
         }
+    }
+
+    /// Opens a closed queue again so producers may push values once more.
+    ///
+    /// Does nothing if the queue is already open. If an earlier
+    /// [`Receiver::close`] stopped mid-drain (for example because its
+    /// callback panicked), any values still left from before the close are
+    /// drained and dropped before the closed flag is cleared, so nothing
+    /// pushed before a close is ever popped after `reopen`.
+    ///
+    /// Positions continue from where the queue stopped instead of resetting
+    /// to zero, so [`Sender::pushed`], [`Sender::taken`] and [`Sender::len`]
+    /// stay monotonic across closes and reopens.
+    pub fn reopen(&mut self) {
+        let q = &*self.queue;
+        let tail = q.tail.load(Ordering::Relaxed);
+        if tail & CLOSED == 0 {
+            return;
+        }
+        let end = tail & !CLOSED;
+        while self.head != end {
+            match self.pop() {
+                Some(value) => drop(value),
+                // A producer that won its slot before the close is still
+                // writing it.
+                None => spin_loop(),
+            }
+        }
+        // Only the receiver sets or clears `CLOSED`, and no producer can win
+        // the exchange on `tail` while `CLOSED` is set, so `tail` is still
+        // `end | CLOSED`. `SeqCst` orders clearing the flag with `close`.
+        q.tail.store(end, Ordering::SeqCst);
     }
 
     /// Whether every sender is gone. Values they sent may still be waiting.
@@ -627,6 +660,197 @@ mod tests {
         for pos in [1u64 << 31, 1 << 32, (1 << 32) + 8, u64::from(u32::MAX)] {
             assert_eq!(pos & CLOSED, 0);
             assert_eq!((pos | CLOSED) & !CLOSED, pos);
+        }
+    }
+
+    #[test]
+    fn sender_refused_while_closed_is_accepted_after_reopen_and_pre_close_values_stay_drained() {
+        let (tx, mut rx) = channel::<u32>(4);
+        tx.push(1).unwrap();
+        tx.push(2).unwrap();
+
+        let mut drained = Vec::new();
+        rx.close(|v| drained.push(v));
+        assert_eq!(drained, [1, 2]);
+        assert!(tx.is_closed());
+        assert_eq!(tx.len(), 0);
+        assert_eq!(tx.push(3), Err(3));
+        assert_eq!(rx.pop(), None);
+
+        rx.reopen();
+        assert!(!tx.is_closed());
+        assert_eq!(
+            rx.pop(),
+            None,
+            "nothing pushed before close is seen after reopen"
+        );
+        assert_eq!(tx.pushed(), 2);
+        assert_eq!(tx.taken(), 2);
+
+        tx.push(4).unwrap();
+        tx.push(5).unwrap();
+        assert_eq!(tx.len(), 2);
+        assert_eq!(rx.pop(), Some(4));
+        assert_eq!(rx.pop(), Some(5));
+        assert_eq!(rx.pop(), None);
+        assert_eq!(tx.pushed(), 4);
+        assert_eq!(tx.taken(), 4);
+    }
+
+    #[test]
+    fn reopen_on_open_queue_is_a_noop_and_keeps_queued_values() {
+        let (tx, mut rx) = channel::<u32>(4);
+        tx.push(10).unwrap();
+        tx.push(20).unwrap();
+        rx.reopen();
+        assert!(!tx.is_closed());
+        assert_eq!(tx.len(), 2);
+        assert_eq!(rx.pop(), Some(10));
+        assert_eq!(rx.pop(), Some(20));
+        assert_eq!(rx.pop(), None);
+    }
+
+    #[test]
+    fn reopen_drains_and_drops_values_left_after_a_panicking_close() {
+        let marker = Arc::new(());
+        let (tx, mut rx) = channel::<(u32, Arc<()>)>(4);
+        for i in 0..3 {
+            tx.push((i, marker.clone())).unwrap();
+        }
+        assert_eq!(Arc::strong_count(&marker), 4);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rx.close(|(i, _)| {
+                if i == 1 {
+                    panic!("stop mid-drain");
+                }
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(tx.is_closed());
+        // Item 2 remained queued when `close` unwound.
+        assert_eq!(Arc::strong_count(&marker), 2);
+
+        rx.reopen();
+        assert!(!tx.is_closed());
+        assert_eq!(Arc::strong_count(&marker), 1);
+        assert_eq!(rx.pop(), None);
+
+        tx.push((99, marker.clone())).unwrap();
+        let (got, held) = rx.pop().unwrap();
+        assert_eq!(got, 99);
+        drop(held);
+        assert_eq!(Arc::strong_count(&marker), 1);
+    }
+
+    #[test]
+    fn repeated_close_and_reopen_cycles_keep_positions_monotonic_and_cross_2_to_the_32() {
+        for start in [0, (1u64 << 31) - 2, (1u64 << 32) - 2] {
+            let (tx, mut rx) = channel_starting_at::<u64>(4, start);
+            let mut expected_total = start;
+            for round in 0..16u64 {
+                let count = (round % 4) + 1;
+                for i in 0..count {
+                    tx.push(round * 10 + i).unwrap();
+                }
+                expected_total += count;
+                // Pop the first value before closing on alternating rounds.
+                let mut seen = Vec::new();
+                if round.is_multiple_of(2)
+                    && let Some(v) = rx.pop()
+                {
+                    seen.push(v);
+                }
+                rx.close(|v| seen.push(v));
+                let want: Vec<u64> = (0..count).map(|i| round * 10 + i).collect();
+                assert_eq!(seen, want, "start {start:#x} round {round}");
+                assert!(tx.is_closed());
+                assert_eq!(tx.push(u64::MAX), Err(u64::MAX));
+                assert_eq!(tx.pushed(), expected_total);
+                assert_eq!(tx.taken(), expected_total);
+
+                // Calling `close` a second time before `reopen` is harmless.
+                rx.close(|v| panic!("unexpected value {v} on second close"));
+                rx.reopen();
+                assert!(!tx.is_closed());
+                assert_eq!(rx.pop(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_producers_across_close_drain_and_reopen_lose_and_duplicate_nothing() {
+        use std::sync::atomic::AtomicBool;
+
+        let rounds: usize = if cfg!(miri) { 6 } else { 40 };
+        let producer_count: usize = if cfg!(miri) { 2 } else { 3 };
+        let marker = Arc::new(());
+        let (tx, mut rx) = channel::<(usize, usize, Arc<()>)>(8);
+
+        for round in 0..rounds {
+            // Accepted strictly before close: must be seen in `drained`, never after reopen.
+            let pre_tag = usize::MAX - round;
+            tx.push((producer_count, pre_tag, marker.clone())).unwrap();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let handles: Vec<_> = (0..producer_count)
+                .map(|id| {
+                    let tx = tx.clone();
+                    let stop = stop.clone();
+                    let marker = marker.clone();
+                    std::thread::spawn(move || {
+                        let mut accepted = Vec::new();
+                        let mut seq = 0usize;
+                        let limit = if cfg!(miri) { 4 } else { 32 };
+                        while seq < limit && !stop.load(Ordering::Relaxed) {
+                            if tx.push((id, seq, marker.clone())).is_ok() {
+                                accepted.push(seq);
+                            }
+                            seq += 1;
+                        }
+                        accepted
+                    })
+                })
+                .collect();
+
+            let mut drained = Vec::new();
+            while let Some((id, seq, _)) = rx.pop() {
+                drained.push((id, seq));
+            }
+            rx.close(|(id, seq, _)| drained.push((id, seq)));
+            assert!(tx.is_closed());
+            assert!(tx.push((producer_count, 0, marker.clone())).is_err());
+            stop.store(true, Ordering::Relaxed);
+
+            let mut expected: Vec<Vec<usize>> = Vec::with_capacity(producer_count);
+            for h in handles {
+                expected.push(h.join().unwrap());
+            }
+
+            assert!(
+                drained.contains(&(producer_count, pre_tag)),
+                "round {round}: pre-close value was not drained"
+            );
+
+            rx.reopen();
+            assert!(
+                rx.pop().is_none(),
+                "round {round}: pre-close value remained visible after reopen"
+            );
+
+            // After reopen a sender that previously saw closed succeeds.
+            tx.push((producer_count, round, marker.clone())).unwrap();
+            let (id, seq, _) = rx.pop().unwrap();
+            assert_eq!((id, seq), (producer_count, round));
+
+            let mut got: Vec<Vec<usize>> = vec![Vec::new(); producer_count];
+            for (id, seq) in drained {
+                if id < producer_count {
+                    got[id].push(seq);
+                }
+            }
+            assert_eq!(got, expected, "round {round}");
+            assert_eq!(Arc::strong_count(&marker), 1, "round {round}: leaked value");
         }
     }
 }

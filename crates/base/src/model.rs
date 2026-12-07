@@ -179,6 +179,129 @@ fn a_close_beside_a_producer(start: u64) {
     });
 }
 
+#[test]
+fn a_close_drain_and_reopen_keeps_pre_close_values_out_of_post_reopen_pops() {
+    close_drain_and_reopen(0);
+}
+
+#[test]
+fn a_close_drain_and_reopen_across_2_to_the_32_keeps_pre_close_values_out() {
+    close_drain_and_reopen(BELOW_2_TO_THE_32);
+}
+
+fn close_drain_and_reopen(start: u64) {
+    check(move || {
+        let (tx, mut rx) = queue_from(2, start);
+        // Pushed before `close`: must be drained by `close`, never popped after `reopen`.
+        assert!(tx.push(counted(0)).is_ok());
+        // Concurrent producer: may succeed before `close`, see `CLOSED` and be
+        // refused, or stall before the CAS and succeed after `reopen`.
+        let producer = {
+            let tx = tx.clone();
+            thread::spawn(move || tx.push(counted(1)).is_ok())
+        };
+        let mut drained = Vec::new();
+        rx.close(|value| drained.push(*value));
+        assert!(rx.pop().is_none(), "a closed queue is drained empty");
+        rx.reopen();
+        let accepted = producer.join().unwrap();
+        let mut after = Vec::new();
+        while let Some(value) = rx.pop() {
+            after.push(*value);
+        }
+        assert_eq!(drained.first().copied(), Some(0));
+        assert!(
+            !after.contains(&0),
+            "value pushed before close appeared after reopen"
+        );
+        let seen_one =
+            drained.iter().filter(|&&v| v == 1).count() + after.iter().filter(|&&v| v == 1).count();
+        assert_eq!(
+            seen_one,
+            usize::from(accepted),
+            "concurrent push must arrive exactly once if accepted"
+        );
+        assert!(tx.push(counted(2)).is_ok(), "push succeeds after reopen");
+        assert_eq!(rx.pop().map(|v| *v), Some(2));
+        assert_eq!(tx.len(), 0);
+        assert_eq!(tx.pushed(), tx.taken());
+    });
+}
+
+#[test]
+fn a_sender_that_saw_closed_is_refused_and_after_reopen_is_accepted() {
+    reopen_beside_two_producers(0);
+}
+
+#[test]
+fn a_sender_that_saw_closed_across_2_to_the_32_is_accepted_after_reopen() {
+    reopen_beside_two_producers(BELOW_2_TO_THE_32);
+}
+
+fn reopen_beside_two_producers(start: u64) {
+    check(move || {
+        let (tx, mut rx) = queue_from(2, start);
+        assert!(tx.push(counted(0)).is_ok());
+        let mut drained = Vec::new();
+        rx.close(|value| drained.push(*value));
+        assert_eq!(drained, [0]);
+        assert!(tx.is_closed());
+        assert!(tx.push(counted(99)).is_err(), "closed queue refuses push");
+
+        let producers: Vec<_> = (0..2)
+            .map(|id| {
+                let tx = tx.clone();
+                thread::spawn(move || tx.push(counted(10 + id)).is_ok())
+            })
+            .collect();
+        rx.reopen();
+        let accepted: Vec<bool> = producers
+            .into_iter()
+            .map(|producer| producer.join().unwrap())
+            .collect();
+        let mut after = Vec::new();
+        while let Some(value) = rx.pop() {
+            after.push(*value);
+        }
+        assert!(!after.contains(&0));
+        assert!(!after.contains(&99));
+        for (id, &ok) in accepted.iter().enumerate() {
+            assert_eq!(after.contains(&(10 + id)), ok);
+        }
+        assert_eq!(
+            after.len(),
+            accepted.iter().filter(|&&ok| ok).count(),
+            "no duplicates after reopen"
+        );
+        // The sender that was refused while closed succeeds once reopened.
+        assert!(tx.push(counted(20)).is_ok());
+        assert_eq!(rx.pop().map(|v| *v), Some(20));
+    });
+}
+
+#[test]
+fn len_never_reads_the_receiver_ahead_of_the_producers_across_close_and_reopen() {
+    check(|| {
+        let (tx, mut rx) = mpsc::channel(2);
+        assert!(tx.push(1usize).is_ok());
+        let reader = {
+            let tx = tx.clone();
+            thread::spawn(move || tx.positions())
+        };
+        rx.close(|value| assert_eq!(value, 1));
+        rx.reopen();
+        assert!(tx.push(2usize).is_ok());
+        assert_eq!(rx.pop(), Some(2));
+        let (head, tail) = reader.join().unwrap();
+        assert!(
+            head <= tail,
+            "the receiver's position read, {head}, is past the producers' position read, {tail}"
+        );
+        assert!(tail - head <= 1, "{} counted for one value", tail - head);
+        assert_eq!(tx.len(), 0);
+    });
+}
+
 // ---- what a sender reads to tell how many values wait
 
 /// A producer pushes one value and the consumer, the model's own thread,
