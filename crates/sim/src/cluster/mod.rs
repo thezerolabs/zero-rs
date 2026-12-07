@@ -30,6 +30,7 @@
 mod blobs;
 mod history;
 mod keeper;
+mod operator;
 mod served;
 mod store;
 
@@ -67,6 +68,7 @@ use blobs::{OutBlobFrame, ServedBlobs};
 use history::{Batch, History, Read, Write, expected_change_result, payload};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
+use operator::Operator;
 pub use served::ServedCounts;
 use served::{Served, What};
 use store::Step;
@@ -973,6 +975,9 @@ pub struct ClusterWorld {
     /// The chance that a chunk of a snapshot is damaged on its way, while
     /// a plan runs.
     damage_chunks: (u64, u64),
+    /// Automated membership operator used when [`ClusterPlan::reconfigure`] is
+    /// enabled.
+    operator: Operator,
 }
 
 impl ClusterWorld {
@@ -1126,6 +1131,7 @@ impl ClusterWorld {
             blobs,
             archive: BTreeMap::new(),
             damage_chunks: (0, 1),
+            operator: Operator::default(),
             cfg,
         };
         for i in 0..initial_active {
@@ -3692,7 +3698,20 @@ impl ClusterWorld {
             }
         }
 
-        let damaged: Vec<usize> = (0..self.n).filter(|&i| self.nodes[i].damaged).collect();
+        if plan.reconfigure.0 > 0 {
+            self.operator_step(plan);
+        }
+
+        let damaged: Vec<usize> = if plan.reconfigure.0 > 0 && self.faults() == 0 {
+            Vec::new()
+        } else {
+            (0..self.n)
+                .filter(|&i| {
+                    self.nodes[i].damaged
+                        && matches!(self.nodes[i].slot_state, PartitionSlot::Running)
+                })
+                .collect()
+        };
         if damaged.is_empty() {
             return;
         }
@@ -4500,6 +4519,11 @@ impl ClusterWorld {
         n.last_commit_seen = 0;
         n.retired_at_commit = None;
         n.damaged = false;
+        if n.own_disk_faults {
+            n.own_disk_faults = false;
+            n.disk.set_faults(self.cfg.disk.clone());
+            n.disk.set_room(None);
+        }
         self.report.partitions_dropped += 1;
         self.note(|| format!("operator: dropped partition on node {node}"));
         Ok(())
@@ -4672,6 +4696,9 @@ fn run_group(
     world.damage_chunks = plan.corrupt_chunk;
     for _ in 0..plan.steps {
         world.chaos_step(plan, &mut partition_until);
+    }
+    if plan.reconfigure.0 > 0 {
+        world.drive_operator_to_settle(plan, plan.settle_within);
     }
     let mut settled = world.settle(plan.settle_within);
     if settled.is_ok() && world.served.is_some() {
