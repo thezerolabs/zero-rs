@@ -18,7 +18,8 @@ pub(crate) use zr_store::batches::Held;
 use zr_store::batches::{self, BatchReader, BatchStore};
 pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_of};
 use zr_store::segments::{
-    self, Part, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
+    self, Part, PartKind, SegmentConfig, SegmentCounters, SegmentStore, Shape, parts, segment_file,
+    segment_of,
 };
 use zr_wal::batch::decode_replica_batch_header;
 use zr_wal::segments::replica_frame_batch;
@@ -39,6 +40,58 @@ pub const CLUSTER_SNAP_DIR: &str = "snap";
 
 /// The setting that names the store of a new group.
 const SETTING: &str = "ZR_SIM_STORE";
+/// Optional setting enabling pooled segment reuse (`usize`, default `0`).
+const SEG_REUSE_SETTING: &str = "ZR_SIM_SEG_REUSE";
+/// Optional setting enabling stepped grouped appends (`0`/`1`, default off).
+const SEG_GROUP_SETTING: &str = "ZR_SIM_SEG_GROUP";
+
+fn segment_env_options() -> io::Result<(usize, bool)> {
+    let reuse = match std::env::var_os(SEG_REUSE_SETTING) {
+        None => 0,
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{SEG_REUSE_SETTING} is {value:?}, expected a non-negative integer"),
+                )
+            })?,
+    };
+    let group = match std::env::var_os(SEG_GROUP_SETTING) {
+        None => false,
+        Some(value) => match value.to_str() {
+            Some("1" | "true" | "on") => true,
+            Some("0" | "false" | "off") => false,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{SEG_GROUP_SETTING} is {value:?}, expected 1/true/on or 0/false/off"),
+                ));
+            }
+        },
+    };
+    Ok((reuse, group))
+}
+
+fn enqueue_contiguous_appends(
+    store: &mut SegmentStore,
+    queue: &mut VecDeque<DiskOp>,
+    steps: &mut Vec<Step>,
+) {
+    while matches!(queue.front(), Some(DiskOp::Append { .. })) {
+        let Some(DiskOp::Append { first, frame }) = queue.pop_front() else {
+            break;
+        };
+        if store.enqueue_append(first, frame.clone()).is_ok() {
+            let last = decode_replica_batch_header(&frame).map_or(u64::MAX, |(h, _)| h.last().0);
+            steps.push(Step::Writes { first, last });
+        } else {
+            queue.push_front(DiskOp::Append { first, frame });
+            break;
+        }
+    }
+}
 
 /// Which store each replica of a group keeps its log in.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -111,6 +164,9 @@ enum Inner {
     Segments {
         store: Box<SegmentStore>,
         pending: Option<segments::Pending>,
+        group_appends: bool,
+        grouping: bool,
+        ready_dones: VecDeque<DiskDone>,
     },
 }
 
@@ -296,19 +352,69 @@ impl ReplicaStore {
                 (inner, boot, stats)
             }
             LogStore::Segments(shape) => {
-                let (mut store, boot, stats) = SegmentStore::boot(log, meta, shape)?;
+                let (reuse_segments, group_appends) = segment_env_options()?;
+                let mut config = SegmentConfig {
+                    reuse_segments,
+                    data_sync_writes: true,
+                    ..SegmentConfig::default()
+                };
+                if config.max_in_flight_bytes < shape.unit() {
+                    config.max_in_flight_bytes = shape.unit();
+                }
+                let (mut store, boot, stats) =
+                    SegmentStore::boot_with_config(log, meta, shape, config)?;
                 store.keep_snapshots(snap)?;
                 store.track_held();
-                store.poll_writes();
+                store.enable_data_sync_writes();
                 let inner = Inner::Segments {
                     store: Box::new(store),
                     pending: None,
+                    group_appends,
+                    grouping: false,
+                    ready_dones: VecDeque::new(),
                 };
                 (inner, boot, stats)
             }
         };
         let sb_area = boot.area.clone();
-        let store = ReplicaStore {
+        Ok((Self::wrap(inner, disk, seed, latency, sb_area), boot, stats))
+    }
+
+    /// Opens a segment-backed replica store with explicit [`SegmentConfig`]
+    /// options (pooled segment reuse, data-sync writes, and grouped append
+    /// bounds) and optional stepped append grouping.
+    pub fn boot_segments_with_config(
+        disk: &SimDisk,
+        shape: Shape,
+        config: SegmentConfig,
+        group_appends: bool,
+        seed: u64,
+        latency: (Nanos, Nanos),
+    ) -> io::Result<(ReplicaStore, Boot, BootStats)> {
+        let (log, meta) = (disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR));
+        let snap = disk.dir(CLUSTER_SNAP_DIR);
+        let (mut store, boot, stats) = SegmentStore::boot_with_config(log, meta, shape, config)?;
+        store.keep_snapshots(snap)?;
+        store.track_held();
+        let sb_area = boot.area.clone();
+        let inner = Inner::Segments {
+            store: Box::new(store),
+            pending: None,
+            group_appends,
+            grouping: false,
+            ready_dones: VecDeque::new(),
+        };
+        Ok((Self::wrap(inner, disk, seed, latency, sb_area), boot, stats))
+    }
+
+    fn wrap(
+        inner: Inner,
+        disk: &SimDisk,
+        seed: u64,
+        latency: (Nanos, Nanos),
+        sb_area: Option<Arc<[u8]>>,
+    ) -> ReplicaStore {
+        ReplicaStore {
             inner,
             disk: disk.clone(),
             rng: Rng::new(seed),
@@ -329,8 +435,7 @@ impl ReplicaStore {
             appending: false,
             grant_tidy: false,
             failed_told: false,
-        };
-        Ok((store, boot, stats))
+        }
     }
 
     /// Takes an operation at time `now`. It starts at once if nothing else
@@ -446,6 +551,104 @@ impl ReplicaStore {
         self.sb_answered_with_area
     }
 
+    fn is_group_active(&self) -> bool {
+        matches!(
+            &self.inner,
+            Inner::Segments {
+                grouping,
+                ready_dones,
+                ..
+            } if *grouping || !ready_dones.is_empty()
+        )
+    }
+
+    fn finish_group_done(&mut self, done: DiskDone, now: Nanos) -> Option<DiskDone> {
+        self.over = false;
+        self.sb_answered_with_area = false;
+        self.sb_answered = None;
+        if done == DiskDone::Failed {
+            self.failed_told = true;
+            self.queue.clear();
+            if let Inner::Segments {
+                grouping,
+                ready_dones,
+                ..
+            } = &mut self.inner
+            {
+                *grouping = false;
+                ready_dones.clear();
+            }
+            self.due = None;
+            return Some(DiskDone::Failed);
+        }
+        let (more_ready, still_grouping) = match &self.inner {
+            Inner::Segments {
+                grouping,
+                ready_dones,
+                ..
+            } => (!ready_dones.is_empty(), *grouping),
+            Inner::Batches { .. } => (false, false),
+        };
+        if more_ready {
+            self.due = Some(now);
+        } else if still_grouping {
+            self.due = Some(now + self.delay());
+        } else {
+            self.due = None;
+            self.grant_tidy = true;
+            self.start_next(now);
+        }
+        Some(done)
+    }
+
+    fn advance_group(&mut self, now: Nanos) -> Option<DiskDone> {
+        let cached = match &mut self.inner {
+            Inner::Segments { ready_dones, .. } => ready_dones.pop_front(),
+            Inner::Batches { .. } => None,
+        };
+        if let Some(done) = cached {
+            return self.finish_group_done(done, now);
+        }
+        self.disk.clock().advance_to(now);
+        let before = self.disk.stats().stalled_nanos;
+        let (empty, still_grouping) = match &mut self.inner {
+            Inner::Segments {
+                store,
+                grouping,
+                ready_dones,
+                ..
+            } => {
+                if !store.stopped() {
+                    enqueue_contiguous_appends(store, &mut self.queue, &mut self.steps);
+                }
+                let step = store.step_appends();
+                ready_dones.extend(step.done.into_iter().map(|(_, d)| d));
+                *grouping = step.active;
+                (ready_dones.is_empty(), *grouping)
+            }
+            Inner::Batches { .. } => (true, false),
+        };
+        let stalled = self.disk.stats().stalled_nanos - before;
+        if empty {
+            if still_grouping {
+                self.due = Some(now + stalled + self.delay());
+            } else {
+                self.due = None;
+                self.start_next(now);
+            }
+            return None;
+        }
+        if stalled > 0 {
+            self.due = Some(now + stalled);
+            return None;
+        }
+        let done = match &mut self.inner {
+            Inner::Segments { ready_dones, .. } => ready_dones.pop_front(),
+            Inner::Batches { .. } => None,
+        }?;
+        self.finish_group_done(done, now)
+    }
+
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done, once the calls of
     /// its last step have taken the time they stalled for; the next
@@ -454,6 +657,9 @@ impl ReplicaStore {
     /// write that hangs holds the operation for as long as the store runs.
     pub fn advance(&mut self, now: Nanos) -> Option<DiskDone> {
         self.due?;
+        if self.is_group_active() {
+            return self.advance_group(now);
+        }
         let done = match self.answer.take() {
             Some(done) => done,
             None => {
@@ -461,7 +667,9 @@ impl ReplicaStore {
                     Inner::Batches { store, pending, .. } => {
                         pending.as_mut().map(|p| store.step(p))
                     }
-                    Inner::Segments { store, pending } => pending.as_mut().map(|p| store.step(p)),
+                    Inner::Segments { store, pending, .. } => {
+                        pending.as_mut().map(|p| store.step(p))
+                    }
                 });
                 match stepped.flatten() {
                     None => {
@@ -556,6 +764,49 @@ impl ReplicaStore {
         let Some(op) = self.queue.pop_front() else {
             return;
         };
+        let op = if !self.stopped()
+            && matches!(
+                &self.inner,
+                Inner::Segments {
+                    group_appends: true,
+                    ..
+                }
+            )
+            && let DiskOp::Append { first, frame } = op
+        {
+            self.disk.clock().advance_to(now);
+            let before = self.disk.stats().stalled_nanos;
+            let enqueued = match &mut self.inner {
+                Inner::Segments {
+                    store,
+                    grouping,
+                    ready_dones,
+                    ..
+                } => {
+                    if store.enqueue_append(first, frame.clone()).is_ok() {
+                        let last = decode_replica_batch_header(&frame)
+                            .map_or(u64::MAX, |(h, _)| h.last().0);
+                        self.steps.push(Step::Writes { first, last });
+                        enqueue_contiguous_appends(store, &mut self.queue, &mut self.steps);
+                        let step = store.step_appends();
+                        ready_dones.extend(step.done.into_iter().map(|(_, d)| d));
+                        *grouping = step.active;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inner::Batches { .. } => false,
+            };
+            if enqueued {
+                let stalled = self.disk.stats().stalled_nanos - before;
+                self.due = Some(now + stalled + self.delay());
+                return;
+            }
+            DiskOp::Append { first, frame }
+        } else {
+            op
+        };
         self.appending = matches!(op, DiskOp::Append { .. });
         self.writing_over = matches!(op, DiskOp::Overwrite { .. });
         self.sb_writing = match &op {
@@ -593,7 +844,7 @@ impl ReplicaStore {
         }
         let ((), stalled) = self.on_disk(now, |inner| match inner {
             Inner::Batches { store, pending, .. } => *pending = Some(store.begin(op)),
-            Inner::Segments { store, pending } => *pending = Some(store.begin(op)),
+            Inner::Segments { store, pending, .. } => *pending = Some(store.begin(op)),
         });
         self.due = Some(now + stalled + self.delay());
     }
@@ -602,7 +853,7 @@ impl ReplicaStore {
     fn start_tidy(&mut self, now: Nanos) -> bool {
         let (started, stalled) = self.on_disk(now, |inner| match inner {
             Inner::Batches { .. } => false,
-            Inner::Segments { store, pending } => match store.begin_tidy() {
+            Inner::Segments { store, pending, .. } => match store.begin_tidy() {
                 Some(p) => {
                     *pending = Some(p);
                     true
@@ -1377,6 +1628,191 @@ mod tests {
             let (chk3, m3) = check_replica_batch(on_disk[2].1.as_ref().unwrap()).unwrap();
             assert!(!m3);
             assert_eq!(batch_header_hash(&chk3, false), h3);
+        }
+    }
+
+    #[test]
+    fn segment_store_stepped_grouping_reuse_and_crashes_keep_every_acked_batch() {
+        let shape = Shape::new(4096, 12, LogSecret::new(0x51a7_c0de_1234_5678), SIM_CLUSTER)
+            .expect("valid test segment shape");
+        let cfg = SegmentConfig {
+            reuse_segments: 2,
+            data_sync_writes: true,
+            ..SegmentConfig::default()
+        };
+
+        // Steady-state grouping coalesces queued appends, shares marks, and
+        // reuses released segments from `.rpool`.
+        let disk = SimDisk::new(41, SimClock::new(0));
+        ReplicaStore::format(&disk, LogStore::Segments(shape), SIM_CLUSTER, 0).unwrap();
+        let (mut store, _, _) =
+            ReplicaStore::boot_segments_with_config(&disk, shape, cfg, true, 11, (5, 15)).unwrap();
+        let mut parent = 0u64;
+        let payload = vec![b'x'; 2500];
+        // Enqueue 3 batches first so wave 1 leaves free units inside segment 0,
+        // then enqueue batches 4..=18 once segment 0 preparation finishes and
+        // wave 1 is in flight so wave 2 piggybacks wave 1's completion mark.
+        for first in 1..=3u64 {
+            let (bytes, hash) = frame(first, parent, &[&payload]);
+            parent = hash;
+            store.give(
+                DiskOp::Append {
+                    first,
+                    frame: bytes,
+                },
+                0,
+            );
+        }
+        let mut now = 0u64;
+        let mut dones = Vec::new();
+        while store.counters().prepared == 0 {
+            let due = store.due().expect("preparation in flight");
+            now = now.max(due);
+            if let Some(d) = store.advance(now) {
+                dones.push(d);
+            }
+        }
+        for first in 4..=18u64 {
+            let (bytes, hash) = frame(first, parent, &[&payload]);
+            parent = hash;
+            store.give(
+                DiskOp::Append {
+                    first,
+                    frame: bytes,
+                },
+                now,
+            );
+        }
+        while let Some(due) = store.due() {
+            now = now.max(due);
+            if let Some(d) = store.advance(now) {
+                dones.push(d);
+            }
+        }
+        assert_eq!(dones, vec![DiskDone::Done; 18]);
+        let mid = store.counters();
+        assert_eq!(mid.grouped_batches, 18);
+        assert!(mid.groups_submitted < 18, "expected coalescing: {mid:?}");
+        assert!(
+            mid.max_group_size >= 2,
+            "expected multi-batch wave: {mid:?}"
+        );
+        assert!(mid.shared_marks >= 1, "expected shared mark: {mid:?}");
+
+        store.give(DiskOp::Release { upto: 12 }, now);
+        let mut rel_dones = Vec::new();
+        while let Some(due) = store.due() {
+            now = now.max(due);
+            if let Some(d) = store.advance(now) {
+                rel_dones.push(d);
+            }
+        }
+        assert_eq!(rel_dones, vec![DiskDone::Done]);
+        // Append enough batches to roll past the already-prepared spare segment
+        // and settle preparation of the following segment from `.rpool`.
+        for first in 19..=40u64 {
+            let (bytes, hash) = frame(first, parent, &[&payload]);
+            parent = hash;
+            store.give(
+                DiskOp::Append {
+                    first,
+                    frame: bytes,
+                },
+                now,
+            );
+        }
+        let mut tail_dones = Vec::new();
+        while let Some(due) = store.due() {
+            now = now.max(due);
+            if let Some(d) = store.advance(now) {
+                tail_dones.push(d);
+            }
+        }
+        assert_eq!(tail_dones, vec![DiskDone::Done; 22]);
+        let after = store.counters();
+        assert!(
+            after.segments_reused >= 1,
+            "expected pooled segment reuse after release: {after:?}"
+        );
+        drop(store);
+
+        // Crash matrix under torn sectors and write/sync faults: no
+        // acknowledged batch is ever lost, and a failed write halts cleanly.
+        for seed in 1..=20u64 {
+            let disk = SimDisk::new(1000 + seed, SimClock::new(0));
+            disk.set_faults(zr_io::Faults {
+                latency: (1, 10),
+                crash_keep: (1, 3),
+                crash_tear: (1, 2),
+                write_fail: if seed.is_multiple_of(5) {
+                    (1, 12)
+                } else {
+                    (0, 1)
+                },
+                sync_fail: if seed.is_multiple_of(7) {
+                    (1, 12)
+                } else {
+                    (0, 1)
+                },
+                ..zr_io::Faults::default()
+            });
+            ReplicaStore::format(&disk, LogStore::Segments(shape), SIM_CLUSTER, 0).unwrap();
+            let (mut store, _, _) =
+                ReplicaStore::boot_segments_with_config(&disk, shape, cfg, true, seed, (2, 9))
+                    .unwrap();
+            let mut h = 0u64;
+            for first in 1..=8u64 {
+                let (bytes, next_h) = frame(first, h, &[b"sim-group-record"]);
+                h = next_h;
+                store.give(
+                    DiskOp::Append {
+                        first,
+                        frame: bytes,
+                    },
+                    first * 3,
+                );
+            }
+            let mut acked = 0u64;
+            let mut failed = false;
+            let mut now = 24u64;
+            let stop_step = (seed as usize * 3) % 19 + 1;
+            for _ in 0..stop_step {
+                let Some(due) = store.due() else {
+                    break;
+                };
+                now = now.max(due);
+                if let Some(done) = store.advance(now) {
+                    match done {
+                        DiskDone::Done => {
+                            assert!(!failed, "seed {seed}: ack after failure");
+                            acked += 1;
+                        }
+                        DiskDone::Failed => {
+                            failed = true;
+                            assert!(store.stopped(), "seed {seed}: not stopped on failure");
+                            assert!(
+                                store.due().is_none(),
+                                "seed {seed}: scheduled after failure"
+                            );
+                            break;
+                        }
+                        other => panic!("seed {seed}: unexpected done {other:?}"),
+                    }
+                }
+            }
+            drop(store);
+            disk.set_faults(zr_io::Faults::default());
+            disk.crash();
+            let (_, reboot, _) =
+                ReplicaStore::boot_segments_with_config(&disk, shape, cfg, true, seed + 99, (2, 9))
+                    .unwrap();
+            let present: Vec<u64> = reboot.batches.iter().map(|b| b.first).collect();
+            for expected in 1..=acked {
+                assert!(
+                    present.contains(&expected),
+                    "seed {seed}: acknowledged batch {expected} missing after crash (acked={acked}, present={present:?})"
+                );
+            }
         }
     }
 }
