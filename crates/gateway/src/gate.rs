@@ -938,9 +938,13 @@ impl<B: Backend> Gateway<B> {
             ));
         }
 
-        // The connection's own bookkeeping. A check may rewrite the key, so
-        // the one the client sent is kept.
-        let sent = message.key.clone();
+        // The connection's own bookkeeping. Only subscriptions retain the key
+        // the client sent (a check may rewrite it before routing).
+        let sent = if message.kind == Kind::Subscribe {
+            message.key.clone()
+        } else {
+            Bytes::new()
+        };
         let mut ending = None;
         match message.kind {
             Kind::Unsubscribe => match state.subs.get(&message.request) {
@@ -985,10 +989,7 @@ impl<B: Backend> Gateway<B> {
                     self.stats.bookkeeping += 1;
                     return Err(Refusal::new(
                         RefusalCode::RateLimited,
-                        format!(
-                            "this connection already holds {} subscriptions, the most it may",
-                            state.subs.len()
-                        ),
+                        "this connection has reached its subscription limit",
                     ));
                 }
             }
@@ -999,10 +1000,7 @@ impl<B: Backend> Gateway<B> {
         if ending.is_none() && state.in_flight as usize >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             let mut refusal = Refusal::overloaded(1);
-            refusal.detail = format!(
-                "this connection has {} requests waiting for an answer, the most it may",
-                state.in_flight
-            );
+            refusal.detail = "this connection has reached its in-flight request limit".into();
             return Err(refusal);
         }
 
@@ -1072,7 +1070,11 @@ impl<B: Backend> Gateway<B> {
 
         let kind = message.kind;
         let request = message.request;
-        let key = message.key.clone();
+        let key = if kind == Kind::Subscribe {
+            message.key.clone()
+        } else {
+            Bytes::new()
+        };
         // A subscription lasts as long as the client likes, so what is kept
         // for it is charged to the server's budget, and a subscribe the
         // budget has no room for is refused before anything is queued
