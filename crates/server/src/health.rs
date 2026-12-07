@@ -74,6 +74,22 @@ impl ServerHealth {
         }
         health
     }
+
+    /// Reads what every edge last wrote of itself and appends any dead
+    /// partition residents under indices `edges.len() + partition`.
+    pub(crate) fn read_with_residents(
+        edges: &[Mutex<EdgeHealth>],
+        residents: &[Mutex<Option<String>>],
+    ) -> ServerHealth {
+        let mut health = ServerHealth::read(edges);
+        let base = edges.len();
+        for (partition, slot) in residents.iter().enumerate() {
+            if let Some(reason) = slot.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                health.dead.push((base + partition, reason.clone()));
+            }
+        }
+        health
+    }
 }
 
 /// Answers `GET /healthz` from the runtime's health and the server's own:
@@ -90,16 +106,19 @@ impl ServerHealth {
 pub(crate) struct HealthBinding {
     health: Box<dyn Fn() -> Health + Send + Sync>,
     edges: Arc<[Mutex<EdgeHealth>]>,
+    residents: Arc<[Mutex<Option<String>>]>,
 }
 
 impl HealthBinding {
     pub(crate) fn new(
         health: impl Fn() -> Health + Send + Sync + 'static,
         edges: Arc<[Mutex<EdgeHealth>]>,
+        residents: Arc<[Mutex<Option<String>>]>,
     ) -> HealthBinding {
         HealthBinding {
             health: Box::new(health),
             edges,
+            residents,
         }
     }
 }
@@ -298,7 +317,7 @@ impl HttpBinding for HealthBinding {
             );
         }
         let health = (self.health)();
-        let server = ServerHealth::read(&self.edges);
+        let server = ServerHealth::read_with_residents(&self.edges, &self.residents);
         let status = if stopped(&health, &server) { 503 } else { 200 };
         Step::Respond(
             HttpResponse::json(status, health_json(&health, &server))

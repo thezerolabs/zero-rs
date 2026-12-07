@@ -18,6 +18,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
@@ -30,7 +32,8 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use quinn_udp::{EcnCodepoint, RecvMeta, UdpSockRef, UdpSocketState};
 use zr_base::Slab;
 use zr_base::slab::slot;
-use zr_core::{App, Nanos, Refusal, RefusalCode};
+use zr_core::{App, Nanos, PartitionId, Refusal, RefusalCode};
+use zr_gateway::carrier::AttachedLimits;
 use zr_gateway::{
     Budget, Carrier, Charge, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
     Outbound, Read as StreamRead, Reply, RequestId, StreamError, StreamId, StreamKind, Taken,
@@ -55,9 +58,10 @@ use zr_wire::WireCarrier;
 use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::{EdgeFailure, Protocol};
 use crate::conn::{Choice, Conn, Flush, Held, Phase, READ_CHUNK, Upgrade};
+use crate::dock::{DockedConn, PlaceGuard, ResidentBlock, ReturnQueue, ReturnTicket};
 use crate::door::{Full, Source, Sources};
 use crate::server::{Change, Shared};
-use crate::share::Sharing;
+use crate::share::{FrameAllowance, Sharing};
 use crate::stats::{EdgeBlock, EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
 use crate::udp::{Reads, Turn};
@@ -150,6 +154,9 @@ pub(crate) struct EdgeParts<A: App> {
     /// HTTP/3.
     pub(crate) steer: Option<Steer>,
     pub(crate) shared: Arc<Shared>,
+    /// Per-edge queue where partition residents return accounting tickets when
+    /// lent attached connections close.
+    pub(crate) returns: Arc<ReturnQueue>,
     /// Whole-pool charge held against `shared.budget` for this edge's
     /// [`BlockPool`], released automatically when the edge ends.
     pub(crate) pool_charge: Charge,
@@ -543,6 +550,34 @@ struct PendingWrites {
     spare: Vec<VecDeque<Wait>>,
 }
 
+/// Where a serving thread records request latency samples: either an edge
+/// thread's [`EdgeBlock`] or a partition resident's [`ResidentBlock`].
+#[derive(Copy, Clone)]
+enum LatencyTarget<'a> {
+    Edge(&'a EdgeBlock),
+    Resident(&'a ResidentBlock),
+}
+
+impl LatencyTarget<'_> {
+    fn record_latency(self, nanos: u64) {
+        match self {
+            LatencyTarget::Edge(block) => block.record_latency(nanos),
+            LatencyTarget::Resident(block) => block.record_latency(nanos),
+        }
+    }
+}
+
+fn latency_target<'a>(
+    resident_partition: Option<PartitionId>,
+    index: usize,
+    shared: &'a Shared,
+) -> LatencyTarget<'a> {
+    match resident_partition {
+        Some(partition) => LatencyTarget::Resident(&shared.resident_stats[partition as usize]),
+        None => LatencyTarget::Edge(&shared.edge_stats[index]),
+    }
+}
+
 impl PendingWrites {
     fn has(&self, id: u64) -> bool {
         self.one.is_some_and(|(k, _)| k == id) || self.more.contains_key(&id)
@@ -583,7 +618,7 @@ impl PendingWrites {
         }
     }
 
-    fn record_all(&mut self, id: u64, done: Nanos, block: &EdgeBlock) {
+    fn record_all(&mut self, id: u64, done: Nanos, block: LatencyTarget<'_>) {
         if let Some((k, wait)) = self.one
             && k == id
         {
@@ -606,7 +641,7 @@ impl PendingWrites {
         link_empty: bool,
         out_remaining: usize,
         clock: &SystemClock,
-        block: &EdgeBlock,
+        block: LatencyTarget<'_>,
     ) {
         if !self.has(id) {
             return;
@@ -659,7 +694,7 @@ impl PendingWrites {
         state: FlushState,
         finished: &mut Vec<Nanos>,
         clock: &SystemClock,
-        block: &EdgeBlock,
+        block: LatencyTarget<'_>,
     ) {
         if flush.failed || state.write_failed {
             finished.clear();
@@ -699,8 +734,11 @@ fn take_sniff_started(list: &mut Vec<(u64, Nanos)>, id: u64) -> Option<Nanos> {
     Some(list.swap_remove(pos).1)
 }
 
-/// An edge thread's loop.
-struct Edge<A: App> {
+/// An edge thread's loop, or (when `resident_partition` is `Some`) the
+/// network driver owned by a partition thread's [`ServerResident`].
+///
+/// [`ServerResident`]: crate::resident::ServerResident
+pub(crate) struct Edge<A: App> {
     poll: Poll,
     listeners: Vec<Option<(Protocol, TcpListener)>>,
     shm_listener: Option<UnixListener>,
@@ -809,6 +847,19 @@ struct Edge<A: App> {
     quic_finished: Vec<Vec<(u64, Nanos)>>,
     /// First-byte times for plain-HTTP connections paused mid-sniff (1-3 bytes).
     sniff_started: Vec<(u64, Nanos)>,
+    /// Partition served directly when running as a partition resident (`None`
+    /// on ordinary edge threads).
+    resident_partition: Option<PartitionId>,
+    /// Queue receiving return tickets when lent attached connections close.
+    returns: Arc<ReturnQueue>,
+    /// Scratch buffer for draining `returns`.
+    returned_scratch: Vec<ReturnTicket>,
+    /// Number of connections currently lent from this edge to partition
+    /// residents, still counted against `max_connections` and `Sources`.
+    lent: usize,
+    /// Per-connection dock place guards held by a partition resident, kept in
+    /// a side table so `size_of::<Conn>()` stays unchanged.
+    attached_guards: HashMap<u64, PlaceGuard>,
 }
 
 /// The body of an edge thread: runs the edge until the server stops, and
@@ -826,9 +877,12 @@ struct Edge<A: App> {
 pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
     let index = parts.index;
     let shared = parts.shared.clone();
+    let returns = parts.returns.clone();
     // The edge and all it holds are dropped in there, whichever way it
     // ends, before anything is said of it.
     let ran = catch_unwind(AssertUnwindSafe(|| run(parts)));
+    // Stop accumulating return tickets from residents once this edge is gone.
+    returns.close();
     // Changes for its checks are no longer taken, and those that wait are
     // let go, so that a call waiting for them learns the edge is gone.
     shared.inboxes[index].close();
@@ -854,6 +908,11 @@ pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
         shared.stop.store(true, Ordering::SeqCst);
         for waker in wakers.iter() {
             let _ = waker.wake();
+        }
+        if let Some(docks) = &shared.docks {
+            for dock in docks.iter() {
+                dock.wake_partition();
+            }
         }
     }
 }
@@ -919,6 +978,7 @@ struct ServeAllowance<'a> {
     read: &'a mut usize,
     write: &'a mut Option<usize>,
     flush: &'a mut usize,
+    frames: Option<&'a mut FrameAllowance>,
 }
 
 /// Encoded byte estimate of one [`Delivery`] for turn outcome budgeting,
@@ -1022,12 +1082,18 @@ impl<A: App> Edge<A> {
             quic,
             steer,
             shared,
+            returns,
             pool_charge,
             memory,
         } = parts;
         let app = port.app().clone();
-        let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone())
-            .with_budget(shared.budget.clone());
+        let docks = shared.docks.clone();
+        let gateway = Gateway::new(
+            EdgeBackend::new(port, docks),
+            checks,
+            shared.config.limits.clone(),
+        )
+        .with_budget(shared.budget.clone());
         let conns = Slab::new(table_limit(shared.config.max_connections));
         let pool = BlockPool::new(shared.config.pool_bytes());
         let rx = if quic.is_empty() {
@@ -1090,12 +1156,171 @@ impl<A: App> Edge<A> {
             pending_writes: PendingWrites::default(),
             quic_finished,
             sniff_started: Vec::new(),
+            resident_partition: None,
+            returns,
+            returned_scratch: Vec::new(),
+            lent: 0,
+            attached_guards: HashMap::new(),
         };
         (edge, memory)
     }
 
-    fn now(&self) -> Nanos {
+    /// Constructs a partition-resident edge driver with no listeners, no QUIC,
+    /// no buffer pool, and a slab sized for `max_attached`.
+    pub(crate) fn for_resident(
+        partition: PartitionId,
+        index: usize,
+        poll: Poll,
+        port: EdgePort<A>,
+        checks: Checks,
+        shared: Arc<Shared>,
+    ) -> Edge<A> {
+        let app = port.app().clone();
+        let gateway = Gateway::new(
+            EdgeBackend::new(port, None),
+            checks,
+            shared.config.limits.clone(),
+        )
+        .with_budget(shared.budget.clone());
+        let conns = Slab::new(table_limit(shared.config.max_attached));
+        let trusted_at = shared.certificates.trusted();
+        Edge {
+            poll,
+            listeners: Vec::new(),
+            shm_listener: None,
+            shm_accepting: false,
+            shm_spin: Vec::new(),
+            gateway,
+            app,
+            conns,
+            quic: Vec::new(),
+            steer: None,
+            qready: Vec::new(),
+            quic_more: false,
+            tx: Vec::new(),
+            rx: Vec::new(),
+            metas: [RecvMeta::default(); RX_SLOTS],
+            timers: BTreeSet::new(),
+            ready: VecDeque::new(),
+            write_ready: VecDeque::new(),
+            deferred_outcome: None,
+            delivered_conns: Vec::new(),
+            deferred_queue: Vec::new(),
+            gateway_closed_total: 0,
+            subscriptions_dropped_total: 0,
+            pool: BlockPool::disabled(),
+            _pool_charge: Charge::new(),
+            pool_read_waiters: VecDeque::new(),
+            pool_write_waiters: VecDeque::new(),
+            shared,
+            buf: vec![0; READ_CHUNK],
+            reply_buf: Vec::new(),
+            draining: None,
+            to_close: Vec::new(),
+            more_outcomes: false,
+            accept_again: None,
+            accepting: Vec::new(),
+            sources: Sources::new(None),
+            failing: Vec::new(),
+            index,
+            web: Arc::new(WebTally::new()),
+            counts: EdgeCounts::default(),
+            published: EdgeCounts::default(),
+            trusted_at,
+            recheck_later: HashSet::new(),
+            changes: Vec::new(),
+            last_change: 0,
+            lapsed: Vec::new(),
+            finished: Vec::new(),
+            pending_writes: PendingWrites::default(),
+            quic_finished: Vec::new(),
+            sniff_started: Vec::new(),
+            resident_partition: Some(partition),
+            returns: Arc::new(ReturnQueue::new()),
+            returned_scratch: Vec::new(),
+            lent: 0,
+            attached_guards: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn now(&self) -> Nanos {
         self.shared.clock.now()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_fd(&self) -> RawFd {
+        self.poll.as_raw_fd()
+    }
+
+    pub(crate) fn poll_wait(&mut self, events: &mut Events, timeout: Duration) -> io::Result<()> {
+        self.poll.poll(events, Some(timeout))
+    }
+
+    pub(crate) fn take_port(&mut self) -> Option<EdgePort<A>> {
+        self.gateway.backend_mut().take_port()
+    }
+
+    pub(crate) fn resident_port_sleep(&mut self) -> bool {
+        self.gateway.backend_mut().sleep_port()
+    }
+
+    pub(crate) fn resident_port_awake(&self) {
+        self.gateway.backend().awake_port();
+    }
+
+    pub(crate) fn has_hand_out_backlog(&self) -> bool {
+        self.more_outcomes || self.deferred_outcome.is_some() || !self.write_ready.is_empty()
+    }
+
+    pub(crate) fn has_resident_pending_work(&self, now: Nanos) -> bool {
+        self.has_more_at(now)
+            || self.gateway.backend().undropped() > 0
+            || self.shared.inboxes[self.index].waiting()
+    }
+
+    pub(crate) fn next_resident_deadline(&self, now: Nanos) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        let mut clamp = |dur: Duration| {
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(dur),
+                None => dur,
+            });
+        };
+        if let Some(at) = self.gateway.next_lapse() {
+            let wall = self.shared.clock.wall();
+            clamp(Duration::from_nanos(at.0.saturating_sub(wall.0)));
+        }
+        if let Some(&(at, _)) = self.timers.first() {
+            clamp(Duration::from_nanos(at.saturating_sub(now)));
+        }
+        if self.gateway.backend().undropped() > 0 {
+            clamp(Duration::from_millis(1));
+        }
+        if let Some(at) = self.draining {
+            clamp(Duration::from_millis(5).min(Duration::from_nanos(at.saturating_sub(now))));
+        }
+        soonest
+    }
+
+    pub(crate) fn begin_resident_drain(&mut self) {
+        let now = self.now();
+        if self.draining.is_none() {
+            self.begin_drain(now);
+        }
+        self.drain_step(now);
+    }
+
+    pub(crate) fn resident_drain_finished(&self) -> bool {
+        self.draining
+            .is_some_and(|deadline| self.conns.is_empty() || self.now() >= deadline)
+    }
+
+    pub(crate) fn resident_attached_count(&self) -> usize {
+        self.conns.len()
+    }
+
+    pub(crate) fn resident_foreign_routed(&self) -> u64 {
+        self.gateway.backend().foreign_routed
     }
 
     fn close_gateway_state(&mut self, state: &mut ConnState) {
@@ -1115,6 +1340,7 @@ impl<A: App> Edge<A> {
             || self.accepting.contains(&true)
             || self.shm_accepting
             || !self.shm_spin.is_empty()
+            || self.returns.has_pending()
     }
 
     fn has_more_at(&self, now: Nanos) -> bool {
@@ -1255,7 +1481,28 @@ impl<A: App> Edge<A> {
         Ok(count)
     }
 
+    fn reclaim_returned(&mut self) {
+        if !self.returns.has_pending() {
+            return;
+        }
+        self.returned_scratch.clear();
+        self.returns.drain(&mut self.returned_scratch);
+        for ticket in self.returned_scratch.drain(..) {
+            self.lent = self.lent.saturating_sub(1);
+            self.sources.leave(ticket.source);
+            if let Some(label) = ticket.label {
+                self.counts.closed(label);
+            }
+        }
+        if self.resident_partition.is_none()
+            && let Some(slot) = self.shared.edge_lent.get(self.index)
+        {
+            slot.store(self.lent, Ordering::Relaxed);
+        }
+    }
+
     fn step_unbounded(&mut self, events: &Events) -> edge_turn::TurnReport {
+        self.reclaim_returned();
         let before_closed = self.gateway_closed_total;
         let before_subs = self.subscriptions_dropped_total;
         let mut report = edge_turn::TurnReport::default();
@@ -1297,6 +1544,7 @@ impl<A: App> Edge<A> {
         wait: Option<Duration>,
         budget: Option<edge_turn::TakeInBudget>,
     ) -> Result<edge_turn::TurnReport, String> {
+        self.reclaim_returned();
         let before_closed = self.gateway_closed_total;
         let before_subs = self.subscriptions_dropped_total;
         let mut report = edge_turn::TurnReport::default();
@@ -1317,11 +1565,116 @@ impl<A: App> Edge<A> {
         self.recheck_trust(now);
         self.queue_shm_spin();
         self.serve_ready(now, budget, &mut report);
-        self.gateway.backend_mut().port.flush();
+        self.gateway.backend_mut().flush_port();
         report.gateway_closed = self.gateway_closed_total - before_closed;
         report.subscriptions_dropped = self.subscriptions_dropped_total - before_subs;
         report.has_more = self.has_more_at(now);
         Ok(report)
+    }
+
+    /// Runs one budgeted take-in turn for a partition resident: polls or
+    /// dispatches retained readiness events, takes check changes and lapses,
+    /// adopts connections popped from its dock, fires due timers, serves ready
+    /// connections under `budget` and `frame_budget` (with optional
+    /// per-connection pause for backed-up connections), and flushes
+    /// cross-partition sends.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "resident take-in bundles poller state, adopted connections, turn budgets, and attached limits"
+    )]
+    pub(crate) fn resident_take_in(
+        &mut self,
+        events: &mut Events,
+        do_poll: bool,
+        has_retained_events: bool,
+        adopted: &mut Vec<DockedConn>,
+        budget: edge_turn::TakeInBudget,
+        frame_budget: &mut FrameAllowance,
+        pause_backed_up: bool,
+        attached_limits: AttachedLimits,
+    ) -> Result<(bool, edge_turn::TurnReport), String> {
+        let before_closed = self.gateway_closed_total;
+        let before_subs = self.subscriptions_dropped_total;
+        let mut report = edge_turn::TurnReport::default();
+        let mut worked = false;
+        if do_poll {
+            if self.poll_once(events, Some(Duration::ZERO), true)? > 0 {
+                worked = true;
+            }
+        } else if has_retained_events {
+            if !events.is_empty() {
+                worked = true;
+            }
+            self.dispatch_events(events, true);
+        }
+        let now = self.now();
+        self.gateway.set_time(now, self.shared.clock.wall());
+        if self.shared.inboxes[self.index].waiting() {
+            self.take_changes();
+            worked = true;
+        }
+        if self.gateway.lapsing() {
+            self.end_lapsed(now);
+            worked = true;
+        }
+        let mut write_rem = Some(budget.max_write_bytes);
+        let mut flush_rem = budget.max_flush_bytes;
+        for docked in adopted.drain(..) {
+            self.adopt_conn(
+                docked,
+                attached_limits,
+                now,
+                &mut write_rem,
+                &mut flush_rem,
+                frame_budget,
+                &mut report,
+            );
+            worked = true;
+        }
+        if self.draining.is_some() && !self.to_close.is_empty() {
+            self.drain_step(now);
+            worked = true;
+        }
+        self.fire_timers(now, Some(budget.max_timers), &mut report);
+        self.recheck_trust(now);
+        self.serve_ready_resident(
+            now,
+            budget,
+            &mut write_rem,
+            &mut flush_rem,
+            frame_budget,
+            pause_backed_up,
+            &mut report,
+        );
+        self.gateway.backend_mut().flush_port();
+        report.gateway_closed = self.gateway_closed_total - before_closed;
+        report.subscriptions_dropped = self.subscriptions_dropped_total - before_subs;
+        report.has_more = self.has_more_at(now);
+        if report.timers_fired > 0
+            || report.connections_served > 0
+            || report.bytes_read > 0
+            || report.plaintext_written > 0
+            || report.socket_written > 0
+            || report.gateway_closed > 0
+        {
+            worked = true;
+        }
+        Ok((worked, report))
+    }
+
+    /// Runs one budgeted hand-out turn for a partition resident, reporting
+    /// whether any work was performed.
+    pub(crate) fn resident_hand_out(
+        &mut self,
+        budget: edge_turn::HandOutBudget,
+    ) -> (bool, edge_turn::TurnReport) {
+        let report = self.hand_out(Some(budget));
+        let worked = report.outcomes_delivered > 0
+            || report.connections_served > 0
+            || report.plaintext_written > 0
+            || report.socket_written > 0
+            || report.gateway_closed > 0;
+        (worked, report)
     }
 
     /// Runs the hand-out half of a callable edge turn: pops and delivers
@@ -1350,14 +1703,14 @@ impl<A: App> Edge<A> {
         } else {
             self.serve_ready(now, None, &mut report);
         }
-        self.gateway.backend_mut().port.flush();
+        self.gateway.backend_mut().flush_port();
         report.gateway_closed = self.gateway_closed_total - before_closed;
         report.subscriptions_dropped = self.subscriptions_dropped_total - before_subs;
         report.has_more = self.has_more_at(now);
         report
     }
 
-    fn shutdown_now(&mut self) {
+    pub(crate) fn shutdown_now(&mut self) {
         let now = self.now();
         self.deferred_outcome = None;
         self.write_ready.clear();
@@ -1367,9 +1720,13 @@ impl<A: App> Edge<A> {
             self.drop_shm_conn(id, now);
             self.remove_quic(id);
         }
+        self.attached_guards.clear();
         if let Some(listener) = self.shm_listener.take() {
             let raw_fd = listener.as_raw_fd();
             let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+        }
+        if self.resident_partition.is_none() {
+            self.returns.close();
         }
         debug_assert_eq!(self.pool.in_use(), 0, "pool blocks leaked on edge shutdown");
         self.send_quic(now);
@@ -1400,13 +1757,12 @@ impl<A: App> Edge<A> {
             // The requests of the turn that has ended wake their partitions
             // now, with one fence for all of them, whether or not the edge
             // goes on at once (D265).
-            let port = &mut self.gateway.backend_mut().port;
-            port.flush();
-            let slept = wait != Some(Duration::ZERO) && port.sleep();
+            self.gateway.backend_mut().flush_port();
+            let slept = wait != Some(Duration::ZERO) && self.gateway.backend_mut().sleep_port();
             let wait = if slept { wait } else { Some(Duration::ZERO) };
             let polled = self.poll.poll(&mut events, wait);
             if slept {
-                self.gateway.backend().port.awake();
+                self.gateway.backend().awake_port();
             }
             #[cfg(test)]
             let polled = if self.shared.faults.poll_fails.swap(false, Ordering::Relaxed) {
@@ -1433,6 +1789,10 @@ impl<A: App> Edge<A> {
     /// Publishes the edge's counts for other threads, if they have changed
     /// since it last did (D452), and what it has to say of its health.
     fn publish(&mut self, now: Nanos) {
+        if self.resident_partition.is_some() {
+            return;
+        }
+        self.reclaim_returned();
         let mut counts = self.counts.clone();
         counts.gateway = self.gateway.stats().clone();
         counts.connections = self.held() as u64;
@@ -1531,7 +1891,7 @@ impl<A: App> Edge<A> {
                 wait = wait.min(Duration::from_nanos(at.saturating_sub(now)));
             }
         }
-        if self.gateway.backend().port.undropped() > 0 {
+        if self.gateway.backend().undropped() > 0 {
             // A drop is waiting for room in a partition's queue, and is sent
             // again when the port is polled.
             wait = wait.min(Duration::from_millis(1));
@@ -1545,8 +1905,9 @@ impl<A: App> Edge<A> {
         wait
     }
 
-    /// How many connections the edge holds: those in its table, and the
-    /// HTTP/3 connections too early in their handshake to be in it yet. TCP
+    /// How many connections the edge holds: those in its table, the HTTP/3
+    /// connections too early in their handshake to be in it yet, and any
+    /// attached connections lent to partition residents until they end. TCP
     /// and HTTP/3 share one limit.
     fn held(&self) -> usize {
         let early: usize = self
@@ -1554,7 +1915,7 @@ impl<A: App> Edge<A> {
             .iter()
             .map(|side| side.endpoint.connections().saturating_sub(side.ids.len()))
             .sum();
-        self.conns.len() + early
+        self.conns.len() + early + self.lent
     }
 
     fn listener_index(&self, token: Token) -> Option<usize> {
@@ -1588,6 +1949,7 @@ impl<A: App> Edge<A> {
     }
 
     fn admit_shm_socket(&mut self, stream: UnixStream, now: Nanos) {
+        self.reclaim_returned();
         let room = if self.held() < self.shared.config.max_connections {
             self.conns.vacant_key()
         } else {
@@ -1701,6 +2063,7 @@ impl<A: App> Edge<A> {
         peer: SocketAddr,
         now: Nanos,
     ) {
+        self.reclaim_returned();
         // Without room, for the edge holds as many connections as it may or
         // its table has no slot to give, the socket is closed with nothing
         // sent, and counted.
@@ -1803,7 +2166,10 @@ impl<A: App> Edge<A> {
             client_certificate: false,
         };
         let limits = self.shared.config.link;
-        let pooled = self.pool.is_enabled();
+        // Native TCP connections that may be handed over to a partition thread
+        // stay unpooled so no edge BlockPool block can cross threads.
+        let pooled = self.pool.is_enabled()
+            && !(self.shared.config.attach_to_partitions && protocol == Protocol::Native);
         let link: Box<dyn ByteLink + Send> = if tls {
             let config = self.shared.tls[i].clone()?;
             Box::new(TlsLink::with_limits(config, info, limits).ok()?)
@@ -1865,8 +2231,7 @@ impl<A: App> Edge<A> {
                 taken = 1;
             }
             for _ in taken..OUTCOME_BURST {
-                let Some((event, released)) = self.gateway.backend_mut().port.poll_released()
-                else {
+                let Some((event, released)) = self.gateway.backend_mut().poll_released() else {
                     return;
                 };
                 let (id, del) = delivery(&*self.app, event, released, &mut self.reply_buf);
@@ -1902,8 +2267,7 @@ impl<A: App> Edge<A> {
                 }
                 saved
             } else {
-                let Some((event, released)) = self.gateway.backend_mut().port.poll_released()
-                else {
+                let Some((event, released)) = self.gateway.backend_mut().poll_released() else {
                     self.more_outcomes = false;
                     break;
                 };
@@ -1949,7 +2313,7 @@ impl<A: App> Edge<A> {
                     if out.is_some() {
                         delivered = true;
                         if let Some((req, topic)) = push_drop {
-                            let _ = gateway.backend_mut().port.drop_subscription(id, req, topic);
+                            gateway.backend_mut().drop_subscription_raw(id, req, topic);
                         }
                     }
                     out
@@ -2273,6 +2637,7 @@ impl<A: App> Edge<A> {
                                 read: &mut read_rem,
                                 write: &mut write_rem,
                                 flush: &mut flush_rem,
+                                frames: None,
                             }),
                             report,
                         );
@@ -2310,6 +2675,7 @@ impl<A: App> Edge<A> {
                         read: &mut read_rem,
                         write: &mut write_rem,
                         flush: &mut flush_rem,
+                        frames: None,
                     }),
                     report,
                 );
@@ -2333,6 +2699,80 @@ impl<A: App> Edge<A> {
         if self.pool.is_enabled() {
             self.wake_pool_waiters();
         }
+    }
+
+    /// Resident counterpart to [`Edge::serve_ready`]: shares `write_rem`,
+    /// `flush_rem`, and `frame_budget` with `adopt_conn` and enforces
+    /// per-connection read pause for backed-up connections while clean
+    /// connections behind them still receive their read share.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "resident serve pass shares write, flush, and frame allowances across adoption and serving"
+    )]
+    fn serve_ready_resident(
+        &mut self,
+        now: Nanos,
+        budget: edge_turn::TakeInBudget,
+        write_rem: &mut Option<usize>,
+        flush_rem: &mut usize,
+        frame_budget: &mut FrameAllowance,
+        pause_backed_up: bool,
+        report: &mut edge_turn::TurnReport,
+    ) {
+        let initial = self.ready.len();
+        let mut read_rem = budget.max_read_bytes;
+        let mut served = 0;
+        let mut scanned = 0;
+        let mut deferred = std::mem::take(&mut self.deferred_queue);
+        deferred.clear();
+        while served < budget.max_connections && scanned < initial {
+            let Some(id) = self.ready.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            let Some(Entry::Tcp(conn)) = self.conns.get(id) else {
+                continue;
+            };
+            let conn_backed_up = pause_backed_up && (!conn.flushed() || conn.budget_writable());
+            let read_paused = conn_backed_up || read_rem == 0 || frame_budget.exhausted();
+            if read_paused {
+                let can_write_more = conn.budget_writable() && write_rem.is_some_and(|r| r > 0);
+                let can_flush_more = *flush_rem > 0 && conn.writable && !conn.flushed();
+                let due_now = conn.carrier_due.is_some_and(|at| at <= now)
+                    || conn.hard_deadline.is_some_and(|at| at <= now);
+                let needs_non_read = conn.is_over(now)
+                    || can_write_more
+                    || can_flush_more
+                    || due_now
+                    || (!conn_backed_up && !frame_budget.exhausted() && conn.budget_readable());
+                if !needs_non_read {
+                    deferred.push(id);
+                    continue;
+                }
+            }
+            let prev_paused = frame_budget.paused;
+            if conn_backed_up {
+                frame_budget.paused = true;
+            }
+            self.serve(
+                id,
+                now,
+                Some(ServeAllowance {
+                    read: &mut read_rem,
+                    write: write_rem,
+                    flush: flush_rem,
+                    frames: Some(frame_budget),
+                }),
+                report,
+            );
+            frame_budget.paused = prev_paused;
+            served += 1;
+        }
+        for id in deferred.drain(..).rev() {
+            self.ready.push_front(id);
+        }
+        self.deferred_queue = deferred;
+        report.connections_served += served;
     }
 
     fn flush_write_ready(
@@ -2539,13 +2979,14 @@ impl<A: App> Edge<A> {
             conn.queued = true;
             self.ready.push_back(id);
         }
+        let target = latency_target(self.resident_partition, self.index, &self.shared);
         self.pending_writes.record_flush(
             id,
             flush,
             flush_state,
             &mut self.finished,
             &self.shared.clock,
-            &self.shared.edge_stats[self.index],
+            target,
         );
         if over {
             self.drop_conn(id, now);
@@ -2650,10 +3091,21 @@ impl<A: App> Edge<A> {
         let mut again = false;
         let mut flush_pool_blocked = false;
         let mut yield_pool = false;
+        let mut hand_over: Option<(PartitionId, PlaceGuard)> = None;
+        let mut rollback_code: Option<RefusalCode> = None;
         let handshake = nanos(self.shared.config.handshake_timeout);
         for round in 0..rounds {
             let was_empty_sniff = matches!(&conn.phase, Phase::Sniff(s) if s.is_empty());
-            let read_limit = allowance.as_ref().map(|a| *a.read);
+            let frame_paused_before = allowance
+                .as_ref()
+                .and_then(|a| a.frames.as_deref())
+                .is_some_and(FrameAllowance::exhausted);
+            let read_suppressed = frame_paused_before && conn.readable && !conn.read_eof();
+            let read_limit = if frame_paused_before {
+                Some(0)
+            } else {
+                allowance.as_ref().map(|a| *a.read)
+            };
             let bytes_read = conn.read_socket(&mut self.buf, &mut self.pool, now, read_limit);
             if let Some(a) = allowance.as_mut() {
                 *a.read = a.read.saturating_sub(bytes_read);
@@ -2838,6 +3290,7 @@ impl<A: App> Edge<A> {
                     });
                 }
             }
+            let mut pending_attach: Option<(u64, PartitionId, PlaceGuard)> = None;
             if let Phase::Running(carrier) = &mut conn.phase {
                 if self.pool.is_enabled()
                     && conn.link.pool_write_blocked()
@@ -2845,6 +3298,16 @@ impl<A: App> Edge<A> {
                         || (conn.link.is_pooled() && conn.writable && !conn.link.has_output()))
                 {
                     conn.link.notify_pool_writable();
+                }
+                let allow_attach = self.resident_partition.is_none()
+                    && self.gateway.backend().docks.is_some()
+                    && matches!(conn.upgrade, Upgrade::No)
+                    && !conn.link.is_pooled();
+                {
+                    let backend = self.gateway.backend_mut();
+                    backend.allow_attach = allow_attach;
+                    backend.can_attach_conn = allow_attach;
+                    backend.draining = draining;
                 }
                 let mut held = Held {
                     socket: &mut conn.socket,
@@ -2864,14 +3327,21 @@ impl<A: App> Edge<A> {
                 let before = mark(&self.gateway, &self.web);
                 carrier.drive(
                     &mut held,
-                    &mut gate(
+                    &mut gate_budgeted(
                         &mut self.gateway,
                         &mut conn.state,
                         &conn.share,
                         &mut self.finished,
+                        allowance.as_mut().and_then(|a| a.frames.as_deref_mut()),
                     ),
                     now,
                 );
+                {
+                    let backend = self.gateway.backend_mut();
+                    backend.allow_attach = false;
+                    backend.can_attach_conn = false;
+                    pending_attach = backend.take_pending_attach();
+                }
                 write_failed = held.failed;
                 write_blocked = held.budget_write_blocked;
                 report.plaintext_written = report
@@ -2902,14 +3372,38 @@ impl<A: App> Edge<A> {
                 out_remaining: conn.out_remaining(),
                 write_failed,
             };
+            let target = latency_target(self.resident_partition, self.index, &self.shared);
             self.pending_writes.record_flush(
                 id,
                 flush,
                 flush_state,
                 &mut self.finished,
                 &self.shared.clock,
-                &self.shared.edge_stats[self.index],
+                target,
             );
+            if let Some((attach_id, partition, guard)) = pending_attach {
+                if attach_id != id || conn.is_over(now) {
+                    drop(guard);
+                    break;
+                }
+                if draining
+                    || !conn.flushed()
+                    || !matches!(conn.phase, Phase::Running(_))
+                    || !matches!(conn.upgrade, Upgrade::No)
+                    || conn.link.is_pooled()
+                {
+                    drop(guard);
+                    rollback_code = Some(if draining {
+                        RefusalCode::ShuttingDown
+                    } else {
+                        RefusalCode::Overloaded
+                    });
+                    break;
+                }
+                conn.charge_buffers();
+                hand_over = Some((partition, guard));
+                break;
+            }
             let taken = flush.taken;
             // Once its go-ahead has been sent, a connection that asked for
             // TLS turns into it, and the socket is read again for the
@@ -2952,8 +3446,14 @@ impl<A: App> Edge<A> {
                 break;
             }
             if budgeted {
+                let frame_paused_after = allowance
+                    .as_ref()
+                    .and_then(|a| a.frames.as_deref())
+                    .is_some_and(FrameAllowance::exhausted);
+                let frame_stopped = read_suppressed || (!frame_paused_before && frame_paused_after);
                 if more_input
                     || taken > 0
+                    || frame_stopped
                     || conn.budget_writable()
                     || conn.budget_readable()
                     || flush.budget_stopped
@@ -2969,6 +3469,14 @@ impl<A: App> Edge<A> {
             if round + 1 == rounds {
                 again = true;
             }
+        }
+        if let Some((partition, guard)) = hand_over {
+            self.hand_over_conn(id, partition, guard, now);
+            return;
+        }
+        if let Some(code) = rollback_code {
+            self.rollback_attach_in_place(id, code, now);
+            return;
         }
         if conn.is_over(now) {
             self.drop_conn(id, now);
@@ -3052,6 +3560,342 @@ impl<A: App> Edge<A> {
         }
     }
 
+    /// Detaches an established native TCP/TLS connection from this edge and
+    /// pushes it into `partition`'s dock while keeping it counted against this
+    /// edge's connection limit, address limit, and open-protocol table until
+    /// its [`ReturnTicket`] returns.
+    fn hand_over_conn(
+        &mut self,
+        id: u64,
+        partition: PartitionId,
+        mut guard: PlaceGuard,
+        now: Nanos,
+    ) {
+        let Some(dock) = self
+            .gateway
+            .backend()
+            .docks
+            .as_ref()
+            .and_then(|docks| docks.get(partition as usize))
+            .cloned()
+        else {
+            drop(guard);
+            self.rollback_attach_in_place(id, RefusalCode::Stopped, now);
+            return;
+        };
+        if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
+            return;
+        }
+        let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
+            return;
+        };
+        if let Some(at) = conn.filed.take() {
+            self.timers.remove(&(at, id));
+        }
+        if self
+            .deferred_outcome
+            .as_ref()
+            .is_some_and(|&(saved, _, _)| saved == id)
+        {
+            self.deferred_outcome = None;
+        }
+        self.pending_writes.drop_conn(id);
+        take_sniff_started(&mut self.sniff_started, id);
+        conn.release_pool(&mut self.pool);
+        let _ = self.poll.registry().deregister(&mut conn.socket);
+        let source = conn.source.take();
+        let label = conn.label;
+        guard.attach_ticket(self.returns.clone(), ReturnTicket { source, label });
+        match dock.push(DockedConn { conn, guard }) {
+            Ok(()) => {
+                self.lent += 1;
+                if let Some(slot) = self.shared.edge_lent.get(self.index) {
+                    slot.store(self.lent, Ordering::Relaxed);
+                }
+            }
+            Err((mut docked, code)) => {
+                let ticket = docked.guard.cancel_ticket();
+                drop(docked.guard);
+                let mut conn = docked.conn;
+                if let Some(ticket) = ticket {
+                    conn.source = ticket.source;
+                    conn.label = ticket.label;
+                }
+                let Some(new_id) = self.conns.vacant_key() else {
+                    self.sources.leave(conn.source.take());
+                    if let Some(label) = conn.label {
+                        self.counts.closed(label);
+                    }
+                    self.close_gateway_state(&mut conn.state);
+                    return;
+                };
+                conn.reset_for_adoption(new_id);
+                if self
+                    .poll
+                    .registry()
+                    .register(
+                        &mut conn.socket,
+                        conn_token(new_id),
+                        Interest::READABLE | Interest::WRITABLE,
+                    )
+                    .is_err()
+                {
+                    self.sources.leave(conn.source.take());
+                    if let Some(label) = conn.label {
+                        self.counts.closed(label);
+                    }
+                    self.close_gateway_state(&mut conn.state);
+                    return;
+                }
+                if let Err(Entry::Tcp(mut conn)) = self.conns.insert(Entry::Tcp(conn)) {
+                    let _ = self.poll.registry().deregister(&mut conn.socket);
+                    self.sources.leave(conn.source.take());
+                    if let Some(label) = conn.label {
+                        self.counts.closed(label);
+                    }
+                    self.close_gateway_state(&mut conn.state);
+                    return;
+                }
+                self.rollback_attach_in_place(new_id, code, now);
+            }
+        }
+    }
+
+    /// Completes a failed attach hand-over on the accepting edge by calling
+    /// `Carrier::finish_attach(Err(code))` so the connection replies `ATTACHED`
+    /// with `code` and continues serving as an ordinary connection.
+    fn rollback_attach_in_place(&mut self, id: u64, code: RefusalCode, now: Nanos) {
+        let close_at = self.close_deadline(now);
+        let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
+            return;
+        };
+        conn.uncharge_buffers();
+        let mut write_failed = false;
+        if let Phase::Running(carrier) = &mut conn.phase {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut self.pool,
+                allow_read: true,
+                write_budget: None,
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            let before = mark(&self.gateway, &self.web);
+            carrier.finish_attach(
+                &mut held,
+                &mut gate(
+                    &mut self.gateway,
+                    &mut conn.state,
+                    &conn.share,
+                    &mut self.finished,
+                ),
+                Err(code),
+                now,
+            );
+            write_failed = held.failed;
+            let after = mark(&self.gateway, &self.web);
+            self.counts.routed(conn.label, before, after);
+            if carrier.is_done() && !conn.closing {
+                conn.closing = true;
+                conn.link.close(0, b"");
+                conn.hard_deadline = Some(close_at);
+            }
+            conn.carrier_due = carrier.next_timeout();
+        }
+        let flush = conn.flush(&mut self.pool, None);
+        let flush_state = FlushState {
+            flushed: conn.flushed(),
+            link_empty: !conn.link.has_output(),
+            out_remaining: conn.out_remaining(),
+            write_failed,
+        };
+        let over = conn.is_over(now);
+        if !over {
+            conn.charge_buffers();
+            let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
+            if due != conn.filed {
+                if let Some(old) = conn.filed.take() {
+                    self.timers.remove(&(old, id));
+                }
+                if let Some(at) = due {
+                    self.timers.insert((at, id));
+                    conn.filed = Some(at);
+                }
+            }
+            if !conn.queued {
+                conn.queued = true;
+                self.ready.push_back(id);
+            }
+        }
+        let target = latency_target(self.resident_partition, self.index, &self.shared);
+        self.pending_writes.record_flush(
+            id,
+            flush,
+            flush_state,
+            &mut self.finished,
+            &self.shared.clock,
+            target,
+        );
+        if over {
+            self.drop_conn(id, now);
+        }
+    }
+
+    /// Adopts one [`DockedConn`] onto this partition resident: assigns a fresh
+    /// table id, resets per-edge scheduling state (`queued`, `filed`, readiness
+    /// flags), registers the socket in this resident's poller, calls
+    /// `Carrier::finish_attach(Ok(attached_limits))`, flushes, and files timers.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "adoption receives docked connection, limits, timestamp, and turn budgets"
+    )]
+    fn adopt_conn(
+        &mut self,
+        docked: DockedConn,
+        attached_limits: AttachedLimits,
+        now: Nanos,
+        write_rem: &mut Option<usize>,
+        flush_rem: &mut usize,
+        frame_budget: &mut FrameAllowance,
+        report: &mut edge_turn::TurnReport,
+    ) {
+        let DockedConn { mut conn, guard } = docked;
+        let Some(new_id) = self.conns.vacant_key() else {
+            drop(conn);
+            drop(guard);
+            return;
+        };
+        conn.reset_for_adoption(new_id);
+        if self
+            .poll
+            .registry()
+            .register(
+                &mut conn.socket,
+                conn_token(new_id),
+                Interest::READABLE | Interest::WRITABLE,
+            )
+            .is_err()
+        {
+            drop(conn);
+            drop(guard);
+            return;
+        }
+        let taken = match self.conns.insert(Entry::Tcp(conn)) {
+            Ok(taken) => taken,
+            Err(Entry::Tcp(mut conn)) => {
+                let _ = self.poll.registry().deregister(&mut conn.socket);
+                drop(conn);
+                drop(guard);
+                return;
+            }
+            Err(_) => {
+                drop(guard);
+                return;
+            }
+        };
+        debug_assert_eq!(taken, new_id);
+        self.attached_guards.insert(new_id, guard);
+
+        let close_at = self.close_deadline(now);
+        let Some(Entry::Tcp(conn)) = self.conns.get_mut(new_id) else {
+            return;
+        };
+        conn.uncharge_buffers();
+        let mut write_failed = false;
+        let mut write_blocked = false;
+        if let Phase::Running(carrier) = &mut conn.phase {
+            let mut held = Held {
+                socket: &mut conn.socket,
+                writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
+                link: &mut *conn.link,
+                events: &mut conn.held,
+                upgrade: &mut conn.upgrade,
+                pool: &mut self.pool,
+                allow_read: true,
+                write_budget: write_rem.as_mut(),
+                plaintext_written: 0,
+                budget_write_blocked: false,
+                budget_read_blocked: false,
+                failed: false,
+            };
+            let before = mark(&self.gateway, &self.web);
+            carrier.finish_attach(
+                &mut held,
+                &mut gate_budgeted(
+                    &mut self.gateway,
+                    &mut conn.state,
+                    &conn.share,
+                    &mut self.finished,
+                    Some(frame_budget),
+                ),
+                Ok(attached_limits),
+                now,
+            );
+            write_failed = held.failed;
+            write_blocked = held.budget_write_blocked;
+            report.plaintext_written = report
+                .plaintext_written
+                .saturating_add(held.plaintext_written);
+            let after = mark(&self.gateway, &self.web);
+            self.counts.routed(conn.label, before, after);
+            if carrier.is_done() && !conn.closing {
+                conn.closing = true;
+                conn.link.close(0, b"");
+                conn.hard_deadline = Some(close_at);
+            }
+            conn.carrier_due = carrier.next_timeout();
+        }
+        if write_blocked {
+            conn.set_budget_writable(true);
+        }
+        let flush = conn.flush(&mut self.pool, Some(*flush_rem));
+        *flush_rem = flush_rem.saturating_sub(flush.written);
+        report.socket_written = report.socket_written.saturating_add(flush.written);
+        let flush_state = FlushState {
+            flushed: conn.flushed(),
+            link_empty: !conn.link.has_output(),
+            out_remaining: conn.out_remaining(),
+            write_failed,
+        };
+        let over = conn.is_over(now);
+        if !over {
+            conn.charge_buffers();
+            let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
+            if let Some(at) = due {
+                self.timers.insert((at, new_id));
+                conn.filed = Some(at);
+            }
+            if (conn.budget_writable() || flush.budget_stopped || !conn.flushed())
+                && !conn.write_queued()
+            {
+                conn.set_write_queued(true);
+                self.write_ready.push_back(new_id);
+            }
+            conn.queued = true;
+            self.ready.push_back(new_id);
+        }
+        let target = latency_target(self.resident_partition, self.index, &self.shared);
+        self.pending_writes.record_flush(
+            new_id,
+            flush,
+            flush_state,
+            &mut self.finished,
+            &self.shared.clock,
+            target,
+        );
+        if over {
+            self.drop_conn(new_id, now);
+        }
+    }
+
     fn drop_conn(&mut self, id: u64, _now: Nanos) {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
@@ -3059,8 +3903,11 @@ impl<A: App> Edge<A> {
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
+        let guard = self.attached_guards.remove(&id);
         conn.release_pool(&mut self.pool);
-        if let Some(label) = conn.label {
+        if self.resident_partition.is_none()
+            && let Some(label) = conn.label
+        {
             self.counts.closed(label);
         }
         if let Some(at) = conn.filed.take() {
@@ -3078,6 +3925,10 @@ impl<A: App> Edge<A> {
         self.sources.leave(conn.source.take());
         self.close_gateway_state(&mut conn.state);
         let _ = self.poll.registry().deregister(&mut conn.socket);
+        // Close the socket before releasing the dock place and returning the
+        // accounting ticket to the accepting edge.
+        drop(conn);
+        drop(guard);
     }
 
     /// Drives one shared-memory connection: completes the non-blocking
@@ -3371,7 +4222,8 @@ impl<A: App> Edge<A> {
                 } else if !link.has_output() {
                     if !self.finished.is_empty() || self.pending_writes.has(id) {
                         let done = self.shared.clock.now();
-                        let block = &self.shared.edge_stats[self.index];
+                        let block =
+                            latency_target(self.resident_partition, self.index, &self.shared);
                         self.pending_writes.record_all(id, done, block);
                         for started in self.finished.drain(..) {
                             block.record_latency(done.saturating_sub(started));
@@ -3544,7 +4396,8 @@ impl<A: App> Edge<A> {
                 } else if !link.has_output() {
                     if !self.finished.is_empty() || self.pending_writes.has(id) {
                         let done = self.shared.clock.now();
-                        let block = &self.shared.edge_stats[self.index];
+                        let block =
+                            latency_target(self.resident_partition, self.index, &self.shared);
                         self.pending_writes.record_all(id, done, block);
                         for started in self.finished.drain(..) {
                             block.record_latency(done.saturating_sub(started));
@@ -4323,7 +5176,7 @@ impl<A: App> Edge<A> {
             }
             if side.writable && side.unsent.is_empty() && !self.quic_finished[s].is_empty() {
                 let done = self.shared.clock.now();
-                let block = &self.shared.edge_stats[self.index];
+                let block = latency_target(self.resident_partition, self.index, &self.shared);
                 for (_, started) in self.quic_finished[s].drain(..) {
                     block.record_latency(done.saturating_sub(started));
                 }
@@ -4380,6 +5233,16 @@ fn gate<'a, A: App>(
     finished: &'a mut Vec<Nanos>,
 ) -> Sharing<'a, ConnGate<'a, EdgeBackend<A>>> {
     Sharing::new(gateway.conn(state), share, finished)
+}
+
+fn gate_budgeted<'a, A: App>(
+    gateway: &'a mut Gateway<EdgeBackend<A>>,
+    state: &'a mut ConnState,
+    share: &'a Budget,
+    finished: &'a mut Vec<Nanos>,
+    frames: Option<&'a mut FrameAllowance>,
+) -> Sharing<'a, ConnGate<'a, EdgeBackend<A>>> {
+    Sharing::with_frame_budget(gateway.conn(state), share, finished, frames)
 }
 
 /// What the gateway lets through to a connection's carrier of a delivery,
@@ -4549,7 +5412,7 @@ fn choice_for(protocol: Protocol) -> Choice {
 #[doc(hidden)]
 pub mod edge_turn {
     use std::net::SocketAddr;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -4566,6 +5429,7 @@ pub mod edge_turn {
     use super::{Edge, EdgeMemory, EdgeParts, OUTCOME_BURST, WAKER, listener_token};
     use crate::admin::Certificates;
     use crate::config::{Listener, Protocol, ServerConfig};
+    use crate::dock::ReturnQueue;
     use crate::error::ServerError;
     use crate::health::EdgeHealth;
     #[cfg(test)]
@@ -4808,6 +5672,10 @@ pub mod edge_turn {
                 partitions: handle.partitions(),
                 routing_hash: handle.routing_hash(),
                 partition_rule: handle.partition_rule(),
+                docks: None,
+                resident_stats: Vec::new().into(),
+                resident_health: Vec::new().into(),
+                edge_lent: vec![AtomicUsize::new(0)].into(),
                 #[cfg(test)]
                 faults: Faults::default(),
                 config,
@@ -4827,6 +5695,7 @@ pub mod edge_turn {
                 quic: Vec::new(),
                 steer: None,
                 shared,
+                returns: Arc::new(ReturnQueue::new()),
                 pool_charge,
                 memory: EdgeMemory::default(),
             };
@@ -4880,7 +5749,7 @@ pub mod edge_turn {
         ) -> Result<TurnReport, String> {
             match budget {
                 None => {
-                    self.edge.gateway.backend_mut().port.flush();
+                    self.edge.gateway.backend_mut().flush_port();
                     let polled = self.edge.poll.poll(&mut self.events, wait);
                     if let Err(e) = polled
                         && e.kind() != std::io::ErrorKind::Interrupted
@@ -4888,7 +5757,7 @@ pub mod edge_turn {
                         return Err(format!("the edge's poll failed: {e}"));
                     }
                     let report = self.edge.step_unbounded(&self.events);
-                    self.edge.gateway.backend_mut().port.flush();
+                    self.edge.gateway.backend_mut().flush_port();
                     Ok(report)
                 }
                 Some(b) => {
@@ -4912,7 +5781,7 @@ pub mod edge_turn {
 
         /// Whether any dropped-subscription notice is still waiting on the port.
         pub fn has_undropped(&self) -> bool {
-            self.edge.gateway.backend().port.undropped() > 0
+            self.edge.gateway.backend().undropped() > 0
         }
 
         /// Number of open connections currently held by the edge.

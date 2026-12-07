@@ -70,6 +70,7 @@ mod admin;
 mod backend;
 mod config;
 mod conn;
+mod dock;
 mod door;
 mod edge;
 mod error;
@@ -83,6 +84,7 @@ mod peer;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[doc(hidden)]
 pub mod rdma_seal;
+mod resident;
 mod revokes;
 mod server;
 mod share;
@@ -93,6 +95,7 @@ mod udp;
 pub use config::{
     AdminToken, EdgeFailure, Listener, Protocol, ServerConfig, TcpKeepalive, TlsSettings,
 };
+pub use dock::ResidentStats;
 #[doc(hidden)]
 pub use edge::edge_turn;
 pub use error::ServerError;

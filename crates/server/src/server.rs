@@ -1,11 +1,12 @@
 //! Starting and stopping a server.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::{CachePadded, Histogram};
 use zr_core::record::SYSTEM_BODY_MAX;
-use zr_core::{App, PartitionRule, Refusal, RefusalCode, RoutingHash, Timestamp};
+use zr_core::{App, PartitionId, PartitionRule, Refusal, RefusalCode, RoutingHash, Timestamp};
 use zr_gateway::{
     Budget, ChangeRefusal, Charge, Checks, Ends, Hold, Refused, RetireKey, Revocation, Revoke,
     Taken, Unrevoke,
@@ -24,7 +25,7 @@ use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::{Clock, SystemClock};
-use zr_runtime::Runtime;
+use zr_runtime::{EdgePort, ResidentClose, ResidentHandle, Runtime};
 use zr_transport::{ClientAuth, ClientCerts, QuicEndpoint, QuicGroup, ServerCerts, rustls};
 use zr_web::{PlainBinding, Router};
 
@@ -33,6 +34,7 @@ use crate::admin::{
     FnAdminRuntime, NO_NODE, NodeSnapshot, PartitionRole, RuntimeAdminBridge,
 };
 use crate::config::{AdminToken, Listener, Protocol, ServerConfig, TlsSettings};
+use crate::dock::{Dock, ResidentBlock, ResidentStats, ReturnQueue};
 use crate::edge::{
     self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token, shm_listener_token,
 };
@@ -41,6 +43,7 @@ use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
 use crate::metrics::MetricsBinding;
 use crate::peer::PeerTls;
+use crate::resident::ServerResident;
 use crate::revokes::{self, KIND_RETIRE, KIND_REVOKE, Revokes};
 use crate::stats::{EdgeBlock, EdgeStats};
 use crate::steer::Steer;
@@ -105,6 +108,16 @@ pub(crate) struct Shared {
     /// The partition rule that extracts placement keys, told alongside
     /// [`Self::routing_hash`] on listeners in [`ServerConfig::tell_routing`].
     pub(crate) partition_rule: PartitionRule,
+    /// Per-partition hand-over docks when `attach_to_partitions` is enabled;
+    /// `None` otherwise.
+    pub(crate) docks: Option<Arc<[Arc<Dock>]>>,
+    /// Per-partition resident telemetry blocks (empty when
+    /// `attach_to_partitions` is off).
+    pub(crate) resident_stats: Arc<[CachePadded<ResidentBlock>]>,
+    /// Per-partition resident death reason, written when a resident dies.
+    pub(crate) resident_health: Arc<[Mutex<Option<String>>]>,
+    /// Count of attached connections currently lent by each edge thread.
+    pub(crate) edge_lent: Arc<[AtomicUsize]>,
     /// The number of the last change sent to the checks. Held while a
     /// change is put into every edge's inbox, so that changes reach the
     /// edges in one order, the order of their numbers.
@@ -455,6 +468,12 @@ impl Shared {
                     if let Some(waker) = wakers.get(index) {
                         let _ = waker.wake();
                     }
+                    if index >= self.config.edges
+                        && let Some(docks) = &self.docks
+                        && let Some(dock) = docks.get(index - self.config.edges)
+                    {
+                        dock.wake_partition();
+                    }
                 }
             }
             // The edges hold the only senders left: once each has applied
@@ -704,7 +723,7 @@ impl TokenOps {
 pub struct ServerBuilder<'r, A: App> {
     runtime: &'r Runtime<A>,
     config: ServerConfig,
-    checks: Box<dyn FnMut(usize) -> Checks + 'r>,
+    checks: Box<dyn FnMut(usize, usize) -> Checks + 'r>,
     bindings: Vec<Arc<dyn HttpBinding>>,
     peer: Option<PeerTls>,
     token_keys_loader: Option<KeyLoader>,
@@ -876,10 +895,28 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
-    /// Sets how the check slots of each edge thread are filled. It is called
-    /// once per edge thread with the thread's index, because every edge
+    /// Sets how the check slots of each serving thread are filled. It is called
+    /// once per edge thread (`0..edges`) and, when
+    /// [`ServerConfig::attach_to_partitions`] is enabled, once per partition
+    /// resident (`edges..edges + partitions`), because every serving thread
     /// keeps its own checks and their state.
-    pub fn checks(mut self, make: impl FnMut(usize) -> Checks + 'r) -> Self {
+    ///
+    /// When a check divides a global limit across all serving instances, use
+    /// [`ServerBuilder::checks_with_total`] to receive the total instance count
+    /// alongside each index.
+    pub fn checks(mut self, mut make: impl FnMut(usize) -> Checks + 'r) -> Self {
+        self.checks = Box::new(move |index, _total| make(index));
+        self
+    }
+
+    /// Sets how the check slots of each serving thread are filled, passing
+    /// `(index, total)` where `total` is `edges` when
+    /// [`ServerConfig::attach_to_partitions`] is off and `edges + partitions`
+    /// when it is on.
+    ///
+    /// Callers that divide a server-wide quota (such as a per-server rate
+    /// limit) across every edge and partition resident can divide by `total`.
+    pub fn checks_with_total(mut self, make: impl FnMut(usize, usize) -> Checks + 'r) -> Self {
         self.checks = Box::new(make);
         self
     }
@@ -1031,6 +1068,37 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             }
         }
         crate::open_files::check(&config)?;
+
+        let partitions = self.runtime.handle().partitions();
+        let mut lent_ports = LentPortsGuard::new();
+        let mut docks_vec = Vec::new();
+        if config.attach_to_partitions {
+            if self.runtime.edge_ports_remaining() < config.edges {
+                return Err(ServerError::Config(format!(
+                    "runtime has only {} free edge port(s) remaining in max_edges, need at least \
+                     {} for edges (raise max_edges)",
+                    self.runtime.edge_ports_remaining(),
+                    config.edges,
+                )));
+            }
+            for partition in 0..partitions {
+                let port = self.runtime.lend_resident_port(partition)?;
+                lent_ports.push(port);
+            }
+            if self.runtime.edge_ports_remaining() < config.edges {
+                return Err(ServerError::Config(format!(
+                    "runtime has only {} free edge port(s) remaining in max_edges after lending \
+                     {} resident port(s), need {} for edges (raise max_edges)",
+                    self.runtime.edge_ports_remaining(),
+                    partitions,
+                    config.edges,
+                )));
+            }
+            for partition in 0..partitions {
+                let wake = self.runtime.partition_wake(partition)?;
+                docks_vec.push(Dock::new(config.max_attached, wake));
+            }
+        }
 
         // Every listener keeps its place in the configuration, which gives
         // its poll token.
@@ -1239,10 +1307,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             (0..config.edges).map(|_| CachePadded::default()).collect();
         let edge_health: Arc<[Mutex<EdgeHealth>]> =
             (0..config.edges).map(|_| Mutex::default()).collect();
+        let resident_health: Arc<[Mutex<Option<String>>]> = if config.attach_to_partitions {
+            (0..partitions).map(|_| Mutex::new(None)).collect()
+        } else {
+            Vec::new().into()
+        };
         let handle = self.runtime.handle();
         let health: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(
             move || handle.health(),
             edge_health.clone(),
+            resident_health.clone(),
         ));
         let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
         let least_share = config.share().min(config.memory_budget);
@@ -1394,6 +1468,20 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             })
             .collect();
 
+        let edges = config.edges;
+        let total_instances = if config.attach_to_partitions {
+            edges + partitions as usize
+        } else {
+            edges
+        };
+        let docks: Option<Arc<[Arc<Dock>]>> = config.attach_to_partitions.then(|| docks_vec.into());
+        let resident_stats: Arc<[CachePadded<ResidentBlock>]> = if config.attach_to_partitions {
+            (0..partitions).map(|_| CachePadded::default()).collect()
+        } else {
+            Vec::new().into()
+        };
+        let edge_lent: Arc<[AtomicUsize]> = (0..edges).map(|_| AtomicUsize::new(0)).collect();
+
         let shared = Arc::new(Shared {
             h1,
             h2,
@@ -1404,13 +1492,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             certificates: certificates.clone(),
             recheck,
             admin_cert_policy,
-            inboxes: (0..config.edges)
+            inboxes: (0..total_instances)
                 .map(|_| CachePadded::new(Inbox::default()))
                 .collect(),
             changes: Mutex::new(0),
-            partitions: self.runtime.handle().partitions(),
+            partitions,
             routing_hash: self.runtime.handle().routing_hash(),
             partition_rule: self.runtime.handle().partition_rule(),
+            docks,
+            resident_stats,
+            resident_health,
+            edge_lent,
             #[cfg(test)]
             faults: Faults::default(),
             config,
@@ -1425,14 +1517,14 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // HTTP/3, each with a QUIC endpoint of its own in one group, and
         // passes on the datagrams of the others' connections. Otherwise the
         // first edge serves it alone.
-        let edges = shared.config.edges;
         let group = if udp.iter().any(|(_, sockets, _)| sockets.len() > 1) {
             Some(QuicGroup::new(edges).map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?)
         } else {
             None
         };
         let mut polls = Vec::with_capacity(edges);
-        let mut wakers = Vec::with_capacity(edges);
+        let mut resident_polls = Vec::with_capacity(total_instances - edges);
+        let mut wakers = Vec::with_capacity(total_instances);
         for _ in 0..edges {
             let poll = Poll::new().map_err(|e| ServerError::io("could not make a poll", e))?;
             let waker = Arc::new(
@@ -1442,12 +1534,26 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             polls.push(poll);
             wakers.push(waker);
         }
+        if shared.config.attach_to_partitions {
+            for _ in 0..partitions {
+                let poll = Poll::new().map_err(|e| ServerError::io("could not make a poll", e))?;
+                let waker = Arc::new(
+                    Waker::new(poll.registry(), WAKER)
+                        .map_err(|e| ServerError::io("could not make a waker", e))?,
+                );
+                resident_polls.push(poll);
+                wakers.push(waker);
+            }
+        }
         let mut steers: Vec<Option<Steer>> = match &group {
-            Some(group) => Steer::all(group, &wakers).into_iter().map(Some).collect(),
+            Some(group) => Steer::all(group, &wakers[..edges])
+                .into_iter()
+                .map(Some)
+                .collect(),
             None => (0..edges).map(|_| None).collect(),
         };
-        // Every edge's thread holds the wakers of all of them: one that
-        // dies may have to stop the others.
+        // Every edge and resident holds the wakers of all serving instances:
+        // one that dies may have to stop the others.
         let wakers: Arc<[Arc<Waker>]> = wakers.into();
         // A reload that replaces what client certificates are checked
         // against wakes them all, to check their connections again.
@@ -1457,6 +1563,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             shared: shared.clone(),
             wakers: Vec::new(),
             threads: Vec::new(),
+            residents: Vec::new(),
             addrs,
             shm_socket: shm_guard.disarm(),
             certificates,
@@ -1464,15 +1571,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             tokens: Arc::new(TokenOps::new(shared.clone(), wakers.clone(), None, None)),
             feed: None,
         };
-        // Every edge's checks are made and asked before any edge takes its
-        // port or starts, so a server refused here leaves nothing running.
-        // A listener with TLS carries the server name a client asks for.
+        // Every edge's and resident's checks are made and asked before any
+        // edge takes its port or starts, so a server refused here leaves
+        // nothing running. A listener with TLS carries the server name a
+        // client asks for.
         let named = shared.config.listeners.iter().enumerate().find(|(_, l)| {
             l.protocol.needs_tls() || (l.protocol == Protocol::Smtp && shared.config.tls.is_some())
         });
-        let mut edge_checks = Vec::with_capacity(edges);
-        for index in 0..edges {
-            let checks = (self.checks)(index);
+        let mut edge_checks = Vec::with_capacity(total_instances);
+        for index in 0..total_instances {
+            let checks = (self.checks)(index, total_instances);
             if let Some(why) = checks.misconfigured()
                 && let Some((at, listener)) = named
             {
@@ -1530,6 +1638,35 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             self.token_keys_loader.take(),
         ));
         server.tokens = tokens.clone();
+        if let Some(docks) = &shared.docks {
+            let intake_burst = self.runtime.config().intake_burst;
+            for (p, res_poll) in resident_polls.into_iter().enumerate() {
+                let partition = p as PartitionId;
+                let inbox_index = edges + p;
+                let Some(port) = lent_ports.pop_front() else {
+                    return Err(ServerError::Config(
+                        "missing lent resident port during server startup".into(),
+                    ));
+                };
+                let resident = ServerResident::new(
+                    partition,
+                    inbox_index,
+                    res_poll,
+                    wakers[inbox_index].clone(),
+                    wakers.clone(),
+                    port,
+                    std::mem::take(&mut edge_checks[inbox_index]),
+                    docks[p].clone(),
+                    shared.clone(),
+                    intake_burst,
+                );
+                let handle = self
+                    .runtime
+                    .attach_resident(partition, Box::new(resident))?;
+                server.residents.push(handle);
+                server.wakers.push(wakers[inbox_index].clone());
+            }
+        }
         for (index, poll) in polls.into_iter().enumerate() {
             let waker = wakers[index].clone();
             let wake = waker.clone();
@@ -1621,6 +1758,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 quic,
                 steer: steers[index].take(),
                 shared: shared.clone(),
+                returns: Arc::new(ReturnQueue::with_waker(waker.clone())),
                 pool_charge: std::mem::take(&mut pool_charges[index]),
                 memory: EdgeMemory {
                     prefault: self.runtime.config().prefault,
@@ -1698,6 +1836,37 @@ fn origin_policies(config: &ServerConfig) -> Result<Vec<Arc<zr_web::OriginPolicy
     Ok(policies)
 }
 
+/// Returns any lent resident [`EdgePort`]s still held if
+/// `ServerBuilder::start` fails before mounting them on their partition
+/// threads.
+struct LentPortsGuard<A: App> {
+    ports: VecDeque<EdgePort<A>>,
+}
+
+impl<A: App> LentPortsGuard<A> {
+    fn new() -> LentPortsGuard<A> {
+        LentPortsGuard {
+            ports: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, port: EdgePort<A>) {
+        self.ports.push_back(port);
+    }
+
+    fn pop_front(&mut self) -> Option<EdgePort<A>> {
+        self.ports.pop_front()
+    }
+}
+
+impl<A: App> Drop for LentPortsGuard<A> {
+    fn drop(&mut self) {
+        for port in self.ports.drain(..) {
+            let _ = port.return_resident();
+        }
+    }
+}
+
 /// Removes a bound Unix-domain shared-memory socket if `ServerBuilder::start`
 /// fails before handing ownership to [`Server`].
 struct ShmSocketGuard {
@@ -1723,6 +1892,7 @@ pub struct Server {
     shared: Arc<Shared>,
     wakers: Vec<Arc<Waker>>,
     threads: Vec<JoinHandle<()>>,
+    residents: Vec<ResidentHandle>,
     addrs: Vec<(Protocol, SocketAddr)>,
     /// Bound Unix-domain shared-memory socket path and inode identity, if any.
     shm_socket: Option<(PathBuf, listen::UnixSocketId)>,
@@ -1744,7 +1914,7 @@ impl Server {
         ServerBuilder {
             runtime,
             config: ServerConfig::default(),
-            checks: Box::new(|_| Checks::new()),
+            checks: Box::new(|_, _| Checks::new()),
             bindings: Vec::new(),
             peer: None,
             token_keys_loader: None,
@@ -1802,20 +1972,47 @@ impl Server {
     /// on that asks here now and then (see
     /// [`ServerConfig::on_edge_failure`]).
     pub fn health(&self) -> ServerHealth {
-        let mut health = ServerHealth::read(&self.shared.health);
+        let mut health =
+            ServerHealth::read_with_residents(&self.shared.health, &self.shared.resident_health);
         health.request_latency = self.latency().summary();
         health
     }
 
     /// Merged request latency histogram in nanoseconds across every edge
-    /// thread, from each request's first byte read to its answer's last byte
-    /// written.
+    /// thread and partition resident, from each request's first byte read to
+    /// its answer's last byte written.
     pub fn latency(&self) -> Histogram {
         let mut merged = Histogram::new();
         for block in self.shared.edge_stats.iter() {
             block.merge_latency(&mut merged);
         }
+        for block in self.shared.resident_stats.iter() {
+            block.merge_latency(&mut merged);
+        }
         merged
+    }
+
+    /// Counters and turn timing for each partition resident, in partition
+    /// order. Empty when
+    /// [`ServerConfig::attach_to_partitions`](crate::ServerConfig::attach_to_partitions)
+    /// is off.
+    pub fn resident_stats(&self) -> Vec<ResidentStats> {
+        self.shared
+            .resident_stats
+            .iter()
+            .enumerate()
+            .map(|(partition, block)| block.load(partition as PartitionId))
+            .collect()
+    }
+
+    /// Number of attached connections currently lent by each edge thread.
+    #[doc(hidden)]
+    pub fn edge_lent(&self) -> Vec<usize> {
+        self.shared
+            .edge_lent
+            .iter()
+            .map(|lent| lent.load(Ordering::Relaxed))
+            .collect()
     }
 
     /// Snapshot of one edge thread's request latency histogram in nanoseconds,
@@ -2089,6 +2286,9 @@ impl Server {
         if let Some((admin, _)) = &admin {
             admin.stop();
         }
+        for resident in &self.residents {
+            resident.close(ResidentClose::Drain);
+        }
         for waker in &self.wakers {
             let _ = waker.wake();
         }
@@ -2104,6 +2304,18 @@ impl Server {
                 if health.dead.is_none() {
                     health.dead = Some("the edge's thread panicked as it ended".to_string());
                 }
+            }
+        }
+        let resident_deadline = began
+            .checked_add(self.shared.config.shutdown_grace)
+            .and_then(|d| d.checked_add(Duration::from_millis(500)));
+        for resident in self.residents.drain(..) {
+            let wait = resident_deadline.map_or(self.shared.config.shutdown_grace, |end| {
+                end.saturating_duration_since(Instant::now())
+            });
+            if resident.wait(wait).is_none() {
+                resident.close(ResidentClose::Immediate);
+                let _ = resident.wait(Duration::from_secs(1));
             }
         }
         if let Some((path, id)) = self.shm_socket.take() {
