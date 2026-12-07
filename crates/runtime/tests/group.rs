@@ -978,7 +978,7 @@ fn a_replica_stopped_by_a_failed_write_says_in_health_which_write_failed_and_how
 }
 
 #[test]
-fn a_group_is_refused_without_hooks_to_clone_with_a_blob_store_or_with_a_settings_mistake() {
+fn a_group_is_refused_without_hooks_to_clone_or_with_a_settings_mistake() {
     let net = Net::new(3);
     let started = Runtime::builder(Ledger)
         .memory()
@@ -1000,17 +1000,33 @@ fn a_group_is_refused_without_hooks_to_clone_with_a_blob_store_or_with_a_setting
     );
     assert!(matches!(started, Err(RuntimeError::Config(_))));
 
-    // A blob's body would live on one node only.
+    // Zero blob copier bounds are refused when a blob store is attached.
+    let mut bad_blobs = GroupConfig::new(7, 0, 3, GROUP_SEED);
+    bad_blobs.new_group = true;
+    bad_blobs.blob_offers = 0;
     let started = Runtime::builder(Ledger)
         .memory()
         .blobs(zr_blob::MemBlobStore::new())
-        .group(GroupConfig::new(7, 0, 3, GROUP_SEED), net.links(0))
+        .group(bad_blobs, net.links(0))
         .start();
     match started {
         Err(RuntimeError::Config(why)) => assert!(why.contains("blob"), "{why}"),
         Err(other) => panic!("refused for another reason: {other}"),
-        Ok(_) => panic!("a replica took a blob store"),
+        Ok(_) => panic!("zero blob_offers should be refused"),
     }
+
+    // A valid group accepts a blob store and replicates uploads over peer links.
+    let mut ok_blobs = GroupConfig::new(7, 0, 3, GROUP_SEED);
+    ok_blobs.new_group = true;
+    let rt = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .group(ok_blobs, Net::new(3).links(0))
+        .start()
+        .expect("a valid group accepts a blob store");
+    assert!(rt.health().blobs_whole);
+    assert_eq!(rt.health().blobs_wanted, 0);
+    rt.shutdown();
 }
 
 #[test]
@@ -2644,4 +2660,337 @@ fn a_single_node_token_at_a_member_is_judged_by_its_floor_alone() {
         drop(sub_gap);
     }
     shutdown_group(nodes);
+}
+
+#[derive(Default)]
+struct GroupSinkLog {
+    position: Lsn,
+    records: std::collections::BTreeMap<Lsn, Vec<u8>>,
+    deliveries: Vec<(usize, Lsn)>,
+}
+
+struct GroupOutboxSink {
+    node: usize,
+    log: Arc<Mutex<GroupSinkLog>>,
+}
+
+impl Sink for GroupOutboxSink {
+    fn name(&self) -> &str {
+        "group-outbox"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(lock(&self.log).position)
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        let mut s = lock(&self.log);
+        for rec in batch {
+            let key = rec.key.to_vec();
+            if let Some(prev) = s.records.get(&rec.lsn) {
+                assert_eq!(prev, &key, "conflicting sink record at {}", rec.lsn);
+            } else {
+                s.records.insert(rec.lsn, key);
+            }
+            s.deliveries.push((self.node, rec.lsn));
+            if rec.lsn > s.position {
+                s.position = rec.lsn;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn quick_blobs(c: &mut ReplicaConfig) {
+    c.heartbeat = 25 * MS;
+    c.election_timeout = 800 * MS;
+    c.request_timeout = 50 * MS;
+}
+
+fn deliver_inbox_group(
+    nodes: &[Option<Runtime<zr_testkit::inbox::Inbox>>],
+    mailbox: &str,
+    idem: u128,
+    blob: zr_core::BlobRef,
+    deadline: Instant,
+) -> (usize, Lsn) {
+    let mut at = 0;
+    loop {
+        assert!(Instant::now() < deadline, "no primary accepted delivery");
+        let Some(node) = nodes[at].as_ref() else {
+            at = (at + 1) % nodes.len();
+            continue;
+        };
+        let outcome = node
+            .handle()
+            .command_once(
+                mailbox,
+                IdemKey(idem),
+                zr_testkit::inbox::Command::Deliver(blob),
+            )
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("command timed out"));
+        match outcome {
+            Outcome::Accepted { position, .. } => return (at, position.lsn),
+            Outcome::Refused(r) => match r.code {
+                RefusalCode::NotLeader => match r.leader {
+                    Some(l) if usize::from(l) != at && nodes[usize::from(l)].is_some() => {
+                        at = usize::from(l);
+                    }
+                    _ => {
+                        at = (at + 1) % nodes.len();
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                },
+                RefusalCode::Overloaded | RefusalCode::Stopped | RefusalCode::ShuttingDown => {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => panic!("unexpected inbox refusal: {r:?}"),
+            },
+            other => panic!("unexpected inbox outcome: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_and_fails_over_leader_only_sink()
+ {
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let sink_log = Arc::new(Mutex::new(GroupSinkLog::default()));
+    let mut nodes: Vec<Option<Runtime<zr_testkit::inbox::Inbox>>> = (0..3u16)
+        .map(|me| {
+            let store = zr_blob::FileBlobStore::open(
+                disks[usize::from(me)].dir("blobs"),
+                zr_blob::BlobConfig::default(),
+            )
+            .unwrap();
+            let mut gcfg = GroupConfig::new(29, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = quick_blobs;
+            gcfg.blob_copy_timeout = Duration::from_millis(250);
+            let log_ref = sink_log.clone();
+            let rt = Runtime::builder(zr_testkit::inbox::Inbox)
+                .partitions(1)
+                .configure(|c| {
+                    c.blob_ttl = Duration::from_secs(30);
+                    c.sweep_every = Duration::from_secs(5);
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .blobs(store)
+                .group(gcfg, net.links(me))
+                .sink(move |_| {
+                    Box::new(GroupOutboxSink {
+                        node: usize::from(me),
+                        log: log_ref.clone(),
+                    })
+                })
+                .sink_mode("group-outbox", zero_rs_runtime::SinkMode::LeaderOnly)
+                .sink_cap("group-outbox", 16 << 20)
+                .start()
+                .unwrap();
+            Some(rt)
+        })
+        .collect();
+
+    for node in nodes.iter().flatten() {
+        let h = node.health();
+        assert!(h.blobs_whole);
+        assert_eq!(h.blobs_wanted, 0);
+    }
+
+    // Isolate node 1 so upload on node 0 replicates to node 2 alone (2 of 3).
+    net.cut(1, true);
+    let body1 = Bytes::from(vec![0x5Au8; 18_000]);
+    let blob1 = nodes[0]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(body1.clone())
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store_blob timed out"))
+        .expect("upload succeeds on 2 of 3 replicas");
+
+    // Node 1 does not hold blob1 locally yet.
+    let rep1 = zr_blob::verify_blobs(disks[1].dir("blobs").as_ref(), false).unwrap();
+    assert!(rep1.is_clean());
+    assert_eq!((rep1.blobs_checked, rep1.staged_checked), (0, 0));
+
+    // Uploading on isolated node 1 (1 of 3) must fail Overloaded on timeout.
+    let iso_err = nodes[1]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(Bytes::from_static(b"isolated-upload"))
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("isolated store_blob timed out"))
+        .expect_err("isolated upload must not succeed");
+    assert_eq!(iso_err.code, RefusalCode::Overloaded);
+
+    // Reconnect node 1 and load blob1 from node 1 over peer links.
+    net.cut(1, false);
+    let loaded = nodes[1]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .load_blob(blob1)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("load_blob timed out"))
+        .expect("cross-node fetch succeeds");
+    assert_eq!(loaded, body1);
+
+    // Loading a non-existent blob returns NotFound once whole quorum agrees.
+    let ghost = zr_core::BlobRef {
+        hash: [0xCD; 32],
+        len: 55,
+    };
+    let miss_err = nodes[1]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .load_blob(ghost)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("ghost load_blob timed out"))
+        .expect_err("ghost blob must not be found");
+    assert_eq!(miss_err.code, RefusalCode::NotFound);
+
+    // Deliver two facts and confirm LeaderOnly sink delivers from primary only.
+    let deadline = Instant::now() + SETTLE;
+    let body2 = Bytes::from_static(b"second-replicated-body");
+    let blob2 = nodes[2]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(body2)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store_blob 2 timed out"))
+        .expect("upload 2 succeeds");
+    let (leader1, lsn1) = deliver_inbox_group(&nodes, "alice", 1, blob1, deadline);
+    let (leader1_b, lsn2) = deliver_inbox_group(&nodes, "alice", 2, blob2, deadline);
+    wait_for(|| lock(&sink_log).position >= lsn2);
+    std::thread::sleep(Duration::from_millis(80));
+    let before_len = {
+        let s = lock(&sink_log);
+        let expected_senders = BTreeSet::from([leader1, leader1_b]);
+        let senders: BTreeSet<usize> = s.deliveries.iter().map(|&(n, _)| n).collect();
+        assert!(
+            senders.is_subset(&expected_senders),
+            "non-primary delivered before failover: senders={senders:?}, expected={expected_senders:?}"
+        );
+        assert!(lsn2 > lsn1);
+        s.deliveries.len()
+    };
+
+    // Shut down the current primary and confirm the next primary takes over.
+    nodes[leader1_b].take().unwrap().shutdown();
+    let survivor = (0..3).find(|&i| nodes[i].is_some()).unwrap();
+    let body3 = Bytes::from_static(b"after-failover-body");
+    let blob3 = nodes[survivor]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(body3.clone())
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store_blob 3 timed out"))
+        .expect("upload 3 succeeds on remaining 2 of 3");
+    let (leader2, lsn3) = deliver_inbox_group(&nodes, "bob", 3, blob3, deadline);
+    assert_ne!(leader2, leader1_b);
+    wait_for(|| lock(&sink_log).position >= lsn3);
+    {
+        let s = lock(&sink_log);
+        let after_senders: BTreeSet<usize> =
+            s.deliveries[before_len..].iter().map(|&(n, _)| n).collect();
+        assert_eq!(
+            after_senders,
+            BTreeSet::from([leader2]),
+            "only new primary {leader2} may deliver after failover: {:?}",
+            &s.deliveries[before_len..]
+        );
+        for lsn in 1..=lsn3.0 {
+            assert!(
+                s.records.contains_key(&Lsn(lsn)),
+                "shared sink missing record {lsn}"
+            );
+        }
+    }
+
+    for i in 0..3 {
+        if let Some(node) = nodes[i].as_ref() {
+            wait_for(|| node.health().blobs_wanted == 0);
+            assert!(node.health().blobs_whole);
+            let got = node
+                .handle()
+                .load_blob(blob3)
+                .wait_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("post-failover load timed out"))
+                .expect("blob3 readable");
+            assert_eq!(got, body3);
+        }
+    }
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+    for (i, d) in disks.iter().enumerate() {
+        let rep = zr_blob::verify_blobs(d.dir("blobs").as_ref(), false).unwrap();
+        assert!(rep.is_clean(), "disk {i} findings: {:?}", rep.findings);
+    }
+}
+
+#[test]
+fn an_idle_group_sweeps_an_unnamed_staged_blob_on_every_replica() {
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let nodes: Vec<Runtime<zr_testkit::inbox::Inbox>> = (0..3u16)
+        .map(|me| {
+            let store = zr_blob::FileBlobStore::open(
+                disks[usize::from(me)].dir("blobs"),
+                zr_blob::BlobConfig::default(),
+            )
+            .unwrap();
+            let mut gcfg = GroupConfig::new(31, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = quick;
+            gcfg.blob_copy_timeout = Duration::from_secs(2);
+            Runtime::builder(zr_testkit::inbox::Inbox)
+                .partitions(1)
+                .configure(|c| {
+                    c.blob_ttl = Duration::from_millis(200);
+                    c.sweep_every = Duration::from_millis(60);
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .blobs(store)
+                .group(gcfg, net.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    let blob = nodes[0]
+        .handle()
+        .store_blob(Bytes::from_static(b"ephemeral-staged-body"))
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store_blob timed out"))
+        .expect("upload succeeds");
+
+    // Issue no commands: automatic idle stamping advances the commit horizon
+    // so every replica sweeps the staged body.
+    wait_for(|| {
+        disks.iter().all(|d| {
+            zr_blob::verify_blobs(d.dir("blobs").as_ref(), false)
+                .is_ok_and(|r| r.is_clean() && r.staged_checked == 0 && r.blobs_checked == 0)
+        })
+    });
+
+    let err = nodes[0]
+        .handle()
+        .load_blob(blob)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("load_blob timed out"))
+        .expect_err("swept blob must report NotFound");
+    assert_eq!(err.code, RefusalCode::NotFound);
+
+    for node in nodes {
+        node.shutdown();
+    }
 }
