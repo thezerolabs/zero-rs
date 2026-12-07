@@ -29,6 +29,7 @@ mod direct_read;
 mod flush;
 mod fs;
 pub mod mem;
+pub mod nvme;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod rdma;
 mod readonly;

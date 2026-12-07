@@ -24,12 +24,16 @@
 //! * [`FileBlockDevice`] runs over any [`zr_io::File`] (real OS files via
 //!   [`zr_io::StdDir`], read-only views via [`zr_io::ReadOnlyDir`], or
 //!   simulated disks via [`zr_io::SimDisk`]).
+//! * [`NvmeBlockDevice`] adapts a Linux NVMe pass-through namespace
+//!   ([`zr_io::nvme::NvmeNamespace`]) or test [`NvmeCommandRunner`] with zero
+//!   `unsafe` code in this crate.
 //! * [`SimBlockDevice`] keeps an in-memory image with write-trace recording,
 //!   prefix/suffix/sector torn-write snapshot reconstruction, and fault
 //!   injection for deterministic crash testing.
 
 pub mod device;
 pub mod format;
+pub mod passthrough;
 pub mod store;
 
 pub use device::{
@@ -42,6 +46,7 @@ pub use format::{
     SegmentSlot, SegmentTable, SlotState, Superblock, TABLE_A_LBA, TABLE_HEADER_BYTES, TABLE_MAGIC,
     TABLE_TRAILER_BYTES, TABLE_VERSION, compute_geometry, compute_secret_tag, table_units_for,
 };
+pub use passthrough::{NvmeBlockDevice, NvmeCommandRunner};
 pub use store::{
     BlockBatchInfo, BlockStore, BlockStoreStats, CopyStatus, DeviceInspection, FrameSummary,
     InspectOptions, RecoveryReport, ReleaseReport, SlotInspection, dump_device_summary,
