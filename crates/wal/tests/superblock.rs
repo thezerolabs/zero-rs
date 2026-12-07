@@ -10,7 +10,7 @@ use zr_core::{LogError, Lsn};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::stores::IoSteps;
 
-use zero_rs_wal::{SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, Superblock, SuperblockState};
+use zero_rs_wal::{SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, StoreKind, Superblock, SuperblockState};
 
 const DIR: &str = "replica";
 /// The file of the odd generations.
@@ -2125,7 +2125,9 @@ fn incarnation_and_incarnation_at_persist_as_pairs_and_reject_zero_with_time() {
     };
     let err = sb.begin_write(&bad, None).unwrap_err();
     assert!(matches!(err, LogError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
-    let fmt_err = Superblock::format(disk.dir("bad"), &bad, StoreKind::BatchFiles).unwrap_err();
+    let fmt_err = Superblock::format(disk.dir("bad"), &bad, StoreKind::BatchFiles)
+        .err()
+        .expect("format rejects zero incarnation with non-zero incarnation_at");
     assert!(matches!(fmt_err, LogError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput));
 
     // Setting incarnation (including decided_at == 0) writes both copies and reloads identically.

@@ -599,7 +599,7 @@ impl<A: App> Core<A> {
             self.poisoned = true;
             return Err(err);
         }
-        self.commit(lsn, at, b"", None, None, b"", &[], true, None, None);
+        self.commit(lsn, at, b"", None, None, b"", &[], true, None, None, None);
         Ok(())
     }
 

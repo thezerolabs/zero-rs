@@ -1147,6 +1147,10 @@ fn load(
     Ok((log, open_end))
 }
 
+type IncarnationStamp = (u32, u64);
+type PendingInstallIncCheck = (u64, IncarnationStamp, IncarnationStamp);
+type RecoveryAnswer = (u64, u64, u64, u32, u64, bool);
+
 /// One replica of a replication group.
 #[derive(Debug)]
 pub struct Replica {
@@ -1405,7 +1409,7 @@ pub struct Replica {
     /// Unnoted divergent snapshot install `(base, prev_at_base, prev_head)`
     /// waiting for [`Replica::note_time`] to determine whether the snapshot
     /// crossed an incarnation boundary (missed `StartView` path).
-    pending_install_inc_check: Option<(u64, (u32, u64), (u32, u64))>,
+    pending_install_inc_check: Option<PendingInstallIncCheck>,
     /// Structured history of incarnation changes decided by this replica as
     /// view-change collector.
     incarnation_changes: Vec<IncarnationChange>,
@@ -1423,7 +1427,7 @@ pub struct Replica {
     install: Option<Install>,
     // Recovering.
     nonce: u64,
-    answers: Vec<Option<(u64, u64, u64, u32, u64, bool)>>,
+    answers: Vec<Option<RecoveryAnswer>>,
     recovery_sent: Nanos,
     /// Active two-member recovery copy (only populated when `members.len() == 2`).
     pair_recovery: Option<PairRecovery>,
@@ -8910,20 +8914,11 @@ impl Replica {
                             if (prev.log_view, prev.head, prev.head_hash)
                                 == (d.log_view, d.head, d.head_hash) =>
                         {
-                            if prev.whole && !d.whole {
-                                Dvc {
-                                    flags: prev.flags
-                                        | (d.flags
-                                            & (Body::DVC_FLAG_LOST | Body::DVC_FLAG_ACCEPT_LOSS)),
-                                    ..prev
-                                }
-                            } else {
-                                Dvc {
-                                    flags: d.flags
-                                        | (prev.flags
-                                            & (Body::DVC_FLAG_LOST | Body::DVC_FLAG_ACCEPT_LOSS)),
-                                    ..d
-                                }
+                            Dvc {
+                                flags: d.flags
+                                    | (prev.flags
+                                        & (Body::DVC_FLAG_LOST | Body::DVC_FLAG_ACCEPT_LOSS)),
+                                ..d
                             }
                         }
                         _ => d,

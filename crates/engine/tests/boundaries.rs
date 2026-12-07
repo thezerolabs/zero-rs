@@ -724,8 +724,10 @@ fn wait_durable_does_not_block_relaxed_commands_and_releases_out_of_order_gates(
     assert_eq!(e.held(), 0);
 }
 
+type SavedSnapshot = (Lsn, Vec<u8>);
+
 #[derive(Clone, Default)]
-struct MemSnaps(Arc<Mutex<Option<(Lsn, Vec<u8>)>>>);
+struct MemSnaps(Arc<Mutex<Option<SavedSnapshot>>>);
 
 impl MemSnaps {
     fn replace(&self, lsn: Lsn, bytes: Vec<u8>) {

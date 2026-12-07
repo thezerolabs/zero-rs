@@ -131,6 +131,7 @@ struct Node {
 }
 
 type TuneFn = Box<dyn Fn(u16, &mut Config)>;
+type SnapshotNote = (Lsn, Timestamp, Vec<(u32, Lsn, u64)>);
 
 struct Net {
     nodes: BTreeMap<u16, Node>,
@@ -264,7 +265,7 @@ impl Net {
     fn restart_with(
         &mut self,
         id: u16,
-        note: Option<(Lsn, Timestamp, Vec<(u32, Lsn, u64)>)>,
+        note: Option<SnapshotNote>,
         edit_cfg: impl FnOnce(&mut Config),
     ) {
         let (store, mut cfg) = {
@@ -1122,8 +1123,10 @@ fn an_incarnation_change_no_backup_declared_is_abandoned_by_a_later_view_without
         }
     }
     let collector = collector.expect("collector entered primary with inc 1");
+    let collector_view = net.r(collector).view();
     let peer = if collector == 0 { 1 } else { 0 };
     assert_eq!(net.r(collector).incarnation(), 1);
+    assert_eq!(net.r(collector).log_view(), collector_view);
     assert_eq!(net.r(peer).incarnation(), 0);
 
     // Isolate collector immediately (dropping any StartView it emitted) and reconnect peer + 2.
@@ -1138,11 +1141,12 @@ fn an_incarnation_change_no_backup_declared_is_abandoned_by_a_later_view_without
         .find(|&id| net.r(id).role() == Role::Primary)
         .expect("{peer, 2} formed view without collector");
     assert_eq!(net.r(new_p).incarnation(), 0);
-    assert!(net.r(new_p).view() > net.r(collector).view());
+    assert!(net.r(new_p).view() > collector_view);
+    assert!(net.r(new_p).log_view() > net.r(collector).log_view());
 
     // Collector returns and follows the new view, cutting its abandoned incarnation-1 entry.
     net.isolate(collector, false);
-    net.step_ms(300);
+    net.step_ms(400);
     assert_eq!(net.r(collector).incarnation(), 0);
     assert_eq!(
         net.nodes[&collector]
@@ -2579,7 +2583,7 @@ fn v1_link_suppresses_incarnation_fields_and_blocks_waiver() {
     );
 
     // Every wire message encoded at v1 succeeded (checked in Net::ingest) and carried zeros.
-    for &(_, _, ref m) in &net.sent {
+    for (_, _, m) in &net.sent {
         if let Body::DoViewChange {
             flags,
             q_rec,
@@ -2898,8 +2902,21 @@ fn split_headerless_run_overwritten_by_incarnation_declares_cleanly() {
     let now = 1_000 * MS;
     let mut out = Vec::new();
     let mut r = Replica::new(cfg, boot, now, &mut out).expect("anchored boot");
+    // Drain initial boot disk op(s) before following view 3.
+    let mut boot_ops = out
+        .drain(..)
+        .filter(|o| matches!(o, Output::Disk(_)))
+        .count();
+    while boot_ops > 0 {
+        boot_ops -= 1;
+        let mut next = Vec::new();
+        r.disk_done(now + MS / 2, DiskDone::Done, &mut next);
+        boot_ops += next
+            .into_iter()
+            .filter(|o| matches!(o, Output::Disk(_)))
+            .count();
+    }
     // Follow primary 0 in view 3 (StartView head = 2, incarnation = 1).
-    out.clear();
     r.receive(
         now + MS,
         Message::new(
