@@ -9717,6 +9717,14 @@ pub(crate) fn answer_copy<A: App>(
         ),
         None => CopyOutcome::None,
         Some(standby) => {
+            if inbox.boundaries_gen() > 0 {
+                let chosen = inbox.boundaries();
+                if !chosen.is_empty() && standby.core().check_snapshot_against(&chosen).is_err() {
+                    // Wait for the follower's boundary sync to discard and rebuild the
+                    // stale standby rather than handing a pre-boundary copy to a primary.
+                    return false;
+                }
+            }
             for _ in 0..COPY_STEPS {
                 if standby.core().applied() >= at {
                     break;

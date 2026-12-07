@@ -5066,6 +5066,11 @@ impl Replica {
     /// discards a stale snapshot ahead of a committed incarnation boundary.
     pub fn reset_snapshot(&mut self, lsn: Lsn) {
         self.snapshot = lsn.0;
+        if self.noted.is_some_and(|(prev, _)| prev > lsn) {
+            self.noted = None;
+            self.noted_list.clear();
+            self.base_incarnation = (0, 0);
+        }
         if self.log.base() > 0 && lsn.0 < self.log.base() {
             self.snapshot_needed = true;
         }

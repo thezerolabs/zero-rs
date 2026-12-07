@@ -2563,6 +2563,30 @@ impl<A: App> PartFollowers<A> {
             return progress;
         }
         if !self.left {
+            if self.disk_standby.is_none() && !self.replica_wait.waits(now) {
+                match guarded(|| self.sync_boundaries(shared)) {
+                    Ok(Ok(synced)) => {
+                        if synced {
+                            progress = true;
+                            if let Some(replica) = &self.replica {
+                                let at = replica.lag_from();
+                                let log_last = replica.last();
+                                self.replica_wait.got_to(at);
+                                if let Some(slot) = self.replica_slot() {
+                                    slot.record(at, log_last, true, watch::stamp(Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        self.note(shared, SNAPSHOTS, &Err(e));
+                        self.replica_wait.failed(Instant::now());
+                    }
+                    Err(text) => {
+                        self.replica_panicked(shared, Instant::now(), text);
+                    }
+                }
+            }
             // A partition of a group that is to build its engine waits for
             // a copy of the standby.
             let partition = self.partition;
