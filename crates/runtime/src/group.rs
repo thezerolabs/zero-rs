@@ -2036,6 +2036,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                             "an incarnation of \"after\" requires an \"after\" mark",
                         )),
                         None,
+                        &mut None,
                     ),
                     (None, None) => self.member.subscribe_with(stamped, &key, promise),
                 }

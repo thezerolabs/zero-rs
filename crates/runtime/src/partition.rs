@@ -603,6 +603,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             "an incarnation of \"after\" requires an \"after\" mark",
                         )),
                         None,
+                        &mut None,
                     ),
                     (None, None) => self.engine.subscribe_with(stamped, &key, promise),
                 }

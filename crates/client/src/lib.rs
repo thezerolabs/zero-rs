@@ -2165,6 +2165,10 @@ impl Client {
         let saved_last = self.last_request;
         let mut deferred = Vec::new();
         while let Some((partition, since, key)) = self.promises.next_pending_fetch() {
+            if self.inbox.is_full() {
+                deferred.push(partition);
+                break;
+            }
             let mut msg = Message::new(Kind::Boundaries, 0).with_after(Position {
                 partition,
                 lsn: Lsn::ZERO,
@@ -2191,7 +2195,10 @@ impl Client {
                         deferred.push(partition);
                     }
                 }
-                _ => deferred.push(partition),
+                _ => {
+                    self.promises.take_pending(partition);
+                    deferred.push(partition);
+                }
             }
         }
         for partition in deferred {
