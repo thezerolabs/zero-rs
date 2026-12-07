@@ -11,6 +11,7 @@
 
 use std::fmt;
 use std::io;
+use std::mem;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -455,6 +456,27 @@ impl From<RunError> for StoreError {
     }
 }
 
+/// Progress returned by [`RunWriter::step_finish`].
+pub(crate) enum FinishStep {
+    /// Wrote `0` or more unit-aligned bytes and paused to stay within budget.
+    Paused(u64),
+    /// Synced body and header, renamed to `<run>.run`, and synced the directory.
+    Done { meta: RunMeta, written: u64 },
+}
+
+enum FinishState {
+    Open,
+    WritingBody {
+        header: RunHeader,
+        header_bytes: Vec<u8>,
+    },
+    WritingHeader {
+        header: RunHeader,
+        header_bytes: Vec<u8>,
+    },
+    Finished,
+}
+
 /// Streaming single-pass writer for one sorted run file.
 ///
 /// The file is created empty under `<run>.run.tmp` and written sequentially
@@ -463,7 +485,7 @@ impl From<RunError> for StoreError {
 /// `<run>.run`, and syncs the directory.
 pub struct RunWriter {
     dir: Arc<dyn Dir>,
-    file: Box<dyn File>,
+    file: Option<Box<dyn File>>,
     run: u64,
     tmp_name: String,
     final_name: String,
@@ -472,9 +494,10 @@ pub struct RunWriter {
     config: RunConfig,
     /// Next unit to assign to an emitted block (starts at `1`; unit `0` is the header).
     next_unit: u32,
-    /// Starting unit corresponding to `write_buf[0]`.
+    /// Starting unit corresponding to `write_buf[write_buf_pos]`.
     write_buf_unit: u32,
     write_buf: Vec<u8>,
+    write_buf_pos: usize,
     bytes_written: u64,
     entries: u64,
     deletes: u64,
@@ -490,6 +513,7 @@ pub struct RunWriter {
     sealed_index_units: usize,
     /// Exact sum of `TOP_ENTRY_HEADER_BYTES + first_key.len()` across `sealed_indices`.
     sealed_top_payload_bytes: usize,
+    finish_state: FinishState,
     /// Poisoned after a failed write or seal so no write is retried and no partial run is finished.
     failed: bool,
 }
@@ -524,7 +548,7 @@ impl RunWriter {
         let file = dir.create(&tmp_name)?;
         Ok(Self {
             dir,
-            file,
+            file: Some(file),
             run,
             tmp_name,
             final_name,
@@ -536,6 +560,7 @@ impl RunWriter {
             write_buf: Vec::with_capacity(
                 config.write_buffer_bytes.min(DEFAULT_WRITE_BUFFER_BYTES),
             ),
+            write_buf_pos: 0,
             bytes_written: 0,
             entries: 0,
             deletes: 0,
@@ -550,6 +575,7 @@ impl RunWriter {
             sealed_indices: Vec::new(),
             sealed_index_units: 0,
             sealed_top_payload_bytes: 0,
+            finish_state: FinishState::Open,
             failed: false,
         })
     }
@@ -570,6 +596,12 @@ impl RunWriter {
     #[inline]
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    /// Encoded unit-aligned bytes currently queued in `write_buf` awaiting disk write.
+    #[inline]
+    pub(crate) fn pending_write_bytes(&self) -> u64 {
+        (self.write_buf.len().saturating_sub(self.write_buf_pos)) as u64
     }
 
     /// Returns whether another entry of `(key_len, value_len)` fits within
@@ -610,9 +642,34 @@ impl RunWriter {
     ///
     /// Keys must be strictly ascending across the entire run.
     pub fn push(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), StoreError> {
+        self.push_inner(key, value, true)
+    }
+
+    /// Appends one sorted entry without automatically issuing `write_at` when
+    /// `write_buf` reaches `write_buffer_bytes`, so callers can flush under an
+    /// explicit byte budget via [`Self::flush_chunked`].
+    pub(crate) fn push_deferred(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        self.push_inner(key, value, false)
+    }
+
+    fn push_inner(
+        &mut self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        auto_flush: bool,
+    ) -> Result<(), StoreError> {
         if self.failed {
             return Err(StoreError::Invalid(
                 "run writer failed on an earlier write and cannot continue".into(),
+            ));
+        }
+        if !matches!(self.finish_state, FinishState::Open) {
+            return Err(StoreError::Invalid(
+                "cannot push entries after run writer started finishing".into(),
             ));
         }
         let value_len = value.map(<[u8]>::len);
@@ -629,7 +686,7 @@ impl RunWriter {
             ));
         }
         if !self.data_builder.is_empty() && !self.data_builder.would_fit(key.len(), value_len) {
-            self.seal_data_block()?;
+            self.seal_data_block(auto_flush)?;
         }
         self.data_builder.push(key, value)?;
         if self.config.filter_bits > 0 {
@@ -647,6 +704,11 @@ impl RunWriter {
             self.deletes += 1;
         }
         Ok(())
+    }
+
+    fn cleanup_tmp(&mut self) {
+        drop(self.file.take());
+        let _ = remove_if_present(&*self.dir, &self.tmp_name);
     }
 
     /// Abandons this in-progress run and removes its temporary file.
@@ -674,54 +736,236 @@ impl RunWriter {
     /// `dir.sync` failures so callers stop the backend even when the error kind
     /// reports out of space.
     pub(crate) fn finish_checked(mut self) -> Result<RunMeta, FinishError> {
+        self.start_finish()?;
+        match self.step_finish(u64::MAX, true)? {
+            FinishStep::Done { meta, .. } => Ok(meta),
+            FinishStep::Paused(_) => Err(FinishError::write(StoreError::Invalid(
+                "uncapped run finish paused unexpectedly".into(),
+            ))),
+        }
+    }
+
+    /// Seals all remaining data, filter, index, and top-index blocks into
+    /// `write_buf` and prepares unit `0` without issuing disk I/O yet.
+    pub(crate) fn start_finish(&mut self) -> Result<(), FinishError> {
         if self.failed {
-            let _ = self.abort();
+            self.cleanup_tmp();
             return Err(FinishError::write(StoreError::Invalid(
                 "cannot finish a run writer that failed on an earlier write".into(),
             )));
         }
+        if !matches!(self.finish_state, FinishState::Open) {
+            return Err(FinishError::write(StoreError::Invalid(
+                "run writer is already finishing".into(),
+            )));
+        }
         if self.entries == 0 {
-            let _ = self.abort();
+            self.failed = true;
+            self.cleanup_tmp();
             return Err(FinishError::write(StoreError::Invalid(
                 "cannot finish an empty run".into(),
             )));
         }
-        let header = match self.finish_temp_file() {
-            Ok(header) => header,
+        match self.encode_trailer_and_header() {
+            Ok((header, header_bytes)) => {
+                self.finish_state = FinishState::WritingBody {
+                    header,
+                    header_bytes,
+                };
+                Ok(())
+            }
             Err(err) => {
-                let dir = Arc::clone(&self.dir);
-                let tmp = self.tmp_name;
-                drop(self.file);
-                let _ = remove_if_present(&*dir, &tmp);
-                return Err(err);
+                self.failed = true;
+                self.cleanup_tmp();
+                Err(err)
+            }
+        }
+    }
+
+    /// Advances a finishing writer started by [`Self::start_finish`], writing
+    /// at most `remaining` unit-aligned bytes (or one unit when
+    /// `allow_oversized` is true and nothing has been written in this call).
+    pub(crate) fn step_finish(
+        &mut self,
+        remaining: u64,
+        allow_oversized: bool,
+    ) -> Result<FinishStep, FinishError> {
+        if self.failed {
+            return Err(FinishError::write(StoreError::Invalid(
+                "cannot finish a run writer that failed on an earlier write".into(),
+            )));
+        }
+        let unit = self.config.unit_bytes as u64;
+        let mut written = 0u64;
+        let mut rem = remaining;
+        let mut allow = allow_oversized;
+
+        match mem::replace(&mut self.finish_state, FinishState::Finished) {
+            FinishState::WritingBody {
+                header,
+                header_bytes,
+            } => {
+                if self.pending_write_bytes() > 0 {
+                    if rem < unit {
+                        if !allow {
+                            self.finish_state = FinishState::WritingBody {
+                                header,
+                                header_bytes,
+                            };
+                            return Ok(FinishStep::Paused(0));
+                        }
+                        let n = match self.flush_chunked(unit) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                self.cleanup_tmp();
+                                return Err(FinishError::write(e));
+                            }
+                        };
+                        written = written.saturating_add(n);
+                        rem = rem.saturating_sub(n);
+                        allow = false;
+                        if self.pending_write_bytes() > 0 {
+                            self.finish_state = FinishState::WritingBody {
+                                header,
+                                header_bytes,
+                            };
+                            return Ok(FinishStep::Paused(written));
+                        }
+                    } else {
+                        let n = match self.flush_chunked(rem) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                self.cleanup_tmp();
+                                return Err(FinishError::write(e));
+                            }
+                        };
+                        written = written.saturating_add(n);
+                        rem = rem.saturating_sub(n);
+                        if n > 0 {
+                            allow = false;
+                        }
+                        if self.pending_write_bytes() > 0 {
+                            self.finish_state = FinishState::WritingBody {
+                                header,
+                                header_bytes,
+                            };
+                            return Ok(FinishStep::Paused(written));
+                        }
+                    }
+                }
+
+                // Units 1..next_unit are written; sync body before writing unit 0.
+                let sync_res = match self.file.as_mut() {
+                    Some(file) => file.sync(),
+                    None => {
+                        self.failed = true;
+                        return Err(FinishError::write(StoreError::Invalid(
+                            "run writer file already closed".into(),
+                        )));
+                    }
+                };
+                if let Err(e) = sync_res {
+                    self.failed = true;
+                    self.cleanup_tmp();
+                    return Err(FinishError::sync_or_rename(e));
+                }
+
+                if rem < unit && !allow {
+                    self.finish_state = FinishState::WritingHeader {
+                        header,
+                        header_bytes,
+                    };
+                    return Ok(FinishStep::Paused(written));
+                }
+                self.finish_header_and_rename(header, &header_bytes, written)
+            }
+            FinishState::WritingHeader {
+                header,
+                header_bytes,
+            } => {
+                if rem < unit && !allow {
+                    self.finish_state = FinishState::WritingHeader {
+                        header,
+                        header_bytes,
+                    };
+                    return Ok(FinishStep::Paused(0));
+                }
+                self.finish_header_and_rename(header, &header_bytes, 0)
+            }
+            FinishState::Open | FinishState::Finished => Err(FinishError::write(
+                StoreError::Invalid("run writer is not in finishing state".into()),
+            )),
+        }
+    }
+
+    fn finish_header_and_rename(
+        &mut self,
+        header: RunHeader,
+        header_bytes: &[u8],
+        body_written: u64,
+    ) -> Result<FinishStep, FinishError> {
+        let write_res = match self.file.as_mut() {
+            Some(file) => file.write_at(0, header_bytes),
+            None => {
+                self.failed = true;
+                return Err(FinishError::write(StoreError::Invalid(
+                    "run writer file already closed".into(),
+                )));
             }
         };
-        let dir = self.dir;
-        let tmp_name = self.tmp_name;
-        let final_name = self.final_name;
-        let first_key = self.first_key;
-        let last_key = self.last_key;
-        drop(self.file);
-        dir.rename(&tmp_name, &final_name)
-            .map_err(FinishError::sync_or_rename)?;
-        dir.sync().map_err(FinishError::sync_or_rename)?;
-        Ok(RunMeta {
-            header,
-            first_key,
-            last_key,
+        if let Err(e) = write_res {
+            self.failed = true;
+            self.cleanup_tmp();
+            return Err(FinishError::write(StoreError::Io(e)));
+        }
+        let hdr_len = header_bytes.len() as u64;
+        self.bytes_written += hdr_len;
+        let total_written = body_written.saturating_add(hdr_len);
+
+        let sync_res = match self.file.as_mut() {
+            Some(file) => file.sync(),
+            None => {
+                self.failed = true;
+                return Err(FinishError::write(StoreError::Invalid(
+                    "run writer file already closed".into(),
+                )));
+            }
+        };
+        if let Err(e) = sync_res {
+            self.failed = true;
+            self.cleanup_tmp();
+            return Err(FinishError::sync_or_rename(e));
+        }
+
+        drop(self.file.take());
+        if let Err(e) = self.dir.rename(&self.tmp_name, &self.final_name) {
+            self.failed = true;
+            return Err(FinishError::sync_or_rename(e));
+        }
+        if let Err(e) = self.dir.sync() {
+            self.failed = true;
+            return Err(FinishError::sync_or_rename(e));
+        }
+        Ok(FinishStep::Done {
+            meta: RunMeta {
+                header,
+                first_key: mem::take(&mut self.first_key),
+                last_key: mem::take(&mut self.last_key),
+            },
+            written: total_written,
         })
     }
 
-    fn finish_temp_file(&mut self) -> Result<RunHeader, FinishError> {
+    fn encode_trailer_and_header(&mut self) -> Result<(RunHeader, Vec<u8>), FinishError> {
         if !self.data_builder.is_empty() {
-            self.seal_data_block().map_err(FinishError::write)?;
+            self.seal_data_block(false).map_err(FinishError::write)?;
         }
         if !self.index_builder.is_empty() {
             self.seal_index_block().map_err(FinishError::write)?;
         }
 
         let index_count = self.sealed_indices.len();
-        let filters = std::mem::take(&mut self.sealed_filters);
+        let filters = mem::take(&mut self.sealed_filters);
         let mut filter_spans = Vec::with_capacity(index_count);
         if self.config.filter_bits > 0 {
             debug_assert_eq!(filters.len(), index_count);
@@ -737,13 +981,13 @@ impl RunWriter {
                 .map_err(FinishError::write)?;
                 self.advance_unit(units).map_err(FinishError::write)?;
                 filter_spans.push((unit, units));
-                self.maybe_flush_write_buf().map_err(FinishError::write)?;
             }
         } else {
             filter_spans.resize(index_count, (0u32, 0u16));
         }
+        drop(filters);
 
-        let indices = std::mem::take(&mut self.sealed_indices);
+        let indices = mem::take(&mut self.sealed_indices);
         let mut top_keys = Vec::with_capacity(index_count);
         let mut index_spans = Vec::with_capacity(index_count);
         for pending in indices {
@@ -755,7 +999,6 @@ impl RunWriter {
             self.advance_unit(units).map_err(FinishError::write)?;
             top_keys.push(first_key);
             index_spans.push((unit, units));
-            self.maybe_flush_write_buf().map_err(FinishError::write)?;
         }
 
         let top_entries: Vec<TopEntry<'_>> = (0..index_count)
@@ -778,10 +1021,6 @@ impl RunWriter {
         )
         .map_err(FinishError::write)?;
         self.advance_unit(top_units).map_err(FinishError::write)?;
-
-        // Flush units 1..next_unit and make them durable before writing unit 0.
-        self.flush_write_buf().map_err(FinishError::write)?;
-        self.file.sync().map_err(FinishError::sync_or_rename)?;
 
         let first_key_len = u16::try_from(self.first_key.len()).map_err(|_| {
             FinishError::write(StoreError::Invalid("first key length exceeds u16".into()))
@@ -806,23 +1045,18 @@ impl RunWriter {
             .encode(self.config.unit_bytes)
             .map_err(FinishError::write)?;
         header.crc = crc;
-        self.file
-            .write_at(0, &header_bytes)
-            .map_err(|e| FinishError::write(StoreError::Io(e)))?;
-        self.bytes_written += header_bytes.len() as u64;
-        self.file.sync().map_err(FinishError::sync_or_rename)?;
-        Ok(header)
+        Ok((header, header_bytes))
     }
 
-    fn seal_data_block(&mut self) -> Result<(), StoreError> {
-        let res = self.seal_data_block_inner();
+    fn seal_data_block(&mut self, auto_flush: bool) -> Result<(), StoreError> {
+        let res = self.seal_data_block_inner(auto_flush);
         if res.is_err() {
             self.failed = true;
         }
         res
     }
 
-    fn seal_data_block_inner(&mut self) -> Result<(), StoreError> {
+    fn seal_data_block_inner(&mut self, auto_flush: bool) -> Result<(), StoreError> {
         let data_entries = usize::from(self.data_builder.entries());
         let data_first = self
             .data_builder
@@ -862,7 +1096,9 @@ impl RunWriter {
             self.index_builder.push(separator, data_unit, data_units)?;
         }
         self.prev_block_last_key = data_last;
-        self.maybe_flush_write_buf()?;
+        if auto_flush {
+            self.maybe_flush_write_buf()?;
+        }
         Ok(())
     }
 
@@ -893,31 +1129,59 @@ impl RunWriter {
     }
 
     fn maybe_flush_write_buf(&mut self) -> Result<(), StoreError> {
-        if self.write_buf.len() >= self.config.write_buffer_bytes {
-            self.flush_write_buf()?;
+        if self.pending_write_bytes() >= self.config.write_buffer_bytes as u64 {
+            let _ = self.flush_chunked(u64::MAX)?;
         }
         Ok(())
     }
 
-    fn flush_write_buf(&mut self) -> Result<(), StoreError> {
-        if self.write_buf.is_empty() {
-            return Ok(());
+    /// Writes up to `max_bytes` (rounded down to whole units) from `write_buf`
+    /// in chunks of at most `write_buffer_bytes` (aligned down to whole units,
+    /// minimum one unit). Returns exact bytes written to the file.
+    pub(crate) fn flush_chunked(&mut self, max_bytes: u64) -> Result<u64, StoreError> {
+        if self.failed {
+            return Err(StoreError::Invalid(
+                "run writer failed on an earlier write and cannot continue".into(),
+            ));
         }
-        let offset = u64::from(self.write_buf_unit) * self.config.unit_bytes as u64;
-        if let Err(err) = self.file.write_at(offset, &self.write_buf) {
-            self.failed = true;
-            return Err(err.into());
+        let unit = self.config.unit_bytes;
+        let chunk_cap = (self.config.write_buffer_bytes / unit).max(1) * unit;
+        let mut total = 0u64;
+
+        while self.write_buf_pos < self.write_buf.len() {
+            let avail = self.write_buf.len() - self.write_buf_pos;
+            let rem = max_bytes.saturating_sub(total);
+            let units_allowed = (rem / unit as u64).min((avail / unit) as u64);
+            if units_allowed == 0 {
+                break;
+            }
+            let take = (units_allowed as usize).saturating_mul(unit).min(chunk_cap);
+            let offset = u64::from(self.write_buf_unit) * unit as u64;
+            let end = self.write_buf_pos + take;
+            let Some(file) = self.file.as_mut() else {
+                self.failed = true;
+                return Err(StoreError::Invalid("run writer file already closed".into()));
+            };
+            if let Err(err) = file.write_at(offset, &self.write_buf[self.write_buf_pos..end]) {
+                self.failed = true;
+                return Err(err.into());
+            }
+            self.bytes_written += take as u64;
+            self.write_buf_unit += (take / unit) as u32;
+            self.write_buf_pos = end;
+            total = total.saturating_add(take as u64);
         }
-        self.bytes_written += self.write_buf.len() as u64;
-        let units_flushed = (self.write_buf.len() / self.config.unit_bytes) as u32;
-        self.write_buf_unit += units_flushed;
-        let keep_cap = self.config.write_buffer_bytes;
-        if self.write_buf.capacity() > keep_cap.saturating_mul(2) {
-            self.write_buf = Vec::with_capacity(keep_cap);
-        } else {
-            self.write_buf.clear();
+
+        if self.write_buf_pos >= self.write_buf.len() {
+            self.write_buf_pos = 0;
+            let keep_cap = self.config.write_buffer_bytes;
+            if self.write_buf.capacity() > keep_cap.saturating_mul(2) {
+                self.write_buf = Vec::with_capacity(keep_cap);
+            } else {
+                self.write_buf.clear();
+            }
         }
-        Ok(())
+        Ok(total)
     }
 
     fn filter_units_for(&self, key_count: usize) -> Option<usize> {
@@ -1761,11 +2025,42 @@ impl RunIter<'_> {
     }
 }
 
+/// Result of advancing an [`OwnedRunIter`] under a byte read budget.
+pub(crate) enum BudgetedEntry<'a> {
+    /// Yielded the next entry along with exact block bytes read from disk.
+    Entry {
+        entry: RunEntry<'a>,
+        bytes_read: u64,
+    },
+    /// Next index or data block did not fit within the remaining read budget.
+    Paused { bytes_read: u64 },
+    /// Reached the end of the range.
+    Done { bytes_read: u64 },
+}
+
+enum LoadStep {
+    Loaded(u64),
+    Paused(u64),
+    Done(u64),
+}
+
 impl OwnedRunIter {
     /// Returns the next `(key, value)` entry, where `value` is `None` for a
     /// delete mark, or `Ok(None)` at the end of the range.
     pub(crate) fn next_entry(&mut self) -> Result<Option<RunEntry<'_>>, RunError> {
         self.core.next_entry(&self.reader)
+    }
+
+    /// Returns the next `(key, value)` entry without reading more than
+    /// `remaining` bytes from disk (or one indivisible block when
+    /// `allow_oversized` is true and zero bytes were read yet in this call).
+    pub(crate) fn next_entry_budgeted(
+        &mut self,
+        remaining: u64,
+        allow_oversized: bool,
+    ) -> Result<BudgetedEntry<'_>, RunError> {
+        self.core
+            .next_entry_budgeted(&self.reader, remaining, allow_oversized)
     }
 }
 
@@ -1810,29 +2105,48 @@ impl RunIterCore {
     }
 
     fn next_entry(&mut self, reader: &RunReader) -> Result<Option<RunEntry<'_>>, RunError> {
-        if self.done {
-            return Ok(None);
+        match self.next_entry_budgeted(reader, u64::MAX, true)? {
+            BudgetedEntry::Entry { entry, .. } => Ok(Some(entry)),
+            BudgetedEntry::Paused { .. } | BudgetedEntry::Done { .. } => Ok(None),
         }
-        if !self.started {
-            self.started = true;
-            if let Err(err) = self.seek_start(reader) {
-                self.done = true;
-                return Err(err);
-            }
+    }
+
+    fn next_entry_budgeted(
+        &mut self,
+        reader: &RunReader,
+        remaining: u64,
+        allow_oversized: bool,
+    ) -> Result<BudgetedEntry<'_>, RunError> {
+        let mut read = 0u64;
+        let mut allow = allow_oversized;
+        loop {
             if self.done {
-                return Ok(None);
+                return Ok(BudgetedEntry::Done { bytes_read: read });
             }
-        }
-        let need_next_block = match &self.data_block {
-            Some(block) => self.data_entry_idx >= block.len(),
-            None => true,
-        };
-        if need_next_block {
-            match self.load_next_data_block(reader) {
-                Ok(true) => {}
-                Ok(false) => {
+            let has_entry = self
+                .data_block
+                .as_ref()
+                .is_some_and(|block| self.data_entry_idx < block.len());
+            if has_entry {
+                break;
+            }
+            match self.load_step(reader, remaining.saturating_sub(read), allow) {
+                Ok(LoadStep::Loaded(n)) => {
+                    read = read.saturating_add(n);
+                    if n > 0 {
+                        allow = false;
+                    }
+                }
+                Ok(LoadStep::Paused(n)) => {
+                    return Ok(BudgetedEntry::Paused {
+                        bytes_read: read.saturating_add(n),
+                    });
+                }
+                Ok(LoadStep::Done(n)) => {
                     self.done = true;
-                    return Ok(None);
+                    return Ok(BudgetedEntry::Done {
+                        bytes_read: read.saturating_add(n),
+                    });
                 }
                 Err(err) => {
                     self.done = true;
@@ -1840,8 +2154,14 @@ impl RunIterCore {
                 }
             }
         }
-        let block = self.data_block.as_ref().expect("data block loaded");
-        let (key, _) = block.entry(self.data_entry_idx).expect("valid entry index");
+        let Some(block) = self.data_block.as_ref() else {
+            self.done = true;
+            return Ok(BudgetedEntry::Done { bytes_read: read });
+        };
+        let Some((key, _)) = block.entry(self.data_entry_idx) else {
+            self.done = true;
+            return Ok(BudgetedEntry::Done { bytes_read: read });
+        };
         let past_end = match &self.end {
             EndBound::None => false,
             EndBound::Included(bound) => key > bound.as_slice(),
@@ -1849,89 +2169,164 @@ impl RunIterCore {
         };
         if past_end {
             self.done = true;
-            return Ok(None);
+            return Ok(BudgetedEntry::Done { bytes_read: read });
         }
         let idx = self.data_entry_idx;
         self.data_entry_idx += 1;
-        let block = self.data_block.as_ref().expect("data block loaded");
-        Ok(block.entry(idx))
-    }
-
-    fn seek_start(&mut self, reader: &RunReader) -> Result<(), RunError> {
-        let seek_key = match &self.start {
-            StartBound::None => None,
-            StartBound::Included(k) | StartBound::Excluded(k) => Some(k.as_slice()),
-        };
-        let top_idx = match seek_key {
-            Some(k) if k >= reader.top.first_key() => {
-                reader.top.find_index(k).unwrap_or(reader.top.len())
-            }
-            _ => 0,
-        };
-        if top_idx >= reader.top.len() {
+        let Some(entry) = self.data_block.as_ref().and_then(|b| b.entry(idx)) else {
             self.done = true;
-            return Ok(());
-        }
-        self.top_idx = top_idx;
-        let te = reader.top.entry(top_idx).expect("valid top index");
-        let index = reader.read_index_block(te.index_unit, te.index_units)?;
-        let first_ie = index.entry(0).expect("non-empty index block");
-        if first_ie.key != te.first_key {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                te.index_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "index block first key does not match top index",
-            ));
-        }
-        let entry_idx = match seek_key {
-            Some(k) => index.find_index(k).unwrap_or(0),
-            None => 0,
+            return Ok(BudgetedEntry::Done { bytes_read: read });
         };
-        let ie = index.entry(entry_idx).expect("valid index entry");
-        if top_idx == 0 && first_ie.unit != 1 {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                te.index_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "first data block does not start at unit 1",
-            ));
-        }
-        let data = reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(reader, &index, &data, entry_idx, ie.key, ie.unit)?;
-        let mut data_pos = match &self.start {
-            StartBound::None => 0,
-            StartBound::Included(k) => data.lower_bound(k),
-            StartBound::Excluded(k) => {
-                let p = data.lower_bound(k);
-                if p < data.len() && data.entry(p).expect("valid").0 == k.as_slice() {
-                    p + 1
-                } else {
-                    p
-                }
-            }
-        };
-        if data_pos > data.len() {
-            data_pos = data.len();
-        }
-        self.record_loaded_block(&data, ie.unit, ie.units);
-        self.index_block = Some(index);
-        self.index_entry_idx = entry_idx + 1;
-        self.data_block = Some(data);
-        self.data_entry_idx = data_pos;
-        Ok(())
+        Ok(BudgetedEntry::Entry {
+            entry,
+            bytes_read: read,
+        })
     }
 
-    fn load_next_data_block(&mut self, reader: &RunReader) -> Result<bool, RunError> {
-        let need_next_index = match &self.index_block {
-            Some(idx) => self.index_entry_idx >= idx.len(),
-            None => true,
+    fn load_step(
+        &mut self,
+        reader: &RunReader,
+        remaining: u64,
+        allow_oversized: bool,
+    ) -> Result<LoadStep, RunError> {
+        let can_read = |cost: u64, read: u64, allow: bool| -> bool {
+            read.saturating_add(cost) <= remaining || (read == 0 && allow)
         };
+        let unit = reader.unit_bytes as u64;
+        let mut read = 0u64;
+        let mut allow = allow_oversized;
+
+        if !self.started {
+            if self.index_block.is_none() {
+                let seek_key = match &self.start {
+                    StartBound::None => None,
+                    StartBound::Included(k) | StartBound::Excluded(k) => Some(k.as_slice()),
+                };
+                let top_idx = match seek_key {
+                    Some(k) if k >= reader.top.first_key() => {
+                        reader.top.find_index(k).unwrap_or(reader.top.len())
+                    }
+                    _ => 0,
+                };
+                if top_idx >= reader.top.len() {
+                    return Ok(LoadStep::Done(0));
+                }
+                let te = reader.top.entry(top_idx).ok_or_else(|| {
+                    RunError::corrupt_reason(
+                        reader.run,
+                        reader.header.top_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "top index entry out of range",
+                    )
+                })?;
+                let idx_cost = u64::from(te.index_units).saturating_mul(unit);
+                if !can_read(idx_cost, read, allow) {
+                    return Ok(LoadStep::Paused(0));
+                }
+                let index = reader.read_index_block(te.index_unit, te.index_units)?;
+                read = read.saturating_add(idx_cost);
+                allow = false;
+                let first_ie = index.entry(0).ok_or_else(|| {
+                    RunError::corrupt_reason(
+                        reader.run,
+                        te.index_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "index block is empty",
+                    )
+                })?;
+                if first_ie.key != te.first_key {
+                    return Err(RunError::corrupt_reason(
+                        reader.run,
+                        te.index_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "index block first key does not match top index",
+                    ));
+                }
+                if top_idx == 0 && first_ie.unit != 1 {
+                    return Err(RunError::corrupt_reason(
+                        reader.run,
+                        te.index_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "first data block does not start at unit 1",
+                    ));
+                }
+                let entry_idx = match seek_key {
+                    Some(k) => index.find_index(k).unwrap_or(0),
+                    None => 0,
+                };
+                self.top_idx = top_idx;
+                self.index_block = Some(index);
+                self.index_entry_idx = entry_idx;
+            }
+
+            let entry_idx = self.index_entry_idx;
+            let loaded = {
+                let index = self.index_block.as_ref().ok_or_else(|| {
+                    RunError::corrupt_reason(
+                        reader.run,
+                        reader.header.top_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "index block missing during seek",
+                    )
+                })?;
+                let ie = index.entry(entry_idx).ok_or_else(|| {
+                    RunError::corrupt_reason(
+                        reader.run,
+                        reader.header.top_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "index entry out of range",
+                    )
+                })?;
+                let data_cost = u64::from(ie.units).saturating_mul(unit);
+                if !can_read(data_cost, read, allow) {
+                    None
+                } else {
+                    let data = reader.read_data_block(ie.unit, ie.units)?;
+                    self.check_data_against_index(
+                        reader, index, &data, entry_idx, ie.key, ie.unit,
+                    )?;
+                    Some((data, ie.unit, ie.units, data_cost))
+                }
+            };
+            let Some((data, ie_unit, ie_units, data_cost)) = loaded else {
+                return Ok(LoadStep::Paused(read));
+            };
+            let mut data_pos = match &self.start {
+                StartBound::None => 0,
+                StartBound::Included(k) => data.lower_bound(k),
+                StartBound::Excluded(k) => {
+                    let p = data.lower_bound(k);
+                    if p < data.len() && data.entry(p).is_some_and(|(ek, _)| ek == k.as_slice()) {
+                        p + 1
+                    } else {
+                        p
+                    }
+                }
+            };
+            if data_pos > data.len() {
+                data_pos = data.len();
+            }
+            self.record_loaded_block(&data, ie_unit, ie_units);
+            self.index_entry_idx = entry_idx + 1;
+            self.data_block = Some(data);
+            self.data_entry_idx = data_pos;
+            self.started = true;
+            return Ok(LoadStep::Loaded(read.saturating_add(data_cost)));
+        }
+
+        let need_next_index = self
+            .index_block
+            .as_ref()
+            .is_none_or(|idx| self.index_entry_idx >= idx.len());
         if need_next_index {
-            self.top_idx += 1;
-            if self.top_idx >= reader.top.len() {
+            let next_top = self.top_idx + 1;
+            if next_top >= reader.top.len() {
                 if let Some(expected_unit) = self.expected_next_data_unit
                     && expected_unit != reader.data_end_unit
                 {
@@ -1954,11 +2349,33 @@ impl RunIterCore {
                         "last data block key does not match run last key",
                     ));
                 }
-                return Ok(false);
+                return Ok(LoadStep::Done(0));
             }
-            let te = reader.top.entry(self.top_idx).expect("valid top index");
+            let te = reader.top.entry(next_top).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    reader.run,
+                    reader.header.top_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "top index entry out of range",
+                )
+            })?;
+            let idx_cost = u64::from(te.index_units).saturating_mul(unit);
+            if !can_read(idx_cost, read, allow) {
+                return Ok(LoadStep::Paused(0));
+            }
             let index = reader.read_index_block(te.index_unit, te.index_units)?;
-            let first_ie = index.entry(0).expect("non-empty index block");
+            read = read.saturating_add(idx_cost);
+            allow = false;
+            let first_ie = index.entry(0).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    reader.run,
+                    te.index_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "index block is empty",
+                )
+            })?;
             if first_ie.key != te.first_key {
                 return Err(RunError::corrupt_reason(
                     reader.run,
@@ -1968,54 +2385,91 @@ impl RunIterCore {
                     "index block first key does not match top index",
                 ));
             }
+            self.top_idx = next_top;
             self.index_block = Some(index);
             self.index_entry_idx = 0;
         }
-        let index = self.index_block.as_ref().expect("index block loaded");
+
         let entry_idx = self.index_entry_idx;
-        let ie = index.entry(entry_idx).expect("valid index entry");
-        let te = reader.top.entry(self.top_idx).expect("valid top index");
-        if let Some(expected_unit) = self.expected_next_data_unit
-            && ie.unit != expected_unit
-        {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                te.index_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "data blocks are not contiguous from unit 1",
-            ));
-        }
-        let data = reader.read_data_block(ie.unit, ie.units)?;
-        self.check_data_against_index(reader, index, &data, entry_idx, ie.key, ie.unit)?;
-        if let Some(prev) = &self.prev_block_last_key
-            && prev.as_slice() >= data.first_key()
-        {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                ie.unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "data block keys are not strictly ascending across blocks",
-            ));
-        }
-        if entry_idx > 0
-            && let Some(prev) = &self.prev_block_last_key
-            && prev.as_slice() >= ie.key
-        {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                te.index_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "index separator does not exceed prior data block",
-            ));
-        }
-        self.record_loaded_block(&data, ie.unit, ie.units);
+        let loaded = {
+            let index = self.index_block.as_ref().ok_or_else(|| {
+                RunError::corrupt_reason(
+                    reader.run,
+                    reader.header.top_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "index block missing during scan",
+                )
+            })?;
+            let ie = index.entry(entry_idx).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    reader.run,
+                    reader.header.top_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "index entry out of range",
+                )
+            })?;
+            let te = reader.top.entry(self.top_idx).ok_or_else(|| {
+                RunError::corrupt_reason(
+                    reader.run,
+                    reader.header.top_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "top index entry out of range",
+                )
+            })?;
+            if let Some(expected_unit) = self.expected_next_data_unit
+                && ie.unit != expected_unit
+            {
+                return Err(RunError::corrupt_reason(
+                    reader.run,
+                    te.index_unit,
+                    reader.header.first_lsn,
+                    reader.header.last_lsn,
+                    "data blocks are not contiguous from unit 1",
+                ));
+            }
+            let data_cost = u64::from(ie.units).saturating_mul(unit);
+            if !can_read(data_cost, read, allow) {
+                None
+            } else {
+                let data = reader.read_data_block(ie.unit, ie.units)?;
+                self.check_data_against_index(reader, index, &data, entry_idx, ie.key, ie.unit)?;
+                if let Some(prev) = &self.prev_block_last_key
+                    && prev.as_slice() >= data.first_key()
+                {
+                    return Err(RunError::corrupt_reason(
+                        reader.run,
+                        ie.unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "data block keys are not strictly ascending across blocks",
+                    ));
+                }
+                if entry_idx > 0
+                    && let Some(prev) = &self.prev_block_last_key
+                    && prev.as_slice() >= ie.key
+                {
+                    return Err(RunError::corrupt_reason(
+                        reader.run,
+                        te.index_unit,
+                        reader.header.first_lsn,
+                        reader.header.last_lsn,
+                        "index separator does not exceed prior data block",
+                    ));
+                }
+                Some((data, ie.unit, ie.units, data_cost))
+            }
+        };
+        let Some((data, ie_unit, ie_units, data_cost)) = loaded else {
+            return Ok(LoadStep::Paused(read));
+        };
+        self.record_loaded_block(&data, ie_unit, ie_units);
         self.index_entry_idx = entry_idx + 1;
         self.data_block = Some(data);
         self.data_entry_idx = 0;
-        Ok(true)
+        Ok(LoadStep::Loaded(read.saturating_add(data_cost)))
     }
 
     fn check_data_against_index(

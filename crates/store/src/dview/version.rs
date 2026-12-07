@@ -99,6 +99,18 @@ impl LazyRun {
         &self.meta.last_key
     }
 
+    /// Total on-disk length of this run in bytes (`units * unit_bytes`).
+    #[inline]
+    pub(crate) fn disk_bytes(&self) -> u64 {
+        u64::from(self.meta.header.units).saturating_mul(self.unit_bytes as u64)
+    }
+
+    /// Exact bytes read from disk when opening this run (header unit plus top index block).
+    #[inline]
+    pub(crate) fn open_read_bytes(&self) -> u64 {
+        (1u64 + u64::from(self.meta.header.top_units)).saturating_mul(self.unit_bytes as u64)
+    }
+
     #[inline]
     pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
         key >= self.first_key() && key <= self.last_key()
