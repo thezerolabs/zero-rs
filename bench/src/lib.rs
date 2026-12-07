@@ -47,6 +47,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blob;
 mod cluster;
 pub mod compare;
 pub mod connections;

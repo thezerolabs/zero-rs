@@ -47,6 +47,10 @@
 //!          [--path PATH] [--device PATH --i-understand-destructive]
 //!          [--count 500] [--warmup N] [--size 4096] [--unit-bytes 4096]
 //!          [--slots 64] [--direct-io on|off]
+//! zr-bench blob [--mode write|read|all] [--size 65536] [--blobs 8]
+//!          [--count 200] [--warmup N] [--threads 1]
+//!          [--verify-on-read off|on] [--read-back on|off]
+//!          [--max-open-reads 4] [--matrix] [--path DIR]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -339,6 +343,9 @@ fn main() {
             std::process::exit(zero_rs_bench::store_write::run_cli(
                 std::env::args().skip(2),
             ));
+        }
+        Some("blob") => {
+            std::process::exit(zero_rs_bench::blob::run_cli(std::env::args().skip(2)));
         }
         _ => {}
     }
