@@ -4,10 +4,15 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zero_rs_engine::{Caller, Core, Durability, Engine, EngineConfig, Outcome};
+use zero_rs_engine::{
+    Caller, Core, Durability, Engine, EngineConfig, EngineError, Follower, Outcome,
+    Replica as Standby,
+};
 use zr_base::crc32c;
+use zr_core::record::{IncarnationBody, put_incarnation_record};
 use zr_core::{
-    Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release, Timestamp,
+    Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release, SnapshotStore,
+    StoreError, Timestamp,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Command, Ledger, Query};
@@ -717,4 +722,322 @@ fn wait_durable_does_not_block_relaxed_commands_and_releases_out_of_order_gates(
     assert_eq!(at_stop[0].0, 100);
     assert_eq!(at_stop[0].1.refusal().unwrap().code, RefusalCode::NotLeader);
     assert_eq!(e.held(), 0);
+}
+
+#[derive(Clone, Default)]
+struct MemSnaps(Arc<Mutex<Option<(Lsn, Vec<u8>)>>>);
+
+impl MemSnaps {
+    fn replace(&self, lsn: Lsn, bytes: Vec<u8>) {
+        *self.0.lock().unwrap() = Some((lsn, bytes));
+    }
+}
+
+impl SnapshotStore for MemSnaps {
+    fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
+        *self.0.lock().unwrap() = Some((lsn, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+fn append_incarnation_record(log: &MemLog, at: Timestamp, body: IncarnationBody) -> Lsn {
+    let mut raw = Vec::new();
+    put_incarnation_record(&mut raw, at, body).unwrap();
+    let mut recs = Records::new();
+    recs.push(&raw);
+    let mut handle = log.reopen();
+    handle.begin_append(&recs).unwrap();
+    handle.poll_append().unwrap().unwrap()
+}
+
+#[test]
+fn an_opt_in_subscriber_resuming_above_the_boundary_is_refused_with_the_boundary() {
+    let (log, core_before) = core_at(3);
+    let last_at = core_before.at();
+    // Place a real incarnation-1 record at LSN 4 closing incarnation 0 at boundary 3.
+    let inc_lsn = append_incarnation_record(
+        &log,
+        last_at,
+        IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(3),
+            hash: 0x1234_5678_9abc_def0,
+            decided_at: 9_000,
+        },
+    );
+    assert_eq!(inc_lsn, Lsn(4));
+
+    let mut e: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(e.incarnation(), 1);
+    assert_eq!(e.core().applied(), Lsn(4));
+    assert_eq!(e.core().at(), last_at);
+    assert_eq!(e.core().incarnations(), &[(0, Lsn(3), 9_000)]);
+
+    // Opt-in subscriber resuming past incarnation 0's boundary (3) is refused PositionLost(0, 3).
+    e.subscribe_after_with_incarnation(1, b"a", pos(4), Some(0), Promise::Replicated);
+    e.subscribe_after_with_incarnation(2, b"a", pos(7), Some(0), Promise::Replicated);
+    // Resuming at or below the kept boundary (0, 3), or in the new incarnation (1, 4), succeeds.
+    e.subscribe_after_with_incarnation(3, b"a", pos(3), Some(0), Promise::Replicated);
+    e.subscribe_after_with_incarnation(4, b"a", pos(4), Some(1), Promise::Replicated);
+    run_engine(&mut e);
+
+    let out = released(&mut e);
+    for token in [1u64, 2] {
+        let (_, outcome, _) = out.iter().find(|(t, _, _)| *t == token).unwrap();
+        let refusal = outcome.refusal().expect("expected PositionLost refusal");
+        assert_eq!(refusal.code, RefusalCode::PositionLost);
+        assert_eq!(refusal.incarnation, Some(0));
+        assert_eq!(refusal.boundary, Some(Lsn(3)));
+    }
+    for token in [3u64, 4] {
+        let (_, outcome, _) = out.iter().find(|(t, _, _)| *t == token).unwrap();
+        assert!(
+            outcome.refusal().is_none(),
+            "token {token} should be accepted, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_or_checkpoint_above_the_boundary_is_discarded_reported_and_seeded_again() {
+    // Returning standby saved a snapshot at (inc=0, lsn=5).
+    let (stale_log, stale_core) = core_at(5);
+    let snaps = MemSnaps::default();
+    let mut standby = Standby::new(
+        stale_core,
+        stale_log.reader().unwrap(),
+        Box::new(snaps.clone()),
+        0,
+    );
+    assert_eq!(standby.core().incarnation(), 0);
+    assert_eq!(standby.core().applied(), Lsn(5));
+    assert_eq!(standby.discarded_snapshots(), 0);
+
+    // Chosen cluster log closed incarnation 0 at boundary 3 and opened incarnation 1 at LSN 4.
+    let chosen_boundaries = [(0u32, Lsn(3), 12_000u64)];
+    let refusal = standby
+        .discard_if_past_boundary(&chosen_boundaries)
+        .expect("stale snapshot past boundary 3 must be discarded");
+    assert_eq!(refusal.code, RefusalCode::PositionLost);
+    assert_eq!(refusal.incarnation, Some(0));
+    assert_eq!(refusal.boundary, Some(Lsn(3)));
+    assert_eq!(standby.discarded_snapshots(), 1);
+    assert_eq!(standby.core().applied(), Lsn::ZERO);
+    assert_eq!(standby.newest(), Lsn::ZERO);
+
+    // Seed again from the chosen leader's version-5 snapshot at (inc=1, lsn=4).
+    let (leader_log, leader_base) = core_at(3);
+    append_incarnation_record(
+        &leader_log,
+        leader_base.at(),
+        IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(3),
+            hash: 0xaaaa,
+            decided_at: 12_000,
+        },
+    );
+    let leader: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(leader_log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let mut leader_snap = Vec::new();
+    assert!(leader.core().snapshot(&mut leader_snap));
+    snaps.replace(Lsn(4), leader_snap);
+    standby.rebuild().unwrap();
+    assert_eq!(standby.core().incarnation(), 1);
+    assert_eq!(standby.core().applied(), Lsn(4));
+    assert_eq!(standby.core().incarnations(), &chosen_boundaries);
+    assert!(
+        standby
+            .discard_if_past_boundary(&chosen_boundaries)
+            .is_none()
+    );
+    assert_eq!(standby.discarded_snapshots(), 1);
+
+    // A snapshot carrying a divergent abandoned boundary is also discarded and reported.
+    let redecided = [(0u32, Lsn(2), 15_000u64)];
+    let abandoned = standby
+        .discard_if_past_boundary(&redecided)
+        .expect("snapshot holding abandoned boundary must be discarded");
+    assert_eq!(abandoned.code, RefusalCode::PositionLost);
+    assert_eq!(abandoned.incarnation, Some(0));
+    assert_eq!(abandoned.boundary, Some(Lsn(2)));
+    assert_eq!(standby.discarded_snapshots(), 2);
+    assert_eq!(standby.core().applied(), Lsn::ZERO);
+}
+
+#[test]
+fn a_sink_cursor_or_backup_above_the_boundary_is_refused_and_reported() {
+    let (log, base) = core_at(2);
+    // Incarnation 1 at LSN 3 closes incarnation 0 at boundary 2.
+    append_incarnation_record(
+        &log,
+        base.at(),
+        IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(2),
+            hash: 0x1111,
+            decided_at: 1_000,
+        },
+    );
+    // Deposit at LSN 4 under incarnation 1.
+    let mut mid: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    mid.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+    run_engine(&mut mid);
+    assert_eq!(mid.durable(), Lsn(4));
+    let mid_at = mid.core().at();
+    drop(mid);
+
+    // Incarnation 2 at LSN 5 closes incarnation 1 at boundary 4.
+    append_incarnation_record(
+        &log,
+        mid_at,
+        IncarnationBody {
+            incarnation: 2,
+            boundary: Lsn(4),
+            hash: 0x2222,
+            decided_at: 2_000,
+        },
+    );
+    let e: Engine<Ledger, u64> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let core = e.core();
+    assert_eq!(core.incarnation(), 2);
+    assert_eq!(
+        core.incarnations(),
+        &[(0, Lsn(2), 1_000), (1, Lsn(4), 2_000)]
+    );
+
+    // Kept cursor/backup positions pass.
+    assert!(core.check_reader_position(0, Lsn(2), 250).is_ok());
+    assert!(core.check_reader_position(1, Lsn(4), 250).is_ok());
+    assert!(core.check_reader_position(2, Lsn(5), 250).is_ok());
+
+    // Sink cursor or backup above incarnation 0's boundary (2) is refused naming (0, 2).
+    let r0 = core.check_reader_position(0, Lsn(3), 250).unwrap_err();
+    assert_eq!(r0.code, RefusalCode::PositionLost);
+    assert_eq!(r0.incarnation, Some(0));
+    assert_eq!(r0.boundary, Some(Lsn(2)));
+
+    // Sink cursor or backup above incarnation 1's boundary (4) is refused naming (1, 4).
+    let r1 = core.check_reader_position(1, Lsn(5), 250).unwrap_err();
+    assert_eq!(r1.code, RefusalCode::PositionLost);
+    assert_eq!(r1.incarnation, Some(1));
+    assert_eq!(r1.boundary, Some(Lsn(4)));
+
+    // Future incarnation cursor is refused NotCaughtUp naming current incarnation 2.
+    let r3 = core.check_reader_position(3, Lsn(1), 250).unwrap_err();
+    assert_eq!(r3.code, RefusalCode::NotCaughtUp);
+    assert_eq!(r3.incarnation, Some(2));
+    assert_eq!(r3.retry_after_ms, 250);
+}
+
+#[test]
+fn the_standby_halts_on_an_incarnation_entry_that_is_not_one_above_the_last_it_applied() {
+    let cases = [
+        // Gap: jumps from incarnation 0 straight to 2.
+        (
+            "gap",
+            false,
+            IncarnationBody {
+                incarnation: 2,
+                boundary: Lsn(2),
+                hash: 0x10,
+                decided_at: 1_000,
+            },
+        ),
+        // Duplicate: repeats incarnation 1 after incarnation 1 was already applied.
+        (
+            "duplicate",
+            true,
+            IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn(3),
+                hash: 0x20,
+                decided_at: 2_000,
+            },
+        ),
+        // Wrong boundary: claims boundary 1 when placed at LSN 3 (after LSN 2).
+        (
+            "wrong_boundary",
+            false,
+            IncarnationBody {
+                incarnation: 1,
+                boundary: Lsn(1),
+                hash: 0x30,
+                decided_at: 3_000,
+            },
+        ),
+    ];
+
+    for (label, seed_inc1, bad_body) in cases {
+        let (log, _) = core_at(2);
+        if seed_inc1 {
+            append_incarnation_record(
+                &log,
+                Timestamp(0),
+                IncarnationBody {
+                    incarnation: 1,
+                    boundary: Lsn(2),
+                    hash: 0x01,
+                    decided_at: 500,
+                },
+            );
+        }
+        append_incarnation_record(&log, Timestamp(0), bad_body);
+
+        let empty = Core::new(Arc::new(Ledger), 0, 128, 4096);
+        let mut standby = Standby::new(
+            empty,
+            log.reader().unwrap(),
+            Box::new(MemSnaps::default()),
+            0,
+        );
+        let res = standby.step();
+        assert!(
+            matches!(res, Err(EngineError::Record { .. })),
+            "{label}: expected Record error, got {res:?}"
+        );
+        assert!(
+            standby.is_poisoned(),
+            "{label}: standby core must be poisoned"
+        );
+        assert!(
+            matches!(standby.step(), Err(EngineError::Poisoned)),
+            "{label}: subsequent step must stay halted"
+        );
+        assert!(
+            matches!(standby.save(), Err(EngineError::Poisoned)),
+            "{label}: subsequent save must stay refused"
+        );
+    }
 }
