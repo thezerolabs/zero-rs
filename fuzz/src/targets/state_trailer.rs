@@ -90,7 +90,7 @@ fn encode_trailer(content: u32, parity: Parity, footer_count: u32, index_count: 
         .expect("valid trailer seed");
     let mut out = Vec::with_capacity(4 + t * (BS - HEADER - TRAILER));
     out.extend_from_slice(&head.to_le_bytes());
-    for blk in blocks.chunks_exact(BS) {
+    for blk in blocks.as_chunks::<BS>().0 {
         out.extend_from_slice(&blk[HEADER..BS - TRAILER]);
     }
     out

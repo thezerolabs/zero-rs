@@ -119,7 +119,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     block::write_large(&mut raw_large, BS, run, 5, large_entry, &mut crcs);
     let mut framed_large = Vec::with_capacity(2 + n * (BS - HEADER - TRAILER));
     framed_large.extend_from_slice(&0u16.to_le_bytes());
-    for blk in raw_large.chunks_exact(BS) {
+    for blk in raw_large.as_chunks::<BS>().0 {
         framed_large.extend_from_slice(&blk[HEADER..BS - TRAILER]);
     }
     let mut bad_large = framed_large.clone();
