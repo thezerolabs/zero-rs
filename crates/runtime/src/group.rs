@@ -67,7 +67,7 @@ use zr_cluster::{
 };
 use zr_core::{
     App, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner, Refusal,
-    RefusalCode, RoutingSeed, SinkMode, SnapshotStore,
+    RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
@@ -248,6 +248,12 @@ pub(crate) struct GroupInbox<A: App> {
     has_answer: AtomicBool,
     /// The position of the newest snapshot the standby saved, durable.
     newest: AtomicU64,
+    /// Snapshot metadata queued for [`Replica::note_time`].
+    pending_note: Mutex<Option<SnapshotNote>>,
+    /// Lock-free flag paired with `pending_note` so hot turns skip the mutex.
+    has_note: AtomicBool,
+    /// Latest `note_time` status published by the replica thread.
+    published_note: Mutex<GroupTimeNote>,
     /// The position of the last snapshot the replica installed from a
     /// peer, 0 for none: the standby starts again from the newest snapshot
     /// on the disk once it has not.
@@ -267,6 +273,29 @@ pub(crate) struct GroupInbox<A: App> {
     /// What the replica counts of its work, read by whoever asks for the
     /// partition's counters.
     counts: AtomicGroupStats,
+}
+
+/// Snapshot metadata forwarded from open, durable save, or peer install to
+/// [`Replica::note_time`].
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotNote {
+    lsn: Lsn,
+    time: Timestamp,
+    incarnations: Vec<(u32, Lsn, u64)>,
+}
+
+/// Latest `zr_cluster::Replica::note_time` status published by one partition of
+/// a replication group.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupTimeNote {
+    /// Snapshot position and partition record clock (`Core.at`), if noted.
+    pub noted: Option<(Lsn, Timestamp)>,
+    /// Log base incarnation and decision time (wall-clock milliseconds).
+    pub base_incarnation: (u32, u64),
+    /// Steps taken while the log base was above 0 without a covering note.
+    pub unnoted_base: u64,
+    /// Total `note_time` calls delivered to the replica since open.
+    pub calls: u64,
 }
 
 /// Messages from peers, and how many bytes they took on the wire.
@@ -304,6 +333,9 @@ impl<A: App> GroupInbox<A> {
             }),
             has_answer: AtomicBool::new(false),
             newest: AtomicU64::new(0),
+            pending_note: Mutex::new(None),
+            has_note: AtomicBool::new(false),
+            published_note: Mutex::new(GroupTimeNote::default()),
             installed: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -381,6 +413,7 @@ impl<A: App> GroupInbox<A> {
     /// Whether anything waits for the partition.
     fn has_any(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+            || self.has_note.load(Ordering::Acquire)
             || !lock(&self.peer).messages.is_empty()
             || !lock(&self.disk).is_empty()
             || lock(&self.copying).answer.is_some()
@@ -441,14 +474,68 @@ impl<A: App> GroupInbox<A> {
         answer
     }
 
-    /// Records that the standby saved a snapshot at `lsn`, durable. Returns
-    /// whether it is newer than any before it.
-    pub(crate) fn saved(&self, lsn: Lsn) -> bool {
-        self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0
+    /// Records that a durable snapshot stands at `lsn` with partition record
+    /// clock `time` and incarnation list `incarnations`. Returns whether `lsn`
+    /// is newer than any before it.
+    pub(crate) fn saved_with_note(
+        &self,
+        lsn: Lsn,
+        time: Timestamp,
+        incarnations: Vec<(u32, Lsn, u64)>,
+    ) -> bool {
+        let newer = self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0;
+        if newer {
+            self.note_snapshot(lsn, time, incarnations);
+        }
+        newer
+    }
+
+    /// Records that the standby reopened from an installed snapshot at `lsn`,
+    /// queueing [`Replica::note_time`] unconditionally for the install and
+    /// advancing `newest` so the same snapshot is not noted twice in one round.
+    pub(crate) fn installed_with_note(
+        &self,
+        lsn: Lsn,
+        time: Timestamp,
+        incarnations: Vec<(u32, Lsn, u64)>,
+    ) {
+        self.newest.fetch_max(lsn.0, Ordering::AcqRel);
+        self.note_snapshot(lsn, time, incarnations);
+    }
+
+    fn note_snapshot(&self, lsn: Lsn, time: Timestamp, incarnations: Vec<(u32, Lsn, u64)>) {
+        let mut slot = lock(&self.pending_note);
+        if slot.as_ref().is_none_or(|cur| lsn >= cur.lsn) {
+            *slot = Some(SnapshotNote {
+                lsn,
+                time,
+                incarnations,
+            });
+            self.has_note.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_note(&self) -> Option<SnapshotNote> {
+        if !self.has_note.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = lock(&self.pending_note);
+        let note = slot.take();
+        self.has_note.store(false, Ordering::Release);
+        note
+    }
+
+    fn publish_note(&self, note: GroupTimeNote) {
+        *lock(&self.published_note) = note;
+    }
+
+    /// Latest `note_time` state published by this partition's replica thread.
+    pub(crate) fn published_note(&self) -> GroupTimeNote {
+        *lock(&self.published_note)
     }
 
     /// The position of the newest snapshot the standby saved.
-    fn newest(&self) -> Lsn {
+    pub(crate) fn newest(&self) -> Lsn {
         Lsn(self.newest.load(Ordering::Acquire))
     }
 
@@ -1291,6 +1378,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Shared leadership handle updated on role transitions when this
     /// partition has any [`SinkMode::LeaderOnly`] sink.
     sink_lead: Option<SinkLead>,
+    /// Number of [`Replica::note_time`] calls delivered on this thread.
+    note_calls: u64,
+    /// Last `unnoted_base` counter value published to `inbox`.
+    last_unnoted: u64,
 }
 
 /// Why a system record written by a primary that left its view is not
@@ -1327,6 +1418,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let spin = shared.cfg.spin.max(1);
         let never_sleeps = shared.cfg.profile == Profile::Latency;
         let mut idle: u32 = 0;
+        // Pass the wall clock and the open snapshot's time and incarnation list
+        // before the replica's first step.
+        self.read_time();
+        self.apply_notes();
         // What the replica asked for as it started.
         let mut failed = false;
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.after())) {
@@ -1470,7 +1565,32 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// before it was sent.
     fn read_time(&mut self) {
         self.sent_by_time = self.shared.parts[self.id as usize].sent();
-        self.member.set_time(self.shared.clock.wall());
+        let wall = self.shared.clock.wall();
+        self.member.set_time(wall);
+        self.replica.set_wall(wall.0 / 1_000_000);
+    }
+
+    /// Delivers any pending durable snapshot note to [`Replica::note_time`]
+    /// and updates the published status when a note ran or `unnoted_base` moved.
+    fn apply_notes(&mut self) {
+        let mut changed = false;
+        if let Some(note) = self.inbox.take_note() {
+            self.replica.snapshot_saved(note.lsn);
+            self.replica
+                .note_time(note.lsn, note.time, &note.incarnations);
+            self.note_calls += 1;
+            changed = true;
+        }
+        let unnoted = self.replica.counters().unnoted_base;
+        if changed || unnoted != self.last_unnoted {
+            self.last_unnoted = unnoted;
+            self.inbox.publish_note(GroupTimeNote {
+                noted: self.replica.noted_time(),
+                base_incarnation: self.replica.base_incarnation(),
+                unnoted_base: unnoted,
+                calls: self.note_calls,
+            });
+        }
     }
 
     /// One round of work. Returns whether there was any.
@@ -1481,6 +1601,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // runs from a time after every message it answers arrived (D382).
         let now = self.now();
         self.read_time();
+        self.apply_notes();
         self.count_taken(peer_counts);
         let mut worked = false;
         if let Some(tables) = &mut self.tables {
@@ -1652,6 +1773,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// what the one before it, the views and the sinks no longer need, as
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
+        self.apply_notes();
         self.replica.snapshot_saved(self.inbox.newest());
         if !self.shared.release_hold.is_held() {
             let wanted = self.member.point().release_wanted();
@@ -2729,6 +2851,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         system: (partition == 0).then(SystemSide::default),
                         tables: tables.map(|t| *t),
                         sink_lead,
+                        note_calls: 0,
+                        last_unnoted: 0,
                     };
                     part.run();
                 })
@@ -2796,14 +2920,27 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             };
             let standby = begin.start().map_err(failed)?;
             newest = standby.newest();
+            if newest > Lsn::ZERO {
+                let core = standby.core();
+                inbox.saved_with_note(newest, core.at(), core.incarnations().to_vec());
+            }
             part.replica = Some(standby);
             part.restart = Some(begin);
         } else if base > Lsn::ZERO
-            && !sinks.is_empty()
             && let Some(dir) = &dirs.snapshots
         {
             let mut snap_store = FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?;
-            if let Some((lsn, _)) = snap_store.latest()? {
+            if let Some((lsn, bytes)) = snap_store.latest()? {
+                let core = Core::restore(
+                    app.clone(),
+                    partition,
+                    cfg.engine.idem_entries,
+                    cfg.engine.idem_bytes,
+                    lsn,
+                    &bytes,
+                )
+                .map_err(failed)?;
+                inbox.saved_with_note(lsn, core.at(), core.incarnations().to_vec());
                 newest = lsn;
             }
         }
@@ -2911,8 +3048,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     for o in opened {
         let part = PartShared::new(o.tx, Stall::new());
         // The standby started from a snapshot on the disk: the replica can
-        // send it, once it has committed that far.
-        o.inbox.saved(o.newest);
+        // send it, once it has committed that far. `saved_with_note` already
+        // populated both `newest` and `pending_note` when opening a snapshot;
+        // retain the atomic max for completeness.
+        o.inbox.newest.fetch_max(o.newest.0, Ordering::AcqRel);
         let _ = part.group.set(o.inbox.clone());
         let _ = part.follower_lag.set(o.lag);
         if let Some(tables) = o.tables_shared {
@@ -3024,6 +3163,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 system: (id == 0).then(SystemSide::default),
                 tables: part_tables,
                 sink_lead,
+                note_calls: 0,
+                last_unnoted: 0,
             };
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let handle = runtime

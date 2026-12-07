@@ -1077,6 +1077,7 @@ impl ClusterWorld {
             }
             let now = self.local(i, end);
             if let Some(r) = self.nodes[i].replica.as_mut() {
+                r.set_wall(now / MS);
                 r.tick(now, &mut self.out);
             }
             self.handle(i, end);
@@ -1180,6 +1181,7 @@ impl ClusterWorld {
         };
         let now = self.local(i, t);
         if let Some(r) = self.nodes[i].replica.as_mut() {
+            r.set_wall(now / MS);
             r.receive(now, message, &mut self.out);
             self.handle(i, t);
         }
@@ -1220,6 +1222,7 @@ impl ClusterWorld {
         }
         let now = self.local(i, t);
         if let Some(r) = self.nodes[i].replica.as_mut() {
+            r.set_wall(now / MS);
             r.disk_done(now, done, &mut self.out);
             self.handle(i, t);
         }
@@ -1577,7 +1580,8 @@ impl ClusterWorld {
                 let now = self.local(i, self.now);
                 let found = boot.batches.len();
                 match Replica::new(cfg, boot, now, &mut self.out) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        r.set_wall(now / MS);
                         let s = self.nodes[i].disk.stats();
                         let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
                         if r.counters().distrusted_logs > 0 {

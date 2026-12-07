@@ -673,6 +673,11 @@ impl<A: App> PartFollowers<A> {
             // loader slot and readers move up without waiting for new writes.
             tables.note_version(version);
         }
+        if standby.newest() > Lsn::ZERO {
+            let core = standby.core();
+            inbox.installed_with_note(standby.newest(), core.at(), core.incarnations().to_vec());
+            part.wake();
+        }
         self.replica = Some(standby);
         self.restarted = installed;
         // The new standby watches nothing yet: the feed is handed the
@@ -836,11 +841,15 @@ impl<A: App> PartFollowers<A> {
             if let (Some(replica), Some(inbox)) = (
                 &self.replica,
                 shared.parts[self.partition as usize].group.get(),
-            ) && inbox.saved(replica.newest())
+            ) && replica.newest() > inbox.newest()
             {
-                // A partition of a group learns of the snapshot, which lets its
-                // log go and which it can send a peer (D366).
-                shared.parts[self.partition as usize].wake();
+                let core = replica.core();
+                if inbox.saved_with_note(replica.newest(), core.at(), core.incarnations().to_vec())
+                {
+                    // A partition of a group learns of the snapshot, which lets its
+                    // log go and which it can send a peer (D366).
+                    shared.parts[self.partition as usize].wake();
+                }
             }
         } else if let Some(tables) = &mut self.tables {
             progress |= tables.housekeep();
@@ -1166,7 +1175,19 @@ impl<A: App> PartFollowers<A> {
             && !replica.is_poisoned()
         {
             match guarded(|| replica.save()) {
-                Ok(result) => self.note(shared, SNAPSHOTS, &result),
+                Ok(result) => {
+                    if matches!(result, Ok(true))
+                        && let Some(inbox) = shared.parts[self.partition as usize].group.get()
+                    {
+                        let core = replica.core();
+                        inbox.saved_with_note(
+                            replica.newest(),
+                            core.at(),
+                            core.incarnations().to_vec(),
+                        );
+                    }
+                    self.note(shared, SNAPSHOTS, &result);
+                }
                 Err(text) => self.set_note(shared, SNAPSHOTS, Some(format!("panicked: {text}"))),
             }
         }

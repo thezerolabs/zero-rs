@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
-use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
+use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, encode_batch};
 
@@ -196,6 +196,9 @@ pub struct Counters {
     /// Times its log gave back room it no longer needed, after holding at
     /// most a quarter of it for [`Config::trim_after`].
     pub trims: u64,
+    /// Steps taken while the log's base was above 0 without a covering
+    /// [`Replica::note_time`] call.
+    pub unnoted_base: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -860,6 +863,14 @@ pub struct Replica {
     /// In-memory record of the distrusted non-recovering superblock replaced
     /// at start, cleared once anchored.
     recorded: Option<Recorded>,
+    /// Wall-clock milliseconds since the Unix epoch supplied by the driver.
+    wall_ms: u64,
+    /// Position and partition record clock (`Core.at`) noted from the newest
+    /// durable snapshot at open, save, or install.
+    noted: Option<(Lsn, Timestamp)>,
+    /// Incarnation and decision time (wall-clock milliseconds) of the log's
+    /// base, derived from the snapshot list passed to [`Replica::note_time`].
+    base_incarnation: (u32, u64),
     counters: Counters,
 }
 
@@ -986,6 +997,9 @@ impl Replica {
             transfer: None,
             past: BTreeMap::new(),
             recorded: None,
+            wall_ms: 0,
+            noted: None,
+            base_incarnation: (0, 0),
             counters: Counters::default(),
             cfg: config,
         };
@@ -1181,6 +1195,10 @@ impl Replica {
     /// Lets time pass: heartbeats, timeouts, requests sent again, and
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.status == Status::Stopped {
+            return;
+        }
+        self.check_noted_base();
         match self.status {
             Status::Stopped => return,
             Status::Recovering => {
@@ -1278,6 +1296,7 @@ impl Replica {
         {
             return;
         }
+        self.check_noted_base();
         // No replica is ever in the view after the last, and none has a
         // log view after its view: a frame that says so was sent by none,
         // and nothing in it is followed.
@@ -1371,6 +1390,7 @@ impl Replica {
         if self.status == Status::Stopped {
             return;
         }
+        self.check_noted_base();
         let Some((seq, op)) = self.ops.pop_front() else {
             self.counters.anomalies += 1;
             return;
@@ -1578,6 +1598,59 @@ impl Replica {
     /// released is sent it.
     pub fn snapshot_saved(&mut self, lsn: Lsn) {
         self.snapshot = self.snapshot.max(lsn.0);
+    }
+
+    /// Sets the wall-clock time in milliseconds since the Unix epoch from the
+    /// replica's driver (the system clock in the runtime, or the simulated
+    /// clock in simulation). The replica never reads an operating-system clock
+    /// itself.
+    pub fn set_wall(&mut self, wall_ms: u64) {
+        self.wall_ms = wall_ms;
+    }
+
+    /// The last wall-clock reading passed through [`Replica::set_wall`], in
+    /// milliseconds since the Unix epoch.
+    pub fn wall_ms(&self) -> u64 {
+        self.wall_ms
+    }
+
+    /// Notes the durable snapshot position `lsn`, its partition record clock
+    /// `time` (`Core.at`), and its incarnation boundary list `(j, H_j, T)`.
+    ///
+    /// Drivers call this at open before the replica's first step, after each
+    /// durable snapshot save, and after each installed snapshot. Derives the
+    /// log base's incarnation `(j + 1, T)` from the last entry with `H_j`
+    /// strictly below the log's base, or `(0, 0)` when no entry precedes it.
+    pub fn note_time(&mut self, lsn: Lsn, time: Timestamp, list: &[(u32, Lsn, u64)]) {
+        if self.noted.is_some_and(|(prev, _)| lsn < prev) {
+            return;
+        }
+        self.noted = Some((lsn, time));
+        let base = self.log.base();
+        self.base_incarnation = list
+            .iter()
+            .rev()
+            .find(|&&(_, boundary, _)| boundary.0 < base)
+            .map_or((0, 0), |&(ended, _, decided_at)| {
+                (ended.saturating_add(1), decided_at)
+            });
+    }
+
+    /// The latest `(lsn, time)` recorded by [`Replica::note_time`], if any.
+    pub fn noted_time(&self) -> Option<(Lsn, Timestamp)> {
+        self.noted
+    }
+
+    /// The log base's `(incarnation, decided_at_ms)` derived from the snapshot
+    /// incarnation list handed to [`Replica::note_time`].
+    pub fn base_incarnation(&self) -> (u32, u64) {
+        self.base_incarnation
+    }
+
+    fn check_noted_base(&mut self) {
+        if self.log.base() > 0 && self.noted.is_none_or(|(lsn, _)| lsn.0 < self.log.base()) {
+            self.counters.unnoted_base += 1;
+        }
     }
 
     /// Appends `records` as one batch, if this replica is the primary.

@@ -179,7 +179,7 @@ mod watch;
 pub use config::{LATENCY_CALL_SPIN, Profile, RuntimeConfig};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
-pub use group::GroupConfig;
+pub use group::{GroupConfig, GroupTimeNote};
 pub use links::{
     Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
     LinkStream, PeerLinks, TcpLinks, Unanswered,

@@ -28,7 +28,7 @@ use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
-use crate::group::GroupConfig;
+use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, TablesConfig};
@@ -1264,6 +1264,16 @@ impl<A: App> Runtime<A> {
             .map(|part| part.latency.snapshot())
     }
 
+    /// Latest replica `note_time` status for one partition of a replication
+    /// group, or `None` on a single-node runtime or out-of-range partition.
+    pub fn group_time_note(&self, partition: PartitionId) -> Option<GroupTimeNote> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.published_note())
+    }
+
     /// Acquires a release hold preventing log segments and replica batch files
     /// from being removed while a live filesystem backup is copied.
     ///
@@ -2403,6 +2413,16 @@ impl<A: App> Handle<A> {
             .parts
             .get(partition as usize)
             .map(|part| part.latency.snapshot())
+    }
+
+    /// Latest replica `note_time` status for one partition of a replication
+    /// group, or `None` on a single-node runtime or out-of-range partition.
+    pub fn group_time_note(&self, partition: PartitionId) -> Option<GroupTimeNote> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.published_note())
     }
 
     /// How often one partition's thread has slept so far, and how. Read
