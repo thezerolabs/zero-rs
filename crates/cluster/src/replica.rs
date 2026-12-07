@@ -281,12 +281,21 @@ enum Pending {
         first: u64,
         serve: Option<(u16, u64, bool)>,
     },
+    /// A read to verify a locally stored marked entry batch against a higher-epoch
+    /// notice on cache miss or after restart before adopting.
+    VerifyNotice {
+        record: GroupRecord,
+        record_bytes: Bytes,
+        from: u16,
+        stint: u64,
+        from_crossing: bool,
+    },
     Superblock(SuperblockState),
     /// A two-copy superblock write carrying an updated group area.
     SuperblockWithArea {
         state: SuperblockState,
         record: GroupRecord,
-        mark: AreaMark,
+        record_bytes: Bytes,
     },
     /// The removal of released batches.
     Release,
@@ -461,6 +470,8 @@ struct Crossing {
     headers: Vec<MarkedHeader>,
     /// True once `headers` linked all the way to `(record.q, record.hash)`.
     verified: bool,
+    /// True once the marked batch body at `record.q` was parsed and matched `record`.
+    body_verified: bool,
     /// Outstanding `HeadersRequest` `(after, sent_at)`.
     asked: Option<(u64, Nanos)>,
     /// Missing batches `<= record.q` still to fetch or append in order.
@@ -788,7 +799,11 @@ fn load(
             Some(h) if h.first.0 != b.first => {
                 return Err(BootError("a batch's header names another position"));
             }
+            Some(h) if b.marked && h.count != 1 => {
+                return Err(BootError("a marked batch must hold one record"));
+            }
             Some(h) => (h.last().0, Some(header_hash(&h, b.marked))),
+            None if b.marked => return Err(BootError("a marked batch has no header")),
             None if b.intact => return Err(BootError("an intact batch has no header")),
             None => match batches.get(i + 1) {
                 Some(next) if next.first > b.first => (next.first - 1, None),
@@ -836,16 +851,18 @@ pub struct Replica {
     record: GroupRecord,
     /// Last group record reported durable by the store.
     durable_record: GroupRecord,
-    /// Canonical wire encoding of `record` reused in outgoing `Body::Epoch` notices.
+    /// Canonical wire encoding of `record`.
     notice_bytes: Bytes,
+    /// Canonical wire encoding of `durable_record`, used in outgoing `Body::Epoch` notices.
+    durable_notice_bytes: Bytes,
     /// This node's membership stint in this partition.
     stint: u64,
     /// This node's role with respect to `record` (`Member`, `Learner`, `Retired`).
     member_role: MemberRole,
     /// Recovery mark or healing flag carried in the superblock group area.
     mark: AreaMark,
-    /// Last mark state reported durable by the store.
-    durable_mark: AreaMark,
+    /// Epoch of an in-flight disk read verifying a local marked entry against a notice.
+    verifying_notice: Option<u32>,
     /// Mark `(view, position)` produced by the completed recovery round, held
     /// across any later view changes until the anchoring superblock write
     /// persists it (never cleared by `clear_view_state`).
@@ -1110,6 +1127,16 @@ impl Replica {
         if boot.batches.iter().any(|b| b.header.is_none() && b.intact) {
             return Err(BootError("an intact batch has no header"));
         }
+        if boot.batches.iter().any(|b| b.marked && b.header.is_none()) {
+            return Err(BootError("a marked batch has no header"));
+        }
+        if boot
+            .batches
+            .iter()
+            .any(|b| b.marked && b.header.is_some_and(|h| h.count != 1))
+        {
+            return Err(BootError("a marked batch must hold one record"));
+        }
         let n = members.len();
         // Beside a superblock it cannot trust, a log whose release a crash
         // cut short starts where what it kept of its files follows on; one
@@ -1129,21 +1156,24 @@ impl Replica {
         // be: the bytes a hold keeps for a peer are never under-counted.
         let headerless = config.max_batch_bytes as u64;
         let (log, open_end) = load(&found[..kept], base, base_hash, headerless)?;
+        let hint_only = boot.superblock.is_none();
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
+            recovering: hint_only,
             ..SuperblockState::default()
         };
         let durable_record = record.clone();
-        let hint_only = boot.superblock.is_none();
+        let durable_notice_bytes = notice_bytes.clone();
         let mut r = Replica {
             record,
             durable_record,
             notice_bytes,
+            durable_notice_bytes,
             stint,
             member_role,
             mark,
-            durable_mark: if hint_only { AreaMark::None } else { mark },
+            verifying_notice: None,
             pending_mark: None,
             area_dirty,
             has_whole_record: !hint_only,
@@ -1272,14 +1302,14 @@ impl Replica {
                 };
                 match reached {
                     Ok(()) => Some(sb),
-                    Err(damage) if r.members.len() == 1 => return Err(BootError(damage)),
+                    Err(damage) if !r.has_peers() => return Err(BootError(damage)),
                     Err(_) => None,
                 }
             }
-            // A group of one has no peer to recover from beside a
+            // A sole member has no peer to recover from beside a
             // superblock marked as recovering either.
             _ => match broken {
-                Some(damage) if r.members.len() == 1 => return Err(BootError(damage)),
+                Some(damage) if !r.has_peers() => return Err(BootError(damage)),
                 _ => None,
             },
         };
@@ -1688,12 +1718,12 @@ impl Replica {
                 return;
             }
             if is_read_only(&body) {
+                if !self.holds_notice_for(epoch) {
+                    self.probe_higher_epoch(now, from, out);
+                }
                 if self.wrong_stint(from, stint) {
                     self.counters.stint_mismatches += 1;
                     return;
-                }
-                if !self.holds_notice_for(epoch) {
-                    self.probe_higher_epoch(now, from, out);
                 }
                 self.serve_read_only(now, from, view, false, body, out);
                 return;
@@ -1736,11 +1766,29 @@ impl Replica {
                 return;
             }
         };
-        // No replica is ever in the view after the last, and none has a
-        // log view after its view: a frame that says so was sent by none,
-        // and nothing in it is followed.
+        // No replica acts below its epoch's first view, after the last view,
+        // or with a log view outside `[first_view, view]`. `Recovery` and
+        // read-only frames may carry `view == 0` (e.g., during recovery).
+        let below_first = view < self.record.first_view
+            && matches!(
+                body,
+                Body::Prepare { .. }
+                    | Body::PrepareOk { .. }
+                    | Body::Commit { .. }
+                    | Body::StartViewChange
+                    | Body::DoViewChange { .. }
+                    | Body::StartView { .. }
+                    | Body::PreVote { .. }
+                    | Body::PreVoteAnswer { .. }
+                    | Body::RecoveryResponse { .. }
+            );
         let beyond = view > LAST_VIEW
-            || matches!(body, Body::DoViewChange { log_view, .. } if log_view > view);
+            || below_first
+            || matches!(
+                body,
+                Body::DoViewChange { log_view, .. }
+                    if log_view > view || log_view < self.record.first_view
+            );
         if beyond {
             self.counters.anomalies += 1;
             return;
@@ -1818,7 +1866,7 @@ impl Replica {
                 lease,
                 ..
             } => {
-                if self.on_prepare_ok(from, view, head, hash, round, lease) {
+                if self.on_prepare_ok(from_pos, view, head, hash, round, lease) {
                     self.heard[from_pos] = now;
                 }
             }
@@ -1854,14 +1902,24 @@ impl Replica {
         true
     }
 
+    #[inline]
+    fn epoch_durable(&self) -> bool {
+        self.has_whole_record && self.durable_record.epoch == self.record.epoch
+    }
+
+    #[inline]
+    fn has_peers(&self) -> bool {
+        self.members.len() > usize::from(self.me_pos.is_some())
+    }
+
     fn send_notice(&mut self, now: Nanos, to: u16, out: &mut Vec<Output>) {
-        if !self.has_whole_record {
+        if !self.epoch_durable() {
             return;
         }
         if !Self::allow_rate_limited(&mut self.last_notice_sent, to, now, self.cfg.heartbeat) {
             return;
         }
-        let record = self.notice_bytes.clone();
+        let record = self.durable_notice_bytes.clone();
         self.send(to, Body::Epoch { record }, out);
     }
 
@@ -1903,6 +1961,7 @@ impl Replica {
         &mut self,
         state: SuperblockState,
         record: GroupRecord,
+        record_bytes: Bytes,
         mark: AreaMark,
         role: MemberRole,
         out: &mut Vec<Output>,
@@ -1922,7 +1981,7 @@ impl Replica {
             Pending::SuperblockWithArea {
                 state,
                 record,
-                mark,
+                record_bytes,
             },
             out,
         )
@@ -1943,6 +2002,13 @@ impl Replica {
         let (parsed_h, _at, body) = parse_marked_batch_body(frame)?;
         if parsed_h != *h {
             return Err("marked batch header mismatch");
+        }
+        if self.record.epoch > 0
+            && h.first.0 == self.record.q
+            && (header_hash(h, true) != self.record.hash
+                || body.clone().into_record(h.first.0, self.record.hash) != self.record)
+        {
+            return Err("marked batch at active epoch entry disagrees with group record");
         }
         if h.first.0 > self.record.q {
             let next_epoch = self
@@ -1978,19 +2044,34 @@ impl Replica {
         prefer: Option<(u16, u64)>,
         after_node: Option<u16>,
     ) -> Option<(u16, u64)> {
+        let me = self.cfg.replica;
         if let Some((node, stint)) = prefer
-            && node != self.cfg.replica
+            && node != me
             && rec.members.position_of(node, stint).is_some()
         {
             return Some((node, stint));
         }
-        let me = self.cfg.replica;
-        let next = match after_node {
+        if let Some(next) = match after_node {
             Some(prev) => rec.members.next_peer(prev, me),
             None => rec.members.next_peer(me, me),
+        } && let Some(pos) = rec.members.position_of_node(next)
+        {
+            return Some((next, rec.members.as_slice()[pos].stint));
+        }
+        // Removal-to-1 leaving only `me`: fall back to the departing member(s)
+        // from the current epoch's list (verified by their current `(node, stint)`).
+        if let Some((node, stint)) = prefer
+            && node != me
+            && self.members.position_of(node, stint).is_some()
+        {
+            return Some((node, stint));
+        }
+        let next = match after_node {
+            Some(prev) => self.members.next_peer(prev, me),
+            None => self.members.next_peer(me, me),
         }?;
-        let pos = rec.members.position_of_node(next)?;
-        Some((next, rec.members.as_slice()[pos].stint))
+        let pos = self.members.position_of_node(next)?;
+        Some((next, self.members.as_slice()[pos].stint))
     }
 
     fn stop_acting_in_old_epoch(&mut self, out: &mut Vec<Output>) {
@@ -1999,6 +2080,169 @@ impl Replica {
         self.fetch.clear();
         self.repairs.clear();
         self.arrived.clear();
+    }
+
+    /// Checks a cached batch at `rec.q` against `rec`.
+    /// Returns `Some(true)` on exact match, `Some(false)` on parse error or
+    /// mismatched `EntryBody`, and `None` on cache miss.
+    fn cached_entry_matches(&self, rec: &GroupRecord) -> Option<bool> {
+        let (_, cached) = self.cache.get(&rec.q)?;
+        let Ok((_, _, entry)) = parse_marked_batch_body(cached) else {
+            return Some(false);
+        };
+        Some(entry.into_record(rec.q, rec.hash) == *rec)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_or_wait_marked(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        stint: u64,
+        rec: GroupRecord,
+        raw: Bytes,
+        new_role: MemberRole,
+        out: &mut Vec<Output>,
+    ) {
+        if self.held >= rec.q {
+            self.begin_adoption(now, rec, raw, new_role, rec.q, rec.hash, true, None, out);
+            return;
+        }
+        // If a faulty batch at or below `rec.q` holds `self.held` back, enter
+        // full crossing starting strictly before it so crossing repairs it.
+        if self
+            .log
+            .faulty()
+            .iter()
+            .next()
+            .is_some_and(|&first| first <= rec.q)
+        {
+            self.begin_crossing(now, from, stint, rec, raw, false, out);
+            return;
+        }
+        // Only local in-flight disk writes are pending at or below `rec.q`;
+        // enter Crossing verified and adopt once `advance_held()` reaches `rec.q`.
+        let source = self
+            .pick_crossing_source(&rec, Some((from, stint)), None)
+            .unwrap_or((from, stint));
+        self.stop_acting_in_old_epoch(out);
+        if self.status != Status::Crossing {
+            self.status = Status::Crossing;
+            out.push(Output::Role {
+                epoch: self.record.epoch,
+                view: self.view,
+                role: Role::Recovering,
+            });
+        }
+        self.crossing = Some(Crossing {
+            shown: rec.q,
+            shown_hash: rec.hash,
+            anchor_pos: rec.q,
+            anchor_hash: rec.hash,
+            record: rec,
+            record_bytes: raw,
+            source,
+            headers: Vec::new(),
+            verified: true,
+            body_verified: true,
+            asked: None,
+            want: VecDeque::new(),
+            fetching: BTreeMap::new(),
+            check_view_only: false,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_notice_done(
+        &mut self,
+        now: Nanos,
+        seq: u64,
+        record: GroupRecord,
+        record_bytes: Bytes,
+        from: u16,
+        stint: u64,
+        from_crossing: bool,
+        bytes: Option<Bytes>,
+        out: &mut Vec<Output>,
+    ) {
+        if self.verifying_notice == Some(record.epoch) {
+            self.verifying_notice = None;
+        }
+        if record.epoch <= self.record.epoch
+            || self.adopting.is_some()
+            || self.idle
+            || self.member_role == MemberRole::Retired
+        {
+            return;
+        }
+        if from_crossing && !self.crossing.as_ref().is_some_and(|c| c.record == record) {
+            return;
+        }
+        let valid_frame = bytes.and_then(|b| {
+            check_replica_batch(&b)
+                .ok()
+                .map(|(h, marked)| (h, marked, b))
+        });
+        let Some((h, _, frame)) = valid_frame.filter(|(h, marked, _)| {
+            h.first.0 == record.q && *marked && header_hash(h, true) == record.hash
+        }) else {
+            if let Some(i) = self.log.index_starting(record.q) {
+                let e = self.log.get(i);
+                if e.written < seq && e.intact {
+                    self.log.mark_faulty(i);
+                    self.held = self.held.min(record.q - 1);
+                    self.counters.found_faulty += 1;
+                }
+            }
+            if from_crossing {
+                self.exit_crossing(now, out);
+            } else if self
+                .log
+                .starting(record.q)
+                .is_some_and(|e| !e.intact && e.hash == Some(record.hash))
+            {
+                self.begin_crossing(now, from, stint, record, record_bytes, false, out);
+            }
+            return;
+        };
+        let Ok((_, _, entry)) = parse_marked_batch_body(&frame) else {
+            self.counters.bad_notices += 1;
+            if from_crossing {
+                self.exit_crossing(now, out);
+            }
+            return;
+        };
+        if entry.into_record(record.q, record.hash) != record {
+            self.counters.bad_notices += 1;
+            if from_crossing {
+                self.exit_crossing(now, out);
+            }
+            return;
+        }
+        self.remember(record.q, record.hash, frame);
+        if from_crossing {
+            if let Some(c) = self.crossing.as_mut() {
+                c.body_verified = true;
+            }
+            return;
+        }
+        if !self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing {
+            return;
+        }
+        if let AreaMark::Mark(m) = self.mark
+            && (record.epoch != self.record.epoch.saturating_add(1) || !m.passes(h.view, record.q))
+        {
+            return;
+        }
+        if !self
+            .log
+            .starting(record.q)
+            .is_some_and(|e| e.marked && e.hash == Some(record.hash))
+        {
+            return;
+        }
+        let new_role = self.role_in_record(&record);
+        self.adopt_or_wait_marked(now, from, stint, record, record_bytes, new_role, out);
     }
 
     fn on_epoch_notice(
@@ -2013,11 +2257,13 @@ impl Replica {
         if rec.epoch <= self.record.epoch {
             return;
         }
-        if self
-            .adopting
-            .as_ref()
-            .is_some_and(|a| a.record.epoch >= rec.epoch)
-        {
+        if rec.q <= self.record.q {
+            self.counters.bad_notices += 1;
+            return;
+        }
+        // Never start crossing or R10 mid-adoption: finish the active durable
+        // cut/superblock pair first; later peer frames re-deliver newer notices.
+        if self.adopting.is_some() {
             return;
         }
         if self
@@ -2027,7 +2273,12 @@ impl Replica {
         {
             return;
         }
-        // Keep a live cross-epoch snapshot transfer's notice up to date.
+        if self.verifying_notice.is_some_and(|ep| ep >= rec.epoch) {
+            return;
+        }
+        // Keep a live cross-epoch snapshot transfer attached to the source's
+        // newest epoch notice so completion adopts or enters the newest epoch
+        // matching the snapshot being streamed.
         if let Some(t) = self.transfer.as_mut()
             && t.source == from
             && t.notice
@@ -2036,7 +2287,7 @@ impl Replica {
         {
             t.notice = Some((rec.clone(), raw.clone()));
         }
-        // Retired nodes stay passive carrying their newest notice.
+        // Retired nodes stay passive and keep their first retiring epoch record.
         if self.member_role == MemberRole::Retired {
             return;
         }
@@ -2070,6 +2321,16 @@ impl Replica {
             }
             return;
         }
+        let holds_marked = self
+            .log
+            .starting(rec.q)
+            .is_some_and(|e| e.marked && e.hash == Some(rec.hash));
+        // An anchored replica whose committed log already covers `rec.q` with
+        // anything other than that exact marked entry rejects the fake notice.
+        if self.commit >= rec.q && !holds_marked {
+            self.counters.bad_notices += 1;
+            return;
+        }
         // Carrying a recovery mark: only the next epoch whose entry passes the
         // mark may adopt by R4 (which clears the mark); every other entry uses R10.
         if let AreaMark::Mark(m) = self.mark {
@@ -2094,10 +2355,7 @@ impl Replica {
                     .starting(rec.q)
                     .filter(|e| e.marked && e.hash == Some(rec.hash))
                 {
-                    if let Some((_, cached)) = self.cache.get(&rec.q)
-                        && let Ok((_, _, entry)) = parse_marked_batch_body(cached)
-                        && entry.into_record(rec.q, rec.hash) != rec
-                    {
+                    if self.cached_entry_matches(&rec) == Some(false) {
                         self.counters.bad_notices += 1;
                         return;
                     }
@@ -2117,7 +2375,7 @@ impl Replica {
                         }
                         return;
                     }
-                    // Entry passes mark by batch view -> fall through to R4 adoption below.
+                    // Entry passes mark by batch view -> fall through to R4 verification below.
                 } else if self.log.base() >= rec.q {
                     if new_role == MemberRole::Retired {
                         self.retire_to(rec, raw, out);
@@ -2139,47 +2397,42 @@ impl Replica {
                 }
             }
         }
-        // If we already hold the marked entry with the exact chain hash of the notice:
-        let holds_marked = self
-            .log
-            .starting(rec.q)
-            .is_some_and(|e| e.marked && e.hash == Some(rec.hash));
-        if self.anchored && !self.sb_durable.recovering && holds_marked {
-            if let Some((_, cached)) = self.cache.get(&rec.q)
-                && let Ok((_, _, entry)) = parse_marked_batch_body(cached)
-                && entry.into_record(rec.q, rec.hash) != rec
-            {
-                self.counters.bad_notices += 1;
-                return;
-            }
-            if self.held >= rec.q {
-                self.begin_adoption(now, rec, raw, new_role, rec.q, rec.hash, true, None, out);
-                return;
-            }
-            // Batch is in memory/in-flight on disk: enter Crossing and wait for `held >= q`.
-            if let Some(source) = self.pick_crossing_source(&rec, Some((from, stint)), None) {
-                self.stop_acting_in_old_epoch(out);
-                self.status = Status::Crossing;
-                out.push(Output::Role {
-                    epoch: self.record.epoch,
-                    view: self.view,
-                    role: Role::Recovering,
-                });
-                self.crossing = Some(Crossing {
-                    shown: rec.q,
-                    shown_hash: rec.hash,
-                    anchor_pos: rec.q,
-                    anchor_hash: rec.hash,
-                    record: rec,
-                    record_bytes: raw,
-                    source,
-                    headers: Vec::new(),
-                    verified: true,
-                    asked: None,
-                    want: VecDeque::new(),
-                    fetching: BTreeMap::new(),
-                    check_view_only: false,
-                });
+        // If we already hold the marked entry with the exact chain hash of the notice,
+        // verify its `EntryBody` (from cache, or via a disk read on cache miss/reboot)
+        // before adopting.
+        if holds_marked {
+            match self.cached_entry_matches(&rec) {
+                Some(true) => {
+                    self.adopt_or_wait_marked(now, from, stint, rec, raw, new_role, out);
+                }
+                Some(false) => {
+                    self.counters.bad_notices += 1;
+                }
+                None => {
+                    if self
+                        .log
+                        .starting(rec.q)
+                        .is_some_and(|e| e.intact && e.written <= self.done_seq)
+                        && self.room()
+                    {
+                        let q = rec.q;
+                        self.verifying_notice = Some(rec.epoch);
+                        self.issue(
+                            DiskOp::Read { first: q },
+                            Pending::VerifyNotice {
+                                record: rec,
+                                record_bytes: raw,
+                                from,
+                                stint,
+                                from_crossing: false,
+                            },
+                            out,
+                        );
+                    } else {
+                        // In-flight write or faulty batch: cross/repair to verify body.
+                        self.begin_crossing(now, from, stint, rec, raw, false, out);
+                    }
+                }
             }
             return;
         }
@@ -2191,6 +2444,7 @@ impl Replica {
         self.crossing = None;
         self.adopting = None;
         self.transfer = None;
+        self.verifying_notice = None;
         self.pending_mark = None;
         self.anchored = false;
         self.idle = true;
@@ -2219,6 +2473,7 @@ impl Replica {
         self.crossing = None;
         self.adopting = None;
         self.transfer = None;
+        self.verifying_notice = None;
         self.pending_mark = None;
         self.hint_only = false;
         self.has_whole_record = false;
@@ -2246,7 +2501,7 @@ impl Replica {
                 ..SuperblockState::default()
             };
             let mark = self.mark;
-            self.write_superblock_with_area(state, rec, mark, new_role, out);
+            self.write_superblock_with_area(state, rec, raw.clone(), mark, new_role, out);
         } else {
             self.area_dirty = true;
         }
@@ -2280,9 +2535,14 @@ impl Replica {
         let Some(source) = self.pick_crossing_source(&rec, Some((from, stint)), None) else {
             return;
         };
-        let (floor_pos, floor_hash) = self.sync_floor();
+        let (mut floor_pos, _) = self.sync_floor();
+        if let Some(&first_faulty) = self.log.faulty().iter().next()
+            && first_faulty <= rec.q
+        {
+            floor_pos = floor_pos.min(first_faulty - 1);
+        }
         let (anchor_pos, anchor_hash) = if floor_pos <= rec.q {
-            (floor_pos, floor_hash)
+            (floor_pos, self.log.hash_at(floor_pos).unwrap_or(0))
         } else {
             (self.log.base(), self.log.base_hash().unwrap_or(0))
         };
@@ -2304,6 +2564,7 @@ impl Replica {
             shown_hash: anchor_hash,
             headers: Vec::new(),
             verified: false,
+            body_verified: false,
             asked: Some((anchor_pos, now)),
             want: VecDeque::new(),
             fetching: BTreeMap::new(),
@@ -2426,7 +2687,14 @@ impl Replica {
                 self.retire_to(rec, raw, out);
                 return;
             }
-            if base <= rec.q && self.log.hash_at(base) == Some(base_hash) {
+            let base_ok = (base < rec.q && self.log.hash_at(base) == Some(base_hash))
+                || (base == rec.q
+                    && base_hash == rec.hash
+                    && self
+                        .log
+                        .starting(rec.q)
+                        .is_some_and(|e| e.marked && e.hash == Some(rec.hash)));
+            if base_ok {
                 c.anchor_pos = base;
                 c.anchor_hash = base_hash;
                 c.shown = base;
@@ -2467,6 +2735,11 @@ impl Replica {
                 self.exit_crossing(now, out);
                 return;
             }
+            if c.headers.len() >= self.cfg.max_batches {
+                self.counters.bad_notices += 1;
+                self.exit_crossing(now, out);
+                return;
+            }
             c.shown = last;
             c.shown_hash = mh.hash();
             c.headers.push(mh);
@@ -2475,7 +2748,15 @@ impl Replica {
             }
         }
         if c.shown == q {
-            if c.shown_hash != target_hash || c.headers.last().is_some_and(|mh| !mh.marked) {
+            let end_is_marked = c.headers.last().map_or_else(
+                || {
+                    self.log
+                        .starting(q)
+                        .is_some_and(|e| e.marked && e.hash == Some(target_hash))
+                },
+                |mh| mh.marked,
+            );
+            if c.shown_hash != target_hash || !end_is_marked {
                 // Chain hash at q(K) contradicts notice or batch is unmarked:
                 // drop both without mutating `self.log`.
                 self.counters.bad_notices += 1;
@@ -2488,7 +2769,9 @@ impl Replica {
                 let passes = c
                     .headers
                     .last()
-                    .is_some_and(|mh| m.passes(mh.header.view, q));
+                    .map(|mh| mh.header.view)
+                    .or_else(|| self.log.starting(q).and_then(|e| e.header).map(|h| h.view))
+                    .is_some_and(|v| m.passes(v, q));
                 if !passes {
                     let rec = c.record.clone();
                     let raw = c.record_bytes.clone();
@@ -2521,13 +2804,22 @@ impl Replica {
                 let h = mh.hash();
                 if let Some(i) = self.log.index_starting(first) {
                     let e = self.log.get(i);
-                    if e.last == last && e.hash == Some(h) {
-                        if !e.intact {
+                    let (e_last, e_hash, e_intact) = (e.last, e.hash, e.intact);
+                    if e_last == last && e_hash == Some(h) {
+                        if !e_intact {
                             first_need = first_need.min(idx);
                         }
                         continue;
                     }
-                    if e.last <= self.commit {
+                    if e_last <= self.commit {
+                        if e_hash.is_none() && e_last == last {
+                            self.log.learn(i, h, Some(mh.header));
+                            self.log.set_marked(i, mh.marked);
+                            if !e_intact {
+                                first_need = first_need.min(idx);
+                            }
+                            continue;
+                        }
                         self.counters.anomalies += 1;
                         self.exit_crossing(now, out);
                         return;
@@ -2618,10 +2910,13 @@ impl Replica {
                 self.counters.anomalies += 1;
                 return;
             };
-            if first == c.record.q && entry.into_record(first, hash) != c.record {
-                self.counters.bad_notices += 1;
-                self.exit_crossing(now, out);
-                return;
+            if first == c.record.q {
+                if entry.into_record(first, hash) != c.record {
+                    self.counters.bad_notices += 1;
+                    self.exit_crossing(now, out);
+                    return;
+                }
+                c.body_verified = true;
             }
         }
         c.fetching.remove(&first);
@@ -2701,23 +2996,65 @@ impl Replica {
             c.verified
                 && c.want.is_empty()
                 && self.held >= c.record.q
-                && self.log.hash_at(c.record.q) == Some(c.record.hash)
+                && self
+                    .log
+                    .starting(c.record.q)
+                    .is_some_and(|e| e.marked && e.hash == Some(c.record.hash))
         });
-        if ready && let Some(c) = self.crossing.take() {
-            let new_role = self.role_in_record(&c.record);
-            let q = c.record.q;
-            let hash = c.record.hash;
-            self.begin_adoption(
-                now,
-                c.record,
-                c.record_bytes,
-                new_role,
-                q,
-                hash,
-                true,
-                None,
-                out,
-            );
+        if ready {
+            let needs_verify = self.crossing.as_ref().is_some_and(|c| !c.body_verified);
+            if needs_verify {
+                let (rec, raw, src) = match self.crossing.as_ref() {
+                    Some(c) => (c.record.clone(), c.record_bytes.clone(), c.source),
+                    None => return,
+                };
+                match self.cached_entry_matches(&rec) {
+                    Some(true) => {
+                        if let Some(c) = self.crossing.as_mut() {
+                            c.body_verified = true;
+                        }
+                    }
+                    Some(false) => {
+                        self.counters.bad_notices += 1;
+                        self.exit_crossing(now, out);
+                        return;
+                    }
+                    None => {
+                        if self.verifying_notice != Some(rec.epoch) && self.room() {
+                            let q = rec.q;
+                            self.verifying_notice = Some(rec.epoch);
+                            self.issue(
+                                DiskOp::Read { first: q },
+                                Pending::VerifyNotice {
+                                    record: rec,
+                                    record_bytes: raw,
+                                    from: src.0,
+                                    stint: src.1,
+                                    from_crossing: true,
+                                },
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Some(c) = self.crossing.take() {
+                let new_role = self.role_in_record(&c.record);
+                let q = c.record.q;
+                let hash = c.record.hash;
+                self.begin_adoption(
+                    now,
+                    c.record,
+                    c.record_bytes,
+                    new_role,
+                    q,
+                    hash,
+                    true,
+                    None,
+                    out,
+                );
+            }
         }
     }
 
@@ -2750,25 +3087,57 @@ impl Replica {
         self.stop_acting_in_old_epoch(out);
         self.transfer = None;
         self.crossing = None;
-        self.status = Status::Crossing;
+        self.verifying_notice = None;
+        if self.status != Status::Crossing {
+            self.status = Status::Crossing;
+            out.push(Output::Role {
+                epoch: self.record.epoch,
+                view: self.view,
+                role: Role::Recovering,
+            });
+        }
         let base_at = self.log.base();
-        let base_hash = self.log.base_hash().unwrap_or(0);
-        let commit_at = self.commit.max(base_at);
-        let commit_hash = self.log.hash_at(commit_at).unwrap_or(base_hash);
-        let state = SuperblockState {
-            cluster_id: self.cfg.cluster_id,
-            partition: self.cfg.partition,
-            view: record.first_view,
-            voted_view: record.first_view,
-            commit_lsn: Lsn(commit_at),
-            commit_chain_hash: commit_hash,
-            base: Lsn(base_at),
-            base_chain_hash: base_hash,
-            recovering: false,
+        let (state, commit_at, commit_hash, base_hash) = match self.log.base_hash() {
+            Some(bh) => {
+                let ca = self.commit.max(base_at);
+                let ch = self.log.hash_at(ca).unwrap_or(bh);
+                (
+                    SuperblockState {
+                        cluster_id: self.cfg.cluster_id,
+                        partition: self.cfg.partition,
+                        view: record.first_view,
+                        voted_view: record.first_view,
+                        commit_lsn: Lsn(ca),
+                        commit_chain_hash: ch,
+                        base: Lsn(base_at),
+                        base_chain_hash: bh,
+                        recovering: false,
+                    },
+                    ca,
+                    ch,
+                    bh,
+                )
+            }
+            None => (
+                SuperblockState {
+                    cluster_id: self.cfg.cluster_id,
+                    partition: self.cfg.partition,
+                    commit_lsn: Lsn(base_at),
+                    commit_chain_hash: 0,
+                    base: Lsn(base_at),
+                    base_chain_hash: 0,
+                    recovering: true,
+                    ..SuperblockState::default()
+                },
+                base_at,
+                0,
+                0,
+            ),
         };
         let sb_seq = self.write_superblock_with_area(
             state,
             record.clone(),
+            record_bytes.clone(),
             AreaMark::None,
             MemberRole::Retired,
             out,
@@ -2809,6 +3178,7 @@ impl Replica {
         }
         self.crossing = None;
         self.transfer = None;
+        self.verifying_notice = None;
         self.stop_acting_in_old_epoch(out);
         if self.status != Status::Crossing {
             self.status = Status::Crossing;
@@ -2833,6 +3203,7 @@ impl Replica {
             let _ = self.past.split_off(&(commit_at.saturating_add(1)));
             self.held = self.held.min(commit_at);
             self.cache.retain(|&first, _| first <= commit_at);
+            self.cache_order.retain(|&first| first <= commit_at);
             let cut_seq = self.issue(
                 DiskOp::Truncate { after: commit_at },
                 Pending::Truncate,
@@ -2888,8 +3259,9 @@ impl Replica {
             self.mark
         };
         let rec = ad.record.clone();
+        let raw = ad.record_bytes.clone();
         let role = ad.new_role;
-        let sb_seq = self.write_superblock_with_area(state, rec, next_mark, role, out);
+        let sb_seq = self.write_superblock_with_area(state, rec, raw, next_mark, role, out);
         if let Some(ad) = self.adopting.as_mut() {
             ad.phase = AdoptPhase::Writing { sb_seq };
         }
@@ -2944,9 +3316,12 @@ impl Replica {
             }
         }
         let old_commit = self.commit;
+        self.crossing = None;
+        self.verifying_notice = None;
         self.record = ad.record.clone();
         self.durable_record = ad.record;
-        self.notice_bytes = ad.record_bytes;
+        self.notice_bytes = ad.record_bytes.clone();
+        self.durable_notice_bytes = ad.record_bytes;
         self.has_whole_record = true;
         self.members = self.record.members.clone();
         self.member_role = ad.new_role;
@@ -2955,7 +3330,6 @@ impl Replica {
             .flatten();
         if ad.clear_mark || ad.new_role == MemberRole::Retired {
             self.mark = AreaMark::None;
-            self.durable_mark = AreaMark::None;
         }
         self.area_dirty = false;
         self.pending_mark = None;
@@ -3145,18 +3519,41 @@ impl Replica {
             Pending::SuperblockWithArea {
                 state,
                 record,
-                mark,
+                record_bytes,
             } => {
                 self.sb_durable = state;
                 self.durable_record = record;
-                self.durable_mark = mark;
-                self.has_whole_record = true;
+                self.durable_notice_bytes = record_bytes;
+                self.has_whole_record = self.durable_record.epoch == self.record.epoch;
                 let done_adopt = self.adopting.as_ref().is_some_and(
                     |a| matches!(a.phase, AdoptPhase::Writing { sb_seq } if sb_seq == seq),
                 );
                 if done_adopt && let Some(ad) = self.adopting.take() {
                     self.finish_adoption(now, ad, out);
                 }
+            }
+            Pending::VerifyNotice {
+                record,
+                record_bytes,
+                from,
+                stint,
+                from_crossing,
+            } => {
+                let bytes = match done {
+                    DiskDone::Read(b) => b,
+                    _ => None,
+                };
+                self.verify_notice_done(
+                    now,
+                    seq,
+                    record,
+                    record_bytes,
+                    from,
+                    stint,
+                    from_crossing,
+                    bytes,
+                    out,
+                );
             }
             Pending::Read { first, serve } => {
                 let bytes = match done {
@@ -3394,7 +3791,7 @@ impl Replica {
         if !self.is_primary() {
             return Err(self.not_leader());
         }
-        if self.log.has_marked_after(self.commit) || self.adopting.is_some() {
+        if self.log.has_marked_after(self.commit.max(self.record.q)) || self.adopting.is_some() {
             return Err(Refusal::overloaded(1));
         }
         if records.is_empty() {
@@ -3448,7 +3845,7 @@ impl Replica {
         if !self.is_primary() {
             return Err(self.not_leader());
         }
-        if self.log.has_marked_after(self.commit) || self.adopting.is_some() {
+        if self.log.has_marked_after(self.commit.max(self.record.q)) || self.adopting.is_some() {
             return Err(Refusal::overloaded(1));
         }
         if self.reads.len() >= self.cfg.reads_waiting {
@@ -3715,7 +4112,7 @@ impl Replica {
     /// last: a backup that hears it goes on answering with that word until
     /// then, though a later view may have begun among the others.
     pub fn confirmed(&self) -> Option<Nanos> {
-        if self.status != Status::Normal {
+        if self.status != Status::Normal || self.member_role == MemberRole::Retired {
             return None;
         }
         if !self.is_primary() {
@@ -4083,9 +4480,10 @@ impl Replica {
                 if state != self.sb || self.area_dirty {
                     if self.area_dirty {
                         let rec = self.record.clone();
+                        let raw = self.notice_bytes.clone();
                         let mark = self.mark;
                         let role = self.member_role;
-                        self.write_superblock_with_area(state, rec, mark, role, out);
+                        self.write_superblock_with_area(state, rec, raw, mark, role, out);
                     } else {
                         self.sb = state;
                         self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
@@ -4093,6 +4491,13 @@ impl Replica {
                 }
                 return true;
             }
+        }
+        let (Some(hash), Some(base_hash)) = (self.log.hash_at(self.commit), self.log.base_hash())
+        else {
+            self.counters.anomalies += 1;
+            return false;
+        };
+        if !self.anchored {
             self.anchored = true;
             self.hint_only = false;
             self.wait_reason = None;
@@ -4101,11 +4506,6 @@ impl Replica {
                 self.area_dirty = true;
             }
         }
-        let (Some(hash), Some(base_hash)) = (self.log.hash_at(self.commit), self.log.base_hash())
-        else {
-            self.counters.anomalies += 1;
-            return false;
-        };
         let state = SuperblockState {
             cluster_id: self.cfg.cluster_id,
             partition: self.cfg.partition,
@@ -4119,9 +4519,10 @@ impl Replica {
         };
         if self.area_dirty {
             let rec = self.record.clone();
+            let raw = self.notice_bytes.clone();
             let mark = self.mark;
             let role = self.member_role;
-            self.write_superblock_with_area(state, rec, mark, role, out);
+            self.write_superblock_with_area(state, rec, raw, mark, role, out);
         } else {
             self.sb = state;
             self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
@@ -4358,7 +4759,7 @@ impl Replica {
             if prev_hash != Some(h.parent) {
                 break;
             }
-            prev_hash = Some(h.hash());
+            prev_hash = Some(header_hash(&h, e.marked));
             cut_last = e.last;
             cut_count += 1;
         }
@@ -4465,7 +4866,7 @@ impl Replica {
     /// again: what it has committed counts as held, as it always did, or
     /// one damaged batch would stop it for good.
     fn advance_held(&mut self) {
-        if self.members.len() == 1 {
+        if !self.has_peers() {
             self.held = self.held.max(self.commit);
         }
         let base = self.log.base();
@@ -4739,19 +5140,16 @@ impl Replica {
     /// holds.
     fn on_prepare_ok(
         &mut self,
-        from: u16,
+        j: usize,
         view: u64,
         head: u64,
         hash: u64,
         round: u64,
         lease: u64,
     ) -> bool {
-        if view != self.view || !self.is_primary() {
+        if view != self.view || !self.is_primary() || j >= self.members.len() {
             return false;
         }
-        let Some(j) = self.members.position_of_node(from) else {
-            return false;
-        };
         self.rounds[j] = self.rounds[j].max(round);
         if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
         {
@@ -4778,7 +5176,7 @@ impl Replica {
     }
 
     /// Whether this primary has gone without the answers of a quorum for
-    /// too long: fewer than f backups have acknowledged anything in this
+    /// too long: fewer than `quorum - 1` backups have acknowledged anything in this
     /// view within twice the election timeout, so that with itself it has
     /// heard from fewer than a quorum. It can commit nothing then, and it
     /// gives the view up. Without that, a backup that still hears it would
@@ -4865,17 +5263,11 @@ impl Replica {
         let Ok((h, marked)) = check_replica_batch(&frame) else {
             return;
         };
-        if h.view > view || !self.follow(now, from, view, out) {
+        if h.view > view {
+            self.counters.anomalies += 1;
             return;
         }
-        // R2 seen from a backup: no batch may follow an open marked entry above commit.
-        if self
-            .log
-            .first_marked_after(self.commit)
-            .is_some_and(|q| h.first.0 > q)
-        {
-            self.counters.marked_refused += 1;
-            self.counters.anomalies += 1;
+        if !self.follow(now, from, view, out) {
             return;
         }
         if marked && self.validate_marked_frame(&h, &frame).is_err() {
@@ -5002,7 +5394,10 @@ impl Replica {
     }
 
     fn ack(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member {
+        if self.member_role != MemberRole::Member || !self.epoch_durable() {
+            return;
+        }
+        if self.record.epoch > 0 && (!self.anchored || self.sb_durable.recovering) {
             return;
         }
         let Some(s) = &self.sync else {
@@ -5205,7 +5600,10 @@ impl Replica {
     /// no view yet to lose, and one that cannot finish taking its view up
     /// is let go this way. Answering changes nothing here.
     fn on_pre_vote(&mut self, now: Nanos, from: u16, nonce: u64, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member {
+        if self.member_role != MemberRole::Member
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+        {
             return;
         }
         let quiet = now >= self.last_heard.saturating_add(self.cfg.election_timeout);
@@ -5219,7 +5617,7 @@ impl Replica {
     }
 
     /// An answer to this replica's pre-vote, counted only in the round it
-    /// answers and while that round lasts. With f peers saying yes, the
+    /// answers and while that round lasts. With `quorum - 1` peers saying yes, the
     /// wait still run out and no promise in the way, the view is raised.
     fn on_pre_vote_answer(
         &mut self,
@@ -5257,7 +5655,11 @@ impl Replica {
     }
 
     fn on_svc(&mut self, now: Nanos, from: u16, view: u64, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member || !self.anchored {
+        if self.member_role != MemberRole::Member
+            || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+        {
             return;
         }
         if view > self.view {
@@ -5294,6 +5696,8 @@ impl Replica {
     fn on_dvc(&mut self, now: Nanos, from: u16, view: u64, d: Dvc, out: &mut Vec<Output>) {
         if self.member_role != MemberRole::Member
             || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
             || self.primary_of(view) != self.cfg.replica
         {
             return;
@@ -5338,6 +5742,8 @@ impl Replica {
         let primary = self.primary_of(self.view);
         if self.member_role != MemberRole::Member
             || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
             || self.sb_durable.voted_view < self.view
             || self.barred
         {
@@ -5352,7 +5758,7 @@ impl Replica {
         }
         // A replica offers its log once no write of its is outstanding,
         // whole or not, and says which (D315). One that cannot stand behind
-        // its log still counts towards the f + 1 the new primary needs: a
+        // its log still counts towards the quorum the new primary needs: a
         // last batch whose header is gone has no chain hash to ask for it by
         // until a view has started, and without its word the view could
         // not start where the one peer up holds that batch whole.
@@ -5464,7 +5870,11 @@ impl Replica {
             return;
         };
         if inst.written {
-            if self.sb_durable.view == self.view && self.sb_durable.voted_view == self.view {
+            if self.epoch_durable()
+                && !self.sb_durable.recovering
+                && self.sb_durable.view == self.view
+                && self.sb_durable.voted_view == self.view
+            {
                 self.become_primary(now, out);
             }
             return;
@@ -5555,7 +5965,12 @@ impl Replica {
     }
 
     fn on_recovery(&mut self, from: u16, is_member: bool, nonce: u64, out: &mut Vec<Output>) {
-        if self.status != Status::Normal {
+        if self.status != Status::Normal
+            || self.member_role != MemberRole::Member
+            || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+        {
             return;
         }
         // What the sender acknowledged before it started again may have
@@ -5612,7 +6027,9 @@ impl Replica {
         let Some(pos) = self.members.position_of_node(from) else {
             return;
         };
-        if self.answers[pos].is_some_and(|(prev, _, _)| view < prev) {
+        if let Some((prev_view, prev_commit, prev_head)) = self.answers[pos]
+            && (view, commit, head) < (prev_view, prev_commit, prev_head)
+        {
             return;
         }
         self.answers[pos] = Some((view, commit, head));
@@ -5912,6 +6329,20 @@ impl Replica {
             self.counters.anomalies += 1;
             return false;
         }
+        // In epoch K > 0, the batch covering `record.q` MUST be the exact marked
+        // entry recorded for this epoch (checked during R10 sync across `q`).
+        if self.record.epoch > 0
+            && first <= self.record.q
+            && last >= self.record.q
+            && (first != self.record.q
+                || last != self.record.q
+                || !marked
+                || hash != self.record.hash)
+        {
+            self.counters.marked_refused += 1;
+            self.counters.anomalies += 1;
+            return false;
+        }
         let Some((want_empty, matched, source)) = self
             .sync
             .as_ref()
@@ -5919,6 +6350,24 @@ impl Replica {
         else {
             return false;
         };
+        // R2 along the source's verified chain: no batch may follow an open
+        // marked entry strictly above `max(commit, record.q)`. Historical marks
+        // (`<= record.q`) and stale local tail entries (`> matched`) do not block.
+        let floor = self.commit.max(self.record.q);
+        let open_in_log = self
+            .log
+            .first_marked_after(floor)
+            .is_some_and(|q| q <= matched && first > q);
+        let open_in_want = self.sync.as_ref().is_some_and(|s| {
+            s.want
+                .iter()
+                .any(|w| w.marked && w.header.first.0 > floor && first > w.header.first.0)
+        });
+        if open_in_log || open_in_want {
+            self.counters.marked_refused += 1;
+            self.counters.anomalies += 1;
+            return false;
+        }
         if want_empty && first <= self.log.head() {
             let Some(i) = self.log.index_starting(first) else {
                 self.counters.anomalies += 1;
@@ -6797,7 +7246,7 @@ impl Replica {
 
     /// Asks peers for faulty batches whose chain hash is known.
     fn request_repairs(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.members.len() < 2 || self.log.faulty().is_empty() {
+        if !self.has_peers() || self.log.faulty().is_empty() {
             return;
         }
         let window = self.cfg.fetch_window;
@@ -6847,7 +7296,7 @@ impl Replica {
 
     /// Sends again, to the next peer, each request that timed out.
     fn retry_fetches(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.members.len() < 2 {
+        if !self.has_peers() {
             return;
         }
         let timeout = self.cfg.request_timeout;
@@ -6938,7 +7387,7 @@ impl Replica {
     /// knows the chain hash. The repair of such a run, which asks the peers
     /// in turn, takes that peer's snapshot, which is not refused either.
     fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let span = if self.status == Status::Normal && self.members.len() > 1 {
+        let span = if self.status == Status::Normal && self.has_peers() {
             self.probe_span().filter(|&(from, ..)| {
                 // A sync that is still below the run shows where its batches
                 // end, and splits it (DX15122).
@@ -7288,7 +7737,7 @@ impl Replica {
     /// refuse once installed (DX15130).
     fn want_snapshot(&mut self, now: Nanos, source: u16, need: u64) {
         if need <= self.log.base()
-            || self.members.len() < 2
+            || !self.has_peers()
             || source == self.cfg.replica
             || (self.is_primary() && need > self.commit)
             || self.would_refuse(need)
@@ -7708,6 +8157,10 @@ impl Replica {
     /// anything does and nothing shows it to differ; everything up to there
     /// is committed (D368).
     fn installed(&mut self, now: Nanos, id: SnapId, out: &mut Vec<Output>) {
+        if self.member_role == MemberRole::Retired || self.adopting.is_some() {
+            self.transfer = None;
+            return;
+        }
         let notice = self.transfer.take().and_then(|t| t.notice);
         if let Some((rec, raw)) = notice
             && rec.epoch > self.record.epoch
@@ -7827,12 +8280,15 @@ impl Replica {
         raw: Bytes,
         out: &mut Vec<Output>,
     ) {
+        self.snapshot = self.snapshot.max(id.lsn);
+        if id.base <= self.log.base() {
+            return;
+        }
         let new_role = self.role_in_record(&rec);
         if new_role == MemberRole::Retired {
             self.retire_to(rec, raw, out);
             return;
         }
-        self.snapshot = self.snapshot.max(id.lsn);
         let can_r4 = rec.q <= id.base
             && self.anchored
             && !self.sb_durable.recovering
@@ -7844,6 +8300,11 @@ impl Replica {
                 }
             };
         let head = self.log.head();
+        let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
+        if !follows && head > id.base && self.commit > id.base {
+            self.counters.anomalies += 1;
+            return;
+        }
         let gone = self.log.rebase(id.base, id.base_hash);
         self.held = self.held.min(id.base);
         self.counters.released += gone as u64;
@@ -7856,6 +8317,7 @@ impl Replica {
         self.early.clear();
         self.cache.clear();
         self.cache_order.clear();
+        self.verifying_notice = None;
         if can_r4 {
             // Re-expose any suffix above `id.base` for strict R4 cut-then-pair order.
             if head > id.base {
@@ -7865,7 +8327,14 @@ impl Replica {
                     self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
                 self.crossing = None;
                 self.stop_acting_in_old_epoch(out);
-                self.status = Status::Crossing;
+                if self.status != Status::Crossing {
+                    self.status = Status::Crossing;
+                    out.push(Output::Role {
+                        epoch: self.record.epoch,
+                        view: self.view,
+                        role: Role::Recovering,
+                    });
+                }
                 self.adopting = Some(Adopting {
                     record: rec,
                     record_bytes: raw,
@@ -7894,8 +8363,10 @@ impl Replica {
             return;
         }
         // Second branch: `q(K) > base` or R4 disallowed -> enter epoch `K` unanchored
-        // with `recovering = true` at the new base, preserving any mark/healing flag.
-        if head > id.base {
+        // with `recovering = true` at the new base, preserving any matching tail
+        // above `id.base` (so committed batches above `id.base` are never cut)
+        // and any active mark/healing flag.
+        if !follows && head > id.base {
             let _ = self.log.truncate_after(id.base);
             let _ = self.past.split_off(&(id.base.saturating_add(1)));
             self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
@@ -7931,7 +8402,7 @@ impl Replica {
             ..SuperblockState::default()
         };
         let mark = self.mark;
-        self.write_superblock_with_area(state, rec, mark, new_role, out);
+        self.write_superblock_with_area(state, rec, raw.clone(), mark, new_role, out);
         self.issue(DiskOp::Release { upto: id.base }, Pending::Release, out);
         self.releasing = true;
         self.base_after = self.next_seq - 1;
