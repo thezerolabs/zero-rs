@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
 use zr_client::{Client, Message, RefusalCode, Reply, RequestId};
-use zr_core::Partitioner;
+use zr_core::{PartitionRule, Partitioner, PlacementKeyError};
 
 use crate::node::addresses;
 use crate::{Args, ClientShare, KeyBuf, Load, ROUTING_SEED, Report, on_their_way_at_most};
@@ -138,8 +138,8 @@ pub struct RemoteGroup {
 
 impl RemoteGroup {
     /// A group of the nodes that take the native protocol at `nodes`, in
-    /// the order of their numbers, each with `partitions` partitions.
-    /// Nothing is sent yet.
+    /// the order of their numbers, each with `partitions` partitions under
+    /// [`PartitionRule::WholeKey`]. Nothing is sent yet.
     pub fn new(nodes: Vec<SocketAddr>, partitions: u32) -> RemoteGroup {
         assert!(!nodes.is_empty(), "a group has one node or more");
         assert!(partitions > 0, "a node has one partition or more");
@@ -148,6 +148,22 @@ impl RemoteGroup {
             placement: Partitioner::new(partitions, ROUTING_SEED),
             routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
         }
+    }
+
+    /// Like [`RemoteGroup::new`], placing keys according to `rule`.
+    pub fn with_rule(
+        nodes: Vec<SocketAddr>,
+        partitions: u32,
+        rule: PartitionRule,
+    ) -> Result<RemoteGroup, PlacementKeyError> {
+        assert!(!nodes.is_empty(), "a group has one node or more");
+        assert!(partitions > 0, "a node has one partition or more");
+        let placement = Partitioner::new(partitions, ROUTING_SEED).with_rule(rule)?;
+        Ok(RemoteGroup {
+            nodes: nodes.into(),
+            placement,
+            routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
+        })
     }
 
     /// How many nodes the group has.

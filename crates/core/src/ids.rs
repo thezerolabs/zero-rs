@@ -76,11 +76,272 @@ pub fn hash64(key: &[u8]) -> u64 {
     h
 }
 
+/// Why a routing key or prefix configuration was rejected by [`PartitionRule`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PlacementKeyError {
+    /// The extracted placement key is empty.
+    Empty,
+    /// The extracted placement key is longer than
+    /// [`PartitionRule::MAX_PLACEMENT_KEY_LEN`] (255) bytes.
+    TooLong,
+    /// A [`PartitionRule::Prefix`] rule named a field count outside `1..=4`.
+    InvalidFields(u8),
+}
+
+impl fmt::Display for PlacementKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlacementKeyError::Empty => f.write_str("placement key is empty"),
+            PlacementKeyError::TooLong => write!(
+                f,
+                "placement key exceeds {} bytes",
+                PartitionRule::MAX_PLACEMENT_KEY_LEN
+            ),
+            PlacementKeyError::InvalidFields(fields) => write!(
+                f,
+                "prefix partition rule fields must be in {}..={}, got {fields}",
+                PartitionRule::MIN_FIELDS,
+                PartitionRule::MAX_FIELDS
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlacementKeyError {}
+
+/// How a routing key is turned into the placement key hashed to pick its
+/// partition.
+///
+/// A data directory records its partition rule beside its partition count and
+/// routing seed when first created, and refuses to open under a different
+/// rule. Directories created before partition rules existed default to
+/// [`PartitionRule::WholeKey`].
+///
+/// ```
+/// use zero_rs_core::PartitionRule;
+///
+/// let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+/// assert_eq!(
+///     rule.placement_key(b"acme\x1Froom-1\x1Fmsg-9").unwrap(),
+///     b"acme\x1Froom-1"
+/// );
+/// assert_eq!(rule.placement_key(b"acme\x1Froom-1").unwrap(), b"acme\x1Froom-1");
+/// ```
+///
+/// ```compile_fail,E0004
+/// use zero_rs_core::PartitionRule;
+///
+/// fn tag(rule: PartitionRule) -> u8 {
+///     match rule {
+///         PartitionRule::WholeKey => 0,
+///         PartitionRule::Prefix { fields, .. } => fields,
+///     }
+/// }
+/// ```
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PartitionRule {
+    /// Hash the whole routing key. This is the default and matches directories
+    /// created before partition rules existed.
+    #[default]
+    WholeKey,
+    /// Hash the bytes before the `fields`-th occurrence of `separator`
+    /// (`fields` in `1..=4`). A key with fewer than `fields` separator bytes
+    /// is its own placement key.
+    ///
+    /// Under this rule, [`PartitionRule::placement_key`] (and the gateway)
+    /// refuses an empty placement key or one longer than
+    /// [`PartitionRule::MAX_PLACEMENT_KEY_LEN`] (255) bytes.
+    Prefix {
+        /// The byte separating fields in a routing key (for example `0x1F`).
+        separator: u8,
+        /// How many leading fields form the placement key (`1..=4`).
+        fields: u8,
+    },
+}
+
+impl PartitionRule {
+    /// Longest valid placement key under [`PartitionRule::Prefix`], in bytes.
+    pub const MAX_PLACEMENT_KEY_LEN: usize = 255;
+
+    /// Smallest valid field count for [`PartitionRule::Prefix`].
+    pub const MIN_FIELDS: u8 = 1;
+
+    /// Largest valid field count for [`PartitionRule::Prefix`].
+    pub const MAX_FIELDS: u8 = 4;
+
+    /// Builds a validated [`PartitionRule::Prefix`], rejecting `fields`
+    /// outside `1..=4`.
+    pub const fn prefix(separator: u8, fields: u8) -> Result<PartitionRule, PlacementKeyError> {
+        let rule = PartitionRule::Prefix { separator, fields };
+        match rule.validate() {
+            Ok(()) => Ok(rule),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Whether this rule's parameters are valid (`fields` in `1..=4` for
+    /// [`PartitionRule::Prefix`]).
+    pub const fn is_valid(self) -> bool {
+        self.validate().is_ok()
+    }
+
+    /// Checks that this rule's parameters are valid (`fields` in `1..=4` for
+    /// [`PartitionRule::Prefix`]).
+    pub const fn validate(self) -> Result<(), PlacementKeyError> {
+        match self {
+            PartitionRule::WholeKey => Ok(()),
+            PartitionRule::Prefix { fields, .. }
+                if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) =>
+            {
+                Ok(())
+            }
+            PartitionRule::Prefix { fields, .. } => Err(PlacementKeyError::InvalidFields(fields)),
+        }
+    }
+
+    /// Extracts the placement key for `key` under this rule.
+    ///
+    /// Under [`PartitionRule::WholeKey`], returns `Ok(key)` unchanged with no
+    /// extra scan or length cap beyond the gateway's key size limit.
+    ///
+    /// Under [`PartitionRule::Prefix`], performs a single zero-allocation
+    /// forward byte scan of at most `MAX_PLACEMENT_KEY_LEN + 1` bytes for the
+    /// `fields`-th `separator`, returning [`PlacementKeyError::Empty`] if the
+    /// resulting slice is empty, [`PlacementKeyError::TooLong`] if it exceeds
+    /// 255 bytes, or [`PlacementKeyError::InvalidFields`] if `fields` is not
+    /// in `1..=4`.
+    #[inline]
+    pub fn placement_key<'a>(&self, key: &'a [u8]) -> Result<&'a [u8], PlacementKeyError> {
+        match *self {
+            PartitionRule::WholeKey => Ok(key),
+            PartitionRule::Prefix { separator, fields } => {
+                if !matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) {
+                    return Err(PlacementKeyError::InvalidFields(fields));
+                }
+                let mut seen = 0u8;
+                for (i, &b) in key.iter().take(Self::MAX_PLACEMENT_KEY_LEN + 1).enumerate() {
+                    if b == separator {
+                        seen += 1;
+                        if seen == fields {
+                            if i == 0 {
+                                return Err(PlacementKeyError::Empty);
+                            }
+                            return Ok(&key[..i]);
+                        }
+                    }
+                }
+                if key.is_empty() {
+                    return Err(PlacementKeyError::Empty);
+                }
+                if key.len() > Self::MAX_PLACEMENT_KEY_LEN {
+                    return Err(PlacementKeyError::TooLong);
+                }
+                Ok(key)
+            }
+        }
+    }
+
+    /// Extracts the slice hashed to choose a partition without allocation.
+    #[inline]
+    fn slice_for_hash<'a>(&self, key: &'a [u8]) -> &'a [u8] {
+        match *self {
+            PartitionRule::WholeKey => key,
+            PartitionRule::Prefix { separator, fields } => {
+                if fields == 0 {
+                    return b"";
+                }
+                let mut seen = 0u8;
+                for (i, &b) in key.iter().enumerate() {
+                    if b == separator {
+                        seen += 1;
+                        if seen == fields {
+                            return &key[..i];
+                        }
+                    }
+                }
+                key
+            }
+        }
+    }
+
+    /// The partition that owns `key` when there are `partitions` partitions
+    /// and no routing seed ([`hash64`]).
+    #[inline]
+    pub fn partition_of(&self, key: &[u8], partitions: u32) -> PartitionId {
+        debug_assert!(partitions > 0);
+        (hash64(self.slice_for_hash(key)) % u64::from(partitions)) as PartitionId
+    }
+
+    /// The partition that owns `key` when there are `partitions` partitions
+    /// under `seed` ([`hash64`] for [`RoutingSeed::NONE`], otherwise
+    /// [`siphash13`] under `seed.routing_key()`).
+    #[inline]
+    pub fn partition_of_seeded(
+        &self,
+        seed: RoutingSeed,
+        key: &[u8],
+        partitions: u32,
+    ) -> PartitionId {
+        debug_assert!(partitions > 0);
+        let target = self.slice_for_hash(key);
+        let hash = if seed.is_none() {
+            hash64(target)
+        } else {
+            let routing_key = seed.routing_key();
+            siphash13(&routing_key, target)
+        };
+        (hash % u64::from(partitions)) as PartitionId
+    }
+
+    /// Encodes this rule into wire bytes: `[0]` for [`WholeKey`](Self::WholeKey),
+    /// or `[1, separator, fields]` for [`Prefix`](Self::Prefix).
+    pub const fn to_wire_bytes(self) -> Result<([u8; 3], usize), PlacementKeyError> {
+        match self {
+            PartitionRule::WholeKey => Ok(([0, 0, 0], 1)),
+            PartitionRule::Prefix { separator, fields }
+                if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) =>
+            {
+                Ok(([1, separator, fields], 3))
+            }
+            PartitionRule::Prefix { fields, .. } => Err(PlacementKeyError::InvalidFields(fields)),
+        }
+    }
+
+    /// Decodes a partition rule from its wire tag and trailing payload bytes,
+    /// returning `None` if the tag is unknown, the length is wrong, or
+    /// `fields` is outside `1..=4`.
+    pub fn from_wire_parts(tag: u8, rest: &[u8]) -> Option<PartitionRule> {
+        match (tag, rest) {
+            (0, []) => Some(PartitionRule::WholeKey),
+            (1, &[separator, fields]) if matches!(fields, Self::MIN_FIELDS..=Self::MAX_FIELDS) => {
+                Some(PartitionRule::Prefix { separator, fields })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PartitionRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            PartitionRule::WholeKey => f.write_str("whole-key"),
+            PartitionRule::Prefix { separator, fields } => {
+                write!(f, "prefix 0x{separator:02x} {fields}")
+            }
+        }
+    }
+}
+
 /// The partition that owns `key` when there are `partitions` partitions.
+///
+/// Applies [`PartitionRule::WholeKey`] only; under any other rule this returns
+/// the wrong partition.
+#[deprecated(note = "use PartitionRule::partition_of; this function applies WholeKey only")]
 #[inline]
 pub fn partition_of(key: &[u8], partitions: u32) -> PartitionId {
-    debug_assert!(partitions > 0);
-    (hash64(key) % partitions as u64) as PartitionId
+    PartitionRule::WholeKey.partition_of(key, partitions)
 }
 
 /// SipHash-1-3 of `bytes` under `key`, with 64 bits of output: the keyed hash
@@ -162,38 +423,60 @@ impl std::fmt::Debug for RoutingSeed {
     }
 }
 
-/// Where keys go: the number of partitions, and the routing key of the seed
-/// that places keys on them. Made once, when the storage has said which seed
-/// its keys were placed with, and asked for every command.
+/// Where keys go: the number of partitions, the routing key of the seed that
+/// places keys on them, and the [`PartitionRule`] that extracts the placement
+/// key. Made once, when the storage has said which seed and rule its keys were
+/// placed with, and asked for every command.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Partitioner {
     partitions: u32,
     /// The seed's routing key; none for [`RoutingSeed::NONE`], whose keys
     /// are placed by [`hash64`].
     key: Option<[u8; 16]>,
+    /// How a routing key is mapped to the bytes hashed.
+    rule: PartitionRule,
 }
 
 impl Partitioner {
-    /// Keys placed on `partitions` partitions with `seed`. `partitions` is
-    /// not 0.
+    /// Keys placed on `partitions` partitions with `seed` under
+    /// [`PartitionRule::WholeKey`]. `partitions` is not 0.
     pub fn new(partitions: u32, seed: RoutingSeed) -> Partitioner {
         debug_assert!(partitions > 0);
         Partitioner {
             partitions,
             key: (!seed.is_none()).then(|| seed.routing_key()),
+            rule: PartitionRule::WholeKey,
         }
     }
 
     /// Keys placed on `partitions` partitions as `placement` places them,
     /// where a server's hello told it: so a client places each key where
-    /// that server does. `partitions` is not 0.
+    /// that server does. Defaults to [`PartitionRule::WholeKey`]; chain
+    /// [`with_rule`](Self::with_rule) when the server uses another rule.
+    /// `partitions` is not 0.
     pub fn with_routing_hash(partitions: u32, placement: RoutingHash) -> Partitioner {
         debug_assert!(partitions > 0);
         let key = match placement {
             RoutingHash::Hash64 => None,
             RoutingHash::SipHash13(key) => Some(key),
         };
-        Partitioner { partitions, key }
+        Partitioner {
+            partitions,
+            key,
+            rule: PartitionRule::WholeKey,
+        }
+    }
+
+    /// Applies `rule` to this partitioner, refusing invalid prefix field counts.
+    pub fn with_rule(mut self, rule: PartitionRule) -> Result<Partitioner, PlacementKeyError> {
+        rule.validate()?;
+        self.rule = rule;
+        Ok(self)
+    }
+
+    /// The partition rule used to turn routing keys into placement keys.
+    pub fn rule(&self) -> PartitionRule {
+        self.rule
     }
 
     /// How keys are placed, as a native listener that tells routing tells
@@ -220,21 +503,26 @@ impl Partitioner {
     /// The partition that owns `key`.
     #[inline]
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
+        let target = self.rule.slice_for_hash(key);
         let hash = match &self.key {
-            Some(routing_key) => siphash13(routing_key, key),
-            None => hash64(key),
+            Some(routing_key) => siphash13(routing_key, target),
+            None => hash64(target),
         };
         (hash % u64::from(self.partitions)) as PartitionId
     }
 }
 
-/// What a partitioner prints says whether it is seeded, never its key.
+/// What a partitioner prints says whether it is seeded (and its rule when not
+/// [`PartitionRule::WholeKey`]), never its key.
 impl std::fmt::Debug for Partitioner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Partitioner")
-            .field("partitions", &self.partitions)
-            .field("seeded", &self.is_seeded())
-            .finish()
+        let mut out = f.debug_struct("Partitioner");
+        out.field("partitions", &self.partitions)
+            .field("seeded", &self.is_seeded());
+        if self.rule != PartitionRule::WholeKey {
+            out.field("rule", &self.rule);
+        }
+        out.finish()
     }
 }
 
@@ -818,6 +1106,7 @@ mod tests {
     /// hash spread over all of them: no partition takes more than twice its
     /// even share.
     #[test]
+    #[allow(deprecated)]
     fn a_seed_spreads_keys_aimed_at_one_partition() {
         const PARTITIONS: u32 = 8;
         const KEYS: usize = 100_000;
@@ -961,6 +1250,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn partitions_are_in_range_and_spread() {
         let mut seen = [0u32; 8];
         for i in 0..8000u32 {
@@ -1166,6 +1456,205 @@ mod tests {
         assert_eq!(
             format!("{:?}", IdemDeriver::NONE),
             "IdemDeriver { seeded: false }"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn whole_key_matches_legacy_partition_of_on_ten_thousand_keys() {
+        let seed = RoutingSeed::from_bytes(SEED);
+        let routing_key = seed.routing_key();
+        let rule = PartitionRule::default();
+        assert_eq!(rule, PartitionRule::WholeKey);
+        for partitions in [1u32, 3, 8, 64] {
+            let unseeded = Partitioner::new(partitions, RoutingSeed::NONE)
+                .with_rule(rule)
+                .unwrap();
+            let seeded = Partitioner::new(partitions, seed).with_rule(rule).unwrap();
+            for i in 0..10_000u32 {
+                let key = format!("tenant-{}\x1Fscope-{}\x1Fitem-{i}", i % 97, i % 13);
+                let bytes = key.as_bytes();
+                let legacy = partition_of(bytes, partitions);
+                assert_eq!(rule.partition_of(bytes, partitions), legacy, "{key}");
+                assert_eq!(
+                    rule.partition_of_seeded(RoutingSeed::NONE, bytes, partitions),
+                    legacy,
+                    "{key}"
+                );
+                assert_eq!(unseeded.partition_of(bytes), legacy, "{key}");
+
+                let expected_seeded =
+                    (siphash13(&routing_key, bytes) % u64::from(partitions)) as PartitionId;
+                assert_eq!(
+                    rule.partition_of_seeded(seed, bytes, partitions),
+                    expected_seeded,
+                    "{key}"
+                );
+                assert_eq!(seeded.partition_of(bytes), expected_seeded, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_rule_places_shared_placement_keys_on_one_partition() {
+        let seed = RoutingSeed::from_bytes(SEED);
+        for sep in [0x00u8, 0x1F, b':', 0xFF] {
+            for fields in PartitionRule::MIN_FIELDS..=PartitionRule::MAX_FIELDS {
+                let rule = PartitionRule::prefix(sep, fields).unwrap();
+                let unseeded = Partitioner::new(64, RoutingSeed::NONE)
+                    .with_rule(rule)
+                    .unwrap();
+                let seeded = Partitioner::new(64, seed).with_rule(rule).unwrap();
+                assert_eq!(unseeded.rule(), rule);
+                assert_eq!(seeded.rule(), rule);
+
+                for group in 0..128u32 {
+                    let mut prefix = Vec::new();
+                    for f in 0..fields {
+                        if f > 0 {
+                            prefix.push(sep);
+                        }
+                        prefix.extend_from_slice(format!("g{group}-f{f}").as_bytes());
+                    }
+                    let expected_u = rule.partition_of(&prefix, 64);
+                    let expected_s = rule.partition_of_seeded(seed, &prefix, 64);
+                    assert_eq!(rule.placement_key(&prefix).unwrap(), prefix.as_slice());
+
+                    for suffix in [
+                        b"".as_slice(),
+                        b"a",
+                        b"longer-record-identifier-42",
+                        &[sep, b'x', sep, b'y'],
+                    ] {
+                        let mut full = prefix.clone();
+                        full.push(sep);
+                        full.extend_from_slice(suffix);
+                        assert_eq!(rule.placement_key(&full).unwrap(), prefix.as_slice());
+                        assert_eq!(rule.partition_of(&full, 64), expected_u);
+                        assert_eq!(unseeded.partition_of(&full), expected_u);
+                        assert_eq!(rule.partition_of_seeded(seed, &full, 64), expected_s);
+                        assert_eq!(seeded.partition_of(&full), expected_s);
+                    }
+                }
+
+                // Fewer separators than `fields`: whole key is its own placement key.
+                let mut short = Vec::new();
+                for f in 0..fields {
+                    if f > 0 {
+                        short.push(sep);
+                    }
+                    short.extend_from_slice(b"only");
+                }
+                assert_eq!(rule.placement_key(&short).unwrap(), short.as_slice());
+                assert_eq!(
+                    rule.partition_of(&short, 64),
+                    PartitionRule::WholeKey.partition_of(&short, 64)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_rule_validation_and_placement_key_bounds() {
+        for bad in [0u8, 5, 6, 128, 255] {
+            assert_eq!(
+                PartitionRule::prefix(0x1F, bad),
+                Err(PlacementKeyError::InvalidFields(bad))
+            );
+            let raw = PartitionRule::Prefix {
+                separator: 0x1F,
+                fields: bad,
+            };
+            assert!(!raw.is_valid());
+            assert_eq!(
+                raw.placement_key(b"a\x1Fb"),
+                Err(PlacementKeyError::InvalidFields(bad))
+            );
+            assert_eq!(
+                Partitioner::new(4, RoutingSeed::NONE).with_rule(raw),
+                Err(PlacementKeyError::InvalidFields(bad))
+            );
+            assert_eq!(
+                raw.to_wire_bytes(),
+                Err(PlacementKeyError::InvalidFields(bad))
+            );
+            assert_eq!(PartitionRule::from_wire_parts(1, &[0x1F, bad]), None);
+        }
+
+        let f1 = PartitionRule::prefix(0x1F, 1).unwrap();
+        assert_eq!(f1.placement_key(b""), Err(PlacementKeyError::Empty));
+        assert_eq!(f1.placement_key(b"\x1Frest"), Err(PlacementKeyError::Empty));
+        assert_eq!(f1.placement_key(b"\x1F"), Err(PlacementKeyError::Empty));
+
+        let exact = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN];
+        assert_eq!(f1.placement_key(&exact).unwrap(), exact.as_slice());
+
+        let mut exact_with_rest = exact.clone();
+        exact_with_rest.push(0x1F);
+        exact_with_rest.extend_from_slice(&[b'z'; 512]);
+        assert_eq!(
+            f1.placement_key(&exact_with_rest).unwrap(),
+            exact.as_slice()
+        );
+
+        let too_long = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN + 1];
+        assert_eq!(f1.placement_key(&too_long), Err(PlacementKeyError::TooLong));
+
+        let mut too_long_with_sep = too_long.clone();
+        too_long_with_sep.push(0x1F);
+        too_long_with_sep.extend_from_slice(b"tail");
+        assert_eq!(
+            f1.placement_key(&too_long_with_sep),
+            Err(PlacementKeyError::TooLong)
+        );
+
+        let f2 = PartitionRule::prefix(0x1F, 2).unwrap();
+        assert_eq!(f2.placement_key(b""), Err(PlacementKeyError::Empty));
+        assert_eq!(f2.placement_key(b"\x1F").unwrap(), b"\x1F");
+        assert_eq!(f2.placement_key(b"acme\x1F\x1Fitem").unwrap(), b"acme\x1F");
+
+        // WholeKey leaves existing empty and >255-byte keys untouched.
+        assert_eq!(PartitionRule::WholeKey.placement_key(b"").unwrap(), b"");
+        assert_eq!(
+            PartitionRule::WholeKey.placement_key(&too_long).unwrap(),
+            too_long.as_slice()
+        );
+    }
+
+    #[test]
+    fn partition_rule_wire_encoding_and_display() {
+        let (buf, len) = PartitionRule::WholeKey.to_wire_bytes().unwrap();
+        assert_eq!(&buf[..len], &[0]);
+        assert_eq!(
+            PartitionRule::from_wire_parts(buf[0], &buf[1..len]),
+            Some(PartitionRule::WholeKey)
+        );
+        assert_eq!(PartitionRule::WholeKey.to_string(), "whole-key");
+
+        let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+        let (buf, len) = rule.to_wire_bytes().unwrap();
+        assert_eq!(&buf[..len], &[1, 0x1F, 2]);
+        assert_eq!(
+            PartitionRule::from_wire_parts(buf[0], &buf[1..len]),
+            Some(rule)
+        );
+        assert_eq!(rule.to_string(), "prefix 0x1f 2");
+
+        // Malformed wire encodings.
+        assert_eq!(PartitionRule::from_wire_parts(0, &[0]), None);
+        assert_eq!(PartitionRule::from_wire_parts(1, &[]), None);
+        assert_eq!(PartitionRule::from_wire_parts(1, &[0x1F]), None);
+        assert_eq!(PartitionRule::from_wire_parts(1, &[0x1F, 2, 0]), None);
+        assert_eq!(PartitionRule::from_wire_parts(2, &[]), None);
+        assert_eq!(PartitionRule::from_wire_parts(255, &[0x1F, 1]), None);
+
+        // Debug on Partitioner with Prefix does not print its routing key.
+        let p = Partitioner::new(8, RoutingSeed::from_bytes(SEED))
+            .with_rule(rule)
+            .unwrap();
+        assert_eq!(
+            format!("{p:?}"),
+            "Partitioner { partitions: 8, seeded: true, rule: Prefix { separator: 31, fields: 2 } }"
         );
     }
 }

@@ -36,7 +36,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemDomain, IdemKey, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
+use zr_core::{
+    BlobRef, IdemDomain, IdemKey, Nanos, PartitionId, PartitionRule, Refusal, RefusalCode,
+    Timestamp,
+};
 
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
@@ -50,6 +53,13 @@ use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, Requ
 pub trait Backend {
     /// The partition that owns `key`.
     fn partition_of(&self, key: &[u8]) -> PartitionId;
+
+    /// The partition rule that turns a routing key into its placement key.
+    ///
+    /// The default is [`PartitionRule::WholeKey`].
+    fn partition_rule(&self) -> PartitionRule {
+        PartitionRule::WholeKey
+    }
 
     /// The idempotency key that `input`, carried by the protocol `domain`,
     /// gives: derived as [`IdemDeriver::derive`](zr_core::IdemDeriver::derive)
@@ -1039,6 +1049,15 @@ impl<B: Backend> Gateway<B> {
         // A check may have lengthened the key: the backend is given none
         // longer than the documented bound.
         self.refuse_checked_size(&message)?;
+
+        if matches!(
+            message.kind,
+            Kind::Command | Kind::Query | Kind::Signal | Kind::Subscribe
+        ) && let Err(why) = self.backend.partition_rule().placement_key(&message.key)
+        {
+            self.stats.bookkeeping += 1;
+            return Err(Refusal::new(RefusalCode::BadMessage, why.to_string()));
+        }
 
         if let Some(after) = message.after_position() {
             // Refused as the partition refuses a position it has not

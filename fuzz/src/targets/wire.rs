@@ -212,12 +212,23 @@ fn put_outbound_frame(out: &mut Vec<u8>, outbound: &Outbound) {
 }
 
 fn to_client(input: &mut Input<'_>) {
+    let flags = input.byte();
     let config = ClientConfig {
-        limits: limits(input.byte()),
+        limits: limits(flags),
         ..ClientConfig::default()
     };
     let pattern = input.u64();
     let bytes = input.rest();
+    if flags & 2 != 0 {
+        if let Ok(hello) = frame::ServerHello::parse(bytes) {
+            let mut out = Vec::new();
+            frame::put_server_hello(&mut out, &hello).expect("a parsed ServerHello encodes");
+            let again = frame::ServerHello::parse(&out[frame::HEADER_LEN..])
+                .expect("an encoded ServerHello parses");
+            assert_eq!(again, hello);
+        }
+        return;
+    }
     let whole = receive_all(&config, &[bytes]);
     let pieces = receive_all(&config, &split(bytes, pattern));
     assert_eq!(whole, pieces, "frames to the client, whole and in pieces");
@@ -780,5 +791,50 @@ mod tests {
             .raw(&stream)
             .build();
         run(&data);
+    }
+
+    #[test]
+    fn server_hello_partition_rule_frames_survive_fuzz_client_path() {
+        let mut valid_whole = Vec::new();
+        let mut h_whole = frame::ServerHello::new();
+        h_whole.partitions = Some(8);
+        h_whole.partition_rule = Some(zr_core::PartitionRule::WholeKey);
+        frame::put_server_hello(&mut valid_whole, &h_whole).unwrap();
+
+        let mut valid_prefix = Vec::new();
+        let mut h_prefix = frame::ServerHello::new();
+        h_prefix.partitions = Some(8);
+        h_prefix.partition_rule = Some(zr_core::PartitionRule::prefix(0x1F, 2).unwrap());
+        frame::put_server_hello(&mut valid_prefix, &h_prefix).unwrap();
+
+        // Raw HELLO frames carrying invalid field 12 (fields = 0 and fields = 5).
+        let mut invalid_zero = Vec::new();
+        let body_zero = [zr_wire::VERSION, 0, 0, 0, 0, 12, 3, 1, 0x1F, 0];
+        invalid_zero.extend_from_slice(&((1 + body_zero.len()) as u32).to_le_bytes());
+        invalid_zero.push(frame::HELLO);
+        invalid_zero.extend_from_slice(&body_zero);
+
+        let mut invalid_five = Vec::new();
+        let body_five = [zr_wire::VERSION, 0, 0, 0, 0, 12, 3, 1, 0x1F, 5];
+        invalid_five.extend_from_slice(&((1 + body_five.len()) as u32).to_le_bytes());
+        invalid_five.push(frame::HELLO);
+        invalid_five.extend_from_slice(&body_five);
+
+        for stream in [&valid_whole, &valid_prefix, &invalid_zero, &invalid_five] {
+            let data = Script::new()
+                .byte(1)
+                .byte(2)
+                .u64(0x5555_5555_5555_5555)
+                .raw(&stream[frame::HEADER_LEN..])
+                .build();
+            run(&data);
+            let data = Script::new()
+                .byte(1)
+                .byte(0)
+                .u64(0x5555_5555_5555_5555)
+                .raw(stream)
+                .build();
+            run(&data);
+        }
     }
 }

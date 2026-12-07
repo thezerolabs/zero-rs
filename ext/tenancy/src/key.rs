@@ -11,6 +11,11 @@
 //! isolated key always ends the tenant, whatever bytes the client's key
 //! holds. Two tenants can therefore never produce the same isolated key, and
 //! a client cannot pick a key that lands in another tenant's space.
+//!
+//! With [`zr_core::PartitionRule::Prefix`], choosing `separator: SEPARATOR`
+//! with `fields: 1` places every key of one tenant on the same partition,
+//! while `fields: 2` places keys sharing `<tenant> 0x1F <scope>` together.
+//! This crate imposes neither rule.
 
 /// The byte between the tenant and the rest of an isolated routing key: the
 /// ASCII unit separator.

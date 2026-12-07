@@ -18,7 +18,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use zr_core::record::{VarRefusal, get_var, put_var, read_var};
-use zr_core::{BlobRef, Refusal, RefusalCode, RoutingHash};
+use zr_core::{BlobRef, PartitionRule, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply, RequestId, codec};
 
 /// The size of a frame header: the length field and the type byte.
@@ -427,6 +427,7 @@ const FIELD_MAX_SUBSCRIPTIONS: u64 = 6;
 const FIELD_PARTITIONS: u64 = 9;
 const FIELD_ROUTING: u64 = 10;
 const FIELD_IDLE_TIMEOUT: u64 = 11;
+const FIELD_PARTITION_RULE: u64 = 12;
 
 /// A server's hello: the body of a [`HELLO`] frame.
 ///
@@ -435,8 +436,10 @@ const FIELD_IDLE_TIMEOUT: u64 = 11;
 /// the fields here, each as an unsigned LEB128 integer; id 7 is kept for the
 /// largest payload of a message, and id 8 is reserved. Id 9 carries the
 /// number of partitions and id 11 the idle timeout, each as one integer.
-/// Id 10 carries how keys are placed, the one field that is not one
-/// integer: the scheme's byte and then its key ([`RoutingHash`]).
+/// Id 10 carries how keys are placed: the scheme's byte and then its key
+/// ([`RoutingHash`]). Id 12 carries the [`PartitionRule`]: tag `0` with no
+/// trailing bytes for [`PartitionRule::WholeKey`], or tag `1`, `separator`,
+/// `fields` (`1..=4`) for [`PartitionRule::Prefix`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerHello {
     /// The version the server speaks, 2 or more.
@@ -468,6 +471,10 @@ pub struct ServerHello {
     /// from the client before it closes it, in milliseconds. A client that
     /// is not told takes it to be 60 seconds.
     pub idle_timeout_ms: Option<u64>,
+    /// How a routing key is turned into its placement key, where the server's
+    /// listener tells routing. Absent from servers before partition rules
+    /// existed, which use [`PartitionRule::WholeKey`].
+    pub partition_rule: Option<PartitionRule>,
 }
 
 impl ServerHello {
@@ -486,7 +493,14 @@ impl ServerHello {
             partitions: None,
             routing: None,
             idle_timeout_ms: None,
+            partition_rule: None,
         }
+    }
+
+    /// The partition rule announced by the server, defaulting to
+    /// [`PartitionRule::WholeKey`] when field 12 was omitted.
+    pub fn effective_partition_rule(&self) -> PartitionRule {
+        self.partition_rule.unwrap_or_default()
     }
 
     /// The fields that are one integer each, but the idle timeout: those
@@ -559,11 +573,23 @@ impl ServerHello {
                 FIELD_PARTITIONS => &mut hello.partitions,
                 FIELD_IDLE_TIMEOUT => &mut hello.idle_timeout_ms,
                 FIELD_ROUTING => {
-                    // The one field that is not one integer: the scheme's
-                    // byte, then its key.
+                    // The scheme's byte, then its key.
                     hello.routing = value
                         .split_first()
                         .and_then(|(&scheme, key)| RoutingHash::from_parts(scheme, key));
+                    continue;
+                }
+                FIELD_PARTITION_RULE => {
+                    let rule = value
+                        .split_first()
+                        .and_then(|(&tag, rest)| PartitionRule::from_wire_parts(tag, rest))
+                        .ok_or_else(|| {
+                            FrameError::bad_body(
+                                NAME,
+                                format!("field {id} is not a valid partition rule"),
+                            )
+                        })?;
+                    hello.partition_rule = Some(rule);
                     continue;
                 }
                 // A field of a later version.
@@ -607,6 +633,14 @@ pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), Fr
         out.extend_from_slice(key);
     }
     put_field(out, FIELD_IDLE_TIMEOUT, hello.idle_timeout_ms);
+    if let Some(rule) = hello.partition_rule {
+        let (bytes, len) = rule
+            .to_wire_bytes()
+            .map_err(|err| FrameError::bad_body("HELLO", format!("field 12: {err}")))?;
+        out.push(FIELD_PARTITION_RULE as u8);
+        out.push(len as u8);
+        out.extend_from_slice(&bytes[..len]);
+    }
     end(out, start, 1 + MAX_HELLO)
 }
 

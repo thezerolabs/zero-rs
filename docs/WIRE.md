@@ -175,12 +175,14 @@ The body of a `HELLO`, at most 1024 bytes:
 
 The fields are the server's limits and what a client needs to know of
 how the server places keys and how long it waits. Each is a `var` that
-fills its value exactly, but field 10. A field the server does not send has
-no announced value. A client skips a field whose id it does not know; a
-field cut short, or a known field other than 10 whose value is not one
-`var`, is a protocol error. A field 10 that is empty, names a scheme the
-client does not know, or has a key of another length than its scheme's is
-taken as not sent.
+fills its value exactly, except fields 10 and 12. A field the server does
+not send has no announced value. A client skips a field whose id it does not
+know; a field cut short, or a known field other than 10 and 12 whose value
+is not one `var`, is a protocol error. A field 10 that is empty, names a
+scheme the client does not know, or has a key of another length than its
+scheme's is taken as not sent. A field 12 that is empty, has an unknown rule
+tag, has the wrong length for its tag, or carries a prefix field count
+outside `1..=4` is a protocol error.
 
 | Id | Name | What it says |
 |---|---|---|
@@ -193,11 +195,12 @@ taken as not sent.
 | 7 | | kept for the largest payload of a message; not sent yet |
 | 8 | | reserved for the partition-affine connections; not sent |
 | 9 | `partitions` | the number of partitions keys are placed on |
-| 10 | `routing` | how keys are placed on the partitions, the one field that is not one `var`: a `u8` scheme, then its key. Scheme 0 has no key: a routing key's partition is its 64-bit FNV-1a hash, followed by MurmurHash3's 64-bit finalizer (`hash64` of `zero-rs-core`), modulo the number of partitions, as in a directory made before routing seeds. Scheme 1 has a 16-byte key: SipHash-1-3 of the routing key under it, with 64 bits of output, modulo the number of partitions |
+| 10 | `routing` | how keys are placed on the partitions, not a `var`: a `u8` scheme, then its key. Scheme 0 has no key: a placement key's partition is its 64-bit FNV-1a hash, followed by MurmurHash3's 64-bit finalizer (`hash64` of `zero-rs-core`), modulo the number of partitions, as in a directory made before routing seeds. Scheme 1 has a 16-byte key: SipHash-1-3 of the placement key under it, with 64 bits of output, modulo the number of partitions |
 | 11 | `idle_timeout` | the server's idle timeout, in milliseconds (section 8.3); a client that is not sent it takes it to be 60 seconds, and sends a `PING` within a third of it |
+| 12 | `partition_rule` | how a routing key is turned into its placement key, not a `var`: tag `0` (1 byte total) for `WholeKey`, or tag `1` followed by `u8` `separator` and `u8` `fields` in `1..=4` (3 bytes total) for `Prefix`. When omitted by an older server, `WholeKey` applies |
 
 A server of this version sends fields 1 to 6, 9 and 11 on every
-connection, in the order of their ids, and field 10, between 9 and 11, only
+connection, in the order of their ids, and fields 10 and 12 only
 on the listeners its operator names in `tell_routing`, which are none by
 default. Whoever knows the scheme-1 key can choose routing keys that all go
 to one partition, which the routing seed is there to stop; the seed and the

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use zr_core::SinkMode;
+use zr_core::{PartitionRule, SinkMode};
 use zr_engine::EngineConfig;
 use zr_io::thread::{CoreSet, MAX_CORES};
 use zr_state::ReaderSettings;
@@ -58,6 +58,13 @@ pub struct RuntimeConfig {
     /// never change for data that already exists; storage refuses to open
     /// with a different number.
     pub partitions: u32,
+    /// How a routing key is turned into the placement key hashed to pick its
+    /// partition. Recorded beside `partitions` when a data directory is first
+    /// created and fixed for the life of the data; defaults to
+    /// [`PartitionRule::WholeKey`]. Directories created before this rule
+    /// existed default to [`PartitionRule::WholeKey`], and opening a directory
+    /// under another rule is refused.
+    pub partition_rule: PartitionRule,
     /// The limits each partition's engine works within. `partition` is set
     /// by the runtime.
     pub engine: EngineConfig,
@@ -445,6 +452,7 @@ impl Default for RuntimeConfig {
     fn default() -> RuntimeConfig {
         RuntimeConfig {
             partitions: 1,
+            partition_rule: PartitionRule::WholeKey,
             engine: EngineConfig::default(),
             request_queue: 16_384,
             edge_queue: 65_536,

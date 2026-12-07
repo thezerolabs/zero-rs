@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 use zr_core::{
-    App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, Promise, Refusal, RefusalCode,
+    App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, PartitionRule, Promise, Refusal,
+    RefusalCode,
 };
 use zr_gateway::message::Promised;
 use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
@@ -25,6 +26,10 @@ fn codec_refusal(error: CodecError) -> Refusal {
 impl<A: App> Backend for EdgeBackend<A> {
     fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.port.partition_of(key)
+    }
+
+    fn partition_rule(&self) -> PartitionRule {
+        self.port.partition_rule()
     }
 
     fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {

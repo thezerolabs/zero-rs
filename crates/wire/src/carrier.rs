@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, Place, Refusal, RefusalCode, RoutingHash};
+use zr_core::{Nanos, PartitionRule, Place, Refusal, RefusalCode, RoutingHash};
 use zr_gateway::{
     After, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read,
     Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
@@ -216,9 +216,11 @@ pub struct WireCarrier {
     /// The client sent a hello.
     hello: bool,
     /// What the hello tells of how keys are placed: the number of
-    /// partitions, and the placement where the listener tells it.
+    /// partitions, and the placement and partition rule where the listener
+    /// tells them.
     partitions: Option<u32>,
     routing_hash: Option<RoutingHash>,
+    partition_rule: Option<PartitionRule>,
     /// No frame has arrived since the preface: the next may be a hello.
     first_frame: bool,
     /// The frame that what is queued next may be gathered into.
@@ -303,6 +305,7 @@ impl WireCarrier {
             hello: false,
             partitions: None,
             routing_hash: None,
+            partition_rule: None,
             first_frame: true,
             joinable: None,
             config,
@@ -350,6 +353,15 @@ impl WireCarrier {
     /// that land on one partition.
     pub fn with_routing_hash(mut self, hash: RoutingHash) -> WireCarrier {
         self.routing_hash = Some(hash);
+        self
+    }
+
+    /// Tells the client, in the hello, the [`PartitionRule`] that extracts a
+    /// placement key from each routing key before hashing. Sent alongside
+    /// [`with_routing_hash`](Self::with_routing_hash) on listeners that tell
+    /// routing.
+    pub fn with_partition_rule(mut self, rule: PartitionRule) -> WireCarrier {
+        self.partition_rule = Some(rule);
         self
     }
 
@@ -957,11 +969,12 @@ impl WireCarrier {
             partitions: self.partitions.map(u64::from),
             routing: self.routing_hash,
             idle_timeout_ms: Some(self.config.idle_timeout / MILLISECOND),
+            partition_rule: self.partition_rule,
             capabilities: named,
             ..ServerHello::new()
         };
-        // Eight fields of at most 12 bytes each and a placement of at most
-        // 19 fit the largest hello.
+        // Eight fields of at most 12 bytes each, a placement of at most 19,
+        // and a partition rule of at most 5 fit the largest hello.
         let _ = frame::put_server_hello(&mut self.out, &ours);
     }
 

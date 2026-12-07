@@ -6,7 +6,7 @@ use zero_rs_wire::frame::{
     ServerHello,
 };
 use zero_rs_wire::{ClientCodec, ClientConfig, ClientError, ClientEvent, PREFACE, VERSION};
-use zr_core::{RefusalCode, RoutingHash};
+use zr_core::{PartitionRule, RefusalCode, RoutingHash};
 use zr_gateway::{Message, Outbound, Reply};
 
 /// A frame of type `kind` with `body`, written by hand.
@@ -405,6 +405,63 @@ fn a_servers_hello_tells_the_partitions_how_keys_are_placed_and_the_idle_timeout
     // any known field's is.
     assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 9, 2, 5, 5]).is_err());
     assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 11, 1, 0x80]).is_err());
+
+    // Omitting field 12 defaults effective_partition_rule() to WholeKey.
+    assert_eq!(hello.partition_rule, None);
+    assert_eq!(hello.effective_partition_rule(), PartitionRule::WholeKey);
+
+    // Field 12 round-trips WholeKey ([0]) and Prefix ([1, separator, fields]).
+    let whole = ServerHello {
+        partition_rule: Some(PartitionRule::WholeKey),
+        ..ServerHello::new()
+    };
+    let out = hello_frame(&whole);
+    assert_eq!(&out[HEADER_LEN + 5..], &[12, 1, 0]);
+    assert_eq!(ServerHello::parse(&out[HEADER_LEN..]).unwrap(), whole);
+
+    let prefix_rule = PartitionRule::prefix(0x1F, 2).unwrap();
+    let prefixed = ServerHello {
+        partitions: Some(8),
+        routing: Some(RoutingHash::SipHash13(key)),
+        idle_timeout_ms: Some(60_000),
+        partition_rule: Some(prefix_rule),
+        ..ServerHello::new()
+    };
+    let out = hello_frame(&prefixed);
+    assert_eq!(
+        &out[out.len() - 5..],
+        &[12, 3, 1, 0x1F, 2],
+        "field 12 follows field 11"
+    );
+    let parsed = ServerHello::parse(&out[HEADER_LEN..]).unwrap();
+    assert_eq!(parsed, prefixed);
+    assert_eq!(parsed.effective_partition_rule(), prefix_rule);
+
+    // Invalid prefix field counts (0, 5, 255), wrong lengths, empty, and unknown tags are rejected.
+    for bad in [
+        &[2, 3, 0, 0, 0, 12, 0][..],
+        &[2, 3, 0, 0, 0, 12, 2, 0, 0],
+        &[2, 3, 0, 0, 0, 12, 1, 1],
+        &[2, 3, 0, 0, 0, 12, 2, 1, 0x1F],
+        &[2, 3, 0, 0, 0, 12, 3, 1, 0x1F, 0],
+        &[2, 3, 0, 0, 0, 12, 3, 1, 0x1F, 5],
+        &[2, 3, 0, 0, 0, 12, 3, 1, 0x1F, 255],
+        &[2, 3, 0, 0, 0, 12, 4, 1, 0x1F, 2, 0],
+        &[2, 3, 0, 0, 0, 12, 1, 2],
+    ] {
+        assert!(ServerHello::parse(bad).is_err(), "{bad:02x?}");
+    }
+
+    // Encoding an invalid Prefix rule fails before emitting a frame.
+    let mut bad_out = Vec::new();
+    let invalid = ServerHello {
+        partition_rule: Some(PartitionRule::Prefix {
+            separator: 0x1F,
+            fields: 0,
+        }),
+        ..ServerHello::new()
+    };
+    assert!(frame::put_server_hello(&mut bad_out, &invalid).is_err());
 }
 
 #[test]

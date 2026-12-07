@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use zero_rs_server::{Protocol, Server, ServerError, TlsSettings};
-use zr_core::{Partitioner, RoutingHash, RoutingSeed};
+use zr_core::{PartitionRule, Partitioner, RoutingHash, RoutingSeed};
 use zr_runtime::{DirStorage, Runtime};
 use zr_testkit::Ledger;
 use zr_transport::pki_types::ServerName;
@@ -91,9 +91,15 @@ fn every_native_client_is_told_the_partitions_and_the_idle_timeout_and_not_how_k
         .unwrap();
     let told = hello(server.addr(Protocol::Native).unwrap());
     assert_eq!(
-        (told.partitions, told.routing, told.idle_timeout_ms),
-        (Some(4), None, Some(45_000))
+        (
+            told.partitions,
+            told.routing,
+            told.idle_timeout_ms,
+            told.partition_rule
+        ),
+        (Some(4), None, Some(45_000), None)
     );
+    assert_eq!(told.effective_partition_rule(), PartitionRule::WholeKey);
     server.shutdown();
     runtime.shutdown();
 }
@@ -117,10 +123,21 @@ fn a_listener_that_tells_routing_tells_how_the_server_places_keys() {
         assert_eq!(addrs.len(), 2);
         let told = hello(addrs[0]);
         assert_eq!(
-            (told.partitions, told.routing, told.idle_timeout_ms),
-            (Some(4), Some(placement), Some(60_000))
+            (
+                told.partitions,
+                told.routing,
+                told.idle_timeout_ms,
+                told.partition_rule
+            ),
+            (
+                Some(4),
+                Some(placement),
+                Some(60_000),
+                Some(PartitionRule::WholeKey)
+            )
         );
         assert_eq!(hello(addrs[1]).routing, None);
+        assert_eq!(hello(addrs[1]).partition_rule, None);
         // A client that places keys as it was told places each where the
         // server does.
         let client = Partitioner::with_routing_hash(4, placement);
@@ -190,5 +207,48 @@ fn only_a_native_or_https_listener_can_tell_routing() {
         .err()
         .expect("a server that names a listener it does not have");
     assert!(names_tell_routing(&refused), "{refused}");
+    runtime.shutdown();
+}
+
+#[test]
+fn a_listener_that_tells_routing_carries_the_prefix_partition_rule() {
+    let seed = RoutingSeed::from_bytes(SEED);
+    let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(4)
+        .partition_rule(rule)
+        .storage(DirStorage::memory().routing_seed(seed))
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let addrs: Vec<SocketAddr> = server.addrs().iter().map(|(_, addr)| *addr).collect();
+    let told = hello(addrs[0]);
+    assert_eq!(told.partitions, Some(4));
+    assert_eq!(
+        told.routing,
+        Some(RoutingHash::SipHash13(seed.routing_key()))
+    );
+    assert_eq!(told.partition_rule, Some(rule));
+    assert_eq!(told.effective_partition_rule(), rule);
+    assert_eq!(hello(addrs[1]).partition_rule, None);
+
+    let client = Partitioner::with_routing_hash(4, told.routing.unwrap())
+        .with_rule(told.effective_partition_rule())
+        .unwrap();
+    let handle = runtime.handle();
+    for i in 0..1000 {
+        let key = format!("tenant-{}\x1Fscope-{}\x1Fitem-{i}", i % 17, i % 11);
+        assert_eq!(
+            client.partition_of(key.as_bytes()),
+            handle.partition_of(key.as_bytes()),
+            "{key}"
+        );
+    }
+    server.shutdown();
     runtime.shutdown();
 }

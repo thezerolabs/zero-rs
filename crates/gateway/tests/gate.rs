@@ -8,8 +8,8 @@ use zero_rs_gateway::{
     Slot, Verdict,
 };
 use zr_core::{
-    BlobRef, IdemDeriver, IdemDomain, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode,
-    RoutingSeed, Timestamp,
+    BlobRef, IdemDeriver, IdemDomain, IdemKey, Lsn, PartitionId, PartitionRule, Partitioner,
+    Position, Refusal, RefusalCode, RoutingSeed, Timestamp,
 };
 
 /// The routing seed the fake backend derives idempotency keys with.
@@ -2018,4 +2018,180 @@ fn a_key_the_checks_lengthen_past_the_room_for_a_tenant_is_refused_before_the_ba
     assert_eq!(refused.code, RefusalCode::TooLarge);
     assert_eq!(g.stats().too_large, 2);
     g.conn(&mut c).judge(grown(4, MAX_KEY_PREFIX)).unwrap();
+}
+
+struct PrefixBackend {
+    partitioner: Partitioner,
+    routed: Vec<Message>,
+}
+
+impl PrefixBackend {
+    fn new(partitions: u32, rule: PartitionRule) -> Self {
+        Self {
+            partitioner: Partitioner::new(partitions, RoutingSeed::from_bytes(SEED))
+                .with_rule(rule)
+                .unwrap(),
+            routed: Vec::new(),
+        }
+    }
+}
+
+impl Backend for PrefixBackend {
+    fn partition_of(&self, key: &[u8]) -> PartitionId {
+        self.partitioner.partition_of(key)
+    }
+
+    fn partition_rule(&self) -> PartitionRule {
+        self.partitioner.rule()
+    }
+
+    fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
+        derived(domain, input)
+    }
+
+    fn route(&mut self, _conn: u64, message: Message) -> Result<(), Refusal> {
+        self.routed.push(message);
+        Ok(())
+    }
+
+    fn drop_subscription(&mut self, _conn: u64, _request: RequestId, _key: Bytes) {}
+
+    fn store_blob(
+        &mut self,
+        _conn: u64,
+        _request: RequestId,
+        _tenant: Bytes,
+        _data: Bytes,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn load_blob(
+        &mut self,
+        _conn: u64,
+        _request: RequestId,
+        _tenant: Bytes,
+        _blob: BlobRef,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[test]
+fn prefix_rule_refuses_empty_and_overlong_placement_keys_at_gate() {
+    let rule = PartitionRule::prefix(0x1F, 1).unwrap();
+    let mut g = Gateway::new(
+        PrefixBackend::new(8, rule),
+        Checks::new(),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(1));
+
+    // Empty key and leading separator both yield an empty placement key.
+    let mut req = 1u64;
+    for kind in [Kind::Command, Kind::Query, Kind::Signal, Kind::Subscribe] {
+        for bad_key in [&b""[..], &b"\x1Fitem"[..], &b"\x1F"[..]] {
+            let mut m = Message::new(kind, req);
+            m.key = Bytes::copy_from_slice(bad_key);
+            let err = g.conn(&mut c).submit(m).unwrap_err();
+            assert_eq!(err.code, RefusalCode::BadMessage, "{kind:?} {bad_key:?}");
+            req += 1;
+        }
+    }
+
+    // 256-byte placement key (with and without trailing separator) is refused.
+    let too_long_bare = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN + 1];
+    let mut too_long_sep = too_long_bare.clone();
+    too_long_sep.push(0x1F);
+    too_long_sep.extend_from_slice(b"tail");
+    for bad_key in [too_long_bare, too_long_sep] {
+        let m = Message::command(req, "put", bad_key, "");
+        let err = g.conn(&mut c).submit(m).unwrap_err();
+        assert_eq!(err.code, RefusalCode::BadMessage);
+        req += 1;
+    }
+
+    // Exactly 255-byte placement key with a longer suffix is admitted.
+    let mut exact = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN];
+    exact.push(0x1F);
+    exact.extend_from_slice(&[b'z'; 400]);
+    g.conn(&mut c)
+        .submit(Message::command(req, "put", exact, ""))
+        .unwrap();
+    req += 1;
+
+    // A subscribe admitted with a valid key can be unsubscribed cleanly.
+    g.conn(&mut c)
+        .submit(Message::subscribe(req, "acme\x1Froom-1"))
+        .unwrap();
+    let sub_id = req;
+    req += 1;
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(sub_id, "acme\x1Froom-1"))
+        .unwrap();
+
+    // `after` position checks use the placement key's partition.
+    let target_part = g.backend().partition_of(b"acme\x1Froom-1");
+    let ok_query = Message::query(req, "get", "acme\x1Froom-2", "").with_after(Position {
+        partition: target_part,
+        lsn: Lsn(1),
+    });
+    g.conn(&mut c).submit(ok_query).unwrap();
+    req += 1;
+
+    let wrong_query = Message::query(req, "get", "acme\x1Froom-2", "").with_after(Position {
+        partition: (target_part + 1) % 8,
+        lsn: Lsn(1),
+    });
+    let err = g.conn(&mut c).submit(wrong_query).unwrap_err();
+    assert_eq!(err, Refusal::no_such_position());
+    assert_eq!(g.backend().routed.len(), 4);
+}
+
+#[test]
+fn prefix_rule_checks_key_after_check_slot_rewrite() {
+    struct PrependTenant(&'static [u8]);
+    impl Check for PrependTenant {
+        fn name(&self) -> &'static str {
+            "prepend-tenant"
+        }
+        fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+            let mut key = Vec::with_capacity(self.0.len() + 1 + message.key.len());
+            key.extend_from_slice(self.0);
+            key.push(0x1F);
+            key.extend_from_slice(&message.key);
+            message.key = key.into();
+            Verdict::Pass
+        }
+    }
+
+    let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+    let checks = Checks::new().with(Slot::Tenant, Box::new(PrependTenant(b"acme")));
+    let mut g = Gateway::new(PrefixBackend::new(8, rule), checks, Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+
+    // Even when the client sends an empty key, after tenant rewrite it is `acme\x1F`
+    // (length 5, non-empty).
+    g.conn(&mut c)
+        .submit(Message::command(1, "put", "", ""))
+        .unwrap();
+
+    // A scope of 251 bytes makes `acme\x1F` (5) + 251 = 256 bytes (> 255) -> BadMessage.
+    let mut over = vec![b's'; 251];
+    over.push(0x1F);
+    over.extend_from_slice(b"item");
+    let err = g
+        .conn(&mut c)
+        .submit(Message::command(2, "put", over, ""))
+        .unwrap_err();
+    assert_eq!(err.code, RefusalCode::BadMessage);
+
+    // 250 bytes makes `acme\x1F` (5) + 250 = 255 bytes -> admitted.
+    let mut fit = vec![b's'; 250];
+    fit.push(0x1F);
+    fit.extend_from_slice(b"item");
+    g.conn(&mut c)
+        .submit(Message::command(3, "put", fit, ""))
+        .unwrap();
+    assert_eq!(g.backend().routed.len(), 2);
 }

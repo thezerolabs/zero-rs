@@ -42,6 +42,10 @@ impl Backend for Port {
         self.0.partition_of(key)
     }
 
+    fn partition_rule(&self) -> zr_core::PartitionRule {
+        self.0.partition_rule()
+    }
+
     fn derive_idem(&self, domain: zr_core::IdemDomain, input: &[u8]) -> zr_core::IdemKey {
         self.0.derive_idem(domain, input)
     }

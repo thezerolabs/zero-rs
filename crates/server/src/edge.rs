@@ -2460,7 +2460,9 @@ fn make_carrier(
             let mut carrier =
                 WireCarrier::new(shared.config.wire.clone()).with_partitions(shared.partitions);
             if shared.config.tell_routing.contains(&listener) {
-                carrier = carrier.with_routing_hash(shared.routing_hash);
+                carrier = carrier
+                    .with_routing_hash(shared.routing_hash)
+                    .with_partition_rule(shared.partition_rule);
             }
             (Box::new(carrier), Label::Zr1)
         }

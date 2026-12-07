@@ -365,6 +365,15 @@ impl Storage for Watched {
         self.inner.check_routing(partitions, given)
     }
 
+    fn check_partition_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+        rule: zr_core::PartitionRule,
+    ) -> Result<(RoutingSeed, zr_core::PartitionRule), StoreError> {
+        self.inner.check_partition_routing(partitions, given, rule)
+    }
+
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
         Ok(Box::new(WatchedLog {
             log: self.inner.log(partition)?,

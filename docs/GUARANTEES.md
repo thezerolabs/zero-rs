@@ -90,12 +90,20 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 ## Where a key goes
 
 - **A key's partition is fixed for the life of its data.** It is chosen
-  by the number of partitions and the routing seed, and both are recorded
-  in the file `partitions` when the directory is made, in one write, and
-  never change: a runtime opened with another number is refused, and so is
-  a replica given another seed, by name, with the fingerprints of both
-  seeds. Neither can be changed in place; to change one, the data is
-  copied into a new directory.
+  by the number of partitions, the routing seed, and the partition rule
+  (`PartitionRule`), and all three are recorded in the file `partitions`
+  when the directory is made, in one write, and never change: a runtime
+  opened with another number is refused, one opened with another partition
+  rule is refused naming both rules, and so is a replica given another seed,
+  by name, with the fingerprints of both seeds. Directories created before
+  partition rules existed default to `WholeKey` and keep their `partitions`
+  file unchanged. Under `Prefix { separator, fields }` (`fields` in `1..=4`),
+  the bytes before the `fields`-th separator (or the whole key when fewer
+  separators appear) form the placement key; the gateway refuses an empty
+  placement key or one longer than 255 bytes with `BadMessage`, while
+  ordering, subscriptions, idempotency entries and timers remain keyed by
+  the whole routing key. None of these three settings can be changed in
+  place; to change one, the data is copied into a new directory.
 - **A new directory of the operating system gets a seed of its own:** 128
   bits from the operating system's randomness, never 0 (`DirStorage::open`,
   `Builder::dir`). If none can be had, the runtime does not start; it never

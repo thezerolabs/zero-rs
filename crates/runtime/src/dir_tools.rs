@@ -16,7 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use zr_blob::{BlobReport, StreamSha256, verify_blobs};
-use zr_core::{Lsn, RoutingSeed};
+use zr_core::{Lsn, PartitionRule, RoutingSeed};
 use zr_io::{Dir, DirLock, ReadOnlyDir, StdDir, StdOptions};
 use zr_store::batches::{
     DOUBT_MARK, batch_of, inspect_batch_file, legacy_batch_of, verify_batches,
@@ -452,7 +452,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
     }
 
     match read_partitions_file(&*ro_root) {
-        Ok(Some((count, seed))) => {
+        Ok(Some((count, seed, rule))) => {
             if count == 0 {
                 report.findings.push(DirFinding::new(
                     PARTITIONS_NAME,
@@ -461,7 +461,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
                 ));
             } else {
                 report.partitions = Some(count);
-                report.routing = Some(routing_label(seed));
+                report.routing = Some(routing_label(seed, rule));
             }
         }
         Ok(None) => {
@@ -1390,7 +1390,7 @@ fn backup_into(
     dst: &mut TargetDir,
     opts: &BackupOptions,
 ) -> io::Result<BackupManifest> {
-    let Some((count, seed)) = read_partitions_file(ro_src).map_err(|e| {
+    let Some((count, seed, rule)) = read_partitions_file(ro_src).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid partitions metadata: {e}"),
@@ -1435,7 +1435,7 @@ fn backup_into(
         ));
     }
 
-    let routing = routing_label(seed);
+    let routing = routing_label(seed, rule);
     let mut buf = vec![0u8; COPY_BUF];
     let mut files = Vec::new();
     let mut partition_entries = Vec::new();
@@ -2392,7 +2392,7 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
 
         // Verify the restored `partitions` metadata parses and matches the manifest.
         let ro_dst = ReadOnlyDir::open(&staging.root)?;
-        let (restored_count, restored_seed) = read_partitions_file(&*ro_dst)
+        let (restored_count, restored_seed, restored_rule) = read_partitions_file(&*ro_dst)
             .map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2414,7 +2414,7 @@ pub fn restore_dir(backup: &Path, dst: &Path) -> io::Result<RestoreReport> {
                 ),
             ));
         }
-        let restored_routing = routing_label(restored_seed);
+        let restored_routing = routing_label(restored_seed, restored_rule);
         if restored_routing != manifest.routing {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -3156,11 +3156,16 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn routing_label(seed: RoutingSeed) -> String {
-    if seed.is_none() {
+fn routing_label(seed: RoutingSeed, rule: PartitionRule) -> String {
+    let base = if seed.is_none() {
         "none".to_string()
     } else {
         format!("siphash-1-3 {:016x}", seed.fingerprint())
+    };
+    if rule == PartitionRule::WholeKey {
+        base
+    } else {
+        format!("{base} ({rule})")
     }
 }
 

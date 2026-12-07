@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use zr_core::{Log, Lsn, PartitionId, RoutingSeed, SnapshotStore, StoreError};
+use zr_core::{Log, Lsn, PartitionId, PartitionRule, RoutingSeed, SnapshotStore, StoreError};
 use zr_io::{Dir, DirLock, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
 use zr_wal::{LogSecret, Wal, WalConfig};
@@ -130,6 +130,36 @@ pub trait Storage: Send + 'static {
         }
         self.check_partitions(partitions)?;
         Ok(RoutingSeed::NONE)
+    }
+
+    /// Checks that this storage was made for `partitions` partitions and
+    /// partition rule `rule`, and returns the routing seed and partition rule
+    /// its keys are placed with; a new storage records all three. The runtime
+    /// calls this in place of [`check_routing`](Self::check_routing).
+    ///
+    /// A storage opened with another `rule` than it recorded is refused, naming
+    /// both rules. Directories created before partition rules existed default
+    /// to [`PartitionRule::WholeKey`].
+    ///
+    /// The default delegates to [`check_routing`](Self::check_routing) and
+    /// refuses any rule other than [`PartitionRule::WholeKey`].
+    fn check_partition_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+        rule: PartitionRule,
+    ) -> Result<(RoutingSeed, PartitionRule), StoreError> {
+        rule.validate()
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        if rule != PartitionRule::WholeKey {
+            return Err(StoreError::Invalid(format!(
+                "this storage places keys with partition rule {}, and cannot be opened with {}",
+                PartitionRule::WholeKey,
+                rule
+            )));
+        }
+        let seed = self.check_routing(partitions, given)?;
+        Ok((seed, PartitionRule::WholeKey))
     }
 
     /// Opens the log of a partition.
@@ -267,10 +297,12 @@ enum NewSeed {
     Fixed(RoutingSeed),
 }
 
-/// The file that records the number of partitions, and the routing seed
-/// when there is one: `<count>\n`, or `<count>\nseed siphash-1-3 <32 hex
-/// digits>\n`. A directory of 0.2.0 has the first, which this build leaves
-/// as it is.
+/// The file that records the number of partitions, optional routing seed, and
+/// optional non-default partition rule:
+/// `<count>\n`, optionally followed by `seed siphash-1-3 <32 hex digits>\n`,
+/// optionally followed by `rule prefix <2 hex digits> <fields>\n`.
+/// Directories made before seeds or partition rules existed omit the absent
+/// lines and are left byte-for-byte unchanged on open.
 const PARTITIONS: &str = "partitions";
 const PARTITIONS_TMP: &str = "partitions.tmp";
 /// The first word of the line that holds the seed.
@@ -278,8 +310,14 @@ const SEED_WORD: &str = "seed";
 /// The routing scheme of that line: SipHash-1-3 keyed with a subkey of the
 /// seed ([`RoutingSeed::routing_key`]).
 const ROUTING_SCHEME: &str = "siphash-1-3";
+/// The first word of the line that holds the partition rule.
+const RULE_WORD: &str = "rule";
+/// Keyword for [`PartitionRule::WholeKey`].
+const RULE_WHOLE_KEY: &str = "whole-key";
+/// Keyword for [`PartitionRule::Prefix`].
+const RULE_PREFIX: &str = "prefix";
 /// The longest the file of partitions can be: what this build writes is at
-/// most 61 bytes.
+/// most 78 bytes.
 const PARTITIONS_MAX: usize = 128;
 /// The file whose lock a runtime holds while its threads run.
 const LOCK: &str = "lock";
@@ -384,24 +422,41 @@ impl DirStorage {
         self
     }
 
-    /// The number of partitions and the routing seed the directory records,
-    /// or `None` if it records none.
-    fn read_partitions(&self) -> Result<Option<(u32, RoutingSeed)>, StoreError> {
+    /// The number of partitions, routing seed, and partition rule the
+    /// directory records, or `None` if it records none.
+    fn read_partitions(&self) -> Result<Option<(u32, RoutingSeed, PartitionRule)>, StoreError> {
         read_partitions_file(&*self.root)
     }
 
-    /// Records the number of partitions and the routing seed, in one write:
-    /// to a file of another name, synced, and then renamed over the file's
-    /// name, so that a crash leaves the file whole or not there.
-    fn record_partitions(&self, partitions: u32, seed: RoutingSeed) -> Result<(), StoreError> {
-        let text = if seed.is_none() {
-            format!("{partitions}\n")
-        } else {
-            format!(
-                "{partitions}\n{SEED_WORD} {ROUTING_SCHEME} {}\n",
-                seed_hex(seed)
-            )
-        };
+    /// Records the number of partitions, routing seed, and partition rule in
+    /// one atomic write: to a temporary file, synced, and renamed over
+    /// `partitions`, so that a crash leaves the file whole or absent.
+    fn record_partitions(
+        &self,
+        partitions: u32,
+        seed: RoutingSeed,
+        rule: PartitionRule,
+    ) -> Result<(), StoreError> {
+        use std::fmt::Write as _;
+
+        rule.validate()
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let mut text = String::new();
+        let _ = writeln!(text, "{partitions}");
+        if !seed.is_none() {
+            let _ = writeln!(text, "{SEED_WORD} {ROUTING_SCHEME} {}", seed_hex(seed));
+        }
+        match rule {
+            PartitionRule::WholeKey => {}
+            PartitionRule::Prefix { separator, fields } => {
+                let _ = writeln!(text, "{RULE_WORD} {RULE_PREFIX} {separator:02x} {fields}");
+            }
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "unsupported partition rule {other}"
+                )));
+            }
+        }
         if self.root.exists(PARTITIONS_TMP)? {
             self.root.remove(PARTITIONS_TMP)?;
         }
@@ -628,10 +683,10 @@ pub fn draw_run_nonce() -> std::io::Result<u64> {
 }
 
 /// Reads the `partitions` file in `root` strictly read-only, returning
-/// `(count, seed)` or `None` if absent.
+/// `(count, seed, rule)` or `None` if absent.
 pub(crate) fn read_partitions_file(
     root: &dyn Dir,
-) -> Result<Option<(u32, RoutingSeed)>, StoreError> {
+) -> Result<Option<(u32, RoutingSeed, PartitionRule)>, StoreError> {
     if !root.exists(PARTITIONS)? {
         return Ok(None);
     }
@@ -653,26 +708,75 @@ pub(crate) fn read_partitions_file(
     let (count, rest) = text.split_once('\n').unwrap_or((text, ""));
     let count: u32 = count.trim().parse().map_err(|_| damaged())?;
     if rest.trim().is_empty() {
-        return Ok(Some((count, RoutingSeed::NONE)));
+        return Ok(Some((count, RoutingSeed::NONE, PartitionRule::WholeKey)));
     }
-    let line = rest
-        .strip_suffix('\n')
-        .filter(|line| !line.contains('\n'))
-        .ok_or_else(damaged)?;
-    let mut words = line.split(' ');
-    let (Some(SEED_WORD), Some(scheme), Some(hex), None) =
-        (words.next(), words.next(), words.next(), words.next())
-    else {
-        return Err(damaged());
-    };
-    if scheme != ROUTING_SCHEME {
-        return Err(StoreError::Invalid(format!(
-            "the file that records the number of partitions places keys by {scheme:?}, \
-             which this build does not know: a later build made it"
-        )));
+    let body = rest.strip_suffix('\n').ok_or_else(damaged)?;
+    let mut seed = RoutingSeed::NONE;
+    let mut saw_seed = false;
+    let mut rule = PartitionRule::WholeKey;
+    let mut saw_rule = false;
+    for line in body.split('\n') {
+        let mut words = line.split(' ');
+        match words.next() {
+            Some(SEED_WORD) if !saw_seed && !saw_rule => {
+                let (Some(scheme), Some(hex), None) = (words.next(), words.next(), words.next())
+                else {
+                    return Err(damaged());
+                };
+                if scheme != ROUTING_SCHEME {
+                    return Err(StoreError::Invalid(format!(
+                        "the file that records the number of partitions places keys by {scheme:?}, \
+                         which this build does not know: a later build made it"
+                    )));
+                }
+                seed = seed_from_hex(hex).ok_or_else(damaged)?;
+                saw_seed = true;
+            }
+            Some(RULE_WORD) if !saw_rule => {
+                let Some(kind) = words.next() else {
+                    return Err(damaged());
+                };
+                rule = match kind {
+                    RULE_WHOLE_KEY => {
+                        if words.next().is_some() {
+                            return Err(damaged());
+                        }
+                        PartitionRule::WholeKey
+                    }
+                    RULE_PREFIX => {
+                        let (Some(sep_hex), Some(fields_str), None) =
+                            (words.next(), words.next(), words.next())
+                        else {
+                            return Err(damaged());
+                        };
+                        let separator = byte_from_hex(sep_hex).ok_or_else(damaged)?;
+                        if fields_str.len() != 1 || !fields_str.as_bytes()[0].is_ascii_digit() {
+                            return Err(damaged());
+                        }
+                        let fields: u8 = fields_str.parse().map_err(|_| damaged())?;
+                        PartitionRule::prefix(separator, fields).map_err(|_| damaged())?
+                    }
+                    other => {
+                        return Err(StoreError::Invalid(format!(
+                            "the file that records the number of partitions uses partition rule \
+                             {other:?}, which this build does not know: a later build made it"
+                        )));
+                    }
+                };
+                saw_rule = true;
+            }
+            _ => return Err(damaged()),
+        }
     }
-    let seed = seed_from_hex(hex).ok_or_else(damaged)?;
-    Ok(Some((count, seed)))
+    Ok(Some((count, seed, rule)))
+}
+
+/// Parses one byte encoded as exactly two ASCII hex digits.
+fn byte_from_hex(hex: &str) -> Option<u8> {
+    if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
 }
 
 /// A routing seed for a new directory or a new group: 128 bits from the
@@ -789,21 +893,40 @@ impl Storage for DirStorage {
         partitions: u32,
         given: Option<RoutingSeed>,
     ) -> Result<RoutingSeed, StoreError> {
+        self.check_partition_routing(partitions, given, PartitionRule::WholeKey)
+            .map(|(seed, _)| seed)
+    }
+
+    fn check_partition_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+        rule: PartitionRule,
+    ) -> Result<(RoutingSeed, PartitionRule), StoreError> {
+        rule.validate()
+            .map_err(|e| StoreError::Invalid(e.to_string()))?;
         self.partitions = Some(partitions);
-        let Some((found, seed)) = self.read_partitions()? else {
+        let Some((found, seed, stored_rule)) = self.read_partitions()? else {
             // A new directory: a group's seed, or else this storage's.
             let seed = match (given, self.new_seed) {
                 (Some(seed), _) | (None, NewSeed::Fixed(seed)) => seed,
                 (None, NewSeed::Drawn) => draw_routing_seed()?,
             };
-            self.record_partitions(partitions, seed)?;
+            self.record_partitions(partitions, seed, rule)?;
             self.fresh = true;
-            return Ok(seed);
+            return Ok((seed, rule));
         };
         self.fresh = false;
         if found != partitions {
             return Err(StoreError::Invalid(format!(
                 "this storage was made for {found} partitions and cannot be opened with {partitions}"
+            )));
+        }
+        if stored_rule != rule {
+            return Err(StoreError::Invalid(format!(
+                "this storage places keys with partition rule {stored_rule}, and cannot be opened \
+                 with {rule}: each key is in the partition its own rule chose, so a storage keeps \
+                 one rule for its life"
             )));
         }
         match given {
@@ -813,7 +936,7 @@ impl Storage for DirStorage {
                 named(seed),
                 named(given)
             ))),
-            _ => Ok(seed),
+            _ => Ok((seed, stored_rule)),
         }
     }
 
@@ -1150,5 +1273,154 @@ mod tests {
         assert!(storage.check_partitions(3).is_err());
         drop(storage);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn partition_rule_persists_and_refuses_mismatch_naming_both_rules() {
+        let rule_a = PartitionRule::prefix(0x1F, 2).unwrap();
+        let rule_b = PartitionRule::prefix(0x1F, 1).unwrap();
+
+        // Pre-existing unseeded and seeded directories default to WholeKey,
+        // stay byte-for-byte unchanged, and refuse Prefix naming both rules.
+        for (name, initial, expected_seed) in [
+            ("legacy-plain", "4\n".to_string(), RoutingSeed::NONE),
+            (
+                "legacy-seeded",
+                format!("4\nseed siphash-1-3 {}\n", hex(SEED.to_bytes())),
+                SEED,
+            ),
+        ] {
+            let disk = sim_disk();
+            let dir = disk.dir(name);
+            write_file(&*dir, PARTITIONS, initial.as_bytes());
+            let mut storage = DirStorage::new(dir.clone());
+            assert_eq!(
+                storage
+                    .check_partition_routing(4, None, PartitionRule::WholeKey)
+                    .unwrap(),
+                (expected_seed, PartitionRule::WholeKey)
+            );
+            assert_eq!(read_file(&*dir, PARTITIONS), initial.as_bytes());
+            let why = storage
+                .check_partition_routing(4, None, rule_a)
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("whole-key"), "{why}");
+            assert!(why.contains("prefix 0x1f 2"), "{why}");
+            assert_eq!(read_file(&*dir, PARTITIONS), initial.as_bytes());
+        }
+
+        // Fresh unseeded directory with Prefix writes canonical rule line.
+        let disk = sim_disk();
+        let plain_dir = disk.dir("prefix-plain");
+        let mut plain = DirStorage::new(plain_dir.clone());
+        assert_eq!(
+            plain.check_partition_routing(4, None, rule_a).unwrap(),
+            (RoutingSeed::NONE, rule_a)
+        );
+        assert_eq!(read_file(&*plain_dir, PARTITIONS), b"4\nrule prefix 1f 2\n");
+        assert_eq!(
+            DirStorage::new(plain_dir.clone())
+                .check_partition_routing(4, None, rule_a)
+                .unwrap(),
+            (RoutingSeed::NONE, rule_a)
+        );
+
+        // Fresh seeded directory with Prefix writes both seed and rule lines.
+        let seeded_dir = disk.dir("prefix-seeded");
+        let mut seeded = DirStorage::new(seeded_dir.clone()).routing_seed(SEED);
+        assert_eq!(
+            seeded.check_partition_routing(4, None, rule_a).unwrap(),
+            (SEED, rule_a)
+        );
+        assert_eq!(
+            String::from_utf8(read_file(&*seeded_dir, PARTITIONS)).unwrap(),
+            format!(
+                "4\nseed siphash-1-3 {}\nrule prefix 1f 2\n",
+                hex(SEED.to_bytes())
+            )
+        );
+
+        // Reopening under WholeKey, different Prefix, or legacy check_routing fails naming both.
+        let why = DirStorage::new(seeded_dir.clone())
+            .check_partition_routing(4, None, PartitionRule::WholeKey)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("prefix 0x1f 2"), "{why}");
+        assert!(why.contains("whole-key"), "{why}");
+
+        let why = DirStorage::new(seeded_dir.clone())
+            .check_partition_routing(4, None, rule_b)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("prefix 0x1f 2"), "{why}");
+        assert!(why.contains("prefix 0x1f 1"), "{why}");
+
+        let why = DirStorage::new(seeded_dir.clone())
+            .check_routing(4, None)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("prefix 0x1f 2"), "{why}");
+        assert!(why.contains("whole-key"), "{why}");
+
+        // Invalid fields count refused before touching the directory.
+        let bad_dir = disk.dir("bad-fields");
+        for bad in [0u8, 5, 255] {
+            let err = DirStorage::new(bad_dir.clone())
+                .check_partition_routing(
+                    4,
+                    None,
+                    PartitionRule::Prefix {
+                        separator: 0x1F,
+                        fields: bad,
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(err, StoreError::Invalid(_)), "{bad}: {err:?}");
+            assert!(!bad_dir.exists(PARTITIONS).unwrap());
+        }
+    }
+
+    #[test]
+    fn corrupt_or_unknown_rule_lines_are_refused() {
+        // Explicit `rule whole-key` parses as WholeKey.
+        let dir = sim_disk().dir("whole");
+        write_file(&*dir, PARTITIONS, b"2\nrule whole-key\n");
+        assert_eq!(
+            read_partitions_file(&*dir).unwrap(),
+            Some((2, RoutingSeed::NONE, PartitionRule::WholeKey))
+        );
+
+        // Unknown rule kind names the kind as Invalid (later build).
+        let dir = sim_disk().dir("future");
+        write_file(&*dir, PARTITIONS, b"2\nrule regex foo\n");
+        match read_partitions_file(&*dir) {
+            Err(StoreError::Invalid(why)) => assert!(why.contains("regex"), "{why}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        // Malformed rule lines are Corrupt.
+        for bad in [
+            "2\nrule\n",
+            "2\nrule whole-key extra\n",
+            "2\nrule prefix\n",
+            "2\nrule prefix 1f\n",
+            "2\nrule prefix 1f 0\n",
+            "2\nrule prefix 1f 5\n",
+            "2\nrule prefix 1f +2\n",
+            "2\nrule prefix f 2\n",
+            "2\nrule prefix 1g 2\n",
+            "2\nrule prefix 1f 2 extra\n",
+            "2\nrule prefix 1f 2\nrule prefix 1f 2\n",
+            "2\nrule prefix 1f 2\nseed siphash-1-3 000102030405060708090a0b0c0d0e0f\n",
+            "2\nrule prefix 1f 2",
+        ] {
+            let dir = sim_disk().dir("bad");
+            write_file(&*dir, PARTITIONS, bad.as_bytes());
+            match read_partitions_file(&*dir) {
+                Err(StoreError::Corrupt(_)) => {}
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
     }
 }

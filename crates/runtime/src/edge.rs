@@ -216,8 +216,8 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, Promise, ReadSet, Refusal, RefusalCode,
-    Release,
+    App, BlobRef, IdemDomain, IdemKey, Lsn, PartitionId, PartitionRule, Promise, ReadSet, Refusal,
+    RefusalCode, Release,
 };
 use zr_engine::Outcome;
 
@@ -605,6 +605,11 @@ impl<A: App> EdgePort<A> {
     /// The partition that owns `key`.
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.shared.partition_of(key)
+    }
+
+    /// The partition rule that turns a routing key into its placement key.
+    pub fn partition_rule(&self) -> PartitionRule {
+        self.shared.placement.rule()
     }
 
     /// The idempotency key that `input`, carried by the protocol `domain`,

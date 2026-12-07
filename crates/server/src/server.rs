@@ -12,7 +12,7 @@ use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::{CachePadded, Histogram};
 use zr_core::record::SYSTEM_BODY_MAX;
-use zr_core::{App, Refusal, RefusalCode, RoutingHash, Timestamp};
+use zr_core::{App, PartitionRule, Refusal, RefusalCode, RoutingHash, Timestamp};
 use zr_gateway::{
     Budget, ChangeRefusal, Charge, Checks, Ends, Hold, Refused, RetireKey, Revocation, Revoke,
     Taken, Unrevoke,
@@ -97,6 +97,9 @@ pub(crate) struct Shared {
     /// How the runtime places keys, which the native clients of the
     /// listeners in [`ServerConfig::tell_routing`] are told.
     pub(crate) routing_hash: RoutingHash,
+    /// The partition rule that extracts placement keys, told alongside
+    /// [`Self::routing_hash`] on listeners in [`ServerConfig::tell_routing`].
+    pub(crate) partition_rule: PartitionRule,
     /// The number of the last change sent to the checks. Held while a
     /// change is put into every edge's inbox, so that changes reach the
     /// edges in one order, the order of their numbers.
@@ -1336,6 +1339,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             changes: Mutex::new(0),
             partitions: self.runtime.handle().partitions(),
             routing_hash: self.runtime.handle().routing_hash(),
+            partition_rule: self.runtime.handle().partition_rule(),
             #[cfg(test)]
             faults: Faults::default(),
             config,

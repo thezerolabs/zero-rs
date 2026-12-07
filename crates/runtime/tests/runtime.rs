@@ -11,10 +11,12 @@ use zero_rs_runtime::{
     DirStorage, EdgeEvent, EdgePort, Handle, Origin, Outcome, Runtime, RuntimeConfig, RuntimeError,
     Storage,
 };
+#[allow(deprecated)]
+use zr_core::partition_of;
 use zr_core::{
     App, ApplyCtx, BlobRef, BlobStore, BlobWriteId, CodecError, Committed, DecideCtx, IdemKey, Log,
-    Lsn, PartitionId, Partitioner, Position, Projection, QueryCtx, RefusalCode, RoutingSeed, Sink,
-    SinkError, SnapshotStore, StoreError, Timestamp, ViewBatch, partition_of,
+    Lsn, PartitionId, PartitionRule, Partitioner, Position, Projection, QueryCtx, RefusalCode,
+    RoutingSeed, Sink, SinkError, SnapshotStore, StoreError, Timestamp, ViewBatch,
 };
 use zr_io::{Clock, Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::{FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
@@ -652,9 +654,11 @@ fn a_runtime_places_keys_with_the_seed_its_storage_keeps() {
     let runtime = start(DirStorage::new(disk.dir("plain")));
     let handle = runtime.handle();
     for key in keys() {
+        #[allow(deprecated)]
+        let legacy = partition_of(key.as_bytes(), 8);
         assert_eq!(
             handle.partition_of(key.as_bytes()),
-            partition_of(key.as_bytes(), 8),
+            legacy,
             "{key}, with no seed"
         );
     }
@@ -684,6 +688,7 @@ fn a_runtime_in_a_new_directory_places_keys_with_a_seed_drawn_for_it() {
         .map(|key| handle.partition_of(key.as_bytes()))
         .collect();
     // A key goes where the unseeded hash puts it one time in eight.
+    #[allow(deprecated)]
     let moved = keys()
         .iter()
         .zip(&placed)
@@ -702,6 +707,105 @@ fn a_runtime_in_a_new_directory_places_keys_with_a_seed_drawn_for_it() {
     }
     runtime.shutdown();
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_runtime_enforces_and_persists_its_partition_rule() {
+    const SEED: RoutingSeed = RoutingSeed::from_bytes([13; 16]);
+    let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+    let other_rule = PartitionRule::prefix(0x1F, 1).unwrap();
+    let disk = disk();
+
+    // Invalid prefix field counts are refused as configuration errors before touching storage.
+    for bad in [0u8, 5, 255] {
+        let err = Runtime::builder(Ledger)
+            .partitions(4)
+            .partition_rule(PartitionRule::Prefix {
+                separator: 0x1F,
+                fields: bad,
+            })
+            .storage(DirStorage::new(disk.dir("bad")))
+            .start()
+            .err()
+            .expect("invalid fields must fail to start");
+        assert!(matches!(err, RuntimeError::Config(_)), "{bad}: {err:?}");
+    }
+
+    // Start fresh with Prefix(0x1F, 2): keys sharing `<tenant>\x1F<scope>` land on one partition.
+    let dir = disk.dir("prefixed");
+    let runtime = Runtime::builder(Ledger)
+        .partitions(8)
+        .partition_rule(rule)
+        .storage(DirStorage::new(dir.clone()).routing_seed(SEED))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    assert_eq!(handle.partition_rule(), rule);
+    let expected = Partitioner::new(8, SEED).with_rule(rule).unwrap();
+    let p_a = handle.partition_of(b"acme\x1Froom-1\x1Fitem-a");
+    let p_b = handle.partition_of(b"acme\x1Froom-1\x1Fitem-b");
+    assert_eq!(p_a, p_b);
+    assert_eq!(p_a, expected.partition_of(b"acme\x1Froom-1"));
+
+    let pos = match handle
+        .command("acme\x1Froom-1\x1Fitem-a", Command::Deposit(11))
+        .wait()
+    {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    assert_eq!(pos.partition, p_a);
+    // Reading sibling key after that position succeeds because both share one partition.
+    assert_eq!(
+        answer(
+            handle
+                .query_after("acme\x1Froom-1\x1Fitem-b", pos, Query::Balance)
+                .wait()
+        ),
+        0
+    );
+    runtime.shutdown();
+
+    // Reopening with the same rule succeeds and retains state.
+    let runtime = Runtime::builder(Ledger)
+        .partitions(8)
+        .partition_rule(rule)
+        .storage(DirStorage::new(dir.clone()))
+        .start()
+        .unwrap();
+    assert_eq!(runtime.handle().partition_rule(), rule);
+    assert_eq!(
+        answer(
+            runtime
+                .handle()
+                .query("acme\x1Froom-1\x1Fitem-a", Query::Balance)
+                .wait()
+        ),
+        11
+    );
+    runtime.shutdown();
+
+    // Reopening with WholeKey (default) or another Prefix refuses naming both rules.
+    let err = Runtime::builder(Ledger)
+        .partitions(8)
+        .storage(DirStorage::new(dir.clone()))
+        .start()
+        .err()
+        .expect("mismatched WholeKey must fail")
+        .to_string();
+    assert!(err.contains("prefix 0x1f 2"), "{err}");
+    assert!(err.contains("whole-key"), "{err}");
+
+    let err = Runtime::builder(Ledger)
+        .partitions(8)
+        .partition_rule(other_rule)
+        .storage(DirStorage::new(dir))
+        .start()
+        .err()
+        .expect("mismatched Prefix must fail")
+        .to_string();
+    assert!(err.contains("prefix 0x1f 2"), "{err}");
+    assert!(err.contains("prefix 0x1f 1"), "{err}");
 }
 
 #[test]

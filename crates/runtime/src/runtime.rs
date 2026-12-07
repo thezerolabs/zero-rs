@@ -12,9 +12,9 @@ use bytes::Bytes;
 use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader, Lsn,
-    PartitionId, Partitioner, Position, Projection, Refusal, RefusalCode, RoutingHash, Run,
-    RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateVersion,
-    StoreError, Timestamp, ViewStore,
+    PartitionId, PartitionRule, Partitioner, Position, Projection, Refusal, RefusalCode,
+    RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore,
+    StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
@@ -90,6 +90,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Sets the number of partitions.
     pub fn partitions(mut self, partitions: u32) -> Self {
         self.cfg.partitions = partitions;
+        self
+    }
+
+    /// Sets the partition rule that turns a routing key into its placement key.
+    pub fn partition_rule(mut self, rule: PartitionRule) -> Self {
+        self.cfg.partition_rule = rule;
         self
     }
 
@@ -285,6 +291,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.partitions == 0 {
             return bad("there must be at least one partition");
         }
+        if let Err(err) = cfg.partition_rule.validate() {
+            return Err(RuntimeError::Config(err.to_string()));
+        }
         if cfg.request_queue < 2 || cfg.edge_queue < 4 || cfg.blob_queue < 1 {
             return bad("a queue is too small to be of use");
         }
@@ -339,9 +348,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let lease = Lease::new(storage.lock()?);
         // A replica places keys with its group's seed, which its storage
         // must keep; a runtime on its own, with the seed its storage keeps.
-        let seed =
-            storage.check_routing(cfg.partitions, group.as_ref().map(|g| g.cfg.routing_seed))?;
-        let placement = Partitioner::new(cfg.partitions, seed);
+        // Both check and record the partition rule beside the partition count.
+        let (seed, rule) = storage.check_partition_routing(
+            cfg.partitions,
+            group.as_ref().map(|g| g.cfg.routing_seed),
+            cfg.partition_rule,
+        )?;
+        let placement = Partitioner::new(cfg.partitions, seed)
+            .with_rule(rule)
+            .map_err(|e| RuntimeError::Config(e.to_string()))?;
         let told = KeyPlacement::new(cfg.partitions, seed);
         let idem_deriver = IdemDeriver::new(seed);
         // Before any log is opened. A replica keeps its log apart, as files
@@ -2109,6 +2124,11 @@ impl<A: App> Handle<A> {
     /// The partition that owns `key`.
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
         self.shared.partition_of(key)
+    }
+
+    /// The partition rule that turns a routing key into its placement key.
+    pub fn partition_rule(&self) -> PartitionRule {
+        self.shared.placement.rule()
     }
 
     /// How keys are placed on the partitions: what a server's native

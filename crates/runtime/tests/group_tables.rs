@@ -387,6 +387,15 @@ impl Storage for NoReplicaSnapshots {
         self.0.check_routing(partitions, given)
     }
 
+    fn check_partition_routing(
+        &mut self,
+        partitions: u32,
+        given: Option<RoutingSeed>,
+        rule: zr_core::PartitionRule,
+    ) -> Result<(RoutingSeed, zr_core::PartitionRule), StoreError> {
+        self.0.check_partition_routing(partitions, given, rule)
+    }
+
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
         self.0.log(partition)
     }
