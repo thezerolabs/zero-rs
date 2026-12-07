@@ -287,7 +287,7 @@ use zero_rs_bench::{
 use zr_base::alloc::Counting;
 use zr_gateway::{Check, CheckCtx, Checks, Message, Slot, Verdict};
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
-use zr_runtime::{DirStorage, Durability, Handle, Profile, Runtime, Sleeps};
+use zr_runtime::{DirStorage, Durability, Handle, LinkStats, Profile, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
@@ -754,6 +754,12 @@ fn cluster(args: &Args, options: &Options) {
         print_storage(&format!("storage of node {node}"), dir, "");
     }
     let s = group.link_stats();
+    print_link_stats("links", &s);
+    drop(subscribers);
+    group.shutdown();
+}
+
+fn print_link_stats(prefix: &str, s: &LinkStats) {
     let busy_poll = if s.busy_poll_applied > 0 || s.busy_poll_unset > 0 {
         format!(
             "; busy poll {} applied, {} unset",
@@ -763,7 +769,7 @@ fn cluster(args: &Args, options: &Options) {
         String::new()
     };
     println!(
-        "links: {} messages sent, {} received, {} dropped; {} connections made, {} refused; \
+        "{prefix}: {} messages sent, {} received, {} dropped; {} connections made, {} refused; \
          direct sends {}/{} ({} partial, {} fallback: {} contended, {} queued), {} reader wakes \
          coalesced{busy_poll}",
         s.sent,
@@ -779,8 +785,6 @@ fn cluster(args: &Args, options: &Options) {
         s.direct_send_queued,
         s.reader_wakes_coalesced,
     );
-    drop(subscribers);
-    group.shutdown();
 }
 
 /// Runs one node of a group whose replicas are separate processes, until
@@ -864,10 +868,7 @@ fn run_node(args: Args) {
         print_storage(&format!("storage of node {me}"), dir, "");
     }
     let s = node.link_stats();
-    println!(
-        "links of node {me}: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
-        s.sent, s.received, s.dropped, s.connects, s.refused
-    );
+    print_link_stats(&format!("links of node {me}"), &s);
     node.shutdown();
 }
 
@@ -1081,10 +1082,7 @@ fn run_link(args: &Args) {
         }
     }
     let s = end.stats();
-    println!(
-        "links of node {me}: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
-        s.sent, s.received, s.dropped, s.connects, s.refused
-    );
+    print_link_stats(&format!("links of node {me}"), &s);
     end.stop();
 }
 

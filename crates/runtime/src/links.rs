@@ -121,7 +121,9 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -285,9 +287,16 @@ pub trait PeerLinks: Send + Sync + 'static {
 /// the stream cannot take, such as a TLS record that does not decrypt, are
 /// an error of kind [`io::ErrorKind::InvalidData`]: the link closes that
 /// connection and counts it as refused.
-pub trait LinkStream: Read + Write + Send {}
+pub trait LinkStream: Read + Write + Send {
+    /// Whether this stream holds buffered outbound bytes (such as TLS
+    /// ciphertext or a post-handshake key-update reply) that must be written
+    /// to the underlying socket before further progress can be made.
+    fn wants_write(&self) -> bool {
+        false
+    }
+}
 
-impl<T: Read + Write + Send> LinkStream for T {}
+impl LinkStream for TcpStream {}
 
 /// What sets up each connection between replicas before messages go over
 /// it, and proves which replica is at the other end. [`TcpLinks::secured`]
@@ -1445,6 +1454,27 @@ impl WriteSlot {
         self.pending_flush = false;
         self.pending_count = 0;
     }
+
+    /// Discards a connection left in an unknown byte-stream state after a
+    /// panic while holding `W`, folding any unflushed messages into
+    /// `State::dropped` and returning the handle to drop outside `W`.
+    fn take_corrupted(&mut self, state: &State) -> Option<OutConn> {
+        let dead = self.conn.take();
+        let lost = std::mem::take(&mut self.pending_count);
+        self.clear_pending();
+        self.sender_holding = false;
+        self.broken = true;
+        if lost > 0 {
+            state.dropped.fetch_add(lost, Ordering::Relaxed);
+        }
+        dead
+    }
+}
+
+enum WriterTry<'a> {
+    Guard(MutexGuard<'a, WriteSlot>),
+    Contended,
+    Recovered,
 }
 
 /// Result of attempting a non-blocking direct write for one or more frames.
@@ -1479,9 +1509,43 @@ impl PeerOut {
         }
     }
 
+    fn lock_writer(&self, state: &State) -> MutexGuard<'_, WriteSlot> {
+        loop {
+            match self.writer.lock() {
+                Ok(guard) => return guard,
+                Err(poisoned) => {
+                    let mut slot = poisoned.into_inner();
+                    let dead = slot.take_corrupted(state);
+                    self.writer.clear_poison();
+                    drop(slot);
+                    drop(dead);
+                }
+            }
+        }
+    }
+
+    fn try_lock_writer(&self, state: &State) -> WriterTry<'_> {
+        match self.writer.try_lock() {
+            Ok(guard) => WriterTry::Guard(guard),
+            Err(TryLockError::WouldBlock) => WriterTry::Contended,
+            Err(TryLockError::Poisoned(poisoned)) => {
+                let mut slot = poisoned.into_inner();
+                let dead = slot.take_corrupted(state);
+                self.writer.clear_poison();
+                drop(slot);
+                drop(dead);
+                self.queue.ring();
+                WriterTry::Recovered
+            }
+        }
+    }
+
     /// Tries to write all framed `messages` directly in one non-blocking write
     /// call without blocking the caller or overtaking queued frames.
     fn try_direct_batch(&self, state: &State, messages: &[(u16, Bytes)]) -> DirectOutcome {
+        if messages.is_empty() {
+            return DirectOutcome::Accepted;
+        }
         let count = messages.len() as u64;
         state
             .direct_send_attempts
@@ -1520,15 +1584,20 @@ impl PeerOut {
             state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
             return DirectOutcome::Fallback;
         }
-        let mut slot = match self.writer.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
+        let mut slot = match self.try_lock_writer(state) {
+            WriterTry::Guard(guard) => guard,
+            WriterTry::Contended => {
                 state
                     .direct_send_fallbacks
                     .fetch_add(count, Ordering::Relaxed);
                 state
                     .direct_send_contended
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            }
+            WriterTry::Recovered => {
+                state
+                    .direct_send_fallbacks
                     .fetch_add(count, Ordering::Relaxed);
                 return DirectOutcome::Fallback;
             }
@@ -1576,9 +1645,9 @@ impl PeerOut {
                 .fetch_add(count, Ordering::Relaxed);
             return DirectOutcome::Fallback;
         }
-        let mut stack = [0u8; DIRECT_STACK_BUF];
         let use_stack = total <= DIRECT_STACK_BUF;
         let write_res = if use_stack {
+            let mut stack = [0u8; DIRECT_STACK_BUF];
             let mut at = 0;
             for (_, msg) in messages {
                 stack[at..at + 4].copy_from_slice(&(msg.len() as u32).to_le_bytes());
@@ -1586,7 +1655,15 @@ impl PeerOut {
                 stack[at..at + msg.len()].copy_from_slice(msg);
                 at += msg.len();
             }
-            active.stream.write(&stack[..total])
+            match active.stream.write(&stack[..total]) {
+                Ok(k) if k > 0 && k < total => {
+                    tail.clear();
+                    tail.extend_from_slice(&stack[k..total]);
+                    *tail_pos = 0;
+                    Ok(k)
+                }
+                other => other,
+            }
         } else {
             tail.clear();
             tail.reserve(total);
@@ -1612,55 +1689,62 @@ impl PeerOut {
                 self.queue.ring();
                 DirectOutcome::Dropped
             }
-            Ok(k) if k >= total => match active.stream.flush() {
-                Ok(()) => {
-                    active.last_write = Instant::now();
-                    if !use_stack {
-                        shrink_tail(tail);
-                    }
-                    *tail_pos = 0;
-                    drop(slot);
-                    state.sent.fetch_add(count, Ordering::Relaxed);
-                    state.direct_send_hits.fetch_add(count, Ordering::Relaxed);
-                    DirectOutcome::Accepted
-                }
-                Err(e) if waits(&e) => {
-                    if !use_stack {
-                        shrink_tail(tail);
-                    }
-                    *tail_pos = 0;
-                    *pending_flush = true;
-                    *pending_count = count;
-                    drop(slot);
-                    self.queue.ring();
-                    state
-                        .direct_send_partial
-                        .fetch_add(count, Ordering::Relaxed);
-                    DirectOutcome::Accepted
-                }
-                Err(_) => {
-                    let dead = conn.take();
-                    shrink_tail(tail);
-                    *tail_pos = 0;
-                    *pending_flush = false;
-                    *pending_count = 0;
-                    *broken = true;
-                    drop(slot);
-                    drop(dead);
-                    state.dropped.fetch_add(count, Ordering::Relaxed);
-                    state
-                        .direct_send_fallbacks
-                        .fetch_add(count, Ordering::Relaxed);
-                    self.queue.ring();
-                    DirectOutcome::Dropped
-                }
-            },
-            Ok(k) => {
-                if use_stack {
-                    tail.clear();
-                    tail.extend_from_slice(&stack[k..total]);
-                    *tail_pos = 0;
+            Ok(k) if k >= total => {
+                let flush_res = if active.stream.wants_write() {
+                    // `write()` already attempted one socket write and left
+                    // buffered outbound bytes (for example TLS ciphertext after
+                    // `WouldBlock` or a partial write): hand draining to the
+                    // sender thread without a second write call here.
+                    Err(io::ErrorKind::WouldBlock.into())
                 } else {
+                    active.stream.flush()
+                };
+                match flush_res {
+                    Ok(()) => {
+                        active.last_write = Instant::now();
+                        if !use_stack {
+                            shrink_tail(tail);
+                        }
+                        *tail_pos = 0;
+                        drop(slot);
+                        state.sent.fetch_add(count, Ordering::Relaxed);
+                        state.direct_send_hits.fetch_add(count, Ordering::Relaxed);
+                        DirectOutcome::Accepted
+                    }
+                    Err(e) if waits(&e) => {
+                        if !use_stack {
+                            shrink_tail(tail);
+                        }
+                        *tail_pos = 0;
+                        *pending_flush = true;
+                        *pending_count = count;
+                        drop(slot);
+                        self.queue.ring();
+                        state
+                            .direct_send_partial
+                            .fetch_add(count, Ordering::Relaxed);
+                        DirectOutcome::Accepted
+                    }
+                    Err(_) => {
+                        let dead = conn.take();
+                        shrink_tail(tail);
+                        *tail_pos = 0;
+                        *pending_flush = false;
+                        *pending_count = 0;
+                        *broken = true;
+                        drop(slot);
+                        drop(dead);
+                        state.dropped.fetch_add(count, Ordering::Relaxed);
+                        state
+                            .direct_send_fallbacks
+                            .fetch_add(count, Ordering::Relaxed);
+                        self.queue.ring();
+                        DirectOutcome::Dropped
+                    }
+                }
+            }
+            Ok(k) => {
+                if !use_stack {
                     *tail_pos = k;
                 }
                 *pending_flush = true;
@@ -3603,7 +3687,7 @@ fn fill_up<S: Read + ?Sized>(
 
 /// Reusable read context carrying the peer reader's stream, optional OS socket
 /// handle (set non-blocking when `spin > 0`), stop flag, and spin state.
-struct ReadCtx<'a, S: Read + ?Sized> {
+struct ReadCtx<'a, S: LinkStream + ?Sized> {
     state: &'a State,
     stream: &'a mut S,
     sock: Option<&'a TcpStream>,
@@ -3614,7 +3698,7 @@ struct ReadCtx<'a, S: Read + ?Sized> {
     allow_spin: bool,
 }
 
-impl<S: Read + ?Sized> ReadCtx<'_, S> {
+impl<S: LinkStream + ?Sized> ReadCtx<'_, S> {
     fn read_some(&mut self, dst: &mut [u8], by: Option<Instant>) -> Result<usize, Short> {
         loop {
             if (self.stop)() {
@@ -3660,7 +3744,11 @@ impl<S: Read + ?Sized> ReadCtx<'_, S> {
                             None => POLL,
                         };
                         if !wait.is_zero() {
-                            let _ = zr_io::system::wait_readable(tcp, wait);
+                            if self.stream.wants_write() {
+                                let _ = zr_io::system::wait_writable(tcp, wait);
+                            } else {
+                                let _ = zr_io::system::wait_readable(tcp, wait);
+                            }
                         }
                     } else if !self.spin.is_zero() {
                         std::thread::yield_now();
@@ -3741,7 +3829,7 @@ impl ReadBuf {
     /// Ensures `need <= self.buf.len()` bytes are buffered, invoking
     /// `before_read` immediately before any underlying stream read so complete
     /// frames parsed from the prior read wake their partitions before waiting.
-    fn ensure<S: Read + ?Sized>(
+    fn ensure<S: LinkStream + ?Sized>(
         &mut self,
         ctx: &mut ReadCtx<'_, S>,
         need: usize,
@@ -3830,16 +3918,18 @@ impl<'a> ReaderBatch<'a> {
     }
 
     fn flush(&mut self) {
-        if !self.targets.is_empty() {
-            self.inbound.wake_batch(&self.targets);
-            self.targets.clear();
-            self.mask = 0;
-        }
         if self.coalesced > 0 {
+            let coalesced = std::mem::take(&mut self.coalesced);
             self.state
                 .reader_wakes_coalesced
-                .fetch_add(self.coalesced, Ordering::Relaxed);
-            self.coalesced = 0;
+                .fetch_add(coalesced, Ordering::Relaxed);
+        }
+        if !self.targets.is_empty() {
+            self.mask = 0;
+            let mut targets = std::mem::take(&mut self.targets);
+            self.inbound.wake_batch(&targets);
+            targets.clear();
+            self.targets = targets;
         }
     }
 }
@@ -3876,7 +3966,7 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Multiple complete frames yielded by a single socket read are delivered via
 /// [`Inbound::deliver_deferred`] and each affected destination partition is
 /// woken at most once before the next read call (or on exit).
-fn read<S: Read + ?Sized>(
+fn read<S: LinkStream + ?Sized>(
     state: &Arc<State>,
     stream: &mut S,
     sock: Option<&TcpStream>,
@@ -4037,7 +4127,7 @@ fn revalidate_conn(
     target_gen: &AtomicU64,
 ) -> bool {
     let stale_meta = {
-        let slot = lock(&out.writer);
+        let slot = out.lock_writer(state);
         slot.conn.as_ref().is_some_and(|active| {
             state.said_gen.load(Ordering::Acquire) != active.said_gen
                 || target_gen.load(Ordering::Acquire) != active.target_gen
@@ -4049,7 +4139,7 @@ fn revalidate_conn(
     let tgen = target_gen.load(Ordering::Acquire);
     let snap = lock(target).clone();
     let (dropped, lost, dead) = {
-        let mut slot = lock(&out.writer);
+        let mut slot = out.lock_writer(state);
         if let Some(active) = slot.conn.as_mut()
             && !active.still_valid_with(state, &snap, tgen)
         {
@@ -4067,11 +4157,16 @@ fn revalidate_conn(
     dropped
 }
 
+/// Consecutive sub-50 µs `POLLOUT` wakeups allowed before yielding to the
+/// scheduler so multi-record TLS drains do not pay a yield per chunk.
+const INSTANT_POLL_YIELD: u8 = 16;
+
 fn wait_writable_step(
     socket: Option<&TcpStream>,
     now: Instant,
     deadline: Instant,
     spin_until: &mut Option<Instant>,
+    instant_polls: &mut u8,
 ) {
     if let Some(until) = *spin_until {
         if now < until {
@@ -4088,7 +4183,13 @@ fn wait_writable_step(
             if zr_io::system::wait_writable(tcp, wait)
                 && began.elapsed() < Duration::from_micros(50)
             {
-                std::thread::yield_now();
+                *instant_polls = instant_polls.saturating_add(1);
+                if *instant_polls >= INSTANT_POLL_YIELD {
+                    *instant_polls = 0;
+                    std::thread::yield_now();
+                }
+            } else {
+                *instant_polls = 0;
             }
         }
     } else {
@@ -4106,6 +4207,7 @@ fn write_slice_out(
     let mut sent = 0;
     let mut spin_until: Option<Instant> = None;
     let mut spin_ready = !spin.is_zero();
+    let mut instant_polls = 0u8;
     while sent < buf.len() {
         if stop() {
             return Err(io::Error::new(
@@ -4126,13 +4228,20 @@ fn write_slice_out(
                 sent += n.min(buf.len() - sent);
                 spin_until = None;
                 spin_ready = !spin.is_zero();
+                instant_polls = 0;
             }
             Err(e) if waits(&e) => {
                 if spin_ready {
                     spin_ready = false;
                     spin_until = now.checked_add(spin);
                 }
-                wait_writable_step(active.socket.as_ref(), now, deadline, &mut spin_until);
+                wait_writable_step(
+                    active.socket.as_ref(),
+                    now,
+                    deadline,
+                    &mut spin_until,
+                    &mut instant_polls,
+                );
             }
             Err(e) => return Err(e),
         }
@@ -4148,6 +4257,7 @@ fn flush_out(
 ) -> io::Result<()> {
     let mut spin_until: Option<Instant> = None;
     let mut spin_ready = !spin.is_zero();
+    let mut instant_polls = 0u8;
     loop {
         if stop() {
             return Err(io::Error::new(
@@ -4169,7 +4279,13 @@ fn flush_out(
                     spin_ready = false;
                     spin_until = now.checked_add(spin);
                 }
-                wait_writable_step(active.socket.as_ref(), now, deadline, &mut spin_until);
+                wait_writable_step(
+                    active.socket.as_ref(),
+                    now,
+                    deadline,
+                    &mut spin_until,
+                    &mut instant_polls,
+                );
             }
             Err(e) => return Err(e),
         }
@@ -4240,7 +4356,7 @@ fn drain_pending(
 
 fn drop_slot_on_exit(state: &State, out: &PeerOut) {
     let (lost, dead) = {
-        let mut slot = lock(&out.writer);
+        let mut slot = out.lock_writer(state);
         let lost = std::mem::take(&mut slot.pending_count);
         slot.clear_pending();
         slot.sender_holding = false;
@@ -4310,7 +4426,7 @@ fn send(state: &State, spec: SpawnSpec) {
             return;
         }
         let (has_conn, wait) = {
-            let mut slot = lock(&out.writer);
+            let mut slot = out.lock_writer(state);
             if slot.broken {
                 slot.broken = false;
                 retry_at = Instant::now() + backoff;
@@ -4349,7 +4465,7 @@ fn send(state: &State, spec: SpawnSpec) {
                         backoff = FIRST_BACKOFF;
                         retry_at = Instant::now();
                     } else {
-                        let mut slot = lock(&out.writer);
+                        let mut slot = out.lock_writer(state);
                         if slot.has_pending() {
                             if let Err(dead) =
                                 drain_pending(state, &mut slot, &is_stopping, link_spin)
@@ -4379,7 +4495,7 @@ fn send(state: &State, spec: SpawnSpec) {
             retry_at = Instant::now();
         }
         let need_dial = {
-            let mut slot = lock(&out.writer);
+            let mut slot = out.lock_writer(state);
             if slot.broken {
                 slot.broken = false;
                 retry_at = Instant::now() + backoff;
@@ -4495,7 +4611,7 @@ fn send(state: &State, spec: SpawnSpec) {
         // `State::peers`.
         state.set_version(to, id, &version_slot, opened.version);
         {
-            let mut slot = lock(&out.writer);
+            let mut slot = out.lock_writer(state);
             slot.conn = Some(opened);
             slot.broken = false;
             match drain_queued_under_lock(
@@ -6325,6 +6441,8 @@ mod tests {
         }
     }
 
+    impl LinkStream for TrickleStream {}
+
     struct TrickleSecurity {
         me: u16,
         armed: Arc<AtomicBool>,
@@ -6417,6 +6535,7 @@ mod tests {
         assert_eq!(la.send_batch(1, &batch), batch.len());
 
         wait_for(|| lock(&cb.0).len() == expected.len());
+        wait_for(|| la.stats().sent == expected.len() as u64);
         assert_eq!(*lock(&cb.0), expected);
         la.stop();
         lb.stop();
@@ -6455,9 +6574,13 @@ mod tests {
         }
     }
 
+    impl LinkStream for AlwaysWouldBlock {}
+
     struct FlushStallStream {
         written: Arc<Mutex<Vec<u8>>>,
         stalls_left: usize,
+        report_wants_write: bool,
+        flush_calls: Arc<AtomicU64>,
     }
 
     impl Read for FlushStallStream {
@@ -6473,11 +6596,18 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
+            self.flush_calls.fetch_add(1, Ordering::Relaxed);
             if self.stalls_left > 0 {
                 self.stalls_left -= 1;
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             Ok(())
+        }
+    }
+
+    impl LinkStream for FlushStallStream {
+        fn wants_write(&self) -> bool {
+            self.report_wants_write && self.stalls_left > 0
         }
     }
 
@@ -6516,6 +6646,7 @@ mod tests {
                 assert!(la.send(1, AT, numbered(0, i)));
                 wait_for(|| lock(&cb.0).len() == (i + 1) as usize);
             }
+            wait_for(|| la.stats().sent == 8);
             let sa = la.stats();
             assert_eq!(sa.sent, 8, "{sa:?}");
             if direct {
@@ -6540,10 +6671,17 @@ mod tests {
         let tgen = Arc::new(AtomicU64::new(0));
         let out = PeerOut::new(4, stop, tgen);
         let wire = Arc::new(Mutex::new(Vec::new()));
+        let flush_calls = Arc::new(AtomicU64::new(0));
         lock(&out.writer).conn = Some(mock_out_conn(Box::new(FlushStallStream {
             written: wire.clone(),
             stalls_left: 1,
+            report_wants_write: true,
+            flush_calls: flush_calls.clone(),
         })));
+
+        // Empty batch is a zero-cost no-op that does not bump attempt counters.
+        assert_eq!(out.try_direct_batch(&state, &[]), DirectOutcome::Accepted);
+        assert_eq!(state.direct_send_attempts.load(Ordering::Relaxed), 0);
 
         let m1 = numbered(0, 1);
         let m2 = numbered(0, 2);
@@ -6583,6 +6721,7 @@ mod tests {
             out.try_direct_batch(&state, &[(AT, m1.clone())]),
             DirectOutcome::Accepted
         );
+        assert_eq!(flush_calls.load(Ordering::Relaxed), 0);
         assert_eq!(state.direct_send_partial.load(Ordering::Relaxed), 1);
         assert_eq!(state.sent.load(Ordering::Relaxed), 0);
         assert!(out.queue.has_signal());
@@ -6653,6 +6792,58 @@ mod tests {
         assert_eq!(bstate.direct_send_fallbacks.load(Ordering::Relaxed), 20);
         assert_eq!(bstate.direct_send_hits.load(Ordering::Relaxed), 0);
         assert_eq!(bstate.direct_send_partial.load(Ordering::Relaxed), 0);
+
+        // 7. Poisoned WriteSlot drops the corrupted connection, folds pending
+        //    messages into dropped, marks broken, and clears poison for reuse.
+        let pstate = State::default();
+        let pout = Arc::new(PeerOut::new(
+            4,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        {
+            let mut slot = lock(&pout.writer);
+            slot.conn = Some(mock_out_conn(Box::new(AlwaysWouldBlock)));
+            slot.pending_flush = true;
+            slot.pending_count = 3;
+            slot.sender_holding = true;
+        }
+        let pclone = pout.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = pclone.writer.lock().unwrap();
+                panic!("simulated panic while holding writer lock");
+            })
+            .join()
+            .is_err()
+        );
+        assert_eq!(
+            pout.try_direct_batch(&pstate, &[(AT, m1.clone())]),
+            DirectOutcome::Fallback
+        );
+        assert_eq!(pstate.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(pstate.direct_send_contended.load(Ordering::Relaxed), 0);
+        assert_eq!(pstate.direct_send_fallbacks.load(Ordering::Relaxed), 1);
+        assert!(pout.queue.has_signal());
+        {
+            let mut slot = pout.lock_writer(&pstate);
+            assert!(slot.conn.is_none());
+            assert!(!slot.has_pending());
+            assert!(!slot.sender_holding);
+            assert!(slot.broken);
+            slot.broken = false;
+            slot.conn = Some(mock_out_conn(Box::new(FlushStallStream {
+                written: Arc::new(Mutex::new(Vec::new())),
+                stalls_left: 0,
+                report_wants_write: false,
+                flush_calls: Arc::new(AtomicU64::new(0)),
+            })));
+        }
+        assert_eq!(
+            pout.try_direct_batch(&pstate, &[(AT, m2)]),
+            DirectOutcome::Accepted
+        );
+        assert_eq!(pstate.direct_send_hits.load(Ordering::Relaxed), 1);
     }
 
     struct ChunkedReader(VecDeque<Vec<u8>>);
@@ -6671,6 +6862,18 @@ mod tests {
             Ok(n)
         }
     }
+
+    impl Write for ChunkedReader {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LinkStream for ChunkedReader {}
 
     #[derive(Default)]
     struct CoalescingInbound {
@@ -6817,6 +7020,36 @@ mod tests {
         assert_eq!(*lock(&inbound3.wakes), [vec![5]]);
         assert_eq!(state3.received.load(Ordering::Relaxed), 1);
         assert_eq!(state3.refused.load(Ordering::Relaxed), 1);
+
+        // 4. Bitmask boundary (63) and overflow vector path (64 + duplicate 64).
+        let (state4, mut slot4, node4) = reader_state();
+        slot4.prove(1);
+        let mut high_wire = Vec::new();
+        for (idx, part) in [63u32, 64, 63, 64].into_iter().enumerate() {
+            put(&mut high_wire, &part_msg(1, part, idx as u64));
+        }
+        let mut reader4 = ChunkedReader(VecDeque::from([high_wire]));
+        let inbound4 = CoalescingInbound::default();
+        let conn4 = ReadConn {
+            peer: 1,
+            tls: true,
+            version: AT,
+            said_address: None,
+            keep_alive_ms: None,
+            setup_deadline: Instant::now() + SETUP_TIMEOUT,
+        };
+        read(
+            &state4,
+            &mut reader4,
+            None,
+            &mut slot4,
+            conn4,
+            &inbound4,
+            &node4,
+        );
+        assert_eq!(lock(&inbound4.messages).len(), 4);
+        assert_eq!(*lock(&inbound4.wakes), [vec![63, 64]]);
+        assert_eq!(state4.reader_wakes_coalesced.load(Ordering::Relaxed), 2);
     }
 
     #[test]

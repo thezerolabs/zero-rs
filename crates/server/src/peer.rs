@@ -1401,6 +1401,12 @@ impl Write for TlsStream {
     }
 }
 
+impl LinkStream for TlsStream {
+    fn wants_write(&self) -> bool {
+        self.tls.wants_write()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;

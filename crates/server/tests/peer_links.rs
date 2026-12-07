@@ -2740,6 +2740,7 @@ fn tls_links_deliver_via_direct_send_fall_back_above_record_cap_and_apply_spin_a
         assert!(la.send(1, AT, message(0, v)));
         wait_for(|| cb.count() == v as usize);
     }
+    wait_for(|| la.stats().sent == 16);
     let mid = la.stats();
     assert_eq!(mid.sent, 16, "{mid:?}");
     assert_eq!(mid.connects, 1, "{mid:?}");
@@ -2764,6 +2765,7 @@ fn tls_links_deliver_via_direct_send_fall_back_above_record_cap_and_apply_spin_a
     let big = large_message(0, 24 * 1024);
     assert!(la.send(1, AT, big.clone()));
     wait_for(|| cb.count() == 17);
+    wait_for(|| la.stats().sent == 17);
     let got = cb.got();
     assert_eq!(
         got[..16].iter().map(view).collect::<Vec<_>>(),

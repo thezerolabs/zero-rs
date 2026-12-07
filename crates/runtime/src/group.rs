@@ -4506,23 +4506,41 @@ mod tests {
         ));
         let p2 = part.clone();
         let i2 = inbox.clone();
+        let parking = Arc::new(AtomicBool::new(false));
+        let pk2 = parking.clone();
         let consumer = std::thread::spawn(move || {
             let _ = p2.thread.set(std::thread::current());
             p2.sleeping.store(PARKED, Ordering::SeqCst);
             fence(Ordering::SeqCst);
             while !i2.has_any() {
+                pk2.store(true, Ordering::Release);
                 std::thread::park_timeout(Duration::from_secs(5));
             }
             p2.sleeping.store(AWAKE, Ordering::SeqCst);
             let mut got = VecDeque::new();
-            let _ = i2.take_peers(&mut got);
+            let drain_by = Instant::now() + Duration::from_secs(5);
+            while got.len() < 8 {
+                let _ = i2.take_peers(&mut got);
+                if got.len() < 8 {
+                    assert!(
+                        Instant::now() < drain_by,
+                        "expected 8 peer messages, got {}",
+                        got.len()
+                    );
+                    std::thread::yield_now();
+                }
+            }
             got.into_iter().map(|m| m.view).collect::<Vec<_>>()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while part.sleeping.load(Ordering::Acquire) != PARKED || part.thread.get().is_none() {
+        while !parking.load(Ordering::Acquire)
+            || part.sleeping.load(Ordering::Acquire) != PARKED
+            || part.thread.get().is_none()
+        {
             assert!(Instant::now() < deadline, "partition thread did not park");
             std::thread::sleep(Duration::from_millis(1));
         }
+        std::thread::sleep(Duration::from_millis(1));
         for view in 0..8u64 {
             let msg = Message::new(7, 0, 1, view, zr_cluster::Body::StartViewChange);
             assert!(inbox.push_peer(msg, 32));
