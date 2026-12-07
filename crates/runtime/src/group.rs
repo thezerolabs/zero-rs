@@ -809,6 +809,11 @@ fn dir_has_files(dir: &dyn Dir) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Brief grace window during which a surviving member retains an outbound peer
+/// link to a just-removed peer so the adopting `Body::Epoch` notice flushes
+/// and reaches that peer before the link is torn down.
+const FAREWELL_GRACE: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct PartitionPeers {
     active_epoch: u32,
@@ -817,6 +822,11 @@ struct PartitionPeers {
     proposed_epoch: u32,
     proposed_seq: u64,
     proposed: HashMap<u16, String>,
+    /// Peers removed from this partition that are retained briefly so outgoing
+    /// `Body::Epoch` notices flush before `PeerLinks::peer(node, None)` closes
+    /// their outbound sender thread. Cleared immediately when this partition
+    /// itself retires.
+    farewell: HashMap<u16, (String, Instant)>,
 }
 
 struct AddressBookState {
@@ -834,6 +844,7 @@ struct AddressBookState {
 /// retired partitions.
 struct AddressBook {
     me: u16,
+    has_farewell: AtomicBool,
     state: Mutex<AddressBookState>,
 }
 
@@ -841,6 +852,7 @@ impl AddressBook {
     fn new(me: u16, partitions: usize, configured_self_peer: Option<String>) -> Self {
         Self {
             me,
+            has_farewell: AtomicBool::new(false),
             state: Mutex::new(AddressBookState {
                 seq: 0,
                 configured_self_peer,
@@ -877,6 +889,16 @@ impl AddressBook {
     }
 
     fn update_members(&self, partition: PartitionId, record: &GroupRecord, links: &dyn PeerLinks) {
+        self.update_members_at(partition, record, Instant::now(), links);
+    }
+
+    fn update_members_at(
+        &self,
+        partition: PartitionId,
+        record: &GroupRecord,
+        now: Instant,
+        links: &dyn PeerLinks,
+    ) {
         let mut st = lock(&self.state);
         if partition as usize >= st.partitions.len() {
             return;
@@ -884,15 +906,25 @@ impl AddressBook {
         st.seq += 1;
         let seq = st.seq;
         let slot = &mut st.partitions[partition as usize];
+        let prev = std::mem::take(&mut slot.active);
         slot.active_epoch = record.epoch;
         slot.active_seq = seq;
-        slot.active.clear();
         for m in record.members.iter() {
             if let Some(addr) = m.address(AddressUse::Peer) {
                 slot.active.insert(m.node, addr.to_string());
             }
         }
         slot.proposed.clear();
+        slot.farewell
+            .retain(|node, (_, exp)| *exp > now && !slot.active.contains_key(node));
+        let expires = now + FAREWELL_GRACE;
+        for (node, addr) in prev {
+            if node != self.me && !slot.active.contains_key(&node) {
+                slot.farewell.insert(node, (addr, expires));
+            }
+        }
+        let any_farewell = st.partitions.iter().any(|p| !p.farewell.is_empty());
+        self.has_farewell.store(any_farewell, Ordering::Relaxed);
         let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
     }
@@ -932,8 +964,32 @@ impl AddressBook {
         };
         slot.active.clear();
         slot.proposed.clear();
+        slot.farewell.clear();
+        let any_farewell = st.partitions.iter().any(|p| !p.farewell.is_empty());
+        self.has_farewell.store(any_farewell, Ordering::Relaxed);
         let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
+    }
+
+    fn sweep_farewells(&self, now: Instant, links: &dyn PeerLinks) {
+        if !self.has_farewell.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let mut expired = false;
+        for slot in &mut st.partitions {
+            let before = slot.farewell.len();
+            slot.farewell.retain(|_, (_, exp)| *exp > now);
+            if slot.farewell.len() != before {
+                expired = true;
+            }
+        }
+        let any_farewell = st.partitions.iter().any(|p| !p.farewell.is_empty());
+        self.has_farewell.store(any_farewell, Ordering::Relaxed);
+        if expired {
+            let diffs = Self::compute_diffs(self.me, &mut st);
+            Self::apply_diffs(diffs, links);
+        }
     }
 
     fn sync_links(&self, links: &dyn PeerLinks) {
@@ -970,6 +1026,9 @@ impl AddressBook {
                     }
                     _ => {}
                 }
+            }
+            for (&node, (addr, _)) in &slot.farewell {
+                desired.entry(node).or_insert(((0, 0), addr.clone()));
             }
         }
         if let Some(addr) = &st.configured_self_peer {
@@ -4589,6 +4648,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.next_tick = now + self.tick_every;
             self.replica.tick(now, &mut self.out);
             self.after();
+            self.address_book
+                .sweep_farewells(Instant::now(), &*self.links);
         }
         if self.retry_at.is_some_and(|at| Instant::now() >= at) {
             self.retry_at = None;
@@ -10164,6 +10225,31 @@ mod tests {
         assert!(retire_calls.contains(&(1, None)));
         assert!(retire_calls.contains(&(2, None)));
         assert!(!retire_calls.iter().any(|(n, _)| *n == 0));
+
+        // Removing a peer via update_members keeps its link for FAREWELL_GRACE
+        // so Body::Epoch notices flush, then clears it once expired.
+        let t0 = Instant::now();
+        book.update_members_at(0, &rec0, t0, &links);
+        let _ = std::mem::take(&mut *lock(&links.calls));
+        let rec1 = GroupRecord {
+            epoch: 1,
+            q: 1,
+            hash: 1,
+            first_view: 1,
+            members: Members::from_vec(vec![
+                mk(0, 0, "127.0.0.1:7000"),
+                mk(1, 0, "127.0.0.1:7001"),
+            ])
+            .unwrap(),
+        };
+        book.update_members_at(0, &rec1, t0, &links);
+        assert!(
+            lock(&links.calls).is_empty(),
+            "removed peer link must stay open during farewell grace"
+        );
+        book.sweep_farewells(t0 + FAREWELL_GRACE, &links);
+        let swept = std::mem::take(&mut *lock(&links.calls));
+        assert!(swept.contains(&(2, None)));
     }
 
     #[test]
