@@ -90,6 +90,79 @@ pub const MAX_SEGMENT_UNITS: u32 = u16::MAX as u32;
 /// How many bytes of zeros one write of a zero-fill carries at most.
 const FILL: usize = 1 << 18;
 
+/// Largest reusable aligned write buffer kept between asynchronous writes.
+const MAX_RETAINED_WRITE_BUF: usize = 4 << 20;
+
+/// Default maximum number of appends queued, in flight, or awaiting a
+/// completion mark in a [`SegmentStore`] append pipeline.
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 32;
+
+/// Default maximum number of contiguous batches coalesced into one frame write.
+pub const DEFAULT_MAX_GROUP_BATCHES: usize = 32;
+
+/// Default maximum unit-padded bytes held across the append pipeline.
+pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 << 20;
+
+/// Options controlling segment reuse, data-only asynchronous durable writes,
+/// and append grouping on a [`SegmentStore`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SegmentConfig {
+    /// Maximum number of released segments kept zero-filled in place
+    /// ([`pool_file`]) for reuse as future segments without creating new files
+    /// or freeing written-through extents. `0` removes released segments
+    /// immediately.
+    pub reuse_segments: usize,
+    /// When `true`, writes segment frames and marks through
+    /// [`File::begin_write_sync_from`] using buffers aligned to
+    /// [`File::direct_mem_align`], enabling single-operation data-only durable
+    /// writes (`O_DIRECT` + `RWF_DSYNC` where supported) and linked `fdatasync`
+    /// pairs on `io_uring`.
+    pub data_sync_writes: bool,
+    /// Maximum number of appends simultaneously queued, in flight, or awaiting
+    /// a completion mark in the grouped append pipeline. Must be at least `1`.
+    pub max_in_flight: usize,
+    /// Maximum number of contiguous batches coalesced into one frame write.
+    /// Must be at least `1`; further capped per write by the number of header
+    /// copies that fit in one mark unit of the store's [`Shape`].
+    pub max_group_batches: usize,
+    /// Maximum total unit-padded bytes held across queued, in-flight, and
+    /// unmarked appends in the pipeline. Must be at least one unit of the
+    /// store's [`Shape`].
+    pub max_in_flight_bytes: usize,
+}
+
+impl Default for SegmentConfig {
+    fn default() -> SegmentConfig {
+        SegmentConfig {
+            reuse_segments: 0,
+            data_sync_writes: false,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            max_group_batches: DEFAULT_MAX_GROUP_BATCHES,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        }
+    }
+}
+
+impl SegmentConfig {
+    /// Checks that every bound in `self` is valid for `shape`.
+    pub fn validate(&self, shape: Shape) -> io::Result<()> {
+        if self.max_in_flight == 0 {
+            return Err(refuse("max_in_flight must be at least 1"));
+        }
+        if self.max_group_batches == 0 {
+            return Err(refuse("max_group_batches must be at least 1"));
+        }
+        if self.max_in_flight_bytes < shape.unit() {
+            return Err(refuse(format!(
+                "max_in_flight_bytes ({}) must be at least one unit ({})",
+                self.max_in_flight_bytes,
+                shape.unit()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The name of the file of the segment with sequence number `seq`.
 pub fn segment_file(seq: u64) -> String {
     format!("{seq:020}.rseg")
@@ -99,6 +172,53 @@ pub fn segment_file(seq: u64) -> String {
 /// file of a segment.
 pub fn segment_of(name: &str) -> Option<u64> {
     parse_number(name.strip_suffix(".rseg")?)
+}
+
+/// The name of a pooled written-through segment file kept for reuse.
+pub fn pool_file(seq: u64) -> String {
+    format!("{seq:020}.rpool")
+}
+
+/// The sequence number of a pooled segment file whose name is `name`, if it is
+/// one.
+pub fn pool_of(name: &str) -> Option<u64> {
+    parse_number(name.strip_suffix(".rpool")?)
+}
+
+/// Returns whether every byte in `0..len` of `file` reads as zero.
+fn file_is_zero(file: &dyn File, len: u64) -> io::Result<bool> {
+    let chunk = usize::try_from(len.min(FILL as u64)).unwrap_or(FILL);
+    let mut buf = vec![0u8; chunk];
+    let mut at = 0u64;
+    while at < len {
+        let want = (len - at).min(buf.len() as u64) as usize;
+        if !read_full(file, at, &mut buf[..want])? {
+            return Ok(false);
+        }
+        if buf[..want].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        at += want as u64;
+    }
+    Ok(true)
+}
+
+/// Prepares `buf` so that `buf[from..]` begins on `mem_align` with room for
+/// `len` additional bytes without reallocating, avoiding a staging copy when
+/// writing past the page cache.
+fn lead(buf: &mut zr_io::IoBuf, mem_align: usize, len: usize) -> usize {
+    buf.clear();
+    if mem_align <= 1 {
+        return 0;
+    }
+    let need = len.saturating_add(mem_align);
+    if buf.capacity() < need {
+        buf.reserve(need);
+    }
+    let addr = buf.as_ptr().addr();
+    let from = (mem_align - addr % mem_align) % mem_align;
+    buf.resize(from, 0);
+    from
 }
 
 /// What every segment of one replica's log shares, given by the caller
@@ -194,6 +314,45 @@ pub struct SegmentCounters {
     /// Appends completed since the oldest batch currently in the park
     /// entered it, or 0 when the park is empty.
     pub park_oldest_age: u64,
+    /// Zero bytes written through to pre-fill new segments, refill shortened
+    /// segments after a cut, or zero released segments in place for reuse.
+    pub write_through_bytes: u64,
+    /// Whole segment files zero-filled and synced (freshly prepared segments
+    /// plus released segments zeroed in place for reuse).
+    pub segments_zeroed: u64,
+    /// Next segments prepared by renaming an already-zeroed pooled file
+    /// instead of creating a new segment file.
+    pub segments_reused: u64,
+    /// Segment file writes made durable across appends, marks, repairs, cuts,
+    /// and startup recovery steps.
+    pub durable_writes: u64,
+    /// Of `durable_writes`, those issued asynchronously on a file reporting
+    /// `direct_align() > 1` with aligned offset and length (a single
+    /// `O_DIRECT` + `RWF_DSYNC` write where supported).
+    pub direct_writes: u64,
+    /// File data-sync barriers completed on segment and pooled files
+    /// (`file.sync()`, the data-sync half of non-direct asynchronous writes,
+    /// and fresh segment preparation syncs).
+    pub data_syncs: u64,
+    /// Directory syncs completed on the log directory across removals, pool
+    /// renames, and completed segment preparations or reuses.
+    pub dir_syncs: u64,
+    /// Directory syncs waited for on the append path because the next segment
+    /// was not yet ready. Zero on steady-state appends.
+    pub append_dir_syncs: u64,
+    /// Batches written through the grouped append pipeline.
+    pub grouped_batches: u64,
+    /// Frame-carrying writes submitted and settled through the grouped append
+    /// pipeline.
+    pub groups_submitted: u64,
+    /// Completion marks that rode at the head of a following frame-carrying
+    /// write in the grouped pipeline instead of taking a separate write.
+    pub shared_marks: u64,
+    /// Largest number of batches coalesced into a single frame-carrying write.
+    pub max_group_size: u64,
+    /// Steps that returned waiting for an asynchronous write or background
+    /// segment preparation to finish.
+    pub step_waits: u64,
 }
 
 /// Where one batch lies in its segment.
@@ -328,8 +487,9 @@ struct Seg {
 enum Spare {
     /// None was asked for.
     None,
-    /// It is being made.
-    Preparing { seq: u64 },
+    /// It is being made, either freshly zero-filled (`reused == false`) or
+    /// renamed from an already-zeroed pooled segment (`reused == true`).
+    Preparing { seq: u64, reused: bool },
     /// It is there: a whole segment of zeros, durable with its name.
     Ready(u64),
     /// It could not be made, and is not made again: the next look at it
@@ -342,7 +502,7 @@ impl Spare {
     fn seq(self) -> Option<u64> {
         match self {
             Spare::None => None,
-            Spare::Preparing { seq } | Spare::Ready(seq) | Spare::Failed { seq } => Some(seq),
+            Spare::Preparing { seq, .. } | Spare::Ready(seq) | Spare::Failed { seq } => Some(seq),
         }
     }
 }
@@ -363,6 +523,17 @@ enum Io {
     /// The removals of the files of segments `seqs`, then one sync of the
     /// directory.
     Remove { seqs: Vec<u64> },
+    /// Renames a released segment file `seq.rseg` to `seq.rpool`, then syncs
+    /// the directory before any bytes are overwritten.
+    PoolRename { seq: u64 },
+    /// Overwrites `seq.rpool` with zeros in place (keeping its allocated
+    /// extents intact when already full length), syncs the file, and enters
+    /// `seq` into the ready pool.
+    PoolZero { seq: u64 },
+    /// Empties a leftover or excess pooled file `seq.rpool` and syncs it.
+    PoolEmpty { seq: u64 },
+    /// Removes pooled files `seqs` and syncs the directory once.
+    PoolUnlink { seqs: Vec<u64> },
     /// The file of segment `seq`, prepared: waited for if it is being
     /// made, asked for if it is not. A preparation that failed fails it.
     Prepare { seq: u64 },
@@ -419,10 +590,27 @@ struct Disk {
     failure: Option<io::Error>,
     counters: SegmentCounters,
     /// Whether each write is one write-and-sync in flight, polled
-    /// (`SegmentStore::poll_writes`).
+    /// (`SegmentStore::poll_writes` / `SegmentStore::enable_data_sync_writes`).
     polled: bool,
     /// The segment whose file has a write-and-sync in flight.
     in_flight: Option<u64>,
+    /// Whether the asynchronous write currently in flight qualifies for a
+    /// direct data-sync write (`direct_align() > 1` with aligned offset/len).
+    in_flight_direct: bool,
+    /// Reusable buffer handed to `File::begin_write_sync_from` and returned on
+    /// completion so steady-state writes avoid reallocation and staging copies.
+    write_buf: zr_io::IoBuf,
+    /// Maximum number of zeroed released segments retained in `pool`.
+    reuse_segments: usize,
+    /// Sequence numbers of durable, full-length, all-zero `.rpool` files ready
+    /// to be renamed onto the next segment sequence number.
+    pool: VecDeque<u64>,
+    /// Open handle to the `.rpool` file currently being zeroed or emptied
+    /// between `issue` and `settle`, keeping write and sync on the same open
+    /// file description.
+    pool_file: Option<(u64, Box<dyn File>)>,
+    /// Whether the active `Io::Prepare` had to wait on a segment not yet ready.
+    waited_prepare: bool,
     /// The directory of the park.
     park: Arc<dyn Dir>,
     /// The park's files open now, by the first position of their batch.
@@ -480,13 +668,19 @@ impl Disk {
         }
     }
 
-    /// Starts making the file of segment `seq`.
+    /// Starts making the file of segment `seq`, reusing an already-zeroed
+    /// pooled segment file via rename when one is available.
     fn prepare(&mut self, seq: u64) {
-        let handle = self
-            .dir
-            .begin_prepare(&segment_file(seq), self.shape.segment_bytes());
-        self.preparing = Some(handle);
-        self.spare = Spare::Preparing { seq };
+        let target = segment_file(seq);
+        if let Some(pool_seq) = self.pool.pop_front() {
+            let handle = self.dir.begin_rename(&pool_file(pool_seq), &target);
+            self.preparing = Some(handle);
+            self.spare = Spare::Preparing { seq, reused: true };
+        } else {
+            let handle = self.dir.begin_prepare(&target, self.shape.segment_bytes());
+            self.preparing = Some(handle);
+            self.spare = Spare::Preparing { seq, reused: false };
+        }
     }
 
     /// The error a look at a preparation that failed stops the store with.
@@ -504,7 +698,7 @@ impl Disk {
 
     /// Looks whether the preparation under way has ended.
     fn poll_spare(&mut self) {
-        let Spare::Preparing { seq } = self.spare else {
+        let Spare::Preparing { seq, reused } = self.spare else {
             return;
         };
         let result = match self.preparing.as_mut() {
@@ -516,6 +710,17 @@ impl Disk {
             Some(Ok(())) => {
                 self.preparing = None;
                 self.counters.prepared += 1;
+                self.counters.dir_syncs += 1;
+                if reused {
+                    self.counters.segments_reused += 1;
+                } else {
+                    self.counters.data_syncs += 1;
+                    self.counters.segments_zeroed += 1;
+                    self.counters.write_through_bytes = self
+                        .counters
+                        .write_through_bytes
+                        .saturating_add(self.shape.segment_bytes());
+                }
                 self.spare = Spare::Ready(seq);
             }
             Some(Err(e)) => {
@@ -538,19 +743,64 @@ impl Disk {
         }
     }
 
+    /// Issues a segment write at unit `at` using either aligned asynchronous
+    /// data-sync writes (`self.polled`) or a synchronous buffered write.
+    fn issue_write(&mut self, seq: u64, at: u32, bytes: &[u8]) -> io::Result<()> {
+        let offset = self.shape.at(at);
+        if self.polled {
+            let mut buf = std::mem::take(&mut self.write_buf);
+            let file = self.file(seq)?;
+            let mem_align = file.direct_mem_align();
+            let direct_align = file.direct_align();
+            let direct = direct_align > 1
+                && offset.is_multiple_of(direct_align as u64)
+                && bytes.len().is_multiple_of(direct_align);
+            let from = lead(&mut buf, mem_align, bytes.len());
+            buf.extend_from_slice(bytes);
+            file.begin_write_sync_from(offset, buf, from, 0)?;
+            self.in_flight = Some(seq);
+            self.in_flight_direct = direct;
+            Ok(())
+        } else {
+            self.file(seq)?.write_at(offset, bytes)
+        }
+    }
+
+    /// Settles a segment write previously started by [`Disk::issue_write`].
+    fn settle_write(&mut self, seq: u64) -> io::Result<bool> {
+        if self.polled {
+            match self.file(seq)?.poll_write_sync() {
+                None => Ok(false),
+                Some((mut buf, result)) => {
+                    self.in_flight = None;
+                    let direct = self.in_flight_direct;
+                    self.in_flight_direct = false;
+                    if buf.capacity() <= MAX_RETAINED_WRITE_BUF {
+                        buf.clear();
+                        self.write_buf = buf;
+                    }
+                    result?;
+                    self.counters.durable_writes += 1;
+                    if direct {
+                        self.counters.direct_writes += 1;
+                    } else {
+                        self.counters.data_syncs += 1;
+                    }
+                    Ok(true)
+                }
+            }
+        } else {
+            self.file(seq)?.sync()?;
+            self.counters.durable_writes += 1;
+            self.counters.data_syncs += 1;
+            Ok(true)
+        }
+    }
+
     /// Issues `io`: its change reaches the cache.
     fn issue(&mut self, io: &Io) -> io::Result<()> {
         match io {
-            Io::Write { seq, at, bytes } if self.polled => {
-                let offset = self.shape.at(*at);
-                self.file(*seq)?.begin_write_sync(offset, bytes.clone())?;
-                self.in_flight = Some(*seq);
-                Ok(())
-            }
-            Io::Write { seq, at, bytes } => {
-                let offset = self.shape.at(*at);
-                self.file(*seq)?.write_at(offset, bytes)
-            }
+            Io::Write { seq, at, bytes } => self.issue_write(*seq, *at, bytes),
             Io::SetLen { seq, units, spare } => {
                 let len = self.shape.at(*units);
                 match self.file(*seq) {
@@ -564,9 +814,11 @@ impl Disk {
                 let mut at = self.shape.at(*from);
                 let file = self.file(*seq)?;
                 file.set_len(size)?;
-                let zeros = vec![0u8; FILL.min(size.saturating_sub(at) as usize)];
+                let chunk =
+                    usize::try_from(size.saturating_sub(at).min(FILL as u64)).unwrap_or(FILL);
+                let zeros = vec![0u8; chunk];
                 while at < size {
-                    let n = zeros.len().min((size - at) as usize);
+                    let n = (size - at).min(zeros.len() as u64) as usize;
                     file.write_at(at, &zeros[..n])?;
                     at += n as u64;
                 }
@@ -590,23 +842,73 @@ impl Disk {
                 }
                 Ok(())
             }
+            Io::PoolRename { seq } => {
+                self.files.remove(seq);
+                self.dir.rename(&segment_file(*seq), &pool_file(*seq))
+            }
+            Io::PoolZero { seq } => {
+                let size = self.shape.segment_bytes();
+                let mut file = self.dir.open(&pool_file(*seq))?;
+                if file.len()? != size {
+                    file.set_len(size)?;
+                }
+                let chunk = usize::try_from(size.min(FILL as u64)).unwrap_or(FILL);
+                let zeros = vec![0u8; chunk];
+                let mut at = 0u64;
+                while at < size {
+                    let n = (size - at).min(zeros.len() as u64) as usize;
+                    file.write_at(at, &zeros[..n])?;
+                    at += n as u64;
+                }
+                self.pool_file = Some((*seq, file));
+                Ok(())
+            }
+            Io::PoolEmpty { seq } => match self.dir.open(&pool_file(*seq)) {
+                Ok(mut file) => {
+                    file.set_len(0)?;
+                    self.pool_file = Some((*seq, file));
+                    Ok(())
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+            Io::PoolUnlink { seqs } => {
+                for seq in seqs {
+                    if self.pool_file.as_ref().is_some_and(|(s, _)| s == seq) {
+                        self.pool_file = None;
+                    }
+                    remove_if_present(&*self.dir, &pool_file(*seq))?;
+                }
+                Ok(())
+            }
             Io::Prepare { seq } => {
                 self.poll_spare();
                 match self.spare {
-                    Spare::Ready(ready) if ready == *seq => Ok(()),
-                    Spare::Preparing { seq: making } if making == *seq => {
+                    Spare::Ready(ready) if ready == *seq => {
+                        self.waited_prepare = false;
+                        Ok(())
+                    }
+                    Spare::Preparing { seq: making, .. } if making == *seq => {
                         self.counters.waited_for_segment += 1;
+                        self.waited_prepare = true;
                         Ok(())
                     }
                     Spare::None => {
                         self.counters.waited_for_segment += 1;
+                        self.waited_prepare = true;
                         self.prepare(*seq);
                         Ok(())
                     }
-                    Spare::Failed { seq: failed } => Err(self.failed(failed)),
-                    _ => Err(io::Error::other(
-                        "the file prepared is not the next segment's",
-                    )),
+                    Spare::Failed { seq: failed } => {
+                        self.waited_prepare = false;
+                        Err(self.failed(failed))
+                    }
+                    _ => {
+                        self.waited_prepare = false;
+                        Err(io::Error::other(
+                            "the file prepared is not the next segment's",
+                        ))
+                    }
                 }
             }
             Io::Quiet => Ok(()),
@@ -654,35 +956,82 @@ impl Disk {
     /// in flight: nothing more was done, and it is to be called again.
     fn settle(&mut self, io: &Io) -> io::Result<bool> {
         match io {
-            Io::Write { seq, .. } if self.polled => match self.file(*seq)?.poll_write_sync() {
-                None => Ok(false),
-                Some((_, result)) => {
-                    self.in_flight = None;
-                    result.map(|()| true)
-                }
-            },
-            Io::Write { seq, .. } | Io::Fill { seq, .. } => {
+            Io::Write { seq, .. } => self.settle_write(*seq),
+            Io::Fill { seq, from } => {
                 self.file(*seq)?.sync()?;
+                self.counters.data_syncs += 1;
+                let written = self
+                    .shape
+                    .segment_bytes()
+                    .saturating_sub(self.shape.at(*from));
+                self.counters.write_through_bytes =
+                    self.counters.write_through_bytes.saturating_add(written);
                 Ok(true)
             }
             Io::SetLen { seq, spare, .. } => match self.file(*seq) {
-                Ok(file) => file.sync().map(|()| true),
+                Ok(file) => {
+                    file.sync()?;
+                    self.counters.data_syncs += 1;
+                    Ok(true)
+                }
                 Err(e) if *spare && e.kind() == io::ErrorKind::NotFound => Ok(true),
                 Err(e) => Err(e),
             },
-            Io::Unlink { .. } | Io::Remove { .. } => {
+            Io::Unlink { .. }
+            | Io::Remove { .. }
+            | Io::PoolRename { .. }
+            | Io::PoolUnlink { .. } => {
                 self.dir.sync()?;
+                self.counters.dir_syncs += 1;
+                Ok(true)
+            }
+            Io::PoolZero { seq } => {
+                let mut file = match self.pool_file.take() {
+                    Some((open_seq, file)) if open_seq == *seq => file,
+                    _ => self.dir.open(&pool_file(*seq))?,
+                };
+                file.sync()?;
+                drop(file);
+                self.counters.data_syncs += 1;
+                self.counters.segments_zeroed += 1;
+                self.counters.write_through_bytes = self
+                    .counters
+                    .write_through_bytes
+                    .saturating_add(self.shape.segment_bytes());
+                if !self.pool.contains(seq) {
+                    self.pool.push_back(*seq);
+                }
+                Ok(true)
+            }
+            Io::PoolEmpty { seq } => {
+                if let Some((open_seq, mut file)) = self.pool_file.take()
+                    && open_seq == *seq
+                {
+                    file.sync()?;
+                    self.counters.data_syncs += 1;
+                }
                 Ok(true)
             }
             Io::Prepare { seq } => {
                 self.poll_spare();
                 match self.spare {
-                    Spare::Ready(ready) if ready == *seq => Ok(true),
+                    Spare::Ready(ready) if ready == *seq => {
+                        if std::mem::take(&mut self.waited_prepare) {
+                            self.counters.append_dir_syncs += 1;
+                        }
+                        Ok(true)
+                    }
                     Spare::Preparing { .. } => Ok(false),
-                    Spare::Failed { seq: failed } => Err(self.failed(failed)),
-                    _ => Err(io::Error::other(
-                        "the file prepared is not the next segment's",
-                    )),
+                    Spare::Failed { seq: failed } => {
+                        self.waited_prepare = false;
+                        Err(self.failed(failed))
+                    }
+                    _ => {
+                        self.waited_prepare = false;
+                        Err(io::Error::other(
+                            "the file prepared is not the next segment's",
+                        ))
+                    }
                 }
             }
             Io::Quiet => {
@@ -861,7 +1210,11 @@ fn push_pieces(shape: Shape, ios: Vec<Io>, out: &mut VecDeque<Piece>) {
                 out.push_back(Piece::RemoveSegs { seqs });
                 out.push_back(Piece::SyncDir);
             }
-            Io::ParkPart { .. }
+            Io::PoolRename { .. }
+            | Io::PoolZero { .. }
+            | Io::PoolEmpty { .. }
+            | Io::PoolUnlink { .. }
+            | Io::ParkPart { .. }
             | Io::ParkSync
             | Io::ParkSyncSingle { .. }
             | Io::ParkEmpty { .. }
@@ -1091,10 +1444,97 @@ type Started = (SegmentStore, Boot, BootStats);
 /// to publish once those steps are durable.
 type ParkedTail = (Vec<Io>, Vec<(u64, park::Parked)>);
 
+/// Outcome of one step of the grouped append pipeline
+/// ([`SegmentStore::step_appends`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppendStep {
+    /// Batches completed or failed by this step, in strict log (FIFO) order:
+    /// `(first_position, outcome)`.
+    pub done: Vec<(u64, DiskDone)>,
+    /// Whether the step is waiting on an in-flight asynchronous write or
+    /// background segment preparation.
+    pub waiting: bool,
+    /// Whether any batch remains queued, in flight, or awaiting its covering
+    /// completion mark.
+    pub active: bool,
+}
+
+/// One validated batch waiting in the grouped append queue.
+struct QueuedAppend {
+    first: u64,
+    header: BatchHeader,
+    units: u32,
+    padded_bytes: usize,
+    frame: Bytes,
+}
+
+/// A wave of contiguous frames written together inside a single segment.
+struct Wave {
+    seq: u64,
+    /// Whether this wave started a new segment file not yet pushed to `segs`.
+    fresh: bool,
+    batches: Vec<Batch>,
+    /// Unit immediately after the last frame of the wave, where its covering
+    /// mark lies.
+    after_frames: u32,
+    /// Sum of `padded_bytes` across `batches`.
+    padded_bytes: usize,
+}
+
+/// A single durable write issued by the grouped append pipeline.
+struct GroupWrite {
+    seq: u64,
+    /// Previously durable wave covered by this write's mark, acknowledged once
+    /// this write settles.
+    covers: Option<Wave>,
+    /// New wave of frames written after the mark, moving to `awaiting_mark`
+    /// once this write settles.
+    carries: Option<Wave>,
+    /// Whether this write's mark closes its segment (`end = segment_units`).
+    closes_segment: bool,
+    /// Whether `covers` rode at the head of a frame-carrying write.
+    shared_mark: bool,
+}
+
+/// The single disk operation currently issued by the grouped append pipeline.
+enum GroupIo {
+    /// Waiting for the next segment file `seq` to finish preparing.
+    Prepare { seq: u64 },
+    /// A durable write issued via `Disk::issue_write`.
+    Write(Box<GroupWrite>),
+}
+
+/// Bounded queue and single-write pipeline for coalesced, mark-sharing appends.
+#[derive(Default)]
+struct AppendGroup {
+    queue: VecDeque<QueuedAppend>,
+    /// Durable frame wave waiting for its covering mark write.
+    awaiting_mark: Option<Wave>,
+    /// Single I/O currently issued and awaiting completion.
+    in_flight: Option<GroupIo>,
+    /// Total unit-padded bytes across `queue`, `awaiting_mark`, and `in_flight`.
+    pending_bytes: usize,
+    /// Total batch count across `queue`, `awaiting_mark`, and `in_flight`.
+    pending_count: usize,
+    /// Logical tail `(last_position, chain_hash)` of the newest batch accepted
+    /// into the pipeline while any batch is pending.
+    enqueued_tip: Option<(u64, u64)>,
+}
+
+impl AppendGroup {
+    fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.awaiting_mark.is_none() && self.in_flight.is_none()
+    }
+}
+
 /// One replica's store, while the replica runs.
 pub struct SegmentStore {
     disk: Disk,
     shared: Arc<Shared>,
+    /// Active segment reuse, data-sync write, and grouping options.
+    config: SegmentConfig,
+    /// Bounded queue and pipeline for grouped appends.
+    group: AppendGroup,
     /// The directory of the replica's snapshots, if it keeps any.
     snapshots: Option<Arc<dyn Dir>>,
     /// The file of the snapshot last read for a peer, checked whole when
@@ -1214,6 +1654,28 @@ impl SegmentStore {
         }
     }
 
+    /// Opens the store with explicit [`SegmentConfig`] options for segment
+    /// reuse, aligned asynchronous data-sync writes, and bounded append
+    /// grouping.
+    ///
+    /// Existing segment directories created without pooling open unchanged.
+    /// Pre-existing `.rpool` files are adopted into the reuse pool up to
+    /// `config.reuse_segments` only after verifying exact segment length and
+    /// all-zero contents; partial, non-zero, duplicate, or excess `.rpool`
+    /// files are emptied and removed durably before returning.
+    pub fn boot_with_config(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        shape: Shape,
+        config: SegmentConfig,
+    ) -> io::Result<(SegmentStore, Boot, BootStats)> {
+        config.validate(shape)?;
+        match Self::start_from(log, meta, shape, config, None, false)? {
+            Some(started) => Ok(started),
+            None => Err(io::Error::other("the start stopped before it was done")),
+        }
+    }
+
     /// A start that returns `None` right after it issued its step number
     /// `stop`, before it made it durable.
     fn start(
@@ -1222,7 +1684,7 @@ impl SegmentStore {
         shape: Shape,
         stop: Option<u64>,
     ) -> io::Result<Option<Started>> {
-        Self::start_from(log, meta, shape, stop, false)
+        Self::start_from(log, meta, shape, SegmentConfig::default(), stop, false)
     }
 
     /// The start, which has marked the superblock as recovering itself if
@@ -1231,6 +1693,7 @@ impl SegmentStore {
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
         shape: Shape,
+        config: SegmentConfig,
         stop: Option<u64>,
         marked: bool,
     ) -> io::Result<Option<Started>> {
@@ -1297,12 +1760,28 @@ impl SegmentStore {
         } else {
             state.commit_lsn.0.max(base).saturating_add(1)
         };
-        let mut seqs: Vec<u64> = log
-            .list()?
-            .iter()
-            .filter_map(|name| segment_of(name))
-            .collect();
+        let listed = log.list()?;
+        let mut seqs: Vec<u64> = listed.iter().filter_map(|name| segment_of(name)).collect();
         seqs.sort_unstable();
+        let mut pool_seqs: Vec<u64> = listed.iter().filter_map(|name| pool_of(name)).collect();
+        pool_seqs.sort_unstable();
+        let mut kept_pool: VecDeque<u64> = VecDeque::new();
+        let mut drop_pool: Vec<(u64, bool)> = Vec::new();
+        for &pseq in &pool_seqs {
+            let mut file = log.open(&pool_file(pseq))?;
+            file.sync()?;
+            let len = file.len()?;
+            let duplicate = seqs.binary_search(&pseq).is_ok();
+            let reusable = !duplicate
+                && kept_pool.len() < config.reuse_segments
+                && len == shape.segment_bytes()
+                && file_is_zero(&*file, len)?;
+            if reusable {
+                kept_pool.push_back(pseq);
+            } else {
+                drop_pool.push((pseq, len > 0));
+            }
+        }
         let mut scans = Vec::with_capacity(seqs.len());
         for &seq in &seqs {
             let mut file = log.open(&segment_file(seq))?;
@@ -1417,7 +1896,7 @@ impl SegmentStore {
             };
             superblock.write(&recovering).map_err(log_io)?;
             drop(superblock);
-            let again = Self::start_from(log, meta, shape, stop, true)?;
+            let again = Self::start_from(log, meta, shape, config, stop, true)?;
             return Ok(again.map(|(store, boot, mut stats)| {
                 stats.untrusted += 1;
                 (store, boot, stats)
@@ -1432,8 +1911,17 @@ impl SegmentStore {
             preparing: None,
             failure: None,
             counters: SegmentCounters::default(),
+            // Keep startup recovery steps synchronous so callers on a simulated
+            // clock never stall inside `boot_with_config`; enable polled async
+            // writes once boot recovery is complete.
             polled: false,
             in_flight: None,
+            in_flight_direct: false,
+            write_buf: Vec::new(),
+            reuse_segments: config.reuse_segments,
+            pool: kept_pool,
+            pool_file: None,
+            waited_prepare: false,
             park: park.clone(),
             parked: BTreeMap::new(),
             parked_parts: BTreeMap::new(),
@@ -1446,6 +1934,16 @@ impl SegmentStore {
             .iter()
             .map(|&seq| Io::Unlink { seq, spare: false })
             .collect();
+        if !drop_pool.is_empty() {
+            let mut drop_seqs = Vec::with_capacity(drop_pool.len());
+            for (pseq, non_empty) in drop_pool {
+                if non_empty {
+                    ios.push(Io::PoolEmpty { seq: pseq });
+                }
+                drop_seqs.push(pseq);
+            }
+            ios.push(Io::PoolUnlink { seqs: drop_seqs });
+        }
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
         for step in &classed.steps {
@@ -1587,9 +2085,13 @@ impl SegmentStore {
             parked: AtomicUsize::new(0),
             park_view: Mutex::new(Arc::default()),
         });
+        let max_seq = seqs.last().copied().unwrap_or(0);
+        let max_pool = pool_seqs.last().copied().unwrap_or(0);
         let mut store = SegmentStore {
             disk,
             shared,
+            config,
+            group: AppendGroup::default(),
             snapshots: None,
             sending: None,
             superblock,
@@ -1609,7 +2111,7 @@ impl SegmentStore {
             hash,
             open,
             tail,
-            fresh_from: seqs.last().map_or(1, |seq| seq.saturating_add(1)),
+            fresh_from: max_seq.max(max_pool).saturating_add(1),
             beyond: classed.beyond.iter().map(|i| scans[*i].seq).collect(),
             park: Park::default(),
             tidy: None,
@@ -1617,7 +2119,7 @@ impl SegmentStore {
         store.publish();
 
         // What a release left behind when a crash cut it short.
-        let (ios, _, leftovers) = store.release(base);
+        let (ios, _, leftovers) = store.release(base, false);
         stats.leftovers = leftovers;
         if !store.disk.carry(&ios, &mut done, stop)? {
             return Ok(None);
@@ -1710,6 +2212,8 @@ impl SegmentStore {
         }
         // Where the units do not show the last batch to be one batch at its
         // own first position, the superblock is not reported.
+        store.disk.pool_file = None;
+        store.disk.polled = config.data_sync_writes;
         let sb_trusted = trusted && classed.shown;
         let area = sb_trusted
             .then(|| store.superblock.area())
@@ -1760,7 +2264,7 @@ impl SegmentStore {
     /// sync, or one file removal), or returns `None` when nothing parked
     /// can move back to the segments.
     pub fn begin_tidy(&mut self) -> Option<Pending> {
-        if self.stopped {
+        if self.stopped || !self.group.is_idle() {
             return None;
         }
         if self.tidy.is_none() {
@@ -1856,6 +2360,77 @@ impl SegmentStore {
         self.tracked = true;
     }
 
+    /// Active options for segment reuse, data-sync writes, and append grouping.
+    pub fn config(&self) -> SegmentConfig {
+        self.config
+    }
+
+    /// Enables asynchronous data-only durable writes via
+    /// [`File::begin_write_sync_from`] with buffers aligned to
+    /// [`File::direct_mem_align`].
+    ///
+    /// On Linux with `io_uring` and a direct-I/O directory, each aligned write
+    /// becomes a single `O_DIRECT` + `RWF_DSYNC` write without a staging copy.
+    /// On buffered `io_uring`, it uses a linked write and `fdatasync`. Without
+    /// `io_uring` it submits write plus `fdatasync` on Linux and `F_FULLFSYNC`
+    /// on macOS.
+    pub fn enable_data_sync_writes(&mut self) {
+        self.disk.polled = true;
+        self.config.data_sync_writes = true;
+    }
+
+    /// Sets how many released segments are kept zero-filled in place (`.rpool`)
+    /// for reuse by future segment rolls. Takes effect on subsequent releases.
+    pub fn set_reuse_segments(&mut self, count: usize) {
+        self.config.reuse_segments = count;
+        self.disk.reuse_segments = count;
+    }
+
+    /// Number of durable, zero-filled pooled segment files ready for reuse.
+    pub fn pooled_segments(&self) -> usize {
+        self.disk.pool.len()
+    }
+
+    /// Begins preparing the next segment file ahead of the append path when no
+    /// spare is currently prepared or being prepared.
+    pub fn warm_spare(&mut self) {
+        if !self.stopped && self.disk.spare == Spare::None && self.group.is_idle() {
+            let next = self.next_seq();
+            self.fresh_from = self.fresh_from.max(next.saturating_add(1));
+            self.disk.prepare(next);
+        }
+    }
+
+    /// Polls any background segment preparation without blocking and returns
+    /// whether a prepared spare segment is ready for immediate use.
+    pub fn poll_spare(&mut self) -> bool {
+        self.disk.poll_spare();
+        matches!(self.disk.spare, Spare::Ready(_))
+    }
+
+    /// Whether a prepared spare segment is currently ready for immediate use.
+    pub fn spare_ready(&self) -> bool {
+        matches!(self.disk.spare, Spare::Ready(_))
+    }
+
+    /// Whether any grouped appends are queued, in flight, or awaiting their
+    /// covering completion mark.
+    pub fn has_pending_appends(&self) -> bool {
+        !self.group.is_idle()
+    }
+
+    /// Number of batches currently queued, in flight, or awaiting their
+    /// covering completion mark in the grouped append pipeline.
+    pub fn pending_append_count(&self) -> usize {
+        self.group.pending_count
+    }
+
+    /// Total unit-padded bytes currently held across queued, in-flight, and
+    /// unmarked batches in the grouped append pipeline.
+    pub fn pending_append_bytes(&self) -> usize {
+        self.group.pending_bytes
+    }
+
     #[cfg(any(test, feature = "simulator"))]
     #[doc(hidden)]
     /// From now on makes each write of the log durable as one
@@ -1867,7 +2442,832 @@ impl SegmentStore {
     /// driver that takes each step as time passes, as the simulated
     /// cluster does, on a disk whose writes and syncs may hang.
     pub fn poll_writes(&mut self) {
-        self.disk.polled = true;
+        self.enable_data_sync_writes();
+    }
+
+    /// Validates and queues a batch for coalesced, mark-sharing writing through
+    /// the grouped append pipeline ([`SegmentStore::step_appends`]).
+    ///
+    /// Does not issue disk I/O immediately so back-to-back callers can enqueue
+    /// multiple waiting batches into a single durable write round. Returns
+    /// [`io::ErrorKind::WouldBlock`] without stopping the store when
+    /// `max_in_flight` or `max_in_flight_bytes` would be exceeded while older
+    /// appends are still pending. Returns [`io::ErrorKind::InvalidInput`]
+    /// without stopping the store when the batch is malformed, breaks position
+    /// or chain order, exceeds a segment or `max_in_flight_bytes`, or cannot
+    /// join the fast segment tail (open end, non-empty park, active un-park,
+    /// or standalone in-flight write).
+    pub fn enqueue_append(&mut self, first: u64, frame: Bytes) -> io::Result<()> {
+        if self.stopped {
+            return Err(io::Error::other("the store has stopped"));
+        }
+        if self.disk.in_flight.is_some() && self.group.in_flight.is_none() {
+            return Err(refuse(
+                "cannot enqueue a grouped append while a standalone write is in flight",
+            ));
+        }
+        let (prev_last, prev_hash) = match self.group.enqueued_tip {
+            Some((last, hash)) => (Some(last), Some(hash)),
+            None => (self.last, self.hash),
+        };
+        let (header, units, padded_bytes) =
+            self.validate_group_append(first, &frame, prev_last, prev_hash)?;
+        if padded_bytes > self.config.max_in_flight_bytes {
+            return Err(refuse(
+                "an append exceeds the configured max_in_flight_bytes budget",
+            ));
+        }
+        let next_bytes = self.group.pending_bytes.checked_add(padded_bytes);
+        if self.group.pending_count >= self.config.max_in_flight
+            || next_bytes.is_none_or(|b| b > self.config.max_in_flight_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "grouped append pipeline is at capacity",
+            ));
+        }
+        self.group.queue.push_back(QueuedAppend {
+            first,
+            header,
+            units,
+            padded_bytes,
+            frame,
+        });
+        self.group.pending_count += 1;
+        self.group.pending_bytes = self.group.pending_bytes.saturating_add(padded_bytes);
+        self.group.enqueued_tip = Some((header.last().0, header.hash()));
+        Ok(())
+    }
+
+    /// Takes one step of the grouped append pipeline: settles the single
+    /// operation currently in flight (if any), acknowledges any wave whose
+    /// covering completion mark just became durable in strict log order, and
+    /// issues the next coalesced write or segment preparation.
+    ///
+    /// A failed write, sync, or segment preparation is never retried: the store
+    /// stops and returns [`DiskDone::Failed`] for every unacknowledged batch in
+    /// input order. Callers must drain pending grouped appends before calling
+    /// [`SegmentStore::begin`] or [`SegmentStore::run`].
+    pub fn step_appends(&mut self) -> AppendStep {
+        if !self.tracked {
+            self.held.clear();
+        }
+        if self.stopped {
+            let done = if self.group.is_idle() {
+                Vec::new()
+            } else {
+                self.fail_group()
+            };
+            return AppendStep {
+                done,
+                waiting: false,
+                active: false,
+            };
+        }
+        let Some(current) = self.group.in_flight.take() else {
+            if self.group.is_idle() {
+                return AppendStep::default();
+            }
+            return match self.issue_next_group_io() {
+                Ok(waiting) => {
+                    if waiting {
+                        self.disk.counters.step_waits += 1;
+                    }
+                    AppendStep {
+                        done: Vec::new(),
+                        waiting,
+                        active: !self.group.is_idle(),
+                    }
+                }
+                Err(_) => AppendStep {
+                    done: self.fail_group(),
+                    waiting: false,
+                    active: false,
+                },
+            };
+        };
+        match current {
+            GroupIo::Prepare { seq } => match self.disk.settle(&Io::Prepare { seq }) {
+                Ok(false) => {
+                    self.group.in_flight = Some(GroupIo::Prepare { seq });
+                    self.disk.counters.step_waits += 1;
+                    AppendStep {
+                        done: Vec::new(),
+                        waiting: true,
+                        active: true,
+                    }
+                }
+                Ok(true) => match self.issue_next_group_io() {
+                    Ok(waiting) => {
+                        if waiting {
+                            self.disk.counters.step_waits += 1;
+                        }
+                        AppendStep {
+                            done: Vec::new(),
+                            waiting,
+                            active: !self.group.is_idle(),
+                        }
+                    }
+                    Err(_) => AppendStep {
+                        done: self.fail_group(),
+                        waiting: false,
+                        active: false,
+                    },
+                },
+                Err(_) => AppendStep {
+                    done: self.fail_group(),
+                    waiting: false,
+                    active: false,
+                },
+            },
+            GroupIo::Write(write) => match self.disk.settle_write(write.seq) {
+                Ok(false) => {
+                    self.group.in_flight = Some(GroupIo::Write(write));
+                    self.disk.counters.step_waits += 1;
+                    AppendStep {
+                        done: Vec::new(),
+                        waiting: true,
+                        active: true,
+                    }
+                }
+                Err(_) => {
+                    self.group.in_flight = Some(GroupIo::Write(write));
+                    AppendStep {
+                        done: self.fail_group(),
+                        waiting: false,
+                        active: false,
+                    }
+                }
+                Ok(true) => {
+                    let GroupWrite {
+                        covers,
+                        carries,
+                        closes_segment,
+                        shared_mark,
+                        ..
+                    } = *write;
+                    let counters = &mut self.disk.counters;
+                    counters.append_syncs += 1;
+                    if let Some(ref wave) = carries {
+                        let k = wave.batches.len() as u64;
+                        counters.frame_writes += 1;
+                        counters.frames += k;
+                        counters.marks_at_head += 1;
+                        counters.groups_submitted += 1;
+                        counters.grouped_batches += k;
+                        counters.max_group_size = counters.max_group_size.max(k);
+                        if shared_mark {
+                            counters.shared_marks += 1;
+                        }
+                    } else {
+                        counters.marks_alone += 1;
+                    }
+                    let mut done = Vec::new();
+                    if let Some(done_wave) = covers {
+                        self.commit_wave(done_wave, closes_segment, &mut done);
+                    } else if closes_segment {
+                        self.tail = None;
+                    }
+                    if let Some(new_wave) = carries {
+                        if new_wave.fresh {
+                            self.disk.spare = Spare::None;
+                            self.disk.preparing = None;
+                            let next = new_wave.seq.saturating_add(1);
+                            self.fresh_from = self.fresh_from.max(next.saturating_add(1));
+                            self.disk.prepare(next);
+                        }
+                        self.group.awaiting_mark = Some(new_wave);
+                    }
+                    if self.group.is_idle() {
+                        self.group.enqueued_tip = None;
+                        self.retain_active_files();
+                        return AppendStep {
+                            done,
+                            waiting: false,
+                            active: false,
+                        };
+                    }
+                    self.retain_active_files();
+                    match self.issue_next_group_io() {
+                        Ok(waiting) => {
+                            if waiting {
+                                self.disk.counters.step_waits += 1;
+                            }
+                            AppendStep {
+                                done,
+                                waiting,
+                                active: !self.group.is_idle(),
+                            }
+                        }
+                        Err(_) => {
+                            done.extend(self.fail_group());
+                            AppendStep {
+                                done,
+                                waiting: false,
+                                active: false,
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    /// Drives the grouped append pipeline until every queued, in-flight, and
+    /// unmarked batch has settled, returning outcomes in strict log order.
+    pub fn flush_appends(&mut self) -> Vec<(u64, DiskDone)> {
+        let mut out = Vec::new();
+        loop {
+            let step = self.step_appends();
+            out.extend(step.done);
+            if !step.active {
+                return out;
+            }
+            if step.waiting {
+                self.disk.wait();
+            }
+        }
+    }
+
+    /// Validates and appends all batches in `appends` using bounded coalesced
+    /// writes and shared completion marks, returning each batch's outcome in
+    /// strict input order.
+    ///
+    /// Invalid inputs are rejected before changing store state or issuing disk
+    /// writes. When `appends` exceeds `max_in_flight` or
+    /// `max_in_flight_bytes`, batches stream into the pipeline as earlier waves
+    /// become durable. On any storage failure, the store halts without retrying
+    /// and reports [`DiskDone::Failed`] for every unacknowledged batch.
+    pub fn run_append_group(
+        &mut self,
+        appends: Vec<(u64, Bytes)>,
+    ) -> io::Result<Vec<(u64, DiskDone)>> {
+        if appends.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.stopped {
+            return Ok(appends
+                .into_iter()
+                .map(|(first, _)| (first, DiskDone::Failed))
+                .collect());
+        }
+        if self.disk.in_flight.is_some() && self.group.in_flight.is_none() {
+            return Err(refuse(
+                "cannot run a grouped append while a standalone write is in flight",
+            ));
+        }
+        let (mut prev_last, mut prev_hash) = match self.group.enqueued_tip {
+            Some((last, hash)) => (Some(last), Some(hash)),
+            None => (self.last, self.hash),
+        };
+        for (first, frame) in &appends {
+            let (header, _, padded_bytes) =
+                self.validate_group_append(*first, frame, prev_last, prev_hash)?;
+            if padded_bytes > self.config.max_in_flight_bytes {
+                return Err(refuse(
+                    "an append exceeds the configured max_in_flight_bytes budget",
+                ));
+            }
+            prev_last = Some(header.last().0);
+            prev_hash = Some(header.hash());
+        }
+        let mut iter = appends.into_iter().peekable();
+        let mut out = Vec::new();
+        loop {
+            while !self.stopped
+                && let Some((first, frame)) = iter.peek()
+            {
+                match self.enqueue_append(*first, frame.clone()) {
+                    Ok(()) => {
+                        let _ = iter.next();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            if self.stopped {
+                out.extend(self.fail_group());
+                for (first, _) in iter {
+                    out.push((first, DiskDone::Failed));
+                }
+                return Ok(out);
+            }
+            let step = self.step_appends();
+            out.extend(step.done);
+            if self.stopped {
+                for (first, _) in iter {
+                    out.push((first, DiskDone::Failed));
+                }
+                return Ok(out);
+            }
+            if !step.active && iter.peek().is_none() {
+                return Ok(out);
+            }
+            if step.waiting {
+                self.disk.wait();
+            }
+        }
+    }
+
+    /// Validates one batch against `prev_last` and `prev_hash` for inclusion in
+    /// the grouped append pipeline.
+    fn validate_group_append(
+        &self,
+        first: u64,
+        frame: &[u8],
+        prev_last: Option<u64>,
+        prev_hash: Option<u64>,
+    ) -> io::Result<(BatchHeader, u32, usize)> {
+        if self.open || !self.park.entries.is_empty() || self.tidy.is_some() {
+            return Err(refuse(
+                "grouped appends require a closed segment tail with no parked batches or active un-park",
+            ));
+        }
+        let shape = self.disk.shape;
+        let header = decode_batch_header(frame).map_err(refuse)?;
+        let ends = first.checked_add(u64::from(header.count)).is_some();
+        if header.first.0 != first || first == 0 || !ends || frame.len() != header.len() {
+            return Err(refuse("an append whose frame is not the batch it names"));
+        }
+        if prev_last.is_some_and(|last| last.checked_add(1) != Some(first)) {
+            return Err(refuse("an append that does not follow the log"));
+        }
+        if prev_hash.is_some_and(|hash| header.parent != hash) {
+            return Err(refuse(
+                "an append whose parent hash does not continue the log",
+            ));
+        }
+        let units = shape.layout.frame_units(header.len());
+        if !frame_fits(1, units, shape.segment_units) {
+            return Err(refuse("an append that does not fit a segment"));
+        }
+        let padded_bytes = (units as usize)
+            .checked_mul(shape.unit())
+            .ok_or_else(|| refuse("append frame size overflows memory"))?;
+        Ok((header, units, padded_bytes))
+    }
+
+    /// Pops contiguous queued batches fitting starting at unit `at` in a
+    /// segment anchored at `seg_first` (or the first popped batch when `None`).
+    fn drain_group_from_queue(&mut self, at: u32, seg_first: Option<u64>) -> Vec<QueuedAppend> {
+        let shape = self.disk.shape;
+        let n = shape.segment_units;
+        let cap = self
+            .config
+            .max_group_batches
+            .min(shape.layout.copies())
+            .max(1);
+        let mut taken = Vec::new();
+        let mut total_units = 0u32;
+        let mut base_first = seg_first;
+        while taken.len() < cap
+            && let Some(front) = self.group.queue.front()
+        {
+            let anchor = base_first.unwrap_or(front.first);
+            let far = front.first.saturating_sub(anchor) > u64::from(u32::MAX);
+            let Some(next_units) = total_units.checked_add(front.units) else {
+                break;
+            };
+            if far || !frame_fits(at, next_units, n) {
+                break;
+            }
+            if let Some(item) = self.group.queue.pop_front() {
+                base_first = Some(anchor);
+                total_units = next_units;
+                taken.push(item);
+            }
+        }
+        taken
+    }
+
+    /// Encodes the write buffer and `Wave` metadata for `taken`, headed by
+    /// `head_mark` (and preceded by the segment header when `fresh`).
+    fn build_wave_bytes(
+        shape: Shape,
+        seq: u64,
+        at: u32,
+        fresh: bool,
+        head_mark: &Mark,
+        taken: &[QueuedAppend],
+    ) -> io::Result<(Vec<u8>, Wave)> {
+        let layout = shape.layout;
+        let total_units: u32 = taken
+            .iter()
+            .try_fold(0u32, |acc, q| acc.checked_add(q.units))
+            .ok_or_else(|| refuse("grouped append wave overflows segment units"))?;
+        let extra = if fresh { 2usize } else { 1usize };
+        let mut bytes = Vec::with_capacity((total_units as usize + extra) * shape.unit());
+        let Some(first_item) = taken.first() else {
+            return Err(io::Error::other("cannot encode an empty append wave"));
+        };
+        if fresh {
+            ReplicaSegment {
+                seq,
+                first: Lsn(first_item.first),
+                size: shape.segment_bytes(),
+                cluster_id: shape.cluster_id,
+                prev_chain_hash: first_item.header.parent,
+            }
+            .encode(layout, &mut bytes);
+        }
+        head_mark.encode(layout, &mut bytes);
+        let mut frame_at = at + 1;
+        let mut batches = Vec::with_capacity(taken.len());
+        let mut padded_bytes = 0usize;
+        for q in taken {
+            encode_replica_frame(&mut bytes, layout, &q.frame).map_err(refuse)?;
+            batches.push(Batch {
+                first: q.first,
+                at: frame_at,
+                units: q.units,
+                header: Some(q.header),
+            });
+            frame_at += q.units;
+            padded_bytes = padded_bytes.saturating_add(q.padded_bytes);
+        }
+        Ok((
+            bytes,
+            Wave {
+                seq,
+                fresh,
+                batches,
+                after_frames: frame_at,
+                padded_bytes,
+            },
+        ))
+    }
+
+    /// Header copies for all headed batches in `wave`, in segment order.
+    fn wave_copies(wave: &Wave) -> Vec<HeaderCopy> {
+        wave.batches
+            .iter()
+            .filter_map(|b| b.header.map(|header| HeaderCopy { unit: b.at, header }))
+            .collect()
+    }
+
+    /// Returns `(last_position, chain_hash)` of the final batch in `wave`.
+    fn wave_end(wave: &Wave) -> io::Result<(u64, u64)> {
+        let Some(h) = wave.batches.last().and_then(|b| b.header) else {
+            return Err(io::Error::other("append wave is missing its last header"));
+        };
+        Ok((h.last().0, h.hash()))
+    }
+
+    /// Issues `write` at unit `at` and records it as `in_flight` even on error
+    /// so `fail_group` fails every covered and carried batch in order.
+    fn issue_group_write(&mut self, write: GroupWrite, at: u32, bytes: &[u8]) -> io::Result<bool> {
+        let seq = write.seq;
+        let res = self.disk.issue_write(seq, at, bytes);
+        self.group.in_flight = Some(GroupIo::Write(Box::new(write)));
+        res.map(|()| false)
+    }
+
+    /// Issues the next write or segment preparation for the grouped append
+    /// pipeline. Returns `Ok(true)` when waiting for a background segment
+    /// preparation.
+    fn issue_next_group_io(&mut self) -> io::Result<bool> {
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        if let Some(prev) = self.group.awaiting_mark.take() {
+            let (through, hash) = match Self::wave_end(&prev) {
+                Ok(end) => end,
+                Err(e) => {
+                    self.group.awaiting_mark = Some(prev);
+                    return Err(e);
+                }
+            };
+            let copies = Self::wave_copies(&prev);
+            let seq = prev.seq;
+            let at = prev.after_frames;
+            if let Some(front) = self.group.queue.front() {
+                let seg_first = if prev.fresh {
+                    prev.batches.first().map(|b| b.first)
+                } else {
+                    self.segs
+                        .last()
+                        .filter(|seg| seg.seq == seq)
+                        .map(|seg| seg.first)
+                };
+                let Some(seg_first) = seg_first else {
+                    self.group.awaiting_mark = Some(prev);
+                    return Err(io::Error::other(
+                        "active segment missing while chaining append wave",
+                    ));
+                };
+                let far = front.first.saturating_sub(seg_first) > u64::from(u32::MAX);
+                if !far && frame_fits(at, front.units, n) {
+                    let taken = self.drain_group_from_queue(at, Some(seg_first));
+                    let total_units: u32 = taken.iter().map(|q| q.units).sum();
+                    let after_frames = at + 1 + total_units;
+                    let mut head = mark(shape, seq, at, after_frames, through, hash, false);
+                    head.copies = copies;
+                    let (bytes, new_wave) =
+                        match Self::build_wave_bytes(shape, seq, at, false, &head, &taken) {
+                            Ok(built) => built,
+                            Err(e) => {
+                                for q in taken.into_iter().rev() {
+                                    self.group.queue.push_front(q);
+                                }
+                                self.group.awaiting_mark = Some(prev);
+                                return Err(e);
+                            }
+                        };
+                    return self.issue_group_write(
+                        GroupWrite {
+                            seq,
+                            covers: Some(prev),
+                            carries: Some(new_wave),
+                            closes_segment: false,
+                            shared_mark: true,
+                        },
+                        at,
+                        &bytes,
+                    );
+                }
+                // Next queued batch rolls to a new segment: cover `prev` and
+                // close `seq` in one durable mark write.
+                let mut closing = mark(shape, seq, at, n, through, hash, false);
+                closing.copies = copies;
+                let mut bytes = Vec::with_capacity(shape.unit());
+                closing.encode(layout, &mut bytes);
+                return self.issue_group_write(
+                    GroupWrite {
+                        seq,
+                        covers: Some(prev),
+                        carries: None,
+                        closes_segment: true,
+                        shared_mark: false,
+                    },
+                    at,
+                    &bytes,
+                );
+            }
+            // Queue is empty: emit a standalone completion mark for `prev`.
+            let mut covers = mark(shape, seq, at, at + 1, through, hash, false);
+            covers.copies = copies;
+            let mut bytes = Vec::with_capacity(shape.unit());
+            covers.encode(layout, &mut bytes);
+            return self.issue_group_write(
+                GroupWrite {
+                    seq,
+                    covers: Some(prev),
+                    carries: None,
+                    closes_segment: false,
+                    shared_mark: false,
+                },
+                at,
+                &bytes,
+            );
+        }
+
+        let Some((front_first, front_parent, front_units)) = self
+            .group
+            .queue
+            .front()
+            .map(|q| (q.first, q.header.parent, q.units))
+        else {
+            self.group.enqueued_tip = None;
+            self.retain_active_files();
+            return Ok(false);
+        };
+        if let Some((seq, seg_first, at)) = self
+            .segs
+            .last()
+            .zip(self.tail)
+            .map(|(seg, at)| (seg.seq, seg.first, at))
+        {
+            let far = front_first.saturating_sub(seg_first) > u64::from(u32::MAX);
+            if far || !frame_fits(at, front_units, n) {
+                let mut bytes = Vec::with_capacity(shape.unit());
+                mark(shape, seq, at, n, front_first - 1, front_parent, false)
+                    .encode(layout, &mut bytes);
+                return self.issue_group_write(
+                    GroupWrite {
+                        seq,
+                        covers: None,
+                        carries: None,
+                        closes_segment: true,
+                        shared_mark: false,
+                    },
+                    at,
+                    &bytes,
+                );
+            }
+            let taken = self.drain_group_from_queue(at, Some(seg_first));
+            let total_units: u32 = taken.iter().map(|q| q.units).sum();
+            let after_frames = at + 1 + total_units;
+            let head = mark(
+                shape,
+                seq,
+                at,
+                after_frames,
+                front_first - 1,
+                front_parent,
+                false,
+            );
+            let (bytes, new_wave) =
+                match Self::build_wave_bytes(shape, seq, at, false, &head, &taken) {
+                    Ok(built) => built,
+                    Err(e) => {
+                        for q in taken.into_iter().rev() {
+                            self.group.queue.push_front(q);
+                        }
+                        return Err(e);
+                    }
+                };
+            return self.issue_group_write(
+                GroupWrite {
+                    seq,
+                    covers: None,
+                    carries: Some(new_wave),
+                    closes_segment: false,
+                    shared_mark: false,
+                },
+                at,
+                &bytes,
+            );
+        }
+
+        // Start a fresh segment file (zero wait / zero directory sync when
+        // already prepared ahead or reused from the pool).
+        let seq = self.next_seq();
+        self.disk.poll_spare();
+        match self.disk.spare {
+            Spare::Ready(ready) if ready == seq => {
+                let taken = self.drain_group_from_queue(1, None);
+                let total_units: u32 = taken.iter().map(|q| q.units).sum();
+                let after_frames = 2 + total_units;
+                let head = mark(
+                    shape,
+                    seq,
+                    1,
+                    after_frames,
+                    front_first - 1,
+                    front_parent,
+                    false,
+                );
+                let (bytes, new_wave) =
+                    match Self::build_wave_bytes(shape, seq, 1, true, &head, &taken) {
+                        Ok(built) => built,
+                        Err(e) => {
+                            for q in taken.into_iter().rev() {
+                                self.group.queue.push_front(q);
+                            }
+                            return Err(e);
+                        }
+                    };
+                self.issue_group_write(
+                    GroupWrite {
+                        seq,
+                        covers: None,
+                        carries: Some(new_wave),
+                        closes_segment: false,
+                        shared_mark: false,
+                    },
+                    0,
+                    &bytes,
+                )
+            }
+            Spare::Preparing { seq: making, .. } if making == seq => {
+                self.disk.issue(&Io::Prepare { seq })?;
+                self.group.in_flight = Some(GroupIo::Prepare { seq });
+                Ok(true)
+            }
+            Spare::None => {
+                self.disk.issue(&Io::Prepare { seq })?;
+                self.group.in_flight = Some(GroupIo::Prepare { seq });
+                Ok(true)
+            }
+            Spare::Failed { seq: failed } => Err(self.disk.failed(failed)),
+            _ => Err(io::Error::other(
+                "the file prepared is not the next segment's",
+            )),
+        }
+    }
+
+    /// Publishes and acknowledges a wave whose covering mark is now durable.
+    fn commit_wave(&mut self, wave: Wave, closes_segment: bool, done: &mut Vec<(u64, DiskDone)>) {
+        let n = self.disk.shape.segment_units as usize;
+        let count = wave.batches.len();
+        let mut list = wave.fresh;
+        if wave.fresh
+            && let Some(first_batch) = wave.batches.first()
+        {
+            self.segs.push(Seg {
+                seq: wave.seq,
+                first: first_batch.first,
+                batches: Vec::new(),
+                index: SegIndex::of(wave.seq, first_batch.first, &[], n),
+            });
+        }
+        if let Some(seg) = self.segs.last_mut() {
+            for &batch in &wave.batches {
+                seg.batches.push(batch);
+                if !seg.index.push(&batch) {
+                    seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n);
+                    list = true;
+                }
+            }
+        }
+        if list {
+            self.publish();
+        }
+        for batch in &wave.batches {
+            if let Some(header) = batch.header {
+                self.last = Some(header.last().0);
+                self.hash = Some(header.hash());
+                self.held.push(Held::Durable {
+                    first: batch.first,
+                    hash: header.hash(),
+                });
+            }
+            done.push((batch.first, DiskDone::Done));
+        }
+        self.open = false;
+        self.tail = if closes_segment {
+            None
+        } else {
+            Some(wave.after_frames + 1)
+        };
+        self.publish_end();
+        self.stats.appended += count as u64;
+        if !self.park.entries.is_empty() {
+            self.refresh_park_age();
+        }
+        self.group.pending_count = self.group.pending_count.saturating_sub(count);
+        self.group.pending_bytes = self.group.pending_bytes.saturating_sub(wave.padded_bytes);
+    }
+
+    /// Halts the store after a storage failure in the grouped append pipeline
+    /// without retrying and fails every unacknowledged batch in FIFO order.
+    fn fail_group(&mut self) -> Vec<(u64, DiskDone)> {
+        let mut out = Vec::with_capacity(self.group.pending_count);
+        let in_flight = self.group.in_flight.take();
+        let awaiting = self.group.awaiting_mark.take();
+        match in_flight {
+            Some(GroupIo::Write(write)) => {
+                if let Some(covers) = write.covers {
+                    out.extend(
+                        covers
+                            .batches
+                            .into_iter()
+                            .map(|b| (b.first, DiskDone::Failed)),
+                    );
+                }
+                if let Some(wait) = awaiting {
+                    out.extend(
+                        wait.batches
+                            .into_iter()
+                            .map(|b| (b.first, DiskDone::Failed)),
+                    );
+                }
+                if let Some(carries) = write.carries {
+                    out.extend(
+                        carries
+                            .batches
+                            .into_iter()
+                            .map(|b| (b.first, DiskDone::Failed)),
+                    );
+                }
+            }
+            Some(GroupIo::Prepare { .. }) | None => {
+                if let Some(wait) = awaiting {
+                    out.extend(
+                        wait.batches
+                            .into_iter()
+                            .map(|b| (b.first, DiskDone::Failed)),
+                    );
+                }
+            }
+        }
+        for q in self.group.queue.drain(..) {
+            out.push((q.first, DiskDone::Failed));
+        }
+        self.group.pending_count = 0;
+        self.group.pending_bytes = 0;
+        self.group.enqueued_tip = None;
+        self.disk.in_flight = None;
+        self.disk.in_flight_direct = false;
+        self.disk.waited_prepare = false;
+        if !self.stopped {
+            self.stats.failed += 1;
+            self.stopped = true;
+        }
+        out
+    }
+
+    /// Keeps open only the last published segment file and any segment still
+    /// referenced by an active grouped append wave.
+    fn retain_active_files(&mut self) {
+        let last = self.segs.last().map(|seg| seg.seq);
+        let awaiting = self.group.awaiting_mark.as_ref().map(|w| w.seq);
+        let flying = match &self.group.in_flight {
+            Some(GroupIo::Write(write)) => Some(write.seq),
+            _ => None,
+        };
+        self.disk
+            .files
+            .retain(|seq, _| Some(*seq) == last || Some(*seq) == awaiting || Some(*seq) == flying);
     }
 
     /// The changes in which batches it holds durable since this was last
@@ -2018,6 +3418,11 @@ impl SegmentStore {
     }
 
     fn job(&mut self, op: DiskOp) -> io::Result<Job> {
+        if !self.group.is_idle() {
+            return Err(refuse(
+                "cannot start another operation while grouped appends are pending",
+            ));
+        }
         if self.needs_finish_tidy(&op) {
             return Ok(Job::FinishTidy { op: Some(op) });
         }
@@ -2170,7 +3575,10 @@ impl SegmentStore {
                             self.disk.file(seq)?.write_at(offset, &bytes)?;
                         }
                         Piece::SyncSeg { seq, spare } => match self.disk.file(seq) {
-                            Ok(file) => file.sync()?,
+                            Ok(file) => {
+                                file.sync()?;
+                                self.disk.counters.data_syncs += 1;
+                            }
                             Err(e) if spare && e.kind() == io::ErrorKind::NotFound => {}
                             Err(e) => return Err(e),
                         },
@@ -2188,6 +3596,7 @@ impl SegmentStore {
                         }
                         Piece::SyncDir => {
                             self.disk.dir.sync()?;
+                            self.disk.counters.dir_syncs += 1;
                         }
                         Piece::ParkEmpty { first } => {
                             self.disk.parked(first)?.set_len(0)?;
@@ -2453,7 +3862,7 @@ impl SegmentStore {
         let hidden_dup = self
             .last_seg_batch()
             .is_some_and(|b| b.first <= new_base && self.is_hidden_tail(b.first));
-        let (mut ios, hidden, _) = self.release(upto);
+        let (mut ios, hidden, _) = self.release(upto, self.disk.reuse_segments > 0);
         let base = self.base;
         if self.park.entries.is_empty() {
             self.stats.released += hidden;
@@ -3419,7 +4828,7 @@ impl SegmentStore {
                 }
                 (self.last, self.hash, self.open, self.tail) = (Some(after), hash, false, tail);
                 self.publish();
-                let (more, _, _) = self.release(self.base);
+                let (more, _, _) = self.release(self.base, false);
                 ios.extend(more);
                 return ios;
             }
@@ -3559,7 +4968,7 @@ impl SegmentStore {
         self.publish();
         // What is left may hold nothing above the last position released:
         // it goes as a release would have taken it.
-        let (more, _, _) = self.release(self.base);
+        let (more, _, _) = self.release(self.base, false);
         ios.extend(more);
         ios
     }
@@ -3577,7 +4986,7 @@ impl SegmentStore {
     /// Returns the removals, how many batches it hid, and how many batches
     /// the segments it removes hold. A start and a cut call it too, with
     /// the position already released.
-    fn release(&mut self, upto: u64) -> (Vec<Io>, u64, u64) {
+    fn release(&mut self, upto: u64, allow_pool: bool) -> (Vec<Io>, u64, u64) {
         let old = self.base;
         let base = old.max(upto);
         if base > old {
@@ -3592,10 +5001,10 @@ impl SegmentStore {
             }
         }
         self.base = base;
-        // Readers are turned away before anything goes.
+        // Readers are turned away before anything goes or is recycled.
         self.shared
             .start
-            .store(base.saturating_add(1), Ordering::Release);
+            .store(base.saturating_add(1), Ordering::SeqCst);
         let relabelled = self.relabel(base);
         let (mut hidden, mut above, mut any) = (0, false, false);
         for batch in self.segs.iter().flat_map(|seg| &seg.batches) {
@@ -3633,20 +5042,43 @@ impl SegmentStore {
         } else {
             Vec::new()
         };
-        let seqs: Vec<u64> = beyond
-            .into_iter()
-            .chain(removed.iter().map(|seg| seg.seq))
-            .collect();
-        let mut ios: Vec<Io> = seqs
-            .iter()
-            .map(|&seq| Io::SetLen {
+        let mut ios = Vec::new();
+        if allow_pool && beyond.is_empty() && self.disk.reuse_segments > 0 {
+            let mut planned_pool = self.disk.pool.len();
+            let mut unlink_seqs = Vec::new();
+            for seg in &removed {
+                if planned_pool < self.disk.reuse_segments && !self.disk.pool.contains(&seg.seq) {
+                    // Rename lowest-first with a directory sync before zeroing
+                    // in place so written-through extents remain allocated and
+                    // every crash state leaves a contiguous `.rseg` suffix.
+                    ios.push(Io::PoolRename { seq: seg.seq });
+                    ios.push(Io::PoolZero { seq: seg.seq });
+                    planned_pool += 1;
+                } else {
+                    ios.push(Io::SetLen {
+                        seq: seg.seq,
+                        units: 0,
+                        spare: false,
+                    });
+                    unlink_seqs.push(seg.seq);
+                }
+            }
+            if !unlink_seqs.is_empty() {
+                ios.push(Io::Remove { seqs: unlink_seqs });
+            }
+        } else {
+            let seqs: Vec<u64> = beyond
+                .into_iter()
+                .chain(removed.iter().map(|seg| seg.seq))
+                .collect();
+            ios.extend(seqs.iter().map(|&seq| Io::SetLen {
                 seq,
                 units: 0,
                 spare: false,
-            })
-            .collect();
-        if !seqs.is_empty() {
-            ios.push(Io::Remove { seqs });
+            }));
+            if !seqs.is_empty() {
+                ios.push(Io::Remove { seqs });
+            }
         }
         let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
         if all {
@@ -4202,6 +5634,7 @@ impl SegmentStore {
             Job::Tidy => {
                 if !self.step_tidy_piece()? {
                     pending.waiting = true;
+                    self.disk.counters.step_waits += 1;
                     return Ok(None);
                 }
                 Ok(Some(DiskDone::Done))
@@ -4210,6 +5643,7 @@ impl SegmentStore {
                 if self.tidy.is_some() {
                     if !self.step_tidy_piece()? {
                         pending.waiting = true;
+                        self.disk.counters.step_waits += 1;
                     }
                     return Ok(None);
                 }
@@ -4230,6 +5664,7 @@ impl SegmentStore {
                 if self.tidy.is_some() {
                     if !self.step_tidy_piece()? {
                         pending.waiting = true;
+                        self.disk.counters.step_waits += 1;
                     }
                     return Ok(None);
                 }
@@ -4344,6 +5779,7 @@ impl SegmentStore {
                     };
                     if !settled {
                         pending.waiting = true;
+                        self.disk.counters.step_waits += 1;
                         return Ok(None);
                     }
                     *at += 1;
@@ -4716,10 +6152,13 @@ impl SegmentReader {
             }
         }
         match got {
+            Got::Hit(_) if lsn < self.shared.start.load(Ordering::SeqCst) => {
+                Err(LogError::OutOfRange(Lsn(lsn)))
+            }
             Got::Hit(header) => Ok(Some(header)),
             Got::Nothing => Ok(None),
-            // A reader that was inside a released segment says so.
-            Got::Bad(..) if lsn < self.shared.start.load(Ordering::Acquire) => {
+            // A reader that was inside a released or recycled segment says so.
+            Got::Bad(..) if lsn < self.shared.start.load(Ordering::SeqCst) => {
                 Err(LogError::OutOfRange(Lsn(lsn)))
             }
             Got::Bad(first, detail) => Err(LogError::Corrupt {
@@ -13646,6 +15085,12 @@ mod tests {
                 counters: SegmentCounters::default(),
                 polled: false,
                 in_flight: None,
+                in_flight_direct: false,
+                write_buf: Vec::new(),
+                reuse_segments: 0,
+                pool: VecDeque::new(),
+                pool_file: None,
+                waited_prepare: false,
                 park: park.clone(),
                 parked: BTreeMap::new(),
                 parked_parts: BTreeMap::new(),
