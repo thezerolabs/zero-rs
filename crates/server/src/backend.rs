@@ -1,5 +1,7 @@
 //! The gateway's backend in a server: an edge port of the runtime.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use zr_core::{
     App, BlobRef, CodecError, IdemDomain, IdemKey, PartitionId, PartitionRule, Promise, Refusal,
@@ -9,10 +11,102 @@ use zr_gateway::message::Promised;
 use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
 use zr_runtime::{EdgeEvent, EdgePort, EdgeRelease, Origin, Outcome};
 
-/// Decodes admitted messages on the edge core and queues them on the edge
-/// port.
+use crate::dock::{Dock, PlaceGuard, ReserveError};
+
+/// Decodes admitted messages on the serving core (an edge thread, or a
+/// partition thread when running as a resident) and queues them on its port.
 pub(crate) struct EdgeBackend<A: App> {
-    pub(crate) port: EdgePort<A>,
+    port: Option<EdgePort<A>>,
+    /// Per-partition docks shared with every edge thread when
+    /// `attach_to_partitions` is enabled; `None` on residents or when off.
+    pub(crate) docks: Option<Arc<[Arc<Dock>]>>,
+    /// Whether the connection currently being driven may advertise
+    /// `CAP_AFFINE` in its native hello.
+    pub(crate) allow_attach: bool,
+    /// Whether the connection currently being driven may be handed over to a
+    /// partition resident (`Phase::Running`, `Upgrade::No`, unpooled).
+    pub(crate) can_attach_conn: bool,
+    /// Whether the owning edge is draining for shutdown.
+    pub(crate) draining: bool,
+    /// Pending hand-over reserved during `Carrier::drive`, taken immediately
+    /// afterward by `Edge::serve`.
+    pub(crate) pending_attach: Option<(u64, PartitionId, PlaceGuard)>,
+    /// Cumulative requests routed by a partition resident to a partition other
+    /// than its own.
+    pub(crate) foreign_routed: u64,
+}
+
+impl<A: App> EdgeBackend<A> {
+    /// Wraps `port` with optional per-partition attach `docks`.
+    pub(crate) fn new(port: EdgePort<A>, docks: Option<Arc<[Arc<Dock>]>>) -> EdgeBackend<A> {
+        EdgeBackend {
+            port: Some(port),
+            docks,
+            allow_attach: false,
+            can_attach_conn: false,
+            draining: false,
+            pending_attach: None,
+            foreign_routed: 0,
+        }
+    }
+
+    /// Takes ownership of the underlying port during clean resident shutdown
+    /// so it can be returned to the runtime's reusable pool.
+    pub(crate) fn take_port(&mut self) -> Option<EdgePort<A>> {
+        self.port.take()
+    }
+
+    /// Flushes queued cross-partition sends on the underlying port.
+    pub(crate) fn flush_port(&mut self) {
+        if let Some(port) = &mut self.port {
+            port.flush();
+        }
+    }
+
+    /// Pops the next outcome and optional release metadata from the port.
+    pub(crate) fn poll_released(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
+        self.port.as_mut().and_then(EdgePort::poll_released)
+    }
+
+    /// Number of held subscription drops/unsubscribes waiting at the port.
+    pub(crate) fn undropped(&self) -> usize {
+        self.port.as_ref().map_or(0, EdgePort::undropped)
+    }
+
+    /// Prepares the port for sleep (`EdgePort::sleep`).
+    pub(crate) fn sleep_port(&mut self) -> bool {
+        self.port.as_mut().is_some_and(EdgePort::sleep)
+    }
+
+    /// Marks the port awake again (`EdgePort::awake`).
+    pub(crate) fn awake_port(&self) {
+        if let Some(port) = &self.port {
+            port.awake();
+        }
+    }
+
+    /// Drops a subscription directly on the port (used when capping an
+    /// oversize push during budgeted hand-out).
+    pub(crate) fn drop_subscription_raw(&mut self, conn: u64, request: RequestId, key: Bytes) {
+        if let Some(port) = &mut self.port {
+            let _ = port.drop_subscription(conn, request, key);
+        }
+    }
+
+    /// Consumes a pending partition hand-over reserved during `Carrier::drive`.
+    pub(crate) fn take_pending_attach(&mut self) -> Option<(u64, PartitionId, PlaceGuard)> {
+        self.pending_attach.take()
+    }
+
+    /// Counts a request routed on a partition resident when `target` is a
+    /// different partition than the resident's own.
+    fn note_route_partition(&mut self, target: PartitionId) {
+        if let Some(own) = self.port.as_ref().and_then(EdgePort::resident_partition)
+            && target != own
+        {
+            self.foreign_routed = self.foreign_routed.saturating_add(1);
+        }
+    }
 }
 
 fn codec_refusal(error: CodecError) -> Refusal {
@@ -23,17 +117,25 @@ fn codec_refusal(error: CodecError) -> Refusal {
     }
 }
 
+fn port_closed_refusal() -> Refusal {
+    Refusal::new(RefusalCode::Stopped, "the serving port is closed")
+}
+
 impl<A: App> Backend for EdgeBackend<A> {
     fn partition_of(&self, key: &[u8]) -> PartitionId {
-        self.port.partition_of(key)
+        self.port.as_ref().map_or(0, |port| port.partition_of(key))
     }
 
     fn partition_rule(&self) -> PartitionRule {
-        self.port.partition_rule()
+        self.port
+            .as_ref()
+            .map_or(PartitionRule::WholeKey, EdgePort::partition_rule)
     }
 
     fn derive_idem(&self, domain: IdemDomain, input: &[u8]) -> IdemKey {
-        self.port.derive_idem(domain, input)
+        self.port
+            .as_ref()
+            .map_or(IdemKey(0), |port| port.derive_idem(domain, input))
     }
 
     fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
@@ -52,26 +154,30 @@ impl<A: App> Backend for EdgeBackend<A> {
             tenant,
             ..
         } = message;
+        let Some(port) = &mut self.port else {
+            return Err(port_closed_refusal());
+        };
+        let is_resident = port.resident_partition().is_some();
         let name = std::str::from_utf8(&name).unwrap_or("");
-        match kind {
+        let target = match kind {
             Kind::Command => {
-                let command = self
-                    .port
+                let command = port
                     .app()
                     .decode_command(name, &payload)
                     .map_err(codec_refusal)?;
+                let target = is_resident.then(|| port.partition_of(&key));
                 let origin = Origin::new(key, principal, tenant);
-                self.port
-                    .command_with(conn, request, origin, idem, command, promise)
+                port.command_with(conn, request, origin, idem, command, promise)?;
+                target
             }
             Kind::Query => {
-                let query = self
-                    .port
+                let query = port
                     .app()
                     .decode_query(name, &payload)
                     .map_err(codec_refusal)?;
+                let target = is_resident.then(|| port.partition_of(&key));
                 let origin = Origin::new(key, principal, tenant);
-                self.port.query_with(
+                port.query_with(
                     conn,
                     request,
                     origin,
@@ -79,12 +185,18 @@ impl<A: App> Backend for EdgeBackend<A> {
                     after_incarnation,
                     query,
                     promise,
-                )
+                )?;
+                target
             }
-            Kind::Signal => self.port.signal_for(conn, request, tenant, key, payload),
+            Kind::Signal => {
+                let target = is_resident.then(|| port.partition_of(&key));
+                port.signal_for(conn, request, tenant, key, payload)?;
+                target
+            }
             Kind::Subscribe => {
+                let target = is_resident.then(|| port.partition_of(&key));
                 let after = after.map(|at| at.mark());
-                self.port.subscribe_with(
+                port.subscribe_with(
                     conn,
                     request,
                     tenant,
@@ -92,9 +204,14 @@ impl<A: App> Backend for EdgeBackend<A> {
                     after,
                     after_incarnation,
                     promise,
-                )
+                )?;
+                target
             }
-            Kind::Unsubscribe => self.port.unsubscribe_for(conn, request, tenant, key),
+            Kind::Unsubscribe => {
+                let target = is_resident.then(|| port.partition_of(&key));
+                port.unsubscribe_for(conn, request, tenant, key)?;
+                target
+            }
             Kind::WaitDurable => {
                 let pos = after
                     .ok_or_else(|| {
@@ -104,8 +221,8 @@ impl<A: App> Backend for EdgeBackend<A> {
                 let incarnation = after_incarnation.ok_or_else(|| {
                     codec_refusal(CodecError::new("a wait durable names no incarnation"))
                 })?;
-                self.port
-                    .wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)
+                port.wait_durable(conn, request, tenant, pos.partition, incarnation, pos.lsn)?;
+                is_resident.then_some(pos.partition)
             }
             Kind::Boundaries => {
                 let pos = after
@@ -113,16 +230,22 @@ impl<A: App> Backend for EdgeBackend<A> {
                         codec_refusal(CodecError::new("a boundaries request names no partition"))
                     })?
                     .position();
-                self.port
-                    .boundaries(conn, request, tenant, pos.partition, after_incarnation)
+                port.boundaries(conn, request, tenant, pos.partition, after_incarnation)?;
+                is_resident.then_some(pos.partition)
             }
+        };
+        if let Some(target) = target {
+            self.note_route_partition(target);
         }
+        Ok(())
     }
 
     fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes) {
         // A drop that finds the queue full is kept by the port and sent
         // again, so it is never lost.
-        let _sent_now = self.port.drop_subscription(conn, request, key);
+        if let Some(port) = &mut self.port {
+            let _sent_now = port.drop_subscription(conn, request, key);
+        }
     }
 
     fn store_blob(
@@ -132,7 +255,16 @@ impl<A: App> Backend for EdgeBackend<A> {
         tenant: Bytes,
         data: Bytes,
     ) -> Result<(), Refusal> {
-        self.port.store_blob_for(conn, request, tenant, data)
+        let Some(port) = &mut self.port else {
+            return Err(port_closed_refusal());
+        };
+        if port.resident_partition().is_some() {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "blob frames are not allowed on an attached connection",
+            ));
+        }
+        port.store_blob_for(conn, request, tenant, data)
     }
 
     fn load_blob(
@@ -142,7 +274,89 @@ impl<A: App> Backend for EdgeBackend<A> {
         tenant: Bytes,
         blob: BlobRef,
     ) -> Result<(), Refusal> {
-        self.port.load_blob_for(conn, request, tenant, blob)
+        let Some(port) = &mut self.port else {
+            return Err(port_closed_refusal());
+        };
+        if port.resident_partition().is_some() {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "blob frames are not allowed on an attached connection",
+            ));
+        }
+        port.load_blob_for(conn, request, tenant, blob)
+    }
+
+    fn attach(&mut self, conn: u64, partition: PartitionId) -> Result<(), Refusal> {
+        let Some(port) = &self.port else {
+            return Err(port_closed_refusal());
+        };
+        let Some(docks) = self.docks.as_ref() else {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "partition-affine connections are not enabled",
+            ));
+        };
+        if self.draining {
+            return Err(Refusal::new(
+                RefusalCode::ShuttingDown,
+                "the server is shutting down",
+            ));
+        }
+        if !self.can_attach_conn {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "this connection cannot attach to a partition",
+            ));
+        }
+        if self.pending_attach.is_some() {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "an attach hand-over is already pending",
+            ));
+        }
+        let Some(dock) = docks.get(partition as usize) else {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                format!("partition {partition} does not exist"),
+            ));
+        };
+        if port.is_stopped(partition) {
+            return Err(Refusal::new(
+                RefusalCode::Stopped,
+                format!("partition {partition} has stopped"),
+            ));
+        }
+        let guard = match dock.reserve() {
+            Ok(guard) => guard,
+            Err(ReserveError::Full) => {
+                let mut refusal = Refusal::overloaded(10);
+                refusal.detail =
+                    format!("partition {partition} already holds its maximum attached connections");
+                return Err(refusal);
+            }
+            Err(ReserveError::ShuttingDown) => {
+                return Err(Refusal::new(
+                    RefusalCode::ShuttingDown,
+                    "the server is shutting down",
+                ));
+            }
+            Err(ReserveError::Closed) => {
+                return Err(Refusal::new(
+                    RefusalCode::Stopped,
+                    format!("partition {partition}'s resident is no longer running"),
+                ));
+            }
+        };
+        self.pending_attach = Some((conn, partition, guard));
+        Ok(())
+    }
+
+    fn partitions(&self) -> Option<u32> {
+        self.port.as_ref().map(EdgePort::partitions)
+    }
+
+    fn supports_attach(&self) -> bool {
+        self.docks.is_some() && self.allow_attach
     }
 }
 

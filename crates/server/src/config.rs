@@ -1177,6 +1177,21 @@ pub struct ServerConfig {
     /// [`ServerConfig::DEFAULT_SHM_SOCKET_MODE`] (`0o600`, owner read/write
     /// only). Must be in `1..=0o777`.
     pub shm_socket_mode: u32,
+    /// Whether native TCP/TLS (`zr1`) connections may attach to a partition's
+    /// serving thread via the partition-affine capability and `ATTACH` frame.
+    ///
+    /// Off (`false`) by default. When enabled, the server mounts a resident on
+    /// every partition thread, reserves one reusable resident port per
+    /// partition from the runtime's `max_edges`, and builds check instances for
+    /// both edges and partition residents (`edges + partitions` total).
+    pub attach_to_partitions: bool,
+    /// Maximum number of attached connections one partition may hold at once
+    /// (waiting in its dock or adopted on its thread) when
+    /// [`ServerConfig::attach_to_partitions`] is enabled.
+    ///
+    /// Defaults to [`ServerConfig::DEFAULT_MAX_ATTACHED`] (`1_024`). Must be at
+    /// least `1` when [`ServerConfig::attach_to_partitions`] is `true`.
+    pub max_attached: usize,
 }
 
 impl ServerConfig {
@@ -1195,6 +1210,8 @@ impl ServerConfig {
     pub const DEFAULT_SHM_MAX_FRAME: usize = DEFAULT_MAX_FRAME;
     /// Default POSIX permission mode for the shared-memory Unix socket (`0o600`).
     pub const DEFAULT_SHM_SOCKET_MODE: u32 = 0o600;
+    /// Default maximum attached connections per partition (1,024).
+    pub const DEFAULT_MAX_ATTACHED: usize = 1_024;
 
     /// Shared-memory ring configuration derived from [`ServerConfig::shm_ring_bytes`]
     /// and [`ServerConfig::shm_max_frame`].
@@ -1352,6 +1369,11 @@ impl ServerConfig {
                     self.shm_socket_mode
                 )));
             }
+        }
+        if self.attach_to_partitions && self.max_attached == 0 {
+            return Err(ServerError::Config(
+                "max_attached must be at least 1 when attach_to_partitions is enabled".into(),
+            ));
         }
         let native = self
             .listeners
@@ -1645,6 +1667,8 @@ impl Default for ServerConfig {
             shm_wake: None,
             shm_peer_uid: PeerUidRule::SameAsOwner,
             shm_socket_mode: Self::DEFAULT_SHM_SOCKET_MODE,
+            attach_to_partitions: false,
+            max_attached: Self::DEFAULT_MAX_ATTACHED,
         }
     }
 }
@@ -2253,5 +2277,30 @@ mod tests {
                 .to_string()
                 .contains("wire.max_frame")
         );
+    }
+
+    #[test]
+    fn attach_to_partitions_defaults_and_validation() {
+        let mut config = ServerConfig::default();
+        assert!(!config.attach_to_partitions);
+        assert_eq!(config.max_attached, ServerConfig::DEFAULT_MAX_ATTACHED);
+        assert_eq!(config.max_attached, 1_024);
+        config.check_limits().unwrap();
+
+        config.max_attached = 0;
+        // Ignored while attach_to_partitions is off.
+        config.check_limits().unwrap();
+
+        config.attach_to_partitions = true;
+        assert!(
+            config
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("max_attached")
+        );
+
+        config.max_attached = 1;
+        config.check_limits().unwrap();
     }
 }

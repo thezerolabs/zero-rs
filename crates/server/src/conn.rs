@@ -547,6 +547,27 @@ impl Conn {
         self.set_flag(FLAG_WRITE_QUEUED, on);
     }
 
+    /// Resets per-edge scheduling flags and updates the gateway connection id
+    /// when a partition resident adopts this connection from its dock.
+    ///
+    /// Edge-triggered poller registrations do not re-emit readiness for bytes
+    /// that arrived while the socket was between pollers, so both `readable`
+    /// and `writable` are reset to `true`. Clearing `queued` and `filed`
+    /// guarantees the resident's ready queue and timer set accept the
+    /// connection afresh.
+    pub(crate) fn reset_for_adoption(&mut self, new_id: u64) {
+        self.state.set_id(new_id);
+        self.queued = false;
+        self.filed = None;
+        self.readable = true;
+        self.writable = true;
+        self.flags &= !(FLAG_READ_WAITING
+            | FLAG_WRITE_WAITING
+            | FLAG_BUDGET_WRITABLE
+            | FLAG_BUDGET_READABLE
+            | FLAG_WRITE_QUEUED);
+    }
+
     /// Reads what the socket has, up to `allowance` (or `READ_BUDGET` when
     /// `None`), into the link or the sniff buffer. When `allowance` is `Some`,
     /// performs at most one completed `read` call (`Some(0)` performs no call

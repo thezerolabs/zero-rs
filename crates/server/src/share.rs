@@ -2,8 +2,37 @@
 //! share of the server's memory budget in place of the whole budget.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos, Refusal, Timestamp};
+use zr_core::{BlobRef, Nanos, PartitionId, Refusal, Timestamp};
 use zr_gateway::{Budget, Dispatch, Message, RequestId, SharedCredential};
+
+/// Per-turn decoded-frame and request intake allowance shared across
+/// connections served in one budgeted take-in turn.
+#[derive(Debug)]
+pub(crate) struct FrameAllowance {
+    /// Remaining decoded frame wire bytes before pausing further frames.
+    pub(crate) bytes: usize,
+    /// Remaining routed requests before pausing further frames.
+    pub(crate) requests: usize,
+    /// Whether input decoding is explicitly paused for the current connection.
+    pub(crate) paused: bool,
+}
+
+impl FrameAllowance {
+    /// Creates an unpaused allowance for `bytes` of decoded frames and
+    /// `requests` routed messages.
+    pub(crate) fn new(bytes: usize, requests: usize) -> FrameAllowance {
+        FrameAllowance {
+            bytes,
+            requests,
+            paused: false,
+        }
+    }
+
+    /// Whether the current connection must stop decoding further frames.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.paused || self.bytes == 0 || self.requests == 0
+    }
+}
 
 /// The gateway for one call to a connection's carrier.
 ///
@@ -21,6 +50,7 @@ pub(crate) struct Sharing<'a, D> {
     gate: D,
     share: &'a Budget,
     finished: &'a mut Vec<Nanos>,
+    frame_budget: Option<&'a mut FrameAllowance>,
 }
 
 impl<'a, D: Dispatch> Sharing<'a, D> {
@@ -31,13 +61,36 @@ impl<'a, D: Dispatch> Sharing<'a, D> {
             gate,
             share,
             finished,
+            frame_budget: None,
+        }
+    }
+
+    /// `gate` with `share` as its budget and an optional per-turn decoded-frame
+    /// and request intake allowance.
+    pub(crate) fn with_frame_budget(
+        gate: D,
+        share: &'a Budget,
+        finished: &'a mut Vec<Nanos>,
+        frame_budget: Option<&'a mut FrameAllowance>,
+    ) -> Sharing<'a, D> {
+        Sharing {
+            gate,
+            share,
+            finished,
+            frame_budget,
         }
     }
 }
 
 impl<D: Dispatch> Dispatch for Sharing<'_, D> {
     fn submit(&mut self, message: Message) -> Result<(), Refusal> {
-        self.gate.submit(message)
+        let res = self.gate.submit(message);
+        if res.is_ok()
+            && let Some(budget) = self.frame_budget.as_deref_mut()
+        {
+            budget.requests = budget.requests.saturating_sub(1);
+        }
+        res
     }
 
     fn submit_shared(
@@ -45,7 +98,13 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
         message: Message,
         shared: &mut SharedCredential,
     ) -> Result<(), Refusal> {
-        self.gate.submit_shared(message, shared)
+        let res = self.gate.submit_shared(message, shared);
+        if res.is_ok()
+            && let Some(budget) = self.frame_budget.as_deref_mut()
+        {
+            budget.requests = budget.requests.saturating_sub(1);
+        }
+        res
     }
 
     fn judge(&mut self, message: Message) -> Result<(), Refusal> {
@@ -82,6 +141,32 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
     fn request_finished(&mut self, started: Nanos) {
         self.finished.push(started);
         self.gate.request_finished(started);
+    }
+
+    fn attach(&mut self, partition: PartitionId) -> Result<(), Refusal> {
+        self.gate.attach(partition)
+    }
+
+    fn partitions(&self) -> Option<u32> {
+        self.gate.partitions()
+    }
+
+    fn supports_attach(&self) -> bool {
+        self.gate.supports_attach()
+    }
+
+    fn input_paused(&self) -> bool {
+        self.frame_budget
+            .as_deref()
+            .is_some_and(FrameAllowance::exhausted)
+            || self.gate.input_paused()
+    }
+
+    fn frame_decoded(&mut self, bytes: usize) {
+        if let Some(budget) = self.frame_budget.as_deref_mut() {
+            budget.bytes = budget.bytes.saturating_sub(bytes);
+        }
+        self.gate.frame_decoded(bytes);
     }
 }
 
@@ -150,6 +235,27 @@ mod tests {
         fn request_finished(&mut self, _started: Nanos) {
             self.calls.push("request_finished");
         }
+
+        fn attach(&mut self, _partition: PartitionId) -> Result<(), Refusal> {
+            self.calls.push("attach");
+            Ok(())
+        }
+
+        fn partitions(&self) -> Option<u32> {
+            Some(4)
+        }
+
+        fn supports_attach(&self) -> bool {
+            true
+        }
+
+        fn input_paused(&self) -> bool {
+            false
+        }
+
+        fn frame_decoded(&mut self, _bytes: usize) {
+            self.calls.push("frame_decoded");
+        }
     }
 
     #[test]
@@ -197,6 +303,11 @@ mod tests {
         assert!(gate.load_blob(message(), blob).is_ok());
         gate.drop_subscription(1);
         gate.request_finished(1234);
+        assert!(gate.attach(2).is_ok());
+        assert_eq!(gate.partitions(), Some(4));
+        assert!(gate.supports_attach());
+        assert!(!gate.input_paused());
+        gate.frame_decoded(64);
         assert_eq!(gate.wall(), Timestamp(77));
         // What the carrier charges counts against the share, and against
         // the server's budget through it.
@@ -213,10 +324,35 @@ mod tests {
                 "store_blob",
                 "load_blob",
                 "drop_subscription",
-                "request_finished"
+                "request_finished",
+                "attach",
+                "frame_decoded"
             ]
         );
         drop(gate);
         assert_eq!(finished, [1234]);
+    }
+
+    #[test]
+    fn frame_allowance_pauses_once_bytes_or_requests_run_out() {
+        let server = Budget::new(1000);
+        let share = server.share(100);
+        let spy = Spy {
+            calls: Vec::new(),
+            budget: server,
+        };
+        let mut finished = Vec::new();
+        let mut allowance = FrameAllowance::new(100, 2);
+        let mut gate = Sharing::with_frame_budget(spy, &share, &mut finished, Some(&mut allowance));
+        assert!(!gate.input_paused());
+        gate.frame_decoded(60);
+        assert!(!gate.input_paused());
+        assert!(
+            gate.submit(Message::command(1, "name", "key", Bytes::new()))
+                .is_ok()
+        );
+        assert!(!gate.input_paused());
+        gate.frame_decoded(50);
+        assert!(gate.input_paused());
     }
 }
