@@ -368,7 +368,7 @@ impl Config {
 
     /// Checks configuration fields that do not depend on a formation member
     /// list (used when membership comes from a durable superblock record).
-    pub(crate) fn check_common(&self) -> Result<(), &'static str> {
+    pub fn check_common(&self) -> Result<(), &'static str> {
         if self.cluster_id == 0 {
             return Err("the cluster id is 0");
         }

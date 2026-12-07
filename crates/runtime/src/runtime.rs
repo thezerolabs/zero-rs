@@ -10,11 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
+use zr_cluster::MemoryStats;
 use zr_core::{
     App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader,
-    Lsn, PartitionId, PartitionRule, Partitioner, Position, Projection, Refusal, RefusalCode,
-    RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore,
-    StateStore, StateVersion, StoreError, Timestamp, ViewStore,
+    Lsn, PartitionId, PartitionRule, Partitioner, Position, Projection, Promise, Refusal,
+    RefusalCode, RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode,
+    SnapshotStore, StateStore, StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
@@ -1994,6 +1995,28 @@ impl<A: App> Runtime<A> {
             .map(|inbox| inbox.published_note())
     }
 
+    /// Latest replicated-memory acknowledgement counters for one partition of a
+    /// replication group, or `None` on a single-node runtime or out-of-range
+    /// partition.
+    pub fn memory_stats(&self, partition: PartitionId) -> Option<MemoryStats> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.published_memory_stats())
+    }
+
+    /// Number of stale local snapshots discarded past a committed incarnation
+    /// boundary on one partition of a replication group, or `None` on a
+    /// single-node runtime or out-of-range partition.
+    pub fn discarded_snapshots(&self, partition: PartitionId) -> Option<u64> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.discarded_snapshots())
+    }
+
     /// Latest point-in-time health snapshot for a disk-backed partition's
     /// state store, or `None` when `disk_state` is disabled or `partition` is
     /// out of range.
@@ -3151,6 +3174,14 @@ impl<A: App> Handle<A> {
             | Request::Signal {
                 to: Token::Slot { tx, .. },
                 ..
+            }
+            | Request::WaitDurable {
+                to: Token::Slot { tx, .. },
+                ..
+            }
+            | Request::Boundaries {
+                to: Token::Slot { tx, .. },
+                ..
             } = request
         {
             tx.fill(Outcome::Refused(refusal));
@@ -3182,6 +3213,18 @@ impl<A: App> Handle<A> {
         idem: Option<IdemKey>,
         command: A::Command,
     ) -> Call<Outcome<A>> {
+        self.command_with(from, idem, command, Some(Promise::Durable))
+    }
+
+    /// Offers a command with an optional requested `promise` (`None` leaves it
+    /// to the partition's configured default promise).
+    pub fn command_with(
+        &self,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        promise: Option<Promise>,
+    ) -> Call<Outcome<A>> {
         let Origin {
             key,
             principal,
@@ -3196,7 +3239,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            meta: CommandMeta::new(idem, Some(zr_core::Promise::Durable)),
+            meta: CommandMeta::new(idem, promise),
             command,
         })
     }
@@ -3230,7 +3273,14 @@ impl<A: App> Handle<A> {
         if let Err(refusal) = self.shared.check_routed_leader(partition, routed) {
             return self.spun(slot::done(Outcome::Refused(refusal)));
         }
-        self.query_at(partition, Origin::key(key), Some(after.lsn), query)
+        self.query_at(
+            partition,
+            Origin::key(key),
+            Some(after.lsn),
+            None,
+            query,
+            Some(Promise::Durable),
+        )
     }
 
     /// Asks a question with everything spelled out.
@@ -3240,11 +3290,24 @@ impl<A: App> Handle<A> {
         after: Option<Lsn>,
         query: A::Query,
     ) -> Call<Outcome<A>> {
+        self.query_with(from, after, None, query, Some(Promise::Durable))
+    }
+
+    /// Asks a question with an optional incarnation for `after` and an optional
+    /// read point (`promise`).
+    pub fn query_with(
+        &self,
+        from: Origin,
+        after: Option<Lsn>,
+        after_incarnation: Option<u32>,
+        query: A::Query,
+        promise: Option<Promise>,
+    ) -> Call<Outcome<A>> {
         let partition = match self.shared.route_local(&from.key) {
             Ok(partition) => partition,
             Err(refusal) => return self.spun(slot::done(Outcome::Refused(refusal))),
         };
-        self.query_at(partition, from, after, query)
+        self.query_at(partition, from, after, after_incarnation, query, promise)
     }
 
     fn query_at(
@@ -3252,7 +3315,9 @@ impl<A: App> Handle<A> {
         partition: PartitionId,
         from: Origin,
         after: Option<Lsn>,
+        after_incarnation: Option<u32>,
         query: A::Query,
+        promise: Option<Promise>,
     ) -> Call<Outcome<A>> {
         let Origin {
             key,
@@ -3264,9 +3329,35 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            meta: QueryMeta::new(after, None, Some(zr_core::Promise::Durable)),
+            meta: QueryMeta::new(after, after_incarnation, promise),
             query,
         })
+    }
+
+    /// Waits until `lsn` in `incarnation` is durable on `partition`.
+    pub fn wait_durable(
+        &self,
+        partition: PartitionId,
+        incarnation: u32,
+        lsn: Lsn,
+    ) -> Call<Outcome<A>> {
+        if partition >= self.shared.cfg.partitions {
+            return self.spun(slot::done(Outcome::Refused(Refusal::no_such_position())));
+        }
+        self.request(partition, |to| Request::WaitDurable {
+            to,
+            incarnation,
+            lsn,
+        })
+    }
+
+    /// Lists closed incarnation boundaries on `partition` strictly after
+    /// `since`, or all closed boundaries when `since` is `None`.
+    pub fn boundaries(&self, partition: PartitionId, since: Option<u32>) -> Call<Outcome<A>> {
+        if partition >= self.shared.cfg.partitions {
+            return self.spun(slot::done(Outcome::Refused(Refusal::no_such_position())));
+        }
+        self.request(partition, |to| Request::Boundaries { to, since })
     }
 
     /// Passes `payload` on to the subscribers of `key`. Nothing is written.
@@ -3480,6 +3571,54 @@ impl<A: App> Handle<A> {
             .get(partition as usize)
             .and_then(|part| part.group.get())
             .map(|inbox| inbox.published_note())
+    }
+
+    /// Latest replicated-memory acknowledgement counters for one partition of a
+    /// replication group, or `None` on a single-node runtime or out-of-range
+    /// partition.
+    pub fn memory_stats(&self, partition: PartitionId) -> Option<MemoryStats> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.published_memory_stats())
+    }
+
+    /// Number of stale local snapshots discarded past a committed incarnation
+    /// boundary on one partition of a replication group, or `None` on a
+    /// single-node runtime or out-of-range partition.
+    pub fn discarded_snapshots(&self, partition: PartitionId) -> Option<u64> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .and_then(|part| part.group.get())
+            .map(|inbox| inbox.discarded_snapshots())
+    }
+
+    /// Records the operator's volatile word to waive the memory view-change
+    /// k-rule on `partition` while it is out of normal status.
+    ///
+    /// Refused with [`RefusalCode::Unsupported`] on a single-node runtime,
+    /// [`RefusalCode::ShuttingDown`] while shutting down,
+    /// [`RefusalCode::Forbidden`] when the partition is in normal status or
+    /// not a voting member, and [`RefusalCode::TooEarly`] if the partition
+    /// left normal status less than two election timeouts ago.
+    pub fn accept_loss(&self, partition: PartitionId) -> Result<(), Refusal> {
+        if self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(shutting_down());
+        }
+        let Some(control) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        else {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "runtime was not started as a replication group",
+            ));
+        };
+        control.accept_loss(&self.shared, partition)
     }
 
     /// Latest point-in-time health snapshot for a disk-backed partition's

@@ -100,10 +100,14 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
 /// The engine always receives a concrete [`Promise`], never `None`. Clients
 /// that cannot read promises arrive as `Some(Promise::Durable)`; capable
 /// clients that left the promise bit clear arrive as `None`, resolved here to
-/// [`Promise::Durable`] until a partition-level default promise is wired in.
+/// `default_promise` (`Promise::Durable` on single-node partitions, or the
+/// group's configured `default_promise` on replication-group partitions).
 #[inline]
-pub(crate) fn resolve_command_promise(promise: Option<Promise>) -> Promise {
-    promise.unwrap_or(Promise::Durable)
+pub(crate) fn resolve_command_promise(
+    promise: Option<Promise>,
+    default_promise: Promise,
+) -> Promise {
+    promise.unwrap_or(default_promise)
 }
 
 /// Resolves an inbound read point for a query or subscription before handing
@@ -954,7 +958,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 command,
             } => {
                 let (idem, promise) = meta.unpack();
-                let promise = resolve_command_promise(promise);
+                let promise = resolve_command_promise(promise, Promise::Durable);
                 let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
                 let stamped = Stamped::command(to, at);
                 self.mark(&stamped);
@@ -1482,14 +1486,29 @@ mod tests {
     #[test]
     fn resolves_command_promise_and_read_point_without_passing_none_to_engine() {
         assert_eq!(
-            resolve_command_promise(Some(Promise::Replicated)),
+            resolve_command_promise(Some(Promise::Replicated), Promise::Durable),
             Promise::Replicated
         );
         assert_eq!(
-            resolve_command_promise(Some(Promise::Durable)),
+            resolve_command_promise(Some(Promise::Durable), Promise::Durable),
             Promise::Durable
         );
-        assert_eq!(resolve_command_promise(None), Promise::Durable);
+        assert_eq!(
+            resolve_command_promise(None, Promise::Durable),
+            Promise::Durable
+        );
+        assert_eq!(
+            resolve_command_promise(Some(Promise::Durable), Promise::Replicated),
+            Promise::Durable
+        );
+        assert_eq!(
+            resolve_command_promise(Some(Promise::Replicated), Promise::Replicated),
+            Promise::Replicated
+        );
+        assert_eq!(
+            resolve_command_promise(None, Promise::Replicated),
+            Promise::Replicated
+        );
 
         assert_eq!(
             resolve_read_point(Some(Promise::Replicated)),

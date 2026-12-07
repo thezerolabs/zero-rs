@@ -1150,6 +1150,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// The position of the last snapshot installed from a peer that the
     /// standby started again from.
     restarted: Lsn,
+    /// Generation of committed incarnation boundaries last checked against the
+    /// standby and its snapshot directory.
+    pub(crate) boundaries_gen: u64,
     /// Subscriptions catching up. They do not hold the log back: one whose
     /// history is released before it is read lags (D275).
     catch_up: CatchUpFollower<Stamped<A>>,
@@ -1212,6 +1215,7 @@ impl<A: App> PartFollowers<A> {
             released: Lsn::ZERO,
             restart: None,
             restarted: Lsn::ZERO,
+            boundaries_gen: 0,
             catch_up,
             damage_at: None,
             touched: Vec::new(),
@@ -1599,6 +1603,60 @@ impl<A: App> PartFollowers<A> {
         // The new standby watches nothing yet: the feed is handed the
         // whole set again.
         self.fed = 0;
+        Ok(true)
+    }
+
+    /// Checks the standby copy and its on-disk snapshots against committed
+    /// incarnation boundaries published by the replica thread, pruning and
+    /// discarding any snapshot past a closed boundary and resetting the
+    /// replica's snapshot horizon so it seeds again from a peer if needed.
+    fn sync_boundaries(&mut self, shared: &Shared<A>) -> Result<bool, EngineError> {
+        let part = &shared.parts[self.partition as usize];
+        let (Some(begin), Some(inbox)) = (&self.restart, part.group.get()) else {
+            return Ok(false);
+        };
+        let generation = inbox.boundaries_gen();
+        if generation == self.boundaries_gen {
+            return Ok(false);
+        }
+        let chosen = inbox.boundaries();
+        if chosen.is_empty() {
+            self.boundaries_gen = generation;
+            return Ok(false);
+        }
+        let pruned = begin.prune_stale_snapshots(&chosen)?;
+        let mem_refusal = self
+            .replica
+            .as_mut()
+            .and_then(|standby| standby.discard_if_past_boundary(&chosen));
+        if pruned.is_empty() && mem_refusal.is_none() {
+            self.boundaries_gen = generation;
+            return Ok(false);
+        }
+        let discards = if pruned.is_empty() { 1 } else { pruned.len() };
+        for _ in 0..discards {
+            inbox.note_snapshot_discarded();
+        }
+        let base = Lsn(begin.first().0.saturating_sub(1));
+        inbox.reset_newest(Lsn::ZERO, base > Lsn::ZERO);
+        part.wake();
+        let standby = begin.restart(&mut self.replica)?;
+        if let (Some(tables), Some(version)) = (&mut self.tables, standby.core().tables_version()) {
+            tables.note_version(version);
+        }
+        let new_newest = standby.newest();
+        let need_peer = base > Lsn::ZERO && new_newest < base;
+        inbox.reset_newest(new_newest, need_peer);
+        if new_newest > Lsn::ZERO {
+            let core = standby.core();
+            inbox.installed_with_note(new_newest, core.at(), core.incarnations().to_vec());
+        }
+        self.initial_snapshot = new_newest;
+        self.restarted = self.restarted.min(new_newest);
+        self.replica = Some(standby);
+        self.boundaries_gen = generation;
+        self.fed = 0;
+        part.wake();
         Ok(true)
     }
 
@@ -2000,6 +2058,32 @@ impl<A: App> PartFollowers<A> {
                 match guarded(|| self.restart(shared)) {
                     Ok(Ok(started)) => {
                         if started {
+                            progress = true;
+                            if let Some(replica) = &self.replica {
+                                let at = replica.lag_from();
+                                let log_last = replica.last();
+                                self.replica_wait.got_to(at);
+                                if let Some(slot) = self.replica_slot() {
+                                    slot.record(at, log_last, true, watch::stamp(Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        self.note(shared, SNAPSHOTS, &Err(e));
+                        self.replica_wait.failed(Instant::now());
+                        replica_ok = false;
+                    }
+                    Err(text) => {
+                        self.replica_panicked(shared, Instant::now(), text);
+                        replica_ok = false;
+                    }
+                }
+            }
+            if replica_ok {
+                match guarded(|| self.sync_boundaries(shared)) {
+                    Ok(Ok(synced)) => {
+                        if synced {
                             progress = true;
                             if let Some(replica) = &self.replica {
                                 let at = replica.lag_from();

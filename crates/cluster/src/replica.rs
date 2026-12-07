@@ -5062,6 +5062,15 @@ impl Replica {
         }
     }
 
+    /// Resets the advertised local snapshot position to `lsn` after a standby
+    /// discards a stale snapshot ahead of a committed incarnation boundary.
+    pub fn reset_snapshot(&mut self, lsn: Lsn) {
+        self.snapshot = lsn.0;
+        if self.log.base() > 0 && lsn.0 < self.log.base() {
+            self.snapshot_needed = true;
+        }
+    }
+
     /// Tells the replica that its standby or keeper found no intact local
     /// snapshot at or above [`Replica::base`], so it must fetch a replacement
     /// snapshot from a peer before local state can resume (D376).
@@ -6219,6 +6228,31 @@ impl Replica {
     /// replica as view-change collector in this run.
     pub fn incarnation_changes(&self) -> &[IncarnationChange] {
         &self.incarnation_changes
+    }
+
+    /// Returns the committed incarnation boundary list `(j, H_j, T)` known to
+    /// this replica across its noted snapshot base and committed log entries.
+    pub fn committed_boundaries(&self) -> Vec<(u32, Lsn, u64)> {
+        let base = self.log.base();
+        let mut out: Vec<(u32, Lsn, u64)> = self
+            .noted_list
+            .iter()
+            .copied()
+            .filter(|&(_, h, _)| h.0 <= base)
+            .collect();
+        for (&first, &body) in self.log_incarnations.range(..=self.commit) {
+            if first <= base || body.incarnation == 0 {
+                continue;
+            }
+            let entry = (body.incarnation - 1, body.boundary, body.decided_at);
+            if let Some(pos) = out.iter().position(|&(j, _, _)| j == entry.0) {
+                out[pos] = entry;
+            } else {
+                out.push(entry);
+            }
+        }
+        out.sort_by_key(|&(j, _, _)| j);
+        out
     }
 
     /// Returns whether the volatile operator `accept_loss` flag is currently

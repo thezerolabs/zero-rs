@@ -250,11 +250,13 @@ pub use transfer::{
 pub use zr_base::{Histogram, Latency, SmallBytes};
 pub use zr_cluster::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, Config as ReplicaConfig,
-    DEFAULT_CHANGE_HOLD, GroupArea, GroupRecord, HealingMark, JoinError, MAX_CHANGE_HOLD, Member,
-    MemberAddress, MemberChange, MemberRole, Members, MembersInfo, NO_NODE, NotConverging,
-    OpenEntryInfo, PendingChangeInfo, QueryMode, Role, quorum,
+    DEFAULT_CHANGE_HOLD, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
+    DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, GroupArea, GroupRecord, HealingMark,
+    IncarnationCause, IncarnationChange, JoinError, MAX_CHANGE_HOLD, Member, MemberAddress,
+    MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryQuorum, MemoryStats, NO_NODE,
+    NotConverging, OnLoss, OpenEntryInfo, PendingChangeInfo, QueryMode, Role, quorum,
 };
-pub use zr_core::{SinkEvent, SinkMode};
+pub use zr_core::{Promise, SinkEvent, SinkMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
 /// The lock that [`Storage::lock`] returns, held while a runtime runs, so
 /// that a storage of an application's own can name it.

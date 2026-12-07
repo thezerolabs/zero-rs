@@ -65,20 +65,21 @@ use bytes::Bytes;
 use zr_base::{crc32c, mpsc};
 use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
-    BlobStart, Boot, Bounded, ChangeAccepted, ChangeError, Config as ReplicaConfig, DiskDone,
-    DiskOp, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
-    Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, Message, NO_NODE,
+    BlobStart, Boot, Bounded, ChangeAccepted, ChangeError, Config as ReplicaConfig,
+    DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp, FoundIncarnation, GroupArea, GroupRecord,
+    JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS, Member as ClusterMember, MemberAddress,
+    MemberChange, MemberRole, Members, MemoryAcks, MemoryStats, Message, NO_NODE, OnLoss,
     OpenReader, Output, ReadPoint, Replica, Role, Versions, check_join, retired_notice,
     valid_address,
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
-    Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
+    Promise, Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
 };
 use zr_engine::{
-    BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, EngineConfig, EngineError,
-    EngineStats, Follower, Member, Outcome, Replica as Standby, SharedBlobStore, SharedView,
-    SinkLead, ViewFollower, Wanted,
+    BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
+    EngineError, EngineStats, Follower, Member, Outcome, Replica as Standby, SharedBlobStore,
+    SharedView, SinkLead, ViewFollower, Wanted,
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
@@ -210,6 +211,26 @@ pub struct GroupConfig {
     formation_members: Option<Vec<ClusterMember>>,
     /// This node's own advertised listener addresses by use (peer, client, admin).
     addresses: Vec<MemberAddress>,
+    /// Opt-in replicated-memory acknowledgement mode. Defaults to
+    /// [`MemoryAcks::Off`].
+    pub memory_acks: MemoryAcks,
+    /// Default promise applied to commands from capable clients that leave the
+    /// promise bit clear. Clients that cannot read promises always receive
+    /// [`Promise::Durable`]. Defaults to [`Promise::Durable`].
+    pub default_promise: Promise,
+    /// Whether this replica allows automatic incarnation opening when every
+    /// voting member of the epoch is present and anchored after a whole-group
+    /// power cut while exposed. Defaults to [`OnLoss::Automatic`].
+    pub on_loss: OnLoss,
+    /// Minimum wall-clock time in milliseconds after the latest prior
+    /// incarnation's decision time before a collector may open a new
+    /// incarnation automatically. Defaults to
+    /// [`DEFAULT_INCARNATION_AUTO_WINDOW_MS`] (1 h).
+    pub incarnation_auto_window_ms: u64,
+    /// Optional explicit quorum of voting members carrying the operator's
+    /// `accept_loss` flag required to waive the memory view-change rule in one
+    /// view. `None` uses a strict majority (`f + 1`).
+    pub restart_quorum: Option<usize>,
 }
 
 /// Default size of each pre-written replica segment file (`4 MiB`).
@@ -277,6 +298,11 @@ impl GroupConfig {
             discover_only: false,
             formation_members: None,
             addresses: Vec::new(),
+            memory_acks: MemoryAcks::Off,
+            default_promise: Promise::Durable,
+            on_loss: OnLoss::Automatic,
+            incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
+            restart_quorum: None,
         }
     }
 
@@ -492,16 +518,26 @@ impl GroupConfig {
     fn fresh_within(&self) -> Nanos {
         match self.fresh_within {
             Some(within) => u64::try_from(within.as_nanos()).unwrap_or(u64::MAX),
-            None => self.replica_config(0, 0).heartbeat.saturating_mul(4),
+            None => self.replica_config(0, 0, false).heartbeat.saturating_mul(4),
         }
     }
 
     /// The settings of the replica of `partition`.
-    fn replica_config(&self, partition: PartitionId, seed: u64) -> ReplicaConfig {
+    fn replica_config(
+        &self,
+        partition: PartitionId,
+        seed: u64,
+        relaxed_durability: bool,
+    ) -> ReplicaConfig {
         let mut c = ReplicaConfig::new(self.cluster_id, partition, self.me, self.replicas, seed);
         if let Some(ref members) = self.formation_members {
             c.members = Some(members.clone());
         }
+        c.memory_acks = self.memory_acks;
+        c.on_loss = self.on_loss;
+        c.incarnation_auto_window_ms = self.incarnation_auto_window_ms;
+        c.restart_quorum = self.restart_quorum;
+        c.relaxed_durability = relaxed_durability;
         (self.tune)(&mut c);
         c
     }
@@ -1140,19 +1176,26 @@ struct PartGo<A: App> {
     ack: std_mpsc::SyncSender<()>,
 }
 
+/// Type alias for the startup handshake result returned by a live partition
+/// thread after constructing `Replica` and `Member`.
+type ReadyReplica = (ReadPoint, Lsn, Vec<(u32, Lsn, u64)>);
+
 /// Inputs passed to a partition thread so it builds `Replica` and `Member` on
 /// its own thread during a live start or rejoin.
 struct StartPayload<A: App> {
     rc: ReplicaConfig,
     boot: Boot,
+    boot_incarnations: Vec<FoundIncarnation>,
     started: Nanos,
+    wall_ms: u64,
+    default_promise: Promise,
     tick_every: Nanos,
     engine_cfg: EngineConfig,
     open: OpenReader,
     initial_batches: u64,
     durable_epoch: Option<u32>,
     learner_move: Option<LearnerMoveInfo>,
-    ready: std_mpsc::SyncSender<Result<(ReadPoint, Lsn), RuntimeError>>,
+    ready: std_mpsc::SyncSender<Result<ReadyReplica, RuntimeError>>,
     go: std_mpsc::Receiver<PartGo<A>>,
 }
 
@@ -1195,6 +1238,9 @@ enum PartCmd<A: App> {
         stint: Option<u64>,
         expected_move: Option<LearnerMove>,
         reply: std_mpsc::SyncSender<Result<bool, MembershipError>>,
+    },
+    AcceptLoss {
+        reply: std_mpsc::SyncSender<Result<(), Refusal>>,
     },
 }
 
@@ -1267,6 +1313,20 @@ pub(crate) struct GroupInbox<A: App> {
     has_note: AtomicBool,
     /// Latest `note_time` status published by the replica thread.
     published_note: Mutex<GroupTimeNote>,
+    /// Latest replicated-memory status published by the replica thread.
+    published_memory: Mutex<MemoryStats>,
+    /// Latest committed incarnation boundaries published by the replica thread.
+    boundaries: Mutex<Vec<(u32, Lsn, u64)>>,
+    /// Generation bumped whenever `boundaries` changes.
+    boundaries_gen: AtomicU64,
+    /// Number of stale snapshots discarded past a committed incarnation boundary.
+    discarded_snapshots: AtomicU64,
+    /// Pending local snapshot position reset (`u64::MAX` means none) sent by
+    /// the follower thread after discarding a stale snapshot.
+    reset_snapshot_to: AtomicU64,
+    /// Set by the follower thread when discarding stale snapshots leaves the
+    /// log base without an intact local snapshot.
+    needs_snapshot: AtomicBool,
     /// The position of the last snapshot the replica installed from a
     /// peer, 0 for none: the standby starts again from the newest snapshot
     /// on the disk once it has not.
@@ -1318,7 +1378,7 @@ pub struct GroupTimeNote {
 /// Messages from peers, and how many bytes they took on the wire.
 #[derive(Default)]
 struct PeerQueue {
-    messages: VecDeque<Message>,
+    messages: VecDeque<(u16, Message)>,
     bytes: usize,
     /// How many messages were taken in so far, and how many were dropped
     /// for want of room. Counted under the lock a message takes anyway; the
@@ -1329,7 +1389,7 @@ struct PeerQueue {
 
 impl PeerQueue {
     /// Hands over every message that waits.
-    fn take_into(&mut self, into: &mut VecDeque<Message>) {
+    fn take_into(&mut self, into: &mut VecDeque<(u16, Message)>) {
         std::mem::swap(&mut self.messages, into);
         self.bytes = 0;
     }
@@ -1363,6 +1423,12 @@ impl<A: App> GroupInbox<A> {
             pending_note: Mutex::new(None),
             has_note: AtomicBool::new(false),
             published_note: Mutex::new(GroupTimeNote::default()),
+            published_memory: Mutex::new(MemoryStats::default()),
+            boundaries: Mutex::new(Vec::new()),
+            boundaries_gen: AtomicU64::new(0),
+            discarded_snapshots: AtomicU64::new(0),
+            reset_snapshot_to: AtomicU64::new(u64::MAX),
+            needs_snapshot: AtomicBool::new(false),
             installed: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -1461,6 +1527,11 @@ impl<A: App> GroupInbox<A> {
             self.has_note.store(false, Ordering::Release);
         }
         *lock(&self.published_note) = GroupTimeNote::default();
+        *lock(&self.published_memory) = MemoryStats::default();
+        lock(&self.boundaries).clear();
+        self.boundaries_gen.store(0, Ordering::Release);
+        self.reset_snapshot_to.store(u64::MAX, Ordering::Release);
+        self.needs_snapshot.store(false, Ordering::Release);
         self.installed.store(0, Ordering::Release);
         {
             *lock(&self.failure) = None;
@@ -1488,7 +1559,7 @@ impl<A: App> GroupInbox<A> {
 
     /// Takes a message from a peer, `len` bytes on the wire. Returns false
     /// if it was dropped.
-    fn push_peer(&self, message: Message, len: usize) -> bool {
+    fn push_peer(&self, version: u16, message: Message, len: usize) -> bool {
         let mut peer = lock(&self.peer);
         let full = peer.messages.len() >= self.cap
             || (!peer.messages.is_empty() && peer.bytes.saturating_add(len) > self.cap_bytes);
@@ -1496,7 +1567,7 @@ impl<A: App> GroupInbox<A> {
             peer.refused += 1;
             return false;
         }
-        peer.messages.push_back(message);
+        peer.messages.push_back((version, message));
         peer.bytes = peer.bytes.saturating_add(len);
         peer.delivered += 1;
         self.has_peer.store(true, Ordering::Release);
@@ -1506,7 +1577,7 @@ impl<A: App> GroupInbox<A> {
     /// Takes every queued peer message into `into` and returns the inbox's
     /// cumulative `(delivered, refused)` counts, or `None` when no message
     /// waits.
-    fn take_peers(&self, into: &mut VecDeque<Message>) -> Option<(u64, u64)> {
+    fn take_peers(&self, into: &mut VecDeque<(u16, Message)>) -> Option<(u64, u64)> {
         if !self.has_peer.load(Ordering::Acquire) {
             return None;
         }
@@ -1548,6 +1619,8 @@ impl<A: App> GroupInbox<A> {
         self.has_cmd.load(Ordering::Acquire)
             || self.failed.load(Ordering::Acquire)
             || self.has_note.load(Ordering::Acquire)
+            || self.reset_snapshot_to.load(Ordering::Acquire) != u64::MAX
+            || self.needs_snapshot.load(Ordering::Acquire)
             || !lock(&self.peer).messages.is_empty()
             || !lock(&self.disk).is_empty()
             || lock(&self.copying).answer.is_some()
@@ -1673,6 +1746,64 @@ impl<A: App> GroupInbox<A> {
         *lock(&self.published_note)
     }
 
+    fn publish_memory_stats(&self, stats: MemoryStats) {
+        *lock(&self.published_memory) = stats;
+    }
+
+    /// Latest replicated-memory state published by this partition's replica thread.
+    pub(crate) fn published_memory_stats(&self) -> MemoryStats {
+        *lock(&self.published_memory)
+    }
+
+    fn publish_boundaries(&self, list: Vec<(u32, Lsn, u64)>) {
+        *lock(&self.boundaries) = list;
+        self.boundaries_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Generation counter incremented whenever committed incarnation boundaries change.
+    pub(crate) fn boundaries_gen(&self) -> u64 {
+        self.boundaries_gen.load(Ordering::Acquire)
+    }
+
+    /// Latest committed incarnation boundaries published by this partition's replica.
+    pub(crate) fn boundaries(&self) -> Vec<(u32, Lsn, u64)> {
+        lock(&self.boundaries).clone()
+    }
+
+    /// Increments the count of stale snapshots discarded past an incarnation boundary.
+    pub(crate) fn note_snapshot_discarded(&self) {
+        self.discarded_snapshots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total number of stale snapshots discarded past a committed incarnation boundary.
+    pub(crate) fn discarded_snapshots(&self) -> u64 {
+        self.discarded_snapshots.load(Ordering::Acquire)
+    }
+
+    /// Resets the advertised snapshot position after discarding stale snapshots
+    /// and optionally signals that the replica needs a peer replacement snapshot.
+    pub(crate) fn reset_newest(&self, lsn: Lsn, need_peer_snapshot: bool) {
+        {
+            *lock(&self.pending_note) = None;
+            self.has_note.store(false, Ordering::Release);
+        }
+        self.newest.store(lsn.0, Ordering::Release);
+        self.installed.fetch_min(lsn.0, Ordering::AcqRel);
+        self.reset_snapshot_to.store(lsn.0, Ordering::Release);
+        if need_peer_snapshot {
+            self.needs_snapshot.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_snapshot_reset(&self) -> Option<Lsn> {
+        let raw = self.reset_snapshot_to.swap(u64::MAX, Ordering::AcqRel);
+        (raw != u64::MAX).then_some(Lsn(raw))
+    }
+
+    fn take_needs_snapshot(&self) -> bool {
+        self.needs_snapshot.swap(false, Ordering::AcqRel)
+    }
+
     /// The position of the newest snapshot the standby saved.
     pub(crate) fn newest(&self) -> Lsn {
         Lsn(self.newest.load(Ordering::Acquire))
@@ -1784,6 +1915,65 @@ impl<A: App> StandbyStart<A> {
     pub(crate) fn first(&self) -> Lsn {
         self.point.first()
     }
+
+    /// Removes intact on-disk snapshot files whose applied state fails
+    /// [`Core::check_snapshot_against`] for `chosen_boundaries`.
+    pub(crate) fn prune_stale_snapshots(
+        &self,
+        chosen_boundaries: &[(u32, Lsn, u64)],
+    ) -> Result<Vec<(Lsn, Refusal)>, EngineError> {
+        prune_stale_snapshots_in_dir(
+            &self.app,
+            self.partition,
+            self.idem_entries,
+            self.idem_bytes,
+            &*self.snapshots,
+            chosen_boundaries,
+        )
+    }
+}
+
+/// Removes intact snapshot files in `dir` whose applied state stands past a
+/// closed incarnation boundary in `chosen_boundaries`, syncing `dir` if any
+/// file was removed.
+fn prune_stale_snapshots_in_dir<A: App>(
+    app: &Arc<A>,
+    partition: PartitionId,
+    idem_entries: usize,
+    idem_bytes: usize,
+    dir: &dyn Dir,
+    chosen_boundaries: &[(u32, Lsn, u64)],
+) -> Result<Vec<(Lsn, Refusal)>, EngineError> {
+    if chosen_boundaries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let intact = FileSnapshotStore::read_intact(dir)?;
+    let mut removed = Vec::new();
+    for (lsn, bytes) in intact {
+        let Ok(core) = Core::restore(
+            app.clone(),
+            partition,
+            idem_entries,
+            idem_bytes,
+            lsn,
+            &bytes,
+        ) else {
+            continue;
+        };
+        if let Err(refusal) = core.check_snapshot_against(chosen_boundaries) {
+            let name = FileSnapshotStore::file_name(lsn);
+            match dir.remove(&name) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(EngineError::Io(err)),
+            }
+            removed.push((lsn, refusal));
+        }
+    }
+    if !removed.is_empty() {
+        dir.sync().map_err(EngineError::Io)?;
+    }
+    Ok(removed)
 }
 
 /// Derives a deterministic non-trivial per-partition seal secret for newly
@@ -1893,6 +2083,13 @@ enum ReplicaLogStore {
 impl ReplicaLogStore {
     fn batches(store: BatchStore) -> Self {
         ReplicaLogStore::Batches(Box::new(store))
+    }
+
+    fn boot_incarnations(&self) -> &[FoundIncarnation] {
+        match self {
+            ReplicaLogStore::Batches(store) => store.boot_incarnations(),
+            ReplicaLogStore::Segments { store, .. } => store.boot_incarnations(),
+        }
     }
 
     fn run(&mut self, op: DiskOp) -> DiskDone {
@@ -3165,7 +3362,9 @@ impl<A: App> GroupInbound<A> {
         let partition = message.partition;
         let part = self.shared.parts.get(partition as usize)?;
         if let Some(inbox) = part.group.get() {
-            return inbox.push_peer(message, bytes.len()).then_some(partition);
+            return inbox
+                .push_peer(version, message, bytes.len())
+                .then_some(partition);
         }
         // Cold path: no partition thread has ever been started in this slot.
         // If it holds a retired record from boot (or prior retirement before
@@ -3284,7 +3483,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     asked: Option<Lsn>,
     /// When an engine that could not be built is asked for again.
     retry_at: Option<Instant>,
-    peers: VecDeque<Message>,
+    peers: VecDeque<(u16, Message)>,
     dones: VecDeque<(DiskDone, Instant)>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
@@ -3348,6 +3547,16 @@ struct GroupPart<A: App, H: Hooks<A>> {
     last_pub_sig: Option<PubSig>,
     /// Monotonic time of the last periodic progress snapshot publication.
     last_pub_tick: Nanos,
+    /// Partition default promise for commands from capable clients that leave
+    /// the promise bit clear.
+    default_promise: Promise,
+    /// Last negotiated peer protocol version reported to [`Replica::set_peer_version`]
+    /// for each node number `< MAX_REPLICAS`.
+    last_peer_versions: [u16; MAX_REPLICAS as usize],
+    /// Last replicated-memory snapshot published to `inbox`.
+    published_memory: MemoryStats,
+    /// Last committed incarnation boundary list published to `inbox`.
+    last_committed_boundaries: Vec<(u32, Lsn, u64)>,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -3380,7 +3589,7 @@ struct PartShell<A: App, H: Hooks<A>> {
     disk: Arc<DiskQueue>,
     hooks: H,
     clone_hooks: fn(&H) -> H,
-    peers: VecDeque<Message>,
+    peers: VecDeque<(u16, Message)>,
     dones: VecDeque<(DiskDone, Instant)>,
     touched: Vec<u32>,
     send_queue: Vec<(u16, u16, Bytes)>,
@@ -3470,6 +3679,8 @@ struct PreparedPart<A: App, H: Hooks<A>> {
     initial_batches: u64,
     durable_epoch: Option<u32>,
     learner_move: Option<LearnerMoveInfo>,
+    /// Inputs passed by `prepare_part` into `mount_part`.
+    default_promise: Promise,
     go: PartGo<A>,
 }
 
@@ -3527,7 +3738,13 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         }
         let before = touch_memory.then(zr_io::mem::private_regions);
         let mut out = Vec::new();
-        let replica = match Replica::new(start.rc, start.boot, start.started, &mut out) {
+        let mut replica = match Replica::new_with_incarnations(
+            start.rc,
+            start.boot,
+            &start.boot_incarnations,
+            start.started,
+            &mut out,
+        ) {
             Ok(replica) => replica,
             Err(e) => {
                 let _ = start.ready.send(Err(RuntimeError::Config(format!(
@@ -3537,7 +3754,9 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                 return None;
             }
         };
+        replica.set_wall(start.wall_ms);
         let base = replica.base();
+        let committed_boundaries = replica.committed_boundaries();
         let point = ReadPoint::new();
         point.set_first(base.next());
         point.set(replica.readable());
@@ -3545,7 +3764,11 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         if let Some(before) = before {
             let _ = touch_local(before, self.shared.cfg.huge_pages);
         }
-        if start.ready.send(Ok((point, base))).is_err() {
+        if start
+            .ready
+            .send(Ok((point, base, committed_boundaries)))
+            .is_err()
+        {
             return None;
         }
         // If the caller rolled back before handing followers over, drop
@@ -3561,6 +3784,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             initial_batches: start.initial_batches,
             durable_epoch: start.durable_epoch,
             learner_move: start.learner_move,
+            default_promise: start.default_promise,
             go,
         }))
     }
@@ -3578,6 +3802,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             initial_batches,
             durable_epoch,
             learner_move,
+            default_promise,
             go,
         } = prepared;
         let me = &self.shared.parts[self.id as usize];
@@ -3597,6 +3822,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         self.inbox.set_phase(PHASE_RUNNING);
         let _ = go.ack.send(());
         let last_commit = replica.commit();
+        let last_committed_boundaries = replica.committed_boundaries();
         let initial_record = replica.group_record().clone();
         self.address_book
             .update_members(self.id, &initial_record, &*self.links);
@@ -3645,6 +3871,10 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             learner_move,
             last_pub_sig: None,
             last_pub_tick: started,
+            default_promise,
+            last_peer_versions: [0; MAX_REPLICAS as usize],
+            published_memory: MemoryStats::default(),
+            last_committed_boundaries,
         };
         part.publish_members(true);
         part
@@ -3741,12 +3971,16 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                         }
                         continue;
                     }
+                    PartCmd::AcceptLoss { reply } => {
+                        let _ = reply.send(Err(no_replica()));
+                        continue;
+                    }
                     PartCmd::Start(start) => return Some(*start),
                 }
             }
             if self.inbox.take_peers(&mut self.peers).is_some() {
                 if let Some(area) = retired.as_ref() {
-                    while let Some(message) = self.peers.pop_front() {
+                    while let Some((_, message)) = self.peers.pop_front() {
                         send_retired_notice(&*self.links, self.cluster_id, self.id, area, &message);
                     }
                 } else {
@@ -4028,13 +4262,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let spin = shared.cfg.spin.max(1);
         let never_sleeps = shared.cfg.profile == Profile::Latency;
         let mut idle: u32 = 0;
-        // Pass the wall clock and the open snapshot's time and incarnation list
-        // before the replica's first step.
+        // Pass the wall clock, negotiated peer versions, and the open
+        // snapshot's time and incarnation list before the replica's first step.
         self.read_time();
         self.apply_notes();
+        self.sync_peer_versions();
         // What the replica asked for as it started.
         let mut failed = false;
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.after())) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+            self.after();
+            self.publish_memory(self.now(), true);
+        })) {
             self.after_panic(&*payload);
             failed = true;
         }
@@ -4390,6 +4628,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         drop_done: Some(reply),
                     });
                 }
+                PartCmd::AcceptLoss { reply } => {
+                    let now = self.now();
+                    let result = self.replica.accept_loss(now, &mut self.out);
+                    self.after();
+                    self.publish_memory(now, true);
+                    let _ = reply.send(result);
+                }
             }
         }
         None
@@ -4610,6 +4855,66 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
+    /// Records one peer's negotiated protocol version into [`Replica`] when it
+    /// changes.
+    fn record_peer_version(&mut self, peer: u16, version: u16) {
+        if version == 0 || peer == self.replica.config().replica || peer == NO_NODE {
+            return;
+        }
+        if let Some(slot) = self.last_peer_versions.get_mut(usize::from(peer)) {
+            if *slot == version {
+                return;
+            }
+            *slot = version;
+        }
+        self.replica.set_peer_version(peer, version);
+    }
+
+    /// Synchronizes peer link versions from `versions` for current members.
+    fn sync_peer_versions_from(&mut self, versions: &[u16; MAX_REPLICAS as usize]) {
+        let me = self.replica.config().replica;
+        let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
+        let mut count = 0usize;
+        for m in self.replica.member_list().iter() {
+            if m.node != me && count < nodes.len() {
+                nodes[count] = m.node;
+                count += 1;
+            }
+        }
+        for &node in &nodes[..count] {
+            if let Some(&ver) = versions.get(usize::from(node))
+                && ver != 0
+            {
+                self.record_peer_version(node, ver);
+            }
+        }
+    }
+
+    /// Reads the peer links' negotiated protocol versions and forwards any
+    /// changes to [`Replica::set_peer_version`].
+    fn sync_peer_versions(&mut self) {
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        self.links.versions(&mut versions);
+        self.sync_peer_versions_from(&versions);
+    }
+
+    /// Publishes replicated-memory statistics when memory acknowledgements are
+    /// configured, exposed, in a nonzero incarnation, or explicitly forced.
+    fn publish_memory(&mut self, now: Nanos, force: bool) {
+        if !force
+            && !self.replica.config().memory_acks.is_on()
+            && !self.replica.exposed()
+            && self.replica.incarnation() == 0
+        {
+            return;
+        }
+        let stats = self.replica.memory_stats(now);
+        if stats != self.published_memory {
+            self.published_memory = stats;
+            self.inbox.publish_memory_stats(stats);
+        }
+    }
+
     /// One round of work. Returns whether there was any.
     fn turn(&mut self) -> bool {
         self.inbox.take_disk(&mut self.dones);
@@ -4637,7 +4942,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after();
             worked = true;
         }
-        while let Some(message) = self.peers.pop_front() {
+        while let Some((version, message)) = self.peers.pop_front() {
+            self.record_peer_version(message.from, version);
             self.replica.receive(now, message, &mut self.out);
             self.after();
             worked = true;
@@ -4648,8 +4954,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         if now >= self.next_tick {
             self.next_tick = now + self.tick_every;
+            self.sync_peer_versions();
             self.replica.tick(now, &mut self.out);
             self.after();
+            self.publish_memory(now, true);
             self.address_book
                 .sweep_farewells(Instant::now(), &*self.links);
         }
@@ -4827,12 +5135,20 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// what the one before it, the views and the sinks no longer need, as
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
+        // Apply any snapshot discard reset before advertising `newest` so a
+        // discarded stale snapshot is never re-advertised to peers.
+        if let Some(reset_to) = self.inbox.take_snapshot_reset() {
+            self.replica.reset_snapshot(reset_to);
+        }
         // Load `newest` (`Acquire`) before draining `pending_note` so any note
         // published before `newest.fetch_max` (`AcqRel`) is handed to
         // `Replica::note_time` before `snapshot_saved` and `release`.
         let newest = self.inbox.newest();
         self.apply_notes();
         self.replica.snapshot_saved(newest);
+        if self.inbox.take_needs_snapshot() {
+            let _ = self.replica.need_snapshot(now, &mut self.out);
+        }
         if !self.shared.release_hold.is_held() {
             let wanted = self.member.point().release_wanted();
             self.replica
@@ -4940,6 +5256,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     record,
                 } => {
                     publish_force = true;
+                    self.last_peer_versions.fill(0);
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.address_book
                             .update_members(self.id, &rec, &*self.links);
@@ -4974,12 +5291,27 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
         }
         self.flush_sends();
+        if read {
+            self.sync_peer_versions_from(&versions);
+        }
+        if self.replica.incarnation() > 0 || !self.last_committed_boundaries.is_empty() {
+            let boundaries = self.replica.committed_boundaries();
+            if boundaries != self.last_committed_boundaries {
+                self.last_committed_boundaries = boundaries.clone();
+                self.inbox.publish_boundaries(boundaries);
+                if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get()
+                {
+                    follower.unpark();
+                }
+            }
+        }
         let is_primary = self.replica.role() == Role::Primary;
         let me = &self.shared.parts[self.id as usize];
         if me.leads.load(Ordering::Relaxed) != is_primary {
             me.leads.store(is_primary, Ordering::Release);
         }
         self.publish_members(publish_force);
+        self.publish_memory(self.now(), publish_force);
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
@@ -5131,7 +5463,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 command,
             } => {
                 let (idem, promise) = meta.unpack();
-                let promise = resolve_command_promise(promise);
+                let promise = resolve_command_promise(promise, self.default_promise);
                 let stamped = Stamped::command(to, now);
                 self.mark(&stamped);
                 let caller = Caller::new(&key, &principal, &tenant);
@@ -5687,12 +6019,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            let now = self.now();
+            self.replica.begin_shutdown(now, &mut self.out);
+            self.after();
             let deadline = later(Instant::now(), self.shared.cfg.shutdown_grace);
             let gave_up = "shutdown gave up waiting for the group to commit";
             while self
                 .member
                 .engine()
                 .is_some_and(|e| !e.is_idle() && !e.is_stopped())
+                || (self.replica.role() != Role::Stopped && !self.replica.shutdown_ready())
             {
                 // Left running by the shutdown: nothing more is given the
                 // disk.
@@ -5705,13 +6041,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     }
                     break;
                 }
-                if !self.turn() {
-                    if Instant::now() >= deadline {
-                        if let Some(engine) = self.member.engine_mut() {
-                            engine.halt(gave_up);
-                        }
-                        break;
+                if Instant::now() >= deadline {
+                    if let Some(engine) = self.member.engine_mut() {
+                        engine.halt(gave_up);
                     }
+                    break;
+                }
+                if !self.turn() {
                     std::thread::park_timeout(Duration::from_millis(1));
                 }
             }
@@ -5795,6 +6131,7 @@ struct LocalGroupOpened<A: App> {
     inbox: Arc<GroupInbox<A>>,
     point: ReadPoint,
     base: Lsn,
+    committed_boundaries: Vec<(u32, Lsn, u64)>,
     touch_note: Option<String>,
 }
 
@@ -6074,6 +6411,7 @@ pub(crate) struct GroupControl<A: App> {
 struct ActiveBoot {
     store: ReplicaLogStore,
     boot: Boot,
+    boot_incarnations: Vec<FoundIncarnation>,
     snapshots: Option<Arc<dyn Dir>>,
     has_batches: bool,
     initial_batches: u64,
@@ -6319,10 +6657,12 @@ fn boot_partition_store(
             .keep_snapshots(CountedDir::over(dir.clone(), tally))
             .map_err(io)?;
     }
+    let boot_incarnations = store.boot_incarnations().to_vec();
     store.sync_counters(tally);
     Ok(BootedStore::Active(Box::new(ActiveBoot {
         store,
         boot,
+        boot_incarnations,
         snapshots,
         has_batches,
         initial_batches,
@@ -6344,10 +6684,29 @@ fn attach_standby<A: App>(
     open: &OpenReader,
     point: &ReadPoint,
     base: Lsn,
+    chosen_boundaries: &[(u32, Lsn, u64)],
     inbox: &GroupInbox<A>,
     part: &mut PartFollowers<A>,
 ) -> Result<Lsn, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
+    if !chosen_boundaries.is_empty() {
+        inbox.publish_boundaries(chosen_boundaries.to_vec());
+        part.boundaries_gen = inbox.boundaries_gen();
+        if let Some(dir) = &dirs.snapshots {
+            let removed = prune_stale_snapshots_in_dir(
+                app,
+                partition,
+                cfg.engine.idem_entries,
+                cfg.engine.idem_bytes,
+                &**dir,
+                chosen_boundaries,
+            )
+            .map_err(failed)?;
+            for _ in &removed {
+                inbox.note_snapshot_discarded();
+            }
+        }
+    }
     let mut newest = Lsn::ZERO;
     if let Some(dir) = snapshots {
         let begin = StandbyStart {
@@ -6362,11 +6721,20 @@ fn attach_standby<A: App>(
             open: open.clone(),
             point: point.clone(),
         };
-        let standby = begin.start().map_err(failed)?;
+        let mut standby = begin.start().map_err(failed)?;
+        if !chosen_boundaries.is_empty()
+            && standby
+                .discard_if_past_boundary(chosen_boundaries)
+                .is_some()
+        {
+            inbox.note_snapshot_discarded();
+        }
         newest = standby.newest();
         if newest > Lsn::ZERO {
             let core = standby.core();
             inbox.saved_with_note(newest, core.at(), core.incarnations().to_vec());
+        } else if base > Lsn::ZERO && !chosen_boundaries.is_empty() {
+            inbox.reset_newest(Lsn::ZERO, true);
         }
         part.replica = Some(standby);
         part.restart = Some(begin);
@@ -6384,8 +6752,12 @@ fn attach_standby<A: App>(
                 &bytes,
             )
             .map_err(failed)?;
-            inbox.saved_with_note(lsn, core.at(), core.incarnations().to_vec());
-            newest = lsn;
+            if chosen_boundaries.is_empty()
+                || core.check_snapshot_against(chosen_boundaries).is_ok()
+            {
+                inbox.saved_with_note(lsn, core.at(), core.incarnations().to_vec());
+                newest = lsn;
+            }
         }
     }
     Ok(newest)
@@ -6545,6 +6917,7 @@ impl<A: App> GroupControl<A> {
         lag_raw: Box<dyn LogReader>,
         point: &ReadPoint,
         base: Lsn,
+        chosen_boundaries: &[(u32, Lsn, u64)],
         group_pin_limit: Option<u64>,
         inbox: &GroupInbox<A>,
     ) -> Result<(PartFollowers<A>, Arc<FollowerLagTable>), RuntimeError> {
@@ -6561,6 +6934,7 @@ impl<A: App> GroupControl<A> {
             open,
             point,
             base,
+            chosen_boundaries,
             inbox,
             &mut followers,
         )?;
@@ -6719,6 +7093,7 @@ impl<A: App> GroupControl<A> {
         let ActiveBoot {
             store,
             boot,
+            boot_incarnations,
             snapshots,
             initial_batches,
             durable_epoch,
@@ -6730,9 +7105,12 @@ impl<A: App> GroupControl<A> {
             self.address_book
                 .update_members(partition, &area.record, &**links);
         }
-        let rc = self
-            .group
-            .replica_config(partition, seed(self.group.me, partition));
+        let relaxed_durability = shared.cfg.engine.durability == Durability::Relaxed;
+        let rc = self.group.replica_config(
+            partition,
+            seed(self.group.me, partition),
+            relaxed_durability,
+        );
         let group_pin_limit = (shared.cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
                 .unwrap_or(u64::MAX)
@@ -6740,6 +7118,7 @@ impl<A: App> GroupControl<A> {
         });
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = shared.clock.now();
+        let wall_ms = shared.clock.wall().max(self.swept).0 / 1_000_000;
         let open = store.opener(dirs.log.clone(), &tally);
         let lag_raw = store.raw_reader(dirs.log.clone());
         let engine_cfg = EngineConfig {
@@ -6753,7 +7132,10 @@ impl<A: App> GroupControl<A> {
         let payload = StartPayload {
             rc,
             boot,
+            boot_incarnations,
             started,
+            wall_ms,
+            default_promise: self.group.default_promise,
             tick_every,
             engine_cfg,
             open: open.clone(),
@@ -6853,8 +7235,8 @@ impl<A: App> GroupControl<A> {
             (inbox, disk)
         };
 
-        let (point, base) = match ready_rx.recv() {
-            Ok(Ok(pair)) => pair,
+        let (point, base, committed_boundaries) = match ready_rx.recv() {
+            Ok(Ok(triple)) => triple,
             Ok(Err(err)) => {
                 drop(go_tx);
                 sync_rollback(shared, partition, &inbox, &disk);
@@ -6882,6 +7264,7 @@ impl<A: App> GroupControl<A> {
             lag_raw,
             &point,
             base,
+            &committed_boundaries,
             group_pin_limit,
             &inbox,
         ) {
@@ -7841,6 +8224,31 @@ impl<A: App> GroupControl<A> {
         }
     }
 
+    pub(crate) fn accept_loss(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: PartitionId,
+    ) -> Result<(), Refusal> {
+        let Some(slot) = self.slots.get(partition as usize) else {
+            return Err(Refusal::no_such_position());
+        };
+        let inbox = match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } => inbox.clone(),
+            SlotState::NeverStarted { .. } | SlotState::SpawnFailed => return Err(no_replica()),
+        };
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if inbox
+            .push_cmd(PartCmd::AcceptLoss { reply: reply_tx })
+            .is_err()
+        {
+            return Err(shutting_down());
+        }
+        shared.parts[partition as usize].wake();
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err(Refusal::new(RefusalCode::Stopped, "the partition stopped")))
+    }
+
     fn execute(
         &self,
         shared: &Arc<Shared<A>>,
@@ -7981,6 +8389,32 @@ impl<A: App> Runtime<A> {
     ) -> Result<NewGroupResult, MembershipError> {
         let control = self.group_control_membership()?;
         control.new_group(&self.shared, partition, members)
+    }
+
+    /// Records the operator's volatile word to waive the memory view-change
+    /// k-rule on `partition` while it is out of normal status.
+    ///
+    /// Refused with [`RefusalCode::Unsupported`] on a single-node runtime,
+    /// [`RefusalCode::ShuttingDown`] while shutting down,
+    /// [`RefusalCode::Forbidden`] when the partition is in normal status or
+    /// not a voting member, and [`RefusalCode::TooEarly`] if the partition
+    /// left normal status less than two election timeouts ago.
+    pub fn accept_loss(&self, partition: PartitionId) -> Result<(), Refusal> {
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(shutting_down());
+        }
+        let Some(control) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        else {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "runtime was not started as a replication group",
+            ));
+        };
+        control.accept_loss(&self.shared, partition)
     }
 
     /// Starts a replica in `partition` while the group runtime is running.
@@ -8149,6 +8583,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
     }
     let discover_only = group.discover_only && group.formation_members.is_none();
+    let relaxed_durability = cfg.engine.durability == Durability::Relaxed;
     let rc = if discover_only {
         if group.cluster_id == 0 {
             return Err(RuntimeError::Config(
@@ -8168,18 +8603,28 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             ));
         }
         let mut probe = ReplicaConfig::new(group.cluster_id, 0, 0, 1, 0);
+        probe.memory_acks = group.memory_acks;
+        probe.on_loss = group.on_loss;
+        probe.incarnation_auto_window_ms = group.incarnation_auto_window_ms;
+        probe.restart_quorum = group.restart_quorum;
+        probe.relaxed_durability = relaxed_durability;
         (group.tune)(&mut probe);
-        if let Err(why) = probe.check() {
+        if let Err(why) = probe.check_common() {
             return Err(RuntimeError::Config(format!("the group: {why}")));
         }
         probe
     } else {
-        let rc = group.replica_config(0, 0);
+        let rc = group.replica_config(0, 0, relaxed_durability);
         if let Err(why) = rc.check() {
             return Err(RuntimeError::Config(format!("the group: {why}")));
         }
         rc
     };
+    if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
+        return Err(RuntimeError::Config(
+            "the group: default_promise Replicated requires memory_acks to be enabled".to_string(),
+        ));
+    }
     if group.fresh_within.is_some_and(|within| within.is_zero()) {
         return Err(RuntimeError::Config(
             "the group: fresh_within is zero, so no copy of the system records would ever be \
@@ -8419,6 +8864,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let ActiveBoot {
             store,
             boot,
+            boot_incarnations,
             snapshots,
             has_batches,
             initial_batches,
@@ -8441,7 +8887,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 published_node.seed_own_addresses(&me_entry.addresses);
             }
         }
-        let rc = group.replica_config(partition, seed(group.me, partition));
+        let rc = group.replica_config(partition, seed(group.me, partition), relaxed_durability);
         let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
                 .unwrap_or(u64::MAX)
@@ -8449,6 +8895,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         });
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
+        let wall_ms = clock.wall().max(swept).0 / 1_000_000;
+        let default_promise = group.default_promise;
         let open = store.opener(dirs.log.clone(), &tally);
         let engine_cfg = EngineConfig {
             partition,
@@ -8456,7 +8904,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             ..cfg.engine.clone()
         };
         let cluster_id = group.cluster_id;
-        let (tx, inbox, point, base, origin) = if let (true, Some(first)) =
+        let (tx, inbox, point, base, committed_boundaries, origin) = if let (true, Some(first)) =
             (cfg.local_memory, cfg.pin_from)
         {
             // Make hooks on the starting thread so any thread the application
@@ -8483,10 +8931,17 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     }
                     let built = catch_unwind(AssertUnwindSafe(|| {
                         let mut out = Vec::new();
-                        let replica = Replica::new(rc, boot, started, &mut out).map_err(|e| {
-                            RuntimeError::Config(format!("partition {partition}: {e}"))
-                        })?;
+                        let mut replica = Replica::new_with_incarnations(
+                            rc,
+                            boot,
+                            &boot_incarnations,
+                            started,
+                            &mut out,
+                        )
+                        .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                        replica.set_wall(wall_ms);
                         let base = replica.base();
+                        let committed_boundaries = replica.committed_boundaries();
                         let point = ReadPoint::new();
                         point.set_first(base.next());
                         point.set(replica.readable());
@@ -8514,6 +8969,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                                 inbox,
                                 point,
                                 base,
+                                committed_boundaries,
                                 touch_note,
                             },
                         ))
@@ -8541,6 +8997,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         member.set_residency(t.residency());
                     }
                     let last_commit = replica.commit();
+                    let last_committed_boundaries = replica.committed_boundaries();
                     let part = GroupPart {
                         id: partition,
                         shared,
@@ -8588,6 +9045,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         learner_move,
                         last_pub_sig: None,
                         last_pub_tick: started,
+                        default_promise,
+                        last_peer_versions: [0; MAX_REPLICAS as usize],
+                        published_memory: MemoryStats::default(),
+                        last_committed_boundaries,
                     };
                     part.run();
                 })
@@ -8602,6 +9063,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         meta.inbox,
                         meta.point,
                         meta.base,
+                        meta.committed_boundaries,
                         PartOrigin::Pinned(PinnedWaiter::new(start_tx, handle)),
                     )
                 }
@@ -8623,9 +9085,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
         } else {
             let mut out = Vec::new();
-            let replica = Replica::new(rc, boot, started, &mut out)
-                .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+            let mut replica =
+                Replica::new_with_incarnations(rc, boot, &boot_incarnations, started, &mut out)
+                    .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+            replica.set_wall(wall_ms);
             let base = replica.base();
+            let committed_boundaries = replica.committed_boundaries();
             let point = ReadPoint::new();
             point.set_first(base.next());
             point.set(replica.readable());
@@ -8645,6 +9110,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 inbox,
                 point,
                 base,
+                committed_boundaries,
                 PartOrigin::Unspawned(Box::new(UnspawnedPart {
                     replica,
                     out,
@@ -8666,7 +9132,17 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
         );
         let newest = attach_standby(
-            &app, &cfg, partition, &dirs, snapshots, &open, &point, base, &inbox, &mut part,
+            &app,
+            &cfg,
+            partition,
+            &dirs,
+            snapshots,
+            &open,
+            &point,
+            base,
+            &committed_boundaries,
+            &inbox,
+            &mut part,
         )?;
         let (tables_shared, part_tables) = if let Some(link_cfg) = &link_cfg {
             let Some(standby) = part.replica.as_ref() else {
@@ -9098,6 +9574,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     u.member.set_residency(t.residency());
                 }
                 let last_commit = u.replica.commit();
+                let last_committed_boundaries = u.replica.committed_boundaries();
                 let part = GroupPart {
                     id,
                     shared: shared.clone(),
@@ -9145,6 +9622,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     learner_move: u.learner_move,
                     last_pub_sig: None,
                     last_pub_tick: u.started,
+                    default_promise: group.default_promise,
+                    last_peer_versions: [0; MAX_REPLICAS as usize],
+                    published_memory: MemoryStats::default(),
+                    last_committed_boundaries,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -9997,7 +10478,7 @@ mod tests {
                     std::thread::yield_now();
                 }
             }
-            got.into_iter().map(|m| m.view).collect::<Vec<_>>()
+            got.into_iter().map(|(_, m)| m.view).collect::<Vec<_>>()
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while !parking.load(Ordering::Acquire)
@@ -10010,7 +10491,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         for view in 0..8u64 {
             let msg = Message::new(7, 0, 1, view, zr_cluster::Body::StartViewChange);
-            assert!(inbox.push_peer(msg, 32));
+            assert!(inbox.push_peer(Versions::RELEASED.highest(), msg, 32));
         }
         fence(Ordering::SeqCst);
         if part.wake_if_sleeping_noting(|| inbox.counts.found_asleep()) {
