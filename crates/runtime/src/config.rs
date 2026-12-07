@@ -6,7 +6,7 @@ use std::time::Duration;
 use zr_core::{PartitionRule, SinkMode};
 use zr_engine::EngineConfig;
 use zr_io::thread::{CoreSet, MAX_CORES};
-use zr_state::ReaderSettings;
+use zr_state::{DiskStoreConfig, ReaderSettings, Settings};
 
 use crate::error::RuntimeError;
 
@@ -463,6 +463,35 @@ pub struct RuntimeConfig {
     /// noted in [`Health::view_pin_notes`](crate::Health::view_pin_notes).
     /// No append is ever refused for a pin; the device is the bound.
     pub view_pin_bytes: u64,
+    /// Optional disk-backed table store configuration for single-node runtimes.
+    ///
+    /// When `None` (the default), applications with tables keep their state in
+    /// memory inside kernel snapshots. When `Some`, each partition's tables live
+    /// in a [`zr_state::DiskStore`] backed by [`Storage::state_dir`](crate::Storage::state_dir)
+    /// and a shared [`Storage::state_device_dir`](crate::Storage::state_device_dir),
+    /// sharing one node-wide [`zr_state::cache::BlockCache`] and one device-wide
+    /// [`zr_state::ViewPool`].
+    ///
+    /// Replication groups with `disk_state` set are refused at start until
+    /// checkpoint stream transfer is wired.
+    pub disk_state: Option<DiskStoreConfig>,
+    /// Optional explicit device-wide `view_pool_bytes` ceiling when
+    /// [`disk_state`](Self::disk_state) is enabled.
+    ///
+    /// When `None` (the default), the shared pool uses
+    /// [`zr_state::merge::default_view_pool_bytes`] (`14.0 GiB` per `GB/s` of
+    /// `min(B, L)`) and lowers automatically when sustained rate `L` drops.
+    pub view_pool_bytes: Option<u64>,
+    /// Optional explicit per-partition `export_bytes` ceiling for hard-linked
+    /// reader exports when [`disk_state`](Self::disk_state) is enabled.
+    ///
+    /// When `None` (the default), each partition tracks one tenth of its live
+    /// run file bytes via [`zr_state::reader::default_export_bytes`].
+    pub export_bytes: Option<u64>,
+    /// Optional log batch capacity enforced against `(3 + l0_max) * snapshot_every`
+    /// via [`zr_state::checkpoint::check_disk_log_room`] when
+    /// [`disk_state`](Self::disk_state) is enabled.
+    pub disk_log_max_batches: Option<u64>,
 }
 
 impl Default for RuntimeConfig {
@@ -517,6 +546,10 @@ impl Default for RuntimeConfig {
             sink_poll: Duration::from_secs(1),
             disk_spin: Duration::ZERO,
             view_pin_bytes: DEFAULT_VIEW_PIN_BYTES,
+            disk_state: None,
+            view_pool_bytes: None,
+            export_bytes: None,
+            disk_log_max_batches: None,
         }
     }
 }
@@ -633,7 +666,42 @@ impl RuntimeConfig {
                  than zero",
             );
         }
+        if let Some(dc) = &self.disk_state {
+            if dc.frozen_max == 0 {
+                return bad("disk_state.frozen_max must be at least one");
+            }
+            if dc.l0_max == 0 {
+                return bad("disk_state.l0_max must be at least one");
+            }
+            if dc.l0_hard < dc.l0_max {
+                return bad("disk_state.l0_hard must be at least disk_state.l0_max");
+            }
+            if let Err(err) = dc.settings.validate() {
+                return Err(RuntimeError::Config(format!(
+                    "invalid disk_state settings: {err}"
+                )));
+            }
+            let snap_every = self.effective_disk_snapshot_every(dc);
+            let max_batches = self.disk_log_max_batches.unwrap_or(u64::MAX);
+            if let Err(why) =
+                zr_state::checkpoint::check_disk_log_room(max_batches, snap_every, dc.l0_max, 1)
+            {
+                return Err(RuntimeError::Config(why));
+            }
+        }
         Ok(())
+    }
+
+    /// Resolves the checkpoint interval in log positions for a disk-backed
+    /// table store: honors an explicit `dc.settings.snapshot_every` when it
+    /// differs from `Settings::default().snapshot_every`, otherwise follows
+    /// [`RuntimeConfig::snapshot_every`].
+    pub(crate) fn effective_disk_snapshot_every(&self, dc: &DiskStoreConfig) -> u64 {
+        if dc.settings.snapshot_every != Settings::default().snapshot_every {
+            dc.settings.snapshot_every
+        } else {
+            self.snapshot_every
+        }
     }
 
     /// Checks that the profile can work here, before anything is opened.

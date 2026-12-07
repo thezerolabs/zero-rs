@@ -1,0 +1,1067 @@
+//! Single-node integration tests for the disk-backed table store and shared
+//! reader view pool wired into [`Runtime`].
+
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zero_rs_runtime::{DirStorage, Runtime, RuntimeConfig, RuntimeError, Storage};
+use zr_core::{Lsn, PartitionId, RefusalCode};
+use zr_engine::Outcome;
+use zr_io::{Faults, SimClock, SimDisk};
+use zr_state::merge::DeviceMeasureMode;
+use zr_state::{DiskStoreConfig, ExpiredReason, ReadError, Settings};
+use zr_testkit::shelf::{Answer, Command, ITEMS, Query, Shelf, TAGS};
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn fast_sim_disk(seed: u64) -> (SimDisk, SimClock) {
+    let clock = SimClock::new(seed);
+    let disk = SimDisk::new(seed, clock.clone());
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    (disk, clock)
+}
+
+fn small_disk_config(table_bytes: u64, snapshot_every: u64, cache_bytes: u64) -> DiskStoreConfig {
+    DiskStoreConfig {
+        settings: Settings {
+            block_size: 4096,
+            table_bytes,
+            snapshot_every,
+            tier_ratio: 2,
+            piece_bytes: 64 * 1024,
+            ..Settings::default()
+        },
+        stated_device_rate: Some(6_000_000_000),
+        device_measure: DeviceMeasureMode::Never,
+        block_cache_bytes: Some(cache_bytes),
+        cache_account_bytes: cache_bytes,
+        cache_shards: 1,
+        log_reserve_bytes: 0,
+        ..DiskStoreConfig::default()
+    }
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn send_cmd(rt: &Runtime<Shelf>, routing: &[u8], cmd: Command) -> (Lsn, u64) {
+    match rt.handle().command(routing.to_vec(), cmd).wait() {
+        Outcome::Accepted {
+            position, reply, ..
+        } => (position.lsn, reply),
+        other => panic!("expected command Accepted, got {other:?}"),
+    }
+}
+
+fn query_item(rt: &Runtime<Shelf>, key: &[u8]) -> Option<Vec<u8>> {
+    match rt
+        .handle()
+        .query(key.to_vec(), Query::Item(key.to_vec()))
+        .wait()
+    {
+        Outcome::Answer {
+            answer: Answer::Value(v),
+            ..
+        } => v,
+        other => panic!("expected Answer::Value, got {other:?}"),
+    }
+}
+
+fn key_for_partition(
+    rt: &Runtime<Shelf>,
+    target: PartitionId,
+    prefix: &str,
+    idx: usize,
+) -> Vec<u8> {
+    let handle = rt.handle();
+    for salt in 0u64..10_000 {
+        let candidate = format!("{prefix}-{idx:04}-{salt}").into_bytes();
+        if handle.partition_of(&candidate) == target {
+            return candidate;
+        }
+    }
+    panic!("could not find routing key for partition {target}");
+}
+
+fn patterned_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let head = seed.to_le_bytes();
+    let take = head.len().min(len);
+    out[..take].copy_from_slice(&head[..take]);
+    for (i, byte) in out.iter_mut().enumerate().skip(take) {
+        *byte = ((seed.wrapping_mul(31).wrapping_add(i as u64)) & 0xff) as u8;
+    }
+    out
+}
+
+fn tune_fast_tables(cfg: &mut RuntimeConfig, snapshot_every: u64, state_table_bytes: usize) {
+    cfg.snapshot_every = snapshot_every;
+    cfg.publish_gap = Duration::from_millis(1);
+    cfg.publish_floor = Duration::from_millis(1);
+    cfg.follower_idle = Duration::from_millis(1);
+    cfg.engine.state_table_bytes = state_table_bytes;
+    cfg.engine.pin_bytes = 0;
+}
+
+#[test]
+fn default_runtime_config_leaves_disk_state_disabled() {
+    let cfg = RuntimeConfig::default();
+    assert!(cfg.disk_state.is_none());
+    assert!(cfg.view_pool_bytes.is_none());
+    assert!(cfg.export_bytes.is_none());
+    assert!(cfg.disk_log_max_batches.is_none());
+}
+
+#[test]
+fn cache_miss_command_loads_via_grouped_reads_and_matches_mem_store() {
+    let (sim_disk, clock) = fast_sim_disk(11);
+    let mem_rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|cfg| tune_fast_tables(cfg, 20, 4 * 1024))
+        .memory()
+        .start()
+        .expect("mem runtime starts");
+
+    let disk_rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 20, 4 * 1024);
+            cfg.disk_state = Some(small_disk_config(2 * 1024, 20, 8 * 1024));
+        })
+        .storage(DirStorage::new(sim_disk.dir("root")))
+        .start()
+        .expect("disk runtime starts");
+
+    let mut last_mem = Lsn::ZERO;
+    let mut last_disk = Lsn::ZERO;
+
+    // Seed 20 numeric keys interleaved with 60 padding items so early numeric keys
+    // flush into distinct run files and evict out of both the engine's table cache
+    // and the 8 KiB shared block cache (4 KiB pinned half = 1 block).
+    for i in 0u64..20 {
+        let key = format!("num-{i:04}").into_bytes();
+        let val = (100 + i).to_le_bytes().to_vec();
+        let (ml, mr) = send_cmd(
+            &mem_rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val.clone(),
+            },
+        );
+        let (dl, dr) = send_cmd(
+            &disk_rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+        assert_eq!(mr, dr);
+        last_mem = ml;
+        last_disk = dl;
+
+        for p in 0u64..3 {
+            let pkey = format!("pad-{i:04}-{p}").into_bytes();
+            let pval = patterned_bytes(i * 10 + p, 512);
+            let (ml, _) = send_cmd(
+                &mem_rt,
+                &pkey,
+                Command::Put {
+                    item: pkey.clone(),
+                    value: pval.clone(),
+                },
+            );
+            let (dl, _) = send_cmd(
+                &disk_rt,
+                &pkey,
+                Command::Put {
+                    item: pkey,
+                    value: pval,
+                },
+            );
+            last_mem = ml;
+            last_disk = dl;
+        }
+    }
+
+    wait_until("disk standby flushes runs and seals checkpoint", || {
+        disk_rt
+            .disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0)
+    });
+    let _ = disk_rt
+        .handle()
+        .reader(0)
+        .expect("disk reader")
+        .wait(last_disk, WAIT_TIMEOUT)
+        .expect("disk reader caught up");
+
+    // Issue two rounds of cold `Bump` commands, counter ops, and a range `Sum`.
+    for _round in 0..2 {
+        for i in 0u64..20 {
+            let key = format!("num-{i:04}").into_bytes();
+            let (ml, mr) = send_cmd(&mem_rt, &key, Command::Bump { item: key.clone() });
+            let (dl, dr) = send_cmd(&disk_rt, &key, Command::Bump { item: key });
+            assert_eq!(mr, dr, "bump reply diverged for num-{i:04}");
+            last_mem = ml;
+            last_disk = dl;
+        }
+    }
+
+    for delta in [7i64, -2, 15, 4] {
+        let ctr = b"ctr-main".to_vec();
+        let (ml, mr) = send_cmd(
+            &mem_rt,
+            &ctr,
+            Command::Add {
+                counter: ctr.clone(),
+                n: delta,
+            },
+        );
+        let (dl, dr) = send_cmd(
+            &disk_rt,
+            &ctr,
+            Command::Add {
+                counter: ctr,
+                n: delta,
+            },
+        );
+        assert_eq!(mr, dr);
+        last_mem = ml;
+        last_disk = dl;
+    }
+
+    let (ml, mr) = send_cmd(
+        &mem_rt,
+        b"ctr-main",
+        Command::Count {
+            counter: b"ctr-main".to_vec(),
+            tag: b"tag-ctr".to_vec(),
+        },
+    );
+    let (dl, dr) = send_cmd(
+        &disk_rt,
+        b"ctr-main",
+        Command::Count {
+            counter: b"ctr-main".to_vec(),
+            tag: b"tag-ctr".to_vec(),
+        },
+    );
+    assert_eq!(mr, dr);
+    last_mem = ml;
+    last_disk = dl;
+
+    let (ml, mr) = send_cmd(
+        &mem_rt,
+        b"num-0000",
+        Command::Sum {
+            from: b"num-0000".to_vec(),
+            to: b"num-9999".to_vec(),
+            tag: b"tag-sum".to_vec(),
+        },
+    );
+    let (dl, dr) = send_cmd(
+        &disk_rt,
+        b"num-0000",
+        Command::Sum {
+            from: b"num-0000".to_vec(),
+            to: b"num-9999".to_vec(),
+            tag: b"tag-sum".to_vec(),
+        },
+    );
+    assert_eq!(mr, dr);
+    last_mem = ml;
+    last_disk = dl;
+
+    let mem_view = mem_rt
+        .handle()
+        .reader(0)
+        .expect("mem reader")
+        .wait(last_mem, WAIT_TIMEOUT)
+        .expect("mem view");
+    let disk_view = disk_rt
+        .handle()
+        .reader(0)
+        .expect("disk reader")
+        .wait(last_disk, WAIT_TIMEOUT)
+        .expect("disk view");
+
+    let mut mv = Vec::new();
+    let mut dv = Vec::new();
+    for i in 0u64..20 {
+        let key = format!("num-{i:04}").into_bytes();
+        assert_eq!(
+            mem_view.get(ITEMS, &key, &mut mv).expect("mem get"),
+            disk_view.get(ITEMS, &key, &mut dv).expect("disk get"),
+        );
+        assert_eq!(mv, dv, "value mismatch for num-{i:04}");
+    }
+    for tag in [&b"tag-ctr"[..], &b"tag-sum"[..]] {
+        assert_eq!(
+            mem_view.get(TAGS, tag, &mut mv).expect("mem tag"),
+            disk_view.get(TAGS, tag, &mut dv).expect("disk tag"),
+        );
+        assert_eq!(mv, dv);
+    }
+
+    let stats = disk_rt.handle().stats(0).wait().expect("stats");
+    assert!(
+        stats.loads > 0,
+        "expected off-thread loader misses, got {}",
+        stats.loads
+    );
+    assert!(
+        sim_disk.stats().read_batches > 0,
+        "expected grouped multi-range reads on simulated disk"
+    );
+    assert!(disk_rt.health().is_ok(), "{:?}", disk_rt.health());
+
+    drop(mem_view);
+    drop(disk_view);
+    mem_rt.shutdown();
+    disk_rt.shutdown();
+}
+
+#[test]
+fn state_larger_than_cache_restarts_from_checkpoint_and_wal_tail() {
+    let (sim_disk, clock) = fast_sim_disk(22);
+    let cache_bytes = 16 * 1024;
+    let total_checkpointed = 200u64;
+    let total_items = 217u64; // 17 uncheckpointed tail records past LSN 200.
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 40, 8 * 1024);
+            cfg.snapshot_on_shutdown = false;
+            cfg.disk_state = Some(small_disk_config(8 * 1024, 40, cache_bytes));
+        })
+        .storage(DirStorage::new(sim_disk.dir("root")))
+        .start()
+        .expect("initial disk runtime starts");
+
+    // Write 200 * 1 KiB (~200 KiB > 12x the 16 KiB block cache).
+    let mut at_200 = Lsn::ZERO;
+    for i in 0..total_checkpointed {
+        let key = format!("big-{i:04}").into_bytes();
+        let val = patterned_bytes(1_000 + i, 1024);
+        let (lsn, _) = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+        at_200 = lsn;
+    }
+
+    wait_until("multiple checkpoints sealed covering 200 items", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.floor >= 160 && h.frozen_tables == 0)
+    });
+    let _ = rt
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .wait(at_200, WAIT_TIMEOUT)
+        .expect("reader at 200");
+    assert!(rt.disk_cache_declared_bytes().unwrap_or(0) > 0);
+
+    // Append 17 uncheckpointed WAL tail records before shutting down without a shutdown seal.
+    for i in total_checkpointed..total_items {
+        let key = format!("big-{i:04}").into_bytes();
+        let val = patterned_bytes(1_000 + i, 1024);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+    }
+    rt.shutdown();
+
+    // Reopen on the same simulated disk root: recovers newest checkpoint + replays WAL tail.
+    let rt2 = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 40, 8 * 1024);
+            cfg.disk_state = Some(small_disk_config(8 * 1024, 40, cache_bytes));
+        })
+        .storage(DirStorage::new(sim_disk.dir("root")))
+        .start()
+        .expect("reopened disk runtime starts");
+
+    assert!(rt2.health().is_ok(), "{:?}", rt2.health());
+    let view = rt2
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .view()
+        .expect("view");
+    let mut got = Vec::new();
+    for i in 0..total_items {
+        let key = format!("big-{i:04}").into_bytes();
+        let expected = patterned_bytes(1_000 + i, 1024);
+        assert!(
+            view.get(ITEMS, &key, &mut got).expect("view get"),
+            "missing item big-{i:04} after restart"
+        );
+        assert_eq!(got, expected, "corrupt item big-{i:04} after restart");
+    }
+    drop(view);
+
+    // Verify cold command reads & mutations work immediately post-restart.
+    let cold_key = b"big-0005".to_vec();
+    assert_eq!(
+        query_item(&rt2, &cold_key),
+        Some(patterned_bytes(1_005, 1024))
+    );
+    let (_, prev_cold) = send_cmd(
+        &rt2,
+        &cold_key,
+        Command::Bump {
+            item: cold_key.clone(),
+        },
+    );
+    assert_eq!(prev_cold, 1_005);
+
+    let tail_key = format!("big-{:04}", total_items - 1).into_bytes();
+    let (_, prev_tail) = send_cmd(&rt2, &tail_key, Command::Bump { item: tail_key });
+    assert_eq!(prev_tail, 1_000 + total_items - 1);
+
+    assert!(rt2.health().is_ok(), "{:?}", rt2.health());
+    rt2.shutdown();
+}
+
+#[test]
+fn damaged_newest_checkpoint_falls_back_to_older_checkpoint_and_wal_tail() {
+    let (sim_disk, clock) = fast_sim_disk(33);
+    let root = sim_disk.dir("root");
+    let state_path = "root/p0000/state";
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 25, 4 * 1024);
+            cfg.snapshot_on_shutdown = false;
+            cfg.disk_state = Some(small_disk_config(4 * 1024, 25, 16 * 1024));
+        })
+        .storage(DirStorage::new(root.clone()).segment_size(4 << 20))
+        .start()
+        .expect("initial runtime starts");
+
+    for i in 0u64..60 {
+        let key = format!("fb-{i:04}").into_bytes();
+        let val = patterned_bytes(2_000 + i, 256);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+    }
+
+    wait_until("at least two checkpoint seals persisted", || {
+        rt.disk_store_health(0).is_some_and(|h| h.floor >= 25)
+            && sim_disk
+                .dir(state_path)
+                .list()
+                .map(|names| names.iter().filter(|n| n.ends_with(".seal")).count() >= 2)
+                .unwrap_or(false)
+    });
+
+    // Append 10 more tail records past the newest checkpoint.
+    for i in 60u64..70 {
+        let key = format!("fb-{i:04}").into_bytes();
+        let val = patterned_bytes(2_000 + i, 256);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+    }
+    rt.shutdown();
+
+    // Corrupt the newest `cp-*.seal` file completely so recovery must fall back to the older seal.
+    let state_dir = sim_disk.dir(state_path);
+    let mut seals: Vec<String> = state_dir
+        .list()
+        .expect("list state dir")
+        .into_iter()
+        .filter(|name| name.ends_with(".seal"))
+        .collect();
+    seals.sort();
+    assert!(seals.len() >= 2, "expected >= 2 seals, found {seals:?}");
+    let newest_seal = seals.pop().expect("newest seal");
+    let mut file = state_dir.open(&newest_seal).expect("open newest seal");
+    let len = file.len().expect("seal len") as usize;
+    let mut raw = vec![0u8; len];
+    let n = file.read_at(0, &mut raw).expect("read seal");
+    assert_eq!(n, len);
+    for byte in &mut raw {
+        *byte ^= 0xa5;
+    }
+    file.write_at(0, &raw).expect("corrupt seal");
+    file.sync().expect("sync corrupt seal");
+    drop(file);
+
+    // Reopen: recovery falls back to the older kept seal and replays the WAL tail cleanly.
+    let rt2 = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 25, 4 * 1024);
+            cfg.disk_state = Some(small_disk_config(4 * 1024, 25, 16 * 1024));
+        })
+        .storage(DirStorage::new(root).segment_size(4 << 20))
+        .start()
+        .expect("fallback reopen succeeds");
+
+    assert!(rt2.health().is_ok(), "{:?}", rt2.health());
+    let view = rt2
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .view()
+        .expect("view");
+    let mut got = Vec::new();
+    for i in 0u64..70 {
+        let key = format!("fb-{i:04}").into_bytes();
+        let expected = patterned_bytes(2_000 + i, 256);
+        assert!(
+            view.get(ITEMS, &key, &mut got).expect("view get"),
+            "missing item fb-{i:04} after fallback recovery"
+        );
+        assert_eq!(got, expected);
+    }
+    drop(view);
+    assert_eq!(
+        query_item(&rt2, b"fb-0069"),
+        Some(patterned_bytes(2_069, 256))
+    );
+    rt2.shutdown();
+}
+
+#[test]
+fn log_release_respects_disk_store_floor_and_log_room_check() {
+    // Part A: `check_disk_log_room` uses factor `3 + l0_max`.
+    {
+        let (disk, clock) = fast_sim_disk(44);
+        let bad = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .clock(Arc::new(clock.clone()))
+            .configure(|cfg| {
+                cfg.snapshot_every = 100;
+                cfg.disk_state = Some(small_disk_config(8 * 1024, 100, 16 * 1024));
+                // Default l0_max = 4 -> minimum is (3 + 4) * 100 = 700.
+                cfg.disk_log_max_batches = Some(699);
+            })
+            .storage(DirStorage::new(disk.dir("bad-default")))
+            .start();
+        assert!(
+            matches!(bad, Err(RuntimeError::Config(_))),
+            "expected Config error for disk_log_max_batches = 699"
+        );
+
+        let ok = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .clock(Arc::new(clock.clone()))
+            .configure(|cfg| {
+                cfg.snapshot_every = 100;
+                cfg.disk_state = Some(small_disk_config(8 * 1024, 100, 16 * 1024));
+                cfg.disk_log_max_batches = Some(700);
+            })
+            .storage(DirStorage::new(disk.dir("ok-default")))
+            .start()
+            .expect("700 batches meets (3 + 4) * 100");
+        ok.shutdown();
+
+        let bad_custom = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .clock(Arc::new(clock.clone()))
+            .configure(|cfg| {
+                cfg.snapshot_every = 100;
+                let mut dc = small_disk_config(8 * 1024, 100, 16 * 1024);
+                dc.l0_max = 6; // factor = 3 + 6 = 9 -> min 900.
+                cfg.disk_state = Some(dc);
+                cfg.disk_log_max_batches = Some(899);
+            })
+            .storage(DirStorage::new(disk.dir("bad-custom")))
+            .start();
+        assert!(
+            matches!(bad_custom, Err(RuntimeError::Config(_))),
+            "expected Config error for l0_max = 6, max_batches = 899"
+        );
+
+        let ok_custom = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .clock(Arc::new(clock))
+            .configure(|cfg| {
+                cfg.snapshot_every = 100;
+                let mut dc = small_disk_config(8 * 1024, 100, 16 * 1024);
+                dc.l0_max = 6;
+                cfg.disk_state = Some(dc);
+                cfg.disk_log_max_batches = Some(900);
+            })
+            .storage(DirStorage::new(disk.dir("ok-custom")))
+            .start()
+            .expect("900 batches meets (3 + 6) * 100");
+        ok_custom.shutdown();
+    }
+
+    // Part B: log release holds LSN 1 while fewer than 2 seals exist, then tracks `floor`.
+    let (sim_disk, clock) = fast_sim_disk(45);
+    let root = sim_disk.dir("root");
+    let seg_size = 16 * 1024;
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 20, 4 * 1024);
+            cfg.snapshot_on_shutdown = false;
+            cfg.disk_state = Some(small_disk_config(8 * 1024, 20, 16 * 1024));
+        })
+        .storage(DirStorage::new(root.clone()).segment_size(seg_size))
+        .start()
+        .expect("runtime starts");
+
+    // Cross exactly one checkpoint boundary (20) with enough bytes to roll past segment 1.
+    let mut at_25 = Lsn::ZERO;
+    for i in 0u64..25 {
+        let key = format!("rel-{i:04}").into_bytes();
+        let val = patterned_bytes(3_000 + i, 1024);
+        let (lsn, _) = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+        at_25 = lsn;
+    }
+    wait_until("first checkpoint sealed", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0)
+    });
+    let _ = rt
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .wait(at_25, WAIT_TIMEOUT)
+        .expect("caught up at 25");
+
+    let health_one_seal = rt.disk_store_health(0).expect("disk health");
+    assert_eq!(
+        health_one_seal.floor, 0,
+        "floor must stay 0 while fewer than two seals are kept"
+    );
+    let log_dir = sim_disk.dir("root/p0000/log");
+    let segs_before: Vec<String> = log_dir
+        .list()
+        .expect("list log dir")
+        .into_iter()
+        .filter(|n| n.ends_with(".seg"))
+        .collect();
+    assert!(
+        segs_before.len() >= 2,
+        "expected multiple WAL segments rolled, got {segs_before:?}"
+    );
+    let first_seg_name = segs_before.iter().min().cloned().expect("first seg");
+
+    // Give the follower a few idle rounds; segment 1 must remain retained while floor == 0.
+    thread::sleep(Duration::from_millis(25));
+    assert!(
+        log_dir.exists(&first_seg_name).expect("exists first seg"),
+        "log segment {first_seg_name} was released while floor == 0"
+    );
+
+    // Now write records up to 120 so several seals complete and `floor` advances well past 1.
+    for i in 25u64..120 {
+        let key = format!("rel-{i:04}").into_bytes();
+        let val = patterned_bytes(3_000 + i, 1024);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+    }
+    wait_until("floor advances and earliest segment releases", || {
+        rt.disk_store_health(0).is_some_and(|h| h.floor >= 80)
+            && !log_dir.exists(&first_seg_name).unwrap_or(true)
+    });
+    let floor_before_stop = rt.disk_store_health(0).expect("disk health").floor;
+    rt.shutdown();
+
+    let mut storage = DirStorage::new(root).segment_size(seg_size);
+    let log = storage.log(0).expect("reopen log");
+    let first = log.first().0;
+    assert!(first > 1, "expected old log segments to be released");
+    assert!(
+        first <= floor_before_stop + 1,
+        "log first ({first}) advanced past disk store floor ({floor_before_stop}) + 1"
+    );
+}
+
+#[test]
+fn multi_partition_shared_cache_write_accounting_and_view_pool_cleanup() {
+    let (sim_disk, clock) = fast_sim_disk(55);
+    let root = sim_disk.dir("root");
+
+    // Plant a leftover orphan hard-link file under p0000/state/exports before startup.
+    let p0 = root.subdir("p0000").expect("p0000");
+    let p0_state = p0.subdir("state").expect("state");
+    let p0_exports = p0_state.subdir("exports").expect("exports");
+    let mut orphan = p0_exports.create("orphan-0001.run").expect("create orphan");
+    orphan.write_at(0, b"stale export").expect("write orphan");
+    orphan.sync().expect("sync orphan");
+    drop(orphan);
+    p0_exports.sync().expect("sync exports");
+    p0_state.sync().expect("sync state");
+    p0.sync().expect("sync p0000");
+    root.sync().expect("sync root");
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(2)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 15, 4 * 1024);
+            // Leave `stated_device_rate` as `None` to verify missing device record warning.
+            cfg.disk_state = Some(DiskStoreConfig {
+                settings: Settings {
+                    block_size: 4096,
+                    table_bytes: 2 * 1024,
+                    snapshot_every: 15,
+                    tier_ratio: 2,
+                    piece_bytes: 64 * 1024,
+                    ..Settings::default()
+                },
+                stated_device_rate: None,
+                device_measure: DeviceMeasureMode::Never,
+                block_cache_bytes: None,
+                cache_account_bytes: 64 << 20,
+                cache_shards: 2,
+                log_reserve_bytes: 0,
+                ..DiskStoreConfig::default()
+            });
+            cfg.view_pool_bytes = Some(1);
+            cfg.export_bytes = Some(4 << 20);
+        })
+        .storage(DirStorage::new(root))
+        .start()
+        .expect("2-partition disk runtime starts");
+
+    // Startup cleanup removed the orphan file from p0000/state/exports.
+    assert!(
+        !p0_exports
+            .exists("orphan-0001.run")
+            .expect("check orphan removed"),
+        "startup cleanup should remove leftover exports/ files"
+    );
+
+    // Partition 0 opened without a persisted device record, reporting a non-fatal warning.
+    let h0 = rt.health();
+    assert!(h0.is_ok(), "{h0:?}");
+    assert!(
+        !h0.device_record_missing.is_empty(),
+        "expected device_record_missing warning on fresh device dir"
+    );
+
+    // Write strictly to partition 0 while partition 1 stays untouched.
+    let mut p0_keys = Vec::new();
+    for i in 0..32usize {
+        let key = key_for_partition(&rt, 0, "p0", i);
+        let val = patterned_bytes(4_000 + i as u64, 512);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val,
+            },
+        );
+        p0_keys.push(key);
+    }
+    wait_until("partition 0 flushes and installs runs", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
+    });
+    let p0_health = rt.disk_store_health(0).expect("p0 health");
+    let p1_health = rt.disk_store_health(1).expect("p1 health");
+    assert!(p0_health.writes.store_device_bytes_written > 0);
+    assert_eq!(
+        p1_health.writes.store_device_bytes_written, 0,
+        "partition 0 writes must not leak into partition 1 write totals"
+    );
+    let declared_p0 = rt.disk_cache_declared_bytes().expect("declared bytes");
+    assert!(declared_p0 > 0);
+
+    // Now write strictly to partition 1 and confirm shared cache aggregates both partitions.
+    for i in 0..32usize {
+        let key = key_for_partition(&rt, 1, "p1", i);
+        let val = patterned_bytes(5_000 + i as u64, 512);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key,
+                value: val,
+            },
+        );
+    }
+    wait_until("partition 1 flushes and installs runs", || {
+        rt.disk_store_health(1)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
+    });
+    assert!(
+        rt.disk_store_health(1)
+            .expect("p1 health")
+            .writes
+            .store_device_bytes_written
+            > 0
+    );
+    let declared_both = rt.disk_cache_declared_bytes().expect("declared bytes");
+    assert!(
+        declared_both > declared_p0,
+        "shared cache tracker must sum declared bytes across partitions ({declared_both} <= {declared_p0})"
+    );
+
+    // Emit one marker write on partition 0 so `v0` is guaranteed to hold the flushed RunList.
+    let marker0 = key_for_partition(&rt, 0, "m0", 0);
+    let (v0_lsn, _) = send_cmd(
+        &rt,
+        &marker0,
+        Command::Put {
+            item: marker0,
+            value: b"m0".to_vec(),
+        },
+    );
+    let reader0 = rt.handle().reader(0).expect("reader 0");
+    let v0 = reader0.wait(v0_lsn, WAIT_TIMEOUT).expect("v0 view");
+    let watch_key = p0_keys[0].clone();
+    let original_val = patterned_bytes(4_000, 512);
+
+    // Overwrite on partition 0 to force compactions that retire v0's runs.
+    for round in 0..3u64 {
+        for (i, key) in p0_keys.iter().enumerate() {
+            let val = patterned_bytes(6_000 + round * 100 + i as u64, 512);
+            let _ = send_cmd(
+                &rt,
+                key,
+                Command::Put {
+                    item: key.clone(),
+                    value: val,
+                },
+            );
+        }
+    }
+    wait_until("view pool promotes v0 into exports/", || {
+        rt.health().views_made_exports >= 1
+    });
+
+    // Promoted view keeps reading its original snapshot transparently via `exports/`.
+    let mut buf = Vec::new();
+    assert!(v0.get(ITEMS, &watch_key, &mut buf).expect("v0 get"));
+    assert_eq!(buf, original_val);
+
+    // Lower export budget to 0 so the next view holding retired runs is revoked for budget.
+    let pool = rt.view_pool().expect("view pool");
+    pool.set_partition_export_bytes(0, 0);
+    wait_until("partition 0 drains before opening v1", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.frozen_tables == 0 && h.runs_owed == 0)
+    });
+    let marker1 = key_for_partition(&rt, 0, "m1", 0);
+    let (v1_lsn, _) = send_cmd(
+        &rt,
+        &marker1,
+        Command::Put {
+            item: marker1,
+            value: b"m1".to_vec(),
+        },
+    );
+    let v1 = reader0.wait(v1_lsn, WAIT_TIMEOUT).expect("v1 view");
+    for round in 3..6u64 {
+        for (i, key) in p0_keys.iter().enumerate() {
+            let val = patterned_bytes(6_000 + round * 100 + i as u64, 512);
+            let _ = send_cmd(
+                &rt,
+                key,
+                Command::Put {
+                    item: key.clone(),
+                    value: val,
+                },
+            );
+        }
+    }
+    wait_until("view pool revokes v1 for budget", || {
+        rt.health().views_revoked_for_budget >= 1
+    });
+    match v1.get(ITEMS, &watch_key, &mut buf) {
+        Err(ReadError::Expired(exp)) => assert_eq!(exp.reason, ExpiredReason::Budget),
+        other => panic!("expected Expired(Budget) on v1, got {other:?}"),
+    }
+
+    drop(v1);
+    drop(v0);
+    assert!(
+        p0_exports.list().expect("list exports").is_empty(),
+        "export links should be unlinked once all exported views drop"
+    );
+    rt.shutdown();
+}
+
+#[test]
+fn failed_write_stops_store_and_refuses_further_changes_until_reopened() {
+    let (sim_disk, clock) = fast_sim_disk(66);
+    let root = sim_disk.dir("root");
+    let state_path = "root/p0000/state";
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 10, 4 * 1024);
+            cfg.snapshot_on_shutdown = false;
+            cfg.disk_state = Some(small_disk_config(2 * 1024, 10, 16 * 1024));
+        })
+        .storage(DirStorage::new(root.clone()))
+        .start()
+        .expect("runtime starts");
+
+    let mut accepted: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for i in 0u64..4 {
+        let key = format!("ok-{i:04}").into_bytes();
+        let val = patterned_bytes(7_000 + i, 128);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val.clone(),
+            },
+        );
+        accepted.push((key, val));
+    }
+
+    // Fail writes inside partition 0's state directory so the next flush fails fatally.
+    sim_disk.fail_next_writes_in(state_path, 64);
+
+    for i in 0u64..40 {
+        let key = format!("flt-{i:04}").into_bytes();
+        let val = patterned_bytes(8_000 + i, 512);
+        match rt
+            .handle()
+            .command(
+                key.clone(),
+                Command::Put {
+                    item: key.clone(),
+                    value: val.clone(),
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { .. } => accepted.push((key, val)),
+            Outcome::Refused(refusal) if refusal.code == RefusalCode::Stopped => break,
+            other => panic!("unexpected outcome while inducing flush failure: {other:?}"),
+        }
+    }
+
+    wait_until("disk store and partition latch stopped", || {
+        let h = rt.health();
+        !h.is_ok()
+            && h.stopped.iter().any(|(p, _)| *p == 0)
+            && rt
+                .disk_store_health(0)
+                .is_some_and(|dh| dh.stopped.is_some())
+    });
+
+    // Any further command after stop must be refused with Stopped.
+    match rt
+        .handle()
+        .command(
+            b"after-stop".to_vec(),
+            Command::Put {
+                item: b"after-stop".to_vec(),
+                value: b"nope".to_vec(),
+            },
+        )
+        .wait()
+    {
+        Outcome::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped),
+        other => panic!("expected Refused(Stopped) after disk failure, got {other:?}"),
+    }
+
+    rt.shutdown();
+
+    // Clear injected disk write faults and reopen: every accepted record recovers from WAL.
+    sim_disk.fail_next_writes_in(state_path, 0);
+    let rt2 = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 10, 4 * 1024);
+            cfg.disk_state = Some(small_disk_config(2 * 1024, 10, 16 * 1024));
+        })
+        .storage(DirStorage::new(root))
+        .start()
+        .expect("reopen succeeds after clearing fault");
+
+    assert!(rt2.health().is_ok(), "{:?}", rt2.health());
+    let view = rt2
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .view()
+        .expect("view");
+    let mut got = Vec::new();
+    for (key, expected) in &accepted {
+        assert!(
+            view.get(ITEMS, key, &mut got).expect("view get"),
+            "missing previously accepted key {:?}",
+            String::from_utf8_lossy(key)
+        );
+        assert_eq!(got, *expected);
+    }
+    drop(view);
+
+    // New commands succeed again after reopening.
+    let _ = send_cmd(
+        &rt2,
+        b"recovered",
+        Command::Put {
+            item: b"recovered".to_vec(),
+            value: b"yes".to_vec(),
+        },
+    );
+    assert_eq!(query_item(&rt2, b"recovered"), Some(b"yes".to_vec()));
+    rt2.shutdown();
+}

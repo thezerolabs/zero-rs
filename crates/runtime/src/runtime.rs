@@ -6,28 +6,37 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
 use zr_core::{
-    App, BlobRef, BlobStore, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader, Lsn,
-    PartitionId, PartitionRule, Partitioner, Position, Projection, Refusal, RefusalCode,
+    App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader,
+    Lsn, PartitionId, PartitionRule, Partitioner, Position, Projection, Refusal, RefusalCode,
     RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore,
-    StateVersion, StoreError, Timestamp, ViewStore,
+    StateStore, StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
-    EngineStats, LineRun, MissingBlob, Outcome, Replica, Residency, RunHistory, SharedBlobStore,
-    SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get, view_scan,
+    EngineError, EngineStats, LineRun, MissingBlob, Outcome, Replica, Residency, RunHistory,
+    SharedBlobStore, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,
+    view_scan,
 };
-use zr_io::{Clock, StdOptions, SystemClock};
+use zr_io::{Clock, Dir, StdOptions, SystemClock};
+use zr_state::cache::BlockCache;
+use zr_state::disk::{DiskOpenError, DiskStoreHealth, SharedCacheTracker};
+use zr_state::ladder::LadderError;
+use zr_state::merge::{
+    DeviceCounters, DeviceRecordMissing, PROVISIONAL_RATE_CAP_BPS, RateBindCause,
+};
+use zr_state::reader::{cleanup_export_dir, default_export_bytes};
+use zr_state::{DiskStore, DiskStoreConfig, ViewPool, ViewPoolStats};
 
 use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
 use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
-use crate::follow::{self, OpenedViewsStart, PartFollowers, open_view};
+use crate::follow::{self, DiskStandby, OpenedViewsStart, PartFollowers, open_view};
 use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
@@ -381,6 +390,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
             threads => threads,
         };
+        if group.is_some() && cfg.disk_state.is_some() {
+            return bad("disk_state is not yet supported in a replication group");
+        }
         if let Some(setup) = group {
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
@@ -473,9 +485,52 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // For an application with tables, what each partition's threads
         // share and the ends each is given.
         let link_cfg = TablesConfig::new(&cfg, &*app, &clock);
+        let (disk_ctx, view_pool) = if !app.tables().is_empty()
+            && let Some(base_disk_cfg) = &cfg.disk_state
+        {
+            let Some(device_dir) = storage.state_device_dir()? else {
+                return bad("disk_state requires storage with a state device directory");
+            };
+            let effective_snapshot_every = cfg.effective_disk_snapshot_every(base_disk_cfg);
+            let stated_device_rate = base_disk_cfg.stated_device_rate.or(cfg.device_rate);
+            let init_limit = base_disk_cfg
+                .block_cache_bytes
+                .unwrap_or(1 << 30)
+                .min(base_disk_cfg.cache_account_bytes);
+            let block_cache = Arc::new(BlockCache::new(
+                init_limit,
+                base_disk_cfg.cache_shards.max(1),
+            ));
+            let cache_tracker = Arc::new(SharedCacheTracker::new());
+            let counters = Arc::new(DeviceCounters::new());
+            let wall_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let pool = Arc::new(ViewPool::for_device_rate(
+                stated_device_rate.unwrap_or(PROVISIONAL_RATE_CAP_BPS),
+                cfg.view_pool_bytes,
+            ));
+            (
+                Some(DiskOpenCtx {
+                    base: base_disk_cfg.clone(),
+                    effective_snapshot_every,
+                    stated_device_rate,
+                    device_dir,
+                    block_cache,
+                    cache_tracker,
+                    counters,
+                    clock: clock.clone(),
+                    wall_ms,
+                }),
+                Some(pool),
+            )
+        } else {
+            (None, None)
+        };
         let mut tables_shared = Vec::new();
         let mut part_tables = Vec::new();
         let mut loader_parts = Vec::new();
+        let mut initial_versions: Vec<Option<Arc<dyn StateVersion>>> = Vec::new();
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         let mut views_start = OpenedViewsStart::default();
@@ -496,6 +551,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let (init_tx, init_rx) = std_mpsc::sync_channel::<PartInit<A>>(1);
                 let app_for_part = app.clone();
                 let pins_for_part = pins.clone();
+                let disk_for_part = disk_ctx.clone();
                 let request_queue = cfg.request_queue;
                 let profile = cfg.profile;
                 let bell = cfg.bell;
@@ -522,6 +578,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 swept,
                                 pins_for_part.as_deref(),
                                 request_queue,
+                                disk_for_part.as_ref(),
                             )?;
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
@@ -553,9 +610,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 PartInit::Run {
                                     shared,
                                     tables,
+                                    initial_version,
                                     run,
                                     history,
                                 } => {
+                                    if let Some(version) = initial_version {
+                                        let _ = engine.take_version(version);
+                                    }
                                     engine.set_run(run, history);
                                     let part =
                                         Partition::new(partition, shared.clone(), engine, rx)
@@ -607,6 +668,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     swept,
                     pins.as_deref(),
                     cfg.request_queue,
+                    disk_ctx.as_ref(),
                 )?;
                 unspawned.push((engine, rx));
                 (meta, None)
@@ -623,6 +685,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 stamp,
                 residency,
                 tables_version,
+                disk,
             } = meta;
             halts.push(halt);
             covered.push(damage);
@@ -659,54 +722,120 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             part.scrub = scrub.and_then(|scrub| {
                 crate::scrub::Paced::new(scrub, &cfg, scrub_shares, std::time::Instant::now())
             });
-            if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
-                // The copy that snapshots are taken from starts from what is
-                // on disk, never from the live partition: a copy of the live
-                // partition would claim a snapshot that does not exist.
-                let mut core = match &snapshot {
-                    Some((lsn, bytes)) => Core::restore(
-                        app.clone(),
-                        partition,
-                        cfg.engine.idem_entries,
-                        cfg.engine.idem_bytes,
-                        *lsn,
-                        bytes,
-                    )
-                    .map_err(failed)?,
-                    None => Core::new(
-                        app.clone(),
-                        partition,
-                        cfg.engine.idem_entries,
-                        cfg.engine.idem_bytes,
-                    ),
+            let newest = if let Some(mut opened_disk) = disk {
+                let Some(pool) = view_pool.clone() else {
+                    return bad("missing shared view pool for disk_state");
                 };
-                core.set_idem_legacy_max_records(cfg.engine.effective_idem_legacy_max_records());
-                part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
-            }
-            let newest = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
-            part.initial_snapshot = newest;
-            drop(snapshot);
-            match load::link(residency, tables_version, partition, &link_cfg) {
-                Some(Err(why)) => return bad(why),
-                Some(Ok(link)) => {
-                    // The standby writes the store and publishes its
-                    // versions, and saves it with the snapshots.
-                    if part.replica.is_none() {
-                        return bad(
-                            "an application with tables needs a snapshot store: its standby \
-                             saves the store of its tables with the snapshots",
-                        );
+                let Some(residency) = residency else {
+                    return bad("an application with tables is missing residency metadata");
+                };
+                let _ =
+                    pool.update_device_rate(opened_disk.store.rate_monitor().effective_rate_bps());
+                let head_disk = opened_disk.store.disk_version();
+                let cp_disk = (!opened_disk.store.levels().kept_seals().is_empty())
+                    .then(|| opened_disk.store.checkpoint_version());
+                let export_limit = cfg
+                    .export_bytes
+                    .unwrap_or_else(|| default_export_bytes(opened_disk.store.live_run_bytes()));
+                let initial_health = opened_disk.store.health();
+                let (link, _view_dir, head_view_ver) = load::link_disk(
+                    residency,
+                    &head_disk,
+                    cp_disk.as_ref(),
+                    partition,
+                    opened_disk.state_dir,
+                    pool.clone(),
+                    export_limit,
+                    opened_disk.cache_tracker,
+                    initial_health,
+                    &link_cfg,
+                );
+                let pid = u64::from(partition);
+                let live_ids: BTreeSet<_> = opened_disk
+                    .store
+                    .levels()
+                    .installed()
+                    .file_ids()
+                    .into_iter()
+                    .collect();
+                pool.update_live_files(pid, live_ids);
+                opened_disk.store.set_reader_pins(pool.pinned_files(pid));
+                let newest_cp = opened_disk
+                    .store
+                    .levels()
+                    .kept_seals()
+                    .last()
+                    .map_or(opened_disk.recovered_lsn, |seal| Lsn(seal.position));
+                part.initial_snapshot = newest_cp;
+                part.disk_standby = Some(DiskStandby::new(
+                    partition,
+                    opened_disk.core,
+                    opened_disk.store,
+                    reader()?,
+                    &cfg,
+                    clock.now(),
+                ));
+                part.tables = Some(link.follower);
+                tables_shared.push(Some(link.shared));
+                part_tables.push(Some(link.partition));
+                loader_parts.push(link.loader);
+                let head_dyn: Arc<dyn StateVersion> = head_view_ver;
+                initial_versions.push(Some(head_dyn));
+                newest_cp
+            } else {
+                if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
+                    // The copy that snapshots are taken from starts from what is
+                    // on disk, never from the live partition: a copy of the live
+                    // partition would claim a snapshot that does not exist.
+                    let mut core = match &snapshot {
+                        Some((lsn, bytes)) => Core::restore(
+                            app.clone(),
+                            partition,
+                            cfg.engine.idem_entries,
+                            cfg.engine.idem_bytes,
+                            *lsn,
+                            bytes,
+                        )
+                        .map_err(failed)?,
+                        None => Core::new(
+                            app.clone(),
+                            partition,
+                            cfg.engine.idem_entries,
+                            cfg.engine.idem_bytes,
+                        ),
+                    };
+                    core.set_idem_legacy_max_records(
+                        cfg.engine.effective_idem_legacy_max_records(),
+                    );
+                    part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
+                }
+                let newest = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
+                part.initial_snapshot = newest;
+                drop(snapshot);
+                match load::link(residency, tables_version, partition, &link_cfg) {
+                    Some(Err(why)) => return bad(why),
+                    Some(Ok(link)) => {
+                        // The standby writes the store and publishes its
+                        // versions, and saves it with the snapshots.
+                        if part.replica.is_none() {
+                            return bad(
+                                "an application with tables needs a snapshot store: its standby \
+                                 saves the store of its tables with the snapshots",
+                            );
+                        }
+                        part.tables = Some(link.follower);
+                        tables_shared.push(Some(link.shared));
+                        part_tables.push(Some(link.partition));
+                        loader_parts.push(link.loader);
                     }
-                    part.tables = Some(link.follower);
-                    tables_shared.push(Some(link.shared));
-                    part_tables.push(Some(link.partition));
-                    loader_parts.push(link.loader);
+                    None => {
+                        tables_shared.push(None);
+                        part_tables.push(None);
+                    }
                 }
-                None => {
-                    tables_shared.push(None);
-                    part_tables.push(None);
-                }
-            }
+                initial_versions.push(None);
+                newest
+            };
             let mut part_has_pin_capable = false;
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
@@ -876,24 +1005,34 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         note_refused(&runtime, &notes);
         let thread = RuntimeError::Thread;
         if !waiting.0.is_empty() {
-            for (((tx, handle), tables), (run, history)) in
-                waiting.0.drain(..).zip(part_tables).zip(part_runs)
+            for ((((tx, handle), tables), initial_version), (run, history)) in waiting
+                .0
+                .drain(..)
+                .zip(part_tables)
+                .zip(initial_versions)
+                .zip(part_runs)
             {
                 let _ = tx.send(PartInit::Run {
                     shared: shared.clone(),
                     tables: tables.map(Box::new),
+                    initial_version,
                     run,
                     history,
                 });
                 runtime.partitions.push(handle);
             }
         } else {
-            for (partition, (((mut engine, rx), tables), (run, history))) in unspawned
-                .into_iter()
-                .zip(part_tables)
-                .zip(part_runs)
-                .enumerate()
+            for (partition, ((((mut engine, rx), tables), initial_version), (run, history))) in
+                unspawned
+                    .into_iter()
+                    .zip(part_tables)
+                    .zip(initial_versions)
+                    .zip(part_runs)
+                    .enumerate()
             {
+                if let Some(version) = initial_version {
+                    let _ = engine.take_version(version);
+                }
                 engine.set_run(run, history);
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx)
@@ -1008,6 +1147,43 @@ fn settle_memory(cfg: &RuntimeConfig) -> Notes {
     notes
 }
 
+/// Shared node-wide handles passed into each partition open when `disk_state`
+/// is enabled on a single-node runtime.
+#[derive(Clone)]
+struct DiskOpenCtx {
+    base: DiskStoreConfig,
+    effective_snapshot_every: u64,
+    stated_device_rate: Option<u64>,
+    device_dir: Arc<dyn Dir>,
+    block_cache: Arc<BlockCache>,
+    cache_tracker: Arc<SharedCacheTracker>,
+    counters: Arc<DeviceCounters>,
+    clock: Arc<dyn Clock>,
+    wall_ms: u64,
+}
+
+/// Recovered disk-backed standby state returned by `open_partition_state`.
+struct OpenedDiskState<A: App> {
+    state_dir: Arc<dyn Dir>,
+    store: DiskStore,
+    core: Core<A>,
+    recovered_lsn: Lsn,
+    cache_tracker: Arc<SharedCacheTracker>,
+}
+
+fn disk_open_error(err: DiskOpenError) -> RuntimeError {
+    match err {
+        DiskOpenError::DeviceRecordIo(e) => RuntimeError::Storage(StoreError::Io(e)),
+        DiskOpenError::Ladder(LadderError::Io(e)) => RuntimeError::Storage(StoreError::Io(e)),
+        DiskOpenError::Ladder(LadderError::SettingsMismatch(e)) => {
+            RuntimeError::Storage(StoreError::Invalid(e.to_string()))
+        }
+        DiskOpenError::Ladder(other) => {
+            RuntimeError::Storage(StoreError::Corrupt(other.to_string()))
+        }
+    }
+}
+
 /// Metadata returned by opening a single-node partition before followers and
 /// `Shared` are constructed.
 struct OpenedPartMeta<A: App> {
@@ -1022,6 +1198,7 @@ struct OpenedPartMeta<A: App> {
     stamp: Arc<CachePadded<AtomicU64>>,
     residency: Option<Arc<Residency>>,
     tables_version: Option<Arc<dyn StateVersion>>,
+    disk: Option<OpenedDiskState<A>>,
 }
 
 /// Result returned by a pinned partition thread after opening its partition.
@@ -1040,6 +1217,7 @@ enum PartInit<A: App> {
     Run {
         shared: Arc<Shared<A>>,
         tables: Option<Box<PartitionTables<A>>>,
+        initial_version: Option<Arc<dyn StateVersion>>,
         run: Run,
         history: RunHistory,
     },
@@ -1076,9 +1254,10 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     swept: Timestamp,
     pins: Option<&BlobPins>,
     request_queue: usize,
+    disk_ctx: Option<&DiskOpenCtx>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
-    let log = storage.log(partition)?;
+    let mut log = storage.log(partition)?;
     // Taken before the engine has the log: a shutdown that leaves the
     // partition's thread running halts it.
     let halt = log.halt_handle();
@@ -1098,6 +1277,185 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         },
         None => error,
     };
+    if let Some(dctx) = disk_ctx {
+        let Some(state_dir) = storage.state_dir(partition).map_err(refused)? else {
+            return Err(RuntimeError::Config(
+                "disk_state requires storage with per-partition state directories".to_string(),
+            ));
+        };
+        cleanup_export_dir(&*state_dir)
+            .map_err(|e| refused(RuntimeError::Storage(StoreError::Io(e))))?;
+        let mut dcfg = dctx.base.clone();
+        let frozen_max = dcfg.frozen_max.max(1);
+        dcfg.settings.snapshot_every = dctx.effective_snapshot_every;
+        dcfg.stated_device_rate = dctx.stated_device_rate;
+        dcfg.in_group = false;
+        let mut disk_store = DiskStore::open_with_shared_tracked(
+            state_dir.clone(),
+            dctx.device_dir.clone(),
+            app.tables(),
+            dcfg,
+            dctx.clock.clone(),
+            dctx.wall_ms,
+            dctx.block_cache.clone(),
+            dctx.counters.clone(),
+            partition,
+            dctx.cache_tracker.clone(),
+        )
+        .map_err(|e| refused(disk_open_error(e)))?;
+        let cp_lsn = disk_store.recovered_position();
+        if let Some(damage) = &kept
+            && !damage.covered(cp_lsn)
+        {
+            return Err(RuntimeError::Log {
+                partition,
+                error: damage.error(),
+            });
+        }
+        let last = log.last();
+        if cp_lsn > last {
+            return Err(failed(EngineError::Snapshot(format!(
+                "disk checkpoint was taken at {cp_lsn}, but the log ends at {last}"
+            ))));
+        }
+        if first > cp_lsn.next() {
+            return Err(failed(EngineError::Gap {
+                expected: cp_lsn.next(),
+                found: first,
+            }));
+        }
+        let mut standby_core = if cp_lsn > Lsn::ZERO {
+            let small = disk_store.recovered_small();
+            if small.is_empty() {
+                return Err(failed(EngineError::Snapshot(format!(
+                    "disk checkpoint at {cp_lsn} is missing kernel state"
+                ))));
+            }
+            Core::restore(
+                app.clone(),
+                partition,
+                engine_cfg.idem_entries,
+                engine_cfg.idem_bytes,
+                cp_lsn,
+                small,
+            )
+            .map_err(failed)?
+        } else {
+            Core::new(
+                app.clone(),
+                partition,
+                engine_cfg.idem_entries,
+                engine_cfg.idem_bytes,
+            )
+        };
+        let legacy_max = engine_cfg.effective_idem_legacy_max_records();
+        standby_core.set_idem_legacy_max_records(legacy_max);
+        let mut replay_err: Option<EngineError> = None;
+        let mut small_buf = Vec::new();
+        let replayed = log.replay(cp_lsn.next(), &mut |lsn, payload| {
+            let Some(writer) = disk_store.record(lsn) else {
+                let detail = "disk state store already holds this record".to_string();
+                replay_err = Some(EngineError::Record {
+                    lsn,
+                    error: CodecError::new(detail.clone()),
+                });
+                return Err(LogError::Corrupt { lsn, detail });
+            };
+            if let Err(err) = standby_core.apply_record_to(lsn, payload, writer) {
+                let detail = err.to_string();
+                replay_err = Some(err);
+                return Err(LogError::Corrupt { lsn, detail });
+            }
+            let small = if disk_store.will_freeze_checkpoint() {
+                if !standby_core.snapshot_kernel(&mut small_buf) {
+                    let detail = "application does not support kernel snapshots".to_string();
+                    replay_err = Some(EngineError::Snapshot(detail.clone()));
+                    return Err(LogError::Corrupt { lsn, detail });
+                }
+                small_buf.clone()
+            } else {
+                Vec::new()
+            };
+            let _ = disk_store.end_record(small);
+            if disk_store.frozen_count() >= frozen_max {
+                match disk_store.flush_next() {
+                    Ok(_) | Err(StoreError::Full(_)) => {}
+                    Err(err) => {
+                        let detail = err.to_string();
+                        replay_err = Some(EngineError::Snapshot(detail.clone()));
+                        return Err(LogError::Corrupt { lsn, detail });
+                    }
+                }
+            }
+            Ok(())
+        });
+        if let Some(err) = replay_err {
+            return Err(failed(err));
+        }
+        replayed.map_err(|e| failed(e.into()))?;
+        if standby_core.applied() != last {
+            return Err(failed(EngineError::Gap {
+                expected: standby_core.applied().next(),
+                found: last.next(),
+            }));
+        }
+        let _ = disk_store.publish();
+        let mut engine_core = if standby_core.applied() > Lsn::ZERO {
+            if !standby_core.snapshot_kernel(&mut small_buf) {
+                return Err(failed(EngineError::Snapshot(
+                    "application does not support kernel snapshots".to_string(),
+                )));
+            }
+            Core::restore(
+                app,
+                partition,
+                engine_cfg.idem_entries,
+                engine_cfg.idem_bytes,
+                standby_core.applied(),
+                &small_buf,
+            )
+            .map_err(failed)?
+        } else {
+            Core::new(
+                app,
+                partition,
+                engine_cfg.idem_entries,
+                engine_cfg.idem_bytes,
+            )
+        };
+        engine_core.set_idem_legacy_max_records(legacy_max);
+        let damage = kept.map(|damage| damage.damage().clone());
+        let partition_hooks = make_hooks();
+        let mut engine: Engine<A, Stamped<A>, H> =
+            Engine::from_core(engine_core, partition_hooks, log, engine_cfg).map_err(failed)?;
+        engine.set_time(swept);
+        if let Some(pins) = pins {
+            pins.publish(partition, engine.assigned().next(), engine.now());
+        }
+        let (tx, rx) = mpsc::channel(request_queue);
+        let (floor, hash, has_chain) = engine.open_floor();
+        let meta = OpenedPartMeta {
+            tx,
+            halt,
+            first,
+            open_floor: (floor, hash, has_chain, engine.first_lsn()),
+            scrub,
+            damage,
+            snapshots: None,
+            snapshot: None,
+            stamp: engine.append_stamp(),
+            residency: engine.residency(),
+            tables_version: None,
+            disk: Some(OpenedDiskState {
+                state_dir,
+                store: disk_store,
+                core: standby_core,
+                recovered_lsn: cp_lsn,
+                cache_tracker: dctx.cache_tracker.clone(),
+            }),
+        };
+        return Ok(OpenedPart { engine, rx, meta });
+    }
     let mut snapshots = storage.snapshots(partition).map_err(refused)?;
     // A start that lacks records because the disk damaged the snapshots that
     // held them is told so here, as damage.
@@ -1142,6 +1500,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         stamp: engine.append_stamp(),
         residency: engine.residency(),
         tables_version: engine.tables_version(),
+        disk: None,
     };
     Ok(OpenedPart { engine, rx, meta })
 }
@@ -1318,6 +1677,31 @@ impl<A: App> Runtime<A> {
             .get(partition as usize)
             .and_then(|part| part.group.get())
             .map(|inbox| inbox.published_note())
+    }
+
+    /// Latest point-in-time health snapshot for a disk-backed partition's
+    /// state store, or `None` when `disk_state` is disabled or `partition` is
+    /// out of range.
+    pub fn disk_store_health(&self, partition: PartitionId) -> Option<DiskStoreHealth> {
+        disk_store_health_of(&self.shared, partition)
+    }
+
+    /// Shared device-wide reader view pool handle when `disk_state` is active.
+    pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
+        view_pool_of(&self.shared)
+    }
+
+    /// Point-in-time statistics for the shared device-wide reader view pool,
+    /// or `None` when `disk_state` is disabled.
+    pub fn view_pool_stats(&self) -> Option<ViewPoolStats> {
+        view_pool_of(&self.shared).map(|pool| pool.stats())
+    }
+
+    /// Total filter and index bytes declared across all disk-backed partitions
+    /// sharing this runtime's block cache, or `None` when `disk_state` is
+    /// disabled.
+    pub fn disk_cache_declared_bytes(&self) -> Option<u64> {
+        disk_cache_declared_bytes_of(&self.shared)
     }
 
     /// Acquires a release hold preventing log segments and replica batch files
@@ -1756,6 +2140,38 @@ pub(crate) fn reaches(
     Ok(())
 }
 
+fn disk_store_health_of<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+) -> Option<DiskStoreHealth> {
+    shared
+        .parts
+        .get(partition as usize)
+        .and_then(|part| part.tables.get())
+        .and_then(|tables| tables.disk.as_ref())
+        .and_then(|disk| disk.health())
+}
+
+fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
+    shared
+        .parts
+        .iter()
+        .filter_map(|part| part.tables.get())
+        .filter_map(|tables| tables.disk.as_ref())
+        .next()
+        .map(|disk| Arc::clone(&disk.view_pool))
+}
+
+fn disk_cache_declared_bytes_of<A: App>(shared: &Shared<A>) -> Option<u64> {
+    shared
+        .parts
+        .iter()
+        .filter_map(|part| part.tables.get())
+        .filter_map(|tables| tables.disk.as_ref())
+        .next()
+        .map(|disk| disk.cache_tracker.total_declared())
+}
+
 fn merged_latency<A: App>(shared: &Shared<A>) -> Histogram {
     let mut merged = Histogram::new();
     for part in &shared.parts {
@@ -1842,6 +2258,11 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .collect();
     let mut windows = Vec::new();
     let mut stuck_timers = Vec::new();
+    let mut device_rate_binds = Vec::new();
+    let mut device_rate_provisional_binds = Vec::new();
+    let mut device_rate_low = Vec::new();
+    let mut device_record_missing = Vec::new();
+    let mut filters_not_pinned = Vec::new();
     for (partition, part) in shared.parts.iter().enumerate() {
         let Some(tables) = part.tables.get() else {
             continue;
@@ -1857,7 +2278,77 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             });
         }
         stuck_timers.extend(health.stuck.iter().map(|id| (partition, *id)));
+        drop(health);
+        if let Some(dh) = tables.disk.as_ref().and_then(|disk| disk.health()) {
+            if let Some(w) = dh.device_rate_binds {
+                let text = match w.cause {
+                    RateBindCause::Stated { rate_bps } => format!(
+                        "stated device rate {rate_bps} B/s binds (runs_owed={}, commands_refused={})",
+                        w.runs_owed, w.commands_refused
+                    ),
+                    RateBindCause::Lowered {
+                        rate_bps,
+                        lowered_bps,
+                        ..
+                    } => format!(
+                        "lowered device rate {lowered_bps} B/s (base {rate_bps} B/s) binds \
+                         (runs_owed={}, commands_refused={})",
+                        w.runs_owed, w.commands_refused
+                    ),
+                };
+                device_rate_binds.push((partition, text));
+            }
+            if let Some(w) = dh.device_rate_provisional_binds {
+                device_rate_provisional_binds.push((
+                    partition,
+                    format!(
+                        "provisional device rate {} B/s binds (pace={}, threads={}, \
+                         runs_owed={}, commands_refused={})",
+                        w.rate_bps,
+                        w.waited_on_pace,
+                        w.waited_on_threads,
+                        w.runs_owed,
+                        w.commands_refused
+                    ),
+                ));
+            }
+            if let Some(w) = dh.device_rate_low {
+                device_rate_low.push((
+                    partition,
+                    format!(
+                        "lowest 24h counted device window {} B/s below 80% of {} B/s",
+                        w.lowest_window_bps, w.effective_rate_bps
+                    ),
+                ));
+            }
+            if let Some(missing) = dh.device_record_missing {
+                let text = match missing {
+                    DeviceRecordMissing::Absent => {
+                        "device rate record missing at startup; using provisional rate".to_string()
+                    }
+                    DeviceRecordMissing::Invalid(why) => {
+                        format!(
+                            "device rate record invalid at startup ({why}); using provisional rate"
+                        )
+                    }
+                };
+                device_record_missing.push((partition, text));
+            }
+            if let Some(np) = dh.filters_not_pinned {
+                filters_not_pinned.push((
+                    partition,
+                    format!(
+                        "pinned cache holds {} B with {} B declared unpinned ({} part reads)",
+                        np.pinned, np.not_pinned, np.part_reads
+                    ),
+                ));
+            }
+        }
     }
+    let (views_made_exports, views_revoked_for_budget) = view_pool_of(shared).map_or((0, 0), |p| {
+        let s = p.stats();
+        (s.views_made_exports, s.views_revoked_for_budget)
+    });
     // The counts first: a drop they count is its sender's newest, or a
     // newer one is, by the time the newest are read.
     let (unknown_messages, unreadable_messages) = shared.peer_drops.counts();
@@ -1912,6 +2403,13 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone(),
         view_pin_warning: shared.view_pin_warning.clone(),
+        views_made_exports,
+        views_revoked_for_budget,
+        device_rate_binds,
+        device_rate_provisional_binds,
+        device_rate_low,
+        device_record_missing,
+        filters_not_pinned,
     }
 }
 
@@ -2134,6 +2632,34 @@ pub struct Health {
     /// the partitions hosting pin-capable views exceeds available free space on
     /// the storage device. Does not affect [`Health::is_ok`].
     pub view_pin_warning: Option<String>,
+    /// Cumulative disk-backed reader views converted into hard-linked files
+    /// under `exports/` when the shared device `view_pool_bytes` budget filled.
+    /// Does not affect [`Health::is_ok`].
+    pub views_made_exports: u64,
+    /// Cumulative disk-backed reader views revoked because neither
+    /// `view_pool_bytes` nor the partition's `export_bytes` budget could keep
+    /// them. Does not affect [`Health::is_ok`].
+    pub views_revoked_for_budget: u64,
+    /// Active warning per disk-backed partition whose merge threads waited on
+    /// the write pace alone under a stated or lowered device rate. Does not
+    /// affect [`Health::is_ok`].
+    pub device_rate_binds: Vec<(PartitionId, String)>,
+    /// Active warning per disk-backed partition whose merge threads waited on
+    /// the pace or thread count under a provisional device rate. Does not
+    /// affect [`Health::is_ok`].
+    pub device_rate_provisional_binds: Vec<(PartitionId, String)>,
+    /// Active warning per disk-backed partition whose lowest 24-hour counted
+    /// device-rate window fell below 80% of `min(B, L)`. Does not affect
+    /// [`Health::is_ok`].
+    pub device_rate_low: Vec<(PartitionId, String)>,
+    /// Non-fatal warning per disk-backed partition opened without a valid
+    /// persisted `device` rate record (started at the capped provisional rate).
+    /// Does not affect [`Health::is_ok`].
+    pub device_record_missing: Vec<(PartitionId, String)>,
+    /// Active warning per disk-backed partition whose shared block cache pinned
+    /// half cannot hold all filter and index bytes declared by live run
+    /// footers. Does not affect [`Health::is_ok`].
+    pub filters_not_pinned: Vec<(PartitionId, String)>,
 }
 
 impl Health {
@@ -2531,6 +3057,31 @@ impl<A: App> Handle<A> {
             .get(partition as usize)
             .and_then(|part| part.group.get())
             .map(|inbox| inbox.published_note())
+    }
+
+    /// Latest point-in-time health snapshot for a disk-backed partition's
+    /// state store, or `None` when `disk_state` is disabled or `partition` is
+    /// out of range.
+    pub fn disk_store_health(&self, partition: PartitionId) -> Option<DiskStoreHealth> {
+        disk_store_health_of(&self.shared, partition)
+    }
+
+    /// Shared device-wide reader view pool handle when `disk_state` is active.
+    pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
+        view_pool_of(&self.shared)
+    }
+
+    /// Point-in-time statistics for the shared device-wide reader view pool,
+    /// or `None` when `disk_state` is disabled.
+    pub fn view_pool_stats(&self) -> Option<ViewPoolStats> {
+        view_pool_of(&self.shared).map(|pool| pool.stats())
+    }
+
+    /// Total filter and index bytes declared across all disk-backed partitions
+    /// sharing this runtime's block cache, or `None` when `disk_state` is
+    /// disabled.
+    pub fn disk_cache_declared_bytes(&self) -> Option<u64> {
+        disk_cache_declared_bytes_of(&self.shared)
     }
 
     /// How often one partition's thread has slept so far, and how. Read

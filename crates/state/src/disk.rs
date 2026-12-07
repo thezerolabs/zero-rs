@@ -389,6 +389,19 @@ impl DiskVersion {
         &self.cache
     }
 
+    /// Configured run block size in bytes.
+    pub fn block_size(&self) -> usize {
+        self.settings.block_size as usize
+    }
+
+    /// Required read buffer alignment in bytes for this version's read mode.
+    pub fn read_align(&self) -> usize {
+        match self.reads {
+            Reads::Direct => self.dir.write_unit().max(1),
+            Reads::ThroughCache => 1,
+        }
+    }
+
     pub(crate) fn tables(&self) -> &[TableSpec] {
         &self.tables
     }
@@ -1463,6 +1476,54 @@ pub struct PieceStepOutcome {
     pub cache_limit: u64,
 }
 
+/// Thread-safe registry of per-partition declared filter and index bytes so
+/// multiple [`DiskStore`] partitions sharing one [`BlockCache`] always size
+/// the shared cache from the summed node-wide declared bytes rather than a
+/// single partition overwriting the limit with only its own footers.
+#[derive(Debug, Default)]
+pub struct SharedCacheTracker {
+    by_partition: Mutex<BTreeMap<u32, u64>>,
+}
+
+impl SharedCacheTracker {
+    /// Creates an empty shared-cache declared-bytes tracker.
+    pub fn new() -> SharedCacheTracker {
+        SharedCacheTracker::default()
+    }
+
+    /// Records `declared` filter and index bytes for `partition` and returns
+    /// the saturated sum across all currently registered partitions.
+    pub fn update(&self, partition: u32, declared: u64) -> u64 {
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(partition, declared);
+        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+    }
+
+    /// Removes `partition` (for example on shutdown) and returns the remaining
+    /// saturated sum across still-registered partitions.
+    pub fn remove(&self, partition: u32) -> u64 {
+        let mut guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&partition);
+        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+    }
+
+    /// Returns the current saturated sum of declared filter and index bytes
+    /// across all registered partitions.
+    pub fn total_declared(&self) -> u64 {
+        let guard = self
+            .by_partition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().fold(0u64, |acc, &v| acc.saturating_add(v))
+    }
+}
+
 /// Health snapshot exported by [`DiskStore::health`].
 #[derive(Clone, Debug)]
 pub struct DiskStoreHealth {
@@ -1512,6 +1573,8 @@ pub struct DiskStoreHealth {
     pub views_revoked_for_budget: u64,
     /// True when opened with the development `read_back_through_cache` fallback.
     pub read_back_through_cache: bool,
+    /// Non-`None` once a fatal write, sync, or read-back error stopped the store.
+    pub stopped: Option<String>,
 }
 
 /// Disk-backed partition store implementing [`StateStore`].
@@ -1543,6 +1606,7 @@ pub struct DiskStore {
     views_made_exports: u64,
     views_revoked_for_budget: u64,
     cache: Arc<BlockCache>,
+    shared_cache_tracker: Option<(u32, Arc<SharedCacheTracker>)>,
     meta_cache: Arc<RunMetaCache>,
     prefetcher: PinnedPrefetcher,
     prefetch_pool: LoaderPool,
@@ -1553,8 +1617,11 @@ pub struct DiskStore {
     counters: Arc<DeviceCounters>,
     write_totals: DeviceWriteTotals,
     recovery_step: RecoveryStep,
+    recovered_position: Lsn,
+    recovered_small: Vec<u8>,
     repaired_on_open: Vec<(FileId, Vec<u32>)>,
     disk_free_bytes: Option<u64>,
+    stopped: Option<String>,
     named_staged: BTreeMap<(TableId, Vec<u8>), Option<Vec<u8>>>,
     newest: Arc<DiskVersion>,
 }
@@ -1598,11 +1665,74 @@ impl DiskStore {
         dir: Arc<dyn Dir>,
         device_dir: Arc<dyn Dir>,
         tables: &[TableSpec],
+        config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+        block_cache: Arc<BlockCache>,
+        counters: Arc<DeviceCounters>,
+    ) -> Result<DiskStore, DiskOpenError> {
+        Self::open_with_shared_inner(
+            dir,
+            device_dir,
+            tables,
+            config,
+            clock,
+            wall_ms,
+            block_cache,
+            counters,
+            None,
+        )
+    }
+
+    /// Opens or recovers a partition store sharing an existing node-wide [`BlockCache`],
+    /// [`SharedCacheTracker`], and device-wide [`DeviceCounters`].
+    ///
+    /// Registers `partition`'s declared filter and index bytes into `cache_tracker` *before*
+    /// calling [`BlockCache::follow`], so opening another partition on the same node never
+    /// shrinks the shared cache below the combined declared bytes across partitions.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit dependency injection for multi-partition runtime callers"
+    )]
+    pub fn open_with_shared_tracked(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
+        config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+        block_cache: Arc<BlockCache>,
+        counters: Arc<DeviceCounters>,
+        partition: u32,
+        cache_tracker: Arc<SharedCacheTracker>,
+    ) -> Result<DiskStore, DiskOpenError> {
+        Self::open_with_shared_inner(
+            dir,
+            device_dir,
+            tables,
+            config,
+            clock,
+            wall_ms,
+            block_cache,
+            counters,
+            Some((partition, cache_tracker)),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit dependency injection for runtime and simulator callers"
+    )]
+    fn open_with_shared_inner(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
         mut config: DiskStoreConfig,
         clock: Arc<dyn Clock>,
         wall_ms: u64,
         block_cache: Arc<BlockCache>,
         counters: Arc<DeviceCounters>,
+        shared_cache_tracker: Option<(u32, Arc<SharedCacheTracker>)>,
     ) -> Result<DiskStore, DiskOpenError> {
         let mut specs = tables.to_vec();
         specs.sort_by_key(|s| s.id);
@@ -1647,32 +1777,39 @@ impl DiskStore {
         checkpoints.seed_kept_seals(&recovered.kept_seals);
 
         let meta_cache = Arc::new(RunMetaCache::new());
-        let (position, last_boundary, footers_vec, declared) = match recovered.checkpoint {
-            Some(mut cp) => {
-                let mut fvec = Vec::with_capacity(cp.footers.len());
-                for sf in &cp.seal.files {
-                    if let Some(footer) = cp.footers.remove(&sf.id) {
-                        if let (Some(layout), Some(ranges)) =
-                            (cp.layouts.remove(&sf.id), cp.ranges.remove(&sf.id))
-                        {
-                            meta_cache.insert_parts(footer.clone(), layout, ranges);
+        let (position, last_boundary, footers_vec, declared, recovered_small) =
+            match recovered.checkpoint {
+                Some(mut cp) => {
+                    let mut fvec = Vec::with_capacity(cp.footers.len());
+                    for sf in &cp.seal.files {
+                        if let Some(footer) = cp.footers.remove(&sf.id) {
+                            if let (Some(layout), Some(ranges)) =
+                                (cp.layouts.remove(&sf.id), cp.ranges.remove(&sf.id))
+                            {
+                                meta_cache.insert_parts(footer.clone(), layout, ranges);
+                            }
+                            fvec.push(footer);
                         }
-                        fvec.push(footer);
                     }
+                    (
+                        Lsn(cp.seal.position),
+                        cp.seal.boundary,
+                        fvec,
+                        cp.declared_part_bytes,
+                        cp.intent.small,
+                    )
                 }
-                (
-                    Lsn(cp.seal.position),
-                    cp.seal.boundary,
-                    fvec,
-                    cp.declared_part_bytes,
-                )
-            }
-            None => (Lsn(0), 0, Vec::new(), 0),
-        };
+                None => (Lsn(0), 0, Vec::new(), 0, Vec::new()),
+            };
 
-        // Size cache from live files' declared filter & index bytes within the memory account.
+        // Size cache from live files' declared filter & index bytes (summed across partitions
+        // when sharing one node-wide BlockCache) within the memory account.
+        let effective_declared = match &shared_cache_tracker {
+            Some((pid, tracker)) => tracker.update(*pid, declared),
+            None => declared,
+        };
         let _ = block_cache.follow(
-            declared,
+            effective_declared,
             config.block_cache_bytes,
             config.cache_account_bytes,
         );
@@ -1706,7 +1843,7 @@ impl DiskStore {
 
         let admission = AdmissionController::new(config.l0_max, settings_arc.table_bytes, start_ns);
         let write_totals = DeviceWriteTotals {
-            store_device_bytes_written: counters.bytes_written(),
+            store_device_bytes_written: 0,
             log_device_bytes_written: 0,
             log_shares_device: config.log_shares_device,
             nvme_percentage_used: None,
@@ -1740,6 +1877,7 @@ impl DiskStore {
             views_made_exports: 0,
             views_revoked_for_budget: 0,
             cache: block_cache,
+            shared_cache_tracker,
             meta_cache,
             prefetcher,
             prefetch_pool,
@@ -1750,8 +1888,11 @@ impl DiskStore {
             counters,
             write_totals,
             recovery_step: recovered.step,
+            recovered_position: position,
+            recovered_small,
             repaired_on_open: recovered.repaired_files,
             disk_free_bytes: None,
+            stopped: None,
             named_staged: BTreeMap::new(),
             newest,
         })
@@ -1808,6 +1949,36 @@ impl DiskStore {
                 .is_some_and(|rem| rem >= self.config.log_reserve_bytes),
             None => true,
         }
+    }
+
+    /// Whether closing the currently open record via [`DiskStore::end_record`] will trigger a
+    /// checkpoint boundary (allowing callers to skip serializing kernel state on ordinary records).
+    pub fn will_freeze_checkpoint(&self) -> bool {
+        if !self.record_open {
+            return false;
+        }
+        let bucket = self
+            .position
+            .0
+            .checked_div(self.settings.snapshot_every)
+            .unwrap_or(self.last_checkpoint_bucket);
+        bucket > self.last_checkpoint_bucket || self.boundary_requested
+    }
+
+    fn check_stopped(&self) -> Result<(), StoreError> {
+        if let Some(reason) = &self.stopped {
+            return Err(StoreError::Invalid(format!(
+                "disk store is stopped: {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn latch_fatal(&mut self, err: StoreError) -> StoreError {
+        if !matches!(err, StoreError::Full(_)) {
+            self.mark_stopped(err.to_string());
+        }
+        err
     }
 
     /// Closes the current record and freezes the active memtable if any deterministic boundary
@@ -1888,12 +2059,17 @@ impl DiskStore {
     }
 
     /// Re-sizes [`BlockCache`] from the filter and index bytes declared by every currently live
-    /// file's footer, never exceeding `cache_account_bytes`.
+    /// file's footer (summed across all partitions sharing the cache when attached to a
+    /// [`SharedCacheTracker`]), never exceeding `cache_account_bytes`.
     pub fn update_cache_from_footers(&self) -> u64 {
         let live_ids = self.levels.installed().file_ids();
         let declared = self.meta_cache.declared_bytes_for(&live_ids);
+        let total_declared = match &self.shared_cache_tracker {
+            Some((pid, tracker)) => tracker.update(*pid, declared),
+            None => declared,
+        };
         self.cache.follow(
-            declared,
+            total_declared,
             self.config.block_cache_bytes,
             self.config.cache_account_bytes,
         )
@@ -1903,7 +2079,18 @@ impl DiskStore {
     /// already whole on disk), installs it immediately, updates the cache, persists any ready
     /// intent and seal (removing an evicted seal before obsolete files), and publishes a new
     /// version.
+    ///
+    /// Any write, sync, or read-back failure (other than retryable [`StoreError::Full`]) latches
+    /// the store stopped and refuses further mutations until reopened.
     pub fn flush_next(&mut self) -> Result<Option<FlushStepOutcome>, StoreError> {
+        self.check_stopped()?;
+        match self.flush_next_inner() {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.latch_fatal(err)),
+        }
+    }
+
+    fn flush_next_inner(&mut self) -> Result<Option<FlushStepOutcome>, StoreError> {
         self.maybe_auto_freeze();
         let Some(ft) = self.frozen.front() else {
             return Ok(None);
@@ -2060,7 +2247,11 @@ impl DiskStore {
     }
 
     /// Executes and installs the next queued merge/erase piece inline (single-threaded path).
+    ///
+    /// Any write, sync, or read-back failure (other than retryable [`StoreError::Full`]) latches
+    /// the store stopped and refuses further mutations until reopened.
     pub fn run_next_piece(&mut self) -> Result<Option<PieceStepOutcome>, StoreError> {
+        self.check_stopped()?;
         let Some(piece) = self.pending_pieces.front() else {
             return Ok(None);
         };
@@ -2082,7 +2273,6 @@ impl DiskStore {
             adopt_existing: self.config.adopt_existing,
             device_io_ns: None,
         };
-        let before_written = self.counters.bytes_written();
         let output = match merge::execute_piece(
             self.dir.clone(),
             &piece,
@@ -2095,21 +2285,41 @@ impl DiskStore {
                 self.pending_pieces.push_front(piece);
                 return Err(StoreError::Full(err.to_string()));
             }
-            Err(err) => return Err(run_err_to_store(err)),
+            Err(err) => return Err(self.latch_fatal(run_err_to_store(err))),
         };
-        let delta = self.counters.bytes_written().saturating_sub(before_written);
-        self.write_totals.record_store_write(delta);
-        if let Some(free) = self.disk_free_bytes.as_mut() {
-            *free = free.saturating_sub(delta);
-        }
+        // Attribute exact per-piece disk bytes written (0 for adopted/moved files) rather than
+        // subtracting shared `DeviceCounters`, keeping multi-partition accounting exact.
+        self.record_piece_written(output.stats.bytes_written);
         self.apply_piece_output(output).map(Some)
+    }
+
+    /// Records exact disk bytes written by a piece produced for this partition (for example by a
+    /// shared [`merge::MergePool`]).
+    pub fn record_piece_written(&mut self, bytes: u64) {
+        self.write_totals.record_store_write(bytes);
+        if let Some(free) = self.disk_free_bytes.as_mut() {
+            *free = free.saturating_sub(bytes);
+        }
     }
 
     /// Installs a completed [`PieceOutput`] (produced either inline or by a device
     /// [`merge::MergePool`]), refreshes [`RunMetaCache`] and [`BlockCache`], persists any newly
     /// unblocked checkpoint intents and seals (evicting older seals before obsolete run files),
     /// updates retire-rate tracking, and publishes the updated version.
+    ///
+    /// Any checkpoint write, sync, or read-back failure latches the store stopped until reopened.
     pub fn apply_piece_output(
+        &mut self,
+        output: PieceOutput,
+    ) -> Result<PieceStepOutcome, StoreError> {
+        self.check_stopped()?;
+        match self.apply_piece_output_inner(output) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(self.latch_fatal(err)),
+        }
+    }
+
+    fn apply_piece_output_inner(
         &mut self,
         output: PieceOutput,
     ) -> Result<PieceStepOutcome, StoreError> {
@@ -2344,6 +2554,7 @@ impl DiskStore {
             views_made_exports: self.views_made_exports,
             views_revoked_for_budget: self.views_revoked_for_budget,
             read_back_through_cache: self.config.read_back_through_cache,
+            stopped: self.stopped.clone(),
         }
     }
 
@@ -2557,6 +2768,59 @@ impl DiskStore {
         combined
     }
 
+    /// Attaches or replaces the node-wide [`SharedCacheTracker`] for `partition` and immediately
+    /// refreshes the shared [`BlockCache`] limit from the combined declared bytes.
+    pub fn set_shared_cache_tracker(
+        &mut self,
+        partition: u32,
+        tracker: Arc<SharedCacheTracker>,
+    ) -> u64 {
+        self.shared_cache_tracker = Some((partition, tracker));
+        self.update_cache_from_footers()
+    }
+
+    /// Checkpoint log position recovered when this store was opened (`Lsn::ZERO` when empty).
+    pub fn recovered_position(&self) -> Lsn {
+        self.recovered_position
+    }
+
+    /// Opaque kernel snapshot bytes recovered from the selected checkpoint intent (empty when
+    /// opened fresh or if the checkpoint recorded none).
+    pub fn recovered_small(&self) -> &[u8] {
+        &self.recovered_small
+    }
+
+    /// Whether a fatal write, sync, or read-back failure has stopped this store.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// Reason this store stopped, if [`DiskStore::is_stopped`] is `true`.
+    pub fn stopped_reason(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
+    /// Latches the store stopped with `reason` (keeping the first failure if already stopped) so
+    /// all further mutations are refused until reopened.
+    pub fn mark_stopped(&mut self, reason: String) {
+        if self.stopped.is_none() {
+            self.stopped = Some(reason);
+        }
+    }
+
+    /// Total bytes of distinct live run files in the currently installed [`RunList`].
+    pub fn live_run_bytes(&self) -> u64 {
+        self.newest
+            .file_sizes()
+            .into_iter()
+            .fold(0u64, |acc, (_, len)| acc.saturating_add(len))
+    }
+
+    /// Cumulative store bytes attributed to this partition (`write_totals.store_device_bytes_written`).
+    pub fn store_bytes_written(&self) -> u64 {
+        self.write_totals.store_device_bytes_written
+    }
+
     /// Computes the current [`DiskAccount`] given active `bound_threads` (pass
     /// `MergePool::bound_threads()` when backed by a pool).
     pub fn disk_account(&self, bound_threads: usize) -> DiskAccount {
@@ -2566,6 +2830,14 @@ impl DiskStore {
             self.rate_monitor.effective_rate_bps(),
             self.config.log_reserve_bytes,
         )
+    }
+}
+
+impl Drop for DiskStore {
+    fn drop(&mut self) {
+        if let Some((pid, tracker)) = self.shared_cache_tracker.take() {
+            let _ = tracker.remove(pid);
+        }
     }
 }
 
@@ -2637,7 +2909,7 @@ impl StateStore for DiskStore {
     }
 
     fn record(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite> {
-        if lsn <= self.position {
+        if self.stopped.is_some() || lsn <= self.position {
             return None;
         }
         self.maybe_auto_freeze();
@@ -2670,6 +2942,7 @@ impl StateStore for DiskStore {
     }
 
     fn step(&mut self) -> Result<bool, StoreError> {
+        self.check_stopped()?;
         self.maybe_auto_freeze();
         // Flushes and their read-backs always take priority over merge pieces.
         if !self.frozen.is_empty() {

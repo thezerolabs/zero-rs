@@ -128,6 +128,13 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `view_marks_cleared` | `Vec<(PartitionId, String, u64)>` | No | No | Per-view durable count of damage marks removed offline after a clean full check (`MARKS_CLEARED`), reported at startup for views with count `> 0`. |
 | `view_pin_notes` | `Vec<(PartitionId, String, String)>` | No | No | Latest dropped-pin health line per `(partition, view)` (`backup at P no longer pins the log: ...`), cleared only if a newer backup supersedes `P`. |
 | `view_pin_warning` | `Option<String>` | No | No | Non-fatal startup warning emitted when `view_pin_bytes` summed across partitions with pin-capable views exceeds available device free space. |
+| `views_made_exports` | `u64` | No | No | Cumulative disk-backed reader views converted into hard-linked files under `exports/` when the shared device `view_pool_bytes` budget filled. |
+| `views_revoked_for_budget` | `u64` | No | No | Cumulative disk-backed reader views revoked because neither `view_pool_bytes` nor the partition's `export_bytes` budget could keep them. |
+| `device_rate_binds` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose merge threads waited on the write pace alone under a stated or lowered device rate. |
+| `device_rate_provisional_binds` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose merge threads waited on the pace or thread count under a provisional device rate. |
+| `device_rate_low` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose lowest 24-hour counted device-rate window fell below 80% of `min(B, L)`. |
+| `device_record_missing` | `Vec<(PartitionId, String)>` | No | No | Non-fatal warning per disk-backed partition opened without a valid persisted `device` rate record (started at the capped provisional rate). |
+| `filters_not_pinned` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose shared block cache pinned half cannot hold all filter and index bytes declared by live run footers. |
 
 ### Server `ServerHealth` fields (`Server::health`)
 

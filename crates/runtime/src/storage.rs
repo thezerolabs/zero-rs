@@ -220,6 +220,23 @@ pub trait Storage: Send + 'static {
         build: &mut dyn FnMut(&RunBook) -> RunEntry,
     ) -> Result<Option<RunBook>, StoreError>;
 
+    /// Opens the directory holding a partition's disk-backed table store when
+    /// [`RuntimeConfig::disk_state`](crate::RuntimeConfig::disk_state) is set.
+    ///
+    /// The default returns `Ok(None)`, causing startup to refuse `disk_state`
+    /// unless the storage supplies a directory.
+    fn state_dir(&mut self, _partition: PartitionId) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Opens the shared node-wide directory holding the store device record
+    /// when [`RuntimeConfig::disk_state`](crate::RuntimeConfig::disk_state) is set.
+    ///
+    /// The default returns `Ok(None)`.
+    fn state_device_dir(&mut self) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        Ok(None)
+    }
+
     /// Has the logs opened from now on write past the page cache, each
     /// write its own sync, where this storage can; otherwise says why not.
     /// The runtime asks it as it starts, before any log is opened, where
@@ -1029,6 +1046,20 @@ impl Storage for DirStorage {
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         let store = FileSnapshotStore::open(dir, self.keep_snapshots)?;
         Ok(Some(Box::new(store)))
+    }
+
+    fn state_dir(&mut self, partition: PartitionId) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        let dir = self
+            .partition_dir(partition)
+            .and_then(|dir| made_in(&*dir, "state"))
+            .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+        Ok(Some(dir))
+    }
+
+    fn state_device_dir(&mut self) -> Result<Option<Arc<dyn Dir>>, RuntimeError> {
+        let dir = made_in(&*self.root, "state-device")
+            .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+        Ok(Some(dir))
     }
 
     /// The partition's directory gets one called `replica`, holding

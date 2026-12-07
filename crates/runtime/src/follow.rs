@@ -15,21 +15,30 @@
 //! - subscriptions catching up are ended as lagged, and every unsubscribe
 //!   that waited on them is answered.
 
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zr_core::{
-    App, LogAnchor, LogReader, Lsn, PartitionId, StoreError, ViewBatch, ViewReader, ViewStore,
+    App, CodecError, LogAnchor, LogError, LogReader, Lsn, PartitionId, StateStore, StoreError,
+    ViewBatch, ViewReader, ViewStore,
 };
-use zr_engine::{CatchUpFollower, EngineError, Follower, Replica, SharedView, SinkLead};
+use zr_engine::{CatchUpFollower, Core, EngineError, Follower, Replica, SharedView, SinkLead};
 use zr_io::Dir;
+use zr_state::DiskStore;
+use zr_state::damage::RepairDisposition;
+use zr_state::merge::{
+    BackgroundStep, DeviceActivity, RATE_WINDOW_NS, RateWindowSample, ThreadTimeSplit,
+};
+use zr_state::reader::default_export_bytes;
 
 use crate::catchup::deliver;
+use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
 use crate::group::{self, StandbyStart};
-use crate::load::{CHECKPOINTS, FollowerTables};
+use crate::load::{CHECKPOINTS, DiskTablesLink, FollowerTables};
 use crate::partition::panic_text;
 use crate::request::Stamped;
 use crate::scrub::Paced;
@@ -574,10 +583,307 @@ impl Backoff {
     }
 }
 
+/// Maximum durable log records applied per disk-standby follower round.
+const DISK_APPLY_BATCH: usize = 64;
+
+/// Maximum flush/merge steps executed when sealing a checkpoint at shutdown.
+const DISK_SHUTDOWN_STEPS: usize = 4_096;
+
+/// Current wall-clock timestamp in milliseconds since the Unix epoch.
+fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Single-node standby driver backing an application's tables with a
+/// [`DiskStore`] instead of an in-memory snapshot copy.
+pub(crate) struct DiskStandby<A: App> {
+    partition: PartitionId,
+    core: Core<A>,
+    store: DiskStore,
+    reader: Box<dyn LogReader>,
+    explicit_export_bytes: Option<u64>,
+    idem_entries: usize,
+    idem_bytes: usize,
+    legacy_max: Option<u64>,
+    last_sealed_boundary: u64,
+    newest_sealed_lsn: Lsn,
+    dirty_version: bool,
+    last_window_ns: u64,
+    window_bytes_moved: u64,
+    window_io_ns: u64,
+    window_peak_runs_owed: u64,
+    window_refused_base: u64,
+    window_log_bytes: u64,
+    window_log_since_ns: u64,
+    window_bg_occurred: bool,
+    window_scrub_active: bool,
+    bg_active: bool,
+    small_buf: Vec<u8>,
+    had_full_note: bool,
+}
+
+impl<A: App> DiskStandby<A> {
+    /// Creates a disk-backed standby starting from an already-opened and
+    /// WAL-replayed `(core, store)` pair.
+    pub(crate) fn new(
+        partition: PartitionId,
+        core: Core<A>,
+        store: DiskStore,
+        reader: Box<dyn LogReader>,
+        cfg: &RuntimeConfig,
+        start_ns: u64,
+    ) -> DiskStandby<A> {
+        let (last_sealed_boundary, newest_sealed_lsn) = store
+            .levels()
+            .kept_seals()
+            .last()
+            .map_or((0, Lsn::ZERO), |seal| (seal.boundary, Lsn(seal.position)));
+        let refused_base = store.admission().refused_total();
+        DiskStandby {
+            partition,
+            core,
+            store,
+            reader,
+            explicit_export_bytes: cfg.export_bytes,
+            idem_entries: cfg.engine.idem_entries,
+            idem_bytes: cfg.engine.idem_bytes,
+            legacy_max: cfg.engine.effective_idem_legacy_max_records(),
+            last_sealed_boundary,
+            newest_sealed_lsn,
+            dirty_version: false,
+            last_window_ns: start_ns,
+            window_bytes_moved: 0,
+            window_io_ns: 0,
+            window_peak_runs_owed: 0,
+            window_refused_base: refused_base,
+            window_log_bytes: 0,
+            window_log_since_ns: start_ns,
+            window_bg_occurred: false,
+            window_scrub_active: false,
+            bg_active: false,
+            small_buf: Vec::new(),
+            had_full_note: false,
+        }
+    }
+
+    fn applied(&self) -> Lsn {
+        self.core.applied()
+    }
+
+    fn last(&self) -> Lsn {
+        self.reader.last()
+    }
+
+    fn first(&self) -> Option<Lsn> {
+        self.reader.first()
+    }
+
+    fn newest_sealed_position(&self) -> Lsn {
+        self.newest_sealed_lsn
+    }
+
+    fn duplicate_core(&mut self) -> Result<Core<A>, String> {
+        if !self.core.snapshot_kernel(&mut self.small_buf) {
+            return Err("application does not support kernel snapshots".to_string());
+        }
+        let mut copy = Core::restore(
+            self.core.app().clone(),
+            self.partition,
+            self.idem_entries,
+            self.idem_bytes,
+            self.core.applied(),
+            &self.small_buf,
+        )
+        .map_err(|e| e.to_string())?;
+        copy.set_idem_legacy_max_records(self.legacy_max);
+        Ok(copy)
+    }
+
+    fn sync_view_pool(&mut self, link: &DiskTablesLink, now_ns: u64) {
+        let pid = u64::from(self.partition);
+        let live_ids: BTreeSet<_> = self
+            .store
+            .levels()
+            .installed()
+            .file_ids()
+            .into_iter()
+            .collect();
+        link.view_pool.update_live_files(pid, live_ids);
+        if self.explicit_export_bytes.is_none() {
+            link.view_pool
+                .set_partition_export_bytes(pid, default_export_bytes(self.store.live_run_bytes()));
+        }
+        let _ = link
+            .view_pool
+            .update_device_rate(self.store.rate_monitor().effective_rate_bps());
+        let _ = link.view_pool.enforce(now_ns);
+        self.store.set_reader_pins(link.view_pool.pinned_files(pid));
+        if let Some(pstats) = link.view_pool.partition_stats(pid) {
+            self.store.set_reader_health_counts(
+                pstats.views_made_exports,
+                pstats.views_revoked_for_budget,
+            );
+        }
+    }
+
+    fn apply_batch(&mut self, max: usize) -> (bool, Option<String>, Option<LogError>) {
+        let from = self.core.applied().next();
+        if self.store.must_wait() || from > self.reader.last() {
+            return (false, None, None);
+        }
+        let DiskStandby {
+            core,
+            store,
+            reader,
+            small_buf,
+            ..
+        } = self;
+        let mut applied_any = false;
+        let mut read_bytes = 0u64;
+        let mut fatal: Option<String> = None;
+        let read_res = reader.read(from, max, &mut |lsn, payload| {
+            let Some(writer) = store.record(lsn) else {
+                let detail = "disk state store refused record".to_string();
+                fatal = Some(
+                    EngineError::Record {
+                        lsn,
+                        error: CodecError::new(detail.clone()),
+                    }
+                    .to_string(),
+                );
+                return Err(LogError::Corrupt { lsn, detail });
+            };
+            if let Err(err) = core.apply_record_to(lsn, payload, writer) {
+                let detail = err.to_string();
+                fatal = Some(detail.clone());
+                return Err(LogError::Corrupt { lsn, detail });
+            }
+            let plen = payload.len() as u64;
+            store.record_log_write(plen);
+            read_bytes = read_bytes.saturating_add(plen);
+            let small = if store.will_freeze_checkpoint() {
+                if !core.snapshot_kernel(small_buf) {
+                    let detail = "application does not support kernel snapshots".to_string();
+                    fatal = Some(detail.clone());
+                    return Err(LogError::Corrupt { lsn, detail });
+                }
+                small_buf.clone()
+            } else {
+                Vec::new()
+            };
+            let _ = store.end_record(small);
+            applied_any = true;
+            Ok(())
+        });
+        if applied_any {
+            self.dirty_version = true;
+            self.window_log_bytes = self.window_log_bytes.saturating_add(read_bytes);
+            self.window_bytes_moved = self.window_bytes_moved.saturating_add(read_bytes);
+        }
+        let log_err = if fatal.is_some() {
+            None
+        } else {
+            read_res.err()
+        };
+        (applied_any, fatal, log_err)
+    }
+
+    fn step_rate_and_background(&mut self, link: &DiskTablesLink, now_ns: u64) -> bool {
+        let dt_log = now_ns.saturating_sub(self.window_log_since_ns);
+        let log_write_rate_bps = if dt_log > 0 {
+            let scaled = u128::from(self.window_log_bytes).saturating_mul(1_000_000_000)
+                / u128::from(dt_log);
+            u64::try_from(scaled).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let activity = DeviceActivity {
+            flush_active: self.store.frozen_count() > 0,
+            piece_active: self.store.pending_piece_count() > 0,
+            read_back_active: false,
+            stream_active: false,
+            log_write_rate_bps,
+        };
+        let mut bg_progress = false;
+        match self
+            .store
+            .step_background_measure(wall_now_ms(), activity, None, None)
+        {
+            Ok(BackgroundStep::Running { .. }) => {
+                self.bg_active = true;
+                self.window_bg_occurred = true;
+                bg_progress = true;
+            }
+            Ok(BackgroundStep::Completed {
+                measured_rate_bps, ..
+            }) => {
+                self.bg_active = false;
+                self.window_bg_occurred = true;
+                let _ = link.view_pool.update_device_rate(measured_rate_bps);
+            }
+            Ok(BackgroundStep::Abandoned { .. }) => {
+                self.bg_active = false;
+                self.window_bg_occurred = true;
+            }
+            Ok(
+                BackgroundStep::Idle
+                | BackgroundStep::WaitingForQuiet
+                | BackgroundStep::CapReached { .. },
+            )
+            | Err(_) => {
+                self.bg_active = false;
+            }
+        }
+        self.window_peak_runs_owed = self.window_peak_runs_owed.max(self.store.runs_owed());
+        let elapsed = now_ns.saturating_sub(self.last_window_ns);
+        if elapsed >= RATE_WINDOW_NS {
+            let loader_read_bytes = link.take_loader_read_bytes();
+            let refused_now = self.store.admission().refused_total();
+            let sample = RateWindowSample {
+                end_ns: now_ns,
+                wall_ms: wall_now_ms(),
+                duration_ns: elapsed,
+                bytes_moved: self.window_bytes_moved.saturating_add(loader_read_bytes),
+                loader_read_bytes,
+                scrub_active: self.window_scrub_active,
+                hold_occurred: false,
+                background_run_occurred: self.window_bg_occurred,
+                backlogged: self.window_peak_runs_owed > 2,
+                runs_owed: self.window_peak_runs_owed,
+                commands_refused: refused_now.saturating_sub(self.window_refused_base),
+                thread_time: ThreadTimeSplit {
+                    on_device_ns: self.window_io_ns,
+                    ..ThreadTimeSplit::default()
+                },
+                piece_waiting_ns: 0,
+            };
+            let _ = self.store.record_rate_window(sample);
+            let _ = link
+                .view_pool
+                .update_device_rate(self.store.rate_monitor().effective_rate_bps());
+            self.last_window_ns = now_ns;
+            self.window_bytes_moved = 0;
+            self.window_io_ns = 0;
+            self.window_peak_runs_owed = self.store.runs_owed();
+            self.window_refused_base = refused_now;
+            self.window_log_bytes = 0;
+            self.window_log_since_ns = now_ns;
+            self.window_bg_occurred = self.bg_active;
+            self.window_scrub_active = false;
+        }
+        bg_progress
+    }
+}
+
 /// The followers of one partition.
 pub(crate) struct PartFollowers<A: App> {
     pub(crate) partition: PartitionId,
     pub(crate) replica: Option<Replica<A>>,
+    /// Disk-backed single-node standby driving flushes, merges, checkpoints,
+    /// and shared reader view-pool enforcement when `disk_state` is enabled.
+    pub(crate) disk_standby: Option<DiskStandby<A>>,
     /// Views, sinks and blob pins.
     pub(crate) others: Vec<Box<dyn Follower>>,
     /// Kind of each entry in `others`.
@@ -657,6 +963,7 @@ impl<A: App> PartFollowers<A> {
         PartFollowers {
             partition,
             replica: None,
+            disk_standby: None,
             others: Vec::new(),
             kinds: Vec::new(),
             caps: Vec::new(),
@@ -729,8 +1036,9 @@ impl<A: App> PartFollowers<A> {
         let now_stamp = watch::stamp(now);
         let log_last = reader.last();
         let can_measure_bytes = reader.held_bytes(Lsn(u64::MAX)).is_some();
-        let mut slots = Vec::with_capacity(usize::from(self.replica.is_some()) + self.others.len());
-        self.replica_slot = self.replica.as_ref().map(|replica| {
+        let has_standby = self.replica.is_some() || self.disk_standby.is_some();
+        let mut slots = Vec::with_capacity(usize::from(has_standby) + self.others.len());
+        self.replica_slot = if let Some(replica) = &self.replica {
             let index = slots.len();
             slots.push(FollowerSlot::new(
                 FollowerKind::Snapshot,
@@ -739,8 +1047,20 @@ impl<A: App> PartFollowers<A> {
                 log_last,
                 now_stamp,
             ));
-            index
-        });
+            Some(index)
+        } else if let Some(ds) = &self.disk_standby {
+            let index = slots.len();
+            slots.push(FollowerSlot::new(
+                FollowerKind::Snapshot,
+                SNAPSHOTS.to_string(),
+                ds.applied(),
+                log_last,
+                now_stamp,
+            ));
+            Some(index)
+        } else {
+            None
+        };
         self.other_slots.clear();
         for (at, follower) in self.others.iter().enumerate() {
             let kind = self.kinds.get(at).copied().unwrap_or(FollowerKind::Sink);
@@ -787,10 +1107,14 @@ impl<A: App> PartFollowers<A> {
             return;
         };
         let now_stamp = watch::stamp(now);
-        if let (Some(replica), Some(index)) = (&self.replica, self.replica_slot)
+        if let Some(index) = self.replica_slot
             && let Some(slot) = table.slots.get(index)
         {
-            slot.observe(replica.lag_from(), replica.last(), now_stamp);
+            if let Some(replica) = &self.replica {
+                slot.observe(replica.lag_from(), replica.last(), now_stamp);
+            } else if let Some(ds) = &self.disk_standby {
+                slot.observe(ds.applied(), ds.last(), now_stamp);
+            }
         }
         for (at, follower) in self.others.iter().enumerate() {
             if self.out_of_service.get(at).copied().unwrap_or(false) {
@@ -847,6 +1171,9 @@ impl<A: App> PartFollowers<A> {
         if let Some(replica) = &self.replica {
             newest = newest.max(replica.newest());
         }
+        if let Some(ds) = &self.disk_standby {
+            newest = newest.max(ds.newest_sealed_position());
+        }
         if let Some(inbox) = shared.parts[self.partition as usize].group.get() {
             newest = newest.max(inbox.installed());
         }
@@ -856,7 +1183,7 @@ impl<A: App> PartFollowers<A> {
     /// Whether it has followers that look at the log on their own, as
     /// opposed to only catching subscriptions up when asked to.
     fn has_followers(&self) -> bool {
-        self.replica.is_some() || !self.others.is_empty()
+        self.replica.is_some() || self.disk_standby.is_some() || !self.others.is_empty()
     }
 
     /// One bounded round of catching subscriptions up: takes the parts the
@@ -1128,6 +1455,223 @@ impl<A: App> PartFollowers<A> {
         }
     }
 
+    /// Stops the disk-backed store and its partition on an unrecoverable
+    /// write, sync, read-back, damage, or apply failure until reopened.
+    fn latch_disk_stop(&mut self, shared: &Shared<A>, reason: String) {
+        let part = &shared.parts[self.partition as usize];
+        // Latch the store, engine gate, and WAL halt BEFORE publishing health
+        // so no caller observing `stopped` can race a new WAL append.
+        if let Some(ds) = &mut self.disk_standby {
+            ds.store.mark_stopped(reason.clone());
+        }
+        if let Some(link) = self.tables.as_ref().and_then(FollowerTables::disk_link) {
+            link.set_stopped(reason.clone());
+        }
+        if let Some(halt) = part.halt.get() {
+            halt.halt();
+        }
+        if let Some(ds) = &self.disk_standby
+            && let Some(link) = self.tables.as_ref().and_then(FollowerTables::disk_link)
+        {
+            link.set_health(ds.store.health());
+        }
+        part.report_stop(reason.clone());
+        part.wake();
+        self.set_note(shared, SNAPSHOTS, Some(reason));
+    }
+
+    /// One bounded round for a single-node disk-backed standby: drains
+    /// loader-reported damage, steps pinned prefetch, runs flushes/merges,
+    /// applies durable log records, enforces the shared reader view pool,
+    /// tracks 60-second device-rate windows and optional background rate
+    /// measurement, and publishes fresh and checkpoint versions.
+    fn step_disk_standby(&mut self, shared: &Shared<A>, now: Instant) -> bool {
+        let Some(disk_link) = self.tables.as_ref().and_then(|t| t.disk_link().cloned()) else {
+            return false;
+        };
+        let waits = self.replica_wait.waits(now);
+        let now_ns = shared.clock.now();
+        let pid = u64::from(self.partition);
+        let view_dir_dyn: Arc<dyn Dir> = disk_link.view_dir.clone();
+
+        let mut progress = false;
+        let mut already_stopped = false;
+        let mut stop_reason: Option<String> = None;
+        let mut note_update: Option<Option<String>> = None;
+        let mut transient_fail = false;
+        let (before, after, log_last);
+
+        {
+            let (Some(ds), Some(tables)) = (&mut self.disk_standby, &mut self.tables) else {
+                return false;
+            };
+            before = ds.applied();
+
+            for dmg in disk_link.take_damage() {
+                match ds.store.handle_damage(&dmg) {
+                    Ok(RepairDisposition::Repaired { .. }) => {
+                        progress = true;
+                    }
+                    Ok(RepairDisposition::NeedsPeer { file, reason, .. }) => {
+                        note_update = Some(Some(format!(
+                            "run file {file} requires peer repair: {reason}"
+                        )));
+                    }
+                    Ok(RepairDisposition::Unrecoverable { file, reason, .. }) => {
+                        stop_reason = Some(format!("unrecoverable run file {file}: {reason}"));
+                        break;
+                    }
+                    Err(err) => {
+                        note_update = Some(Some(format!("damage repair failed: {err}")));
+                    }
+                }
+            }
+
+            if stop_reason.is_none() && ds.store.is_stopped() {
+                already_stopped = true;
+                ds.sync_view_pool(&disk_link, now_ns);
+                progress |= tables.housekeep();
+            } else {
+                if stop_reason.is_none() {
+                    if let Err(err) = ds.store.step_prefetch(now_ns) {
+                        note_update = Some(Some(format!("pinned cache read-ahead warning: {err}")));
+                    }
+                    ds.store
+                        .set_reader_pins(disk_link.view_pool.pinned_files(pid));
+
+                    if !waits {
+                        let t0 = shared.clock.now();
+                        let w0 = ds.store.store_bytes_written();
+                        let step_res = ds.store.step();
+                        let t1 = shared.clock.now();
+                        let w1 = ds.store.store_bytes_written();
+                        ds.window_io_ns = ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
+                        ds.window_bytes_moved =
+                            ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
+                        match step_res {
+                            Ok(did_work) => {
+                                if did_work {
+                                    progress = true;
+                                    ds.dirty_version = true;
+                                    if ds.had_full_note {
+                                        ds.had_full_note = false;
+                                        note_update = Some(None);
+                                    }
+                                }
+                            }
+                            Err(StoreError::Full(msg)) => {
+                                ds.had_full_note = true;
+                                transient_fail = true;
+                                note_update = Some(Some(msg));
+                            }
+                            Err(err) => {
+                                stop_reason = Some(format!("disk state store failed: {err}"));
+                            }
+                        }
+                    }
+                }
+
+                if stop_reason.is_none() && !waits {
+                    let (applied_any, fatal, log_err) = ds.apply_batch(DISK_APPLY_BATCH);
+                    if applied_any {
+                        progress = true;
+                    }
+                    if let Some(detail) = fatal {
+                        stop_reason = Some(format!("disk standby apply failed: {detail}"));
+                    } else if let Some(err) = log_err
+                        && !applied_any
+                    {
+                        transient_fail = true;
+                        note_update = Some(Some(err.to_string()));
+                    }
+                }
+
+                if let Some(seal) = ds.store.levels().kept_seals().last()
+                    && seal.boundary > ds.last_sealed_boundary
+                {
+                    ds.last_sealed_boundary = seal.boundary;
+                    ds.newest_sealed_lsn = Lsn(seal.position);
+                    let cp_ver =
+                        Arc::new(ds.store.checkpoint_version().with_dir(view_dir_dyn.clone()));
+                    tables.note_disk_checkpoint(cp_ver);
+                    if ds.had_full_note {
+                        ds.had_full_note = false;
+                        note_update = Some(None);
+                    }
+                }
+
+                ds.sync_view_pool(&disk_link, now_ns);
+
+                if stop_reason.is_none() {
+                    progress |= ds.step_rate_and_background(&disk_link, now_ns);
+                    let applied = ds.applied();
+                    let dir_copy = view_dir_dyn.clone();
+                    progress |= tables.answer_disk_copy(shared, applied, || {
+                        let _ = ds.store.publish();
+                        ds.dirty_version = false;
+                        let copy = ds.duplicate_core()?;
+                        let ver = Arc::new(ds.store.disk_version().with_dir(dir_copy));
+                        Ok((copy, ver))
+                    });
+                    let wanted = ds.store.wanted() || ds.dirty_version;
+                    let dir_pub = view_dir_dyn;
+                    progress |= tables.step_disk(shared, now, wanted, || {
+                        if ds.store.publish().is_some() || ds.dirty_version {
+                            ds.dirty_version = false;
+                            Some(Arc::new(ds.store.disk_version().with_dir(dir_pub.clone())))
+                        } else {
+                            None
+                        }
+                    });
+                    if ds.store.frozen_count() > 0 || ds.store.pending_piece_count() > 0 {
+                        progress |= !transient_fail && !waits;
+                    }
+                } else {
+                    progress |= tables.housekeep();
+                }
+            }
+
+            disk_link.set_health(ds.store.health());
+            after = ds.applied();
+            log_last = ds.last();
+        }
+
+        let done_at = Instant::now();
+        if already_stopped {
+            if let Some(note) = note_update {
+                self.set_note(shared, SNAPSHOTS, note);
+            }
+            if let Some(slot) = self.replica_slot() {
+                slot.record(after, log_last, false, watch::stamp(done_at));
+            }
+            return progress;
+        }
+        if let Some(reason) = stop_reason {
+            self.latch_disk_stop(shared, reason);
+            if let Some(slot) = self.replica_slot() {
+                slot.record(after, log_last, after > before, watch::stamp(done_at));
+            }
+            return false;
+        }
+        if let Some(note) = note_update {
+            self.set_note(shared, SNAPSHOTS, note);
+        }
+        if transient_fail {
+            self.replica_wait.failed(done_at);
+        } else if progress || after > before {
+            self.replica_wait.got_to(after);
+        }
+        if let Some(slot) = self.replica_slot() {
+            slot.record(
+                after,
+                log_last,
+                progress || after > before,
+                watch::stamp(done_at),
+            );
+        }
+        progress
+    }
+
     /// Whether a shutdown left this thread running. Once the call it was
     /// held in has returned, it does no more for the partition: it steps
     /// no follower, releases none of the log, and takes no snapshot.
@@ -1143,66 +1687,76 @@ impl<A: App> PartFollowers<A> {
         }
         self.observe_all(now);
         let mut progress = false;
-        let mut replica_ok = !self.replica_wait.waits(now);
-        if replica_ok {
-            match guarded(|| self.restart(shared)) {
-                Ok(Ok(started)) => {
-                    if started {
-                        progress = true;
-                        if let Some(replica) = &self.replica {
-                            let at = replica.lag_from();
-                            let log_last = replica.last();
-                            self.replica_wait.got_to(at);
-                            if let Some(slot) = self.replica_slot() {
-                                slot.record(at, log_last, true, watch::stamp(Instant::now()));
+        if self.disk_standby.is_some() {
+            match guarded(|| self.step_disk_standby(shared, now)) {
+                Ok(moved) => progress |= moved,
+                Err(text) => self.latch_disk_stop(shared, format!("panicked: {text}")),
+            }
+        } else {
+            let mut replica_ok = !self.replica_wait.waits(now);
+            if replica_ok {
+                match guarded(|| self.restart(shared)) {
+                    Ok(Ok(started)) => {
+                        if started {
+                            progress = true;
+                            if let Some(replica) = &self.replica {
+                                let at = replica.lag_from();
+                                let log_last = replica.last();
+                                self.replica_wait.got_to(at);
+                                if let Some(slot) = self.replica_slot() {
+                                    slot.record(at, log_last, true, watch::stamp(Instant::now()));
+                                }
                             }
                         }
                     }
-                }
-                Ok(Err(e)) => {
-                    self.note(shared, SNAPSHOTS, &Err(e));
-                    self.replica_wait.failed(Instant::now());
-                    replica_ok = false;
-                }
-                Err(text) => {
-                    self.replica_panicked(shared, Instant::now(), text);
-                    replica_ok = false;
-                }
-            }
-        }
-        if replica_ok {
-            progress |= self.step_replica(shared, now);
-            if self.partition == 0 && shared.parts[0].group.get().is_some() {
-                progress |= self.feed_system(shared);
-            }
-            if let Some(tables) = &mut self.tables {
-                if let Some(replica) = &self.replica {
-                    // The versions the standby publishes, and the copy the engine
-                    // asks for after a breach.
-                    let (moved, note) = tables.step(shared, replica, now);
-                    progress |= moved;
-                    if let Some(note) = note {
-                        self.set_note(shared, CHECKPOINTS, note);
+                    Ok(Err(e)) => {
+                        self.note(shared, SNAPSHOTS, &Err(e));
+                        self.replica_wait.failed(Instant::now());
+                        replica_ok = false;
                     }
-                } else {
-                    progress |= tables.housekeep();
+                    Err(text) => {
+                        self.replica_panicked(shared, Instant::now(), text);
+                        replica_ok = false;
+                    }
                 }
             }
-            if let (Some(replica), Some(inbox)) = (
-                &self.replica,
-                shared.parts[self.partition as usize].group.get(),
-            ) && replica.newest() > inbox.newest()
-            {
-                let core = replica.core();
-                if inbox.saved_with_note(replica.newest(), core.at(), core.incarnations().to_vec())
+            if replica_ok {
+                progress |= self.step_replica(shared, now);
+                if self.partition == 0 && shared.parts[0].group.get().is_some() {
+                    progress |= self.feed_system(shared);
+                }
+                if let Some(tables) = &mut self.tables {
+                    if let Some(replica) = &self.replica {
+                        // The versions the standby publishes, and the copy the engine
+                        // asks for after a breach.
+                        let (moved, note) = tables.step(shared, replica, now);
+                        progress |= moved;
+                        if let Some(note) = note {
+                            self.set_note(shared, CHECKPOINTS, note);
+                        }
+                    } else {
+                        progress |= tables.housekeep();
+                    }
+                }
+                if let (Some(replica), Some(inbox)) = (
+                    &self.replica,
+                    shared.parts[self.partition as usize].group.get(),
+                ) && replica.newest() > inbox.newest()
                 {
-                    // A partition of a group learns of the snapshot, which lets its
-                    // log go and which it can send a peer (D366).
-                    shared.parts[self.partition as usize].wake();
+                    let core = replica.core();
+                    if inbox.saved_with_note(
+                        replica.newest(),
+                        core.at(),
+                        core.incarnations().to_vec(),
+                    ) {
+                        // A partition of a group learns of the snapshot, which lets its
+                        // log go and which it can send a peer (D366).
+                        shared.parts[self.partition as usize].wake();
+                    }
                 }
+            } else if let Some(tables) = &mut self.tables {
+                progress |= tables.housekeep();
             }
-        } else if let Some(tables) = &mut self.tables {
-            progress |= tables.housekeep();
         }
         if self.waits.len() != self.others.len() {
             self.waits.resize(self.others.len(), Backoff::default());
@@ -1533,11 +2087,9 @@ impl<A: App> PartFollowers<A> {
             .as_ref()
             .map(StandbyStart::first)
             .or_else(|| self.replica.as_ref().and_then(Replica::first))
+            .or_else(|| self.disk_standby.as_ref().and_then(DiskStandby::first))
             .unwrap_or(Lsn::ZERO);
         let min_pin = self.eval_view_pins(shared, first);
-        let Some(replica) = &mut self.replica else {
-            return;
-        };
         let out_of_service = &self.out_of_service;
         let others = self
             .others
@@ -1549,6 +2101,33 @@ impl<A: App> PartFollowers<A> {
             .min()
             .unwrap_or(Lsn(u64::MAX))
             .min(min_pin);
+        if let Some(ds) = &mut self.disk_standby {
+            let floor = Lsn(ds.store.floor());
+            let upto = floor.min(others);
+            if upto <= self.released {
+                return;
+            }
+            let Some(_release_guard) = shared.release_hold.try_enter() else {
+                return;
+            };
+            let result = ds
+                .reader
+                .release_before(upto.next())
+                .map(|()| true)
+                .map_err(EngineError::from);
+            if self.left_at_shutdown(shared) {
+                return;
+            }
+            self.note(shared, "log release", &result);
+            if result.is_ok() {
+                self.released = upto;
+                self.damage_passed(shared);
+            }
+            return;
+        }
+        let Some(replica) = &mut self.replica else {
+            return;
+        };
         let upto = replica.settled().min(others);
         if upto <= self.released {
             return;
@@ -1623,11 +2202,19 @@ impl<A: App> PartFollowers<A> {
         if stopping {
             return;
         }
+        if self.disk_standby.as_ref().is_some_and(|ds| ds.bg_active) {
+            return;
+        }
+        let now = Instant::now();
+        let is_due = self.scrub.as_ref().is_some_and(|scrub| scrub.due() <= now);
+        if is_due && let Some(ds) = &mut self.disk_standby {
+            ds.window_scrub_active = true;
+        }
         let Some(scrub) = self.scrub.as_mut() else {
             return;
         };
         let counts = &shared.parts[self.partition as usize].scrub;
-        if let Err(text) = guarded(|| scrub.run(Instant::now(), counts)) {
+        if let Err(text) = guarded(|| scrub.run(now, counts)) {
             self.scrub = None;
             self.set_note(shared, SCRUB, Some(format!("panicked: {text}")));
         }
@@ -1653,6 +2240,83 @@ impl<A: App> PartFollowers<A> {
     fn finish(&mut self, shared: &Shared<A>) {
         if !shared.cfg.snapshot_on_shutdown || self.left_at_shutdown(shared) {
             return;
+        }
+        let mut disk_stop_reason: Option<String> = None;
+        let mut disk_full_note: Option<String> = None;
+        let part_idx = self.partition as usize;
+        if let Some(disk_link) = self.tables.as_ref().and_then(|t| t.disk_link().cloned())
+            && let Some(ds) = &mut self.disk_standby
+            && !ds.store.is_stopped()
+            && !ds.core.is_poisoned()
+        {
+            let deadline = later(Instant::now(), shared.cfg.shutdown_grace);
+            let mut steps = 0usize;
+            let mut froze_final = false;
+            while !shared.parts[part_idx].are_followers_left()
+                && Instant::now() < deadline
+                && steps < DISK_SHUTDOWN_STEPS
+            {
+                if ds.core.applied() < ds.reader.last() && !ds.store.must_wait() {
+                    let (applied_any, fatal, log_err) = ds.apply_batch(DISK_APPLY_BATCH);
+                    if let Some(detail) = fatal {
+                        disk_stop_reason = Some(format!("disk standby apply failed: {detail}"));
+                        break;
+                    }
+                    if let Some(err) = log_err {
+                        disk_full_note = Some(err.to_string());
+                        break;
+                    }
+                    if applied_any {
+                        continue;
+                    }
+                }
+                if ds.store.frozen_count() > 0 || ds.store.pending_piece_count() > 0 {
+                    steps += 1;
+                    match ds.store.step() {
+                        Ok(true) => {
+                            if let Some(seal) = ds.store.levels().kept_seals().last()
+                                && seal.boundary > ds.last_sealed_boundary
+                            {
+                                ds.last_sealed_boundary = seal.boundary;
+                                ds.newest_sealed_lsn = Lsn(seal.position);
+                            }
+                            continue;
+                        }
+                        Ok(false) => break,
+                        Err(StoreError::Full(msg)) => {
+                            disk_full_note = Some(msg);
+                            break;
+                        }
+                        Err(err) => {
+                            disk_stop_reason = Some(format!("disk state store failed: {err}"));
+                            break;
+                        }
+                    }
+                }
+                if !froze_final && ds.core.applied() > ds.newest_sealed_lsn {
+                    if !ds.core.snapshot_kernel(&mut ds.small_buf) {
+                        disk_stop_reason =
+                            Some("application does not support kernel snapshots".to_string());
+                        break;
+                    }
+                    let _ = ds.store.freeze_boundary(true, ds.small_buf.clone());
+                    froze_final = true;
+                    continue;
+                }
+                break;
+            }
+            if let Some(seal) = ds.store.levels().kept_seals().last()
+                && seal.boundary > ds.last_sealed_boundary
+            {
+                ds.last_sealed_boundary = seal.boundary;
+                ds.newest_sealed_lsn = Lsn(seal.position);
+            }
+            disk_link.set_health(ds.store.health());
+        }
+        if let Some(reason) = disk_stop_reason {
+            self.latch_disk_stop(shared, reason);
+        } else if let Some(note) = disk_full_note {
+            self.set_note(shared, SNAPSHOTS, Some(note));
         }
         // A copy that the application panicked in is not saved: the next
         // start replays from the snapshot before.

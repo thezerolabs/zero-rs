@@ -31,10 +31,15 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{SmallBytes, mpsc, spsc};
-use zr_core::{App, Hooks, Lsn, PartitionId, ReadSet, StateVersion, TableId, TableKind};
+use zr_core::{
+    App, Hooks, KeyRange, Lsn, NotLoaded, PartitionId, ReadSet, StateVersion, StoreError, TableId,
+    TableKind,
+};
 use zr_engine::{Core, Engine, EngineConfig, EngineStats, LoadJob, Member, Replica, Residency};
-use zr_io::Clock;
-use zr_state::{ReaderSettings, Readers, TablesVersion};
+use zr_io::{Clock, Dir};
+use zr_state::damage::{LoaderPool, RangeDamage};
+use zr_state::disk::{DiskStoreHealth, DiskVersion, SharedCacheTracker};
+use zr_state::{DiskSnapshot, ExportAwareDir, ReaderSettings, Readers, TablesVersion, ViewPool};
 
 use crate::config::RuntimeConfig;
 use crate::held::{Lease, Thread as HeldThread};
@@ -76,6 +81,199 @@ pub(crate) const CHECKPOINTS: &str = "store checkpoints";
 /// What health calls a partition's loader after it panicked, or once a
 /// shutdown has left it running.
 pub(crate) const LOADER: &str = "loader";
+
+/// Maximum number of loader-reported damaged ranges buffered before the
+/// standby drains them into [`DiskStore::handle_damage`](zr_state::DiskStore::handle_damage).
+const MAX_QUEUED_DAMAGE: usize = 256;
+
+/// Shared disk-state metadata linking a partition's standby follower, loader
+/// worker threads, reader views, shared cache tracker, and health queries.
+pub(crate) struct DiskTablesLink {
+    pub(crate) view_dir: Arc<ExportAwareDir>,
+    pub(crate) view_pool: Arc<ViewPool>,
+    pub(crate) cache_tracker: Arc<SharedCacheTracker>,
+    disk_slot: Mutex<Arc<DiskVersion>>,
+    damage: Mutex<Vec<RangeDamage>>,
+    health: Mutex<Option<DiskStoreHealth>>,
+    stopped: OnceLock<String>,
+    loader_read_bytes: AtomicU64,
+    grouped_lookups: AtomicU64,
+}
+
+impl DiskTablesLink {
+    fn new(
+        head: Arc<DiskVersion>,
+        view_dir: Arc<ExportAwareDir>,
+        view_pool: Arc<ViewPool>,
+        cache_tracker: Arc<SharedCacheTracker>,
+        initial_health: DiskStoreHealth,
+    ) -> Arc<DiskTablesLink> {
+        Arc::new(DiskTablesLink {
+            view_dir,
+            view_pool,
+            cache_tracker,
+            disk_slot: Mutex::new(head),
+            damage: Mutex::new(Vec::new()),
+            health: Mutex::new(Some(initial_health)),
+            stopped: OnceLock::new(),
+            loader_read_bytes: AtomicU64::new(0),
+            grouped_lookups: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn newest(&self) -> Arc<DiskVersion> {
+        lock(&self.disk_slot).clone()
+    }
+
+    fn try_set(&self, version: Arc<DiskVersion>) -> bool {
+        let Some(mut slot) = try_lock(&self.disk_slot) else {
+            return false;
+        };
+        *slot = version;
+        true
+    }
+
+    fn push_damage(&self, items: Vec<RangeDamage>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut queue = lock(&self.damage);
+        for item in items {
+            if queue.len() >= MAX_QUEUED_DAMAGE {
+                break;
+            }
+            if !queue
+                .iter()
+                .any(|existing| existing.file == item.file && existing.slot == item.slot)
+            {
+                queue.push(item);
+            }
+        }
+    }
+
+    pub(crate) fn take_damage(&self) -> Vec<RangeDamage> {
+        std::mem::take(&mut *lock(&self.damage))
+    }
+
+    pub(crate) fn set_health(&self, health: DiskStoreHealth) {
+        *lock(&self.health) = Some(health);
+    }
+
+    pub(crate) fn health(&self) -> Option<DiskStoreHealth> {
+        lock(&self.health).clone()
+    }
+
+    pub(crate) fn set_stopped(&self, reason: String) {
+        let _ = self.stopped.set(reason);
+    }
+
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+
+    pub(crate) fn take_loader_read_bytes(&self) -> u64 {
+        self.loader_read_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn grouped_lookups(&self) -> u64 {
+        self.grouped_lookups.load(Ordering::Relaxed)
+    }
+}
+
+/// Owned `StateVersion` adapter executing point lookups on a loader worker
+/// thread via [`DiskVersion::lookup_grouped`] with the thread's reusable
+/// 20-block [`LoaderPool`], routing any isolated [`RangeDamage`] reports back
+/// to the partition's standby follower.
+struct GroupedDiskVersion {
+    inner: Arc<DiskVersion>,
+    pool: Mutex<LoaderPool>,
+    disk: Arc<DiskTablesLink>,
+    follower: Option<Thread>,
+}
+
+impl GroupedDiskVersion {
+    fn into_pool(self) -> LoaderPool {
+        self.pool
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl StateVersion for GroupedDiskVersion {
+    fn position(&self) -> Lsn {
+        self.inner.position()
+    }
+
+    fn kept(&self, older: Lsn) -> u64 {
+        self.inner.kept(older)
+    }
+
+    fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        self.inner.get_in_memory(table, key)
+    }
+
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, StoreError> {
+        let mut pool = lock(&self.pool);
+        let res = self.inner.lookup_grouped(table, key, &mut pool)?;
+        drop(pool);
+        self.disk.grouped_lookups.fetch_add(1, Ordering::Relaxed);
+        if res.parts_read > 0 {
+            let block_bytes =
+                (res.parts_read as u64).saturating_mul(self.inner.block_size() as u64);
+            self.disk
+                .loader_read_bytes
+                .fetch_add(block_bytes, Ordering::Relaxed);
+        }
+        if !res.damaged.is_empty() {
+            let first_msg = format!(
+                "damaged filter part in file {} block {}: {}",
+                res.damaged[0].file, res.damaged[0].slot, res.damaged[0].reason
+            );
+            self.disk.push_damage(res.damaged);
+            if let Some(follower) = &self.follower {
+                follower.unpark();
+            }
+            if !res.resolved {
+                return Err(StoreError::Corrupt(first_msg));
+            }
+        } else if !res.resolved {
+            return Err(StoreError::Corrupt(
+                "lookup could not resolve due to damaged range".to_string(),
+            ));
+        }
+        match res.value {
+            Some(v) => {
+                self.disk
+                    .loader_read_bytes
+                    .fetch_add((key.len() + v.len()) as u64, Ordering::Relaxed);
+                out.extend_from_slice(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn range(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        limit: usize,
+        visit: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<bool, StoreError> {
+        let mut bytes = 0u64;
+        let done = self.inner.range(table, range, limit, &mut |k, v| {
+            bytes = bytes.saturating_add((k.len() + v.len()) as u64);
+            visit(k, v);
+        })?;
+        if bytes > 0 {
+            self.disk
+                .loader_read_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+        Ok(done)
+    }
+}
 
 /// A copy of the standby asked for by the engine after a breach, and the
 /// answer.
@@ -125,6 +323,8 @@ pub(crate) struct TablesShared<A: App> {
     /// of the tables each version it publishes to them carries, and the
     /// clock their views are timed by.
     pub(crate) readers: Readers,
+    /// Present only when this partition's table store runs on disk.
+    pub(crate) disk: Option<Arc<DiskTablesLink>>,
     kinds: Arc<[(TableId, TableKind)]>,
     clock: Arc<dyn Clock>,
 }
@@ -441,6 +641,14 @@ impl<A: App> PartitionTables<A> {
             }
             worked = true;
         }
+        if let Some(disk) = &self.shared.disk
+            && let Some(reason) = disk.stopped()
+            && let Some(eng) = engine.as_deref_mut()
+            && !eng.is_stopped()
+        {
+            eng.halt(reason);
+            worked = true;
+        }
         if self.copies
             && self.copy_asked.is_some()
             && self.shared.copy_given.load(Ordering::Acquire)
@@ -455,6 +663,11 @@ impl<A: App> PartitionTables<A> {
                     // Nothing is decided without a copy at the head: the
                     // partition stops, and health says why.
                     panic!("the engine could not be built again from its standby: {why}");
+                }
+                if let Some(disk) = &self.shared.disk
+                    && let Some(old) = engine.take_version(disk.newest())
+                {
+                    self.retire(old);
                 }
                 worked = true;
             }
@@ -588,6 +801,12 @@ pub(crate) struct FollowerTables<A: App> {
     /// A version in the slot and not published to the readers yet: one of
     /// them was copying the one before.
     unread: Option<Arc<dyn StateVersion>>,
+    /// Disk-backed version staged for both `slot` and `disk.disk_slot`.
+    unslotted_disk: Option<Arc<DiskVersion>>,
+    /// Disk-backed fresh version waiting to be published to `readers`.
+    unread_disk: Option<Arc<DiskVersion>>,
+    /// Disk-backed checkpoint version waiting to be published to `readers`.
+    unread_checkpoint: Option<Arc<DiskVersion>>,
     /// The position of the version in the slot.
     slotted: Lsn,
     last: Option<Instant>,
@@ -762,6 +981,177 @@ impl<A: App> FollowerTables<A> {
         (progress, note)
     }
 
+    /// Stages a newly sealed disk checkpoint snapshot for [`Readers::publish_checkpoint`].
+    pub(crate) fn note_disk_checkpoint(&mut self, version: Arc<DiskVersion>) {
+        if self
+            .unread_checkpoint
+            .as_ref()
+            .is_none_or(|held| held.position() <= version.position())
+        {
+            self.unread_checkpoint = Some(version);
+        }
+    }
+
+    fn try_slot_disk(&mut self) -> bool {
+        let Some(version) = self.unslotted_disk.take() else {
+            return false;
+        };
+        let Some(disk) = &self.shared.disk else {
+            return false;
+        };
+        let Some(mut slot) = try_lock(&self.shared.slot) else {
+            self.unslotted_disk = Some(version);
+            return false;
+        };
+        if !disk.try_set(version.clone()) {
+            drop(slot);
+            self.unslotted_disk = Some(version);
+            return false;
+        }
+        let dyn_ver: Arc<dyn StateVersion> = version.clone();
+        *slot = dyn_ver.clone();
+        drop(slot);
+        self.slotted = version.position();
+        self.shared.moved.notify_all();
+        self.unread_disk = Some(version);
+        if self.shared.engine_gen.load(Ordering::Acquire) != 0 {
+            self.unsent = Some(dyn_ver);
+        } else {
+            self.unsent = None;
+        }
+        true
+    }
+
+    /// Answers any pending single-node engine rebuild copy request once the
+    /// disk-backed standby reaches the requested position.
+    pub(crate) fn answer_disk_copy(
+        &mut self,
+        shared: &Shared<A>,
+        applied: Lsn,
+        make_copy: impl FnOnce() -> Result<(Core<A>, Arc<DiskVersion>), String>,
+    ) -> bool {
+        let Some(mut copying) = try_lock(&self.shared.copying) else {
+            return false;
+        };
+        let Some(at) = copying.asked else {
+            return false;
+        };
+        if applied < at {
+            return false;
+        }
+        let mut staged = None;
+        let given = if applied > at {
+            Err(format!(
+                "the standby is at {}, past the position {} the engine asked for",
+                applied.0, at.0
+            ))
+        } else {
+            match make_copy() {
+                Ok((core, ver)) => {
+                    staged = Some(ver);
+                    Ok(core)
+                }
+                Err(why) => Err(why),
+            }
+        };
+        copying.asked = None;
+        copying.given = Some(given);
+        drop(copying);
+        if let Some(ver) = staged
+            && ver.position() >= self.slotted
+        {
+            self.unslotted_disk = Some(ver);
+        }
+        self.shared.copy_given.store(true, Ordering::Release);
+        shared.parts[self.partition as usize].wake();
+        true
+    }
+
+    /// One publication and reader-housekeeping step for a disk-backed standby.
+    pub(crate) fn step_disk(
+        &mut self,
+        shared: &Shared<A>,
+        now: Instant,
+        wanted: bool,
+        mut publish: impl FnMut() -> Option<Arc<DiskVersion>>,
+    ) -> bool {
+        let mut progress = false;
+        if self.shared.follower.get().is_none() {
+            let _ = self.shared.follower.set(std::thread::current());
+            self.shared.readers.set_publisher(std::thread::current());
+        }
+        while self.retired.pop().is_some() {
+            progress = true;
+        }
+        let since = self
+            .last
+            .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
+        let early = self.shared.waiting.load(Ordering::SeqCst) > 0
+            || self.shared.readers.waiting()
+            || self.shared.asked.load(Ordering::Relaxed)
+            || wanted;
+        self.due = None;
+        if early
+            && since < self.floor
+            && let Some(last) = self.last
+        {
+            self.due = Some(last + self.floor);
+        }
+        if self.unslotted_disk.is_none()
+            && (since >= self.gap || (early && since >= self.floor))
+            && let Some(version) = publish()
+        {
+            self.last = Some(now);
+            self.shared.published.fetch_add(1, Ordering::Relaxed);
+            if since < self.gap {
+                self.shared.published_early.fetch_add(1, Ordering::Relaxed);
+            }
+            if version.position() >= self.slotted {
+                self.unslotted_disk = Some(version);
+            }
+        }
+        progress |= self.try_slot_disk();
+        if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
+            self.unsent = None;
+        } else if let Some(version) = self.unsent.take() {
+            match self.versions.push(version) {
+                Ok(()) => {
+                    shared.parts[self.partition as usize].wake();
+                    progress = true;
+                }
+                Err(version) => self.unsent = Some(version),
+            }
+        }
+        let tick = self.shared.clock.now();
+        if let Some(version) = self.unread_disk.take() {
+            let snap = Arc::new(DiskSnapshot::new(version.clone()));
+            if self.shared.readers.publish(snap, tick).is_err() {
+                self.unread_disk = Some(version);
+            }
+        }
+        if let Some(cp_version) = self.unread_checkpoint.take() {
+            let snap = Arc::new(DiskSnapshot::new(cp_version.clone()));
+            if self.shared.readers.publish_checkpoint(snap, tick).is_err() {
+                self.unread_checkpoint = Some(cp_version);
+            }
+        }
+        self.shared.readers.housekeep(tick);
+        if self.unslotted_disk.is_some()
+            || self.unsent.is_some()
+            || self.unread_disk.is_some()
+            || self.unread_checkpoint.is_some()
+        {
+            let soon = now + RETRY;
+            self.due = Some(self.due.map_or(soon, |due| due.min(soon)));
+        }
+        progress
+    }
+
+    /// Returns a handle to this partition's shared [`DiskTablesLink`], if disk-backed.
+    pub(crate) fn disk_link(&self) -> Option<&Arc<DiskTablesLink>> {
+        self.shared.disk.as_ref()
+    }
+
     /// When it must step again though nothing else wakes its thread: also
     /// for the readers' housekeeping, while a view is held.
     pub(crate) fn due(&self) -> Option<Instant> {
@@ -870,7 +1260,41 @@ pub(crate) struct LoaderPart<A: App> {
 impl<A: App> LoaderPart<A> {
     /// Reads `job` from `version`, and again from a newer one if one was
     /// published while it read, up to [`READS`] times in all.
-    fn read(&self, job: &mut LoadJob, version: &mut Arc<dyn StateVersion>) {
+    ///
+    /// For disk-backed partitions, point lookups execute through
+    /// [`DiskVersion::lookup_grouped`] using the worker thread's reusable
+    /// 20-block [`LoaderPool`], routing any isolated [`RangeDamage`] entries
+    /// to the standby follower.
+    fn read(
+        &self,
+        job: &mut LoadJob,
+        version: &mut Arc<dyn StateVersion>,
+        pool_slot: &mut Option<(usize, usize, LoaderPool)>,
+    ) {
+        if let Some(disk) = &self.shared.disk {
+            for _ in 0..READS {
+                let dv = disk.newest();
+                let bs = dv.block_size();
+                let align = dv.read_align();
+                let pool = match pool_slot.take() {
+                    Some((pbs, palign, pool)) if pbs == bs && palign == align => pool,
+                    _ => LoaderPool::new(bs, align),
+                };
+                let grouped = GroupedDiskVersion {
+                    inner: dv,
+                    pool: Mutex::new(pool),
+                    disk: Arc::clone(disk),
+                    follower: self.shared.follower.get().cloned(),
+                };
+                job.run(&grouped);
+                *pool_slot = Some((bs, align, grouped.into_pool()));
+                let newest = disk.newest();
+                if newest.position() <= job.read_at() {
+                    return;
+                }
+            }
+            return;
+        }
         for _ in 0..READS {
             job.run(&**version);
             let newest = self.shared.newest();
@@ -883,7 +1307,11 @@ impl<A: App> LoaderPart<A> {
 
     /// Runs what the partition asked for and what the edges hinted.
     /// Returns whether there was anything.
-    fn round(&mut self, shared: &Shared<A>) -> bool {
+    fn round(
+        &mut self,
+        shared: &Shared<A>,
+        pool_slot: &mut Option<(usize, usize, LoaderPool)>,
+    ) -> bool {
         let mut worked = false;
         let mut pushed = false;
         while let Some(job) = self.spare.pop() {
@@ -941,7 +1369,7 @@ impl<A: App> LoaderPart<A> {
                 worked = true;
                 continue;
             }
-            self.read(&mut job, &mut version);
+            self.read(&mut job, &mut version, pool_slot);
             if generation != self.shared.engine_gen.load(Ordering::Acquire) {
                 worked = true;
                 continue;
@@ -969,7 +1397,7 @@ impl<A: App> LoaderPart<A> {
                     continue;
                 };
                 job.rehint(table, &key);
-                self.read(&mut job, &mut version);
+                self.read(&mut job, &mut version, pool_slot);
                 if self.shared.engine_gen.load(Ordering::Acquire) == 0 {
                     self.pool.push(job);
                     worked = true;
@@ -1001,6 +1429,7 @@ fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
     for part in &parts {
         let _ = part.shared.loader.set(std::thread::current());
     }
+    let mut loader_pool: Option<(usize, usize, LoaderPool)> = None;
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let mut worked = false;
         let mut waiting = false;
@@ -1008,7 +1437,9 @@ fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
             if part.broken {
                 continue;
             }
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| part.round(&shared))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                part.round(&shared, &mut loader_pool)
+            })) {
                 Ok(moved) => {
                     worked |= moved;
                     waiting |= part.unsent.is_some();
@@ -1139,6 +1570,56 @@ pub(crate) fn link_standby<A: App>(
     Ok(link_parts(residency, head, partition, cfg, 0, false))
 }
 
+/// Links a single-node disk-backed partition's engine, standby, grouped loader,
+/// and [`ViewPool`]-registered readers.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "wires shared cache tracker, view pool, export-aware dir, and initial checkpoint"
+)]
+pub(crate) fn link_disk<A: App>(
+    residency: Arc<Residency>,
+    head: &DiskVersion,
+    checkpoint: Option<&DiskVersion>,
+    partition: PartitionId,
+    state_dir: Arc<dyn Dir>,
+    view_pool: Arc<ViewPool>,
+    export_bytes: u64,
+    cache_tracker: Arc<SharedCacheTracker>,
+    initial_health: DiskStoreHealth,
+    cfg: &TablesConfig,
+) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
+    let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
+    let view_dir =
+        view_pool.register_partition(u64::from(partition), state_dir, export_bytes, &readers);
+    let view_dyn: Arc<dyn Dir> = view_dir.clone();
+    let head_ver = Arc::new(head.with_dir(view_dyn.clone()));
+    let now = cfg.clock.now();
+    let _ = readers.publish(Arc::new(DiskSnapshot::new(head_ver.clone())), now);
+    if let Some(cp) = checkpoint {
+        let cp_ver = Arc::new(cp.with_dir(view_dyn));
+        let _ = readers.publish_checkpoint(Arc::new(DiskSnapshot::new(cp_ver)), now);
+    }
+    let disk_link = DiskTablesLink::new(
+        head_ver.clone(),
+        view_dir.clone(),
+        view_pool,
+        cache_tracker,
+        initial_health,
+    );
+    let head_dyn: Arc<dyn StateVersion> = head_ver.clone();
+    let link = link_parts_with_readers(
+        residency,
+        head_dyn,
+        readers,
+        Some(disk_link),
+        partition,
+        cfg,
+        1,
+        true,
+    );
+    (link, view_dir, head_ver)
+}
+
 fn link_parts<A: App>(
     residency: Arc<Residency>,
     head: Arc<dyn StateVersion>,
@@ -1147,11 +1628,30 @@ fn link_parts<A: App>(
     engine_gen: u64,
     copies: bool,
 ) -> Link<A> {
-    let slotted = head.position();
     // The readers start from the initial version the engine or standby holds.
     let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
     let first = Arc::new(TablesVersion::new(head.clone(), cfg.kinds.clone()));
     let _ = readers.publish(first, cfg.clock.now());
+    link_parts_with_readers(
+        residency, head, readers, None, partition, cfg, engine_gen, copies,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal constructor shared by in-memory and disk-backed table links"
+)]
+fn link_parts_with_readers<A: App>(
+    residency: Arc<Residency>,
+    head: Arc<dyn StateVersion>,
+    readers: Readers,
+    disk: Option<Arc<DiskTablesLink>>,
+    partition: PartitionId,
+    cfg: &TablesConfig,
+    engine_gen: u64,
+    copies: bool,
+) -> Link<A> {
+    let slotted = head.position();
     let (versions_tx, versions_rx) = spsc::channel(VERSIONS);
     let (retired_tx, retired_rx) = spsc::channel(RETIRED);
     let loads = cfg.loads_max.max(1);
@@ -1180,6 +1680,7 @@ fn link_parts<A: App>(
         published_early: AtomicU64::new(0),
         health: Mutex::new(TablesHealth::default()),
         readers,
+        disk,
         kinds: cfg.kinds.clone(),
         clock: cfg.clock.clone(),
     });
@@ -1211,6 +1712,9 @@ fn link_parts<A: App>(
             unslotted: None,
             unsent: None,
             unread: None,
+            unslotted_disk: None,
+            unread_disk: None,
+            unread_checkpoint: None,
             slotted,
             last: None,
             gap: cfg.publish_gap,
