@@ -208,7 +208,7 @@ fn step_rank(step: &Step) -> Option<u8> {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct OpsArgs {
     subcommand: String,
     positionals: Vec<String>,
@@ -2421,7 +2421,7 @@ fn durable_members_for_epoch(
         let m_admin = m
             .addr("admin")
             .or_else(|| admin_map.get(&m.node).map(String::as_str))
-            .or_else(|| if m.node == to_node { to_admin } else { None });
+            .or(if m.node == to_node { to_admin } else { None });
         if let Some(ma) = m_admin {
             if let Ok(msnap) = client.get_members(ma, partition, deadline)
                 && matches_snap(&msnap, m.node)
@@ -3622,9 +3622,9 @@ fn cmd_rebalance(
         .collect();
     let total_replicas: u32 = after_reps.values().copied().sum();
     let k = eligible_nodes.len() as u32;
-    let even_replicas = if k == 0 { 0 } else { total_replicas / k };
+    let even_replicas = total_replicas.checked_div(k).unwrap_or(0);
     let cap_replicas = even_replicas + 1;
-    let even_primaries = if k == 0 { 0 } else { report.partitions / k };
+    let even_primaries = report.partitions.checked_div(k).unwrap_or(0);
     let cap_primaries = plan.leaders().cap();
 
     if parsed.plan {
