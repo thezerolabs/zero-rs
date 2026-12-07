@@ -1835,7 +1835,8 @@ mod tests {
 
     #[test]
     fn backup_manifest_unsynced_marks_guard_dir_sync_failures_and_are_swept_on_retry() {
-        use super::super::manifest::ManifestIdentity;
+        use super::super::check::{self, BackupCheckOutcome, CheckFileKind};
+        use super::super::manifest::{ManifestIdentity, journal_secret_bytes};
         use zr_io::{Faults, SimClock, SimDisk};
 
         let make_manifest = |generation: u64| -> Manifest {
@@ -1843,7 +1844,7 @@ mod tests {
                 4096,
                 4096,
                 [1u8; 16],
-                [2u8; 16],
+                journal_secret_bytes(2),
                 ManifestIdentity {
                     partition: 0,
                     name: "balances".to_string(),
@@ -1893,6 +1894,22 @@ mod tests {
                         .is_none(),
                     "unsynced manifest must not block a retry or newer backup copy"
                 );
+                let unsynced_report = check::check_backup_dir(&*to).expect("check unsynced");
+                assert!(
+                    !unsynced_report.is_clean(),
+                    "check_backup_dir must reject a backup whose manifest still has .unsynced"
+                );
+                assert_eq!(
+                    unsynced_report
+                        .first_finding
+                        .as_ref()
+                        .map(|f| (f.kind, f.file_number)),
+                    Some((CheckFileKind::Manifest, 1))
+                );
+                assert!(matches!(
+                    check::check_backup_full(&*to, Some(1)).expect("check explicit unsynced"),
+                    BackupCheckOutcome::Damaged(_)
+                ));
 
                 // Also drop a stale orphan doubt mark and verify retry sweeps everything.
                 let stale_mark = manifest_unsynced_name(99);
@@ -1905,6 +1922,11 @@ mod tests {
                 assert!(!to.exists(&stale_mark).expect("stale mark swept"));
                 assert!(is_complete_backup(&*to, 2).expect("complete 2").is_some());
                 assert!(!has_stray_backup_temps(&*to).expect("no temps"));
+                assert!(
+                    check::check_backup_dir(&*to)
+                        .expect("check recovered")
+                        .is_clean()
+                );
 
                 disk.crash();
                 assert!(
@@ -1912,6 +1934,37 @@ mod tests {
                         .expect("complete after crash")
                         .is_some()
                 );
+                assert!(
+                    check::check_backup_dir(&*to)
+                        .expect("check clean after crash")
+                        .is_clean()
+                );
+
+                // An unsynced newer manifest must never be selected over an older synced one.
+                let mut m3 = make_manifest(3);
+                let raw_m3 = m3.encode().expect("encode m3");
+                let mut f = to.create(&manifest_file_name(3)).expect("create m3");
+                f.write_at(0, &raw_m3).expect("write m3");
+                f.sync().expect("sync m3");
+                drop(f);
+                drop(
+                    to.create(&manifest_unsynced_name(3))
+                        .expect("create m3 mark"),
+                );
+                match check::check_backup_full(&*to, None).expect("check skips unsynced newer") {
+                    BackupCheckOutcome::Clean { report, .. } => {
+                        assert_eq!(report.manifest_generation, 2);
+                    }
+                    BackupCheckOutcome::Damaged(report) => {
+                        panic!(
+                            "expected synced generation 2 to be selected over unsynced generation 3: {report:?}"
+                        );
+                    }
+                }
+                assert!(matches!(
+                    check::check_backup_full(&*to, Some(3)).expect("check explicit unsynced 3"),
+                    BackupCheckOutcome::Damaged(_)
+                ));
                 break;
             }
         }
@@ -1935,16 +1988,31 @@ mod tests {
             .expect("open bk1")
             .expect("bk1 exists");
         assert!(is_complete_backup(&*bk1, 1).expect("complete").is_some());
+        assert!(
+            check::check_backup_dir(&*bk1)
+                .expect("check bk1")
+                .is_clean()
+        );
         assert_eq!(probe_latest_pin(&*root, Some(1)), (Some(Lsn(0)), None));
 
         drop(bk1.create(&m1_mark).expect("plant doubt mark"));
         assert!(is_complete_backup(&*bk1, 1).expect("unsynced").is_none());
         assert!(has_stray_backup_temps(&*bk1).expect("stray mark"));
+        assert!(
+            !check::check_backup_dir(&*bk1)
+                .expect("check unsynced bk1")
+                .is_clean()
+        );
         assert_eq!(probe_latest_pin(&*root, Some(1)), (None, None));
 
         link_backup(&*root, &m1, 1, None).expect("rebuild link_backup");
         assert!(!bk1.exists(&m1_mark).expect("mark cleared"));
         assert!(is_complete_backup(&*bk1, 1).expect("recovered").is_some());
+        assert!(
+            check::check_backup_dir(&*bk1)
+                .expect("check recovered bk1")
+                .is_clean()
+        );
         assert_eq!(probe_latest_pin(&*root, Some(1)), (Some(Lsn(0)), None));
     }
 }

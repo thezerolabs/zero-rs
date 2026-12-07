@@ -37,7 +37,7 @@ label="MQTT 3.1.1"
 # warnings), and unittest's verbose report are written to separate files.
 # Resolve the report path to an absolute path before changing into the Paho suite directory so
 # relative CONF_WORK paths still write back to the caller's working directory.
-report="$(cd "$conf_work" && pwd)/paho-mqtt-3.1.1.report"
+report="$(CDPATH= cd -- "$conf_work" && pwd)/paho-mqtt-3.1.1.report"
 : > "$report"
 (cd "$suite/interoperability" &&
   conf_run python3 -B - "$host" "$CONF_MQTT_PORT" "$report" << 'PY'

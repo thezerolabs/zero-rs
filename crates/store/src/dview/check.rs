@@ -33,7 +33,7 @@ use super::journal::{
 };
 use super::manifest::{
     MANIFEST_HEADER_BYTES, MAX_MANIFEST_BYTES, Manifest, is_zero_manifest_name, manifest_file_name,
-    parse_manifest_name, read_manifest_header,
+    parse_manifest_name, parse_manifest_unsynced_name, read_manifest_header,
 };
 use super::mark::{self, MARKS_CLEARED_NAME, MarkFingerprint, ReadMarksCleared};
 use super::reader::Shared;
@@ -968,12 +968,15 @@ pub(crate) fn check_backup_full(
     let mut report = CheckReport::empty(false);
     let names = backup_dir.list()?;
     let mut manifests = Vec::new();
+    let mut unsynced = BTreeSet::new();
     let mut zero_manifest = false;
     for name in &names {
         if is_zero_manifest_name(name) {
             zero_manifest = true;
         } else if let Some(g) = parse_manifest_name(name) {
             manifests.push(g);
+        } else if let Some(g) = parse_manifest_unsynced_name(name) {
+            unsynced.insert(g);
         }
     }
     manifests.sort_unstable();
@@ -998,26 +1001,57 @@ pub(crate) fn check_backup_full(
                 });
                 return Ok(BackupCheckOutcome::Damaged(Box::new(report)));
             }
+            if unsynced.contains(&g) {
+                report.manifest_generation = g;
+                report.first_finding = Some(CheckFinding {
+                    kind: CheckFileKind::Manifest,
+                    file: manifest_file_name(g),
+                    file_number: g,
+                    unit: 0,
+                    first_lsn: Lsn(0),
+                    last_lsn: Lsn(0),
+                    expected_crc: 0,
+                    found_crc: 0,
+                    detail: format!(
+                        "backup manifest {} still has an unsynced doubt mark",
+                        manifest_file_name(g)
+                    ),
+                });
+                return Ok(BackupCheckOutcome::Damaged(Box::new(report)));
+            }
             g
         }
-        None => match manifests.last().copied() {
+        None => match manifests
+            .iter()
+            .rev()
+            .copied()
+            .find(|g| !unsynced.contains(g))
+        {
             Some(g) => g,
             None => {
-                let (file, detail) = if zero_manifest {
+                let (file, file_number, detail) = if let Some(g) = manifests.last().copied() {
+                    report.manifest_generation = g;
+                    let mname = manifest_file_name(g);
+                    let detail =
+                        format!("backup manifest {mname} still has an unsynced doubt mark");
+                    (mname, g, detail)
+                } else if zero_manifest {
                     (
                         "MANIFEST-00000000000000000000".to_string(),
+                        0,
                         "backup holds invalid zero-generation manifest".to_string(),
                     )
                 } else {
                     (
                         "MANIFEST".to_string(),
+                        0,
                         "backup directory holds no manifest".to_string(),
                     )
                 };
                 report.first_finding = Some(CheckFinding {
                     kind: CheckFileKind::Manifest,
                     file,
-                    file_number: 0,
+                    file_number,
                     unit: 0,
                     first_lsn: Lsn(0),
                     last_lsn: Lsn(0),
