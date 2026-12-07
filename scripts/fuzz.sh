@@ -45,12 +45,12 @@ work="${FUZZ_WORK:-$root/target/fuzz}"
 all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
   fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment fuzz_h1_diff
   fuzz_hcodec_diff fuzz_cluster_message fuzz_quic_group fuzz_auth_token fuzz_seal_envelope
-  fuzz_rdma_ring fuzz_view_run fuzz_view_manifest"
-# The binaries that hold their target in themselves, not in the library with its seeds, limits
-# and time limit (D459): "run all" does not run them, and the check below leaves them out.
-apart="fuzz_state_block fuzz_state_damage fuzz_state_device fuzz_state_filter fuzz_state_footer
+  fuzz_rdma_ring fuzz_view_run fuzz_view_manifest
+  fuzz_state_block fuzz_state_damage fuzz_state_device fuzz_state_filter fuzz_state_footer
   fuzz_state_id fuzz_state_index fuzz_state_intent fuzz_state_ranges fuzz_state_seal
   fuzz_state_trailer"
+# Any binaries that hold their target in themselves rather than in the library (D459).
+apart=""
 
 # limits <target>: the longest input in bytes, the seconds after which libFuzzer takes an input
 # for a hang (each target's own time limit, which grows with the input, is far less: D462), the
@@ -66,6 +66,9 @@ limits() {
     fuzz_hcodec_diff) echo 4096 30 2048 256 ;;
     fuzz_cluster_message | fuzz_seal_envelope | fuzz_rdma_ring) echo 65536 30 2048 256 ;;
     fuzz_view_run | fuzz_view_manifest) echo 65536 60 2048 512 ;;
+    fuzz_state_block) echo 16384 30 2048 256 ;;
+    fuzz_state_footer | fuzz_state_intent | fuzz_state_seal | fuzz_state_trailer) echo 65536 30 2048 256 ;;
+    fuzz_state_damage | fuzz_state_device | fuzz_state_filter | fuzz_state_id | fuzz_state_index | fuzz_state_ranges) echo 4096 30 2048 128 ;;
     fuzz_quic_group | fuzz_auth_token) echo 2048 30 2048 128 ;;
     *) echo 32768 60 2048 512 ;;
   esac
@@ -215,8 +218,12 @@ case "$what" in
         exit 1
       fi
     done
-    binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' |
-      grep -vxF -e "$(printf '%s\n' $apart)" | sort)"
+    if [ -n "$apart" ]; then
+      binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' |
+        grep -vxF -e "$(printf '%s\n' $apart)" | sort)"
+    else
+      binaries="$(ls "$root/fuzz/fuzz_targets" | sed -n 's/\.rs$//p' | sort)"
+    fi
     listed="$(printf '%s\n' $all | sort)"
     seeded="$(ls "$work/seeds-check" | sort)"
     if [ "$binaries" != "$listed" ] || [ "$binaries" != "$seeded" ]; then

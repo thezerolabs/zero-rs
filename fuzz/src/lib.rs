@@ -23,7 +23,6 @@
 pub mod edge;
 pub mod input;
 pub mod reference;
-pub mod state_filter;
 pub mod targets;
 pub mod values;
 pub mod web;
@@ -252,6 +251,94 @@ pub const VIEW_MANIFEST: Target = Target {
     time: millis(300, 120),
 };
 
+/// Data blocks and large entries of a state run file.
+pub const STATE_BLOCK: Target = Target {
+    name: "fuzz_state_block",
+    run: targets::state_block::run,
+    seeds: targets::state_block::seeds,
+    time: millis(100, 20),
+};
+
+/// Range-deletion blocks of a state run file.
+pub const STATE_RANGES: Target = Target {
+    name: "fuzz_state_ranges",
+    run: targets::state_ranges::run,
+    seeds: targets::state_ranges::seeds,
+    time: millis(100, 10),
+};
+
+/// Filter parts of a state run file.
+pub const STATE_FILTER: Target = Target {
+    name: "fuzz_state_filter",
+    run: targets::state_filter::run,
+    seeds: targets::state_filter::seeds,
+    time: millis(100, 10),
+};
+
+/// Index blocks of a state run file.
+pub const STATE_INDEX: Target = Target {
+    name: "fuzz_state_index",
+    run: targets::state_index::run,
+    seeds: targets::state_index::seeds,
+    time: millis(100, 10),
+};
+
+/// Footers of a state run file.
+pub const STATE_FOOTER: Target = Target {
+    name: "fuzz_state_footer",
+    run: targets::state_footer::run,
+    seeds: targets::state_footer::seeds,
+    time: millis(100, 20),
+};
+
+/// Run file ids, names, and format settings of the state store.
+pub const STATE_ID: Target = Target {
+    name: "fuzz_state_id",
+    run: targets::state_id::run,
+    seeds: targets::state_id::seeds,
+    time: millis(100, 10),
+};
+
+/// Checkpoint intents of the state store.
+pub const STATE_INTENT: Target = Target {
+    name: "fuzz_state_intent",
+    run: targets::state_intent::run,
+    seeds: targets::state_intent::seeds,
+    time: millis(100, 20),
+};
+
+/// Checkpoint seals of the state store.
+pub const STATE_SEAL: Target = Target {
+    name: "fuzz_state_seal",
+    run: targets::state_seal::run,
+    seeds: targets::state_seal::seeds,
+    time: millis(100, 20),
+};
+
+/// Device rate records of the state store.
+pub const STATE_DEVICE: Target = Target {
+    name: "fuzz_state_device",
+    run: targets::state_device::run,
+    seeds: targets::state_device::seeds,
+    time: millis(100, 10),
+};
+
+/// Damage marks of the state store.
+pub const STATE_DAMAGE: Target = Target {
+    name: "fuzz_state_damage",
+    run: targets::state_damage::run,
+    seeds: targets::state_damage::seeds,
+    time: millis(100, 10),
+};
+
+/// Parity and footer trailers of a state run file.
+pub const STATE_TRAILER: Target = Target {
+    name: "fuzz_state_trailer",
+    run: targets::state_trailer::run,
+    seeds: targets::state_trailer::seeds,
+    time: millis(100, 30),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -276,4 +363,15 @@ pub const TARGETS: &[Target] = &[
     RDMA_RING,
     VIEW_RUN,
     VIEW_MANIFEST,
+    STATE_BLOCK,
+    STATE_RANGES,
+    STATE_FILTER,
+    STATE_INDEX,
+    STATE_FOOTER,
+    STATE_ID,
+    STATE_INTENT,
+    STATE_SEAL,
+    STATE_DEVICE,
+    STATE_DAMAGE,
+    STATE_TRAILER,
 ];
