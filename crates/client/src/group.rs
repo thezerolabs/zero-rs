@@ -340,10 +340,13 @@ impl GroupClient {
 
     fn allows_learned_addr(&self) -> bool {
         #[cfg(feature = "tls")]
-        if self.tls.is_some() {
-            return false;
+        {
+            self.tls.is_none()
         }
-        true
+        #[cfg(not(feature = "tls"))]
+        {
+            true
+        }
     }
 
     fn remember_partition(&mut self, partition: PartitionId, target: HopTarget) {
