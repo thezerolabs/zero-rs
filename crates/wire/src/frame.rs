@@ -115,10 +115,13 @@ pub const MAX_HELLO: usize = 1024;
 pub const CAP_BATCHES: u32 = 1;
 
 /// A capability: a client that names it reads the refusal code 13,
-/// `NotLeader`, with its hint, and the code 16, `Damaged`, with its
-/// position. A server sends those codes only to a client that named it, and
-/// `Stopped` and `Internal` in their place to any other, since a zero-rs
-/// 0.2 client cannot read them (D360).
+/// `NotLeader`, with its leader hint and `var`-length-prefixed TLV field
+/// block, the code 16, `Damaged`, with its position, and the code 17,
+/// `Unavailable`. A server sends code 13 with its TLV block only to a client
+/// that named this bit in its hello; a client that instead sent
+/// [`NOT_LEADER_PING`] receives code 13 in hint-only form; any other client
+/// receives `Stopped`, `Internal`, and `Overloaded` in their place, since a
+/// zero-rs 0.2 client cannot read them (D360).
 pub const CAP_NOT_LEADER: u32 = 2;
 
 /// A capability: a client that names it reads which promise an answer
@@ -143,8 +146,14 @@ pub const CAP_MARKS: u32 = 16;
 /// client it sends the refusal `Internal`, whose outcome is not known.
 pub const CAP_WITHHELD: u32 = 32;
 
+/// A capability: a client that names it reads the refusal code 18, `Moved`,
+/// with its optional partition hint (`var`: `0` for none, `p + 1` for
+/// partition `p`). To any other client the server sends code 2, `Stopped`,
+/// naming the partition in the detail text and leaving the outcome unknown.
+pub const CAP_MOVED: u32 = 64;
+
 /// The capabilities this crate has.
-pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_MARKS | CAP_WITHHELD;
+pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER | CAP_MARKS | CAP_WITHHELD | CAP_MOVED;
 
 /// Every capability this crate knows: [`CAPABILITIES`] and
 /// [`CAP_PROMISE`].
@@ -165,9 +174,10 @@ pub const CAP_BATCHES_BYTES: usize = 64 * 1024;
 pub const CAP_BATCHES_ENTRIES: usize = 4096;
 
 /// The body of a `PING` that tells the server the client reads the refusal
-/// code 13, `NotLeader`, as [`CAP_NOT_LEADER`] does in a hello. A server
-/// honours it at any point of a connection. It came before the hello, and
-/// this crate's client no longer sends it; a server takes it until 1.0.
+/// code 13, `NotLeader`, in its legacy hint-only form (no TLV field block).
+/// A server honours it at any point of a connection unless [`CAP_NOT_LEADER`]
+/// was already negotiated in the hello. It came before the hello, and this
+/// crate's client no longer sends it; a server takes it until 1.0.
 pub const NOT_LEADER_PING: &[u8] = b"zr1 reads 13";
 
 /// The largest body of a `PING` and of a `PONG`.
@@ -381,8 +391,9 @@ pub struct Frame {
 pub struct ClientHello {
     /// The version the client speaks, 1 or more.
     pub version: u8,
-    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`], and
-    /// bits a later version defines, which a server ignores.
+    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`],
+    /// [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and bits a later
+    /// version defines, which a server ignores.
     pub capabilities: u32,
     /// The largest frame it takes, as a frame's length field.
     pub max_frame: u32,
@@ -444,8 +455,9 @@ const FIELD_PARTITION_RULE: u64 = 12;
 pub struct ServerHello {
     /// The version the server speaks, 2 or more.
     pub version: u8,
-    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`], and
-    /// bits a later version defines, which a client ignores.
+    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`],
+    /// [`CAP_MARKS`], [`CAP_WITHHELD`], [`CAP_MOVED`], and bits a later
+    /// version defines, which a client ignores.
     pub capabilities: u32,
     /// The largest `MESSAGE` frame it takes.
     pub max_frame: Option<u64>,
@@ -1523,22 +1535,26 @@ pub fn put_ping(out: &mut Vec<u8>, body: &[u8]) -> Result<(), FrameError> {
 /// `max` is the largest frame length the receiver accepts. If the frame
 /// would be longer, `out` is left as it was.
 pub fn put_outbound(out: &mut Vec<u8>, outbound: &Outbound, max: usize) -> Result<(), FrameError> {
-    put_outbound_as(out, outbound, max, false)
+    put_outbound_as(out, outbound, max, false, false)
 }
 
-/// Appends an `OUTBOUND` frame to `out` as [`put_outbound`] does, and, where
-/// `promised` says [`CAP_PROMISE`] is in use, with a reply that names a
-/// position wrapped with where its partition stood.
+/// Appends an `OUTBOUND` frame to `out` as [`put_outbound`] does, wrapping
+/// replies that name a position when `promised` says [`CAP_PROMISE`] is in
+/// use and writing code 13 (`NotLeader`) in legacy hint-only form when
+/// `hint_only_not_leader` is true.
 pub(crate) fn put_outbound_as(
     out: &mut Vec<u8>,
     outbound: &Outbound,
     max: usize,
     promised: bool,
+    hint_only_not_leader: bool,
 ) -> Result<(), FrameError> {
     let start = begin(out, OUTBOUND);
-    match promised {
-        true => codec::encode_promised(outbound, out),
-        false => codec::encode_outbound(outbound, out),
+    match (promised, hint_only_not_leader) {
+        (true, true) => codec::encode_promised_hint_only(outbound, out),
+        (true, false) => codec::encode_promised(outbound, out),
+        (false, true) => codec::encode_outbound_hint_only(outbound, out),
+        (false, false) => codec::encode_outbound(outbound, out),
     }
     end(out, start, max)
 }

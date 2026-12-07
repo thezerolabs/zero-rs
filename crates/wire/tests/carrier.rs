@@ -4755,7 +4755,8 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
                 capabilities: frame::CAP_BATCHES
                     | frame::CAP_NOT_LEADER
                     | frame::CAP_MARKS
-                    | frame::CAP_WITHHELD,
+                    | frame::CAP_WITHHELD
+                    | frame::CAP_MOVED,
                 max_frame: n(limits.max_frame),
                 max_blob_frame: n(limits.max_blob_frame),
                 max_batch_frame: n(limits.max_batch_frame),
@@ -5501,4 +5502,162 @@ fn a_push_of_the_largest_item_with_the_highest_fact_fits_and_one_byte_more_ends_
             ..
         })
     ));
+}
+
+#[test]
+fn not_leader_uses_all_three_wire_forms_including_in_batches_and_never_downgrades_hello() {
+    let routed = Refusal::not_leader(Some(2), "backup")
+        .with_partition(5)
+        .with_route(
+            zr_core::RefusalRoute::default()
+                .with_address("node2.example:7072")
+                .with_epoch(11)
+                .with_view(4)
+                .with_members(vec![
+                    (0, "node0.example:7070".into()),
+                    (2, "node2.example:7072".into()),
+                ])
+                .with_own(true)
+                .with_count(1),
+        );
+
+    // 1. No sign: code 2 (Stopped), naming the leader address and members.
+    let mut plain = Rig::open(WireConfig::default());
+    plain.send(&message_frame(&command(1)));
+    plain.deliver(1, Reply::Refused(routed.clone()));
+    plain.drive();
+    let frames = plain.read_raw();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, frame::OUTBOUND);
+    assert_eq!(frames[0].body[2], 2);
+    let Reply::Refused(r) = zr_gateway::codec::decode_outbound(&frames[0].body)
+        .unwrap()
+        .reply
+    else {
+        panic!("expected refusal");
+    };
+    assert_eq!(r.code, RefusalCode::Stopped);
+    assert!(r.detail.contains("node2.example:7072"));
+    assert!(r.detail.contains("0=node0.example:7070"));
+
+    // 2. Legacy PING zr1 reads 13: strictly hint-only code 13 (no TLV block),
+    // also inside OUTBOUND_BATCH when the client enabled batching via MESSAGE_BATCH.
+    let mut legacy = Rig::open(WireConfig::default());
+    legacy.send(&ping_frame(frame::NOT_LEADER_PING));
+    let _ = legacy.read_raw(); // discard pong
+    let mut batch_in = Vec::new();
+    frame::put_message_batch(
+        &mut batch_in,
+        b"",
+        &[command(1), command(2)],
+        &FrameLimits::default(),
+    )
+    .unwrap();
+    legacy.send(&batch_in);
+    legacy.deliver(1, Reply::Refused(routed.clone()));
+    legacy.deliver(2, Reply::Refused(routed.clone()));
+    legacy.drive();
+    let frames = legacy.read_raw();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, frame::OUTBOUND_BATCH);
+    let body = &frames[0].body;
+    let count = u16::from_le_bytes([body[0], body[1]]);
+    assert_eq!(count, 2);
+    let mut at = 2usize;
+    for _ in 0..count {
+        let (len, used) = zr_core::record::read_var(&body[at..]).unwrap();
+        at += used;
+        let entry = body.slice(at..at + len as usize);
+        at += len as usize;
+        assert!(zr_gateway::codec::decode_outbound_fields(&entry).is_err());
+        let Reply::Refused(r) = zr_gateway::codec::decode_outbound_hint_only(&entry)
+            .unwrap()
+            .reply
+        else {
+            panic!("expected refusal");
+        };
+        assert_eq!(r.code, RefusalCode::NotLeader);
+        assert_eq!(r.leader, Some(2));
+        assert_eq!(r.route, None);
+        assert!(r.detail.contains("node2.example:7072"));
+    }
+    assert_eq!(at, body.len());
+
+    // 3. CAP_NOT_LEADER in hello: TLV field block; a subsequent legacy
+    // PING zr1 reads 13 does not downgrade it back to hint-only.
+    let mut modern = Rig::open(WireConfig::default());
+    modern.send(&hello_ping(
+        VERSION,
+        frame::CAP_NOT_LEADER | frame::CAP_BATCHES,
+    ));
+    server_hello(&mut modern);
+    modern.send(&ping_frame(frame::NOT_LEADER_PING));
+    let _ = modern.read_raw(); // discard pong
+    modern.send(&message_frame(&command(1)));
+    modern.send(&message_frame(&command(2)));
+    modern.deliver(1, Reply::Refused(routed.clone()));
+    modern.deliver(2, Reply::Refused(routed.clone()));
+    modern.drive();
+    let frames = modern.read_raw();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, frame::OUTBOUND_BATCH);
+    let body = &frames[0].body;
+    let count = u16::from_le_bytes([body[0], body[1]]);
+    assert_eq!(count, 2);
+    let mut at = 2usize;
+    for _ in 0..count {
+        let (len, used) = zr_core::record::read_var(&body[at..]).unwrap();
+        at += used;
+        let entry = body.slice(at..at + len as usize);
+        at += len as usize;
+        assert!(zr_gateway::codec::decode_outbound_hint_only(&entry).is_err());
+        let Reply::Refused(r) = zr_gateway::codec::decode_outbound_fields(&entry)
+            .unwrap()
+            .reply
+        else {
+            panic!("expected refusal");
+        };
+        assert_eq!(r, routed);
+    }
+    assert_eq!(at, body.len());
+}
+
+#[test]
+fn moved_goes_only_to_clients_that_negotiated_cap_moved() {
+    let moved = Refusal::moved(Some(12), "key moved");
+    let downgraded = Refusal::new(RefusalCode::Stopped, moved.to_string());
+    assert!(downgraded.detail.contains("partition 12"));
+
+    // CAP_MOVED alone (without CAP_NOT_LEADER) still receives code 18.
+    for (caps, expected_moved) in [
+        (frame::CAP_MOVED, true),
+        (frame::CAP_NOT_LEADER | frame::CAP_MOVED, true),
+        (frame::CAP_NOT_LEADER, false),
+        (0, false),
+    ] {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&hello_ping(VERSION, caps));
+        server_hello(&mut rig);
+        rig.send(&message_frame(&command(1)));
+        rig.deliver(1, Reply::Refused(moved.clone()));
+        rig.drive();
+        let want = if expected_moved {
+            moved.clone()
+        } else {
+            downgraded.clone()
+        };
+        assert_eq!(rig.read(), vec![reply_event(1, Reply::Refused(want))]);
+    }
+
+    // Legacy PING zr1 reads 13 without CAP_MOVED also receives code 2 (Stopped).
+    let mut legacy = Rig::open(WireConfig::default());
+    legacy.send(&ping_frame(frame::NOT_LEADER_PING));
+    let _ = legacy.read_raw();
+    legacy.send(&message_frame(&command(1)));
+    legacy.deliver(1, Reply::Refused(moved.clone()));
+    legacy.drive();
+    assert_eq!(
+        legacy.read(),
+        vec![reply_event(1, Reply::Refused(downgraded))]
+    );
 }

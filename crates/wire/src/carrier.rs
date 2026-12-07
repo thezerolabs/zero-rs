@@ -194,8 +194,12 @@ pub struct WireCarrier {
     batch_entries: usize,
     /// The client reads `OUTBOUND_BATCH`.
     batching: bool,
-    /// The client reads the refusal code `NotLeader` (D360).
-    reads_not_leader: bool,
+    /// Which wire form of refusal code 13 (`NotLeader`) this connection uses
+    /// (D360).
+    not_leader: codec::NotLeaderForm,
+    /// Both sides named [`CAP_MOVED`](frame::CAP_MOVED): refusal code 18
+    /// (`Moved`) is sent instead of downgrading to code 2 (`Stopped`).
+    reads_moved: bool,
     /// Both sides named [`CAP_MARKS`](frame::CAP_MARKS): pushes carry their
     /// fact index (tag 12), subscriptions carry their mark (tag 13), and
     /// subscribes may send a mark (flag bit 2).
@@ -296,7 +300,8 @@ impl WireCarrier {
             batch_bytes: BATCH_BYTES.min(limits.max_batch_frame),
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
-            reads_not_leader: false,
+            not_leader: codec::NotLeaderForm::Stopped,
+            reads_moved: false,
             reads_marks: false,
             reads_withheld: false,
             promises: false,
@@ -929,10 +934,13 @@ impl WireCarrier {
                     self.on_hello(hello);
                     return;
                 }
-                if body[..] == *frame::NOT_LEADER_PING {
-                    // As a client said before there was a hello; taken
-                    // until 1.0.
-                    self.reads_not_leader = true;
+                if body[..] == *frame::NOT_LEADER_PING
+                    && self.not_leader == codec::NotLeaderForm::Stopped
+                {
+                    // As a client said before there was a hello: hint-only
+                    // code 13, taken until 1.0 without downgrading a hello
+                    // that already negotiated CAP_NOT_LEADER.
+                    self.not_leader = codec::NotLeaderForm::HintOnly;
                 }
                 // A ping's body is never longer than a pong's may be.
                 let _ = frame::put_pong(&mut self.out, &body);
@@ -948,7 +956,12 @@ impl WireCarrier {
         self.hello = true;
         self.version = hello.version.min(crate::VERSION);
         self.batching = both & frame::CAP_BATCHES != 0;
-        self.reads_not_leader = both & frame::CAP_NOT_LEADER != 0;
+        self.not_leader = if both & frame::CAP_NOT_LEADER != 0 {
+            codec::NotLeaderForm::FieldBlock
+        } else {
+            codec::NotLeaderForm::Stopped
+        };
+        self.reads_moved = both & frame::CAP_MOVED != 0;
         self.reads_marks = both & frame::CAP_MARKS != 0;
         self.reads_withheld = both & frame::CAP_WITHHELD != 0;
         self.promises = both & frame::CAP_PROMISE != 0;
@@ -1228,9 +1241,18 @@ impl WireCarrier {
         let outbound = withheld.as_ref().unwrap_or(outbound);
         // A client that has not said it reads every refusal code this
         // version sends is sent what a client from before reads (D360).
-        let older = match self.reads_not_leader {
-            true => None,
-            false => codec::for_older_client(outbound),
+        let older = match &outbound.reply {
+            Reply::Refused(r) if r.code == RefusalCode::Moved => {
+                if self.reads_moved {
+                    None
+                } else {
+                    codec::without_moved(outbound)
+                }
+            }
+            _ if self.not_leader == codec::NotLeaderForm::Stopped => {
+                codec::for_older_client(outbound)
+            }
+            _ => None,
         };
         let outbound = older.as_ref().unwrap_or(outbound);
         let stripped = match self.reads_marks {
@@ -1238,9 +1260,12 @@ impl WireCarrier {
             false => codec::without_marks(outbound),
         };
         let outbound = stripped.as_ref().unwrap_or(outbound);
+        let hint_only = self.not_leader == codec::NotLeaderForm::HintOnly;
         let max = self.max_out;
         let at = self.out.len();
-        if let Err(error) = frame::put_outbound_as(&mut self.out, outbound, max, self.promises) {
+        if let Err(error) =
+            frame::put_outbound_as(&mut self.out, outbound, max, self.promises, hint_only)
+        {
             let replaced = match &outbound.reply {
                 Reply::Accepted { position, body } if self.reads_withheld => Outbound {
                     request: outbound.request,
@@ -1271,7 +1296,7 @@ impl WireCarrier {
             // This always fits: a frame limit is never below what a refusal
             // of this size, or the reply `Withheld` with where its partition
             // stood, needs.
-            let _ = frame::put_outbound_as(&mut self.out, &replaced, max, self.promises);
+            let _ = frame::put_outbound_as(&mut self.out, &replaced, max, self.promises, false);
         }
         self.join(at);
     }
@@ -1756,7 +1781,7 @@ impl Carrier for WireCarrier {
             }
             let max = self.max_out;
             let at = self.out.len();
-            match frame::put_outbound_as(&mut self.out, &out, max, self.promises) {
+            match frame::put_outbound_as(&mut self.out, &out, max, self.promises, false) {
                 Ok(()) => self.join(at),
                 Err(error) => {
                     // A push that cannot be sent leaves a gap in a

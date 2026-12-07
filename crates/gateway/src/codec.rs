@@ -30,13 +30,17 @@
 //!   7 push         var+bytes topic, u32 partition, u64 position, var+bytes body
 //!   8 lagged       var+bytes topic, u32 partition, u64 position
 //!   9 refused      u8 code, u32 retry-after ms, var+bytes detail, then
-//!                  for code 13 (not leader) a var leader hint: 0 for none,
-//!                  n + 1 for replica n; for code 14 (position lost) a var
-//!                  incarnation and a u64 boundary; for code 15 (not caught
-//!                  up) a var incarnation; for code 16 (damaged) a u64
-//!                  position, where the damage was met; after a code this
-//!                  version does not know, whatever that code defines, which
-//!                  is skipped
+//!                  for code 13 (not leader) a var leader hint (0 for none,
+//!                  n + 1 for replica n) followed, in the field-block form,
+//!                  by a var-length-prefixed TLV block of non-decreasing
+//!                  (var id, var len, value) fields (only id 5 repeats;
+//!                  unknown ids skipped by length); for code 14 (position
+//!                  lost) a var incarnation and a u64 boundary; for code 15
+//!                  (not caught up) a var incarnation; for code 16 (damaged)
+//!                  a u64 position, where the damage was met; for code 18
+//!                  (moved) a var partition (0 for none, p + 1 for
+//!                  partition p); after a code this version does not know,
+//!                  whatever that code defines, which is skipped
 //!   10 blob stored 32 bytes hash, u64 length
 //!   11 blob        32 bytes hash, u64 length, var+bytes body
 //!   12 push+fact   var+bytes topic, u32 partition, u64 position, var fact,
@@ -55,8 +59,9 @@
 //! wire: the gateway sets them.
 //!
 //! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
-//! codes 13, 16 and 17 go only to a client that has said it reads them, and
-//! any other is sent what [`for_older_client`] makes of them (D360).
+//! codes 13, 16, 17 and 18 go only to a client that has said it reads them,
+//! and any other is sent what [`for_older_client`] (or [`without_moved`] for
+//! a client that reads code 13 without `CAP_MOVED`) makes of them (D360).
 //!
 //! A message's flag bits are of two classes. Bits 0 to 3 must be
 //! understood: a message with one this version does not know, like a
@@ -82,12 +87,14 @@
 //! never sets them, and [`encode_outbound`] never wraps. [`decode_outbound`]
 //! reads every form: a client is sent the wrapped one only if it asked.
 
+use std::fmt::Write as _;
+
 use bytes::Bytes;
 use zr_core::mark::{MAX_MARK_TAIL_LEN, encode_mark_tail};
 use zr_core::record::{VarRefusal, get_var, put_var, read_var};
 use zr_core::{
-    BlobRef, CodecError, Fact, IdemKey, Lsn, Mark, Place, Position, Promise, Refusal, RefusalCode,
-    Run, RunKind,
+    BlobRef, CodecError, Fact, IdemKey, Lsn, Mark, PartitionId, Place, Position, Promise, Refusal,
+    RefusalCode, RefusalRoute, Run, RunKind,
 };
 
 use crate::message::{After, Kind, Message, Outbound, Promised, Reply};
@@ -147,9 +154,47 @@ fn needs_promises(kind: Kind) -> bool {
     matches!(kind, Kind::WaitDurable | Kind::Boundaries)
 }
 
+/// Which wire form of [`RefusalCode::NotLeader`] (code 13) a connection uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotLeaderForm {
+    /// No code-13 sign was sent: downgrade to code 2 (`Stopped`).
+    Stopped,
+    /// Legacy opt-in (`PING zr1 reads 13` or WebSocket `zr.v2`/`zr.v3`): code
+    /// 13 ends immediately after the `var` leader hint, naming any address or
+    /// members in the detail text.
+    HintOnly,
+    /// `CAP_NOT_LEADER` was negotiated in the hello: code 13 appends a
+    /// `var`-length-prefixed TLV field block after the `var` leader hint.
+    FieldBlock,
+}
+
+/// Code 13 TLV field id: hinted leader's client address (UTF-8 bytes).
+pub const NOT_LEADER_FIELD_ADDRESS: u64 = 1;
+/// Code 13 TLV field id: partition number (`u32`, little-endian).
+pub const NOT_LEADER_FIELD_PARTITION: u64 = 2;
+/// Code 13 TLV field id: committed membership epoch (`var`).
+pub const NOT_LEADER_FIELD_EPOCH: u64 = 3;
+/// Code 13 TLV field id: view in which the leader was heard as primary (`var`).
+pub const NOT_LEADER_FIELD_VIEW: u64 = 4;
+/// Code 13 TLV field id: member entry (`var node` followed by UTF-8 client
+/// address bytes, which may be empty). The only field id that may repeat.
+pub const NOT_LEADER_FIELD_MEMBER: u64 = 5;
+/// Code 13 TLV field id: answered from a member's own committed record in
+/// normal status (empty value).
+pub const NOT_LEADER_FIELD_OWN: u64 = 6;
+/// Code 13 TLV field id: placement entry correction count (`var`; omitted on
+/// encode when `0`).
+pub const NOT_LEADER_FIELD_COUNT: u64 = 7;
+
 /// How many bytes `n` takes as an unsigned LEB128 integer.
 fn var_len(n: usize) -> usize {
     let bits = usize::BITS - n.leading_zeros();
+    (bits as usize).div_ceil(7).max(1)
+}
+
+/// How many bytes a `u64` takes as an unsigned LEB128 integer.
+fn var_len_u64(n: u64) -> usize {
+    let bits = u64::BITS - n.leading_zeros();
     (bits as usize).div_ceil(7).max(1)
 }
 
@@ -290,11 +335,11 @@ fn put_message(m: &Message, promised: bool, out: &mut Vec<u8>) {
 /// What a client that reads only the refusal codes of zero-rs 0.2 is sent
 /// in place of `outbound`, if not `outbound` itself.
 ///
-/// A refusal with code 13, `NotLeader`, which such a client cannot decode,
-/// becomes one with code 2, `Stopped`: the one code it reads that, like
-/// `NotLeader`, leaves the outcome of a command that was waiting unknown.
-/// Its detail says what happened and names the primary, for a person to
-/// read (D360). One with code 16, `Damaged`, which ends a subscription and
+/// A refusal with code 13, `NotLeader`, or code 18, `Moved`, which such a
+/// client cannot decode, becomes one with code 2, `Stopped`: the one code it
+/// reads that leaves the outcome of a command that was waiting unknown. Its
+/// detail says what happened and names the primary or partition, for a person
+/// to read (D360). One with code 16, `Damaged`, which ends a subscription and
 /// answers no command, becomes one with code 12, `Internal`, whose detail
 /// names the position of the damage. One with code 17, `Unavailable`,
 /// becomes one with code 1, `Overloaded`, with the same retry hint: the
@@ -306,6 +351,7 @@ pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     };
     let older = match refusal.code {
         RefusalCode::NotLeader => RefusalCode::Stopped,
+        RefusalCode::Moved => return without_moved(outbound),
         RefusalCode::Damaged => RefusalCode::Internal,
         RefusalCode::Unavailable => {
             let mut downgraded = Refusal::new(RefusalCode::Overloaded, refusal.to_string());
@@ -318,6 +364,22 @@ pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
         outbound.request,
         Reply::Refused(Refusal::new(older, refusal.to_string())),
     ))
+}
+
+/// Replaces [`RefusalCode::Moved`] (code 18) with [`RefusalCode::Stopped`]
+/// (code 2) for a client that did not negotiate `CAP_MOVED`, keeping the
+/// partition in the detail text for a person to read and leaving the
+/// command's outcome unknown. Returns `None` for every other outbound.
+pub fn without_moved(outbound: &Outbound) -> Option<Outbound> {
+    let Reply::Refused(refusal) = &outbound.reply else {
+        return None;
+    };
+    if refusal.code != RefusalCode::Moved {
+        return None;
+    }
+    let mut downgraded = Refusal::new(RefusalCode::Stopped, refusal.to_string());
+    downgraded.retry_after_ms = refusal.retry_after_ms;
+    Some(Outbound::new(outbound.request, Reply::Refused(downgraded)))
 }
 
 /// Strips fact index and run token from `Subscribed` and `Push` for a peer
@@ -378,10 +440,26 @@ fn tag_of(reply: &Reply) -> u8 {
 
 /// Appends the encoding of an outbound to `out`, as a peer that does not
 /// read promises takes it: never wrapped. `promised` is not written.
+///
+/// Code 13 (`NotLeader`) is written in its canonical TLV field-block form
+/// (`CAP_NOT_LEADER`). Use [`encode_outbound_hint_only`] for peers that
+/// opted into code 13 via the legacy `PING zr1 reads 13` or WebSocket
+/// `zr.v2`/`zr.v3` subprotocols.
 pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
+    encode_outbound_inner(o, out, false);
+}
+
+/// Like [`encode_outbound`], except code 13 (`NotLeader`) is written in the
+/// legacy hint-only form (ending right after the `var` leader hint, with any
+/// leader address, partition, or member list appended to `detail` for humans).
+pub fn encode_outbound_hint_only(o: &Outbound, out: &mut Vec<u8>) {
+    encode_outbound_inner(o, out, true);
+}
+
+fn encode_outbound_inner(o: &Outbound, out: &mut Vec<u8>, hint_only_not_leader: bool) {
     out.push(tag_of(&o.reply));
     put_var(out, o.request);
-    put_reply(&o.reply, out);
+    put_reply(&o.reply, out, hint_only_not_leader);
 }
 
 /// Appends the encoding of an outbound to `out` where promises are read: a
@@ -390,8 +468,18 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
 /// durable point. Any other reply is written as [`encode_outbound`] writes
 /// it.
 pub fn encode_promised(o: &Outbound, out: &mut Vec<u8>) {
+    encode_promised_inner(o, out, false);
+}
+
+/// Like [`encode_promised`], writing code 13 (`NotLeader`) in the legacy
+/// hint-only form.
+pub fn encode_promised_hint_only(o: &Outbound, out: &mut Vec<u8>) {
+    encode_promised_inner(o, out, true);
+}
+
+fn encode_promised_inner(o: &Outbound, out: &mut Vec<u8>, hint_only_not_leader: bool) {
     let Some(position) = o.reply.position() else {
-        return encode_outbound(o, out);
+        return encode_outbound_inner(o, out, hint_only_not_leader);
     };
     let promised = o.promised.unwrap_or(Promised {
         incarnation: 0,
@@ -402,11 +490,136 @@ pub fn encode_promised(o: &Outbound, out: &mut Vec<u8>) {
     put_var(out, u64::from(promised.incarnation));
     put_var(out, promised.durable_through.0);
     out.push(tag_of(&o.reply));
-    put_reply(&o.reply, out);
+    put_reply(&o.reply, out, hint_only_not_leader);
+}
+
+/// Appends the `detail` bytes of a hint-only `NotLeader` refusal, keeping
+/// `r.detail` verbatim when no address, partition, or member hint is attached.
+fn put_hint_only_detail(r: &Refusal, out: &mut Vec<u8>) {
+    let addr = r
+        .route
+        .as_deref()
+        .and_then(|rt| rt.address.as_deref())
+        .filter(|a| !a.is_empty());
+    let members = r
+        .route
+        .as_deref()
+        .map_or(&[][..], |rt| rt.members.as_slice());
+    if addr.is_none() && r.partition.is_none() && members.is_empty() {
+        put_bytes(out, r.detail.as_bytes());
+        return;
+    }
+    let mut text = String::from(&r.detail);
+    let push_sep = |s: &mut String| {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+    };
+    if let Some(addr) = addr {
+        push_sep(&mut text);
+        let _ = write!(text, "(at {addr})");
+    }
+    if let Some(partition) = r.partition {
+        push_sep(&mut text);
+        let _ = write!(text, "(partition {partition})");
+    }
+    if !members.is_empty() {
+        push_sep(&mut text);
+        text.push_str("(members: ");
+        for (i, (node, maddr)) in members.iter().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            if maddr.is_empty() {
+                let _ = write!(text, "{node}");
+            } else {
+                let _ = write!(text, "{node}={maddr}");
+            }
+        }
+        text.push(')');
+    }
+    put_bytes(out, text.as_bytes());
+}
+
+/// Appends the `var`-length-prefixed code 13 TLV field block without a
+/// temporary buffer.
+fn put_not_leader_fields(r: &Refusal, out: &mut Vec<u8>) {
+    let route = r.route.as_deref();
+    let address = route.and_then(|rt| rt.address.as_deref());
+    let epoch = route.and_then(|rt| rt.epoch);
+    let view = route.and_then(|rt| rt.view);
+    let members = route.map_or(&[][..], |rt| rt.members.as_slice());
+    let own = route.is_some_and(|rt| rt.own);
+    let count = route.map(|rt| rt.count).filter(|&c| c != 0);
+
+    // Every defined field id (1..=7) encodes as one varint byte, and any
+    // encoded u64 varint is at most 10 bytes (length varint = 1 byte).
+    let mut block_len = 0usize;
+    if let Some(addr) = address {
+        block_len += 1 + var_len(addr.len()) + addr.len();
+    }
+    if r.partition.is_some() {
+        block_len += 1 + 1 + 4;
+    }
+    if let Some(epoch) = epoch {
+        block_len += 1 + 1 + var_len_u64(epoch);
+    }
+    if let Some(view) = view {
+        block_len += 1 + 1 + var_len_u64(view);
+    }
+    for (node, addr) in members {
+        let len = var_len_u64(u64::from(*node)) + addr.len();
+        block_len += 1 + var_len(len) + len;
+    }
+    if own {
+        block_len += 1 + 1;
+    }
+    if let Some(count) = count {
+        block_len += 1 + 1 + var_len_u64(count);
+    }
+
+    put_var(out, block_len as u64);
+    let start = out.len();
+    if let Some(addr) = address {
+        put_var(out, NOT_LEADER_FIELD_ADDRESS);
+        put_bytes(out, addr.as_bytes());
+    }
+    if let Some(partition) = r.partition {
+        put_var(out, NOT_LEADER_FIELD_PARTITION);
+        put_var(out, 4);
+        out.extend_from_slice(&partition.to_le_bytes());
+    }
+    if let Some(epoch) = epoch {
+        put_var(out, NOT_LEADER_FIELD_EPOCH);
+        put_var(out, var_len_u64(epoch) as u64);
+        put_var(out, epoch);
+    }
+    if let Some(view) = view {
+        put_var(out, NOT_LEADER_FIELD_VIEW);
+        put_var(out, var_len_u64(view) as u64);
+        put_var(out, view);
+    }
+    for (node, addr) in members {
+        let len = var_len_u64(u64::from(*node)) + addr.len();
+        put_var(out, NOT_LEADER_FIELD_MEMBER);
+        put_var(out, len as u64);
+        put_var(out, u64::from(*node));
+        out.extend_from_slice(addr.as_bytes());
+    }
+    if own {
+        put_var(out, NOT_LEADER_FIELD_OWN);
+        put_var(out, 0);
+    }
+    if let Some(count) = count {
+        put_var(out, NOT_LEADER_FIELD_COUNT);
+        put_var(out, var_len_u64(count) as u64);
+        put_var(out, count);
+    }
+    debug_assert_eq!(out.len() - start, block_len);
 }
 
 /// Appends the fields of a reply that follow its request id.
-fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
+fn put_reply(reply: &Reply, out: &mut Vec<u8>, hint_only_not_leader: bool) {
     match reply {
         Reply::Accepted { position, body } | Reply::Answer { position, body } => {
             put_position(out, *position);
@@ -435,11 +648,20 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
         Reply::Refused(r) => {
             out.push(r.code as u8);
             out.extend_from_slice(&r.retry_after_ms.to_le_bytes());
-            put_bytes(out, r.detail.as_bytes());
+            if r.code == RefusalCode::NotLeader && hint_only_not_leader {
+                put_hint_only_detail(r, out);
+            } else {
+                put_bytes(out, r.detail.as_bytes());
+            }
             // Only the codes that came after zero-rs 0.2 have fields more,
             // so the other codes keep the bytes they had (D302).
             match r.code {
-                RefusalCode::NotLeader => put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1)),
+                RefusalCode::NotLeader => {
+                    put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1));
+                    if !hint_only_not_leader {
+                        put_not_leader_fields(r, out);
+                    }
+                }
                 RefusalCode::PositionLost => {
                     put_var(out, u64::from(r.incarnation.unwrap_or(0)));
                     out.extend_from_slice(&r.boundary.unwrap_or(Lsn::ZERO).0.to_le_bytes());
@@ -447,6 +669,9 @@ fn put_reply(reply: &Reply, out: &mut Vec<u8>) {
                 RefusalCode::NotCaughtUp => put_var(out, u64::from(r.incarnation.unwrap_or(0))),
                 RefusalCode::Damaged => {
                     out.extend_from_slice(&r.boundary.unwrap_or(Lsn::ZERO).0.to_le_bytes())
+                }
+                RefusalCode::Moved => {
+                    put_var(out, r.partition.map_or(0, |p| u64::from(p) + 1));
                 }
                 _ => {}
             }
@@ -519,13 +744,7 @@ impl<'a> Reader<'a> {
     }
 
     fn var(&mut self) -> Result<u64, CodecError> {
-        let (v, used) = read_var(&self.src[self.at..]).map_err(|why| match why {
-            VarRefusal::EndsFirst => Self::short(),
-            VarRefusal::NotShortest => {
-                CodecError::new("message holds an integer not in its shortest form")
-            }
-            VarRefusal::Past64 => CodecError::new("message holds an integer past 64 bits"),
-        })?;
+        let (v, used) = read_var(&self.src[self.at..]).map_err(map_var_err)?;
         self.at += used;
         Ok(v)
     }
@@ -722,10 +941,135 @@ fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
     })
 }
 
+fn map_var_err(why: VarRefusal) -> CodecError {
+    match why {
+        VarRefusal::EndsFirst => Reader::short(),
+        VarRefusal::NotShortest => {
+            CodecError::new("message holds an integer not in its shortest form")
+        }
+        VarRefusal::Past64 => CodecError::new("message holds an integer past 64 bits"),
+    }
+}
+
+fn read_slice_var(src: &[u8], at: &mut usize) -> Result<u64, CodecError> {
+    let (v, used) = read_var(&src[*at..]).map_err(map_var_err)?;
+    *at += used;
+    Ok(v)
+}
+
+fn read_exact_var(val: &[u8], field: &str) -> Result<u64, CodecError> {
+    let mut at = 0usize;
+    let v = read_slice_var(val, &mut at)?;
+    if at != val.len() {
+        return Err(CodecError::new(format!("trailing bytes in {field} field")));
+    }
+    Ok(v)
+}
+
+fn read_not_leader_fields(
+    block: &[u8],
+) -> Result<(Option<PartitionId>, Option<Box<RefusalRoute>>), CodecError> {
+    let mut at = 0usize;
+    let mut prev_id: Option<u64> = None;
+    let mut partition: Option<PartitionId> = None;
+    let mut route = RefusalRoute::default();
+    while at < block.len() {
+        let id = read_slice_var(block, &mut at)?;
+        if let Some(prev) = prev_id {
+            if id < prev {
+                return Err(CodecError::new(
+                    "not-leader field ids must be non-decreasing",
+                ));
+            }
+            if id == prev && id != NOT_LEADER_FIELD_MEMBER {
+                return Err(CodecError::new("duplicate not-leader field id"));
+            }
+        }
+        prev_id = Some(id);
+        let len = usize::try_from(read_slice_var(block, &mut at)?).map_err(|_| Reader::short())?;
+        let end = at.checked_add(len).ok_or_else(Reader::short)?;
+        if end > block.len() {
+            return Err(Reader::short());
+        }
+        let val = &block[at..end];
+        at = end;
+        match id {
+            NOT_LEADER_FIELD_ADDRESS => {
+                let text = std::str::from_utf8(val)
+                    .map_err(|_| CodecError::new("not-leader address is not UTF-8"))?;
+                route.address = Some(text.to_owned());
+            }
+            NOT_LEADER_FIELD_PARTITION => {
+                let raw: [u8; 4] = val
+                    .try_into()
+                    .map_err(|_| CodecError::new("not-leader partition field must be 4 bytes"))?;
+                partition = Some(u32::from_le_bytes(raw));
+            }
+            NOT_LEADER_FIELD_EPOCH => {
+                route.epoch = Some(read_exact_var(val, "not-leader epoch")?);
+            }
+            NOT_LEADER_FIELD_VIEW => {
+                route.view = Some(read_exact_var(val, "not-leader view")?);
+            }
+            NOT_LEADER_FIELD_MEMBER => {
+                let mut m_at = 0usize;
+                let raw_node = read_slice_var(val, &mut m_at)?;
+                let node = u16::try_from(raw_node)
+                    .map_err(|_| CodecError::new("not-leader member node out of range"))?;
+                let text = std::str::from_utf8(&val[m_at..])
+                    .map_err(|_| CodecError::new("not-leader member address is not UTF-8"))?;
+                route.members.push((node, text.to_owned()));
+            }
+            NOT_LEADER_FIELD_OWN => {
+                if !val.is_empty() {
+                    return Err(CodecError::new("not-leader own field must be empty"));
+                }
+                route.own = true;
+            }
+            NOT_LEADER_FIELD_COUNT => {
+                route.count = read_exact_var(val, "not-leader count")?;
+            }
+            _ => {
+                // Unknown field ids are skipped by their length.
+            }
+        }
+    }
+    let route = (!route.is_empty()).then(|| Box::new(route));
+    Ok((partition, route))
+}
+
+#[derive(Clone, Copy)]
+enum NotLeaderDecode {
+    Either,
+    HintOnly,
+    FieldBlock,
+}
+
 /// Decodes an outbound, in any of its forms. The fields of the result share
 /// `src`'s memory. A reply wrapped in tag 14 is decoded with `promised`
 /// set; any other with `promised` `None`.
+///
+/// For refusal code 13 (`NotLeader`), both the legacy hint-only form and the
+/// TLV field-block form (`CAP_NOT_LEADER`) are accepted. Use
+/// [`decode_outbound_hint_only`] or [`decode_outbound_fields`] when the
+/// exact form must be enforced.
 pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
+    decode_outbound_inner(src, NotLeaderDecode::Either)
+}
+
+/// Like [`decode_outbound`], requiring code 13 (`NotLeader`) to use the
+/// legacy hint-only form (no trailing bytes after the `var` leader hint).
+pub fn decode_outbound_hint_only(src: &Bytes) -> Result<Outbound, CodecError> {
+    decode_outbound_inner(src, NotLeaderDecode::HintOnly)
+}
+
+/// Like [`decode_outbound`], requiring code 13 (`NotLeader`) to carry the
+/// `var`-length-prefixed TLV field block after the `var` leader hint.
+pub fn decode_outbound_fields(src: &Bytes) -> Result<Outbound, CodecError> {
+    decode_outbound_inner(src, NotLeaderDecode::FieldBlock)
+}
+
+fn decode_outbound_inner(src: &Bytes, not_leader: NotLeaderDecode) -> Result<Outbound, CodecError> {
     let mut r = Reader { src, at: 0 };
     let tag = r.u8()?;
     let request = r.var()?;
@@ -790,7 +1134,8 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 RefusalCode::from_wire(r.u8()?).ok_or_else(|| CodecError::new("refusal code 0"))?;
             let retry_after_ms = r.u32()?;
             let detail = String::from_utf8_lossy(&r.bytes()?).into_owned();
-            let (mut leader, mut incarnation, mut boundary) = (None, None, None);
+            let (mut leader, mut incarnation, mut boundary, mut partition, mut route) =
+                (None, None, None, None, None);
             match code {
                 RefusalCode::NotLeader => {
                     leader = match r.var()? {
@@ -799,6 +1144,15 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                             u16::try_from(n - 1)
                                 .map_err(|_| CodecError::new("leader hint out of range"))?,
                         ),
+                    };
+                    let read_fields = match not_leader {
+                        NotLeaderDecode::Either => r.left() > 0,
+                        NotLeaderDecode::HintOnly => false,
+                        NotLeaderDecode::FieldBlock => true,
+                    };
+                    if read_fields {
+                        let block = r.bytes()?;
+                        (partition, route) = read_not_leader_fields(&block)?;
                     }
                 }
                 RefusalCode::PositionLost => {
@@ -807,6 +1161,15 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 }
                 RefusalCode::NotCaughtUp => incarnation = Some(r.incarnation()?),
                 RefusalCode::Damaged => boundary = Some(Lsn(r.u64()?)),
+                RefusalCode::Moved => {
+                    partition = match r.var()? {
+                        0 => None,
+                        n => Some(
+                            u32::try_from(n - 1)
+                                .map_err(|_| CodecError::new("moved partition out of range"))?,
+                        ),
+                    };
+                }
                 RefusalCode::Unknown => {
                     // A code from a newer peer may carry fields this version
                     // cannot read. The refusal is still a refusal (D303).
@@ -819,6 +1182,8 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
             refusal.leader = leader;
             refusal.incarnation = incarnation;
             refusal.boundary = boundary;
+            refusal.partition = partition;
+            refusal.route = route;
             Reply::Refused(refusal)
         }
         10 => Reply::BlobStored { blob: r.blob()? },
@@ -1129,12 +1494,14 @@ mod tests {
         stopped.retry_after_ms = 0x0102_0304;
         encode_outbound(&refused(stopped.clone()), &mut buf);
         assert_eq!(buf, [9, 3, 2, 4, 3, 2, 1, 2, b'a', b'b']);
-        // A hint, an incarnation or a boundary on any other code does not
-        // reach the wire.
+        // A hint, an incarnation, a boundary, a partition or a route on any
+        // other code does not reach the wire.
         let mut other = Vec::new();
         stopped.leader = Some(1);
         stopped.incarnation = Some(2);
         stopped.boundary = Some(Lsn(3));
+        stopped.partition = Some(4);
+        stopped.route = Some(Box::new(RefusalRoute::default().with_address("n1:7")));
         encode_outbound(&refused(stopped), &mut other);
         assert_eq!(other, buf);
     }
@@ -1143,9 +1510,204 @@ mod tests {
     fn a_not_leader_refusal_carries_its_hint() {
         for leader in [None, Some(0), Some(2), Some(u16::MAX)] {
             let o = refused(Refusal::not_leader(leader, "view change"));
+            let mut field_buf = Vec::new();
+            encode_outbound(&o, &mut field_buf);
+            assert_eq!(field_buf[2], 13);
+            assert_eq!(field_buf.last(), Some(&0));
+            assert_eq!(decode_outbound(&Bytes::from(field_buf.clone())).unwrap(), o);
+            assert_eq!(
+                decode_outbound_fields(&Bytes::from(field_buf.clone())).unwrap(),
+                o
+            );
+            assert!(decode_outbound_hint_only(&Bytes::from(field_buf.clone())).is_err());
+            for cut in 0..field_buf.len() {
+                assert!(
+                    decode_outbound_fields(&Bytes::copy_from_slice(&field_buf[..cut])).is_err()
+                );
+            }
+            let mut ext = field_buf.clone();
+            ext.push(0);
+            assert!(decode_outbound_fields(&Bytes::from(ext.clone())).is_err());
+            assert!(decode_outbound(&Bytes::from(ext)).is_err());
+
+            let mut hint_buf = Vec::new();
+            encode_outbound_hint_only(&o, &mut hint_buf);
+            assert_eq!(hint_buf.len() + 1, field_buf.len());
+            assert_eq!(&hint_buf[..], &field_buf[..hint_buf.len()]);
+            assert_eq!(decode_outbound(&Bytes::from(hint_buf.clone())).unwrap(), o);
+            assert_eq!(
+                decode_outbound_hint_only(&Bytes::from(hint_buf.clone())).unwrap(),
+                o
+            );
+            assert!(decode_outbound_fields(&Bytes::from(hint_buf.clone())).is_err());
+            for cut in 0..hint_buf.len() {
+                assert!(
+                    decode_outbound_hint_only(&Bytes::copy_from_slice(&hint_buf[..cut])).is_err()
+                );
+            }
+            hint_buf.push(0);
+            assert!(decode_outbound_hint_only(&Bytes::from(hint_buf)).is_err());
+        }
+        let mut buf = vec![9, 3, 13, 0, 0, 0, 0, 0];
+        put_var(&mut buf, u64::from(u16::MAX) + 2);
+        assert!(decode_outbound(&Bytes::from(buf)).is_err());
+    }
+
+    #[test]
+    fn not_leader_tlv_golden_forms_and_validation() {
+        let route = RefusalRoute::default()
+            .with_address("n1:7")
+            .with_epoch(9)
+            .with_view(2)
+            .with_members(vec![(0, "n0:7".into()), (1, String::new())])
+            .with_own(true)
+            .with_count(3);
+        let full = refused(
+            Refusal::not_leader(Some(1), "go")
+                .with_partition(0x0403_0201)
+                .with_route(route),
+        );
+        let mut wire = Vec::new();
+        encode_outbound(&full, &mut wire);
+        let expected: &[u8] = &[
+            9, 3, 13, 0, 0, 0, 0, 2, b'g', b'o', // tag, req, code 13, retry, detail
+            2,    // leader hint = replica 1 + 1
+            33,   // TLV block length
+            1, 4, b'n', b'1', b':', b'7', // field 1: address
+            2, 4, 1, 2, 3, 4, // field 2: partition u32 LE
+            3, 1, 9, // field 3: epoch
+            4, 1, 2, // field 4: view
+            5, 5, 0, b'n', b'0', b':', b'7', // field 5: member 0
+            5, 1, 1, // field 5: member 1 (empty address)
+            6, 0, // field 6: own
+            7, 1, 3, // field 7: count
+        ];
+        assert_eq!(wire, expected);
+        assert_eq!(decode_outbound(&Bytes::from(wire.clone())).unwrap(), full);
+        assert_eq!(
+            decode_outbound_fields(&Bytes::from(wire.clone())).unwrap(),
+            full
+        );
+        assert!(decode_outbound_hint_only(&Bytes::from(wire.clone())).is_err());
+        for cut in 0..wire.len() {
+            assert!(decode_outbound_fields(&Bytes::copy_from_slice(&wire[..cut])).is_err());
+        }
+        let mut ext = wire.clone();
+        ext.push(0);
+        assert!(decode_outbound_fields(&Bytes::from(ext)).is_err());
+
+        // Hint-only form appends human-readable routing details without a TLV block.
+        let mut hint = Vec::new();
+        encode_outbound_hint_only(&full, &mut hint);
+        let decoded_hint = decode_outbound_hint_only(&Bytes::from(hint)).unwrap();
+        let Reply::Refused(hr) = decoded_hint.reply else {
+            panic!("expected refusal");
+        };
+        assert_eq!(hr.code, RefusalCode::NotLeader);
+        assert_eq!(hr.leader, Some(1));
+        assert_eq!(hr.partition, None);
+        assert_eq!(hr.route, None);
+        assert!(hr.detail.contains("at n1:7"));
+        assert!(hr.detail.contains("partition 67305985"));
+        assert!(hr.detail.contains("0=n0:7, 1"));
+
+        // Older client without code 13 gets code 2 (Stopped) with text.
+        let older = for_older_client(&full).unwrap();
+        let Reply::Refused(sr) = older.reply else {
+            panic!("expected refusal");
+        };
+        assert_eq!(sr.code, RefusalCode::Stopped);
+        assert!(sr.detail.contains("replica 1 at n1:7"));
+        assert!(sr.detail.contains("members: 0=n0:7, 1"));
+
+        // Helper wrapping a raw TLV block onto a code-13 header.
+        let wrap_block = |block: &[u8]| -> Bytes {
+            let mut b = vec![9, 3, 13, 0, 0, 0, 0, 0, 1];
+            put_var(&mut b, block.len() as u64);
+            b.extend_from_slice(block);
+            Bytes::from(b)
+        };
+
+        // Unknown field ids (0, 8, 99) are skipped in non-decreasing order, and
+        // an explicit count == 0 normalizes to omitted count (0).
+        let with_unknown = wrap_block(&[
+            0, 2, 0xaa, 0xbb, // unknown id 0
+            3, 1, 5, // epoch = 5
+            7, 1, 0, // count = 0 (normalized)
+            8, 3, 1, 2, 3, // unknown id 8
+            99, 0, // unknown id 99
+        ]);
+        let got = decode_outbound_fields(&with_unknown).unwrap();
+        assert_eq!(
+            got,
+            refused(
+                Refusal::not_leader(Some(0), "").with_route(RefusalRoute::default().with_epoch(5))
+            )
+        );
+        // Only-unknown fields normalize route to None.
+        let only_unknown = wrap_block(&[8, 1, 0xff]);
+        assert_eq!(
+            decode_outbound_fields(&only_unknown).unwrap(),
+            refused(Refusal::not_leader(Some(0), ""))
+        );
+
+        // Out-of-order field ids are rejected.
+        assert!(decode_outbound_fields(&wrap_block(&[4, 1, 1, 3, 1, 1])).is_err());
+        assert!(decode_outbound_fields(&wrap_block(&[8, 0, 7, 1, 1])).is_err());
+
+        // Duplicate non-5 field ids (including unknown ids) are rejected.
+        for dup in [
+            &[1, 0, 1, 0][..],
+            &[2, 4, 0, 0, 0, 0, 2, 4, 0, 0, 0, 0][..],
+            &[3, 1, 1, 3, 1, 2][..],
+            &[4, 1, 1, 4, 1, 2][..],
+            &[6, 0, 6, 0][..],
+            &[7, 1, 1, 7, 1, 2][..],
+            &[8, 0, 8, 0][..],
+        ] {
+            assert!(decode_outbound_fields(&wrap_block(dup)).is_err(), "{dup:?}");
+        }
+
+        // Malformed individual field values, non-canonical varints, bad UTF-8,
+        // and out-of-range member nodes are rejected.
+        for bad in [
+            &[1, 1, 0xff][..],             // invalid UTF-8 address
+            &[2, 3, 0, 0, 0][..],          // partition too short
+            &[2, 5, 0, 0, 0, 0, 0][..],    // partition too long
+            &[3, 0][..],                   // empty epoch
+            &[3, 2, 1, 0][..],             // trailing byte in epoch
+            &[3, 2, 0x81, 0x00][..],       // non-canonical varint in epoch
+            &[4, 2, 1, 0][..],             // trailing byte in view
+            &[5, 0][..],                   // empty member
+            &[5, 3, 0x80, 0x80, 0x04][..], // member node = 65536 (> u16::MAX)
+            &[5, 2, 0, 0xff][..],          // invalid UTF-8 member address
+            &[6, 1, 0][..],                // non-empty own field
+            &[7, 2, 1, 0][..],             // trailing byte in count
+            &[1, 5, b'a'][..],             // field extends past block end
+            &[0x81, 0x00, 0][..],          // non-canonical field id
+        ] {
+            assert!(decode_outbound_fields(&wrap_block(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_moved_refusal_golden_bytes_and_downgrade_and_no_such_position_privacy() {
+        let cases: &[(Option<PartitionId>, &[u8])] = &[
+            (None, &[9, 3, 18, 0, 0, 0, 0, 2, b'm', b'v', 0]),
+            (Some(0), &[9, 3, 18, 0, 0, 0, 0, 2, b'm', b'v', 1]),
+            (Some(7), &[9, 3, 18, 0, 0, 0, 0, 2, b'm', b'v', 8]),
+            (
+                Some(u32::MAX),
+                &[
+                    9, 3, 18, 0, 0, 0, 0, 2, b'm', b'v', 0x80, 0x80, 0x80, 0x80, 0x10,
+                ],
+            ),
+        ];
+        for &(partition, expected) in cases {
+            let o = refused(Refusal::moved(partition, "mv"));
             let mut buf = Vec::new();
             encode_outbound(&o, &mut buf);
-            assert_eq!(buf[2], 13);
+            assert_eq!(buf, expected, "partition={partition:?}");
             assert_eq!(decode_outbound(&Bytes::from(buf.clone())).unwrap(), o);
             for cut in 0..buf.len() {
                 assert!(decode_outbound(&Bytes::copy_from_slice(&buf[..cut])).is_err());
@@ -1153,9 +1715,47 @@ mod tests {
             buf.push(0);
             assert!(decode_outbound(&Bytes::from(buf)).is_err());
         }
-        let mut buf = vec![9, 3, 13, 0, 0, 0, 0, 0];
-        put_var(&mut buf, u64::from(u16::MAX) + 2);
-        assert!(decode_outbound(&Bytes::from(buf)).is_err());
+
+        // Partition u32::MAX + 2 overflows u32.
+        let mut overflow = vec![9, 3, 18, 0, 0, 0, 0, 0];
+        put_var(&mut overflow, u64::from(u32::MAX) + 2);
+        assert!(decode_outbound(&Bytes::from(overflow)).is_err());
+
+        // Without CAP_MOVED (and for older clients), Moved becomes Stopped (2)
+        // preserving retry_after_ms and naming the partition in detail.
+        let mut moved = Refusal::moved(Some(7), "key moved");
+        moved.retry_after_ms = 250;
+        let out = refused(moved);
+        for downgraded in [
+            without_moved(&out).unwrap(),
+            for_older_client(&out).unwrap(),
+        ] {
+            let Reply::Refused(r) = downgraded.reply else {
+                panic!("expected refusal");
+            };
+            assert_eq!(r.code, RefusalCode::Stopped);
+            assert_eq!(r.retry_after_ms, 250);
+            assert_eq!(r.partition, None);
+            assert_eq!(r.detail, "Moved (partition 7): key moved");
+        }
+        assert_eq!(
+            without_moved(&refused(Refusal::not_leader(Some(1), ""))),
+            None
+        );
+
+        // no_such_position stays BadMessage (code 6) and reveals no partition.
+        let nsp = refused(Refusal::no_such_position());
+        let mut nsp_bytes = Vec::new();
+        encode_outbound(&nsp, &mut nsp_bytes);
+        assert_eq!(nsp_bytes[2], 6);
+        let decoded = decode_outbound(&Bytes::from(nsp_bytes)).unwrap();
+        let Reply::Refused(r) = decoded.reply else {
+            panic!("expected refusal");
+        };
+        assert_eq!(r.code, RefusalCode::BadMessage);
+        assert_eq!(r.partition, None);
+        assert!(!r.detail.contains("partition"));
+        assert!(!r.detail.chars().any(|c| c.is_ascii_digit()));
     }
 
     #[test]

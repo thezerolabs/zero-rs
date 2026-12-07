@@ -975,9 +975,10 @@ impl WsSession for PlainSession {
     }
 
     fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
-        let older = match self.reads_not_leader {
-            true => None,
-            false => codec::for_older_client(&outbound),
+        let older = if self.reads_not_leader {
+            codec::without_moved(&outbound)
+        } else {
+            codec::for_older_client(&outbound)
         };
         let current = older.as_ref().unwrap_or(&outbound);
         let stripped = match self.reads_marks {
@@ -985,7 +986,7 @@ impl WsSession for PlainSession {
             false => codec::without_marks(current),
         };
         let mut data = Vec::new();
-        codec::encode_outbound(stripped.as_ref().unwrap_or(current), &mut data);
+        codec::encode_outbound_hint_only(stripped.as_ref().unwrap_or(current), &mut data);
         out.push(WsAction::Send {
             data: data.into(),
             binary: true,
@@ -1818,6 +1819,97 @@ mod tests {
             response.headers.get_str("content-type"),
             Some("application/json")
         );
+    }
+
+    #[test]
+    fn websocket_uses_hint_only_not_leader_and_downgrades_moved() {
+        let routed = Outbound::new(
+            1,
+            Reply::Refused(
+                Refusal::not_leader(Some(2), "elsewhere")
+                    .with_partition(5)
+                    .with_leader_address("node2.example:7072"),
+            ),
+        );
+        let moved = Outbound::new(2, Reply::Refused(Refusal::moved(Some(9), "key moved")));
+
+        // zr.v1 (!reads_not_leader): both NotLeader and Moved become Stopped (code 2).
+        let mut v1 = PlainSession {
+            credential: Bytes::new(),
+            reads_not_leader: false,
+            reads_marks: false,
+        };
+        let mut actions = Vec::new();
+        v1.on_outbound(routed.clone(), &mut actions);
+        v1.on_outbound(moved.clone(), &mut actions);
+        assert_eq!(actions.len(), 2);
+        let WsAction::Send {
+            data: d1,
+            binary: true,
+        } = &actions[0]
+        else {
+            panic!("expected binary send");
+        };
+        let WsAction::Send {
+            data: d2,
+            binary: true,
+        } = &actions[1]
+        else {
+            panic!("expected binary send");
+        };
+        let Reply::Refused(r1) = codec::decode_outbound(d1).unwrap().reply else {
+            panic!("expected refusal");
+        };
+        let Reply::Refused(r2) = codec::decode_outbound(d2).unwrap().reply else {
+            panic!("expected refusal");
+        };
+        assert_eq!(r1.code, RefusalCode::Stopped);
+        assert!(r1.detail.contains("node2.example:7072"));
+        assert_eq!(r2.code, RefusalCode::Stopped);
+        assert!(r2.detail.contains("partition 9"));
+
+        // zr.v2 and zr.v3 (reads_not_leader): code 13 is strictly hint-only, and
+        // Moved still downgrades to Stopped (code 2) with partition in detail.
+        for reads_marks in [false, true] {
+            let mut sess = PlainSession {
+                credential: Bytes::new(),
+                reads_not_leader: true,
+                reads_marks,
+            };
+            let mut out = Vec::new();
+            sess.on_outbound(routed.clone(), &mut out);
+            sess.on_outbound(moved.clone(), &mut out);
+            let WsAction::Send {
+                data: nl,
+                binary: true,
+            } = &out[0]
+            else {
+                panic!("expected binary send");
+            };
+            let WsAction::Send {
+                data: mv,
+                binary: true,
+            } = &out[1]
+            else {
+                panic!("expected binary send");
+            };
+            assert!(codec::decode_outbound_fields(nl).is_err());
+            let Reply::Refused(nr) = codec::decode_outbound_hint_only(nl).unwrap().reply else {
+                panic!("expected refusal");
+            };
+            assert_eq!(nr.code, RefusalCode::NotLeader);
+            assert_eq!(nr.leader, Some(2));
+            assert_eq!(nr.partition, None);
+            assert_eq!(nr.route, None);
+            assert!(nr.detail.contains("node2.example:7072"));
+            assert!(nr.detail.contains("partition 5"));
+
+            let Reply::Refused(mr) = codec::decode_outbound(mv).unwrap().reply else {
+                panic!("expected refusal");
+            };
+            assert_eq!(mr.code, RefusalCode::Stopped);
+            assert!(mr.detail.contains("partition 9"));
+        }
     }
 
     #[test]

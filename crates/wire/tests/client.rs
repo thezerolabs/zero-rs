@@ -126,7 +126,11 @@ fn the_hello_says_the_version_the_capabilities_and_the_largest_frame_taken() {
     assert_eq!(hello.version, VERSION);
     assert_eq!(
         hello.capabilities,
-        frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_MARKS | frame::CAP_WITHHELD
+        frame::CAP_BATCHES
+            | frame::CAP_NOT_LEADER
+            | frame::CAP_MARKS
+            | frame::CAP_WITHHELD
+            | frame::CAP_MOVED
     );
     assert_eq!(hello.max_frame as usize, config.limits.max_outbound());
     assert!(codec.awaiting_hello());
@@ -145,7 +149,7 @@ fn the_hello_says_the_version_the_capabilities_and_the_largest_frame_taken() {
     let hello = ClientHello::parse(&body).unwrap();
     assert_eq!(
         hello.capabilities,
-        frame::CAP_NOT_LEADER | frame::CAP_MARKS | frame::CAP_WITHHELD
+        frame::CAP_NOT_LEADER | frame::CAP_MARKS | frame::CAP_WITHHELD | frame::CAP_MOVED
     );
 
     // The hello goes first or not at all.
@@ -180,8 +184,13 @@ fn a_batch_goes_whole_only_to_a_server_that_said_it_takes_batches() {
     assert_eq!(codec.version(), VERSION);
     assert_eq!(
         codec.capabilities(),
-        frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_MARKS | frame::CAP_WITHHELD
+        frame::CAP_BATCHES
+            | frame::CAP_NOT_LEADER
+            | frame::CAP_MARKS
+            | frame::CAP_WITHHELD
+            | frame::CAP_MOVED
     );
+    assert!(codec.reads_moved());
     codec.request_batch(&mut two_queries()).unwrap();
     assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 1));
 
@@ -193,6 +202,7 @@ fn a_batch_goes_whole_only_to_a_server_that_said_it_takes_batches() {
     };
     assert!(events(&mut codec, &hello_frame(&hello)).is_empty());
     assert_eq!(codec.capabilities(), frame::CAP_NOT_LEADER);
+    assert!(!codec.reads_moved());
     codec.request_batch(&mut two_queries()).unwrap();
     assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 0));
 
@@ -216,7 +226,11 @@ fn both_sides_speak_the_lower_of_their_two_versions() {
         // Capabilities this side does not have are not in use.
         assert_eq!(
             codec.capabilities(),
-            frame::CAP_BATCHES | frame::CAP_NOT_LEADER | frame::CAP_MARKS | frame::CAP_WITHHELD
+            frame::CAP_BATCHES
+                | frame::CAP_NOT_LEADER
+                | frame::CAP_MARKS
+                | frame::CAP_WITHHELD
+                | frame::CAP_MOVED
         );
         assert_eq!(codec.server_hello(), Some(&hello));
     }
