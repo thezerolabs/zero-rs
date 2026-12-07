@@ -47,10 +47,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -60,24 +58,13 @@ use zr_gateway::{
     StreamKind, Transport,
 };
 pub use zr_io::shm::{
-    MAX_RING_CAP, MIN_RING_CAP, PeerCred, ReadStatus, Role, ShmConfig, ShmError, ShmHeader,
-    ShmMapping, ShmReceiver, ShmSender, ShmWake,
+    HANDSHAKE_MAGIC, HANDSHAKE_REQ_LEN, HANDSHAKE_RESP_LEN, HANDSHAKE_VERSION, MAX_RING_CAP,
+    MIN_RING_CAP, PeerCred, PeerUidRule, ReadStatus, Role, ShmConfig, ShmError, ShmHeader,
+    ShmLinkWake, ShmMapping, ShmRawClientConfig, ShmRawHandshake, ShmRawServerConfig, ShmReceiver,
+    ShmSender, ShmServerHandshake, ShmWake, ShmWakeMode, accept_shm_raw, connect_shm_raw,
 };
-use zr_io::shm::{mapping_size, peer_credentials, recv_fds, send_fds};
 
 use crate::link::{LinkLimits, Signals};
-
-/// Magic prefix identifying a version-1 shared-memory Unix-socket handshake.
-pub const HANDSHAKE_MAGIC: [u8; 8] = *b"ZRSHMHS1";
-
-/// Shared-memory Unix-socket handshake wire version.
-pub const HANDSHAKE_VERSION: u32 = 1;
-
-/// Exact byte length of the client handshake request message.
-pub const HANDSHAKE_REQ_LEN: usize = 16;
-
-/// Exact byte length of the server handshake response message.
-pub const HANDSHAKE_RESP_LEN: usize = 24;
 
 /// Maximum total ring frames [`ShmLink::poll_rx`] drains in a single call so
 /// one busy peer cannot starve an event-loop turn.
@@ -86,68 +73,6 @@ const MAX_POLL_FRAMES: usize = 4096;
 /// Maximum consecutive zero-byte ring frames [`ShmLink::poll_rx`] skips in a
 /// single call before yielding control (defends against empty-frame spin DoS).
 const MAX_EMPTY_FRAMES_PER_POLL: usize = 64;
-
-/// Maximum number of descriptors transferred in a single handshake response
-/// (`map_fd` plus two directional wake descriptors).
-const MAX_HANDSHAKE_FDS: usize = 3;
-
-/// Handshake response status byte indicating acceptance.
-const STATUS_OK: u8 = 0;
-
-/// Wire encoding for no wake descriptors (busy-poll mode).
-const WAKE_WIRE_NONE: u8 = 0;
-
-/// Wire encoding for a Linux directional `eventfd` pair (`[map, c2s, s2c]`).
-const WAKE_WIRE_EVENTFD: u8 = 1;
-
-/// Wire encoding for a non-Linux unidirectional split pipe pair
-/// (`[map, c2s_write, s2c_read]`).
-const WAKE_WIRE_PIPE: u8 = 2;
-
-/// Whether a shared-memory link uses kernel wakeup descriptors or pure
-/// busy-polling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShmWakeMode {
-    /// No wakeup descriptors (single mapping fd transferred). Use for
-    /// busy-poll latency profiles where the event loop polls rings directly.
-    None,
-    /// Directional wakeup descriptors (`eventfd` pair on Linux, unidirectional
-    /// split pipes created via [`ShmWake::pipe_pair`] on non-Linux Unix).
-    ///
-    /// # Linux untrusted-peer caveat
-    ///
-    /// On Linux, `eventfd` descriptors transferred via `SCM_RIGHTS` share the
-    /// same kernel open file description (`struct file`), including its
-    /// `O_NONBLOCK` flag. A hostile peer holding its end can clear `O_NONBLOCK`
-    /// via `fcntl(F_SETFL, 0)` and cause subsequent `notify` / `drain` calls
-    /// (including inside [`ShmLink::flush_tx`] and [`ShmLink::drain_wake`]) to
-    /// block the calling thread (denial of service). Deployments exposing
-    /// shared-memory links to untrusted peers on Linux should select
-    /// [`ShmWakeMode::None`] (busy-poll) until unidirectional split-pipe
-    /// wakeups are wired for Linux; see [`ShmWake`].
-    #[default]
-    Enabled,
-}
-
-/// Peer user-ID authorization policy applied during [`accept_shm`] and
-/// [`connect_shm`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PeerUidRule {
-    /// Require the peer's kernel-verified UID from `peer_credentials` to match
-    /// the mapping file's [`ShmMapping::owner_uid`].
-    ///
-    /// On the server this checks `peer_cred.uid == server_mapping.owner_uid()`;
-    /// on the client this checks `attached_mapping.owner_uid() == peer_cred.uid`
-    /// so a peer cannot forward another user's descriptor.
-    #[default]
-    SameAsOwner,
-    /// Require the peer's kernel-verified UID (and, on the client, the mapping
-    /// file's owner UID) to equal this exact UID.
-    Exact(u32),
-    /// Accept any kernel-verified peer UID. Callers should inspect
-    /// [`ShmHandshake::peer_cred`] and [`ShmHandshake::owner_uid`] themselves.
-    Any,
-}
 
 /// Server-side settings for [`accept_shm`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,10 +84,11 @@ pub struct ShmServerConfig {
     /// Maximum wake mode offered by the server. If either side selects
     /// [`ShmWakeMode::None`], the handshake negotiates [`ShmWakeMode::None`].
     ///
-    /// On Linux, [`ShmWakeMode::Enabled`] shares `eventfd` open file
-    /// descriptions with the peer, so a hostile client can clear `O_NONBLOCK`
-    /// and block wake reads/writes; set [`ShmWakeMode::None`] when serving
-    /// untrusted Linux peers until Linux split-pipe wakeups are wired.
+    /// [`ShmWakeMode::Enabled`] (the default) uses hardened unidirectional
+    /// split-pipe wakeups on both Linux and non-Linux Unix platforms so an
+    /// untrusted peer cannot clear `O_NONBLOCK` on the server's polled
+    /// descriptor. [`ShmWakeMode::EventFd`] opts into Linux `eventfd` wakeups
+    /// when both sides request it (trusted peers or controlled benchmarks).
     pub wake: ShmWakeMode,
     /// Peer UID authorization rule checked before transmitting the mapping fd.
     pub peer_uid: PeerUidRule,
@@ -195,8 +121,9 @@ pub struct ShmClientConfig {
     pub limits: LinkLimits,
     /// Wake mode requested from the server. When set to [`ShmWakeMode::None`],
     /// a server response attempting to supply wake descriptors is rejected.
-    /// When set to [`ShmWakeMode::Enabled`], the server may still negotiate
-    /// [`ShmWakeMode::None`].
+    /// When set to [`ShmWakeMode::Enabled`], the server may negotiate
+    /// [`ShmWakeMode::Enabled`] (split pipes) or [`ShmWakeMode::None`], and a
+    /// server attempting to downgrade to `eventfd` is rejected.
     pub wake: ShmWakeMode,
     /// Server UID and mapping owner UID authorization rule.
     pub peer_uid: PeerUidRule,
@@ -225,8 +152,8 @@ impl Default for ShmClientConfig {
     }
 }
 
-/// Completed Unix-socket handshake result produced by [`accept_shm`] or
-/// [`connect_shm`].
+/// Completed Unix-socket handshake result produced by [`accept_shm`],
+/// [`connect_shm`], or [`ShmHandshake::from_raw`].
 #[derive(Debug)]
 pub struct ShmHandshake {
     link: ShmLink,
@@ -236,6 +163,27 @@ pub struct ShmHandshake {
 }
 
 impl ShmHandshake {
+    /// Wraps a completed low-level [`ShmRawHandshake`] (for example from a
+    /// non-blocking [`ShmServerHandshake`]) into a ready [`ShmLink`].
+    pub fn from_raw(
+        info: ConnInfo,
+        raw: ShmRawHandshake,
+        limits: LinkLimits,
+        budget: Budget,
+    ) -> ShmHandshake {
+        let mut link =
+            ShmLink::with_budget(info, raw.mapping, limits, budget).with_peer_cred(raw.peer_cred);
+        if let Some(wake) = raw.wake {
+            link = link.with_wake(wake);
+        }
+        ShmHandshake {
+            link,
+            peer_cred: raw.peer_cred,
+            owner_uid: raw.owner_uid,
+            wake_mode: raw.wake_mode,
+        }
+    }
+
     /// Consumes the handshake wrapper and returns the ready [`ShmLink`].
     pub fn into_link(self) -> ShmLink {
         self.link
@@ -264,130 +212,6 @@ impl ShmHandshake {
     /// Negotiated wakeup mode attached to the link.
     pub fn wake_mode(&self) -> ShmWakeMode {
         self.wake_mode
-    }
-}
-
-/// Directional wakeup handle owned by one end of an [`ShmLink`].
-///
-/// On Linux this pairs two `eventfd` [`ShmWake`] instances (`rx` to wait/drain
-/// notifications from the peer, `tx` to notify the peer after publishing ring
-/// frames or closing). On non-Linux Unix platforms this wraps one
-/// unidirectional split pipe pair created via [`ShmWake::pipe_pair`] so each
-/// endpoint holds only its own read and write pipe ends (distinct kernel open
-/// file descriptions).
-#[derive(Debug)]
-pub struct ShmLinkWake {
-    #[cfg(target_os = "linux")]
-    rx: ShmWake,
-    #[cfg(target_os = "linux")]
-    tx: ShmWake,
-    #[cfg(not(target_os = "linux"))]
-    inner: ShmWake,
-}
-
-impl ShmLinkWake {
-    /// Creates a connected `(server_wake, client_wake)` pair for in-process or
-    /// custom-handoff setups.
-    pub fn pair() -> io::Result<(ShmLinkWake, ShmLinkWake)> {
-        #[cfg(target_os = "linux")]
-        {
-            let c2s = ShmWake::new()?;
-            let s2c = ShmWake::new()?;
-            let client_tx = ShmWake::from_fd(c2s.as_fd().try_clone_to_owned()?)?;
-            let client_rx = ShmWake::from_fd(s2c.as_fd().try_clone_to_owned()?)?;
-            Ok((
-                ShmLinkWake { rx: c2s, tx: s2c },
-                ShmLinkWake {
-                    rx: client_rx,
-                    tx: client_tx,
-                },
-            ))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (c2s_read, c2s_write) = ShmWake::pipe_pair()?;
-            let (s2c_read, s2c_write) = ShmWake::pipe_pair()?;
-            let server = ShmLinkWake::from_pipe(c2s_read, s2c_write)?;
-            let client = ShmLinkWake::from_pipe(s2c_read, c2s_write)?;
-            Ok((server, client))
-        }
-    }
-
-    /// Wraps a pair of Linux `eventfd` wakeup handles (`rx` inbound, `tx`
-    /// outbound).
-    #[cfg(target_os = "linux")]
-    pub fn from_eventfds(rx: ShmWake, tx: ShmWake) -> ShmLinkWake {
-        ShmLinkWake { rx, tx }
-    }
-
-    /// Wraps a non-Linux unidirectional split pipe pair (`rx_read` written by
-    /// the peer, `tx_write` read by the peer).
-    #[cfg(not(target_os = "linux"))]
-    pub fn from_pipe(rx_read: OwnedFd, tx_write: OwnedFd) -> io::Result<ShmLinkWake> {
-        Ok(ShmLinkWake {
-            inner: ShmWake::from_pipe(rx_read, tx_write)?,
-        })
-    }
-
-    /// Borrows the descriptor signaled when the peer writes frames or closes
-    /// its outbound ring (for registration with an external poller).
-    pub fn rx_fd(&self) -> BorrowedFd<'_> {
-        #[cfg(target_os = "linux")]
-        {
-            self.rx.as_fd()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.inner.read_fd()
-        }
-    }
-
-    /// Borrows the descriptor written to notify the peer.
-    pub fn tx_fd(&self) -> BorrowedFd<'_> {
-        #[cfg(target_os = "linux")]
-        {
-            self.tx.as_fd()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.inner.write_fd()
-        }
-    }
-
-    /// Signals the peer without blocking. Saturated wakes succeed.
-    pub fn notify(&self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            self.tx.notify()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.inner.notify()
-        }
-    }
-
-    /// Drains pending inbound wakeups without blocking.
-    pub fn drain(&self) -> io::Result<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            self.rx.drain()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.inner.drain()
-        }
-    }
-
-    /// Waits up to `timeout` for a peer notification and drains it.
-    pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
-        #[cfg(target_os = "linux")]
-        {
-            self.rx.wait(timeout)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.inner.wait(timeout)
-        }
     }
 }
 
@@ -664,10 +488,10 @@ impl ShmLink {
     /// Drains pending inbound peer wakeups without blocking, returning `0`
     /// when no wake handle is attached.
     ///
-    /// On Linux with an `eventfd` wake shared via `SCM_RIGHTS`, an untrusted
-    /// peer can clear the shared open file description's `O_NONBLOCK` flag and
-    /// cause `drain_wake` to block; use [`ShmWakeMode::None`] for untrusted
-    /// Linux peers until Linux split-pipe wakeups are wired.
+    /// With [`ShmWakeMode::Enabled`] (split pipes), each endpoint holds its
+    /// own non-blocking pipe end. If [`ShmWakeMode::EventFd`] was explicitly
+    /// selected on Linux with an untrusted peer, a hostile peer can clear the
+    /// shared open file description's `O_NONBLOCK` flag.
     pub fn drain_wake(&self) -> io::Result<u64> {
         match &self.wake {
             Some(wake) => wake.drain(),
@@ -764,6 +588,11 @@ impl ShmLink {
     /// published.
     pub fn tx_ring_closed(&self) -> bool {
         self.tx_closed
+    }
+
+    /// Whether the inbound shared-memory ring has reached graceful end-of-stream.
+    pub fn is_recv_eof(&self) -> bool {
+        self.recv_eof
     }
 
     /// Bytes currently held inside this link's receive and send staging
@@ -915,10 +744,10 @@ impl ShmLink {
     /// queue empties, publishes [`ShmSender::close`]. Notifies the optional
     /// peer wake handle strictly *after* publishing frames or closing.
     ///
-    /// On Linux with an `eventfd` wake shared via `SCM_RIGHTS`, an untrusted
-    /// peer can clear the shared open file description's `O_NONBLOCK` flag and
-    /// cause the post-publish wake write to block; use [`ShmWakeMode::None`]
-    /// for untrusted Linux peers until Linux split-pipe wakeups are wired.
+    /// With [`ShmWakeMode::Enabled`] (split pipes), each endpoint holds its
+    /// own non-blocking pipe end. If [`ShmWakeMode::EventFd`] was explicitly
+    /// selected on Linux with an untrusted peer, a hostile peer can clear the
+    /// shared open file description's `O_NONBLOCK` flag.
     ///
     /// Returns `true` if bytes were published, the outbound ring was closed,
     /// a protocol fault occurred, or a waiting writer was woken.
@@ -1277,122 +1106,47 @@ impl Connection for ShmLink {
 
 /// Server side of the Unix-socket shared-memory handshake.
 ///
-/// Authenticates the connected peer via kernel [`peer_credentials`], reads and
-/// validates the 16-byte client request (rejecting any unexpected `SCM_RIGHTS`
-/// descriptors), creates the owner-only (`0600`) mapping (a pre-allocated,
-/// size-sealed `memfd` on Linux unless [`ShmServerConfig::dir`] is set),
-/// verifies [`ShmServerConfig::peer_uid`] **before** sending any file
+/// Authenticates the connected peer via kernel [`zr_io::shm::peer_credentials`],
+/// reads and validates the 16-byte client request (rejecting any unexpected
+/// `SCM_RIGHTS` descriptors), creates the owner-only (`0600`) mapping (a
+/// pre-allocated, size-sealed `memfd` on Linux unless [`ShmServerConfig::dir`]
+/// is set), verifies [`ShmServerConfig::peer_uid`] **before** sending any file
 /// descriptor, transfers the mapping descriptor (plus optional directional
-/// wake descriptors) over `SCM_RIGHTS`, and drops the local copy of the
-/// mapping descriptor once transferred.
+/// split-pipe or opt-in `eventfd` wake descriptors) over `SCM_RIGHTS`, and
+/// drops the local copy of the mapping descriptor once transferred.
 ///
 /// Callers should configure socket read/write timeouts on `stream` before
-/// calling when facing untrusted peers. On Linux, configure
-/// [`ShmWakeMode::None`] in [`ShmServerConfig::wake`] when serving untrusted
-/// peers: shared `eventfd` descriptors share one kernel `O_NONBLOCK` flag that
-/// a hostile peer can clear to block `flush_tx` or `drain_wake` until Linux
-/// split-pipe wakeups are wired.
+/// calling when facing untrusted peers (or use the non-blocking
+/// [`ShmServerHandshake`] with [`ShmHandshake::from_raw`] on an event loop).
 pub fn accept_shm(
     stream: &UnixStream,
     info: ConnInfo,
     config: &ShmServerConfig,
     budget: Budget,
 ) -> Result<ShmHandshake, ShmError> {
-    let _ = config.shm.validate()?;
-    let peer_cred = peer_credentials(stream)?;
-    if let PeerUidRule::Exact(expected) = config.peer_uid
-        && peer_cred.uid != expected
-    {
-        return Err(ShmError::Permissions("peer uid rejected by server policy"));
-    }
-
-    let req = read_exact_no_fds(stream)?;
-    let client_wake = decode_request(&req)?;
-
-    let (mapping, map_fd) = match &config.dir {
-        Some(dir) => ShmMapping::create_in(dir, config.shm)?,
-        None => ShmMapping::create(config.shm)?,
+    let raw_cfg = ShmRawServerConfig {
+        shm: config.shm,
+        wake: config.wake,
+        peer_uid: config.peer_uid,
+        dir: config.dir.clone(),
     };
-    let owner_uid = mapping.owner_uid();
-    if let PeerUidRule::SameAsOwner = config.peer_uid
-        && peer_cred.uid != owner_uid
-    {
-        return Err(ShmError::Permissions(
-            "peer uid does not match mapping owner uid",
-        ));
-    }
-
-    let header = mapping.header();
-    let ring_cap_u32 = u32::try_from(header.cap)
-        .map_err(|_| ShmError::Protocol("ring capacity exceeds u32 handshake field"))?;
-    let max_frame_u32 = u32::try_from(header.max_frame)
-        .map_err(|_| ShmError::Protocol("max frame exceeds u32 handshake field"))?;
-
-    let negotiated = match (config.wake, client_wake) {
-        (ShmWakeMode::Enabled, ShmWakeMode::Enabled) => ShmWakeMode::Enabled,
-        _ => ShmWakeMode::None,
-    };
-
-    let server_wake = match negotiated {
-        ShmWakeMode::None => {
-            let resp = encode_response(WAKE_WIRE_NONE, ring_cap_u32, max_frame_u32);
-            send_all_with_fds(stream, &resp, &[map_fd.as_fd()])?;
-            None
-        }
-        ShmWakeMode::Enabled => {
-            #[cfg(target_os = "linux")]
-            {
-                let c2s = ShmWake::new()?;
-                let s2c = ShmWake::new()?;
-                let resp = encode_response(WAKE_WIRE_EVENTFD, ring_cap_u32, max_frame_u32);
-                send_all_with_fds(stream, &resp, &[map_fd.as_fd(), c2s.as_fd(), s2c.as_fd()])?;
-                Some(ShmLinkWake::from_eventfds(c2s, s2c))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let (c2s_read, c2s_write) = ShmWake::pipe_pair()?;
-                let (s2c_read, s2c_write) = ShmWake::pipe_pair()?;
-                let wake = ShmLinkWake::from_pipe(c2s_read, s2c_write)?;
-                let resp = encode_response(WAKE_WIRE_PIPE, ring_cap_u32, max_frame_u32);
-                send_all_with_fds(
-                    stream,
-                    &resp,
-                    &[map_fd.as_fd(), c2s_write.as_fd(), s2c_read.as_fd()],
-                )?;
-                // `c2s_write` and `s2c_read` are dropped here so each side
-                // holds only its own pipe ends.
-                Some(wake)
-            }
-        }
-    };
-    drop(map_fd);
-
-    let mut link =
-        ShmLink::with_budget(info, mapping, config.limits, budget).with_peer_cred(peer_cred);
-    if let Some(wake) = server_wake {
-        link = link.with_wake(wake);
-    }
-
-    Ok(ShmHandshake {
-        link,
-        peer_cred,
-        owner_uid,
-        wake_mode: negotiated,
-    })
+    let raw = accept_shm_raw(stream, &raw_cfg)?;
+    Ok(ShmHandshake::from_raw(info, raw, config.limits, budget))
 }
 
 /// Client side of the Unix-socket shared-memory handshake.
 ///
-/// Checks the server's kernel [`peer_credentials`], sends the 16-byte client
-/// request, receives the 24-byte server response and `SCM_RIGHTS` descriptors,
-/// checks `ring_cap` against [`ShmClientConfig::max_ring_cap`] and validates
-/// the received descriptor's regular-file type, owner UID, and exact byte
-/// length via `fstat` strictly before calling `mmap`, attaches via
-/// [`ShmMapping::attach`] (requiring `memfd` size seals on Linux unless
-/// [`ShmClientConfig::allow_unsealed`] is `true`; non-Linux platforms always
-/// attach unsealed regular files), verifies the post-attach header and
-/// authoritative `mapping.owner_uid()` against [`ShmClientConfig::peer_uid`],
-/// and drops the received mapping descriptor after `mmap`.
+/// Checks the server's kernel [`zr_io::shm::peer_credentials`], sends the
+/// 16-byte client request, receives the 24-byte server response and
+/// `SCM_RIGHTS` descriptors, checks `ring_cap` against
+/// [`ShmClientConfig::max_ring_cap`] and validates the received descriptor's
+/// regular-file type, owner UID, and exact byte length via `fstat` strictly
+/// before calling `mmap`, attaches via [`ShmMapping::attach`] (requiring
+/// `memfd` size seals on Linux unless [`ShmClientConfig::allow_unsealed`] is
+/// `true`; non-Linux platforms always attach unsealed regular files), verifies
+/// the post-attach header and authoritative [`ShmMapping::owner_uid`] against
+/// [`ShmClientConfig::peer_uid`], and drops the received mapping descriptor
+/// after `mmap`.
 ///
 /// Callers should configure socket read/write timeouts on `stream` before
 /// calling when facing untrusted servers.
@@ -1402,448 +1156,21 @@ pub fn connect_shm(
     config: &ShmClientConfig,
     budget: Budget,
 ) -> Result<ShmHandshake, ShmError> {
-    let peer_cred = peer_credentials(stream)?;
-    if let PeerUidRule::Exact(expected) = config.peer_uid
-        && peer_cred.uid != expected
-    {
-        return Err(ShmError::Permissions(
-            "server uid rejected by client policy",
-        ));
-    }
-
-    let req = encode_request(config.wake);
-    write_all_nosigpipe(stream, &req)?;
-
-    let (resp, mut fds) = read_response_with_fds(stream)?;
-    let parsed = decode_response(&resp)?;
-
-    if config.wake == ShmWakeMode::None && parsed.wake_wire != WAKE_WIRE_NONE {
-        return Err(ShmError::Protocol(
-            "server returned wake descriptors when client requested none",
-        ));
-    }
-
-    let cap_limit = config.max_ring_cap.min(MAX_RING_CAP);
-    if !(MIN_RING_CAP..=cap_limit).contains(&parsed.ring_cap) {
-        return Err(ShmError::Protocol(
-            "server ring capacity outside client bounds",
-        ));
-    }
-    let expected_len =
-        mapping_size(parsed.ring_cap).ok_or(ShmError::Protocol("invalid server ring capacity"))?;
-    let expected_len_u64 =
-        u64::try_from(expected_len).map_err(|_| ShmError::Protocol("mapping size exceeds u64"))?;
-
-    let expected_fds = match parsed.wake_wire {
-        WAKE_WIRE_NONE => 1,
-        WAKE_WIRE_EVENTFD => {
-            #[cfg(target_os = "linux")]
-            {
-                3
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(ShmError::Protocol(
-                    "eventfd wake mode is only supported on Linux",
-                ));
-            }
-        }
-        WAKE_WIRE_PIPE => {
-            #[cfg(not(target_os = "linux"))]
-            {
-                3
-            }
-            #[cfg(target_os = "linux")]
-            {
-                return Err(ShmError::Protocol(
-                    "pipe wake mode is not supported on Linux handshake",
-                ));
-            }
-        }
-        _ => return Err(ShmError::Protocol("unknown wake mode")),
+    let raw_cfg = ShmRawClientConfig {
+        wake: config.wake,
+        peer_uid: config.peer_uid,
+        max_ring_cap: config.max_ring_cap,
+        allow_unsealed: config.allow_unsealed,
     };
-
-    if fds.len() != expected_fds {
-        return Err(ShmError::Protocol(
-            "unexpected descriptor count in handshake response",
-        ));
-    }
-
-    let mut drain = fds.drain(..);
-    let map_fd = drain
-        .next()
-        .ok_or(ShmError::Protocol("missing mapping descriptor"))?;
-
-    // Pre-validate descriptor type, owner UID, and exact byte length via
-    // `fstat` strictly before calling `mmap` so a hostile server cannot coax
-    // the client into mapping an oversized or foreign-owned file. Post-attach
-    // header and owner UID checks below remain authoritative (after Linux
-    // `F_GET_SEALS` verification inside `ShmMapping::attach`).
-    let map_file = File::from(map_fd);
-    let meta = map_file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(ShmError::Permissions("mapping fd is not a regular file"));
-    }
-    check_client_owner_uid(config.peer_uid, peer_cred.uid, meta.uid())?;
-    if meta.len() != expected_len_u64 {
-        return Err(ShmError::Protocol(
-            "mapping file size disagrees with handshake response",
-        ));
-    }
-
-    let mapping = attach_client_mapping(map_file.as_fd(), config.allow_unsealed)?;
-    drop(map_file);
-
-    let header = mapping.header();
-    if header.cap != parsed.ring_cap || header.max_frame != parsed.max_frame {
-        return Err(ShmError::Protocol(
-            "handshake response disagrees with mapping header",
-        ));
-    }
-
-    let owner_uid = mapping.owner_uid();
-    check_client_owner_uid(config.peer_uid, peer_cred.uid, owner_uid)?;
-
-    let (wake_mode, client_wake) = match parsed.wake_wire {
-        WAKE_WIRE_NONE => (ShmWakeMode::None, None),
-        #[cfg(target_os = "linux")]
-        WAKE_WIRE_EVENTFD => {
-            let c2s_fd = drain
-                .next()
-                .ok_or(ShmError::Protocol("missing c2s wake descriptor"))?;
-            let s2c_fd = drain
-                .next()
-                .ok_or(ShmError::Protocol("missing s2c wake descriptor"))?;
-            let tx = ShmWake::from_fd(c2s_fd)?;
-            let rx = ShmWake::from_fd(s2c_fd)?;
-            (
-                ShmWakeMode::Enabled,
-                Some(ShmLinkWake::from_eventfds(rx, tx)),
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        WAKE_WIRE_PIPE => {
-            let c2s_write = drain
-                .next()
-                .ok_or(ShmError::Protocol("missing c2s pipe descriptor"))?;
-            let s2c_read = drain
-                .next()
-                .ok_or(ShmError::Protocol("missing s2c pipe descriptor"))?;
-            let wake = ShmLinkWake::from_pipe(s2c_read, c2s_write)?;
-            (ShmWakeMode::Enabled, Some(wake))
-        }
-        _ => return Err(ShmError::Protocol("unsupported wake mode")),
-    };
-
-    let mut link =
-        ShmLink::with_budget(info, mapping, config.limits, budget).with_peer_cred(peer_cred);
-    if let Some(wake) = client_wake {
-        link = link.with_wake(wake);
-    }
-
-    Ok(ShmHandshake {
-        link,
-        peer_cred,
-        owner_uid,
-        wake_mode,
-    })
-}
-
-fn check_client_owner_uid(
-    rule: PeerUidRule,
-    peer_uid: u32,
-    owner_uid: u32,
-) -> Result<(), ShmError> {
-    match rule {
-        PeerUidRule::SameAsOwner if owner_uid != peer_uid => Err(ShmError::Permissions(
-            "mapping owner uid does not match server socket uid",
-        )),
-        PeerUidRule::Exact(expected) if owner_uid != expected => Err(ShmError::Permissions(
-            "mapping owner uid does not match expected server uid",
-        )),
-        PeerUidRule::SameAsOwner | PeerUidRule::Exact(_) | PeerUidRule::Any => Ok(()),
-    }
-}
-
-fn attach_client_mapping(fd: BorrowedFd<'_>, allow_unsealed: bool) -> Result<ShmMapping, ShmError> {
-    #[cfg(target_os = "linux")]
-    {
-        if allow_unsealed {
-            ShmMapping::attach_unsealed(fd, Role::Client)
-        } else {
-            ShmMapping::attach(fd, Role::Client)
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Non-Linux platforms lack memfd size seals; explicitly invoke
-        // `attach_unsealed` so the unsealed contract stays visible.
-        let _ = allow_unsealed;
-        ShmMapping::attach_unsealed(fd, Role::Client)
-    }
-}
-
-/// Decoded fields of a validated version-1 handshake response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ParsedResponse {
-    wake_wire: u8,
-    ring_cap: usize,
-    max_frame: usize,
-}
-
-fn encode_request(wake: ShmWakeMode) -> [u8; HANDSHAKE_REQ_LEN] {
-    let mut buf = [0u8; HANDSHAKE_REQ_LEN];
-    buf[0..8].copy_from_slice(&HANDSHAKE_MAGIC);
-    buf[8..12].copy_from_slice(&HANDSHAKE_VERSION.to_le_bytes());
-    buf[12] = match wake {
-        ShmWakeMode::None => 0,
-        ShmWakeMode::Enabled => 1,
-    };
-    buf
-}
-
-fn decode_request(req: &[u8; HANDSHAKE_REQ_LEN]) -> Result<ShmWakeMode, ShmError> {
-    if req[0..8] != HANDSHAKE_MAGIC {
-        return Err(ShmError::Protocol("invalid handshake request magic"));
-    }
-    let version = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
-    if version != HANDSHAKE_VERSION {
-        return Err(ShmError::Protocol("unsupported handshake request version"));
-    }
-    if req[13] != 0 || req[14] != 0 || req[15] != 0 {
-        return Err(ShmError::Protocol(
-            "non-zero reserved bytes in handshake request",
-        ));
-    }
-    match req[12] {
-        0 => Ok(ShmWakeMode::None),
-        1 => Ok(ShmWakeMode::Enabled),
-        _ => Err(ShmError::Protocol("invalid requested wake mode")),
-    }
-}
-
-fn encode_response(wake_wire: u8, ring_cap: u32, max_frame: u32) -> [u8; HANDSHAKE_RESP_LEN] {
-    let mut buf = [0u8; HANDSHAKE_RESP_LEN];
-    buf[0..8].copy_from_slice(&HANDSHAKE_MAGIC);
-    buf[8..12].copy_from_slice(&HANDSHAKE_VERSION.to_le_bytes());
-    buf[12] = STATUS_OK;
-    buf[13] = wake_wire;
-    buf[16..20].copy_from_slice(&ring_cap.to_le_bytes());
-    buf[20..24].copy_from_slice(&max_frame.to_le_bytes());
-    buf
-}
-
-fn decode_response(resp: &[u8; HANDSHAKE_RESP_LEN]) -> Result<ParsedResponse, ShmError> {
-    if resp[0..8] != HANDSHAKE_MAGIC {
-        return Err(ShmError::Protocol("invalid handshake response magic"));
-    }
-    let version = u32::from_le_bytes([resp[8], resp[9], resp[10], resp[11]]);
-    if version != HANDSHAKE_VERSION {
-        return Err(ShmError::Protocol("unsupported handshake response version"));
-    }
-    if resp[12] != STATUS_OK {
-        return Err(ShmError::Protocol("server refused shared-memory handshake"));
-    }
-    if resp[14] != 0 || resp[15] != 0 {
-        return Err(ShmError::Protocol(
-            "non-zero reserved bytes in handshake response",
-        ));
-    }
-    let wake_wire = resp[13];
-    if !matches!(
-        wake_wire,
-        WAKE_WIRE_NONE | WAKE_WIRE_EVENTFD | WAKE_WIRE_PIPE
-    ) {
-        return Err(ShmError::Protocol(
-            "unknown wake mode in handshake response",
-        ));
-    }
-    let ring_cap_u32 = u32::from_le_bytes([resp[16], resp[17], resp[18], resp[19]]);
-    let max_frame_u32 = u32::from_le_bytes([resp[20], resp[21], resp[22], resp[23]]);
-    let ring_cap = usize::try_from(ring_cap_u32)
-        .map_err(|_| ShmError::Protocol("ring capacity exceeds addressable size"))?;
-    let max_frame = usize::try_from(max_frame_u32)
-        .map_err(|_| ShmError::Protocol("max frame exceeds addressable size"))?;
-    Ok(ParsedResponse {
-        wake_wire,
-        ring_cap,
-        max_frame,
-    })
-}
-
-fn write_all_nosigpipe(stream: &UnixStream, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = send_fds(stream, buf, &[])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "handshake write returned zero bytes",
-            ));
-        }
-        buf = &buf[n..];
-    }
-    Ok(())
-}
-
-fn send_all_with_fds(stream: &UnixStream, buf: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
-    let sent = send_fds(stream, buf, fds)?;
-    if sent == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "handshake response wrote zero bytes",
-        ));
-    }
-    if sent < buf.len() {
-        write_all_nosigpipe(stream, &buf[sent..])?;
-    }
-    Ok(())
-}
-
-fn read_exact_no_fds(stream: &UnixStream) -> io::Result<[u8; HANDSHAKE_REQ_LEN]> {
-    let mut buf = [0u8; HANDSHAKE_REQ_LEN];
-    let mut read = 0usize;
-    while read < buf.len() {
-        let (n, fds) = recv_fds(stream, &mut buf[read..], 0)?;
-        if !fds.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected file descriptor in handshake request",
-            ));
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated shared-memory handshake request",
-            ));
-        }
-        read += n;
-    }
-    Ok(buf)
-}
-
-fn read_response_with_fds(
-    stream: &UnixStream,
-) -> io::Result<([u8; HANDSHAKE_RESP_LEN], Vec<OwnedFd>)> {
-    let mut buf = [0u8; HANDSHAKE_RESP_LEN];
-    let mut read = 0usize;
-    let mut collected = Vec::new();
-    while read < buf.len() {
-        // Once ancillary descriptors have arrived, disallow any additional
-        // descriptors on trailing stream fragments.
-        let max_fds = if collected.is_empty() {
-            MAX_HANDSHAKE_FDS
-        } else {
-            0
-        };
-        let (n, fds) = recv_fds(stream, &mut buf[read..], max_fds)?;
-        if !fds.is_empty() {
-            collected.extend(fds);
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated shared-memory handshake response",
-            ));
-        }
-        read += n;
-    }
-    Ok((buf, collected))
+    let raw = connect_shm_raw(stream, &raw_cfg)?;
+    Ok(ShmHandshake::from_raw(info, raw, config.limits, budget))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn handshake_request_round_trip_and_validation() {
-        for mode in [ShmWakeMode::None, ShmWakeMode::Enabled] {
-            let enc = encode_request(mode);
-            assert_eq!(decode_request(&enc).unwrap(), mode);
-        }
-
-        let mut bad_magic = encode_request(ShmWakeMode::None);
-        bad_magic[0] ^= 0xff;
-        assert!(matches!(
-            decode_request(&bad_magic),
-            Err(ShmError::Protocol(_))
-        ));
-
-        let mut bad_ver = encode_request(ShmWakeMode::None);
-        bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
-        assert!(matches!(
-            decode_request(&bad_ver),
-            Err(ShmError::Protocol(_))
-        ));
-
-        let mut bad_mode = encode_request(ShmWakeMode::None);
-        bad_mode[12] = 2;
-        assert!(matches!(
-            decode_request(&bad_mode),
-            Err(ShmError::Protocol(_))
-        ));
-
-        for idx in [13, 14, 15] {
-            let mut bad_res = encode_request(ShmWakeMode::Enabled);
-            bad_res[idx] = 1;
-            assert!(matches!(
-                decode_request(&bad_res),
-                Err(ShmError::Protocol(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn handshake_response_round_trip_and_validation() {
-        for wake_wire in [WAKE_WIRE_NONE, WAKE_WIRE_EVENTFD, WAKE_WIRE_PIPE] {
-            let enc = encode_response(wake_wire, 16_384, 4_096);
-            let parsed = decode_response(&enc).unwrap();
-            assert_eq!(
-                parsed,
-                ParsedResponse {
-                    wake_wire,
-                    ring_cap: 16_384,
-                    max_frame: 4_096,
-                }
-            );
-        }
-
-        let mut bad_magic = encode_response(WAKE_WIRE_NONE, 4096, 1024);
-        bad_magic[7] = b'2';
-        assert!(matches!(
-            decode_response(&bad_magic),
-            Err(ShmError::Protocol(_))
-        ));
-
-        let mut bad_ver = encode_response(WAKE_WIRE_NONE, 4096, 1024);
-        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
-        assert!(matches!(
-            decode_response(&bad_ver),
-            Err(ShmError::Protocol(_))
-        ));
-
-        let mut bad_status = encode_response(WAKE_WIRE_NONE, 4096, 1024);
-        bad_status[12] = 1;
-        assert!(matches!(
-            decode_response(&bad_status),
-            Err(ShmError::Protocol(_))
-        ));
-
-        let mut bad_wake = encode_response(WAKE_WIRE_NONE, 4096, 1024);
-        bad_wake[13] = 7;
-        assert!(matches!(
-            decode_response(&bad_wake),
-            Err(ShmError::Protocol(_))
-        ));
-
-        for idx in [14, 15] {
-            let mut bad_res = encode_response(WAKE_WIRE_NONE, 4096, 1024);
-            bad_res[idx] = 0x80;
-            assert!(matches!(
-                decode_response(&bad_res),
-                Err(ShmError::Protocol(_))
-            ));
-        }
-    }
+    #[cfg(not(miri))]
+    use std::os::fd::AsFd;
 
     #[test]
     fn warm_queue_retains_capacity_until_reclaimed() {
@@ -1879,7 +1206,10 @@ mod tests {
             max_frame: 4096,
         };
         let (server_map, fd) = ShmMapping::create(cfg).unwrap();
-        let client_map = attach_client_mapping(fd.as_fd(), false).unwrap();
+        #[cfg(target_os = "linux")]
+        let client_map = ShmMapping::attach(fd.as_fd(), Role::Client).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let client_map = ShmMapping::attach_unsealed(fd.as_fd(), Role::Client).unwrap();
         drop(fd);
 
         let mut server = ShmLink::new(ConnInfo::memory(1), server_map);
