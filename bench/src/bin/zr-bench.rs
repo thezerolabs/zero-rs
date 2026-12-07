@@ -26,13 +26,16 @@
 //! zr-bench link --id N --peers ADDR,ADDR [--seconds S [--to N]]
 //!          [--stop-after SECONDS]
 //!          [--tls-names NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
-//! zr-bench connections --listen ADDR,ADDR [--edges 1] [--max-connections N]
-//!          [--idle-timeout SECONDS] [--cert FILE] [--stop-after 600]
-//! zr-bench connections --to ADDR,ADDR --count N [--threads 4]
-//!          [--exchange BYTES] [--server-pid PID] [--settle 5] [--hold 0]
-//!          [--cert FILE] [--pings ROUNDS] [--busy N] [--busy-seconds 10]
-//!          [--storm THREADS] [--start-mb 12288] [--floor-mb 8192]
-//!          [--stop-after 600]
+//! zr-bench connections --listen ADDR,ADDR [--kind native|http1|ws|mqtt|sub]
+//!          [--edges 1] [--max-connections N] [--idle-timeout SECONDS]
+//!          [--cert FILE] [--stop-after 600]
+//! zr-bench connections --to ADDR,ADDR --count N [--kind native|http1|ws|mqtt|sub]
+//!          [--threads 4] [--exchange BYTES] [--server-pid PID] [--settle 5]
+//!          [--hold 0] [--cert FILE] [--pings ROUNDS] [--busy N]
+//!          [--busy-seconds 10] [--delivery ROUNDS] [--sub-keys 1]
+//!          [--idle-sweep SECONDS] [--probe-interval SECONDS]
+//!          [--storm THREADS] [--storm-retries N] [--start-mb 12288]
+//!          [--floor-mb 8192] [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --cert FILE --handshakes N
 //!          [--resume 1] [--threads 4] [--server-pid PID] [--stop-after 600]
 //! zr-bench tenant [--partitions 4] [--seconds 5] [--clients 16] [--edges 1]
@@ -242,7 +245,13 @@
 //! small requests one at a time before the others are opened and again
 //! beside them, for how long an answer takes; `--storm` ends every held
 //! connection at once and makes as many again, for the time until all are
-//! back (DX14011, DX14012).
+//! back (DX14011, DX14012), with `--storm-retries` retrying transient
+//! refusals past the listen backlog. `--kind` picks the protocol (`native`,
+//! `http1`, `ws`, `mqtt`, or `sub` for native with one subscription each);
+//! `--delivery` and `--sub-keys` measure subscriber fan-out on `sub`;
+//! `--idle-sweep` measures busy latency while silent held connections expire
+//! at the server's idle timeout; `--probe-interval` keeps one active
+//! connection sending throughout opening, exchange, and hold.
 //!
 //! `tenant` is run only when it is asked for: the rows of `network`, from
 //! a runtime in memory, with a server whose checks give every request the
