@@ -4,6 +4,7 @@
 #
 #   lock    Cargo.lock and fuzz/Cargo.lock are what the manifests ask for
 #   fmt     the workspace and the fuzz workspace are formatted
+#   api     docs/API.md covers every published public item and CHANGELOG.md lists every break
 #   clippy  no lint, in any target, with every feature
 #   test    the tests of the whole workspace, with every feature
 #   doc     the documentation builds with no warning
@@ -44,11 +45,10 @@
 #
 # Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
 #   deny    cargo deny check with deny.toml, once cargo-deny is installed
-#   api     the public API compared with the last release's
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt clippy test doc fuzz msrv"
+steps="lock fmt api clippy test doc fuzz msrv"
 limit="${GATE_TEST_LIMIT:-2700}"
 
 # raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
@@ -101,6 +101,11 @@ step_lock() {
 step_fmt() {
   cargo fmt --all -- --check &&
     cargo fmt --all --manifest-path fuzz/Cargo.toml -- --check
+}
+
+step_api() {
+  python3 -B scripts/api-check.py --self-test &&
+    python3 -B scripts/api-check.py --check
 }
 
 step_clippy() {
