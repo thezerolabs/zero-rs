@@ -1,7 +1,7 @@
 //! A client of a replication group.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -15,12 +15,14 @@ use zr_core::placement::{
     USE_CLIENT, USE_PEER,
 };
 use zr_core::{
-    IdemKey, PartitionId, PartitionRule, Partitioner, PlacementKeyError, Refusal, RefusalCode,
+    BlobRef, IdemKey, PartitionId, PartitionRule, Partitioner, PlacementKeyError, Refusal,
+    RefusalCode,
 };
-use zr_gateway::{Kind, Message, Reply};
+use zr_gateway::{Kind, Message, Reply, RequestId};
 use zr_wire::ClientConfig;
 
-use crate::Client;
+use crate::affine::{DEFAULT_ATTACH_BACKOFF, MAX_ATTACH_BACKOFF};
+use crate::{Client, ClientError};
 
 /// How long a [`GroupClient`] waits for a connection to a node, unless
 /// [`GroupClient::set_connect_timeout`] says otherwise.
@@ -50,6 +52,41 @@ const MAX_ROUTE_PARTITIONS: usize = 16_384;
 
 /// Maximum number of learned `SocketAddr -> NodeId` reverse mappings kept.
 const MAX_KNOWN_NODES: usize = 4096;
+
+/// Maximum number of per-partition attached connections held by a
+/// [`GroupClient`]. Partitions beyond this cap fall back to ordinary
+/// connections.
+const MAX_ATTACHED_PARTITIONS: usize = 4096;
+
+/// Maximum number of `(SocketAddr, PartitionId)` attach-backoff entries kept.
+const MAX_ATTACH_BACKOFF_ENTRIES: usize = 4096;
+
+/// Optional client-side transform applied to request keys before computing the
+/// owning partition, matching server-side key rewrites such as tenancy
+/// prefixes.
+type KeyRewrite = Box<dyn Fn(&[u8]) -> Vec<u8> + Send>;
+
+/// One open connection attached to a single partition at its leader node.
+struct AttachedConn {
+    addr: SocketAddr,
+    client: Box<Client>,
+}
+
+/// Exponential backoff state after `(addr, partition)` refused `ATTACH` or
+/// closed before `ATTACHED`.
+struct AttachBackoff {
+    until: Instant,
+    backoff: Duration,
+}
+
+/// Outcome of preparing a per-partition attached connection before sending.
+enum AttachReady {
+    /// `self.attached[partition]` is open at the target address and ready.
+    Attached,
+    /// Use the node's ordinary connection (capability absent, attach refused,
+    /// backed off, or slot cap reached).
+    UseOrdinary,
+}
 
 /// Non-client placeholder address used in [`Entry`] when a refusal names a
 /// member without a routable client address so [`Routes`] keeps the member
@@ -718,6 +755,28 @@ pub struct GroupClient {
     /// low half of the next.
     key_base: u64,
     next_key: u64,
+    /// Whether per-partition attached connections to each partition's leader
+    /// are enabled (off by default).
+    affine: bool,
+    /// Open per-partition attached connections, at most one per partition
+    /// (capped at [`MAX_ATTACHED_PARTITIONS`]). Moving one partition's leader
+    /// touches only that partition's entry.
+    attached: BTreeMap<PartitionId, AttachedConn>,
+    /// Per-`(addr, partition)` exponential backoff after a refused `ATTACH` or
+    /// early close before `ATTACHED` (capped at [`MAX_ATTACH_BACKOFF_ENTRIES`]).
+    attach_backoff: HashMap<(SocketAddr, PartitionId), AttachBackoff>,
+    /// Cached per-address `CAP_AFFINE` capability learned from `ServerHello`
+    /// (capped at [`MAX_KNOWN_NODES`]).
+    addr_supports_affine: HashMap<SocketAddr, bool>,
+    /// Initial backoff duration after a refused `ATTACH`.
+    attach_backoff_initial: Duration,
+    /// Maximum backoff duration after repeated `ATTACH` refusals.
+    attach_backoff_max: Duration,
+    /// Optional key rewrite matching server-side routing rewrites.
+    key_rewrite: Option<KeyRewrite>,
+    /// Replies received on an attached connection whose position named another
+    /// partition.
+    misrouted: u64,
 }
 
 impl GroupClient {
@@ -765,6 +824,14 @@ impl GroupClient {
             hops: 0,
             key_base,
             next_key: 0,
+            affine: false,
+            attached: BTreeMap::new(),
+            attach_backoff: HashMap::new(),
+            addr_supports_affine: HashMap::new(),
+            attach_backoff_initial: DEFAULT_ATTACH_BACKOFF,
+            attach_backoff_max: MAX_ATTACH_BACKOFF,
+            key_rewrite: None,
+            misrouted: 0,
         }
     }
 
@@ -827,7 +894,96 @@ impl GroupClient {
         for entry in self.learned.values_mut() {
             entry.client.set_read_timeout(timeout)?;
         }
+        for entry in self.attached.values_mut() {
+            entry.client.set_read_timeout(timeout)?;
+        }
         Ok(())
+    }
+
+    /// Enables or disables per-partition attached connections to each
+    /// partition's leader node (off by default).
+    ///
+    /// When enabled, requests for a partition whose leader is known are sent
+    /// over a connection attached to that partition's thread on its leader
+    /// node when the server advertises partition attachment and the request
+    /// fits attached limits. On `NotLeader`, only that partition's attached
+    /// connection moves to the named leader while every other partition's
+    /// attached connection stays open. Disabling closes any open attached
+    /// connections and clears attach backoff state.
+    pub fn set_affine(&mut self, on: bool) {
+        self.affine = on;
+        if !on {
+            self.attached.clear();
+            self.attach_backoff.clear();
+        }
+    }
+
+    /// Whether per-partition leader attachment is enabled on this client.
+    pub fn is_affine(&self) -> bool {
+        self.affine
+    }
+
+    /// Sets the initial and maximum exponential backoff after a node refuses
+    /// `ATTACH` for a partition or closes before answering `ATTACHED`.
+    /// Defaults are [`DEFAULT_ATTACH_BACKOFF`] (1 s) and
+    /// [`MAX_ATTACH_BACKOFF`] (30 s).
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if either duration is zero or
+    /// if `initial > max`.
+    pub fn set_attach_backoff(&mut self, initial: Duration, max: Duration) -> io::Result<()> {
+        if initial.is_zero() || max.is_zero() || initial > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "attach backoff durations must be non-zero with initial <= max",
+            ));
+        }
+        self.attach_backoff_initial = initial;
+        self.attach_backoff_max = max;
+        let now = Instant::now();
+        for entry in self.attach_backoff.values_mut() {
+            entry.backoff = entry.backoff.min(max);
+            if let Some(cap) = now.checked_add(entry.backoff)
+                && entry.until > cap
+            {
+                entry.until = cap;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs a client-side key transform used when hashing keys to
+    /// partitions, matching server-side routing key rewrites such as tenancy
+    /// prefixes.
+    pub fn set_key_rewrite(&mut self, rewrite: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) {
+        self.key_rewrite = Some(Box::new(rewrite));
+    }
+
+    /// Clears any key transform installed by
+    /// [`set_key_rewrite`](GroupClient::set_key_rewrite).
+    pub fn clear_key_rewrite(&mut self) {
+        self.key_rewrite = None;
+    }
+
+    /// Number of partitions currently holding an open attached connection.
+    pub fn attached_count(&self) -> usize {
+        self.attached.len()
+    }
+
+    /// Whether `partition` currently holds an open attached connection.
+    pub fn is_attached(&self, partition: PartitionId) -> bool {
+        self.attached.contains_key(&partition)
+    }
+
+    /// The node address where `partition` currently holds an open attached
+    /// connection, if any.
+    pub fn attached_addr(&self, partition: PartitionId) -> Option<SocketAddr> {
+        self.attached.get(&partition).map(|entry| entry.addr)
+    }
+
+    /// Number of replies received on an attached connection whose position
+    /// named another partition than the one that connection is attached to.
+    pub fn misrouted(&self) -> u64 {
+        self.misrouted
     }
 
     /// The node a request goes to first: the one that last answered.
@@ -921,6 +1077,8 @@ impl GroupClient {
             self.exceptions.retain_below(n);
             self.partition_targets.retain(|&p, _| p < n);
             self.route_partitions.retain(|&p| p < n);
+            self.attached.retain(|&p, _| p < n);
+            self.attach_backoff.retain(|&(_, p), _| p < n);
             if let Some(partitioner) = self.partitioner {
                 self.partitioner = Partitioner::with_routing_hash(n, partitioner.routing_hash())
                     .with_rule(self.partition_rule)
@@ -945,7 +1103,18 @@ impl GroupClient {
         if let Some(partition) = self.exceptions.peek(pk, Instant::now()) {
             return Some(partition);
         }
-        self.partitioner.map(|p| p.partition_of(key))
+        self.hash_partition_of(key)
+    }
+
+    fn hash_partition_of(&self, key: &[u8]) -> Option<PartitionId> {
+        let partitioner = self.partitioner?;
+        match &self.key_rewrite {
+            Some(rewrite) => {
+                let rewritten = rewrite(key);
+                Some(partitioner.partition_of(&rewritten))
+            }
+            None => Some(partitioner.partition_of(key)),
+        }
     }
 
     /// Merges a placement [`Entry`] into this client's per-partition [`Routes`]
@@ -982,6 +1151,15 @@ impl GroupClient {
         }
         self.route_partitions.insert(p);
         self.partition_targets.remove(&p);
+        if let Some(leader_addr) = self
+            .routes
+            .route(p)
+            .and_then(|r| r.leader())
+            .and_then(|n| self.routes.address(n))
+            .and_then(parse_routable_addr)
+        {
+            self.drop_attached_if_not_at(p, leader_addr);
+        }
     }
 
     /// Records a partition's member list and optional primary (for example from
@@ -1024,7 +1202,7 @@ impl GroupClient {
         if let Some(partition) = self.exceptions.get(pk, now) {
             return Ok(Some(partition));
         }
-        Ok(self.partitioner.map(|p| p.partition_of(key)))
+        Ok(self.hash_partition_of(key))
     }
 
     /// The shared maximum number of `NotLeader` and `Moved` redirects followed
@@ -1053,9 +1231,10 @@ impl GroupClient {
             ));
         }
         if self.clients[node].is_none() {
+            let addr = self.nodes[node];
             let mut client = self.connect(node)?;
             client.set_read_timeout(self.read_timeout)?;
-            self.observe_hello(&client);
+            self.observe_hello(addr, &client);
             self.clients[node] = Some(client);
         }
         match self.clients[node].as_mut() {
@@ -1126,8 +1305,13 @@ impl GroupClient {
         let template = message.safe_to_repeat().then(|| message.clone());
         let mut outgoing = message;
         let mut used_hops = 0u32;
+        let mut hop_named_leader = false;
         loop {
-            let reply = self.call_target(current, outgoing, known_partition)?;
+            let allow_attach = self.affine
+                && (!pinned || used_hops > 0)
+                && known_partition
+                    .is_some_and(|p| hop_named_leader || self.has_known_target_for(p, current));
+            let reply = self.call_target(current, outgoing, known_partition, allow_attach)?;
             if known_partition.is_none() {
                 known_partition = self.lookup_partition(routing_key.as_deref(), now);
             }
@@ -1163,9 +1347,30 @@ impl GroupClient {
                 .partition
                 .filter(|&p| self.partition_valid(p))
                 .or(known_partition);
+            if refusal.code == RefusalCode::NotLeader
+                && let Some(p) = active_partition
+                && let Some(cur_addr) = self.addr_of(current)
+            {
+                // Detach only `p` at the node that refused leadership; every
+                // other partition's attached connection stays untouched.
+                self.drop_attached_if_at(p, cur_addr);
+            }
+            let leader_named = refusal.code == RefusalCode::NotLeader
+                && (refusal.leader.is_some()
+                    || refusal
+                        .route
+                        .as_deref()
+                        .and_then(|r| r.address.as_deref())
+                        .is_some());
             let Some(next) = self.next_target(current, refusal, active_partition) else {
                 return Ok(reply);
             };
+            if refusal.code == RefusalCode::NotLeader
+                && let Some(p) = active_partition
+                && let Some(next_addr) = self.addr_of(next)
+            {
+                self.drop_attached_if_not_at(p, next_addr);
+            }
             // The next request goes where this one should have gone, whether
             // or not this one is sent again.
             self.set_target(next);
@@ -1178,6 +1383,8 @@ impl GroupClient {
             used_hops += 1;
             self.hops += 1;
             current = next;
+            known_partition = active_partition;
+            hop_named_leader = leader_named;
             outgoing = again.clone();
         }
     }
@@ -1199,10 +1406,11 @@ impl GroupClient {
         {
             return Some(partition);
         }
-        self.partitioner.map(|p| p.partition_of(key))
+        self.hash_partition_of(key)
     }
 
-    fn observe_hello(&mut self, client: &Client) {
+    fn observe_hello(&mut self, addr: SocketAddr, client: &Client) {
+        self.record_addr_affine(addr, client.supports_affine());
         let Some(hello) = client.server_hello() else {
             return;
         };
@@ -1224,6 +1432,8 @@ impl GroupClient {
             self.exceptions.retain_below(count);
             self.partition_targets.retain(|&p, _| p < count);
             self.route_partitions.retain(|&p| p < count);
+            self.attached.retain(|&p, _| p < count);
+            self.attach_backoff.retain(|&(_, p), _| p < count);
         }
         let routing = hello
             .routing
@@ -1753,7 +1963,7 @@ impl GroupClient {
             self.learned.remove(&addr);
             let mut client = self.connect_learned(addr, node)?;
             client.set_read_timeout(self.read_timeout)?;
-            self.observe_hello(&client);
+            self.observe_hello(addr, &client);
             if self.learned.len() >= MAX_LEARNED
                 && let Some(&evict) = self.learned.keys().next()
             {
@@ -1834,38 +2044,597 @@ impl GroupClient {
         target: HopTarget,
         message: Message,
         known_partition: Option<PartitionId>,
+        allow_attach: bool,
     ) -> io::Result<Reply> {
+        if allow_attach && let Some(partition) = known_partition {
+            return self.call_attached(partition, target, message);
+        }
+        self.call_ordinary(target, message, known_partition)
+    }
+
+    fn call_ordinary(
+        &mut self,
+        target: HopTarget,
+        message: Message,
+        known_partition: Option<PartitionId>,
+    ) -> io::Result<Reply> {
+        if self.affine {
+            self.drop_idle_closed_ordinary(target);
+        }
+        let retry_msg =
+            (self.affine && self.ordinary_is_near_idle(target)).then(|| message.clone());
+        let result = match target {
+            HopTarget::Node(node) => self.client(node).and_then(|client| client.call(message)),
+            HopTarget::Learned { addr, node } => self
+                .client_at_addr(addr, node)
+                .and_then(|client| client.call(message)),
+        };
+        match result {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                let waiting_zero = self.ordinary_waiting_zero(target);
+                if self.affine
+                    && is_idle_goaway(&err)
+                    && waiting_zero
+                    && let Some(retry) = retry_msg
+                {
+                    self.drop_ordinary_conn(target);
+                    let second = match target {
+                        HopTarget::Node(node) => {
+                            self.client(node).and_then(|client| client.call(retry))
+                        }
+                        HopTarget::Learned { addr, node } => self
+                            .client_at_addr(addr, node)
+                            .and_then(|client| client.call(retry)),
+                    };
+                    if let Err(ref err2) = second {
+                        self.handle_target_error(target, known_partition, err2);
+                    }
+                    return second;
+                }
+                self.handle_target_error(target, known_partition, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn call_attached(
+        &mut self,
+        partition: PartitionId,
+        target: HopTarget,
+        message: Message,
+    ) -> io::Result<Reply> {
+        // Bypass lazy attachment for requests obviously exceeding attached
+        // frame limits so oversized requests go directly over ordinary.
+        let raw_min = 1usize
+            .saturating_add(message.name.len())
+            .saturating_add(message.key.len())
+            .saturating_add(message.credential.len())
+            .saturating_add(message.payload.len());
+        if raw_min > zr_wire::frame::ATTACHED_MAX_FRAME {
+            return self.call_ordinary(target, message, Some(partition));
+        }
+
+        match self.prepare_attached(partition, target) {
+            Ok(AttachReady::Attached) => {}
+            Ok(AttachReady::UseOrdinary) => {
+                return self.call_ordinary(target, message, Some(partition));
+            }
+            Err(err) => {
+                self.handle_target_error(target, Some(partition), &err);
+                return Err(err);
+            }
+        }
+
+        let (fits, retry_msg, attached_p) = {
+            let Some(entry) = self.attached.get(&partition) else {
+                return self.call_ordinary(target, message, Some(partition));
+            };
+            let req_id = if message.kind == Kind::Unsubscribe {
+                message.request
+            } else {
+                entry.client.next_request()
+            };
+            let fits = message_fits_frame(
+                &message,
+                &[],
+                entry.client.supports_promises(),
+                entry.client.limits().max_frame,
+                req_id,
+            );
+            let retry_msg = (fits && entry.client.near_idle()).then(|| message.clone());
+            let attached_p = entry.client.attached_partition();
+            (fits, retry_msg, attached_p)
+        };
+        if !fits {
+            return self.call_ordinary(target, message, Some(partition));
+        }
+
+        let outcome = match self.attached.get_mut(&partition) {
+            Some(entry) => entry.client.call(message),
+            None => return self.call_ordinary(target, message, Some(partition)),
+        };
+        match outcome {
+            Ok(reply) => {
+                if attached_p == Some(partition)
+                    && reply
+                        .position()
+                        .is_some_and(|pos| pos.partition != partition)
+                {
+                    self.misrouted += 1;
+                }
+                Ok(reply)
+            }
+            Err(err) => {
+                let waiting_zero = self
+                    .attached
+                    .get(&partition)
+                    .is_some_and(|entry| entry.client.waiting() == 0);
+                let should_retry_idle = is_idle_goaway(&err) && waiting_zero && retry_msg.is_some();
+                self.attached.remove(&partition);
+
+                if should_retry_idle && let Some(retry) = retry_msg {
+                    return self.retry_attached_after_idle(partition, target, retry);
+                }
+
+                if is_partition_only_goaway(&err) {
+                    self.record_partition_only_failure(partition, target);
+                } else {
+                    self.handle_target_error(target, Some(partition), &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// One-shot retry after an idle-timeout `GOAWAY` closed a partition's
+    /// attached connection before reading the newly sent request.
+    fn retry_attached_after_idle(
+        &mut self,
+        partition: PartitionId,
+        target: HopTarget,
+        retry: Message,
+    ) -> io::Result<Reply> {
+        match self.prepare_attached(partition, target) {
+            Ok(AttachReady::Attached) => {}
+            Ok(AttachReady::UseOrdinary) => {
+                return self.call_ordinary(target, retry, Some(partition));
+            }
+            Err(err) => {
+                self.handle_target_error(target, Some(partition), &err);
+                return Err(err);
+            }
+        }
+        let (fits, attached_p) = match self.attached.get(&partition) {
+            Some(entry) => {
+                let req_id = if retry.kind == Kind::Unsubscribe {
+                    retry.request
+                } else {
+                    entry.client.next_request()
+                };
+                let fits = message_fits_frame(
+                    &retry,
+                    &[],
+                    entry.client.supports_promises(),
+                    entry.client.limits().max_frame,
+                    req_id,
+                );
+                (fits, entry.client.attached_partition())
+            }
+            None => return self.call_ordinary(target, retry, Some(partition)),
+        };
+        if !fits {
+            return self.call_ordinary(target, retry, Some(partition));
+        }
+        let outcome = match self.attached.get_mut(&partition) {
+            Some(entry) => entry.client.call(retry),
+            None => return self.call_ordinary(target, retry, Some(partition)),
+        };
+        match outcome {
+            Ok(reply) => {
+                if attached_p == Some(partition)
+                    && reply
+                        .position()
+                        .is_some_and(|pos| pos.partition != partition)
+                {
+                    self.misrouted += 1;
+                }
+                Ok(reply)
+            }
+            Err(err) => {
+                self.attached.remove(&partition);
+                if is_partition_only_goaway(&err) {
+                    self.record_partition_only_failure(partition, target);
+                } else {
+                    self.handle_target_error(target, Some(partition), &err);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn record_partition_only_failure(&mut self, partition: PartitionId, target: HopTarget) {
+        let Some(addr) = self.addr_of(target) else {
+            return;
+        };
+        self.record_attach_backoff(addr, partition);
+        if self
+            .partition_targets
+            .get(&partition)
+            .and_then(|&t| self.addr_of(t))
+            == Some(addr)
+        {
+            self.partition_targets.remove(&partition);
+        }
+        let addr_str = addr.to_string();
+        for nid in self.route_nodes_for_addr(partition, target, &addr_str) {
+            self.routes.failed(partition, Some(nid), &addr_str);
+        }
+    }
+
+    /// Ensures `self.attached[partition]` holds a live attached connection at
+    /// `target`, or signals fallback to `target`'s ordinary connection.
+    fn prepare_attached(
+        &mut self,
+        partition: PartitionId,
+        target: HopTarget,
+    ) -> io::Result<AttachReady> {
+        let Some(addr) = self.addr_of(target) else {
+            return Ok(AttachReady::UseOrdinary);
+        };
+        let drop_existing = match self.attached.get_mut(&partition) {
+            Some(entry) if entry.addr == addr => {
+                if (entry.client.is_idle_clean() && entry.client.probe_idle_closed())
+                    || (entry.client.is_over() && entry.client.waiting() == 0)
+                {
+                    true
+                } else {
+                    return Ok(AttachReady::Attached);
+                }
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if drop_existing {
+            self.attached.remove(&partition);
+        }
+        if self.addr_supports_affine.get(&addr) == Some(&false) {
+            return Ok(AttachReady::UseOrdinary);
+        }
+        if self
+            .attach_backoff
+            .get(&(addr, partition))
+            .is_some_and(|entry| Instant::now() < entry.until)
+        {
+            return Ok(AttachReady::UseOrdinary);
+        }
+        if !self.attached.contains_key(&partition) && self.attached.len() >= MAX_ATTACHED_PARTITIONS
+        {
+            return Ok(AttachReady::UseOrdinary);
+        }
+        let mut conn = self.dial_target(target)?;
+        conn.set_read_timeout(self.read_timeout)?;
+        self.observe_hello(addr, &conn);
+        if !conn.supports_affine() {
+            self.install_ordinary_if_absent(target, conn);
+            return Ok(AttachReady::UseOrdinary);
+        }
+        match conn.attach(partition) {
+            Ok(attached) if attached.is_ok() => {
+                self.attach_backoff.remove(&(addr, partition));
+                self.attached.insert(
+                    partition,
+                    AttachedConn {
+                        addr,
+                        client: Box::new(conn),
+                    },
+                );
+                Ok(AttachReady::Attached)
+            }
+            Ok(_) => {
+                self.record_attach_backoff(addr, partition);
+                self.install_ordinary_if_absent(target, conn);
+                Ok(AttachReady::UseOrdinary)
+            }
+            Err(_) => {
+                self.record_attach_backoff(addr, partition);
+                Ok(AttachReady::UseOrdinary)
+            }
+        }
+    }
+
+    fn dial_target(&self, target: HopTarget) -> io::Result<Client> {
         match target {
             HopTarget::Node(node) => {
-                let result = self.client(node).and_then(|client| client.call(message));
-                if result.is_err() {
-                    // Whatever went wrong, the connection is not used again,
-                    // learned hints pointing here are marked failed/pruned,
-                    // and the next request tries the next node first.
-                    if let Some(slot) = self.clients.get_mut(node) {
-                        *slot = None;
-                    }
-                    self.record_failure(target, known_partition, false);
-                    if self.at == node {
-                        self.at = (node + 1) % self.nodes.len().max(1);
-                    }
+                if node >= self.nodes.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("the group has no node {node}"),
+                    ));
                 }
-                result
+                self.connect(node)
+            }
+            HopTarget::Learned { addr, node } => self.connect_learned(addr, node),
+        }
+    }
+
+    fn install_ordinary_if_absent(&mut self, target: HopTarget, client: Client) {
+        match target {
+            HopTarget::Node(node) => {
+                if let Some(slot) = self.clients.get_mut(node)
+                    && slot.is_none()
+                {
+                    *slot = Some(client);
+                }
             }
             HopTarget::Learned { addr, node } => {
-                let result = self
-                    .client_at_addr(addr, node)
-                    .and_then(|client| client.call(message));
-                if let Err(ref err) = result {
-                    self.learned.remove(&addr);
-                    let bar = err.kind() == io::ErrorKind::InvalidData
-                        || err.kind() == io::ErrorKind::PermissionDenied;
-                    self.record_failure(target, known_partition, bar);
-                    if self.learned_at.is_some_and(|(a, _)| a == addr) {
-                        self.learned_at = None;
+                #[cfg(not(feature = "tls"))]
+                let _ = node;
+                if !self.learned.contains_key(&addr) {
+                    if self.learned.len() >= MAX_LEARNED
+                        && let Some(&evict) = self.learned.keys().next()
+                    {
+                        self.learned.remove(&evict);
                     }
+                    self.learned.insert(
+                        addr,
+                        LearnedClient {
+                            client,
+                            #[cfg(feature = "tls")]
+                            verified_node: node,
+                        },
+                    );
                 }
-                result
+            }
+        }
+    }
+
+    fn handle_target_error(
+        &mut self,
+        target: HopTarget,
+        known_partition: Option<PartitionId>,
+        err: &io::Error,
+    ) {
+        match target {
+            HopTarget::Node(node) => {
+                if let Some(slot) = self.clients.get_mut(node) {
+                    *slot = None;
+                }
+                self.record_failure(target, known_partition, false);
+                if self.at == node {
+                    self.at = (node + 1) % self.nodes.len().max(1);
+                }
+            }
+            HopTarget::Learned { addr, .. } => {
+                self.learned.remove(&addr);
+                let bar = err.kind() == io::ErrorKind::InvalidData
+                    || err.kind() == io::ErrorKind::PermissionDenied;
+                if bar {
+                    self.drop_attached_at(addr);
+                }
+                self.record_failure(target, known_partition, bar);
+                if self.learned_at.is_some_and(|(a, _)| a == addr) {
+                    self.learned_at = None;
+                }
+            }
+        }
+    }
+
+    fn drop_idle_closed_ordinary(&mut self, target: HopTarget) {
+        match target {
+            HopTarget::Node(node) => {
+                let stale = self
+                    .clients
+                    .get_mut(node)
+                    .and_then(Option::as_mut)
+                    .is_some_and(|client| client.is_idle_clean() && client.probe_idle_closed());
+                if stale {
+                    self.clients[node] = None;
+                }
+            }
+            HopTarget::Learned { addr, .. } => {
+                let stale = self.learned.get_mut(&addr).is_some_and(|entry| {
+                    entry.client.is_idle_clean() && entry.client.probe_idle_closed()
+                });
+                if stale {
+                    self.learned.remove(&addr);
+                }
+            }
+        }
+    }
+
+    fn drop_ordinary_conn(&mut self, target: HopTarget) {
+        match target {
+            HopTarget::Node(node) => {
+                if let Some(slot) = self.clients.get_mut(node) {
+                    *slot = None;
+                }
+            }
+            HopTarget::Learned { addr, .. } => {
+                self.learned.remove(&addr);
+            }
+        }
+    }
+
+    fn ordinary_is_near_idle(&self, target: HopTarget) -> bool {
+        match target {
+            HopTarget::Node(node) => self
+                .clients
+                .get(node)
+                .and_then(Option::as_ref)
+                .is_some_and(Client::near_idle),
+            HopTarget::Learned { addr, .. } => self
+                .learned
+                .get(&addr)
+                .is_some_and(|entry| entry.client.near_idle()),
+        }
+    }
+
+    fn ordinary_waiting_zero(&self, target: HopTarget) -> bool {
+        match target {
+            HopTarget::Node(node) => self
+                .clients
+                .get(node)
+                .and_then(Option::as_ref)
+                .is_none_or(|c| c.waiting() == 0),
+            HopTarget::Learned { addr, .. } => self
+                .learned
+                .get(&addr)
+                .is_none_or(|entry| entry.client.waiting() == 0),
+        }
+    }
+
+    fn has_known_target_for(&self, partition: PartitionId, target: HopTarget) -> bool {
+        let Some(addr) = self.addr_of(target) else {
+            return false;
+        };
+        if self
+            .attached
+            .get(&partition)
+            .is_some_and(|e| e.addr == addr)
+        {
+            return true;
+        }
+        if self.routes.route(partition).is_some() {
+            return match self.routes.target(partition) {
+                Target::Leader(_, a) | Target::Answered(a) => parse_routable_addr(a) == Some(addr),
+                _ => false,
+            };
+        }
+        self.partition_targets
+            .get(&partition)
+            .and_then(|&t| self.addr_of(t))
+            == Some(addr)
+    }
+
+    fn drop_attached_if_at(&mut self, partition: PartitionId, addr: SocketAddr) {
+        if self
+            .attached
+            .get(&partition)
+            .is_some_and(|e| e.addr == addr)
+        {
+            self.attached.remove(&partition);
+        }
+    }
+
+    fn drop_attached_if_not_at(&mut self, partition: PartitionId, addr: SocketAddr) {
+        if self
+            .attached
+            .get(&partition)
+            .is_some_and(|e| e.addr != addr)
+        {
+            self.attached.remove(&partition);
+        }
+    }
+
+    fn drop_attached_at(&mut self, addr: SocketAddr) {
+        self.attached.retain(|_, entry| entry.addr != addr);
+    }
+
+    fn record_attach_backoff(&mut self, addr: SocketAddr, partition: PartitionId) {
+        let key = (addr, partition);
+        if !self.attach_backoff.contains_key(&key)
+            && self.attach_backoff.len() >= MAX_ATTACH_BACKOFF_ENTRIES
+        {
+            self.attach_backoff.clear();
+        }
+        let next = match self.attach_backoff.get(&key) {
+            None => self.attach_backoff_initial,
+            Some(prev) => prev.backoff.saturating_mul(2).min(self.attach_backoff_max),
+        };
+        let until = Instant::now()
+            .checked_add(next)
+            .unwrap_or_else(Instant::now);
+        self.attach_backoff.insert(
+            key,
+            AttachBackoff {
+                until,
+                backoff: next,
+            },
+        );
+    }
+
+    fn record_addr_affine(&mut self, addr: SocketAddr, supports: bool) {
+        if !self.addr_supports_affine.contains_key(&addr)
+            && self.addr_supports_affine.len() >= MAX_KNOWN_NODES
+        {
+            self.addr_supports_affine.clear();
+        }
+        self.addr_supports_affine.insert(addr, supports);
+    }
+
+    /// Stores a blob over an ordinary node connection (never over an attached
+    /// connection) and waits for the reply: `BlobStored` or a refusal.
+    pub fn store_blob(&mut self, bytes: &[u8]) -> io::Result<Reply> {
+        let _ = std::mem::take(&mut self.pin_next);
+        let target = self.current_target();
+        if self.affine {
+            self.drop_idle_closed_ordinary(target);
+        }
+        let near_idle = self.affine && self.ordinary_is_near_idle(target);
+        let result = match target {
+            HopTarget::Node(node) => self.client(node).and_then(|c| c.store_blob(bytes)),
+            HopTarget::Learned { addr, node } => self
+                .client_at_addr(addr, node)
+                .and_then(|c| c.store_blob(bytes)),
+        };
+        match result {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                if near_idle && is_idle_goaway(&err) && self.ordinary_waiting_zero(target) {
+                    self.drop_ordinary_conn(target);
+                    let second = match target {
+                        HopTarget::Node(node) => {
+                            self.client(node).and_then(|c| c.store_blob(bytes))
+                        }
+                        HopTarget::Learned { addr, node } => self
+                            .client_at_addr(addr, node)
+                            .and_then(|c| c.store_blob(bytes)),
+                    };
+                    if let Err(ref err2) = second {
+                        self.handle_target_error(target, None, err2);
+                    }
+                    return second;
+                }
+                self.handle_target_error(target, None, &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Loads a stored blob over an ordinary node connection (never over an
+    /// attached connection) and waits for the reply: `Blob` or a refusal.
+    pub fn load_blob(&mut self, blob: &BlobRef) -> io::Result<Reply> {
+        let _ = std::mem::take(&mut self.pin_next);
+        let target = self.current_target();
+        if self.affine {
+            self.drop_idle_closed_ordinary(target);
+        }
+        let near_idle = self.affine && self.ordinary_is_near_idle(target);
+        let result = match target {
+            HopTarget::Node(node) => self.client(node).and_then(|c| c.load_blob(blob)),
+            HopTarget::Learned { addr, node } => self
+                .client_at_addr(addr, node)
+                .and_then(|c| c.load_blob(blob)),
+        };
+        match result {
+            Ok(reply) => Ok(reply),
+            Err(err) => {
+                if near_idle && is_idle_goaway(&err) && self.ordinary_waiting_zero(target) {
+                    self.drop_ordinary_conn(target);
+                    let second = match target {
+                        HopTarget::Node(node) => self.client(node).and_then(|c| c.load_blob(blob)),
+                        HopTarget::Learned { addr, node } => self
+                            .client_at_addr(addr, node)
+                            .and_then(|c| c.load_blob(blob)),
+                    };
+                    if let Err(ref err2) = second {
+                        self.handle_target_error(target, None, err2);
+                    }
+                    return second;
+                }
+                self.handle_target_error(target, None, &err);
+                Err(err)
             }
         }
     }
@@ -1911,6 +2680,93 @@ impl GroupClient {
         self.next_key = self.next_key.wrapping_add(1);
         IdemKey((u128::from(self.key_base) << 64) | u128::from(self.next_key))
     }
+}
+
+/// Whether `error` is a server idle-timeout `GOAWAY(ShuttingDown)` closing an
+/// idle connection before reading any newly sent frame.
+fn is_idle_goaway(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ClientError>()),
+        Some(ClientError::GoneAway {
+            code: RefusalCode::ShuttingDown,
+            detail,
+        }) if detail.contains("idle")
+    )
+}
+
+/// Whether `error` is a per-partition resident closure (`Stopped` or
+/// `Overloaded`) that does not imply the entire node is unreachable.
+fn is_partition_only_goaway(error: &io::Error) -> bool {
+    matches!(
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ClientError>()),
+        Some(ClientError::GoneAway {
+            code: RefusalCode::Stopped | RefusalCode::Overloaded,
+            ..
+        })
+    )
+}
+
+/// Returns whether `message` (with `default_cred` stamped if
+/// `message.credential` is empty and `request_id` assigned when
+/// `message.kind != Kind::Unsubscribe`) fits inside a `MESSAGE` frame of at
+/// most `max_frame` bytes.
+fn message_fits_frame(
+    message: &Message,
+    default_cred: &[u8],
+    promised: bool,
+    max_frame: usize,
+    request_id: RequestId,
+) -> bool {
+    let cred_len = if message.credential.is_empty() {
+        default_cred.len()
+    } else {
+        message.credential.len()
+    };
+    let raw_min = 1usize
+        .saturating_add(message.name.len())
+        .saturating_add(message.key.len())
+        .saturating_add(cred_len)
+        .saturating_add(message.payload.len());
+    if raw_min > max_frame {
+        return false;
+    }
+    let upper = 1usize.saturating_add(zr_gateway::codec::max_message_len(
+        message.name.len(),
+        message.key.len(),
+        cred_len,
+        message.payload.len(),
+    ));
+    if upper <= max_frame {
+        return true;
+    }
+    let exact_body = exact_message_body_len(message, default_cred, promised, request_id);
+    exact_body.saturating_add(1) <= max_frame
+}
+
+fn exact_message_body_len(
+    message: &Message,
+    default_cred: &[u8],
+    promised: bool,
+    request_id: RequestId,
+) -> usize {
+    let mut buf = Vec::new();
+    let mut target = message.clone();
+    if target.kind != Kind::Unsubscribe {
+        target.request = request_id;
+    }
+    if target.credential.is_empty() && !default_cred.is_empty() {
+        target.credential = Bytes::copy_from_slice(default_cred);
+    }
+    if promised {
+        zr_gateway::codec::encode_message_promised(&target, &mut buf);
+    } else {
+        zr_gateway::codec::encode_message(&target, &mut buf);
+    }
+    buf.len()
 }
 
 #[cfg(test)]
@@ -2190,5 +3046,69 @@ mod tests {
         assert_eq!(parse_fleet_node_suffix("n0."), None);
         assert_eq!(parse_fleet_node_suffix("n0..fleet.test"), None);
         assert_eq!(parse_fleet_node_suffix("n0.fleet.test."), None);
+    }
+
+    #[test]
+    fn group_client_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<GroupClient>();
+    }
+
+    #[test]
+    fn set_affine_and_attach_backoff_validation_and_state() {
+        let seed: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let mut group = GroupClient::new(vec![seed]);
+        assert!(!group.is_affine());
+        assert_eq!(group.attached_count(), 0);
+        assert_eq!(group.misrouted(), 0);
+        assert!(!group.is_attached(0));
+        assert_eq!(group.attached_addr(0), None);
+
+        assert_eq!(
+            group
+                .set_attach_backoff(Duration::ZERO, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            group
+                .set_attach_backoff(Duration::from_secs(5), Duration::from_secs(2))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        group
+            .set_attach_backoff(Duration::from_millis(50), Duration::from_millis(200))
+            .unwrap();
+
+        group.set_affine(true);
+        assert!(group.is_affine());
+        group.record_attach_backoff(seed, 0);
+        assert_eq!(group.attach_backoff.len(), 1);
+        assert_eq!(
+            group.attach_backoff.get(&(seed, 0)).unwrap().backoff,
+            Duration::from_millis(50)
+        );
+        group.record_attach_backoff(seed, 0);
+        assert_eq!(
+            group.attach_backoff.get(&(seed, 0)).unwrap().backoff,
+            Duration::from_millis(100)
+        );
+        group.record_attach_backoff(seed, 0);
+        assert_eq!(
+            group.attach_backoff.get(&(seed, 0)).unwrap().backoff,
+            Duration::from_millis(200)
+        );
+        group.record_attach_backoff(seed, 0);
+        assert_eq!(
+            group.attach_backoff.get(&(seed, 0)).unwrap().backoff,
+            Duration::from_millis(200)
+        );
+
+        group.set_affine(false);
+        assert!(!group.is_affine());
+        assert!(group.attach_backoff.is_empty());
+        assert_eq!(group.attached_count(), 0);
     }
 }
