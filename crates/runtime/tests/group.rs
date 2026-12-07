@@ -2915,18 +2915,16 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         }
     }
 
-    for i in 0..3 {
-        if let Some(node) = nodes[i].as_ref() {
-            wait_for(|| node.health().blobs_wanted == 0);
-            assert!(node.health().blobs_whole);
-            let got = node
-                .handle()
-                .load_blob(blob3)
-                .wait_timeout(PATIENCE)
-                .unwrap_or_else(|_| panic!("post-failover load timed out"))
-                .expect("blob3 readable");
-            assert_eq!(got, body3);
-        }
+    for node in nodes.iter().flatten() {
+        wait_for(|| node.health().blobs_wanted == 0);
+        assert!(node.health().blobs_whole);
+        let got = node
+            .handle()
+            .load_blob(blob3)
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("post-failover load timed out"))
+            .expect("blob3 readable");
+        assert_eq!(got, body3);
     }
     for node in nodes.into_iter().flatten() {
         node.shutdown();

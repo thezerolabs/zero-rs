@@ -248,8 +248,10 @@ impl ServedBlobs {
             .iter()
             .map(|d| SnapshotFiles::new(d.clone(), CLUSTER_SNAP_DIR.to_string()))
             .collect();
-        let mut engine_cfg = EngineConfig::default();
-        engine_cfg.partition = PARTITION;
+        let engine_cfg = EngineConfig {
+            partition: PARTITION,
+            ..EngineConfig::default()
+        };
         ServedBlobs {
             app: Arc::new(Inbox),
             cfg,
@@ -1383,8 +1385,8 @@ impl ServedBlobs {
     /// Whether every replica is whole, has pinned up to `head`, and has no
     /// pending wanted blobs.
     pub(crate) fn all_settled(&self, head: Lsn) -> bool {
-        for i in 0..self.n {
-            let Some(host) = self.hosts[i].as_ref() else {
+        for slot in &self.hosts {
+            let Some(host) = slot.as_ref() else {
                 return false;
             };
             if host.stopped_err.is_some()
