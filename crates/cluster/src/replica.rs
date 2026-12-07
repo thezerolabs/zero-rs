@@ -1195,10 +1195,6 @@ impl Replica {
     /// Lets time pass: heartbeats, timeouts, requests sent again, and
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.status == Status::Stopped {
-            return;
-        }
-        self.check_noted_base();
         match self.status {
             Status::Stopped => return,
             Status::Recovering => {
@@ -1251,6 +1247,7 @@ impl Replica {
                 }
             }
         }
+        self.check_noted_base();
         let timeout = self.cfg.request_timeout;
         if let Some(s) = self.sync.as_mut()
             && s.asked.is_some_and(|(_, t)| now >= t + timeout)

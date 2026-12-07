@@ -1248,14 +1248,16 @@ impl Client {
     pub fn send(&mut self, message: Message) -> io::Result<RequestId> {
         self.make_room()?;
         self.room_to_keep(1)?;
-        let sample_key = (!message.key.is_empty()).then(|| (message.kind, message.key.clone()));
+        let sample_key = (self.supports_promises()
+            && self.promises.wants_sample_key(message.kind, &message.key))
+        .then(|| message.key.clone());
         let kept = self.again.is_some().then(|| message.clone());
         let request = match self.codec.request(message) {
             Ok(request) => request,
             Err(error) => return Err(self.wire_failure(error)),
         };
-        if let Some((kind, key)) = sample_key {
-            self.promises.record_sent_key(request, kind, &key);
+        if let Some(key) = sample_key {
+            self.promises.insert_sample_key(request, key);
         }
         if let (Some(again), Some(mut kept)) = (self.again.as_deref_mut(), kept) {
             kept.request = request;
@@ -1287,8 +1289,13 @@ impl Client {
         if let Err(error) = self.codec.request_batch(messages) {
             return Err(self.wire_failure(error));
         }
-        for message in messages.iter() {
-            self.promises.record_sent(message.request, message);
+        if self.supports_promises() {
+            for message in messages.iter() {
+                if self.promises.wants_sample_key(message.kind, &message.key) {
+                    self.promises
+                        .insert_sample_key(message.request, message.key.clone());
+                }
+            }
         }
         if let Some(again) = self.again.as_deref_mut() {
             for (idx, message) in messages.iter().enumerate() {
@@ -1517,6 +1524,9 @@ impl Client {
         match outbound.reply {
             Reply::Boundaries { boundaries } => {
                 self.promises.apply_boundaries(partition, &boundaries);
+                if self.promises.has_pending_boundaries() {
+                    self.resolve_boundaries();
+                }
                 Ok(boundaries)
             }
             Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
@@ -1533,13 +1543,15 @@ impl Client {
     fn call_outbound(&mut self, mut message: Message) -> io::Result<Outbound> {
         let started = Instant::now();
         let first = message.kind == Kind::Subscribe;
-        let retryable = message.safe_to_repeat();
+        let retryable = self.supports_promises()
+            && message.safe_to_repeat()
+            && (message.after_incarnation.is_some() || message.kind == Kind::WaitDurable);
         let mut attempts = 0usize;
         loop {
             self.room_to_wait()?;
             let saved = retryable.then(|| message.clone());
             let request = self.send(message)?;
-            let outbound = self.outbound_to(request, first)?;
+            let outbound = self.outbound_to_from(started, request, first)?;
             match &outbound.reply {
                 Reply::Refused(r) if r.code == RefusalCode::PositionLost => {
                     if let (Some(incarnation), Some(boundary)) = (r.incarnation, r.boundary) {
@@ -1557,10 +1569,10 @@ impl Client {
                     let sleep_for = match self.deadline(started) {
                         Some(deadline) => {
                             let left = deadline.saturating_duration_since(Instant::now());
-                            if left.is_zero() {
+                            if left.is_zero() || hint >= left {
                                 None
                             } else {
-                                Some(hint.min(left))
+                                Some(hint)
                             }
                         }
                         None => Some(hint),
@@ -1956,7 +1968,18 @@ impl Client {
 
     /// Waits for an outbound message answering `request`.
     fn outbound_to(&mut self, request: RequestId, first: bool) -> io::Result<Outbound> {
-        let outbound = self.wait(|event| match event {
+        self.outbound_to_from(Instant::now(), request, first)
+    }
+
+    /// Waits for an outbound message answering `request`, measuring any read
+    /// timeout from `started`.
+    fn outbound_to_from(
+        &mut self,
+        started: Instant,
+        request: RequestId,
+        first: bool,
+    ) -> io::Result<Outbound> {
+        let outbound = self.wait_from(started, |event| match event {
             WireEvent::Outbound(outbound)
                 if outbound.request == request && (first || outbound.reply.is_final()) =>
             {
@@ -1979,6 +2002,14 @@ impl Client {
     /// still waiting: [`take_next`](Client::take_next) hands that out first.
     fn wait<T>(
         &mut self,
+        pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
+    ) -> io::Result<T> {
+        self.wait_from(Instant::now(), pick)
+    }
+
+    fn wait_from<T>(
+        &mut self,
+        started: Instant,
         mut pick: impl FnMut(WireEvent) -> ControlFlow<T, WireEvent>,
     ) -> io::Result<T> {
         if let Some(failure) = &self.failed
@@ -1986,7 +2017,6 @@ impl Client {
         {
             return Err(failure.to_error());
         }
-        let started = Instant::now();
         loop {
             // What has been read already comes first.
             loop {
@@ -2106,7 +2136,7 @@ impl Client {
             }));
         }
         if self.promises.has_pending_boundaries() {
-            self.resolve_boundaries()?;
+            self.resolve_boundaries();
         }
         Ok(outbound)
     }
@@ -2114,53 +2144,61 @@ impl Client {
     /// Sends one `boundaries` request per partition whose observed incarnation
     /// advanced past a kept `Replicated` answer and records `ClientEvent::Lost`
     /// for each entry strictly above its incarnation's boundary.
-    fn resolve_boundaries(&mut self) -> io::Result<()> {
+    ///
+    /// Never fails `delivered`: the already-received `Outbound` is always
+    /// handed back to the caller (keeping `Pipeline` in-flight counts and
+    /// `command_batch` slots exact). Any partition whose fetch failed, was
+    /// refused, or left unresolved older entries is deferred until the loop
+    /// ends and re-queued for the next delivery, while any fatal connection
+    /// failure stays recorded in `self.failed` / `self.write_end` for the next
+    /// call.
+    fn resolve_boundaries(&mut self) {
         if self.promises.resolving
             || self.write_end.is_some()
             || self.finished
             || self.failed.is_some()
             || !self.supports_promises()
         {
-            return Ok(());
+            return;
         }
         self.promises.resolving = true;
         let saved_last = self.last_request;
-        let result = (|| -> io::Result<()> {
-            while let Some((partition, since, key)) = self.promises.next_pending_fetch() {
-                let mut msg = Message::new(Kind::Boundaries, 0).with_after(Position {
-                    partition,
-                    lsn: Lsn::ZERO,
-                });
-                msg.key = key;
-                msg.after_incarnation = since;
-                let request = match self.send(msg) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        self.promises.requeue_boundary(partition);
-                        return Err(error);
-                    }
-                };
-                let answer = match self.wait(|event| match event {
-                    WireEvent::Outbound(out) if out.request == request && out.reply.is_final() => {
-                        ControlFlow::Break(out)
-                    }
-                    other => ControlFlow::Continue(other),
-                }) {
-                    Ok(answer) => answer,
-                    Err(error) => {
-                        self.promises.requeue_boundary(partition);
-                        return Err(error);
-                    }
-                };
-                if let Reply::Boundaries { boundaries } = answer.reply {
-                    self.promises.apply_boundaries(partition, &boundaries);
+        let mut deferred = Vec::new();
+        while let Some((partition, since, key)) = self.promises.next_pending_fetch() {
+            let mut msg = Message::new(Kind::Boundaries, 0).with_after(Position {
+                partition,
+                lsn: Lsn::ZERO,
+            });
+            msg.key = key;
+            msg.after_incarnation = since;
+            let Ok(request) = self.send(msg) else {
+                deferred.push(partition);
+                break;
+            };
+            let Ok(answer) = self.wait(|event| match event {
+                WireEvent::Outbound(out) if out.request == request && out.reply.is_final() => {
+                    ControlFlow::Break(out)
                 }
+                other => ControlFlow::Continue(other),
+            }) else {
+                deferred.push(partition);
+                break;
+            };
+            match answer.reply {
+                Reply::Boundaries { boundaries } => {
+                    self.promises.apply_boundaries(partition, &boundaries);
+                    if self.promises.take_pending(partition) {
+                        deferred.push(partition);
+                    }
+                }
+                _ => deferred.push(partition),
             }
-            Ok(())
-        })();
+        }
+        for partition in deferred {
+            self.promises.requeue_boundary(partition);
+        }
         self.last_request = saved_last;
         self.promises.resolving = false;
-        result
     }
 
     /// Decides what becomes of a connection that a call found failed with

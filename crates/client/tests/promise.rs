@@ -820,3 +820,227 @@ fn send_with_call_with_wait_durable_boundaries_and_refusal_errors() {
     drop(client);
     server.join().unwrap();
 }
+
+#[test]
+fn manual_boundaries_with_since_does_not_hide_earlier_kept_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+
+        // Kept replicated answer in incarnation 0 at LSN 5 (durable 1).
+        let m0 = read_message(&mut stream).unwrap();
+        write_promised(&mut stream, &promised_accepted(m0.request, 5, 0, 1));
+
+        // Caller manually asks boundaries(Some(0)), skipping incarnation 0 while
+        // revealing incarnation 2 via (1, 8).
+        let b1 = read_message(&mut stream).unwrap();
+        assert_eq!(b1.kind, Kind::Boundaries);
+        assert_eq!(b1.after_incarnation, Some(0));
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                b1.request,
+                Reply::Boundaries {
+                    boundaries: vec![(1, Lsn(8))],
+                },
+            ),
+        );
+
+        // Client must immediately fetch with `since = None` (0 - 1 underflows to None)
+        // to resolve the kept incarnation-0 answer rather than skipping past it.
+        let b2 = read_message(&mut stream).unwrap();
+        assert_eq!(b2.kind, Kind::Boundaries);
+        assert_eq!(b2.after_incarnation, None);
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                b2.request,
+                Reply::Boundaries {
+                    boundaries: vec![(0, Lsn(3)), (1, Lsn(8))],
+                },
+            ),
+        );
+
+        // Next reply in incarnation 2 must trigger no additional boundaries call.
+        let m2 = read_message(&mut stream).unwrap();
+        assert_eq!(m2.kind, Kind::Command);
+        write_promised(&mut stream, &promised_accepted(m2.request, 9, 2, 9));
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .call_with(Message::command(0, "op", "k", ""), Promise::Replicated)
+        .unwrap();
+    assert_eq!(client.kept_answers(), 1);
+
+    let manual = client.boundaries(Some(0)).unwrap();
+    assert_eq!(manual, vec![(1, Lsn(8))]);
+    assert_eq!(client.kept_answers(), 0);
+    assert_eq!(
+        client.take_events(),
+        vec![ClientEvent::Lost {
+            incarnation: 0,
+            boundary: Lsn(3),
+            lsn: Lsn(5),
+        }]
+    );
+
+    client
+        .call_with(Message::command(0, "op", "k", ""), Promise::Durable)
+        .unwrap();
+    assert!(client.take_events().is_empty());
+
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn resolve_boundaries_refusal_and_timeout_preserve_reply_and_retry_later() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+
+        // Kept replicated answer in incarnation 0 at LSN 6 (durable 1).
+        let m0 = read_message(&mut stream).unwrap();
+        write_promised(&mut stream, &promised_accepted(m0.request, 6, 0, 1));
+
+        // 1. Reply in inc 1 triggers boundaries #1; refuse it with Overloaded.
+        let m1 = read_message(&mut stream).unwrap();
+        write_promised(&mut stream, &promised_accepted(m1.request, 4, 1, 4));
+        let b1 = read_message(&mut stream).unwrap();
+        assert_eq!(b1.kind, Kind::Boundaries);
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                b1.request,
+                Reply::Refused(refusal_of(RefusalCode::Overloaded, 10, None, None, "busy")),
+            ),
+        );
+
+        // 2. Next pipelined reply triggers boundaries #2; withhold answer so client
+        //    hits read_timeout (30 ms) without dropping m2's reply.
+        let m2 = read_message(&mut stream).unwrap();
+        assert_eq!(m2.kind, Kind::Command);
+        write_promised(&mut stream, &promised_accepted(m2.request, 5, 1, 5));
+        let b2 = read_message(&mut stream).unwrap();
+        assert_eq!(b2.kind, Kind::Boundaries);
+
+        // 3. Third command triggers boundaries #3; answer cleanly to resolve LSN 6.
+        let m3 = read_message(&mut stream).unwrap();
+        assert_eq!(m3.kind, Kind::Command);
+        write_promised(&mut stream, &promised_accepted(m3.request, 6, 1, 6));
+        let b3 = read_message(&mut stream).unwrap();
+        assert_eq!(b3.kind, Kind::Boundaries);
+        assert_eq!(b3.after_incarnation, None);
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                b3.request,
+                Reply::Boundaries {
+                    boundaries: vec![(0, Lsn(4))],
+                },
+            ),
+        );
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(40)))
+        .unwrap();
+    client
+        .call_with(Message::command(0, "op", "k", ""), Promise::Replicated)
+        .unwrap();
+    assert_eq!(client.kept_answers(), 1);
+
+    {
+        let mut pipe = client.pipeline(4);
+        let id1 = pipe.send(Message::command(0, "op", "k", "")).unwrap();
+        assert_eq!(pipe.in_flight(), 1);
+        let out1 = pipe.recv().unwrap();
+        assert_eq!(out1.request, id1);
+        assert_eq!(pipe.in_flight(), 0);
+
+        let id2 = pipe.send(Message::command(0, "op", "k", "")).unwrap();
+        let out2 = pipe.recv().unwrap();
+        assert_eq!(out2.request, id2);
+        assert_eq!(pipe.in_flight(), 0);
+    }
+    assert_eq!(client.kept_answers(), 1);
+    assert!(client.take_events().is_empty());
+
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let r3 = client
+        .call_with(Message::command(0, "op", "k", ""), Promise::Durable)
+        .unwrap();
+    assert_eq!(r3.incarnation(), Some(1));
+    assert_eq!(client.kept_answers(), 0);
+    assert_eq!(
+        client.take_events(),
+        vec![ClientEvent::Lost {
+            incarnation: 0,
+            boundary: Lsn(4),
+            lsn: Lsn(6),
+        }]
+    );
+
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn not_caught_up_returns_immediately_when_hint_exceeds_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = Arc::clone(&seen);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+        while let Some(msg) = read_message(&mut stream) {
+            seen_srv.fetch_add(1, Ordering::SeqCst);
+            write_promised(
+                &mut stream,
+                &Outbound::new(
+                    msg.request,
+                    Reply::Refused(refusal_of(
+                        RefusalCode::NotCaughtUp,
+                        5_000,
+                        Some(1),
+                        None,
+                        "far behind",
+                    )),
+                ),
+            );
+        }
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(60)))
+        .unwrap();
+    let started = Instant::now();
+    let err = client.wait_durable(2, Lsn(1)).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "hint >= remaining read_timeout should return immediately, took {elapsed:?}"
+    );
+    let ce = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ClientError>())
+        .expect("NotCaughtUp carries ClientError");
+    assert_eq!(ce, &ClientError::NotCaughtUp { incarnation: 1 });
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+    drop(client);
+    server.join().unwrap();
+}

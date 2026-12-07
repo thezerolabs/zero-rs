@@ -6,7 +6,7 @@ use std::fmt;
 use bytes::Bytes;
 use zr_core::{Lsn, PartitionId, Position, Promise, RefusalCode};
 use zr_gateway::message::Promised;
-use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
+use zr_gateway::{Kind, Outbound, Reply, RequestId};
 use zr_wire::frame::FrameError;
 
 /// Largest routing key retained in memory per in-flight request / partition so
@@ -248,36 +248,47 @@ pub(crate) struct PromiseState {
     kept: BTreeSet<(PartitionId, u32, Lsn)>,
     /// Highest incarnation observed per partition.
     seen: BTreeMap<PartitionId, u32>,
-    /// Highest closed incarnation whose boundary has been fetched per partition.
-    fetched: BTreeMap<PartitionId, u32>,
-    /// Known closed boundaries keyed by `(partition, incarnation)`.
+    /// Known closed boundaries keyed by `(partition, incarnation)`. Holds at
+    /// most one entry per closed incarnation per observed partition, bounded
+    /// in practice by the lifetime partition restart count.
     known: BTreeMap<(PartitionId, u32), Lsn>,
     /// Partitions with kept entries below their highest observed incarnation.
     pending_boundaries: BTreeSet<PartitionId>,
-    /// Loss notices waiting to be polled by the caller.
+    /// Loss notices waiting to be polled by the caller. Left unbounded rather
+    /// than dropping notices so callers never silently miss a loss; callers
+    /// using [`Promise::Replicated`] should drain via
+    /// [`Client::poll_event`](crate::Client::poll_event) or
+    /// [`Client::take_events`](crate::Client::take_events).
     events: VecDeque<ClientEvent>,
     /// Bounded map from in-flight request id to routing key, used to learn one
     /// sample key per partition for multi-partition `boundaries` requests.
     in_flight_keys: HashMap<RequestId, Bytes>,
-    /// One sample routing key per observed partition.
+    /// One sample routing key (at most `MAX_SAMPLE_KEY` bytes) per observed
+    /// partition.
     partition_keys: BTreeMap<PartitionId, Bytes>,
     /// Guard against nested `boundaries` RPCs while resolving.
     pub(crate) resolving: bool,
 }
 
 impl PromiseState {
-    pub(crate) fn record_sent(&mut self, request: RequestId, message: &Message) {
-        self.record_sent_key(request, message.kind, &message.key);
-    }
-
-    pub(crate) fn record_sent_key(&mut self, request: RequestId, kind: Kind, key: &Bytes) {
-        if matches!(kind, Kind::Command | Kind::Query | Kind::Subscribe)
+    /// Whether `kind` and `key` should be remembered so an automatic
+    /// `boundaries` call can carry a routing key matching the partition.
+    pub(crate) fn wants_sample_key(&self, kind: Kind, key: &[u8]) -> bool {
+        matches!(kind, Kind::Command | Kind::Query | Kind::Subscribe)
             && !key.is_empty()
             && key.len() <= MAX_SAMPLE_KEY
             && self.in_flight_keys.len() < MAX_IN_FLIGHT_KEYS
-        {
-            self.in_flight_keys.insert(request, key.clone());
-        }
+    }
+
+    /// Stores a pre-cloned routing key for `request` without cloning again.
+    pub(crate) fn insert_sample_key(&mut self, request: RequestId, key: Bytes) {
+        self.in_flight_keys.insert(request, key);
+    }
+
+    /// Removes `partition` from the pending fetch set if present, returning
+    /// whether it was queued.
+    pub(crate) fn take_pending(&mut self, partition: PartitionId) -> bool {
+        self.pending_boundaries.remove(&partition)
     }
 
     pub(crate) fn clear_in_flight_keys(&mut self) {
@@ -302,7 +313,8 @@ impl PromiseState {
 
     /// Observes one outbound message decoded from the wire.
     pub(crate) fn observe(&mut self, outbound: &Outbound) {
-        if let Some(key) = self.in_flight_keys.remove(&outbound.request)
+        if !self.in_flight_keys.is_empty()
+            && let Some(key) = self.in_flight_keys.remove(&outbound.request)
             && let Some(pos) = outbound.reply.position()
         {
             self.partition_keys.entry(pos.partition).or_insert(key);
@@ -358,12 +370,17 @@ impl PromiseState {
 
     /// Returns the next partition that still requires a `boundaries` RPC after
     /// resolving any kept entries whose boundaries are already cached.
+    ///
+    /// Computes `since` from the lowest unresolved kept incarnation strictly
+    /// below `seen[partition]` (`min_missing.checked_sub(1)`), so a prior
+    /// manual `boundaries(Some(s))` that skipped earlier incarnations never
+    /// hides an unresolved kept answer in `0..=s`.
     pub(crate) fn next_pending_fetch(&mut self) -> Option<(PartitionId, Option<u32>, Bytes)> {
         while let Some(partition) = self.pending_boundaries.pop_first() {
             self.resolve_known(partition);
             let current = self.seen.get(&partition).copied().unwrap_or(0);
-            if self.has_older_kept(partition, current) {
-                let since = self.fetched.get(&partition).copied();
+            if let Some(min_missing) = self.lowest_unresolved_incarnation(partition, current) {
+                let since = min_missing.checked_sub(1);
                 let key = self
                     .partition_keys
                     .get(&partition)
@@ -375,8 +392,8 @@ impl PromiseState {
         None
     }
 
-    /// Re-queues `partition` after a failed `boundaries` fetch if it still has
-    /// unresolved kept entries from earlier incarnations.
+    /// Re-queues `partition` after a failed or incomplete `boundaries` fetch
+    /// if it still has unresolved kept entries from earlier incarnations.
     pub(crate) fn requeue_boundary(&mut self, partition: PartitionId) {
         let current = self.seen.get(&partition).copied().unwrap_or(0);
         if self.has_older_kept(partition, current) {
@@ -384,16 +401,13 @@ impl PromiseState {
         }
     }
 
-    /// Merges closed `(incarnation, boundary)` pairs for `partition` and emits
+    /// Merges closed `(incarnation, boundary)` pairs for `partition`, emits
     /// `ClientEvent::Lost` for every kept entry strictly above its own
-    /// incarnation's boundary.
+    /// incarnation's boundary, and queues `partition` if `seen` now lies past
+    /// any still-unresolved kept entry.
     pub(crate) fn apply_boundaries(&mut self, partition: PartitionId, boundaries: &[(u32, Lsn)]) {
         for &(inc, boundary) in boundaries {
             self.known.insert((partition, inc), boundary);
-            self.fetched
-                .entry(partition)
-                .and_modify(|max| *max = (*max).max(inc))
-                .or_insert(inc);
             let next = inc.saturating_add(1);
             self.seen
                 .entry(partition)
@@ -401,6 +415,20 @@ impl PromiseState {
                 .or_insert(next);
         }
         self.resolve_known(partition);
+        let current = self.seen.get(&partition).copied().unwrap_or(0);
+        if self.has_older_kept(partition, current) {
+            self.pending_boundaries.insert(partition);
+        }
+    }
+
+    fn lowest_unresolved_incarnation(&self, partition: PartitionId, current: u32) -> Option<u32> {
+        if current == 0 || self.kept.is_empty() {
+            return None;
+        }
+        self.kept
+            .range((partition, 0, Lsn::ZERO)..(partition, current, Lsn::ZERO))
+            .find(|&&(p, inc, _)| !self.known.contains_key(&(p, inc)))
+            .map(|&(_, inc, _)| inc)
     }
 
     fn prune_through(&mut self, partition: PartitionId, incarnation: u32, through: Lsn) {

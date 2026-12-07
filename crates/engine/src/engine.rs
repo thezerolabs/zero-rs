@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -1129,7 +1129,13 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     at_settled: VecDeque<Held<A, T>>,
     /// Outcomes that wait for the durable point (`Point::Durable`).
     at_durable: VecDeque<Held<A, T>>,
-    /// The `seq` of the next outcome queued in either.
+    /// `wait_durable` outcomes indexed by their target durable `Lsn`, kept
+    /// apart from `at_durable` so arbitrary target gates never head-of-line
+    /// block `Durability::Relaxed` commands or earlier `wait_durable` calls.
+    at_wait_durable: BTreeMap<Lsn, VecDeque<Held<A, T>>>,
+    /// Total entries currently held across `at_wait_durable`.
+    wait_durable_len: usize,
+    /// The `seq` of the next outcome queued in any held queue.
     seq: u64,
     waiting: usize,
     /// How many requests the engine has taken ([`Engine::taken`]).
@@ -1367,6 +1373,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             ready: VecDeque::new(),
             at_settled: VecDeque::new(),
             at_durable: VecDeque::new(),
+            at_wait_durable: BTreeMap::new(),
+            wait_durable_len: 0,
             seq: 0,
             waiting: 0,
             taken: 0,
@@ -1674,6 +1682,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             && self.ready.is_empty()
             && self.at_settled.is_empty()
             && self.at_durable.is_empty()
+            && self.at_wait_durable.is_empty()
             && self.durable >= self.settled
             && self.tables.as_ref().is_none_or(|t| t.is_idle())
     }
@@ -2355,7 +2364,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if lsn > self.assigned {
             return self.refuse_held(token, Refusal::no_such_position());
         }
-        self.hold_durable_at(lsn, token, reply);
+        self.hold_wait_durable(lsn, token, reply);
     }
 
     /// Answers `token` with [`Outcome::Boundaries`] listing each closed
@@ -3256,6 +3265,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.ready.len()
             + self.at_settled.len()
             + self.at_durable.len()
+            + self.wait_durable_len
             + self.tables.as_ref().map_or(0, |t| t.park.len())
     }
 
@@ -3362,17 +3372,23 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     .at_settled
                     .front()
                     .filter(|h| stopped || h.gate <= settled)
-                    .map(|h| h.seq);
-                let durable = self
+                    .map(|h| (h.seq, 0u8));
+                let durable_q = self
                     .at_durable
                     .front()
                     .filter(|h| stopped || h.gate <= durable)
-                    .map(|h| h.seq);
-                match (settled, durable) {
-                    (Some(s), Some(d)) if s < d => self.at_settled.pop_front()?,
-                    (_, Some(_)) => self.at_durable.pop_front()?,
-                    (Some(_), None) => self.at_settled.pop_front()?,
-                    (None, None) => return None,
+                    .map(|h| (h.seq, 1u8));
+                let waited = self
+                    .at_wait_durable
+                    .first_key_value()
+                    .filter(|&(&gate, _)| stopped || gate <= durable)
+                    .and_then(|(_, q)| q.front())
+                    .map(|h| (h.seq, 2u8));
+                match [settled, durable_q, waited].into_iter().flatten().min() {
+                    Some((_, 0)) => self.at_settled.pop_front()?,
+                    Some((_, 1)) => self.at_durable.pop_front()?,
+                    Some((_, 2)) => self.pop_wait_durable()?,
+                    _ => return None,
                 }
             }
         };
@@ -3716,28 +3732,34 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.push_held(at, gate, Class::Request, token, outcome);
     }
 
-    /// Holds the outcome of a request in `at_durable` until `self.durable`
-    /// reaches `gate`, keeping `at_durable` non-decreasing in `gate` without
-    /// separating existing entries that share a gate.
-    fn hold_durable_at(&mut self, gate: Lsn, token: T, outcome: Outcome<A>) {
+    /// Holds a `wait_durable` outcome in the dedicated `gate`-ordered map until
+    /// `self.durable` reaches `gate` (`O(log N)` insert, FIFO per gate).
+    fn hold_wait_durable(&mut self, gate: Lsn, token: T, outcome: Outcome<A>) {
         let seq = self.seq;
         self.seq += 1;
         self.waiting += 1;
         self.taken += 1;
-        let mut at = self.at_durable.len();
-        while at > 0 && self.at_durable[at - 1].gate > gate {
-            at -= 1;
-        }
-        self.at_durable.insert(
-            at,
-            Held {
+        self.wait_durable_len += 1;
+        self.at_wait_durable
+            .entry(gate)
+            .or_default()
+            .push_back(Held {
                 gate,
                 seq,
                 class: Class::Request,
                 token,
                 outcome,
-            },
-        );
+            });
+    }
+
+    fn pop_wait_durable(&mut self) -> Option<Held<A, T>> {
+        let mut entry = self.at_wait_durable.first_entry()?;
+        let held = entry.get_mut().pop_front()?;
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        self.wait_durable_len -= 1;
+        Some(held)
     }
 
     fn push_held(&mut self, at: Point, gate: Lsn, class: Class, token: T, outcome: Outcome<A>) {
@@ -4625,6 +4647,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     Point::Settled => self.at_settled.push_back(h),
                     Point::Durable => self.at_durable.push_back(h),
                 }
+            }
+        }
+        let waited = std::mem::take(&mut self.at_wait_durable);
+        self.wait_durable_len = 0;
+        for queue in waited.into_values() {
+            for mut h in queue {
+                if h.gate > self.durable {
+                    h.gate = Lsn::ZERO;
+                    h.outcome = Outcome::Refused(stopped());
+                }
+                self.waiting += 1;
+                self.wait_durable_len += 1;
+                self.at_wait_durable.entry(h.gate).or_default().push_back(h);
             }
         }
         // A subscription whose `Subscribed` was just turned into a refusal

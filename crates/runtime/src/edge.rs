@@ -966,6 +966,12 @@ impl<A: App> EdgePort<A> {
         after_incarnation: Option<u32>,
         promise: Option<Promise>,
     ) -> Result<(), Refusal> {
+        if after.is_none() && after_incarnation.is_some() {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "an incarnation of \"after\" requires an \"after\" mark",
+            ));
+        }
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
@@ -4461,5 +4467,21 @@ mod tests {
         // A smaller blob still fits, and another tenant's bytes are its own.
         store_for(&mut port, 3, b"a", vec![3; 40]).expect("up to the limit");
         store_for(&mut port, 4, b"b", vec![4; 60]).expect("another tenant");
+    }
+
+    #[test]
+    fn subscribe_with_rejects_after_incarnation_without_after() {
+        let runtime = Runtime::builder(Held {
+            gate: Arc::new(Gate::default()),
+        })
+        .memory()
+        .start()
+        .unwrap();
+        let mut port = runtime.edge(|| {}).unwrap();
+        let err = port
+            .subscribe_with(1, 1, "", "topic", None, Some(0), None)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::BadMessage, "{err:?}");
+        runtime.shutdown();
     }
 }

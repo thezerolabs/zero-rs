@@ -588,15 +588,23 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             } => {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
-                match after {
-                    Some(after) => self.engine.subscribe_after_with_incarnation(
+                match (after, after_incarnation) {
+                    (Some(after), _) => self.engine.subscribe_after_with_incarnation(
                         stamped,
                         &key,
                         *after,
                         after_incarnation,
                         promise,
                     ),
-                    None => self.engine.subscribe_with(stamped, &key, promise),
+                    (None, Some(_)) => self.deliver(
+                        stamped,
+                        Outcome::Refused(Refusal::new(
+                            RefusalCode::BadMessage,
+                            "an incarnation of \"after\" requires an \"after\" mark",
+                        )),
+                        None,
+                    ),
+                    (None, None) => self.engine.subscribe_with(stamped, &key, promise),
                 }
             }
             Request::Unsubscribe { to, key } => {

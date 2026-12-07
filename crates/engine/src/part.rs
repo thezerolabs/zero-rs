@@ -468,9 +468,12 @@ impl<A: App> Core<A> {
             return Err(Refusal::not_caught_up(current, retry_after_ms));
         }
         if inc < current {
-            let boundary = self
-                .boundary_of(inc)
-                .expect("incarnation list is dense below current");
+            let Some(boundary) = self.boundary_of(inc) else {
+                return Err(Refusal::new(
+                    RefusalCode::Damaged,
+                    format!("incarnation boundary missing for incarnation {inc}"),
+                ));
+            };
             if lsn > boundary {
                 return Err(Refusal::position_lost(inc, boundary));
             }
@@ -1165,6 +1168,9 @@ impl<A: App> Core<A> {
             let count = cur.var().map_err(bad)?;
             if count == 0 {
                 return Err(bad("of version 5 holds no incarnation"));
+            }
+            if count > u64::from(u32::MAX) {
+                return Err(bad("holds more incarnations than fit in u32"));
             }
             let need = count.checked_mul(20).ok_or_else(truncated)?;
             if need > cur.0.len() as u64 {

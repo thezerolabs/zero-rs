@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zero_rs_engine::{Caller, Core, Engine, EngineConfig, Outcome};
+use zero_rs_engine::{Caller, Core, Durability, Engine, EngineConfig, Outcome};
 use zr_base::crc32c;
 use zr_core::{
     Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release, Timestamp,
@@ -227,11 +227,19 @@ fn corrupt_version_5_snapshots_are_refused() {
     assert!(restore(&short).contains("ends early"));
 
     // Inflated entry count fails length check without allocating.
+    // Count above u32::MAX is rejected explicitly before capacity checks.
     let mut huge = good[..entries_start - 1].to_vec();
     huge.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x10]);
     huge.extend_from_slice(&[0u8; 4]);
     seal_crc(&mut huge);
-    assert!(restore(&huge).contains("ends early"));
+    assert!(restore(&huge).contains("fit in u32"));
+
+    // Count within u32::MAX exceeding remaining bytes is rejected as truncated.
+    let mut inflated = good[..entries_start - 1].to_vec();
+    inflated.extend_from_slice(&[0x80, 0x80, 0x04]);
+    inflated.extend_from_slice(&[0u8; 4]);
+    seal_crc(&mut inflated);
+    assert!(restore(&inflated).contains("ends early"));
 }
 
 #[derive(Default)]
@@ -653,4 +661,60 @@ fn a_position_lost_refusal_names_the_positions_own_incarnation_and_its_boundary(
                 }
             )
     }));
+}
+
+#[test]
+fn wait_durable_does_not_block_relaxed_commands_and_releases_out_of_order_gates() {
+    let cfg = EngineConfig {
+        durability: Durability::Relaxed,
+        ..EngineConfig::default()
+    };
+    let log = TwoPoints::default();
+    let mut e: Engine<Ledger, u64> =
+        Engine::open(Arc::new(Ledger), (), Box::new(log.clone()), None, cfg).unwrap();
+    let a = Caller::key(b"a");
+
+    for i in 1..=4u64 {
+        e.command(i, &a, None, Command::Deposit(1));
+    }
+    run_engine(&mut e);
+    assert_eq!(released(&mut e).len(), 4);
+
+    // Queue wait_durable gates out of order, including two sharing gate Lsn(2).
+    e.wait_durable(100, 0, Lsn(4));
+    e.wait_durable(101, 0, Lsn(2));
+    e.wait_durable(102, 0, Lsn(3));
+    e.wait_durable(103, 0, Lsn(2));
+    assert!(!e.is_idle());
+    assert_eq!(e.held(), 4);
+    assert!(released(&mut e).is_empty());
+
+    // A later Durability::Relaxed command must not be head-of-line blocked.
+    e.command(200, &a, None, Command::Deposit(1));
+    run_engine(&mut e);
+    let fast = released(&mut e);
+    assert_eq!(fast.len(), 1);
+    assert_eq!(fast[0].0, 200);
+    assert!(matches!(fast[0].1, Outcome::Accepted { .. }));
+    assert_eq!(e.held(), 4);
+
+    // Advancing durable to 2 releases both gate-2 waiters in FIFO order.
+    log.make_durable(2);
+    run_engine(&mut e);
+    let at_2: Vec<u64> = released(&mut e).into_iter().map(|(t, _, _)| t).collect();
+    assert_eq!(at_2, vec![101, 103]);
+
+    // Advancing durable to 3 releases gate 3 ahead of gate 4.
+    log.make_durable(3);
+    run_engine(&mut e);
+    let at_3: Vec<u64> = released(&mut e).into_iter().map(|(t, _, _)| t).collect();
+    assert_eq!(at_3, vec![102]);
+
+    // Stopping refuses the still-undurable gate-4 waiter and drains held count.
+    e.step_down(Some(1));
+    let at_stop = released(&mut e);
+    assert_eq!(at_stop.len(), 1);
+    assert_eq!(at_stop[0].0, 100);
+    assert_eq!(at_stop[0].1.refusal().unwrap().code, RefusalCode::NotLeader);
+    assert_eq!(e.held(), 0);
 }

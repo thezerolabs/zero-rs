@@ -477,30 +477,35 @@ impl<A: App> GroupInbox<A> {
     /// Records that a durable snapshot stands at `lsn` with partition record
     /// clock `time` and incarnation list `incarnations`. Returns whether `lsn`
     /// is newer than any before it.
+    ///
+    /// Publishes `pending_note` (with `Release` on `has_note`) strictly before
+    /// advancing `newest` so a reader that loads `newest` (`Acquire`) before
+    /// `take_note()` always observes the note matching or ahead of `newest`.
     pub(crate) fn saved_with_note(
         &self,
         lsn: Lsn,
         time: Timestamp,
         incarnations: Vec<(u32, Lsn, u64)>,
     ) -> bool {
-        let newer = self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0;
-        if newer {
-            self.note_snapshot(lsn, time, incarnations);
+        if lsn.0 <= self.newest.load(Ordering::Acquire) {
+            return false;
         }
-        newer
+        self.note_snapshot(lsn, time, incarnations);
+        self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0
     }
 
     /// Records that the standby reopened from an installed snapshot at `lsn`,
-    /// queueing [`Replica::note_time`] unconditionally for the install and
-    /// advancing `newest` so the same snapshot is not noted twice in one round.
+    /// queueing `note_time` unconditionally before advancing `newest` so the
+    /// replica thread sees the note whenever it observes the new `newest` and
+    /// does not note the same snapshot twice in one round.
     pub(crate) fn installed_with_note(
         &self,
         lsn: Lsn,
         time: Timestamp,
         incarnations: Vec<(u32, Lsn, u64)>,
     ) {
-        self.newest.fetch_max(lsn.0, Ordering::AcqRel);
         self.note_snapshot(lsn, time, incarnations);
+        self.newest.fetch_max(lsn.0, Ordering::AcqRel);
     }
 
     fn note_snapshot(&self, lsn: Lsn, time: Timestamp, incarnations: Vec<(u32, Lsn, u64)>) {
@@ -1773,8 +1778,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// what the one before it, the views and the sinks no longer need, as
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
+        // Load `newest` (`Acquire`) before draining `pending_note` so any note
+        // published before `newest.fetch_max` (`AcqRel`) is handed to
+        // `Replica::note_time` before `snapshot_saved` and `release`.
+        let newest = self.inbox.newest();
         self.apply_notes();
-        self.replica.snapshot_saved(self.inbox.newest());
+        self.replica.snapshot_saved(newest);
         if !self.shared.release_hold.is_held() {
             let wanted = self.member.point().release_wanted();
             self.replica
@@ -2011,8 +2020,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             } => {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
-                match after {
-                    Some(after) => self.member.subscribe_after_with(
+                match (after, after_incarnation) {
+                    (Some(after), _) => self.member.subscribe_after_with(
                         &self.replica,
                         stamped,
                         &key,
@@ -2020,7 +2029,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         after_incarnation,
                         promise,
                     ),
-                    None => self.member.subscribe_with(stamped, &key, promise),
+                    (None, Some(_)) => self.deliver(
+                        stamped,
+                        Outcome::Refused(Refusal::new(
+                            RefusalCode::BadMessage,
+                            "an incarnation of \"after\" requires an \"after\" mark",
+                        )),
+                        None,
+                    ),
+                    (None, None) => self.member.subscribe_with(stamped, &key, promise),
                 }
             }
             Request::Unsubscribe { to, key } => {

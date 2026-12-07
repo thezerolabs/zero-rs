@@ -306,7 +306,9 @@ impl PlainBinding {
                     .header("zr-durable-through", position_text(position))
             }
             Reply::Boundaries { boundaries } => {
-                let mut body = String::with_capacity(18 + boundaries.len() * 34);
+                let mut body = String::with_capacity(
+                    18usize.saturating_add(boundaries.len().saturating_mul(34)),
+                );
                 body.push_str("{\"boundaries\":[");
                 for (idx, (incarnation, boundary)) in boundaries.iter().enumerate() {
                     if idx > 0 {
@@ -480,7 +482,9 @@ impl HttpBinding for PlainBinding {
                 _ => Err(not_allowed("GET, HEAD, POST")),
             },
             Route::Signal(name) => match method {
-                "POST" => message(Kind::Signal, name, &request).map(submit),
+                "POST" => reject_promise_headers(&request.headers)
+                    .and_then(|()| message(Kind::Signal, name, &request))
+                    .map(submit),
                 _ => Err(not_allowed("POST")),
             },
             Route::Subscribe => match method {
@@ -492,49 +496,58 @@ impl HttpBinding for PlainBinding {
             },
             Route::Socket => match method {
                 "GET" | "CONNECT" if request.wants_websocket() => {
-                    let credential = bearer_token(&request.headers);
-                    let reads_marks = request
-                        .headers
-                        .has_token("sec-websocket-protocol", SUBPROTOCOL_V3);
-                    let reads_not_leader = reads_marks
-                        || request
+                    reject_promise_headers(&request.headers).map(|()| {
+                        let credential = bearer_token(&request.headers);
+                        let reads_marks = request
                             .headers
-                            .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
-                    Ok(Step::WebSocket {
-                        session: Box::new(PlainSession {
-                            credential,
-                            reads_not_leader,
-                            reads_marks,
-                        }),
+                            .has_token("sec-websocket-protocol", SUBPROTOCOL_V3);
+                        let reads_not_leader = reads_marks
+                            || request
+                                .headers
+                                .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
+                        Step::WebSocket {
+                            session: Box::new(PlainSession {
+                                credential,
+                                reads_not_leader,
+                                reads_marks,
+                            }),
+                        }
                     })
                 }
                 "GET" | "CONNECT" => Err(upgrade_required(request.version)),
                 _ => Err(not_allowed("GET")),
             },
             Route::Blobs => match method {
-                "POST" => Ok(Step::StoreBlob {
+                "POST" => reject_promise_headers(&request.headers).map(|()| Step::StoreBlob {
                     data: request.body.clone(),
                     credential: bearer_token(&request.headers),
                     state: Box::new(()),
                 }),
                 _ => Err(not_allowed("POST")),
             },
-            Route::Blob(id) if reading => match parse_blob_id(id) {
-                Some(blob) => Ok(Step::LoadBlob {
-                    blob,
-                    credential: bearer_token(&request.headers),
-                    state: Box::new(()),
-                }),
-                None => Err(bad_request(
-                    "a blob id is 64 hex digits, a hyphen and a length",
-                )),
-            },
+            Route::Blob(id) if reading => {
+                reject_promise_headers(&request.headers).and_then(|()| match parse_blob_id(id) {
+                    Some(blob) => Ok(Step::LoadBlob {
+                        blob,
+                        credential: bearer_token(&request.headers),
+                        state: Box::new(()),
+                    }),
+                    None => Err(bad_request(
+                        "a blob id is 64 hex digits, a hyphen and a length",
+                    )),
+                })
+            }
             Route::Blob(_) => Err(not_allowed("GET, HEAD")),
-            Route::WaitDurable if reading => wait_durable(&request).map(submit),
+            Route::WaitDurable if reading => reject_promise_headers(&request.headers)
+                .and_then(|()| wait_durable(&request))
+                .map(submit),
             Route::WaitDurable => Err(not_allowed("GET, HEAD")),
-            Route::Boundaries if reading => boundaries(&request).map(submit),
+            Route::Boundaries if reading => reject_promise_headers(&request.headers)
+                .and_then(|()| boundaries(&request))
+                .map(submit),
             Route::Boundaries => Err(not_allowed("GET, HEAD")),
-            Route::Health if reading => Ok(Step::Respond(HttpResponse::text(200, "ok"))),
+            Route::Health if reading => reject_promise_headers(&request.headers)
+                .map(|()| Step::Respond(HttpResponse::text(200, "ok"))),
             Route::Health => Err(not_allowed("GET, HEAD")),
         };
         outcome.unwrap_or_else(Step::Respond)
@@ -560,6 +573,19 @@ fn submit(message: Message) -> Step {
         Box::new(())
     };
     Step::Submit { message, state }
+}
+
+/// Rejects `zr-promise` and `zr-point` on routes that accept neither header.
+fn reject_promise_headers(headers: &Headers) -> Result<(), HttpResponse> {
+    if headers.get("zr-promise").is_some() {
+        return Err(bad_request("zr-promise applies only to commands"));
+    }
+    if headers.get("zr-point").is_some() {
+        return Err(bad_request(
+            "zr-point applies only to queries and subscriptions",
+        ));
+    }
+    Ok(())
 }
 
 /// Parses an optional `zr-promise: replicated | durable` request header.

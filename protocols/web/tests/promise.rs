@@ -763,3 +763,38 @@ fn websocket_requests_always_reach_gateway_durable_and_replies_stay_unwrapped() 
         }] if *code == close::INVALID_PAYLOAD
     ));
 }
+
+#[test]
+fn misplaced_promise_and_point_headers_are_rejected_on_all_other_routes() {
+    let mut f = Fixture::plain();
+    let blob_path = format!("/blobs/{}-0", "0".repeat(64));
+    let mut stream = 1u64;
+    for header in [
+        ("zr-promise", "durable"),
+        ("zr-promise", "bogus"),
+        ("zr-point", "memory"),
+        ("zr-point", "bogus"),
+    ] {
+        for req in [
+            with(post("/s/ping", b"hi"), &[header]),
+            with(get("/wait-durable?position=0:1~0"), &[header]),
+            with(get("/boundaries"), &[header]),
+            with(post("/blobs", b"data"), &[header]),
+            with(get(&blob_path), &[header]),
+            with(get("/healthz"), &[header]),
+            with(upgrade(), &[header]),
+        ] {
+            let resp = only_response(f.request(stream, req), stream);
+            assert_eq!(resp.status, 400, "stream {stream} ({header:?}): {resp:?}");
+            stream += 1;
+        }
+    }
+    // Disallowed method still takes precedence and reports 405 with allow.
+    let mna = only_response(
+        f.request(stream, with(get("/s/ping"), &[("zr-promise", "durable")])),
+        stream,
+    );
+    assert_eq!(mna.status, 405);
+    assert_eq!(field(&mna, "allow"), Some("POST"));
+    assert!(f.gateway.take().is_empty());
+}
