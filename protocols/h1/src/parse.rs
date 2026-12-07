@@ -14,6 +14,10 @@ const MAX_METHOD: usize = 32;
 /// The longest chunk-size line accepted, extensions included.
 const MAX_CHUNK_LINE: usize = 1024;
 
+/// Header slot count kept on the stack before falling back to a heap `Vec`.
+/// Matches the default [`crate::H1Config::max_headers`].
+const STACK_HEADERS: usize = 64;
+
 /// Why the carrier turns a request down, and the status that says so.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reject {
@@ -85,8 +89,15 @@ pub(crate) fn parse_head(
     secure: bool,
 ) -> Result<Option<Head>, Reject> {
     let window = &buf[..buf.len().min(max_head)];
-    let mut slots = vec![httparse::EMPTY_HEADER; max_headers];
-    let mut parsed = httparse::Request::new(&mut slots);
+    let mut stack = [httparse::EMPTY_HEADER; STACK_HEADERS];
+    let mut heap;
+    let slots = if max_headers <= STACK_HEADERS {
+        &mut stack[..max_headers]
+    } else {
+        heap = vec![httparse::EMPTY_HEADER; max_headers];
+        &mut heap[..]
+    };
+    let mut parsed = httparse::Request::new(slots);
     let consumed = match parsed.parse(window) {
         Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) => {
@@ -518,8 +529,15 @@ impl Chunked {
                         self.trailer_seen = window.len();
                         return Ok(false);
                     }
-                    let mut slots = vec![httparse::EMPTY_HEADER; max_trailers];
-                    let used = match httparse::parse_headers(window, &mut slots) {
+                    let mut stack = [httparse::EMPTY_HEADER; STACK_HEADERS];
+                    let mut heap;
+                    let slots = if max_trailers <= STACK_HEADERS {
+                        &mut stack[..max_trailers]
+                    } else {
+                        heap = vec![httparse::EMPTY_HEADER; max_trailers];
+                        &mut heap[..]
+                    };
+                    let used = match httparse::parse_headers(window, slots) {
                         Ok(httparse::Status::Complete((used, _))) => Some(used),
                         Ok(httparse::Status::Partial) => None,
                         Err(httparse::Error::TooManyHeaders) => {
@@ -1027,5 +1045,78 @@ mod tests {
             let (done, _, _) = dechunk(&wire[..cut], 64).unwrap();
             assert!(!done, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn stack_and_heap_header_slot_paths_enforce_limits() {
+        let make_req = |count: usize| {
+            let mut raw = String::from("GET / HTTP/1.1\r\nHost: h\r\n");
+            for i in 1..count {
+                raw.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            raw.push_str("\r\n");
+            BytesMut::from(raw.as_bytes())
+        };
+        // Exact stack boundary (64 headers accepted, 65 rejected).
+        let mut buf = make_req(STACK_HEADERS);
+        let head = parse_head(&mut buf, 16 * 1024, STACK_HEADERS, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.request.headers.len(), STACK_HEADERS);
+        let mut buf = make_req(STACK_HEADERS + 1);
+        assert_eq!(
+            parse_head(&mut buf, 16 * 1024, STACK_HEADERS, false)
+                .unwrap_err()
+                .status,
+            431
+        );
+
+        // Heap fallback when max_headers exceeds STACK_HEADERS.
+        let limit = STACK_HEADERS + 6;
+        let mut buf = make_req(STACK_HEADERS + 4);
+        let head = parse_head(&mut buf, 16 * 1024, limit, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.request.headers.len(), STACK_HEADERS + 4);
+        let mut buf = make_req(limit + 1);
+        assert_eq!(
+            parse_head(&mut buf, 16 * 1024, limit, false)
+                .unwrap_err()
+                .status,
+            431
+        );
+
+        // Chunked trailer section at and above STACK_HEADERS.
+        let make_trailers = |count: usize| {
+            let mut raw = String::from("0\r\n");
+            for i in 0..count {
+                raw.push_str(&format!("X-T-{i}: v\r\n"));
+            }
+            raw.push_str("\r\n");
+            BytesMut::from(raw.as_bytes())
+        };
+        let mut input = make_trailers(STACK_HEADERS);
+        let mut body = BytesMut::new();
+        assert!(
+            Chunked::new()
+                .decode(&mut input, &mut body, 64, 16 * 1024, STACK_HEADERS)
+                .unwrap()
+        );
+        let mut input = make_trailers(STACK_HEADERS + 4);
+        let mut body = BytesMut::new();
+        assert!(
+            Chunked::new()
+                .decode(&mut input, &mut body, 64, 16 * 1024, limit)
+                .unwrap()
+        );
+        let mut input = make_trailers(limit + 1);
+        let mut body = BytesMut::new();
+        assert_eq!(
+            Chunked::new()
+                .decode(&mut input, &mut body, 64, 16 * 1024, limit)
+                .unwrap_err()
+                .status,
+            431
+        );
     }
 }
