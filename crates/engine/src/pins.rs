@@ -28,7 +28,6 @@ pub struct MissingBlob {
 }
 
 /// One partition's floor and horizon.
-#[derive(Default)]
 struct Floor {
     /// The position the partition's next record gets.
     next: AtomicU64,
@@ -37,6 +36,20 @@ struct Floor {
     /// Every record of the partition stamped before this time has had its
     /// blobs pinned.
     horizon: AtomicU64,
+    /// Whether this node currently holds this partition (`false` once retired
+    /// or while unheld so an inactive partition does not freeze sweeps).
+    active: AtomicBool,
+}
+
+impl Default for Floor {
+    fn default() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+            horizon: AtomicU64::new(0),
+            active: AtomicBool::new(true),
+        }
+    }
 }
 
 /// What the partitions, their pin followers and the sweep share: each
@@ -144,13 +157,42 @@ impl BlobPins {
             .fetch_max(to.0, Ordering::AcqRel);
     }
 
-    /// The horizon of every partition: in each, every record stamped
+    /// Marks whether `partition` is currently active on this node.
+    ///
+    /// A retired or unheld partition marked inactive is excluded from
+    /// [`BlobPins::horizon`] so it cannot freeze staged-blob sweeps for the
+    /// node's remaining partitions. Re-activating an inactive partition resets
+    /// its horizon to zero before marking it active so sweeps wait until its
+    /// pin follower catches up again.
+    pub fn set_active(&self, partition: PartitionId, active: bool) {
+        if let Some(floor) = self.floors.get(partition as usize) {
+            if active {
+                if !floor.active.load(Ordering::Acquire) {
+                    floor.horizon.store(0, Ordering::Release);
+                    floor.active.store(true, Ordering::Release);
+                }
+            } else {
+                floor.active.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns whether `partition` currently participates in
+    /// [`BlobPins::horizon`].
+    pub fn is_active(&self, partition: PartitionId) -> bool {
+        self.floors
+            .get(partition as usize)
+            .is_some_and(|floor| floor.active.load(Ordering::Acquire))
+    }
+
+    /// The horizon of every active partition: in each, every record stamped
     /// before it has had its blobs pinned. A sweep may remove the staged
-    /// blobs that expired before it.
+    /// blobs that expired before it. Returns zero if no partition is active.
     pub fn horizon(&self) -> Timestamp {
         Timestamp(
             self.floors
                 .iter()
+                .filter(|floor| floor.active.load(Ordering::Acquire))
                 .map(|floor| floor.horizon.load(Ordering::Acquire))
                 .min()
                 .unwrap_or(0),
@@ -1289,5 +1331,41 @@ mod tests {
         assert!(wanted.take_resolved());
         assert_eq!(wanted.request(1, b1), WantOutcome::Absent);
         assert!(wanted.is_empty());
+    }
+
+    #[test]
+    fn retired_partition_does_not_freeze_blob_pin_horizon_and_rejoin_resets_it() {
+        let pins = BlobPins::new(2);
+        assert!(pins.is_active(0));
+        assert!(pins.is_active(1));
+        assert_eq!(pins.horizon(), Timestamp(0));
+
+        pins.raise(0, Timestamp(100));
+        pins.raise(1, Timestamp(40));
+        assert_eq!(pins.horizon(), Timestamp(40));
+
+        // Retiring partition 1 excludes it from the minimum horizon so
+        // staged-blob sweeps for partition 0 continue advancing.
+        pins.set_active(1, false);
+        assert!(!pins.is_active(1));
+        assert_eq!(pins.horizon(), Timestamp(100));
+
+        // If all partitions become inactive, horizon fails closed to zero.
+        pins.set_active(0, false);
+        assert_eq!(pins.horizon(), Timestamp(0));
+
+        // Re-activating partition 0 resets its horizon to zero until its pin
+        // follower advances it again.
+        pins.set_active(0, true);
+        assert!(pins.is_active(0));
+        assert_eq!(pins.horizon(), Timestamp(0));
+        pins.raise(0, Timestamp(150));
+        assert_eq!(pins.horizon(), Timestamp(150));
+
+        // Re-activating partition 1 resets its prior horizon (40) to zero.
+        pins.set_active(1, true);
+        assert_eq!(pins.horizon(), Timestamp(0));
+        pins.raise(1, Timestamp(120));
+        assert_eq!(pins.horizon(), Timestamp(120));
     }
 }

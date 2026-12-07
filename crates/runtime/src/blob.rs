@@ -44,12 +44,13 @@ use bytes::Bytes;
 use zr_base::mpsc;
 use zr_cluster::{
     BlobCopier, BlobDone, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead,
-    BlobStat as ClusterBlobStat, MAX_REPLICAS, Versions,
+    BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, GroupArea, GroupRecord, MAX_REPLICAS,
+    MemberRole, Members, Message, Role, Versions, retired_blob_notice,
 };
 use zr_core::{
     App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, StoreError, Timestamp,
 };
-use zr_engine::Wanted;
+use zr_engine::{BlobPins, Wanted};
 
 use crate::edge::EdgeEvent;
 use crate::links::PeerLinks;
@@ -162,10 +163,19 @@ pub(crate) enum EmbeddedBlobs {
 /// Thread name of a group replica's peer blob copier worker.
 pub(crate) const COPIER_THREAD: &str = "zr-blob-copy";
 
-/// Highest peer message tag decoded as a [`BlobMessage`] (`64..=70`).
+/// Highest peer message tag decoded as a [`BlobMessage`] (`64..=72`).
 /// Higher tags stay in the unknown-tag path for forward compatibility during
 /// rolling upgrades.
-pub(crate) const LAST_BLOB_TAG: u8 = 70;
+pub(crate) const LAST_BLOB_TAG: u8 = BlobMessage::LAST_TAG;
+
+/// Whether skipped pin checkpoints persist `sync-<partition>.lsn` and trigger
+/// wholeness sync. Enabled whenever blob replication is configured — even in a
+/// single-member group — so growing from one member to two starts with
+/// complete sync tracking.
+#[allow(dead_code, reason = "wired into multi-partition group startup next")]
+pub(crate) const fn tracks_sync(replicates_blobs: bool) -> bool {
+    replicates_blobs
+}
 
 /// Maximum incoming peer blob frames drained per copier turn so local store
 /// operations and timers are never starved.
@@ -1868,6 +1878,7 @@ fn handle_outputs<A: App>(
             BlobOutput::ScopeMismatch { peer, scope } => {
                 note_scope_mismatch(shared, peer, scope);
             }
+            BlobOutput::EpochNotice { .. } | BlobOutput::WholeReported { .. } => {}
             BlobOutput::Stopped => {
                 let r = group.stop_refusal().unwrap_or_else(|| {
                     Refusal::new(
@@ -1915,6 +1926,12 @@ pub(crate) fn run_copier<A: App>(
     let mut wants_buf: Vec<BlobRef> = Vec::new();
     let mut encode_buf: Vec<u8> = Vec::new();
     let left = || group.left.load(Ordering::SeqCst);
+
+    // Fixed-membership single-copier path: `group.rs` does not yet forward
+    // per-partition `Output::Role`/`Members`/`Proposed` updates into this
+    // legacy loop, so authorize uploads here until per-partition hub wiring
+    // replaces it.
+    copier.set_role(shared.clock.now(), Role::Primary, 0, false, &mut out);
 
     if !copier.is_whole() {
         copier.tick(shared.clock.now(), &mut out);
@@ -2105,6 +2122,495 @@ pub(crate) fn run_copier<A: App>(
 
     let shutting_down = Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
     group.drain_all(&shared, true, &shutting_down);
+}
+
+/// Diagnostic counters for per-partition peer blob routing.
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartitionBlobCounters {
+    /// Incoming peer blob frames dropped silently because the partition is not
+    /// held on this node.
+    pub(crate) unknown_partition_drops: u64,
+    /// Upload offers refused because the target partition is unheld or retired.
+    pub(crate) unknown_partition_offers_refused: u64,
+    /// Epoch notices emitted by active partitions on lower-epoch blob frames.
+    pub(crate) active_epoch_notices: u64,
+    /// Epoch notices emitted by stateless retired partition slots on
+    /// lower-epoch blob frames.
+    pub(crate) retired_epoch_notices: u64,
+}
+
+/// One wholeness report produced by a partition's primary [`BlobCopier`] to be
+/// forwarded to [`zr_cluster::Replica::note_blob_whole`].
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionWholeReport {
+    pub(crate) partition: PartitionId,
+    pub(crate) epoch: u32,
+    pub(crate) view: u64,
+    pub(crate) node: u16,
+    pub(crate) stint: u64,
+    pub(crate) nonce: u64,
+}
+
+/// Aggregated outputs produced by [`PartitionBlobHub`] operations.
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+#[derive(Default)]
+pub(crate) struct PartitionBlobOutputs {
+    /// Per-partition [`BlobOutput`]s excluding translated `EpochNotice` and
+    /// `WholeReported` items.
+    pub(crate) copier_outputs: Vec<(PartitionId, BlobOutput)>,
+    /// Consensus [`Body::Epoch`] notices to send back to peers speaking an
+    /// earlier epoch: `(destination_node, notice_message)`.
+    pub(crate) epoch_notices: Vec<(u16, Message)>,
+    /// Wholeness statements to deliver to each partition primary's `Replica`.
+    pub(crate) whole_reports: Vec<PartitionWholeReport>,
+}
+
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+struct ActivePartition {
+    copier: BlobCopier,
+    record_bytes: Bytes,
+    first_view: u64,
+}
+
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+enum PartitionSlot {
+    Active(Box<ActivePartition>),
+    Retired(GroupArea),
+}
+
+/// Per-partition membership-aware blob replication hub.
+///
+/// Routes every peer [`BlobMessage`], local upload offer, client load, and
+/// membership/role transition strictly by `PartitionId`:
+/// * Unheld partitions drop incoming peer frames silently and increment
+///   `unknown_partition_drops` (never routing another partition's messages or
+///   uploads onto partition `0`).
+/// * Upload offers bind strictly to the target partition's primary copier;
+///   unheld/retired partitions and non-primary replicas refuse with
+///   [`RefusalCode::NotLeader`], while an inherited open-entry load refuses
+///   with [`RefusalCode::Overloaded`].
+/// * Retired partition slots keep only their [`GroupArea`] and answer
+///   lower-epoch peer blob frames with rate-limited [`Body::Epoch`] notices via
+///   [`retired_blob_notice`], while clearing [`BlobPins::set_active`] so
+///   retired partitions never freeze staged-blob sweeps.
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+pub(crate) struct PartitionBlobHub {
+    cluster_id: u64,
+    self_node: u16,
+    notice_retry: Nanos,
+    partitions: BTreeMap<PartitionId, PartitionSlot>,
+    retired_notice_at: BTreeMap<(PartitionId, u16), Nanos>,
+    counters: PartitionBlobCounters,
+}
+
+#[allow(
+    dead_code,
+    reason = "multi-partition membership blob coordinator wired into group runtime next"
+)]
+impl PartitionBlobHub {
+    pub(crate) fn new(cluster_id: u64, self_node: u16, notice_retry: Nanos) -> Self {
+        Self {
+            cluster_id,
+            self_node,
+            notice_retry: notice_retry.max(1),
+            partitions: BTreeMap::new(),
+            retired_notice_at: BTreeMap::new(),
+            counters: PartitionBlobCounters::default(),
+        }
+    }
+
+    pub(crate) fn counters(&self) -> &PartitionBlobCounters {
+        &self.counters
+    }
+
+    pub(crate) fn copier(&self, partition: PartitionId) -> Option<&BlobCopier> {
+        match self.partitions.get(&partition) {
+            Some(PartitionSlot::Active(slot)) => Some(&slot.copier),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_retired(&self, partition: PartitionId) -> bool {
+        matches!(
+            self.partitions.get(&partition),
+            Some(PartitionSlot::Retired(_))
+        )
+    }
+
+    pub(crate) fn add_partition(
+        &mut self,
+        partition: PartitionId,
+        copier: BlobCopier,
+        record_bytes: Bytes,
+        first_view: u64,
+        pins: Option<&BlobPins>,
+    ) {
+        self.partitions.insert(
+            partition,
+            PartitionSlot::Active(Box::new(ActivePartition {
+                copier,
+                record_bytes,
+                first_view,
+            })),
+        );
+        self.retired_notice_at.retain(|&(p, _), _| p != partition);
+        if let Some(pins) = pins {
+            pins.set_active(partition, true);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_members(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        record: &GroupRecord,
+        record_bytes: Bytes,
+        role: MemberRole,
+        stint: u64,
+        view: u64,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), &'static str> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Ok(());
+        };
+        slot.record_bytes = record_bytes;
+        slot.first_view = record.first_view;
+        let mut raw = Vec::new();
+        slot.copier
+            .set_group_record(now, record, role, stint, view, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    pub(crate) fn set_proposed(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        epoch: u32,
+        proposed: Option<&Members>,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), &'static str> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Ok(());
+        };
+        let mut raw = Vec::new();
+        slot.copier.set_proposed(now, epoch, proposed, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    pub(crate) fn set_role(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        role: Role,
+        fence_view: u64,
+        loading_open_entry: bool,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return;
+        };
+        let mut raw = Vec::new();
+        slot.copier
+            .set_role(now, role, fence_view, loading_open_entry, &mut raw);
+        self.collect_outputs(partition, raw, out);
+    }
+
+    pub(crate) fn set_retired(
+        &mut self,
+        partition: PartitionId,
+        area: GroupArea,
+        pins: Option<&BlobPins>,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        if let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) {
+            let mut raw = Vec::new();
+            slot.copier.set_retired(area.record.epoch, &mut raw);
+            self.collect_outputs(partition, raw, out);
+        }
+        self.partitions
+            .insert(partition, PartitionSlot::Retired(area));
+        self.retired_notice_at.retain(|&(p, _), _| p != partition);
+        if let Some(pins) = pins {
+            pins.set_active(partition, false);
+        }
+    }
+
+    pub(crate) fn drop_partition(
+        &mut self,
+        partition: PartitionId,
+        pins: Option<&BlobPins>,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        if let Some(PartitionSlot::Active(mut slot)) = self.partitions.remove(&partition) {
+            let epoch = slot.copier.epoch();
+            let mut raw = Vec::new();
+            slot.copier.set_retired(epoch, &mut raw);
+            for item in raw {
+                if !matches!(
+                    item,
+                    BlobOutput::EpochNotice { .. } | BlobOutput::WholeReported { .. }
+                ) {
+                    out.copier_outputs.push((partition, item));
+                }
+            }
+        }
+        self.retired_notice_at.retain(|&(p, _), _| p != partition);
+        if let Some(pins) = pins {
+            pins.set_active(partition, false);
+        }
+    }
+
+    pub(crate) fn sync_whole_question(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        question: Option<&BlobWholeQuestion>,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return;
+        };
+        let mut raw = Vec::new();
+        slot.copier.sync_whole_question(now, question, &mut raw);
+        self.collect_outputs(partition, raw, out);
+    }
+
+    pub(crate) fn set_pin(&mut self, partition: PartitionId, lsn: Lsn) -> Result<(), Refusal> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Ok(());
+        };
+        slot.copier.set_pin(partition, lsn.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_offer(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        id: u64,
+        blob: BlobRef,
+        sha256: [u8; 32],
+        expires: u64,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), Refusal> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            self.counters.unknown_partition_offers_refused += 1;
+            return Err(Refusal::not_leader(
+                None,
+                "partition is not held on this node",
+            ));
+        };
+        let mut raw = Vec::new();
+        slot.copier
+            .offer(now, id, blob, sha256, expires, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    pub(crate) fn submit_load(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        id: u64,
+        blob: BlobRef,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), Refusal> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Err(Refusal::not_leader(
+                None,
+                "partition is not held on this node",
+            ));
+        };
+        let mut raw = Vec::new();
+        slot.copier.load(now, id, blob, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    pub(crate) fn submit_want(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        blob: BlobRef,
+        out: &mut PartitionBlobOutputs,
+    ) -> Result<(), Refusal> {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return Err(Refusal::not_leader(
+                None,
+                "partition is not held on this node",
+            ));
+        };
+        let mut raw = Vec::new();
+        slot.copier.want(now, blob, &mut raw)?;
+        self.collect_outputs(partition, raw, out);
+        Ok(())
+    }
+
+    /// Routes one decoded peer [`BlobMessage`] to its target partition.
+    /// Returns `true` if the partition was known (active or retired) and
+    /// `false` if the partition is unheld and the frame was dropped silently.
+    pub(crate) fn deliver_peer(
+        &mut self,
+        now: Nanos,
+        message: BlobMessage,
+        out: &mut PartitionBlobOutputs,
+    ) -> bool {
+        let partition = message.partition;
+        match self.partitions.get_mut(&partition) {
+            None => {
+                self.counters.unknown_partition_drops += 1;
+                false
+            }
+            Some(PartitionSlot::Retired(area)) => {
+                if let Some(notice) =
+                    retired_blob_notice(self.cluster_id, partition, area, &message)
+                {
+                    let key = (partition, message.from);
+                    let allowed = self
+                        .retired_notice_at
+                        .get(&key)
+                        .is_none_or(|&t| now >= t.saturating_add(self.notice_retry));
+                    if allowed {
+                        let cap = (MAX_REPLICAS as usize) * 8;
+                        if !self.retired_notice_at.contains_key(&key)
+                            && self.retired_notice_at.len() >= cap
+                        {
+                            let retry = self.notice_retry;
+                            self.retired_notice_at
+                                .retain(|_, t| now < t.saturating_add(retry));
+                            if self.retired_notice_at.len() >= cap
+                                && let Some((&oldest, _)) =
+                                    self.retired_notice_at.iter().min_by_key(|&(_, t)| *t)
+                            {
+                                self.retired_notice_at.remove(&oldest);
+                            }
+                        }
+                        self.retired_notice_at.insert(key, now);
+                        self.counters.retired_epoch_notices += 1;
+                        out.epoch_notices.push((message.from, notice));
+                    }
+                }
+                true
+            }
+            Some(PartitionSlot::Active(slot)) => {
+                let mut raw = Vec::new();
+                slot.copier.receive(now, message, &mut raw);
+                self.collect_outputs(partition, raw, out);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn store_done(
+        &mut self,
+        now: Nanos,
+        partition: PartitionId,
+        op_id: BlobOpId,
+        done: BlobDone,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
+            return;
+        };
+        let mut raw = Vec::new();
+        slot.copier.store_done(now, op_id, done, &mut raw);
+        self.collect_outputs(partition, raw, out);
+    }
+
+    pub(crate) fn tick(&mut self, now: Nanos, out: &mut PartitionBlobOutputs) {
+        let active_parts: Vec<PartitionId> = self
+            .partitions
+            .iter()
+            .filter_map(|(&p, slot)| matches!(slot, PartitionSlot::Active(_)).then_some(p))
+            .collect();
+        for partition in active_parts {
+            let mut raw = Vec::new();
+            if let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) {
+                slot.copier.tick(now, &mut raw);
+            }
+            self.collect_outputs(partition, raw, out);
+        }
+    }
+
+    fn collect_outputs(
+        &mut self,
+        partition: PartitionId,
+        raw: Vec<BlobOutput>,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        let notice_meta = match self.partitions.get(&partition) {
+            Some(PartitionSlot::Active(slot)) => Some((
+                slot.copier.epoch(),
+                slot.copier.stint(),
+                slot.first_view,
+                slot.record_bytes.clone(),
+            )),
+            _ => None,
+        };
+        for item in raw {
+            match item {
+                BlobOutput::EpochNotice { to } => {
+                    if let Some((epoch, stint, first_view, ref record_bytes)) = notice_meta {
+                        self.counters.active_epoch_notices += 1;
+                        out.epoch_notices.push((
+                            to,
+                            Message {
+                                cluster_id: self.cluster_id,
+                                partition,
+                                from: self.self_node,
+                                epoch,
+                                stint,
+                                view: first_view,
+                                body: Body::Epoch {
+                                    record: record_bytes.clone(),
+                                },
+                            },
+                        ));
+                    }
+                }
+                BlobOutput::WholeReported {
+                    epoch,
+                    view,
+                    node,
+                    stint,
+                    nonce,
+                } => {
+                    out.whole_reports.push(PartitionWholeReport {
+                        partition,
+                        epoch,
+                        view,
+                        node,
+                        stint,
+                        nonce,
+                    });
+                }
+                other => out.copier_outputs.push((partition, other)),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2329,6 +2835,9 @@ mod tests {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: zr_cluster::BlobBody::Have {
                 scope: 0,
@@ -2352,6 +2861,182 @@ mod tests {
         assert!(g.push_peer(msg.clone(), 20));
         assert!(!g.push_peer(msg, 20));
         assert_eq!(g.inbox_counts(), (3, 2));
+    }
+
+    #[test]
+    fn partition_blob_hub_enforces_unknown_partition_primary_binding_multi_partition_and_retired_notices()
+     {
+        use zr_cluster::{AreaMark, BlobBody, BlobConfig, BlobMembers, BlobStart, Member};
+
+        assert_eq!(LAST_BLOB_TAG, BlobMessage::LAST_TAG);
+        assert_eq!(LAST_BLOB_TAG, 72);
+        assert!(tracks_sync(true));
+        assert!(!tracks_sync(false));
+
+        let pins = BlobPins::new(3);
+        pins.raise(0, Timestamp(100));
+        pins.raise(1, Timestamp(50));
+        pins.raise(2, Timestamp(20));
+        assert_eq!(pins.horizon(), Timestamp(20));
+
+        let mut hub = PartitionBlobHub::new(7, 0, 10_000_000);
+        let rec0 = GroupRecord::formation(
+            Members::from_vec(vec![
+                Member::formation(0),
+                Member::formation(1),
+                Member::formation(2),
+            ])
+            .unwrap(),
+        );
+        let rec1 = GroupRecord::formation(
+            Members::from_vec(vec![Member::formation(0), Member::formation(3)]).unwrap(),
+        );
+
+        let cfg0 = BlobConfig::new(7, 0, 1);
+        let c0 = BlobCopier::new(
+            cfg0,
+            0,
+            BlobMembers::from_members(&rec0.members).unwrap(),
+            BlobStart::Whole,
+        )
+        .unwrap();
+        let cfg1 = BlobConfig::new(7, 0, 2);
+        let c1 = BlobCopier::new(
+            cfg1,
+            1,
+            BlobMembers::from_members(&rec1.members).unwrap(),
+            BlobStart::Whole,
+        )
+        .unwrap();
+        hub.add_partition(0, c0, rec0.to_bytes(), 0, Some(&pins));
+        hub.add_partition(1, c1, rec1.to_bytes(), 0, Some(&pins));
+        // Partition 2 is not held on this node.
+        pins.set_active(2, false);
+        assert_eq!(pins.horizon(), Timestamp(50));
+
+        let blob = BlobRef {
+            hash: [0xAB; 32],
+            len: 16,
+        };
+        let sha = [0xCD; 32];
+        let mut out = PartitionBlobOutputs::default();
+
+        // Unknown/unheld partition peer message is dropped silently and counted,
+        // never routed to partition 0.
+        let unknown_msg = BlobMessage {
+            cluster_id: 7,
+            partition: 2,
+            from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
+            ask: 1,
+            body: BlobBody::Want { blob, offset: 0 },
+        };
+        assert!(!hub.deliver_peer(0, unknown_msg, &mut out));
+        assert_eq!(hub.counters().unknown_partition_drops, 1);
+        assert!(out.copier_outputs.is_empty());
+        assert!(out.epoch_notices.is_empty());
+
+        // Upload targeting unheld partition 2 is refused with NotLeader (never
+        // routed onto partition 0).
+        let err = hub
+            .submit_offer(0, 2, 1, blob, sha, 0, &mut out)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::NotLeader);
+        assert_eq!(hub.counters().unknown_partition_offers_refused, 1);
+
+        // Before `Role::Primary`, backup partition 0 refuses uploads with NotLeader.
+        let err = hub
+            .submit_offer(0, 0, 1, blob, sha, 0, &mut out)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::NotLeader);
+
+        // Primary while `loading_open_entry == true` refuses with Overloaded.
+        hub.set_role(0, 0, Role::Primary, 1, true, &mut out);
+        let err = hub
+            .submit_offer(0, 0, 1, blob, sha, 0, &mut out)
+            .unwrap_err();
+        assert_eq!(err.code, RefusalCode::Overloaded);
+
+        // Once ready, partition 0 accepts its offer while partition 1 (still
+        // Backup) refuses independently — same blob is counted independently
+        // per partition.
+        hub.set_role(0, 0, Role::Primary, 1, false, &mut out);
+        hub.submit_offer(0, 0, 1, blob, sha, 0, &mut out).unwrap();
+        assert_eq!(hub.copier(0).unwrap().open_offers(), 1);
+        assert_eq!(
+            hub.submit_offer(0, 1, 2, blob, sha, 0, &mut out)
+                .unwrap_err()
+                .code,
+            RefusalCode::NotLeader
+        );
+        hub.set_role(0, 1, Role::Primary, 2, false, &mut out);
+        hub.submit_offer(0, 1, 2, blob, sha, 0, &mut out).unwrap();
+        assert_eq!(hub.copier(1).unwrap().open_offers(), 1);
+        assert_eq!(hub.copier(0).unwrap().open_offers(), 1);
+
+        // Retiring partition 1 drops its live copier into a stateless retired
+        // slot, marks partition 1 inactive in BlobPins (unblocking horizon to
+        // partition 0's 100), refuses new offers, and answers lower-epoch peer
+        // blob frames with a Body::Epoch notice carrying the retiring record.
+        let retired_rec = GroupRecord {
+            epoch: 2,
+            q: 10,
+            hash: 0x5555,
+            first_view: 3,
+            members: Members::from_vec(vec![Member::formation(3)]).unwrap(),
+        };
+        let retired_area = GroupArea {
+            role: MemberRole::Retired,
+            mark: AreaMark::None,
+            node: 0,
+            stint: 0,
+            record: retired_rec.clone(),
+        };
+        out = PartitionBlobOutputs::default();
+        hub.set_retired(1, retired_area, Some(&pins), &mut out);
+        assert!(hub.is_retired(1));
+        assert!(!pins.is_active(1));
+        assert_eq!(pins.horizon(), Timestamp(100));
+        assert!(out.copier_outputs.iter().any(|(p, o)| {
+            *p == 1
+                && matches!(
+                    o,
+                    BlobOutput::TimedOut { id: 2, refusal, .. } if refusal.code == RefusalCode::NotLeader
+                )
+        }));
+        assert_eq!(
+            hub.submit_offer(10, 1, 3, blob, sha, 0, &mut out)
+                .unwrap_err()
+                .code,
+            RefusalCode::NotLeader
+        );
+
+        out = PartitionBlobOutputs::default();
+        let old_epoch_msg = BlobMessage {
+            cluster_id: 7,
+            partition: 1,
+            from: 3,
+            epoch: 1,
+            stint: 0,
+            view: 1,
+            ask: 9,
+            body: BlobBody::Want { blob, offset: 0 },
+        };
+        assert!(hub.deliver_peer(20_000_000, old_epoch_msg, &mut out));
+        assert_eq!(hub.counters().retired_epoch_notices, 1);
+        assert_eq!(out.epoch_notices.len(), 1);
+        let (to, notice) = &out.epoch_notices[0];
+        assert_eq!(*to, 3);
+        assert_eq!(notice.epoch, 2);
+        assert_eq!(notice.partition, 1);
+        assert_eq!(
+            notice.body,
+            Body::Epoch {
+                record: retired_rec.to_bytes(),
+            }
+        );
     }
 }
 
