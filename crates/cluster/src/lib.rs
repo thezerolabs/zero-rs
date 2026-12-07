@@ -78,8 +78,8 @@ pub use blob::{
 };
 pub use config::{
     Config, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
-    DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, MAX_REPLICAS, MemoryAcks, MemoryQuorum,
-    OnLoss, QueryMode,
+    DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, MAX_REPLICAS,
+    MIN_ELECTION_HEARTBEAT_RATIO, MemoryAcks, MemoryQuorum, OnLoss, QueryMode,
 };
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
 pub use members::{
@@ -99,6 +99,84 @@ pub use members::{
 pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
 pub use replica::{
     BatchState, Counters, IncarnationCause, IncarnationChange, LAST_VIEW, MemoryStats, Output,
-    Replica, Role,
+    Replica, Role, TransferError, TransferStatus,
 };
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};
+
+/// Plans leadership transfers to spread partition primaries evenly across
+/// eligible nodes using [`zr_core::placement::preferred_leaders`].
+///
+/// Seeds a copy of `lists` with `current_primaries` (ignoring any leader not
+/// present in that partition's member list), computes the preferred leader for
+/// each partition under `marks`, and returns every `(partition, target_node)`
+/// pair in ascending partition order whose current primary differs from the
+/// preferred leader.
+///
+/// Partitions without a known current primary or without an eligible preferred
+/// leader are omitted because leadership transfer must be initiated on the
+/// partition's active primary.
+pub fn plan_leader_transfers(
+    cluster_id: u64,
+    lists: &zr_core::placement::Lists,
+    marks: &zr_core::placement::Marks,
+    current_primaries: &[Option<u16>],
+) -> Vec<(u32, u16)> {
+    let mut seeded = lists.clone();
+    for p in 0..seeded.partitions() {
+        let cur = current_primaries.get(p as usize).copied().flatten();
+        let valid = cur.filter(|node| seeded.members(p).contains(node));
+        let _ = seeded.set_leader(p, valid);
+    }
+    let chosen = zr_core::placement::preferred_leaders(cluster_id, &seeded, marks);
+    let mut plan = Vec::new();
+    for p in 0..seeded.partitions() {
+        let Some(cur) = current_primaries.get(p as usize).copied().flatten() else {
+            continue;
+        };
+        if let Some(target) = chosen.get(p)
+            && target != cur
+        {
+            plan.push((p, target));
+        }
+    }
+    plan
+}
+
+/// Plans leadership transfers to drain `drain_node` so it leads zero
+/// partitions, spreading its partitions evenly across the remaining eligible
+/// members via [`zr_core::placement::preferred_leaders`].
+///
+/// Marks `drain_node` draining in a copy of `marks` and returns every
+/// `(partition, target_node)` pair whose current primary is `drain_node` and
+/// whose preferred replacement differs from `drain_node`.
+pub fn plan_drain_transfers(
+    cluster_id: u64,
+    lists: &zr_core::placement::Lists,
+    marks: &zr_core::placement::Marks,
+    drain_node: u16,
+    current_primaries: &[Option<u16>],
+) -> Vec<(u32, u16)> {
+    let mut drain_marks = marks.clone();
+    let (version, counter, caught_up, unheard) = match drain_marks.get(drain_node) {
+        Some(prev) => (
+            prev.version().saturating_add(1),
+            prev.counter().saturating_add(1),
+            prev.caught_up(),
+            prev.unheard().to_vec(),
+        ),
+        None => (1, 1, true, Vec::new()),
+    };
+    let Ok(entry) =
+        zr_core::placement::NodeEntry::new(drain_node, version, counter, true, caught_up, unheard)
+    else {
+        return Vec::new();
+    };
+    drain_marks.insert(entry);
+    plan_leader_transfers(cluster_id, lists, &drain_marks, current_primaries)
+        .into_iter()
+        .filter(|&(p, target)| {
+            current_primaries.get(p as usize).copied().flatten() == Some(drain_node)
+                && target != drain_node
+        })
+        .collect()
+}

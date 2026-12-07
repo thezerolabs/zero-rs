@@ -34,6 +34,14 @@ pub const DEFAULT_MEMORY_CLEAN_AFTER: Nanos = 60_000_000_000;
 /// incarnation changes on the same partition (1 hour).
 pub const DEFAULT_INCARNATION_AUTO_WINDOW_MS: u64 = 3_600_000;
 
+/// Minimum ratio of [`Config::election_timeout`] to [`Config::heartbeat`].
+///
+/// Setting `election_timeout` below `2 * heartbeat` would allow a single
+/// delayed heartbeat to trigger an election; production deployments should
+/// ordinarily leave further headroom (for example `5 * heartbeat` to
+/// `10 * heartbeat`).
+pub const MIN_ELECTION_HEARTBEAT_RATIO: u64 = 2;
+
 /// How a view-change collector acts when `f + 1` clean `DoViewChange` messages
 /// arrive for its view but fewer than `k` come from replicas that kept memory.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -178,8 +186,14 @@ pub struct Config {
     pub heartbeat: Nanos,
     /// How long a backup waits to hear from its primary before it starts a
     /// view change, and how long a view change may take before the next is
-    /// started. Each wait is drawn between this and twice this.
+    /// started. Each wait is drawn between this and twice this. Must be at
+    /// least [`MIN_ELECTION_HEARTBEAT_RATIO`] times [`Self::heartbeat`].
     pub election_timeout: Nanos,
+    /// Optional upper bound on how long a primary drains commands while waiting
+    /// for a leadership transfer target to catch up before aborting the
+    /// transfer and resuming normal writes. `None` uses twice
+    /// [`Self::election_timeout`]; `Some(0)` is refused by [`Config::check`].
+    pub transfer_timeout: Option<Nanos>,
     /// How long a request to a peer (for headers, a batch or a recovery) is
     /// waited on before it is sent again, to another peer when there is one.
     pub request_timeout: Nanos,
@@ -292,6 +306,7 @@ impl Config {
             seed,
             heartbeat: 50_000_000,
             election_timeout: 500_000_000,
+            transfer_timeout: None,
             request_timeout: 100_000_000,
             scrub_interval: 10_000_000,
             pipeline: 64,
@@ -343,6 +358,14 @@ impl Config {
         }
     }
 
+    /// Effective timeout for an in-flight leadership transfer drain:
+    /// [`Self::transfer_timeout`] if explicitly set, otherwise twice
+    /// [`Self::election_timeout`].
+    pub fn transfer_timeout_in_force(&self) -> Nanos {
+        self.transfer_timeout
+            .unwrap_or_else(|| self.election_timeout.saturating_mul(2))
+    }
+
     /// Checks configuration fields that do not depend on a formation member
     /// list (used when membership comes from a durable superblock record).
     pub(crate) fn check_common(&self) -> Result<(), &'static str> {
@@ -354,14 +377,15 @@ impl Config {
         }
         if self.heartbeat == 0
             || self.election_timeout == 0
+            || self.transfer_timeout == Some(0)
             || self.request_timeout == 0
             || self.memory_clean_after == 0
             || self.incarnation_auto_window_ms == 0
         {
             return Err("a timeout is zero");
         }
-        if self.election_timeout <= self.heartbeat {
-            return Err("the election timeout is not longer than the heartbeat");
+        if self.election_timeout < self.heartbeat.saturating_mul(MIN_ELECTION_HEARTBEAT_RATIO) {
+            return Err("the election timeout must be at least twice the heartbeat");
         }
         if self.pipeline == 0
             || self.max_batches == 0
@@ -519,5 +543,24 @@ mod tests {
         );
         c.max_batch_bytes = GROUP_BATCH;
         assert_eq!(c.check(), Ok(()));
+    }
+
+    #[test]
+    fn election_timeout_enforces_lower_bound_against_heartbeat_and_transfer_timeout() {
+        let mut c = Config::new(1, 0, 0, 3, 0);
+        c.heartbeat = 50_000_000;
+        c.election_timeout = c.heartbeat * MIN_ELECTION_HEARTBEAT_RATIO - 1;
+        assert!(c.check().is_err());
+
+        c.election_timeout = c.heartbeat * MIN_ELECTION_HEARTBEAT_RATIO;
+        assert_eq!(c.check(), Ok(()));
+        assert_eq!(c.transfer_timeout_in_force(), 2 * c.election_timeout);
+
+        c.transfer_timeout = Some(0);
+        assert!(c.check().is_err());
+
+        c.transfer_timeout = Some(250_000_000);
+        assert_eq!(c.check(), Ok(()));
+        assert_eq!(c.transfer_timeout_in_force(), 250_000_000);
     }
 }

@@ -51,6 +51,7 @@
 //!   peer named, and the batches after come from the peer as usual.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -301,7 +302,67 @@ pub struct Counters {
     pub incarnation_changes_auto: u64,
     /// Incarnation changes decided under the operator's `accept_loss` quorum.
     pub incarnation_changes_operator: u64,
+    /// Leadership transfers initiated by [`Replica::transfer_leadership`].
+    pub leadership_transfers_started: u64,
+    /// Leadership transfers that drained the target and entered the target's view.
+    pub leadership_transfers_handed_off: u64,
+    /// Leadership transfers aborted because the target did not catch up in time.
+    pub leadership_transfers_timed_out: u64,
 }
+
+/// Outcome of an accepted [`Replica::transfer_leadership`] call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransferStatus {
+    /// This primary stopped accepting new writes, is draining pending batches
+    /// to `target`, and will step down into `view` once `target` holds every
+    /// committed batch.
+    Started {
+        /// The voting member that will lead `view`.
+        target: u16,
+        /// The smallest view strictly above the current view mapped to `target`.
+        view: u64,
+    },
+    /// The requested target is already the active primary of this partition.
+    AlreadyLeader,
+}
+
+/// Why [`Replica::transfer_leadership`] refused to start a leadership transfer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TransferError {
+    /// This replica is not currently an active normal-status primary.
+    NotPrimary,
+    /// The requested target is not a voting member of the active epoch.
+    UnknownTarget,
+    /// Another leadership transfer is already draining on this primary.
+    Busy,
+    /// A membership change or open marked group entry is currently in flight.
+    ChangeInProgress,
+    /// No view number up to [`LAST_VIEW`] remains after the current view for
+    /// the target member.
+    ViewExhausted,
+}
+
+impl fmt::Display for TransferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TransferError::NotPrimary => {
+                f.write_str("this replica is not the active primary of the partition")
+            }
+            TransferError::UnknownTarget => {
+                f.write_str("the leadership transfer target is not a voting member")
+            }
+            TransferError::Busy => f.write_str("a leadership transfer is already in progress"),
+            TransferError::ChangeInProgress => {
+                f.write_str("cannot transfer leadership while a membership change is in progress")
+            }
+            TransferError::ViewExhausted => {
+                f.write_str("no higher view number remains for the target member")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransferError {}
 
 /// How an incarnation-change waiver was authorised by the view-change collector.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -659,6 +720,23 @@ struct Transfer {
     wait_until: Nanos,
     /// Higher-epoch notice under which this cross-epoch snapshot is fetched.
     notice: Option<(GroupRecord, Bytes)>,
+    /// True when fetching a replacement snapshot because local snapshots no
+    /// longer cover [`Replica::base`] (D376), allowing installation at
+    /// `id.base == self.log.base()` when the base chain hash matches.
+    local_repair: bool,
+}
+
+/// In-flight graceful leadership transfer on an active primary.
+#[derive(Copy, Clone, Debug)]
+struct LeadershipTransfer {
+    target: u16,
+    target_pos: usize,
+    next_view: u64,
+    /// Heartbeat round emitted when the transfer started; `target` must answer
+    /// at least this round so a dead target with stale acks never triggers a
+    /// blind step-down.
+    probe_round: u64,
+    started_at: Nanos,
 }
 
 /// Strict two-phase durable state of an R4 epoch adoption.
@@ -1480,6 +1558,17 @@ pub struct Replica {
     snap_sent: Vec<Option<(u64, u64)>>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
+    /// Active graceful leadership transfer draining writes toward a target.
+    leadership_transfer: Option<LeadershipTransfer>,
+    /// Set by [`Replica::need_snapshot`] when local snapshots no longer cover
+    /// `self.log.base()`; cleared once a peer snapshot at `>= base` installs or
+    /// a local snapshot at `>= base` is saved.
+    snapshot_needed: bool,
+    /// Round-robin peer cursor used by local snapshot repair retries.
+    snap_repair_peer: usize,
+    /// Earliest monotonic time the next local snapshot repair attempt may start
+    /// after a peer fails to supply a usable snapshot.
+    snap_repair_wait_until: Nanos,
     /// Batches kept on disk past `log.head()` on an unanchored replica until
     /// judged against the primary's headers.
     past: BTreeMap<u64, PastEntry>,
@@ -1862,6 +1951,10 @@ impl Replica {
             slots: vec![Slot::Empty; n],
             snap_sent: vec![None; n],
             transfer: None,
+            leadership_transfer: None,
+            snapshot_needed: false,
+            snap_repair_peer: 0,
+            snap_repair_wait_until: 0,
             past: BTreeMap::new(),
             recorded: None,
             wall_ms: 0,
@@ -4135,6 +4228,7 @@ impl Replica {
             installing: false,
             wait_until: now,
             notice: Some((rec, raw)),
+            local_repair: false,
         });
     }
 
@@ -4496,6 +4590,7 @@ impl Replica {
         self.lost_memory = false;
         self.lost_goal = None;
         self.not_exposed_noted = None;
+        self.leadership_transfer = None;
         self.reset_tables_for_members(now);
         // R8: view belongs to the epoch and may be lower than the old epoch's view.
         self.view = self.record.first_view;
@@ -4507,6 +4602,7 @@ impl Replica {
         self.view_head = self.commit;
         self.advance_held();
         if let Some(lsn) = ad.install_lsn {
+            self.snapshot_needed = false;
             self.readable = self.readable.max(ad.base_at);
             self.base_after = self.done_seq;
             self.issue(DiskOp::Release { upto: ad.base_at }, Pending::Release, out);
@@ -4797,8 +4893,12 @@ impl Replica {
                     && !t.installing
                 {
                     // The store has no room for it.
+                    let local_repair = t.local_repair;
                     self.counters.transfers_restarted += 1;
                     self.transfer = None;
+                    if local_repair {
+                        self.note_snap_repair_retry(now);
+                    }
                 }
             }
             Pending::SnapInstall(id) => {
@@ -4807,8 +4907,12 @@ impl Replica {
                         self.installed(now, id, out);
                     } else {
                         // The store found it damaged: it is asked for again.
+                        let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
                         self.counters.transfers_restarted += 1;
                         self.transfer = None;
+                        if local_repair {
+                            self.note_snap_repair_retry(now);
+                        }
                     }
                 }
             }
@@ -4852,6 +4956,7 @@ impl Replica {
             || self.status == Status::Crossing
             || self.adopting.is_some()
             || self.pair_recovery.is_some()
+            || self.snapshot_needed
         {
             return;
         }
@@ -4952,6 +5057,48 @@ impl Replica {
     /// released is sent it.
     pub fn snapshot_saved(&mut self, lsn: Lsn) {
         self.snapshot = self.snapshot.max(lsn.0);
+        if self.log.base() > 0 && lsn.0 >= self.log.base() {
+            self.snapshot_needed = false;
+        }
+    }
+
+    /// Tells the replica that its standby or keeper found no intact local
+    /// snapshot at or above [`Replica::base`], so it must fetch a replacement
+    /// snapshot from a peer before local state can resume (D376).
+    ///
+    /// Clears any locally advertised snapshot position so damaged files are
+    /// never offered to peers, and begins or continues a peer snapshot
+    /// transfer through the existing `SnapRequest` / `InstallSnap` path.
+    /// Returns `false` when no peer snapshot recovery is possible (for
+    /// example, a single-node group, a stopped or retired replica, or a log
+    /// whose base is still `0`).
+    pub fn need_snapshot(&mut self, now: Nanos, out: &mut Vec<Output>) -> bool {
+        self.last_now = self.last_now.max(now);
+        if self.log.base() == 0
+            || !self.has_peers()
+            || self.member_role == MemberRole::Retired
+            || self.status == Status::Stopped
+            || self.idle
+        {
+            return false;
+        }
+        self.snapshot = 0;
+        self.snapshot_needed = true;
+        if self.transfer.is_none()
+            && self.status != Status::Crossing
+            && self.adopting.is_none()
+            && now >= self.snap_repair_wait_until
+        {
+            self.start_local_snapshot_repair(now);
+            self.transfer_progress(now, out);
+        }
+        true
+    }
+
+    /// Whether the replica is currently waiting for a peer replacement
+    /// snapshot requested via [`Replica::need_snapshot`].
+    pub fn needs_snapshot(&self) -> bool {
+        self.snapshot_needed
     }
 
     /// Sets the wall-clock time in milliseconds since the Unix epoch from the
@@ -5066,6 +5213,7 @@ impl Replica {
         }
         if self.log.has_marked_after(self.commit.max(self.record.q))
             || self.adopting.is_some()
+            || self.leadership_transfer.is_some()
             || self
                 .pending_change
                 .as_ref()
@@ -5163,6 +5311,131 @@ impl Replica {
         Ok(h.last())
     }
 
+    /// Initiates a graceful leadership transfer to `target` without new peer
+    /// wire tags: stops accepting new writes (`Overloaded`), probes and drains
+    /// committed batches until `target` durably acknowledges up to the log
+    /// head, and then moves to the smallest view strictly above the current
+    /// view mapped to `target` via `StartViewChange`.
+    ///
+    /// If `target` fails to catch up and answer within
+    /// [`Config::transfer_timeout_in_force`], the transfer aborts cleanly and
+    /// this primary resumes taking writes.
+    pub fn transfer_leadership(
+        &mut self,
+        target: u16,
+        now: Nanos,
+        out: &mut Vec<Output>,
+    ) -> Result<TransferStatus, TransferError> {
+        self.last_now = self.last_now.max(now);
+        if self.status != Status::Normal
+            || !self.is_primary()
+            || self.member_role != MemberRole::Member
+            || !self.anchored
+            || self.adopting.is_some()
+            || self.crossing.is_some()
+            || self.idle
+        {
+            return Err(TransferError::NotPrimary);
+        }
+        if self.leadership_transfer.is_some() {
+            return Err(TransferError::Busy);
+        }
+        if target == self.cfg.replica {
+            return Ok(TransferStatus::AlreadyLeader);
+        }
+        if self.pending_change.is_some()
+            || self.open_entry.is_some()
+            || self.loading_open_entry.is_some()
+            || self.log.has_marked_after(self.commit.max(self.record.q))
+        {
+            return Err(TransferError::ChangeInProgress);
+        }
+        let Some(target_pos) = self.members.position_of_node(target) else {
+            return Err(TransferError::UnknownTarget);
+        };
+        let Some(next_view) = self.next_view_for_pos(target_pos) else {
+            return Err(TransferError::ViewExhausted);
+        };
+        // Send an immediate heartbeat so `target` answers with a fresh
+        // `PrepareOk` carrying `probe_round` (and begins fetching any tail it
+        // lacks) without waiting for the next heartbeat interval.
+        self.heartbeat(now, out);
+        self.leadership_transfer = Some(LeadershipTransfer {
+            target,
+            target_pos,
+            next_view,
+            probe_round: self.round,
+            started_at: now,
+        });
+        self.counters.leadership_transfers_started += 1;
+        Ok(TransferStatus::Started {
+            target,
+            view: next_view,
+        })
+    }
+
+    /// Cancels an active graceful leadership transfer drain on this primary,
+    /// resuming normal write admission immediately. Returns whether a transfer
+    /// was active.
+    pub fn cancel_transfer(&mut self) -> bool {
+        self.leadership_transfer.take().is_some()
+    }
+
+    /// The target node of an active leadership transfer drain, if any.
+    pub fn transferring_to(&self) -> Option<u16> {
+        self.leadership_transfer.map(|lt| lt.target)
+    }
+
+    /// Smallest view strictly above `self.view` whose primary is the member at
+    /// position `target_pos`, or `None` if past [`LAST_VIEW`].
+    fn next_view_for_pos(&self, target_pos: usize) -> Option<u64> {
+        let n = self.members.len() as u64;
+        if n == 0 || target_pos >= self.members.len() {
+            return None;
+        }
+        let start = self.view.checked_add(1)?;
+        let rem = start % n;
+        let want = target_pos as u64;
+        let delta = (want + n - rem) % n;
+        let view = start.checked_add(delta)?;
+        (view <= LAST_VIEW).then_some(view)
+    }
+
+    /// Advances an active leadership transfer drain: aborts on timeout, or
+    /// steps into `next_view` once every batch is durably committed and
+    /// acknowledged by `target` on a round sent after the transfer started.
+    fn leadership_transfer_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let Some(lt) = self.leadership_transfer else {
+            return;
+        };
+        if self.status != Status::Normal
+            || !self.is_primary()
+            || self.adopting.is_some()
+            || self.crossing.is_some()
+        {
+            self.leadership_transfer = None;
+            return;
+        }
+        let limit = self.cfg.transfer_timeout_in_force();
+        if now >= lt.started_at.saturating_add(limit) {
+            self.leadership_transfer = None;
+            self.counters.leadership_transfers_timed_out += 1;
+            return;
+        }
+        let head = self.log.head();
+        let caught_up = self.writes == 0
+            && self.commit >= head
+            && self.commit >= self.commit_mem
+            && self.acks.get(lt.target_pos).copied().unwrap_or(0) >= head
+            && self.rounds.get(lt.target_pos).copied().unwrap_or(0) >= lt.probe_round;
+        if caught_up {
+            let next_view = lt.next_view;
+            self.leadership_transfer = None;
+            self.counters.leadership_transfers_handed_off += 1;
+            self.start_view_change(now, next_view, out);
+        }
+    }
+
     /// Registers a single-step membership `change` at the primary (in memory
     /// only) with maximum head-hold duration `hold` (`0` to [`MAX_CHANGE_HOLD`]).
     ///
@@ -5193,6 +5466,9 @@ impl Replica {
             return Err(ChangeError::NotPrimary {
                 leader: self.leader(),
             });
+        }
+        if self.leadership_transfer.is_some() {
+            return Err(ChangeError::AnotherInProgress);
         }
         if let Some(pending) = &self.pending_change {
             if pending.handed_out.is_some() {
@@ -6200,6 +6476,9 @@ impl Replica {
     /// primary's: the primary itself, or a backup that has accepted the
     /// primary's log and holds all it has been shown of it.
     pub fn settled(&self) -> bool {
+        if self.snapshot_needed || self.leadership_transfer.is_some() {
+            return false;
+        }
         match self.status {
             Status::Normal if self.is_primary() => true,
             Status::Normal => {
@@ -7572,6 +7851,7 @@ impl Replica {
         }
         self.peer_heard.fill(None);
         self.continued_from = None;
+        self.leadership_transfer = None;
         for r in self.reads.drain(..) {
             out.push(Output::ReadFailed {
                 id: r.id,
@@ -7673,6 +7953,7 @@ impl Replica {
                     self.ensure_open_entry(out);
                     self.update_change_progress(now, out);
                     self.try_commit(now, out);
+                    self.leadership_transfer_progress(now, out);
                 } else {
                     self.sync_progress(now, out);
                     self.check_view_incarnation(out);
@@ -7692,6 +7973,14 @@ impl Replica {
             return;
         }
         self.request_repairs(now, out);
+        if self.snapshot_needed
+            && self.transfer.is_none()
+            && self.status != Status::Crossing
+            && self.adopting.is_none()
+            && now >= self.snap_repair_wait_until
+        {
+            self.start_local_snapshot_repair(now);
+        }
         self.transfer_progress(now, out);
         self.advance_readable();
         self.maybe_clear_exposure_for_shutdown(out);
@@ -12059,8 +12348,14 @@ impl Replica {
             return;
         }
         if let Some(t) = self.transfer.as_mut() {
-            t.need = t.need.max(need);
-            return;
+            if t.local_repair && !t.installing && t.id.is_none() && t.source != source {
+                // Upgrade an unstarted local snapshot repair to the peer whose
+                // log moved past ours.
+            } else {
+                t.need = t.need.max(need);
+                t.local_repair = false;
+                return;
+            }
         }
         self.transfer = Some(Transfer {
             source,
@@ -12073,6 +12368,60 @@ impl Replica {
             installing: false,
             wait_until: now,
             notice: None,
+            local_repair: false,
+        });
+    }
+
+    /// Rotates to the next voting peer after a failed local snapshot repair
+    /// attempt and backs off for one `request_timeout`.
+    fn note_snap_repair_retry(&mut self, now: Nanos) {
+        self.snap_repair_peer = self.snap_repair_peer.wrapping_add(1);
+        self.snap_repair_wait_until = now.saturating_add(self.cfg.request_timeout);
+    }
+
+    /// Starts a peer snapshot transfer to replace damaged or missing local
+    /// snapshots covering `self.log.base()` (D376).
+    fn start_local_snapshot_repair(&mut self, now: Nanos) {
+        let base = self.log.base();
+        if base == 0
+            || !self.has_peers()
+            || self.transfer.is_some()
+            || self.member_role == MemberRole::Retired
+            || self.status == Status::Stopped
+            || self.status == Status::Crossing
+            || self.adopting.is_some()
+            || self.idle
+        {
+            return;
+        }
+        let n = self.members.len();
+        let start = self
+            .me_pos
+            .map_or(0, |p| p + 1)
+            .wrapping_add(self.snap_repair_peer);
+        let mut source = None;
+        for step in 0..n {
+            let candidate = self.members.node((start + step) % n);
+            if candidate != self.cfg.replica {
+                source = Some(candidate);
+                break;
+            }
+        }
+        let Some(source) = source else {
+            return;
+        };
+        self.transfer = Some(Transfer {
+            source,
+            need: base,
+            id: None,
+            written: 0,
+            ahead: BTreeMap::new(),
+            asked: None,
+            idle: 0,
+            installing: false,
+            wait_until: now,
+            notice: None,
+            local_repair: true,
         });
     }
 
@@ -12089,8 +12438,10 @@ impl Replica {
         let refused = self
             .transfer
             .as_ref()
-            .and_then(|t| t.id)
-            .is_some_and(|id| self.would_refuse(id.base));
+            .and_then(|t| t.id.map(|id| (id, t.local_repair)))
+            .is_some_and(|(id, local_repair)| {
+                (!local_repair || id.base > base) && self.would_refuse(id.base)
+            });
         let Some(t) = self.transfer.as_mut() else {
             return;
         };
@@ -12116,7 +12467,9 @@ impl Replica {
             }
             return;
         }
-        if t.need <= base {
+        if (!t.local_repair && t.need <= base)
+            || (t.local_repair && (!self.snapshot_needed || base == 0))
+        {
             // Released or installed since: no longer needed.
             self.transfer = None;
             return;
@@ -12126,16 +12479,24 @@ impl Replica {
         {
             // Begun as a backup by a replica that leads now: a primary takes
             // no snapshot past its commit point (D377).
+            let local_repair = t.local_repair;
             self.counters.transfers_restarted += 1;
             self.transfer = None;
+            if local_repair {
+                self.note_snap_repair_retry(now);
+            }
             return;
         }
         if refused {
             // Since it was named, the commit point passed its base, which no
             // batch of this log ends at with a known chain hash: it would be
             // refused once installed (DX15136).
+            let local_repair = t.local_repair;
             self.counters.transfers_restarted += 1;
             self.transfer = None;
+            if local_repair {
+                self.note_snap_repair_retry(now);
+            }
             return;
         }
         let mut writes = Vec::new();
@@ -12186,8 +12547,12 @@ impl Replica {
         if give_up {
             // Its sender stopped answering: whatever needs the snapshot
             // asks again, of the peer it then follows.
+            let local_repair = self.transfer.as_ref().is_some_and(|t| t.local_repair);
             self.counters.transfers_restarted += 1;
             self.transfer = None;
+            if local_repair {
+                self.note_snap_repair_retry(now);
+            }
         }
     }
 
@@ -12202,6 +12567,7 @@ impl Replica {
         chunk: Bytes,
     ) {
         let base = self.log.base();
+        let base_hash = self.log.base_hash();
         let chunk_bytes = self.cfg.snapshot_chunk as u64;
         let window = self.cfg.snapshot_window;
         let limit = self.is_primary().then_some(self.commit);
@@ -12213,6 +12579,12 @@ impl Replica {
             return;
         }
         if id.total == 0 {
+            if t.local_repair {
+                self.counters.transfers_restarted += 1;
+                self.transfer = None;
+                self.note_snap_repair_retry(now);
+                return;
+            }
             // The source has no such snapshot, or no longer has it: its
             // newest is asked for, after a while.
             if t.id.is_none_or(|cur| id.lsn == 0 || cur.lsn == id.lsn) {
@@ -12227,19 +12599,31 @@ impl Replica {
         }
         match t.id {
             None => {
-                if id.base < t.need
-                    || id.base <= base
-                    || limit.is_some_and(|c| id.lsn > c)
-                    || refused
-                {
+                let unacceptable = if t.local_repair {
+                    id.lsn < base
+                        || id.base < base
+                        || (id.base == base && base_hash != Some(id.base_hash))
+                        || limit.is_some_and(|c| id.lsn > c)
+                        || (id.base > base && refused)
+                } else {
+                    id.base < t.need
+                        || id.base <= base
+                        || limit.is_some_and(|c| id.lsn > c)
+                        || refused
+                };
+                if unacceptable {
                     // It would not bring this log far enough, or a primary's
                     // past its commit point (D377), or it would be refused
                     // once installed: the source's base lies past what was
                     // asked for, where no batch of this log ends with a known
                     // chain hash, and committed batches of this log go on
                     // past it (DX15136).
+                    let local_repair = t.local_repair;
                     self.counters.transfers_restarted += 1;
                     self.transfer = None;
+                    if local_repair {
+                        self.note_snap_repair_retry(now);
+                    }
                     return;
                 }
                 t.id = Some(id);
@@ -12487,7 +12871,10 @@ impl Replica {
             self.transfer = None;
             return;
         }
-        let notice = self.transfer.take().and_then(|t| t.notice);
+        let (notice, local_repair) = match self.transfer.take() {
+            Some(t) => (t.notice, t.local_repair),
+            None => (None, false),
+        };
         if let Some((rec, raw)) = notice
             && rec.epoch > self.record.epoch
         {
@@ -12499,8 +12886,19 @@ impl Replica {
         {
             return;
         }
-        self.snapshot = self.snapshot.max(id.lsn);
         if id.base <= self.log.base() {
+            if local_repair
+                && id.base == self.log.base()
+                && id.lsn >= self.log.base()
+                && self.log.base_hash() == Some(id.base_hash)
+            {
+                self.snapshot = self.snapshot.max(id.lsn);
+                self.snapshot_needed = false;
+                self.counters.installed += 1;
+                out.push(Output::Installed { lsn: Lsn(id.lsn) });
+            } else if !local_repair {
+                self.snapshot = self.snapshot.max(id.lsn);
+            }
             // Released this far since: the log needs nothing of it, and
             // the standby is already past it.
             return;
@@ -12591,6 +12989,8 @@ impl Replica {
                 self.queued_at.clear();
             }
         }
+        self.snapshot = self.snapshot.max(id.lsn);
+        self.snapshot_needed = false;
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
@@ -12725,6 +13125,8 @@ impl Replica {
         if !follows {
             self.queued_at.clear();
         }
+        self.snapshot = self.snapshot.max(id.lsn);
+        self.snapshot_needed = false;
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
