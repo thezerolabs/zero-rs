@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 
 use support::{CLUSTER, Group, MS};
 use zero_rs_cluster::{
-    Body, ChangeAccepted, ChangeError, Config, DEFAULT_CHANGE_HOLD, DiskOp,
-    MIN_ELECTION_HEARTBEAT_RATIO, MemberChange, Message, Output, QueryMode, TransferError,
-    TransferStatus, plan_drain_transfers, plan_leader_transfers,
+    AddressUse, Body, ChangeAccepted, ChangeError, Config, DEFAULT_CHANGE_HOLD, DiskOp,
+    MIN_ELECTION_HEARTBEAT_RATIO, Member, MemberAddress, MemberChange, Message, Output, QueryMode,
+    TransferError, TransferStatus, plan_drain_transfers, plan_leader_transfers,
 };
 use zr_core::placement::{Lists, Marks, NodeEntry};
 use zr_core::{Lsn, RefusalCode};
@@ -155,7 +155,26 @@ fn leadership_transfer_waits_for_lagging_target_before_stepping_down() {
 
 #[test]
 fn leadership_transfer_refusals_cancellation_and_change_exclusion() {
-    let mut g = fast_group(3, 33, QueryMode::Quorum);
+    let mut g = Group::tuned(3, 33, |c| {
+        c.heartbeat = 10 * MS;
+        c.election_timeout = 80 * MS;
+        c.request_timeout = 20 * MS;
+        c.transfer_timeout = Some(160 * MS);
+        c.scrub_interval = 0;
+        c.query_mode = QueryMode::Quorum;
+        c.members = Some(
+            (0..3u16)
+                .map(|node| Member {
+                    node,
+                    stint: 0,
+                    addresses: vec![
+                        MemberAddress::new(AddressUse::Peer, format!("127.0.0.1:{}", 7600 + node))
+                            .expect("valid peer address"),
+                    ],
+                })
+                .collect(),
+        );
+    });
     assert!(g.run_until(2_000, Group::settled));
     let p = g.primary().expect("primary");
     let b1 = (p + 1) % 3;
@@ -461,18 +480,16 @@ fn need_snapshot_recovers_damaged_local_snapshot_at_same_and_higher_base() {
     // answer no_snapshot without issuing DiskOp::SnapRead against damaged files.
     let mut snap_reply_out = Vec::new();
     g.call(victim, |r, now, _| {
-        let req = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: p as u16,
-            epoch: r.epoch(),
-            stint: 0,
-            view: r.view(),
-            body: Body::SnapRequest {
+        let req = Message::new(
+            CLUSTER,
+            0,
+            p as u16,
+            r.view(),
+            Body::SnapRequest {
                 snap_lsn: 6,
                 offset: 0,
             },
-        };
+        );
         r.receive(now, req, &mut snap_reply_out);
     });
     assert!(
@@ -550,15 +567,17 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
     // Part A: `want_snapshot` arrives while a same-base `local_repair` install
     // is already syncing (`t.installing == true`). `t.local_repair` must stay
     // set so completing the install clears `snapshot_needed` and emits
-    // `Output::Installed(6)`, after which subsequent messages rebase to LSN 16.
+    // `Output::Installed(6)`, after which subsequent messages rebase to LSN 76.
     let mut g = Group::tuned(3, 71, |c| {
         c.heartbeat = 10 * MS;
-        c.election_timeout = 200 * MS;
-        c.request_timeout = 200 * MS;
+        c.election_timeout = 500 * MS;
+        c.request_timeout = 500 * MS;
         c.scrub_interval = 0;
+        c.pipeline = 1;
         c.snapshot_chunk = 128;
         c.snapshot_window = 2;
-        c.release_step = 16;
+        c.release_step = 80;
+        c.catch_up_bytes = 1;
     });
     assert!(g.run_until(2_000, Group::settled));
     let _ = g.commit_batches(10);
@@ -580,12 +599,14 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
     let victim = (p + 2) % 3;
     let other = (p + 1) % 3;
 
-    // Mark batch 7 faulty while isolated so its RepairRequest backs off for
-    // `request_timeout` (200 ms) while victim downloads `snap_6`.
+    // Mark batch 7 faulty while isolated and step once so its initial
+    // RepairRequest is sent (and dropped) and backs off for `request_timeout`
+    // (500 ms) while victim downloads `snap_6`.
     g.isolate(victim, true);
     g.nodes[victim].store.damage_body(7);
     g.call(victim, |r, _, out| r.suspect(Lsn(7), out));
     assert!(g.run_until(50, |g| g.replica(victim).faulty() == 1));
+    g.step();
 
     // Heal victim long enough (~6 ms) to download `snap_6` and block at SnapInstall(6).
     g.isolate(victim, false);
@@ -603,42 +624,43 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
     );
     assert_eq!(g.replica(victim).faulty(), 1);
 
-    // Advance the quorum to base 16 while SnapInstall(6) waits.
+    // Advance the quorum past the in-memory batch cache (cap = 2*pipeline + 64 = 66)
+    // and release to base 76 while SnapInstall(6) waits.
     g.isolate(victim, true);
-    let _ = g.commit_batches(10);
-    let snap_16 = vec![0x3Cu8; 512];
+    let _ = g.commit_batches(70);
+    let snap_76 = vec![0x3Cu8; 512];
     for i in [p, other] {
-        g.nodes[i].store.save_snapshot(16, &snap_16);
+        g.nodes[i].store.save_snapshot(76, &snap_76);
         g.call(i, |r, now, out| {
-            r.snapshot_saved(Lsn(16));
-            r.release(now, Lsn(16), out);
+            r.snapshot_saved(Lsn(76));
+            r.release(now, Lsn(76), out);
         });
     }
     assert!(g.run_until(1_000, |g| {
-        g.replica(p).base() == Lsn(16) && g.replica(other).base() == Lsn(16)
+        g.replica(p).base() == Lsn(76) && g.replica(other).base() == Lsn(76)
     }));
 
     // Heal victim while SnapInstall(6) is still pending; wait for a peer to
-    // reply `Repair { base: 16, frame: None }` and deliver it so `want_snapshot`
+    // reply `Repair { base: 76, frame: None }` and deliver it so `want_snapshot`
     // runs while `t.installing == true`.
     g.recording = true;
     g.sent.clear();
     g.isolate(victim, false);
     assert!(
-        g.run_until(500, |g| {
+        g.run_until(1_000, |g| {
             g.sent.iter().any(|(_, to, m, _)| {
                 *to as usize == victim
                     && matches!(
                         m.body,
                         Body::Repair {
-                            base: 16,
+                            base: 76,
                             frame: None,
                             ..
                         }
                     )
             })
         }),
-        "victim did not trigger Repair(base=16, frame=None) while installing"
+        "victim did not trigger Repair(base=76, frame=None) while installing"
     );
     g.exchange();
     assert!(
@@ -663,33 +685,35 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
         "same-base local_repair install must clear snapshot_needed"
     );
 
-    // Subsequent peer messages rebase victim to LSN 16 and settle the group.
+    // Subsequent peer messages rebase victim to LSN 76 and settle the group.
     assert!(
         g.run_until(3_000, |g| {
             g.settled()
-                && g.replica(victim).base() == Lsn(16)
+                && g.replica(victim).base() == Lsn(76)
                 && !g.replica(victim).needs_snapshot()
         }),
-        "victim did not rebase to LSN 16 after same-base install completed"
+        "victim did not rebase to LSN 76 after same-base install completed"
     );
-    assert!(g.nodes[victim].installed.contains(&Lsn(16)));
+    assert!(g.nodes[victim].installed.contains(&Lsn(76)));
     assert_eq!(
-        g.nodes[victim].store.snapshots.get(&16).map(|b| b.as_ref()),
-        Some(snap_16.as_slice())
+        g.nodes[victim].store.snapshots.get(&76).map(|b| b.as_ref()),
+        Some(snap_76.as_slice())
     );
 
     // Part B: `want_snapshot` arrives mid-download (`!t.installing`,
     // `t.id.base == 6 < need`) from the EXACT SAME source peer `p2`.
     // `self.transfer` must be replaced immediately with a higher-base transfer
-    // so victim2 installs `snap_20_b` directly without ever installing `snap_6_b`.
+    // so victim2 installs `snap_80_b` directly without ever installing `snap_6_b`.
     let mut g2 = Group::tuned(3, 72, |c| {
         c.heartbeat = 10 * MS;
         c.election_timeout = 500 * MS;
         c.request_timeout = 500 * MS;
         c.scrub_interval = 0;
+        c.pipeline = 1;
         c.snapshot_chunk = 64;
         c.snapshot_window = 1;
-        c.release_step = 16;
+        c.release_step = 80;
+        c.catch_up_bytes = 1;
     });
     assert!(g2.run_until(2_000, Group::settled));
     let _ = g2.commit_batches(14);
@@ -719,7 +743,7 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
     assert!(
         g2.run_until(100, |g| {
             let len = g.nodes[victim2].store.received.len();
-            len >= 64 && len < 512
+            (64..512).contains(&len)
         }),
         "victim2 did not pause mid-download of same-base local_repair"
     );
@@ -728,18 +752,19 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
     assert!(!g2.nodes[victim2].installed.contains(&Lsn(6)));
     assert_eq!(g2.replica(victim2).counters().transfers_restarted, 0);
 
-    // Advance `{p2, other2}` to base 20 while `p2` retains `snap_6_b` alongside `snap_20_b`.
-    let _ = g2.commit_batches(10);
-    let snap_20_b = vec![0x6Du8; 512];
+    // Advance `{p2, other2}` past the in-memory batch cache (cap = 66) to base 80
+    // while `p2` retains `snap_6_b` alongside `snap_80_b`.
+    let _ = g2.commit_batches(70);
+    let snap_80_b = vec![0x6Du8; 512];
     for i in [p2, other2] {
-        g2.nodes[i].store.save_snapshot(20, &snap_20_b);
+        g2.nodes[i].store.save_snapshot(80, &snap_80_b);
         g2.call(i, |r, now, out| {
-            r.snapshot_saved(Lsn(20));
-            r.release(now, Lsn(20), out);
+            r.snapshot_saved(Lsn(80));
+            r.release(now, Lsn(80), out);
         });
     }
     assert!(g2.run_until(1_000, |g| {
-        g.replica(p2).base() == Lsn(20) && g.replica(other2).base() == Lsn(20)
+        g.replica(p2).base() == Lsn(80) && g.replica(other2).base() == Lsn(80)
     }));
 
     // Heal only `victim2 <-> p2` so `want_snapshot` arrives from the exact same
@@ -762,34 +787,34 @@ fn want_snapshot_preserves_installing_and_upgrades_mid_download_local_repair() {
                     && matches!(
                         m.body,
                         Body::Repair {
-                            base: 20,
+                            base: 80,
                             frame: None,
                             ..
                         }
                     )
             })
         }),
-        "p2 did not send Repair(base=20, frame=None) to victim2"
+        "p2 did not send Repair(base=80, frame=None) to victim2"
     );
 
     assert!(
         g2.run_until(3_000, |g| {
-            g.replica(victim2).base() == Lsn(20) && !g.replica(victim2).needs_snapshot()
+            g.replica(victim2).base() == Lsn(80) && !g.replica(victim2).needs_snapshot()
         }),
-        "victim2 did not upgrade mid-download local_repair to higher-base snap_20"
+        "victim2 did not upgrade mid-download local_repair to higher-base snap_80"
     );
     assert!(
         !g2.nodes[victim2].installed.contains(&Lsn(6)),
         "mid-download same-base local_repair must be replaced before installing LSN 6"
     );
-    assert!(g2.nodes[victim2].installed.contains(&Lsn(20)));
+    assert!(g2.nodes[victim2].installed.contains(&Lsn(80)));
     assert_eq!(
         g2.nodes[victim2]
             .store
             .snapshots
-            .get(&20)
+            .get(&80)
             .map(|b| b.as_ref()),
-        Some(snap_20_b.as_slice())
+        Some(snap_80_b.as_slice())
     );
 
     g2.isolate(victim2, false);

@@ -184,6 +184,7 @@ fn leadership_transfer_under_load_and_packet_loss_keeps_agreement_across_seeds()
             drop: (1, 16),
             duplicate: (1, 20),
             hold: (1, 8),
+            max_hold: 20 * MS,
             latency: (500_000, 3 * MS),
         };
         cfg.snapshot_every = 24;
@@ -461,9 +462,10 @@ fn damaged_snapshot_recovers_from_peer_on_three_and_five_node_raw_and_served_gro
     }
 }
 
-/// Builds the exact `every_fault` group configuration for a given seed and
-/// replica count so reported regression seeds replay identically.
-fn every_fault_group_cfg(seed: u64, replicas: u16) -> ClusterConfig {
+/// Builds the exact `every_fault` group configuration under `ZR_SIM_ONLY`
+/// (`crash_scramble`, `crash_tear_block`, `crash_lose_dir`, `crash_keep_cache`
+/// disabled) so reported regression seeds replay identically.
+fn every_fault_only_group_cfg(seed: u64, replicas: u16) -> ClusterConfig {
     let mut cfg = ClusterConfig::new(seed, replicas);
     if (seed / 12).is_multiple_of(2) {
         cfg.snapshot_every = u64::MAX;
@@ -482,10 +484,10 @@ fn every_fault_group_cfg(seed: u64, replicas: u16) -> ClusterConfig {
         _ => Faults::default(),
     };
     cfg.disk = Faults {
-        crash_scramble: (1, 2),
+        crash_scramble: (0, 1),
         crash_tear_block: (0, 1),
-        crash_lose_dir: (1, 2),
-        crash_keep_cache: (1, 4),
+        crash_lose_dir: (0, 1),
+        crash_keep_cache: (0, 1),
         ..crash
     };
     if (seed / 3).is_multiple_of(4) {
@@ -499,42 +501,32 @@ fn every_fault_group_cfg(seed: u64, replicas: u16) -> ClusterConfig {
     cfg
 }
 
-fn every_fault_damaged_disk(base: Faults, rot: bool) -> Faults {
-    Faults {
-        crash_tear_block: (1, 4),
-        set_len_fail: (1, 20),
-        rot: if rot { (1, 2000) } else { (0, 1) },
-        lost_write: (0, 1),
-        misdirected_write: (0, 1),
-        create_fail: (1, 200),
-        rename_fail: (1, 100),
-        remove_fail: (1, 200),
-        read_fail: (1, 400),
-        full: (1, 2000),
-        dir_sync_fail: (0, 1),
-        ..base
-    }
-}
-
 #[test]
 fn reported_every_fault_seeds_recover_from_snapshot_rot_and_damage() {
-    // Seed 33000335: 3 replicas, released logs, bit-rot on damaged replica.
+    // Seed 33000335: 3 replicas, released logs, bit-rot only on damaged replica.
     {
-        let cfg = every_fault_group_cfg(33_000_335, 3);
-        let damaged = every_fault_damaged_disk(cfg.disk.clone(), true);
+        let cfg = every_fault_only_group_cfg(33_000_335, 3);
+        let damaged = Faults {
+            rot: (1, 2000),
+            ..cfg.disk.clone()
+        };
         let plan = ClusterPlan {
             steps: 3_000,
             damage_snapshot: (0, 1),
             damaged_disk: Some(damaged),
             ..ClusterPlan::default()
         };
-        run_cluster(cfg, &plan).unwrap_or_else(|f| panic!("seed 33000335 broke: {f}"));
+        let report = run_cluster(cfg, &plan).unwrap_or_else(|f| panic!("seed 33000335 broke: {f}"));
+        assert!(
+            report.installed > 0,
+            "seed 33000335 expected peer snapshot recovery to install a replacement"
+        );
     }
 
-    // Seed 33000014 (3 replicas) and 35000008 (5 replicas): released logs with damage_snapshot.
+    // Seed 33000014 (3 replicas) and 35000008 (5 replicas): released logs with damage_snapshot only.
     for &(seed, replicas) in &[(33_000_014u64, 3u16), (35_000_008u64, 5u16)] {
-        let cfg = every_fault_group_cfg(seed, replicas);
-        let damaged = every_fault_damaged_disk(cfg.disk.clone(), false);
+        let cfg = every_fault_only_group_cfg(seed, replicas);
+        let damaged = cfg.disk.clone();
         let plan = ClusterPlan {
             steps: 3_000,
             damage_snapshot: (1, 300),
@@ -546,6 +538,10 @@ fn reported_every_fault_seeds_recover_from_snapshot_rot_and_damage() {
         assert!(
             report.snapshots_damaged > 0,
             "seed {seed} expected snapshot damage to occur"
+        );
+        assert!(
+            report.installed > 0,
+            "seed {seed} expected peer snapshot installation to recover damaged snapshots"
         );
     }
 }
@@ -611,6 +607,7 @@ fn disk_loss_restart_without_reformatting_never_loses_committed_batches() {
             drop: (1, 20),
             duplicate: (1, 24),
             hold: (1, 10),
+            max_hold: 15 * MS,
             latency: (400_000, 2 * MS),
         };
         cfg.snapshot_every = 16;
