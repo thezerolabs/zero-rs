@@ -696,6 +696,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
+name = "zero-rs-archive"
+version = "0.2.0"
+dependencies = [
+ "sha2",
+ "zero-rs-core",
+ "zero-rs-io",
+]
+
+[[package]]
 name = "zero-rs-auth"
 version = "0.2.0"
 dependencies = [
@@ -755,6 +764,7 @@ dependencies = [
  "libfuzzer-sys",
  "serde_json",
  "sha2",
+ "zero-rs-archive",
  "zero-rs-auth",
  "zero-rs-base",
  "zero-rs-blob",
