@@ -8265,11 +8265,14 @@ impl Replica {
             self.acks_mem[pos] = 0;
             self.recovered[pos] = self.round + 1;
         }
-        if is_pair
-            && self.sb_durable.exposed
-            && self.lost_memory
-            && !(self.status == Status::Normal && self.is_primary())
-        {
+        // Refuse to anchor the other member of a pair while this replica still
+        // carries `lost_memory` outside normal primary status — whether from an
+        // exposed trusted superblock or an unexposed distrusting boot (which
+        // also protects cross-restart memory-acknowledgement downgrades).
+        // Answering would mint a trusted unexposed superblock on the peer,
+        // risking a permanent view-change wait or bypassing the kept-memory
+        // quorum rule after a peer restart.
+        if is_pair && self.lost_memory && !(self.status == Status::Normal && self.is_primary()) {
             self.note_waiting_for_kept();
             return;
         }

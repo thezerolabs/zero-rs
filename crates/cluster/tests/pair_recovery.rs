@@ -2065,3 +2065,60 @@ fn pair_recovery_preserves_replicated_memory_k_rule() {
     assert_eq!(g.replica(x2).role(), Role::Recovering);
     assert!(g.replica(x2).lost_memory());
 }
+
+/// Regression: an unexposed peer that still carries `lost_memory` after a
+/// distrusting-boot branch-2 recovery (before returning to normal status) must
+/// refuse an overlapping pair recovery so the second peer stays unanchored
+/// across restarts rather than minting a trusted unexposed anchor or spinning
+/// views indefinitely waiting on kept-memory replicas.
+#[test]
+fn unexposed_distrusting_boot_peer_refuses_overlapping_pair_recovery() {
+    let ids = [10, 20];
+    let mut g = Net::pair(ids, 15, quick);
+    assert!(g.run_until(1_000, |g| g.settled(&ids)));
+    g.commit_n(&ids, 2, "overlap");
+    let p = g.primary(&ids).expect("primary");
+    let a = if p == 10 { 20 } else { 10 };
+    let rec = g.replica(p).members().record;
+
+    // Put `p` in ViewChange, then recover `a` from an empty anchor via branch 2.
+    g.crash(a);
+    assert!(g.run_until(400, |g| g.replica(p).role() == Role::ViewChange));
+    g.lose_anchor_with_healing(a, rec.clone(), true);
+    assert!(g.run_until(400, |g| {
+        g.replica(a).is_anchored() && g.replica(a).role() == Role::ViewChange
+    }));
+    assert!(g.replica(a).lost_memory());
+    assert!(!g.replica(a).exposed());
+    let vc_view = g.replica(a).view();
+
+    // `p` loses its anchor before `a` exits ViewChange and clears `lost_memory`.
+    g.lose_anchor_with_healing(p, rec, true);
+    g.run(300);
+    assert!(
+        g.primary(&ids).is_none(),
+        "must not elect when both members lost memory via overlapping recovery"
+    );
+    assert!(
+        g.replica(a).view_waiting_for_kept(),
+        "unexposed memory-lost peer must note waiting for kept-memory replicas"
+    );
+    assert_eq!(
+        g.replica(a).view(),
+        vc_view,
+        "peer must not spin views while refusing overlapping recovery"
+    );
+    assert_eq!(g.replica(p).role(), Role::Recovering);
+    assert!(!g.replica(p).is_anchored());
+
+    // Restarting `p` must keep it unanchored and prevent any kept-memory bypass.
+    g.crash(p);
+    g.start(p);
+    g.run(300);
+    assert!(g.primary(&ids).is_none());
+    assert!(g.replica(a).view_waiting_for_kept());
+    assert_eq!(g.replica(a).view(), vc_view);
+    assert_eq!(g.replica(p).role(), Role::Recovering);
+    assert!(!g.replica(p).is_anchored());
+    assert!(g.replica(p).lost_memory());
+}
