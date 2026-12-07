@@ -1543,10 +1543,8 @@ impl Client {
                     self.inbox.push(outbound);
                 }
                 Some(_) => {}
-                None if self.codec.awaiting_attach() => {
-                    if self.codec.output().is_empty() {
-                        self.fill(started)?;
-                    }
+                None if self.codec.awaiting_attach() && self.codec.output().is_empty() => {
+                    self.fill(started)?;
                 }
                 None => {}
             }

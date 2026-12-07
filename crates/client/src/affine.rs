@@ -2168,12 +2168,9 @@ impl AffineClient {
         let has_subs = self.has_subs_on(ConnKey::Partition(partition));
         let need_drop = match self.slots.get_mut(&partition) {
             Some(Slot::Attached(conn)) => {
-                if !has_subs && conn.is_idle_clean() && conn.probe_idle_closed() {
-                    true
-                } else if !has_subs
-                    && conn.is_over()
-                    && !conn.has_reconnect()
-                    && conn.waiting() == 0
+                if !has_subs
+                    && ((conn.is_idle_clean() && conn.probe_idle_closed())
+                        || (conn.is_over() && !conn.has_reconnect() && conn.waiting() == 0))
                 {
                     true
                 } else {
