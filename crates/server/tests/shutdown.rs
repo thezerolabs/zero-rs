@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_server::{Protocol, Server, ServerConfig, ServerError, TlsSettings};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    RefusalCode,
+};
 use zr_gateway::{
     CloseReason, ConnEvent, Connection, Message, Outbound, Read, Reply, StreamId, StreamKind,
 };
@@ -142,23 +145,31 @@ impl App for GatedApp {
         b"pong".to_vec()
     }
 
-    fn encode_fact(&self, fact: &u8, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u8, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.push(*fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u8, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u8>, CodecError> {
         match bytes {
-            [b] => Ok(*b),
+            [b] => Ok(DecodeOutcome::Value(*b)),
             _ => Err(CodecError::new("expected one byte")),
         }
     }
 
-    fn encode_reply(&self, reply: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(reply);
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Ok(bytes.to_vec())
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Vec<u8>, CodecError> {

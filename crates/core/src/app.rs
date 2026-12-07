@@ -180,31 +180,53 @@ pub trait App: Send + Sync + Sized + 'static {
 
     // ---- what the log and the snapshot store hold
 
-    /// Encodes a fact for the log.
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>);
-    /// Decodes a fact read from the log.
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError>;
-    /// Encodes a reply for the log, which keeps it so that a repeated command
-    /// gets the same reply. Server mode sends clients what
+    /// Encodes a fact for the log, given the record's placement and log
+    /// position in `ctx`.
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>);
+    /// Decodes a fact read from the log at `ctx`.
+    ///
+    /// Returns [`DecodeOutcome::Value`] for a decoded fact,
+    /// [`DecodeOutcome::Erased`] when the item's key was tombstoned by a later
+    /// committed erasure record, or [`CodecError`] on corruption or invalid
+    /// context.
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError>;
+    /// Encodes a reply for the log at `ctx`, which keeps it so that a repeated
+    /// command gets the same reply. Server mode sends clients what
     /// [`App::encode_client_reply`] writes, which by default is the same.
-    fn encode_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>);
-    /// Decodes a stored reply for a repeated command.
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError>;
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>);
+    /// Decodes a stored reply for a repeated command originally recorded at
+    /// `ctx`.
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError>;
 
-    /// Writes a snapshot of [`App::State`] to `out` and returns `true`, or
-    /// returns `false` if this application does not support snapshots.
-    /// Without snapshots a restart replays the whole log.
+    /// Writes a snapshot of [`App::State`] covering `ctx` to `out` and returns
+    /// `true`, or returns `false` if this application does not support
+    /// snapshots. Without snapshots a restart replays the whole log.
     ///
     /// It covers `State` only: the tables are the kernel's to keep. An
     /// application that declares tables must return `true`, if only with
     /// an empty snapshot, and a start is refused otherwise, because without
     /// it no checkpoint could be taken and the log could never be released.
-    fn snapshot(&self, _state: &Self::State, _out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, _state: &Self::State, _ctx: SnapshotCtx, _out: &mut Vec<u8>) -> bool {
         false
     }
-    /// Rebuilds [`App::State`] from a snapshot written by [`App::snapshot`].
-    fn restore(&self, _partition: PartitionId, _bytes: &[u8]) -> Result<Self::State, CodecError> {
+    /// Rebuilds [`App::State`] from a snapshot written by [`App::snapshot`]
+    /// for `ctx`.
+    fn restore(&self, _bytes: &[u8], _ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
         Err(CodecError::unsupported())
+    }
+
+    /// Names the placement key cryptographically erased by `fact`, if `fact`
+    /// is an erasure record committed at `q`. The default returns `None`.
+    fn erases(&self, _fact: &Self::Fact) -> Option<&[u8]> {
+        None
     }
 
     // ---- the tables the kernel keeps
@@ -272,7 +294,15 @@ pub trait App: Send + Sync + Sized + 'static {
     /// form is not for clients, such as one that encrypts what it stores,
     /// writes the client's form here.
     fn encode_client_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
-        self.encode_reply(reply, out)
+        let ctx = CodecCtx::new(
+            0,
+            b"",
+            Position {
+                partition: 0,
+                lsn: Lsn::ZERO,
+            },
+        );
+        self.encode_reply(reply, &ctx, out)
     }
     /// Encodes an answer for the network.
     fn encode_answer(&self, _answer: &Self::Answer, _out: &mut Vec<u8>) {}
@@ -1590,13 +1620,21 @@ mod tests {
             _ctx: &QueryCtx<'_>,
         ) -> Self::Answer {
         }
-        fn encode_fact(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) {}
-        fn decode_fact(&self, _bytes: &[u8]) -> Result<Self::Fact, CodecError> {
-            Ok(())
+        fn encode_fact(&self, _fact: &Self::Fact, _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+        fn decode_fact(
+            &self,
+            _bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
         }
-        fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
-        fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, CodecError> {
-            Ok(())
+        fn encode_reply(&self, _reply: &Self::Reply, _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+        fn decode_reply(
+            &self,
+            _bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
         }
     }
 

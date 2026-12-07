@@ -24,8 +24,8 @@ use zero_rs_runtime::{
     ResidentWaker, Runtime, RuntimeError,
 };
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, PartitionId, Partitioner, QueryCtx, RefusalCode,
-    RoutingSeed,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, PartitionId,
+    Partitioner, QueryCtx, RefusalCode, RoutingSeed,
 };
 #[cfg(target_os = "linux")]
 use zr_io::StdDir;
@@ -206,23 +206,32 @@ impl App for TraceApp {
         *state
     }
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("expected 8 bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.decode_fact(bytes, ctx)
     }
 }
 

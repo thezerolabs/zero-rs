@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_core::record::{GROUP_BODY_MAX, GROUP_RECORD_MAX, RecordView, put_group_record};
 use zr_core::{
-    App, Committed, Hooks, Log, LogError, LogReader, Lsn, PartitionId, Position, Records, Refusal,
-    RefusalCode, Sink, SinkError, Timestamp,
+    App, CodecCtx, Committed, DecodeOutcome, Hooks, Log, LogError, LogReader, Lsn, PartitionId,
+    Position, Records, Refusal, RefusalCode, Sink, SinkError, Timestamp,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query, State};
@@ -400,8 +400,16 @@ fn amount(record: &[u8]) -> u64 {
     assert!(view.body.is_none());
     let facts: Vec<&[u8]> = view.facts().collect();
     assert_eq!(facts.len(), 1);
-    match Ledger.decode_fact(facts[0]).unwrap() {
-        Fact::Deposited(amount) => amount,
+    let cctx = CodecCtx::new(
+        0,
+        view.key,
+        Position {
+            partition: 0,
+            lsn: Lsn::ZERO,
+        },
+    );
+    match Ledger.decode_fact(facts[0], &cctx).unwrap() {
+        DecodeOutcome::Value(Fact::Deposited(amount)) => amount,
         other => panic!("not a deposit: {other:?}"),
     }
 }

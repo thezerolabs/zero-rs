@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use zr_core::record::RecordWriter;
-use zr_core::{App, Log, Timestamp};
+use zr_core::{App, CodecCtx, Log, Position, Timestamp};
 use zr_io::{SimClock, SimDisk};
 use zr_testkit::ledger::Fact;
 use zr_wal::{Wal, WalConfig};
@@ -32,7 +32,15 @@ fn max_batch(segment_size: u64) -> usize {
 fn framed(key: &[u8], len: usize) -> usize {
     let mut record = Vec::new();
     let mut writer = RecordWriter::begin(&mut record, Timestamp(0), None, None, key, &[]);
-    writer.fact(|out| Ledger.encode_fact(&Fact::Padded(vec![0xAB; len]), out));
+    let cctx = CodecCtx::new(
+        0,
+        key,
+        Position {
+            partition: 0,
+            lsn: Lsn::ZERO,
+        },
+    );
+    writer.fact(|out| Ledger.encode_fact(&Fact::Padded(vec![0xAB; len]), &cctx, out));
     writer.finish();
     record.len() + 4
 }

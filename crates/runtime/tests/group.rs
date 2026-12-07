@@ -17,8 +17,9 @@ use zero_rs_runtime::{
 };
 use zr_cluster::{Body, DecodeError, Message, Versions};
 use zr_core::{
-    App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, Partitioner,
-    QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, Committed, DecideCtx, DecodeOutcome, IdemKey, Lsn,
+    PartitionId, Partitioner, QueryCtx, RefusalCode, RoutingSeed, Sink, SinkError, StoreError,
+    Timestamp,
 };
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_testkit::HeldClock;
@@ -1114,23 +1115,32 @@ impl App for Fragile {
         *state
     }
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.decode_fact(bytes, ctx)
     }
 }
 

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Hooks, KeyRange, LogError, Lsn, NotLoaded, PartitionId,
-    Promise, QueryCtx, Refusal, RefusalCode, StateVersion, StoreError, TableId, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Hooks, KeyRange, LogError, Lsn,
+    NotLoaded, PartitionId, Promise, QueryCtx, Refusal, RefusalCode, StateVersion, StoreError,
+    TableId, Timestamp,
 };
 use zr_testkit::MemLog;
 
@@ -68,23 +69,32 @@ impl App for Moody {
         state + query
     }
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.decode_fact(bytes, ctx)
     }
 }
 

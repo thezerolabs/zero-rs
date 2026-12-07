@@ -14,7 +14,10 @@
 
 use std::collections::BTreeMap;
 
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, Publish, QueryCtx, Timer};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, Publish, QueryCtx,
+    SnapshotCtx, Timer,
+};
 
 /// The sample application.
 #[derive(Clone, Copy, Debug, Default)]
@@ -339,7 +342,7 @@ impl App for Ledger {
         })
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             Fact::Deposited(amount) => {
                 out.push(1);
@@ -371,11 +374,15 @@ impl App for Ledger {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let (&tag, rest) = bytes
             .split_first()
             .ok_or_else(|| CodecError::new("empty fact"))?;
-        Ok(match tag {
+        let fact = match tag {
             1 if rest.len() == 8 => Fact::Deposited(u64_at(rest, 0)?),
             2 if rest.len() == 8 => Fact::Withdrawn(u64_at(rest, 0)?),
             3 if rest.len() >= 16 => Fact::ReminderSet {
@@ -396,18 +403,23 @@ impl App for Ledger {
                     "fact of kind {tag} cannot be read"
                 )));
             }
-        })
+        };
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, reply: &Balance, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &Balance, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(reply.0.to_string().as_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Balance, CodecError> {
-        number(bytes).map(Balance)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Balance>, CodecError> {
+        number(bytes).map(Balance).map(DecodeOutcome::Value)
     }
 
-    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&(state.accounts.len() as u64).to_le_bytes());
         for (account, balance) in &state.accounts {
             out.extend_from_slice(&(account.len() as u64).to_le_bytes());
@@ -420,7 +432,7 @@ impl App for Ledger {
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<State, CodecError> {
         let mut state = State::default();
         let mut at = 8;
         for _ in 0..u64_at(bytes, 0)? {
@@ -496,7 +508,28 @@ impl App for Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zr_core::{Lsn, TimerOps, Timestamp};
+    use zr_core::{Lsn, Position, TimerOps, Timestamp};
+
+    fn codec_ctx() -> CodecCtx<'static> {
+        CodecCtx::new(
+            0,
+            b"a",
+            Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        )
+    }
+
+    fn snap_ctx() -> SnapshotCtx {
+        SnapshotCtx::new(
+            0,
+            Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        )
+    }
 
     struct NoTimers;
 
@@ -551,14 +584,18 @@ mod tests {
             Fact::Padded(vec![1, 2, 3]),
             Fact::Padded(vec![]),
         ];
+        let cctx = codec_ctx();
         for fact in &facts {
             let mut bytes = Vec::new();
-            Ledger.encode_fact(fact, &mut bytes);
-            assert_eq!(&Ledger.decode_fact(&bytes).unwrap(), fact);
+            Ledger.encode_fact(fact, &cctx, &mut bytes);
+            assert_eq!(
+                Ledger.decode_fact(&bytes, &cctx).unwrap(),
+                DecodeOutcome::Value(fact.clone())
+            );
         }
-        assert!(Ledger.decode_fact(&[]).is_err());
-        assert!(Ledger.decode_fact(&[1, 2, 3]).is_err());
-        assert!(Ledger.decode_fact(&[99]).is_err());
+        assert!(Ledger.decode_fact(&[], &cctx).is_err());
+        assert!(Ledger.decode_fact(&[1, 2, 3], &cctx).is_err());
+        assert!(Ledger.decode_fact(&[99], &cctx).is_err());
     }
 
     #[test]
@@ -593,9 +630,13 @@ mod tests {
         state.reminded = 3;
         state.accounts.insert(b"b".to_vec(), 4);
         let mut bytes = Vec::new();
-        assert!(Ledger.snapshot(&state, &mut bytes));
-        assert_eq!(Ledger.restore(0, &bytes).unwrap(), state);
-        assert!(Ledger.restore(0, &bytes[..bytes.len() / 2]).is_err());
+        assert!(Ledger.snapshot(&state, snap_ctx(), &mut bytes));
+        assert_eq!(Ledger.restore(&bytes, snap_ctx()).unwrap(), state);
+        assert!(
+            Ledger
+                .restore(&bytes[..bytes.len() / 2], snap_ctx())
+                .is_err()
+        );
     }
 
     #[test]
@@ -606,10 +647,10 @@ mod tests {
         let mut bytes = vec![4, 0, 0, 0, 0, 0, 0, 0xff];
         bytes.extend_from_slice(&u64::MAX.to_le_bytes());
         bytes.extend_from_slice(&[0xff; 99]);
-        assert!(Ledger.restore(0, &bytes).is_err());
+        assert!(Ledger.restore(&bytes, snap_ctx()).is_err());
         let mut bytes = 1u64.to_le_bytes().to_vec();
         bytes.extend_from_slice(&(u64::MAX - 7).to_le_bytes());
-        assert!(Ledger.restore(0, &bytes).is_err());
+        assert!(Ledger.restore(&bytes, snap_ctx()).is_err());
     }
 
     #[test]
@@ -693,9 +734,13 @@ mod tests {
         assert!(Ledger.decode_command("deposit", b"twelve").is_err());
         assert!(Ledger.decode_command("nothing", b"").is_err());
         assert_eq!(Ledger.decode_query("total", b"").unwrap(), Query::Total);
+        let cctx = codec_ctx();
         let mut out = Vec::new();
-        Ledger.encode_reply(&Balance(42), &mut out);
+        Ledger.encode_reply(&Balance(42), &cctx, &mut out);
         assert_eq!(out, b"42");
-        assert_eq!(Ledger.decode_reply(&out).unwrap(), Balance(42));
+        assert_eq!(
+            Ledger.decode_reply(&out, &cctx).unwrap(),
+            DecodeOutcome::Value(Balance(42))
+        );
     }
 }

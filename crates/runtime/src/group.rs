@@ -8712,7 +8712,13 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
             view_stores[at].1.push(store.clone());
             part.push_view(
-                Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
+                Box::new(ViewFollower::new(
+                    app.clone(),
+                    partition,
+                    projection,
+                    store,
+                    reader()?,
+                )),
                 out_of_service,
             );
         }

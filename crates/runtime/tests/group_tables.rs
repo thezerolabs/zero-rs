@@ -17,8 +17,9 @@ use zero_rs_runtime::{
 };
 use zr_base::SmallBytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, KeyRange, Log, Lsn, PartitionId, QueryCtx,
-    RefusalCode, RoutingSeed, SnapshotStore, StoreError, TableId, TableSpec, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, KeyRange, Log, Lsn,
+    PartitionId, QueryCtx, RefusalCode, RoutingSeed, SnapshotStore, StoreError, TableId, TableSpec,
+    limits,
 };
 use zr_io::{DirLock, Faults, SimClock, SimDisk};
 use zr_state::{Behind, ExpiredReason, Page, ReadError};
@@ -1556,16 +1557,24 @@ impl App for NoSnapTables {
 
     fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, _fact: &(), _out: &mut Vec<u8>) {}
+    fn encode_fact(&self, _fact: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_fact(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_fact(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 
     fn tables(&self) -> &[TableSpec] {

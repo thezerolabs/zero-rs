@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use zr_core::record::RecordView;
-use zr_core::{App, IdemKey, LogReader, Lsn, RefusalCode, hash64};
+use zr_core::{App, CodecCtx, IdemKey, LogReader, Lsn, Position, RefusalCode, hash64};
 use zr_engine::{Core, EngineConfig, Outcome};
 
 use crate::tap::{Written, lock};
@@ -491,7 +491,15 @@ impl<A: App> History<A> {
         }
         let mut stored = Vec::new();
         if idem.is_some() {
-            self.app.encode_reply(reply, &mut stored);
+            let codec_ctx = CodecCtx::new(
+                self.cfg.partition,
+                &key,
+                Position {
+                    partition: self.cfg.partition,
+                    lsn,
+                },
+            );
+            self.app.encode_reply(reply, &codec_ctx, &mut stored);
         }
         // The record written at that position has to be this command's.
         let found = {

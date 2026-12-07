@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use zero_rs_server::{Protocol, Server};
 use zr_client::{Client, ClientConfig, FrameLimits, IdemKey, Message, RefusalCode, Reply};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+};
 use zr_runtime::Runtime;
 use zr_wire::ClientEvent;
 use zr_wire::frame::{self, ClientHello, Direction, FrameDecoder};
@@ -53,23 +55,33 @@ impl App for Filler {
         state.get(ctx.key).copied().unwrap_or(0)
     }
 
-    fn encode_fact(&self, fact: &u8, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u8, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.push(*fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u8, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u8>, CodecError> {
         match bytes {
-            [fact] => Ok(*fact),
+            [fact] => Ok(DecodeOutcome::Value(*fact)),
             _ => Err(CodecError::new("a fact is one byte")),
         }
     }
 
-    fn encode_reply(&self, reply: &u32, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u32, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.resize(out.len() + *reply as usize, b'r');
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u32, CodecError> {
-        u32::try_from(bytes.len()).map_err(|_| CodecError::new("a reply past 32 bits"))
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u32>, CodecError> {
+        u32::try_from(bytes.len())
+            .map(DecodeOutcome::Value)
+            .map_err(|_| CodecError::new("a reply past 32 bits"))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<u32, CodecError> {

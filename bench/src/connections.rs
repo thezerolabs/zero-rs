@@ -129,7 +129,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zr_client::rustls::{self, RootCertStore};
 use zr_client::{Client, ClientConfig, Reply, RequestId};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+};
 use zr_gateway::{Message, codec as gateway_codec};
 use zr_runtime::Runtime;
 use zr_server::{Protocol, Server, ServerConfig, TlsSettings};
@@ -361,18 +363,26 @@ impl App for Echo {
         out.push(key, fact);
     }
 
-    fn encode_fact(&self, fact: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Ok(bytes.to_vec())
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Vec<u8>, CodecError> {

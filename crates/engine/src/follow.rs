@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, Committed, LogError, LogReader, Lsn, Nanos, PartitionId, Projection, Refusal, Sink,
-    SinkEvent, SnapshotStore, StoreError, Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
+    App, CodecCtx, CodecError, Committed, DecodeOutcome, LogError, LogReader, Lsn, Nanos,
+    PartitionId, Position, Projection, Refusal, Sink, SinkEvent, SnapshotStore, StoreError,
+    Submitted, ViewBatch, ViewRead, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -657,6 +658,7 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// batches in flight to be durable, so that the batches held back go out.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
+    partition: PartitionId,
     name: String,
     projection: Box<dyn Projection<A>>,
     store: SharedView,
@@ -807,6 +809,7 @@ impl<A: App> ViewFollower<A> {
     /// A follower that resumes from the store's checkpoint.
     pub fn new(
         app: Arc<A>,
+        partition: PartitionId,
         projection: Box<dyn Projection<A>>,
         store: SharedView,
         reader: Box<dyn LogReader>,
@@ -818,6 +821,7 @@ impl<A: App> ViewFollower<A> {
         let name = projection.name().to_string();
         ViewFollower {
             app,
+            partition,
             name,
             projection,
             store,
@@ -1079,6 +1083,7 @@ impl<A: App> Follower for ViewFollower<A> {
         }
         let from = last_taken.next();
         let app = &self.app;
+        let partition = self.partition;
         let projection = &mut self.projection;
         let one = &mut self.fact;
         let record = &mut self.record;
@@ -1105,10 +1110,29 @@ impl<A: App> Follower for ViewFollower<A> {
                 // The record's changes are held apart until it is known to fit.
                 record.clear();
                 let mut asked = 0usize;
+                let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
                 for bytes in view.facts() {
-                    let fact = app
-                        .decode_fact(bytes)
-                        .map_err(|error| EngineError::Record { lsn, error })?;
+                    let fact = match app
+                        .decode_fact(bytes, &codec_ctx)
+                        .map_err(|error| EngineError::Record { lsn, error })?
+                    {
+                        DecodeOutcome::Value(fact) => fact,
+                        DecodeOutcome::Erased { by } => {
+                            return Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new(format!(
+                                    "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
+                                    lsn.0, by.partition, by.lsn.0
+                                )),
+                            });
+                        }
+                        _ => {
+                            return Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new("unsupported decode outcome"),
+                            });
+                        }
+                    };
                     // A batch applies its removals after its puts, so each
                     // fact's changes are gathered on their own and laid over
                     // those of the facts before it.

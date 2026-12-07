@@ -67,28 +67,36 @@ impl App for Counter {
     }
 
     /// How a fact is written to the log.
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         let Fact::Added(n) = fact;
         out.extend_from_slice(&n.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a fact is 8 bytes"))?;
-        Ok(Fact::Added(u64::from_le_bytes(bytes)))
+        Ok(DecodeOutcome::Value(Fact::Added(u64::from_le_bytes(bytes))))
     }
 
     /// How a reply is kept for a command that may be sent again.
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a reply is 8 bytes"))?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(bytes)))
     }
 }
 

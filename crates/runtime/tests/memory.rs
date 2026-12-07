@@ -333,16 +333,24 @@ mod linux {
 
         fn query(&self, _state: &(), _query: &(), _ctx: &zr_core::QueryCtx<'_>) {}
 
-        fn encode_fact(&self, _fact: &(), _out: &mut Vec<u8>) {}
+        fn encode_fact(&self, _fact: &(), _ctx: &zr_core::CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-        fn decode_fact(&self, _bytes: &[u8]) -> Result<(), zr_core::CodecError> {
-            Ok(())
+        fn decode_fact(
+            &self,
+            _bytes: &[u8],
+            _ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
 
-        fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+        fn encode_reply(&self, _reply: &(), _ctx: &zr_core::CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-        fn decode_reply(&self, _bytes: &[u8]) -> Result<(), zr_core::CodecError> {
-            Ok(())
+        fn decode_reply(
+            &self,
+            _bytes: &[u8],
+            _ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
     }
 

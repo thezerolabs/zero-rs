@@ -18,7 +18,8 @@ use common::{each, one_seed, seeds};
 use zr_base::Rng;
 use zr_cluster::{Bounded, Config, DiskOp, Message, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::{
-    App, IdemKey, KeyRange, Lsn, Nanos, SnapshotStore, StateVersion, TableId, TableKind, Timestamp,
+    App, CodecCtx, DecodeOutcome, IdemKey, KeyRange, Lsn, Nanos, Position, SnapshotStore,
+    StateVersion, TableId, TableKind, Timestamp,
 };
 use zr_engine::{
     Caller, Core, EngineConfig, Follower, LoadJob, Member, Outcome, Replica as Standby, Residency,
@@ -1084,7 +1085,18 @@ impl Cluster {
             );
             let payload = &self.committed_log[&rec.position];
             let view = zr_core::record::RecordView::parse(payload).unwrap();
-            let stored = self.app.decode_reply(view.reply).unwrap();
+            let cctx = CodecCtx::new(
+                0,
+                view.key,
+                Position {
+                    partition: 0,
+                    lsn: rec.position,
+                },
+            );
+            let DecodeOutcome::Value(stored) = self.app.decode_reply(view.reply, &cctx).unwrap()
+            else {
+                panic!("unexpected erased reply at {}", rec.position);
+            };
             assert_eq!(
                 rec.reply, stored,
                 "seed {}: reply mismatch at {} (dup={})",

@@ -982,17 +982,25 @@ impl App for DummyApp {
     }
     fn apply(&self, _: &mut (), _: &Vec<u8>, _: &mut ApplyCtx<'_>) {}
     fn query(&self, _: &(), _: &(), _: &QueryCtx<'_>) {}
-    fn encode_fact(&self, f: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_fact(&self, f: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(f);
     }
-    fn decode_fact(&self, b: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Ok(b.to_vec())
+    fn decode_fact(
+        &self,
+        b: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(b.to_vec()))
     }
-    fn encode_reply(&self, r: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_reply(&self, r: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(r);
     }
-    fn decode_reply(&self, b: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Ok(b.to_vec())
+    fn decode_reply(
+        &self,
+        b: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(b.to_vec()))
     }
 }
 

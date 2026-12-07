@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Log, Lsn, PartitionId, QueryCtx, SnapshotStore,
-    StoreError,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, Lsn, PartitionId, QueryCtx,
+    SnapshotCtx, SnapshotStore, StoreError,
 };
 use zr_testkit::MemLog;
 
@@ -78,32 +78,44 @@ impl App for Fickle {
         out.push(key, &fact.to_le_bytes());
     }
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.decode_fact(bytes, ctx)
     }
 
-    fn snapshot(&self, state: &u64, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &u64, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&state.to_le_bytes());
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<u64, CodecError> {
+        bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| CodecError::new("not eight bytes"))
     }
 }
 

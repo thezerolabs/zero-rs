@@ -94,8 +94,9 @@ use std::time::{Duration, Instant};
 use zr_base::Histogram;
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Log, LogError, LogReader, Lsn, PartitionId, Projection,
-    QueryCtx, Records, StoreError, Submitted, Timestamp, ViewBatch, ViewReader, ViewStore,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogError, LogReader, Lsn,
+    PartitionId, Projection, QueryCtx, Records, StoreError, Submitted, Timestamp, ViewBatch,
+    ViewReader, ViewStore,
 };
 use zr_engine::{Follower, SharedView, ViewFollower, view_get, view_scan};
 use zr_io::system::{free_bytes, on_stop};
@@ -759,18 +760,26 @@ impl App for Feed {
 
     fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, fact: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-        Ok(bytes.to_vec())
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 
@@ -1480,6 +1489,7 @@ fn measure(options: &ViewOptions) -> Figures {
     }));
     let mut follower = ViewFollower::new(
         Arc::new(Feed),
+        0,
         Box::new(Latest),
         view.clone(),
         log_reader(disk.as_ref(), shape, records),
@@ -2128,6 +2138,7 @@ mod tests {
         let view = SharedView::new(Box::new(MemViewStore::new()));
         let mut follower = ViewFollower::new(
             Arc::new(Feed),
+            0,
             Box::new(Latest),
             view.clone(),
             log_reader(Some(&disk), other, 2500),

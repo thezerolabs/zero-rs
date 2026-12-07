@@ -10,9 +10,9 @@ use zr_core::record::{
     IncarnationBody, RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var,
 };
 use zr_core::{
-    App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, ReadSet, Refusal, RefusalCode,
-    StateStore, StateVersion, StateWrite, SubscriptionEnd, TableId, TableSpec, Timer, TimerOps,
-    Timestamp, check_tables, hash64, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, IdemKey, Lsn, PartitionId, Position,
+    ReadSet, Refusal, RefusalCode, SnapshotCtx, StateStore, StateVersion, StateWrite,
+    SubscriptionEnd, TableId, TableSpec, Timer, TimerOps, Timestamp, check_tables, hash64, limits,
 };
 use zr_state::MemStore;
 
@@ -919,9 +919,36 @@ impl<A: App> Core<A> {
         }
         let mut facts = std::mem::take(&mut self.scratch);
         facts.clear();
+        let codec_ctx = CodecCtx::new(
+            self.partition,
+            view.key,
+            Position {
+                partition: self.partition,
+                lsn,
+            },
+        );
         for bytes in view.facts() {
-            match self.app.decode_fact(bytes) {
-                Ok(fact) => facts.push(fact),
+            match self.app.decode_fact(bytes, &codec_ctx) {
+                Ok(DecodeOutcome::Value(fact)) => facts.push(fact),
+                Ok(DecodeOutcome::Erased { by }) => {
+                    facts.clear();
+                    self.scratch = facts;
+                    return Err(EngineError::Record {
+                        lsn,
+                        error: CodecError::new(format!(
+                            "fact at partition {} lsn {} was erased by partition {} lsn {}",
+                            self.partition, lsn.0, by.partition, by.lsn.0
+                        )),
+                    });
+                }
+                Ok(_) => {
+                    facts.clear();
+                    self.scratch = facts;
+                    return Err(EngineError::Record {
+                        lsn,
+                        error: CodecError::new("unsupported decode outcome"),
+                    });
+                }
                 Err(error) => {
                     facts.clear();
                     self.scratch = facts;
@@ -1021,7 +1048,14 @@ impl<A: App> Core<A> {
         // The application writes its snapshot into the empty buffer, and
         // the header goes in front of it after: whatever the application
         // does to the buffer it is handed, it reaches no byte of the header.
-        if !self.app.snapshot(&self.state, out) {
+        let snap_ctx = SnapshotCtx::new(
+            self.partition,
+            Position {
+                partition: self.partition,
+                lsn: self.applied,
+            },
+        );
+        if !self.app.snapshot(&self.state, snap_ctx, out) {
             out.clear();
             return false;
         }
@@ -1200,7 +1234,8 @@ impl<A: App> Core<A> {
             .ok()
             .and_then(|n| cur.take(n))
             .ok_or_else(truncated)?;
-        let state = app.restore(partition, app_bytes).map_err(|e| {
+        let snap_ctx = SnapshotCtx::new(partition, Position { partition, lsn });
+        let state = app.restore(app_bytes, snap_ctx).map_err(|e| {
             EngineError::Snapshot(format!("the application could not read it: {e}"))
         })?;
 

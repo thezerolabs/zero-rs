@@ -1,8 +1,10 @@
 //! A sink that is given the facts of a sealed application opened.
 
-use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent};
+use zr_core::{
+    CodecCtx, Committed, DecodeOutcome, Lsn, PartitionId, Position, Sink, SinkError, SinkEvent,
+};
 
-use crate::envelope::{self, Kind};
+use crate::envelope::{self, AadContext};
 use crate::keys::KeyRing;
 
 /// Wraps a [`Sink`] so that it is given the facts of a
@@ -101,9 +103,37 @@ impl<S: Sink> Sink for OpeningSink<S> {
         let mut opened = Vec::with_capacity(batch.len());
         for record in batch {
             let mut facts = Vec::with_capacity(record.facts.len());
+            let ctx = CodecCtx::new(
+                record.partition,
+                record.key,
+                Position {
+                    partition: record.partition,
+                    lsn: record.lsn,
+                },
+            );
             for (i, fact) in record.facts.iter().enumerate() {
-                let plain = match envelope::open(&self.keys, Kind::Fact, fact) {
-                    Ok(plain) => plain,
+                let plain = match envelope::open_with_context(
+                    &self.keys,
+                    AadContext::Fact(ctx),
+                    fact,
+                ) {
+                    Ok(DecodeOutcome::Value(plain)) => plain,
+                    Ok(DecodeOutcome::Erased { by }) => {
+                        self.refused = self.refused.saturating_add(1);
+                        return Err(SinkError(format!(
+                            "fact {i} of the record at position {} of partition {} was erased at \
+                             partition {} lsn {}; batches refused so far: {}",
+                            record.lsn.0, record.partition, by.partition, by.lsn.0, self.refused
+                        )));
+                    }
+                    Ok(_) => {
+                        self.refused = self.refused.saturating_add(1);
+                        return Err(SinkError(format!(
+                            "fact {i} of the record at position {} of partition {} returned an \
+                             unsupported decode outcome; batches refused so far: {}",
+                            record.lsn.0, record.partition, self.refused
+                        )));
+                    }
                     Err(error) => {
                         self.refused = self.refused.saturating_add(1);
                         return Err(SinkError(format!(

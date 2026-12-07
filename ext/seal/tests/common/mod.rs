@@ -5,7 +5,8 @@
 #![allow(dead_code)]
 
 use zr_core::{
-    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, Timer, TimerOps,
+    App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    SnapshotCtx, Timer, TimerOps,
 };
 
 /// A request to the ledger.
@@ -169,7 +170,7 @@ impl App for Ledger {
         }
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             Fact::Deposited { amount, note } => {
                 out.push(1);
@@ -180,32 +181,40 @@ impl App for Ledger {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         match bytes {
             [1, rest @ ..] => {
                 let amount = u64_at(rest, 0).ok_or_else(|| bad("deposit"))?;
-                Ok(Fact::Deposited {
+                Ok(DecodeOutcome::Value(Fact::Deposited {
                     amount,
                     note: rest[8..].to_vec(),
-                })
+                }))
             }
-            [2, mark] => Ok(Fact::Marked(*mark)),
+            [2, mark] => Ok(DecodeOutcome::Value(Fact::Marked(*mark))),
             _ => Err(bad("fact")),
         }
     }
 
-    fn encode_reply(&self, reply: &Reply, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &Reply, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.balance.to_be_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Reply, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Reply>, CodecError> {
         match (u64_at(bytes, 0), bytes.len()) {
-            (Some(balance), 8) => Ok(Reply { balance }),
+            (Some(balance), 8) => Ok(DecodeOutcome::Value(Reply { balance })),
             _ => Err(bad("reply")),
         }
     }
 
-    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         if !self.snapshots {
             return false;
         }
@@ -216,7 +225,7 @@ impl App for Ledger {
         true
     }
 
-    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<State, CodecError> {
         if !self.snapshots {
             return Err(CodecError::unsupported());
         }
@@ -225,11 +234,11 @@ impl App for Ledger {
             .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
             .map(u32::from_be_bytes)
             .ok_or_else(|| bad("snapshot"))?;
-        if stored != partition {
+        if stored != ctx.partition {
             return Err(bad("snapshot partition"));
         }
         Ok(State {
-            partition,
+            partition: ctx.partition,
             balance: u64_at(bytes, 4).ok_or_else(|| bad("snapshot"))?,
             facts: u64_at(bytes, 12).ok_or_else(|| bad("snapshot"))?,
             last_note: bytes[20..].to_vec(),
@@ -306,22 +315,30 @@ impl App for Bare {
         *state
     }
 
-    fn encode_fact(&self, fact: &u8, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u8, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.push(*fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u8, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u8>, CodecError> {
         match bytes {
-            [fact] => Ok(*fact),
+            [fact] => Ok(DecodeOutcome::Value(*fact)),
             _ => Err(bad("fact")),
         }
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<(), CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
         if bytes.is_empty() {
-            Ok(())
+            Ok(DecodeOutcome::Value(()))
         } else {
             Err(bad("reply"))
         }

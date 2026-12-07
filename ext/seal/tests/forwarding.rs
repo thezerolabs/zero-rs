@@ -5,7 +5,8 @@ mod common;
 use common::{Bare, Command, Fact, Ledger, Query, Reply, State, Timers};
 use zero_rs_seal::{Algorithm, KeyRing, Kind, NONCE_LEN, Sealed};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Lsn, Publish, PublishBuf, QueryCtx, Timer, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Lsn, Position, Publish,
+    PublishBuf, QueryCtx, SnapshotCtx, Timer, Timestamp,
 };
 
 /// The source of the `App` trait, when this crate is built in its workspace.
@@ -222,15 +223,26 @@ fn publish_comes_through_unchanged_and_unsealed() {
             out.push(&t1, &[*fact]);
             out.push(&t2, &[*fact + 1]);
         }
-        fn encode_fact(&self, f: &u8, out: &mut Vec<u8>) {
+        fn encode_fact(&self, f: &u8, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
             out.push(*f);
         }
-        fn decode_fact(&self, b: &[u8]) -> Result<u8, CodecError> {
-            b.first().copied().ok_or_else(|| CodecError::new("empty"))
+        fn decode_fact(
+            &self,
+            b: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u8>, CodecError> {
+            b.first()
+                .copied()
+                .map(DecodeOutcome::Value)
+                .ok_or_else(|| CodecError::new("empty"))
         }
-        fn encode_reply(&self, _: &(), _: &mut Vec<u8>) {}
-        fn decode_reply(&self, _: &[u8]) -> Result<(), CodecError> {
-            Ok(())
+        fn encode_reply(&self, _: &(), _ctx: &CodecCtx<'_>, _: &mut Vec<u8>) {}
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<()>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
         }
     }
     let sealed_multi = Sealed::new(MultiTopic, keys(), [3; NONCE_LEN]);
@@ -306,12 +318,26 @@ fn what_crosses_the_network_is_forwarded_as_it_is() {
 fn a_reply_is_stored_sealed_and_sent_in_the_clear() {
     let app = app();
     let reply = Reply { balance: 12 };
+    let ctx = CodecCtx::new(
+        2,
+        b"account-1",
+        Position {
+            partition: 2,
+            lsn: Lsn(9),
+        },
+    );
 
     let mut stored = Vec::new();
-    app.encode_reply(&reply, &mut stored);
+    app.encode_reply(&reply, &ctx, &mut stored);
     assert_ne!(stored, 12u64.to_be_bytes());
-    assert_eq!(app.open(Kind::Reply, &stored).unwrap(), 12u64.to_be_bytes());
-    assert_eq!(app.decode_reply(&stored), Ok(reply.clone()));
+    assert_eq!(
+        app.open_reply_with_context(ctx, &stored).unwrap(),
+        DecodeOutcome::Value(12u64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+        app.decode_reply(&stored, &ctx),
+        Ok(DecodeOutcome::Value(reply.clone()))
+    );
 
     // What a client is sent is the wrapped application's own form, and it
     // draws no nonce.
@@ -363,7 +389,14 @@ fn defaults_of_the_wrapped_application_stay_defaults() {
     app.encode_client_reply(&(), &mut out);
     app.encode_answer(&7, &mut out);
     app.encode_rejection(&(), &mut out);
-    assert!(!app.snapshot(&9, &mut out));
+    let sctx = SnapshotCtx::new(
+        0,
+        Position {
+            partition: 0,
+            lsn: Lsn(1),
+        },
+    );
+    assert!(!app.snapshot(&9, sctx, &mut out));
     assert_eq!(out, b"kept");
 
     // A snapshot that opens is handed to the application, which has no
@@ -371,7 +404,7 @@ fn defaults_of_the_wrapped_application_stay_defaults() {
     let mut stored = Vec::new();
     app.seal(Kind::Snapshot, b"some state", &mut stored)
         .unwrap();
-    assert_eq!(app.restore(0, &stored), Err(CodecError::unsupported()));
+    assert_eq!(app.restore(&stored, sctx), Err(CodecError::unsupported()));
 }
 
 /// The names of the methods written between the line that starts with

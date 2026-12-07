@@ -65,7 +65,7 @@ fn follower(
     store: &SharedView,
 ) -> ViewFollower<Ledger> {
     let reader = log.reopen().reader().unwrap();
-    ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader)
+    ViewFollower::new(Arc::new(Ledger), 0, projection, store.clone(), reader)
 }
 
 /// Runs a follower until it has nothing more to do.
@@ -950,7 +950,7 @@ fn after_a_step_that_stops_at_the_cap_the_next_reads_at_most_twice_the_records_t
     // Four keys, each put over and over: the cap counts every put, so a
     // step stops at the cap though its batch holds four entries.
     let projection = Box::new(Copies { slots: Some(4) });
-    let mut f = ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader);
+    let mut f = ViewFollower::new(Arc::new(Ledger), 0, projection, store.clone(), reader);
 
     // For each step: the records the log handed out, and those the step
     // took, which its checkpoint says.

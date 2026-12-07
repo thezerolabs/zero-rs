@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use zr_base::alloc::Counting;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Log, Lsn, PartitionId, QueryCtx, SnapshotStore,
-    StoreError,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, Lsn, PartitionId, QueryCtx,
+    SnapshotCtx, SnapshotStore, StoreError,
 };
 use zr_testkit::MemLog;
 
@@ -55,29 +55,37 @@ impl App for Big {
 
     fn query(&self, _state: &Vec<u8>, _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, fact: &u8, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u8, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.push(*fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u8, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u8>, CodecError> {
         match bytes {
-            [fact] => Ok(*fact),
+            [fact] => Ok(DecodeOutcome::Value(*fact)),
             _ => Err(CodecError::new("not one byte")),
         }
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 
-    fn snapshot(&self, state: &Vec<u8>, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &Vec<u8>, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(state);
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<Vec<u8>, CodecError> {
         Ok(bytes.to_vec())
     }
 }

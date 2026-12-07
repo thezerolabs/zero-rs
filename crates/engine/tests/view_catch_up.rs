@@ -120,7 +120,7 @@ fn follow(count: u64, crash_after: Option<usize>) -> (u64, usize) {
     let store = FileViewStore::open(disk.dir("view"), config()).unwrap();
     let view = SharedView::new(Box::new(store));
     let reader = log.reopen().reader().unwrap();
-    let mut f = ViewFollower::new(Arc::new(Ledger), Box::new(Spread), view.clone(), reader);
+    let mut f = ViewFollower::new(Arc::new(Ledger), 0, Box::new(Spread), view.clone(), reader);
     let before = disk.stats_in("view").syncs;
     let mut steps = 0;
     for _ in 0..10_000 {

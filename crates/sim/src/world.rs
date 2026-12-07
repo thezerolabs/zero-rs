@@ -4,7 +4,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use zr_base::Rng;
-use zr_core::{App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
+use zr_core::{App, CodecCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
 use zr_io::{Clock, SimClock, SimDisk, SimStats};
 use zr_wal::{LogSecret, Wal, WalConfig};
@@ -1495,8 +1495,9 @@ where
                             duplicate: true,
                         },
                     )) => {
+                        let codec_ctx = CodecCtx::new(position.partition, &key, position);
                         let mut bytes = Vec::new();
-                        self.app.encode_reply(&again, &mut bytes);
+                        self.app.encode_reply(&again, &codec_ctx, &mut bytes);
                         if position.lsn != lsn || bytes != reply {
                             self.history.violate(
                                 Rule::Duplicate,

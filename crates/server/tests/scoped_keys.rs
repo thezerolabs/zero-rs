@@ -18,7 +18,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zero_rs_server::{Protocol, Server};
 use zr_client::{Client, IdemKey, Position, Reply};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+};
 use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict};
 use zr_jmap::{API_PATH, CORE_CAPABILITY, JmapBinding, JmapConfig};
 use zr_runtime::Runtime;
@@ -180,26 +182,34 @@ impl App for Accounts {
         state.get(ctx.key).copied().unwrap_or(0)
     }
 
-    fn encode_fact(&self, amount: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, amount: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&amount.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a fact is 8 bytes"))?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(bytes)))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a reply is 8 bytes"))?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(bytes)))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<u64, CodecError> {

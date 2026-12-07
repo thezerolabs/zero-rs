@@ -7,11 +7,12 @@ use std::sync::Arc;
 use common::{Bare, Fact, Ledger, Reply, State};
 use zero_rs_seal::envelope::{self, HEADER_LEN, OVERHEAD, TAG_LEN};
 use zero_rs_seal::{
-    Algorithm, CounterNonces, KeyRing, Kind, NONCE_LEN, NonceSource, OpenError, SealError, Sealed,
+    Algorithm, CounterNonces, KeyRing, Kind, NONCE_LEN, NonceSource, OpenError, OpenV2Error,
+    SealError, Sealed,
 };
 use zr_base::Rng;
 use zr_core::record::{RecordView, RecordWriter};
-use zr_core::{App, IdemKey, Timestamp};
+use zr_core::{App, CodecCtx, DecodeOutcome, IdemKey, Lsn, Position, SnapshotCtx, Timestamp};
 
 const KEY_A: [u8; 32] = [0xA1; 32];
 const KEY_B: [u8; 32] = [0xB2; 32];
@@ -43,24 +44,61 @@ fn state() -> State {
     }
 }
 
+fn fctx() -> CodecCtx<'static> {
+    CodecCtx::new(
+        3,
+        b"account-1",
+        Position {
+            partition: 3,
+            lsn: Lsn(9),
+        },
+    )
+}
+
+fn sctx() -> SnapshotCtx {
+    SnapshotCtx::new(
+        3,
+        Position {
+            partition: 3,
+            lsn: Lsn(9),
+        },
+    )
+}
+
+fn open_kind<A: App, N: NonceSource>(
+    app: &Sealed<A, N>,
+    kind: Kind,
+    bytes: &[u8],
+) -> Result<Vec<u8>, OpenV2Error> {
+    let outcome = match kind {
+        Kind::Fact => app.open_fact_with_context(fctx(), bytes)?,
+        Kind::Reply => app.open_reply_with_context(fctx(), bytes)?,
+        Kind::Snapshot => return app.open_snapshot_with_context(sctx(), bytes),
+    };
+    match outcome {
+        DecodeOutcome::Value(plain) => Ok(plain),
+        _ => panic!("unexpected erasure"),
+    }
+}
+
 /// The bytes `encode_fact` appends.
 fn fact_bytes<A: App, N: NonceSource>(app: &Sealed<A, N>, fact: &A::Fact) -> Vec<u8> {
     let mut out = Vec::new();
-    app.encode_fact(fact, &mut out);
+    app.encode_fact(fact, &fctx(), &mut out);
     out
 }
 
 /// The bytes `encode_reply` appends.
 fn reply_bytes<A: App, N: NonceSource>(app: &Sealed<A, N>, reply: &A::Reply) -> Vec<u8> {
     let mut out = Vec::new();
-    app.encode_reply(reply, &mut out);
+    app.encode_reply(reply, &fctx(), &mut out);
     out
 }
 
 /// The bytes `snapshot` appends.
 fn snapshot_bytes<A: App, N: NonceSource>(app: &Sealed<A, N>, state: &A::State) -> Vec<u8> {
     let mut out = Vec::new();
-    assert!(app.snapshot(state, &mut out));
+    assert!(app.snapshot(state, sctx(), &mut out));
     out
 }
 
@@ -79,9 +117,9 @@ fn one_of_each(app: &Sealed<Ledger>) -> [(Kind, Vec<u8>); 3] {
 /// Whether the application's decoder for `kind` accepts `bytes`.
 fn decodes(app: &Sealed<Ledger>, kind: Kind, bytes: &[u8]) -> bool {
     match kind {
-        Kind::Fact => app.decode_fact(bytes).is_ok(),
-        Kind::Reply => app.decode_reply(bytes).is_ok(),
-        Kind::Snapshot => app.restore(3, bytes).is_ok(),
+        Kind::Fact => app.decode_fact(bytes, &fctx()).is_ok(),
+        Kind::Reply => app.decode_reply(bytes, &fctx()).is_ok(),
+        Kind::Snapshot => app.restore(bytes, sctx()).is_ok(),
     }
 }
 
@@ -105,12 +143,15 @@ fn facts_round_trip() {
         ];
         for fact in &facts {
             let mut plain = Vec::new();
-            app.inner().encode_fact(fact, &mut plain);
+            app.inner().encode_fact(fact, &fctx(), &mut plain);
 
             let bytes = fact_bytes(&app, fact);
             assert_eq!(bytes.len(), plain.len() + OVERHEAD);
-            assert_eq!(app.decode_fact(&bytes).unwrap(), *fact);
-            assert_eq!(app.open(Kind::Fact, &bytes).unwrap(), plain);
+            assert_eq!(
+                app.decode_fact(&bytes, &fctx()).unwrap(),
+                DecodeOutcome::Value(fact.clone())
+            );
+            assert_eq!(open_kind(&app, Kind::Fact, &bytes).unwrap(), plain);
         }
     }
 }
@@ -125,8 +166,14 @@ fn an_application_can_be_seeded_by_the_system() {
         // Two starts seal the same fact under different nonces, and each
         // opens what the other sealed.
         assert_ne!(from_a, from_b);
-        assert_eq!(b.decode_fact(&from_a).unwrap(), fact);
-        assert_eq!(a.decode_fact(&from_b).unwrap(), fact);
+        assert_eq!(
+            b.decode_fact(&from_a, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact.clone())
+        );
+        assert_eq!(
+            a.decode_fact(&from_b, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact)
+        );
         assert_eq!(a.nonces().issued(), 1);
     }
 }
@@ -139,7 +186,10 @@ fn replies_round_trip() {
             let reply = Reply { balance };
             let bytes = reply_bytes(&app, &reply);
             assert_eq!(bytes.len(), 8 + OVERHEAD);
-            assert_eq!(app.decode_reply(&bytes).unwrap(), reply);
+            assert_eq!(
+                app.decode_reply(&bytes, &fctx()).unwrap(),
+                DecodeOutcome::Value(reply)
+            );
         }
     }
 }
@@ -151,9 +201,27 @@ fn snapshots_round_trip() {
         let state = state();
         let bytes = snapshot_bytes(&app, &state);
         assert_eq!(bytes.len(), 20 + state.last_note.len() + OVERHEAD);
-        assert_eq!(app.restore(3, &bytes).unwrap(), state);
-        // The partition reaches the wrapped application, which checks it.
-        let error = app.restore(4, &bytes).unwrap_err();
+        assert_eq!(app.restore(&bytes, sctx()).unwrap(), state);
+        // Version-2 snapshots authenticate the partition and position before
+        // handing plaintext to the wrapped application.
+        let wrong_partition = SnapshotCtx::new(
+            4,
+            Position {
+                partition: 4,
+                lsn: Lsn(9),
+            },
+        );
+        let error = app.restore(&bytes, wrong_partition).unwrap_err();
+        assert_eq!(error.0, "sealed bytes failed authentication");
+
+        // Legacy version-1 snapshots still open and reach the wrapped
+        // application, which checks its own stored partition.
+        let mut plain = Vec::new();
+        assert!(app.inner().snapshot(&state, sctx(), &mut plain));
+        let mut v1 = Vec::new();
+        app.seal(Kind::Snapshot, &plain, &mut v1).unwrap();
+        assert_eq!(app.restore(&v1, sctx()).unwrap(), state);
+        let error = app.restore(&v1, wrong_partition).unwrap_err();
         assert_eq!(error.0, "bad snapshot partition");
     }
 }
@@ -164,8 +232,11 @@ fn an_empty_plaintext_round_trips() {
         let app = Sealed::new(Bare, ring(algorithm), SEED);
         let bytes = reply_bytes(&app, &());
         assert_eq!(bytes.len(), OVERHEAD);
-        assert_eq!(app.decode_reply(&bytes), Ok(()));
-        assert_eq!(app.open(Kind::Reply, &bytes).unwrap(), b"");
+        assert_eq!(
+            app.decode_reply(&bytes, &fctx()),
+            Ok(DecodeOutcome::Value(()))
+        );
+        assert_eq!(open_kind(&app, Kind::Reply, &bytes).unwrap(), b"");
     }
 }
 
@@ -200,34 +271,38 @@ fn sealing_appends_to_a_buffer_that_already_holds_bytes() {
         let prefix = b"bytes of the record so far";
 
         let mut out = prefix.to_vec();
-        app.encode_fact(&deposit(5, b"note"), &mut out);
+        app.encode_fact(&deposit(5, b"note"), &fctx(), &mut out);
         assert_eq!(&out[..prefix.len()], prefix);
         assert_eq!(
-            app.decode_fact(&out[prefix.len()..]).unwrap(),
-            deposit(5, b"note")
+            app.decode_fact(&out[prefix.len()..], &fctx()).unwrap(),
+            DecodeOutcome::Value(deposit(5, b"note"))
         );
 
         // Two facts one after the other, as in a record.
         let first_end = out.len();
-        app.encode_fact(&Fact::Marked(4), &mut out);
+        app.encode_fact(&Fact::Marked(4), &fctx(), &mut out);
         assert_eq!(
-            app.decode_fact(&out[prefix.len()..first_end]).unwrap(),
-            deposit(5, b"note")
+            app.decode_fact(&out[prefix.len()..first_end], &fctx())
+                .unwrap(),
+            DecodeOutcome::Value(deposit(5, b"note"))
         );
-        assert_eq!(app.decode_fact(&out[first_end..]).unwrap(), Fact::Marked(4));
-
-        let mut out = prefix.to_vec();
-        app.encode_reply(&Reply { balance: 8 }, &mut out);
-        assert_eq!(&out[..prefix.len()], prefix);
         assert_eq!(
-            app.decode_reply(&out[prefix.len()..]).unwrap(),
-            Reply { balance: 8 }
+            app.decode_fact(&out[first_end..], &fctx()).unwrap(),
+            DecodeOutcome::Value(Fact::Marked(4))
         );
 
         let mut out = prefix.to_vec();
-        assert!(app.snapshot(&state(), &mut out));
+        app.encode_reply(&Reply { balance: 8 }, &fctx(), &mut out);
         assert_eq!(&out[..prefix.len()], prefix);
-        assert_eq!(app.restore(3, &out[prefix.len()..]).unwrap(), state());
+        assert_eq!(
+            app.decode_reply(&out[prefix.len()..], &fctx()).unwrap(),
+            DecodeOutcome::Value(Reply { balance: 8 })
+        );
+
+        let mut out = prefix.to_vec();
+        assert!(app.snapshot(&state(), sctx(), &mut out));
+        assert_eq!(&out[..prefix.len()], prefix);
+        assert_eq!(app.restore(&out[prefix.len()..], sctx()).unwrap(), state());
     }
 }
 
@@ -235,6 +310,7 @@ fn sealing_appends_to_a_buffer_that_already_holds_bytes() {
 fn a_whole_record_of_sealed_facts_reads_back() {
     let app = sealed(Algorithm::Aes256Gcm);
     let facts = [deposit(5, b"one"), Fact::Marked(2), deposit(7, b"")];
+    let ctx = fctx();
     let reply = reply_bytes(&app, &Reply { balance: 12 });
 
     let mut payload = b"earlier records".to_vec();
@@ -248,16 +324,22 @@ fn a_whole_record_of_sealed_facts_reads_back() {
         &reply,
     );
     for fact in &facts {
-        writer.fact(|out| app.encode_fact(fact, out));
+        writer.fact(|out| app.encode_fact(fact, &ctx, out));
     }
     assert_eq!(writer.finish(), 3);
 
     let view = RecordView::parse(&payload[start..]).unwrap();
     assert_eq!(view.key, b"account-1");
-    assert_eq!(app.decode_reply(view.reply).unwrap(), Reply { balance: 12 });
+    assert_eq!(
+        app.decode_reply(view.reply, &ctx).unwrap(),
+        DecodeOutcome::Value(Reply { balance: 12 })
+    );
     let read: Vec<Fact> = view
         .facts()
-        .map(|bytes| app.decode_fact(bytes).unwrap())
+        .map(|bytes| match app.decode_fact(bytes, &ctx).unwrap() {
+            DecodeOutcome::Value(fact) => fact,
+            _ => panic!("unexpected erasure"),
+        })
         .collect();
     assert_eq!(read, facts);
 }
@@ -270,13 +352,13 @@ fn an_application_without_snapshots_stays_without() {
         SEED,
     );
     let mut out = b"prefix".to_vec();
-    assert!(!app.snapshot(&state(), &mut out));
+    assert!(!app.snapshot(&state(), sctx(), &mut out));
     assert_eq!(out, b"prefix");
 
     // The bare application never overrode `snapshot` at all.
     let app = Sealed::new(Bare, ring(Algorithm::Aes256Gcm), SEED);
     let mut out = Vec::new();
-    assert!(!app.snapshot(&5, &mut out));
+    assert!(!app.snapshot(&5, sctx(), &mut out));
     assert!(out.is_empty());
 }
 
@@ -298,8 +380,14 @@ fn equal_plaintexts_give_different_ciphertexts() {
         for window in first[body.clone()].windows(16) {
             assert!(!contains(&second[body.clone()], window));
         }
-        assert_eq!(app.decode_fact(&first).unwrap(), fact);
-        assert_eq!(app.decode_fact(&second).unwrap(), fact);
+        assert_eq!(
+            app.decode_fact(&first, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact.clone())
+        );
+        assert_eq!(
+            app.decode_fact(&second, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact)
+        );
 
         let state = state();
         assert_ne!(snapshot_bytes(&app, &state), snapshot_bytes(&app, &state));
@@ -338,13 +426,13 @@ fn changing_any_bit_anywhere_fails() {
                         "{algorithm:?} {kind:?}: byte {at} bit {bit} changed and it still opened"
                     );
                     let expected = match at {
-                        0 => OpenError::Version(changed[0]),
-                        1..=4 => OpenError::UnknownKey(u32::from_be_bytes(
+                        0 => OpenV2Error::Version(changed[0]),
+                        1..=4 => OpenV2Error::UnknownKey(u32::from_be_bytes(
                             changed[1..5].try_into().unwrap(),
                         )),
-                        _ => OpenError::Authentication,
+                        _ => OpenV2Error::Authentication,
                     };
-                    assert_eq!(app.open(kind, &changed), Err(expected));
+                    assert_eq!(open_kind(&app, kind, &changed), Err(expected));
                 }
             }
         }
@@ -363,7 +451,7 @@ fn replacing_any_byte_with_any_value_fails() {
             let mut changed = bytes.clone();
             changed[at] = value;
             assert!(
-                app.decode_fact(&changed).is_err(),
+                app.decode_fact(&changed, &fctx()).is_err(),
                 "byte {at} set to {value}"
             );
         }
@@ -376,13 +464,13 @@ fn kinds_cannot_be_swapped() {
         let app = sealed(algorithm);
         for (sealed_as, bytes) in one_of_each(&app) {
             for opened_as in KINDS {
-                let result = app.open(opened_as, &bytes);
+                let result = open_kind(&app, opened_as, &bytes);
                 if opened_as == sealed_as {
                     assert!(result.is_ok());
                 } else {
                     assert_eq!(
                         result,
-                        Err(OpenError::Authentication),
+                        Err(OpenV2Error::Authentication),
                         "{algorithm:?}: sealed as {sealed_as:?}, opened as {opened_as:?}"
                     );
                     assert!(!decodes(&app, opened_as, &bytes));
@@ -394,17 +482,32 @@ fn kinds_cannot_be_swapped() {
 
 #[test]
 fn a_reply_with_the_shape_of_a_fact_is_still_not_a_fact() {
-    // Here the plaintexts are interchangeable: both are eight bytes the
+    // Here the plaintexts are interchangeable: both are nine bytes the
     // other decoder would accept. Only the kind keeps them apart.
     let app = sealed(Algorithm::Aes256Gcm);
-    let mut as_reply = Vec::new();
-    app.seal(Kind::Reply, &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_reply)
+    let mut as_reply_v1 = Vec::new();
+    app.seal(Kind::Reply, &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_reply_v1)
         .unwrap();
-    assert!(app.decode_fact(&as_reply).is_err());
-    let mut as_fact = Vec::new();
-    app.seal(Kind::Fact, &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_fact)
+    assert!(app.decode_fact(&as_reply_v1, &fctx()).is_err());
+    let mut as_fact_v1 = Vec::new();
+    app.seal(Kind::Fact, &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_fact_v1)
         .unwrap();
-    assert_eq!(app.decode_fact(&as_fact).unwrap(), deposit(5, b""));
+    assert_eq!(
+        app.decode_fact(&as_fact_v1, &fctx()).unwrap(),
+        DecodeOutcome::Value(deposit(5, b""))
+    );
+
+    let mut as_reply_v2 = Vec::new();
+    app.seal_reply_v2(fctx(), &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_reply_v2)
+        .unwrap();
+    assert!(app.decode_fact(&as_reply_v2, &fctx()).is_err());
+    let mut as_fact_v2 = Vec::new();
+    app.seal_fact_v2(fctx(), &[1, 0, 0, 0, 0, 0, 0, 0, 5], &mut as_fact_v2)
+        .unwrap();
+    assert_eq!(
+        app.decode_fact(&as_fact_v2, &fctx()).unwrap(),
+        DecodeOutcome::Value(deposit(5, b""))
+    );
 }
 
 #[test]
@@ -421,7 +524,7 @@ fn rotation_keeps_old_items_readable() {
     let old_fact = fact_bytes(&before, &fact);
     let old_reply = reply_bytes(&before, &Reply { balance: 5 });
     let old_snapshot = snapshot_bytes(&before, &state);
-    assert_eq!(envelope::key_id(&old_fact), Some(1));
+    assert_eq!(envelope::key_id_any(&old_fact), Some(1));
 
     // After a restart: the old key is kept, a new one of another cipher
     // seals.
@@ -430,34 +533,43 @@ fn rotation_keeps_old_items_readable() {
     let after = Sealed::new(Ledger::new(), keys, [2; NONCE_LEN]);
     assert_eq!(after.keys().current(), 2);
 
-    assert_eq!(after.decode_fact(&old_fact).unwrap(), fact);
     assert_eq!(
-        after.decode_reply(&old_reply).unwrap(),
-        Reply { balance: 5 }
+        after.decode_fact(&old_fact, &fctx()).unwrap(),
+        DecodeOutcome::Value(fact.clone())
     );
-    assert_eq!(after.restore(3, &old_snapshot).unwrap(), state);
+    assert_eq!(
+        after.decode_reply(&old_reply, &fctx()).unwrap(),
+        DecodeOutcome::Value(Reply { balance: 5 })
+    );
+    assert_eq!(after.restore(&old_snapshot, sctx()).unwrap(), state);
 
     let new_fact = fact_bytes(&after, &fact);
-    assert_eq!(envelope::key_id(&new_fact), Some(2));
-    assert_eq!(after.decode_fact(&new_fact).unwrap(), fact);
+    assert_eq!(envelope::key_id_any(&new_fact), Some(2));
+    assert_eq!(
+        after.decode_fact(&new_fact, &fctx()).unwrap(),
+        DecodeOutcome::Value(fact.clone())
+    );
     // The process that only knows the old key cannot read the new item.
     assert_eq!(
-        before.open(Kind::Fact, &new_fact),
-        Err(OpenError::UnknownKey(2))
+        open_kind(&before, Kind::Fact, &new_fact),
+        Err(OpenV2Error::UnknownKey(2))
     );
 
     // Later still: the old key is retired, and what it sealed is gone.
     let mut keys = after.keys().clone();
     keys.remove(1).unwrap();
     let later = Sealed::new(Ledger::new(), keys, [3; NONCE_LEN]);
-    assert_eq!(later.decode_fact(&new_fact).unwrap(), fact);
     assert_eq!(
-        later.open(Kind::Fact, &old_fact),
-        Err(OpenError::UnknownKey(1))
+        later.decode_fact(&new_fact, &fctx()).unwrap(),
+        DecodeOutcome::Value(fact)
     );
-    let error = later.decode_fact(&old_fact).unwrap_err();
+    assert_eq!(
+        open_kind(&later, Kind::Fact, &old_fact),
+        Err(OpenV2Error::UnknownKey(1))
+    );
+    let error = later.decode_fact(&old_fact, &fctx()).unwrap_err();
     assert_eq!(error.0, "sealed with key 1, which is not held");
-    assert!(later.restore(3, &old_snapshot).is_err());
+    assert!(later.restore(&old_snapshot, sctx()).is_err());
 }
 
 #[test]
@@ -466,7 +578,7 @@ fn a_key_added_but_not_current_only_opens() {
     keys.add(2, Algorithm::Aes256Gcm, &KEY_B).unwrap();
     let app = Sealed::new(Ledger::new(), keys, SEED);
     assert_eq!(
-        envelope::key_id(&fact_bytes(&app, &Fact::Marked(1))),
+        envelope::key_id_any(&fact_bytes(&app, &Fact::Marked(1))),
         Some(1)
     );
 
@@ -476,7 +588,10 @@ fn a_key_added_but_not_current_only_opens() {
         [9; NONCE_LEN],
     );
     let theirs = fact_bytes(&other, &Fact::Marked(7));
-    assert_eq!(app.decode_fact(&theirs).unwrap(), Fact::Marked(7));
+    assert_eq!(
+        app.decode_fact(&theirs, &fctx()).unwrap(),
+        DecodeOutcome::Value(Fact::Marked(7))
+    );
 }
 
 #[test]
@@ -488,7 +603,10 @@ fn an_unknown_key_id_fails() {
     );
     let reader = sealed(Algorithm::Aes256Gcm);
     for (kind, bytes) in one_of_each(&writer) {
-        assert_eq!(reader.open(kind, &bytes), Err(OpenError::UnknownKey(9)));
+        assert_eq!(
+            open_kind(&reader, kind, &bytes),
+            Err(OpenV2Error::UnknownKey(9))
+        );
         assert!(!decodes(&reader, kind, &bytes));
     }
 }
@@ -507,10 +625,13 @@ fn the_right_id_with_the_wrong_key_fails() {
         SEED,
     );
     for (kind, bytes) in one_of_each(&writer) {
-        assert_eq!(wrong_key.open(kind, &bytes), Err(OpenError::Authentication));
         assert_eq!(
-            wrong_cipher.open(kind, &bytes),
-            Err(OpenError::Authentication)
+            open_kind(&wrong_key, kind, &bytes),
+            Err(OpenV2Error::Authentication)
+        );
+        assert_eq!(
+            open_kind(&wrong_cipher, kind, &bytes),
+            Err(OpenV2Error::Authentication)
         );
     }
 }
@@ -523,10 +644,13 @@ fn an_item_relabelled_with_another_key_id_fails_even_if_the_key_is_the_same() {
     keys.add(3, Algorithm::Aes256Gcm, &KEY_A).unwrap();
     let app = Sealed::new(Ledger::new(), keys, SEED);
     let mut bytes = fact_bytes(&app, &deposit(5, b"note"));
-    assert_eq!(envelope::key_id(&bytes), Some(1));
+    assert_eq!(envelope::key_id_any(&bytes), Some(1));
     bytes[4] = 3;
-    assert_eq!(envelope::key_id(&bytes), Some(3));
-    assert_eq!(app.open(Kind::Fact, &bytes), Err(OpenError::Authentication));
+    assert_eq!(envelope::key_id_any(&bytes), Some(3));
+    assert_eq!(
+        open_kind(&app, Kind::Fact, &bytes),
+        Err(OpenV2Error::Authentication)
+    );
 }
 
 #[test]
@@ -544,11 +668,11 @@ fn every_truncation_fails() {
                     "{algorithm:?} {kind:?}: the last {cut} bytes opened"
                 );
                 let expected = if cut < OVERHEAD {
-                    OpenError::TooShort
+                    OpenV2Error::TooShort
                 } else {
-                    OpenError::Authentication
+                    OpenV2Error::Authentication
                 };
-                assert_eq!(app.open(kind, &bytes[..cut]), Err(expected));
+                assert_eq!(open_kind(&app, kind, &bytes[..cut]), Err(expected));
             }
             // A byte missing from the middle.
             for gap in 0..bytes.len() {
@@ -567,14 +691,20 @@ fn anything_added_fails() {
         for extra in [0x00, 0x01, 0xFF] {
             let mut longer = bytes.clone();
             longer.push(extra);
-            assert_eq!(app.open(kind, &longer), Err(OpenError::Authentication));
+            assert_eq!(
+                open_kind(&app, kind, &longer),
+                Err(OpenV2Error::Authentication)
+            );
             let mut longer = vec![extra];
             longer.extend_from_slice(&bytes);
-            assert!(app.open(kind, &longer).is_err());
+            assert!(open_kind(&app, kind, &longer).is_err());
         }
         let mut doubled = bytes.clone();
         doubled.extend_from_slice(&bytes);
-        assert_eq!(app.open(kind, &doubled), Err(OpenError::Authentication));
+        assert_eq!(
+            open_kind(&app, kind, &doubled),
+            Err(OpenV2Error::Authentication)
+        );
     }
 }
 
@@ -587,6 +717,7 @@ fn random_bytes_never_open_and_never_panic() {
         rng.fill(&mut garbage);
         for kind in KINDS {
             assert!(app.open(kind, &garbage).is_err());
+            assert!(open_kind(&app, kind, &garbage).is_err());
             assert!(!decodes(&app, kind, &garbage));
         }
     }
@@ -594,7 +725,7 @@ fn random_bytes_never_open_and_never_panic() {
 
 #[test]
 fn random_bytes_behind_a_valid_header_never_open() {
-    // Garbage that gets as far as the cipher.
+    // Garbage that gets as far as the cipher, for both v1 and v2 headers.
     for algorithm in ALGORITHMS {
         let app = sealed(algorithm);
         let mut rng = Rng::new(0x5EA1_0002);
@@ -605,6 +736,11 @@ fn random_bytes_behind_a_valid_header_never_open() {
             garbage[1..5].copy_from_slice(&1u32.to_be_bytes());
             let kind = KINDS[rng.below(3) as usize];
             assert_eq!(app.open(kind, &garbage), Err(OpenError::Authentication));
+            garbage[0] = envelope::VERSION_V2;
+            assert_eq!(
+                open_kind(&app, kind, &garbage),
+                Err(OpenV2Error::Authentication)
+            );
         }
     }
 }
@@ -648,9 +784,12 @@ fn random_facts_round_trip() {
             let fact = deposit(rng.next_u64(), &note);
             let mut out = vec![0xEE; rng.below(8) as usize];
             let start = out.len();
-            app.encode_fact(&fact, &mut out);
+            app.encode_fact(&fact, &fctx(), &mut out);
             assert!(out[..start].iter().all(|byte| *byte == 0xEE));
-            assert_eq!(app.decode_fact(&out[start..]).unwrap(), fact);
+            assert_eq!(
+                app.decode_fact(&out[start..], &fctx()).unwrap(),
+                DecodeOutcome::Value(fact)
+            );
         }
     }
 }
@@ -661,13 +800,16 @@ fn bytes_the_wrapped_application_cannot_decode_are_its_error() {
     let app = sealed(Algorithm::Aes256Gcm);
     let mut bytes = Vec::new();
     app.seal(Kind::Fact, &[0xFF, 0xFF], &mut bytes).unwrap();
-    assert_eq!(app.decode_fact(&bytes).unwrap_err().0, "bad fact");
+    assert_eq!(app.decode_fact(&bytes, &fctx()).unwrap_err().0, "bad fact");
     let mut bytes = Vec::new();
     app.seal(Kind::Reply, b"short", &mut bytes).unwrap();
-    assert_eq!(app.decode_reply(&bytes).unwrap_err().0, "bad reply");
+    assert_eq!(
+        app.decode_reply(&bytes, &fctx()).unwrap_err().0,
+        "bad reply"
+    );
     let mut bytes = Vec::new();
     app.seal(Kind::Snapshot, b"sho", &mut bytes).unwrap();
-    assert_eq!(app.restore(3, &bytes).unwrap_err().0, "bad snapshot");
+    assert_eq!(app.restore(&bytes, sctx()).unwrap_err().0, "bad snapshot");
 }
 
 #[test]
@@ -675,9 +817,9 @@ fn a_reply_can_be_opened_to_what_the_application_wrote() {
     let app = sealed(Algorithm::Aes256Gcm);
     let reply = Reply { balance: 77 };
     let mut plain = Vec::new();
-    app.inner().encode_reply(&reply, &mut plain);
+    app.inner().encode_reply(&reply, &fctx(), &mut plain);
     let stored = reply_bytes(&app, &reply);
-    assert_eq!(app.open(Kind::Reply, &stored).unwrap(), plain);
+    assert_eq!(open_kind(&app, Kind::Reply, &stored).unwrap(), plain);
 }
 
 #[test]
@@ -699,7 +841,10 @@ fn two_applications_can_share_one_nonce_source() {
     assert_eq!(nonces.issued(), 400);
     // Either opens what the other sealed.
     let bytes = fact_bytes(&first, &deposit(3, b"shared"));
-    assert_eq!(second.decode_fact(&bytes).unwrap(), deposit(3, b"shared"));
+    assert_eq!(
+        second.decode_fact(&bytes, &fctx()).unwrap(),
+        DecodeOutcome::Value(deposit(3, b"shared"))
+    );
 }
 
 #[test]
@@ -713,7 +858,10 @@ fn users_of_one_application_never_share_a_nonce() {
         for (user, app) in &users {
             let fact = Fact::Marked(*user);
             let bytes = fact_bytes(app, &fact);
-            assert_eq!(app.decode_fact(&bytes).unwrap(), fact);
+            assert_eq!(
+                app.decode_fact(&bytes, &fctx()).unwrap(),
+                DecodeOutcome::Value(fact)
+            );
             nonces.push(bytes[5..HEADER_LEN].to_vec());
         }
     }
@@ -748,25 +896,28 @@ fn without_a_nonce_nothing_is_written() {
     );
     assert_eq!(out, b"prefix");
     // A snapshot is reported as not taken, and the buffer is untouched.
-    assert!(!app.snapshot(&state(), &mut out));
+    assert!(!app.snapshot(&state(), sctx(), &mut out));
     assert_eq!(out, b"prefix");
     // Opening needs no nonce.
     let stored = fact_bytes(&sealed(Algorithm::Aes256Gcm), &Fact::Marked(1));
-    assert_eq!(app.decode_fact(&stored).unwrap(), Fact::Marked(1));
+    assert_eq!(
+        app.decode_fact(&stored, &fctx()).unwrap(),
+        DecodeOutcome::Value(Fact::Marked(1))
+    );
 }
 
 #[test]
 #[should_panic(expected = "a fact could not be sealed: the nonce source has no nonces left")]
 fn a_fact_that_cannot_be_sealed_stops_the_caller() {
     let mut out = Vec::new();
-    spent().encode_fact(&Fact::Marked(1), &mut out);
+    spent().encode_fact(&Fact::Marked(1), &fctx(), &mut out);
 }
 
 #[test]
 #[should_panic(expected = "a reply could not be sealed: the nonce source has no nonces left")]
 fn a_reply_that_cannot_be_sealed_stops_the_caller() {
     let mut out = Vec::new();
-    spent().encode_reply(&Reply { balance: 1 }, &mut out);
+    spent().encode_reply(&Reply { balance: 1 }, &fctx(), &mut out);
 }
 
 /// An application written as if each buffer it is handed were empty: it
@@ -802,24 +953,32 @@ impl App for Overwrites {
 
     fn query(&self, _state: &Vec<u8>, _query: &(), _ctx: &zr_core::QueryCtx<'_>) {}
 
-    fn encode_fact(&self, fact: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.clear();
         out.extend_from_slice(fact);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Vec<u8>, zr_core::CodecError> {
-        Ok(bytes.to_vec())
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, zr_core::CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
     }
 
-    fn encode_reply(&self, reply: &Vec<u8>, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &Vec<u8>, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         *out = reply.clone();
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Vec<u8>, zr_core::CodecError> {
-        Ok(bytes.to_vec())
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, zr_core::CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
     }
 
-    fn snapshot(&self, state: &Vec<u8>, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &Vec<u8>, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.clear();
         out.extend_from_slice(state);
         !state.is_empty()
@@ -837,7 +996,7 @@ fn sealed_after(app: &Sealed<Overwrites>, kind: Kind, prefix: &[u8], out: &[u8],
     assert_eq!(&out[..prefix.len()], prefix, "what was there is left");
     let item = &out[prefix.len()..];
     assert_eq!(item.len(), plain.len() + OVERHEAD);
-    assert_eq!(app.open(kind, item).unwrap(), plain);
+    assert_eq!(open_kind(app, kind, item).unwrap(), plain);
     assert!(
         !out.windows(8).any(|w| w == &plain[..8]),
         "no plaintext in the clear"
@@ -853,11 +1012,11 @@ fn a_fact_encoder_that_clears_its_buffer_is_sealed_as_it_wrote() {
     let app = overwrites();
     for prefix in PREFIXES {
         let mut out = prefix.to_vec();
-        app.encode_fact(&vec![7u8; 64], &mut out);
+        app.encode_fact(&vec![7u8; 64], &fctx(), &mut out);
         sealed_after(&app, Kind::Fact, prefix, &out, &[7u8; 64]);
         assert_eq!(
-            app.decode_fact(&out[prefix.len()..]).unwrap(),
-            vec![7u8; 64]
+            app.decode_fact(&out[prefix.len()..], &fctx()).unwrap(),
+            DecodeOutcome::Value(vec![7u8; 64])
         );
     }
 }
@@ -867,11 +1026,11 @@ fn a_reply_encoder_that_replaces_its_buffer_is_sealed_as_it_wrote() {
     let app = overwrites();
     for prefix in PREFIXES {
         let mut out = prefix.to_vec();
-        app.encode_reply(&vec![7u8; 64], &mut out);
+        app.encode_reply(&vec![7u8; 64], &fctx(), &mut out);
         sealed_after(&app, Kind::Reply, prefix, &out, &[7u8; 64]);
         assert_eq!(
-            app.decode_reply(&out[prefix.len()..]).unwrap(),
-            vec![7u8; 64]
+            app.decode_reply(&out[prefix.len()..], &fctx()).unwrap(),
+            DecodeOutcome::Value(vec![7u8; 64])
         );
     }
 }
@@ -881,7 +1040,7 @@ fn a_snapshot_that_clears_its_buffer_is_sealed_as_it_wrote() {
     let app = overwrites();
     for prefix in PREFIXES {
         let mut out = prefix.to_vec();
-        assert!(app.snapshot(&vec![7u8; 64], &mut out));
+        assert!(app.snapshot(&vec![7u8; 64], sctx(), &mut out));
         sealed_after(&app, Kind::Snapshot, prefix, &out, &[7u8; 64]);
     }
 }
@@ -891,7 +1050,7 @@ fn a_snapshot_that_clears_its_buffer_and_has_none_leaves_the_buffer_as_it_was() 
     let app = overwrites();
     for prefix in PREFIXES {
         let mut out = prefix.to_vec();
-        assert!(!app.snapshot(&Vec::new(), &mut out));
+        assert!(!app.snapshot(&Vec::new(), sctx(), &mut out));
         assert_eq!(out, prefix);
     }
 }
@@ -903,15 +1062,18 @@ fn sealing_into_a_buffer_used_again_takes_no_more_room_after_the_first_time() {
     let app = sealed(Algorithm::Aes256Gcm);
     let fact = deposit(5, b"for the roof fund");
     let mut out = Vec::new();
-    app.encode_fact(&fact, &mut out);
+    app.encode_fact(&fact, &fctx(), &mut out);
     let first = out.clone();
     let room = out.capacity();
     for _ in 0..100 {
         out.clear();
-        app.encode_fact(&fact, &mut out);
+        app.encode_fact(&fact, &fctx(), &mut out);
         assert_eq!(out.capacity(), room);
         assert_eq!(out.len(), first.len());
-        assert_eq!(app.decode_fact(&out).unwrap(), fact);
+        assert_eq!(
+            app.decode_fact(&out, &fctx()).unwrap(),
+            DecodeOutcome::Value(fact.clone())
+        );
     }
 }
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Fact, Follow, Log, Lsn, Mark, Next, PartitionId, Place,
-    Position, QueryCtx, RefusalCode,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact, Follow, Log, Lsn, Mark,
+    Next, PartitionId, Place, Position, QueryCtx, RefusalCode,
 };
 use zr_testkit::MemLog;
 
@@ -66,22 +66,30 @@ impl App for Multi {
         }
     }
 
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.push(fact.0);
         out.push(u8::from(fact.1));
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
         if bytes.len() != 2 {
             return Err(CodecError::new("expected 2-byte fact"));
         }
-        Ok((bytes[0], bytes[1] != 0))
+        Ok(DecodeOutcome::Value((bytes[0], bytes[1] != 0)))
     }
 
-    fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &Self::Reply, _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

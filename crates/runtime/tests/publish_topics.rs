@@ -12,8 +12,8 @@ use zero_rs_runtime::{
     Subscription,
 };
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Fact, Lsn, PartitionId, PartitionRule, Position, Publish,
-    QueryCtx, RoutingSeed,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact, Lsn, PartitionId,
+    PartitionRule, Position, Publish, QueryCtx, RoutingSeed,
 };
 use zr_io::{Faults, SimClock, SimDisk};
 
@@ -71,7 +71,7 @@ impl App for MultiTopicApp {
         }
     }
 
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&(fact.len() as u32).to_le_bytes());
         for item in fact {
             out.extend_from_slice(&(item.topic.len() as u32).to_le_bytes());
@@ -81,7 +81,11 @@ impl App for MultiTopicApp {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
         fn take_u32(rest: &mut &[u8]) -> Result<usize, CodecError> {
             if rest.len() < 4 {
                 return Err(CodecError::new("truncated u32"));
@@ -111,13 +115,17 @@ impl App for MultiTopicApp {
         if !rest.is_empty() {
             return Err(CodecError::new("trailing bytes"));
         }
-        Ok(out)
+        Ok(DecodeOutcome::Value(out))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

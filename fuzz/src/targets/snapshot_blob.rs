@@ -30,8 +30,8 @@ use zr_base::crc32c;
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, FileBlobStore, MAX_BLOB_BYTES};
 use zr_core::record::{RecordWriter, put_var};
 use zr_core::{
-    App, BlobPin, BlobRef, BlobStore, BlobWriteId, IdemKey, Lsn, SnapshotStore, StoreError,
-    Timestamp, ViewBatch, ViewStore,
+    App, BlobPin, BlobRef, BlobStore, BlobWriteId, CodecCtx, IdemKey, Lsn, Position, SnapshotCtx,
+    SnapshotStore, StoreError, Timestamp, ViewBatch, ViewStore,
 };
 use zr_engine::{Core, EngineError};
 use zr_io::{Dir, SimClock, SimDisk};
@@ -269,8 +269,16 @@ fn encode_record(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let mut writer = RecordWriter::begin(&mut out, at, idem, timer, key, reply);
+    let cctx = CodecCtx::new(
+        0,
+        key,
+        Position {
+            partition: 0,
+            lsn: Lsn::ZERO,
+        },
+    );
     for fact in facts {
-        writer.fact(|b| Ledger.encode_fact(fact, b));
+        writer.fact(|b| Ledger.encode_fact(fact, &cctx, b));
     }
     writer.finish();
     out
@@ -355,8 +363,15 @@ impl Model {
         out.extend_from_slice(&self.applied.to_le_bytes());
         out.extend_from_slice(&self.at.to_le_bytes());
         let mut app = Vec::new();
+        let sctx = SnapshotCtx::new(
+            self.partition,
+            Position {
+                partition: self.partition,
+                lsn: Lsn(self.applied),
+            },
+        );
         assert!(
-            Ledger.snapshot(&self.state, &mut app),
+            Ledger.snapshot(&self.state, sctx, &mut app),
             "the ledger takes snapshots"
         );
         out.extend_from_slice(&(app.len() as u64).to_le_bytes());
@@ -540,8 +555,15 @@ fn built_snapshot(input: &mut Input<'_>) {
     model.state.padded = input.u64();
     model.state.last_note = cut(input.piece(), 16).to_vec();
     let mut app = Vec::new();
+    let sctx = SnapshotCtx::new(
+        partition,
+        Position {
+            partition,
+            lsn: Lsn(lsn),
+        },
+    );
     assert!(
-        Ledger.snapshot(&model.state, &mut app),
+        Ledger.snapshot(&model.state, sctx, &mut app),
         "the ledger takes snapshots"
     );
     let mut bytes = Vec::new();
@@ -639,7 +661,8 @@ fn refused(core: &mut Partition, lsn: Lsn) {
         b"alice",
         b"no",
     );
-    writer.fact(|b| Ledger.encode_fact(&Fact::Deposited(1), b));
+    let cctx = CodecCtx::new(0, b"alice", Position { partition: 0, lsn });
+    writer.fact(|b| Ledger.encode_fact(&Fact::Deposited(1), &cctx, b));
     writer.fact(|b| b.push(0));
     writer.finish();
     for wrong in [Lsn(lsn.0 - 1), Lsn(lsn.0 + 1)] {

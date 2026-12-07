@@ -15,8 +15,9 @@ use zero_rs_runtime::{
     ReplicaConfig, Runtime, Subscription,
 };
 use zr_core::{
-    Admit, App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, Mark, PartitionId, PartitionRule,
-    Position, Publish, QueryCtx, Refusal, RefusalCode, RoutingSeed, StateRead,
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Lsn, Mark,
+    PartitionId, PartitionRule, Position, Publish, QueryCtx, Refusal, RefusalCode, RoutingSeed,
+    StateRead,
 };
 use zr_io::{Faults, SimClock, SimDisk};
 
@@ -254,7 +255,7 @@ impl App for DirApp {
         Admit::Yes
     }
 
-    fn encode_fact(&self, fact: &RoomFact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &RoomFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             RoomFact::Emit { topic, body } => {
                 out.push(1);
@@ -295,7 +296,11 @@ impl App for DirApp {
         }
     }
 
-    fn decode_fact(&self, mut rest: &[u8]) -> Result<RoomFact, CodecError> {
+    fn decode_fact(
+        &self,
+        mut rest: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<RoomFact>, CodecError> {
         let Some((&tag, tail)) = rest.split_first() else {
             return Err(CodecError::new("empty fact"));
         };
@@ -328,18 +333,22 @@ impl App for DirApp {
         if !rest.is_empty() {
             return Err(CodecError::new("trailing bytes"));
         }
-        Ok(fact)
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, reply: &PartitionId, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &PartitionId, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<PartitionId, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<PartitionId>, CodecError> {
         let arr: [u8; 4] = bytes
             .try_into()
             .map_err(|_| CodecError::new("bad reply length"))?;
-        Ok(u32::from_le_bytes(arr))
+        Ok(DecodeOutcome::Value(u32::from_le_bytes(arr)))
     }
 }
 

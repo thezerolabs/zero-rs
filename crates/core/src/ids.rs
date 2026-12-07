@@ -1760,13 +1760,27 @@ mod tests {
         fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
             (placement_key == self.override_key).then_some(self.target)
         }
-        fn encode_fact(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) {}
-        fn decode_fact(&self, _bytes: &[u8]) -> Result<Self::Fact, crate::CodecError> {
-            Ok(())
+        fn encode_fact(&self, _fact: &Self::Fact, _ctx: &crate::CodecCtx<'_>, _out: &mut Vec<u8>) {}
+        fn decode_fact(
+            &self,
+            _bytes: &[u8],
+            _ctx: &crate::CodecCtx<'_>,
+        ) -> Result<crate::DecodeOutcome<Self::Fact>, crate::CodecError> {
+            Ok(crate::DecodeOutcome::Value(()))
         }
-        fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
-        fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, crate::CodecError> {
-            Ok(())
+        fn encode_reply(
+            &self,
+            _reply: &Self::Reply,
+            _ctx: &crate::CodecCtx<'_>,
+            _out: &mut Vec<u8>,
+        ) {
+        }
+        fn decode_reply(
+            &self,
+            _bytes: &[u8],
+            _ctx: &crate::CodecCtx<'_>,
+        ) -> Result<crate::DecodeOutcome<Self::Reply>, crate::CodecError> {
+            Ok(crate::DecodeOutcome::Value(()))
         }
     }
 

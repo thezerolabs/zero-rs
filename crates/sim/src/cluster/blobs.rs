@@ -25,8 +25,8 @@ use zr_cluster::{
 };
 use zr_core::record::RecordView;
 use zr_core::{
-    App, BlobRef, BlobStat, BlobStore, IdemKey, Lsn, Nanos, PartitionId, Refusal, RefusalCode,
-    Sink, SinkMode, StoreError, Timestamp,
+    App, BlobRef, BlobStat, BlobStore, CodecCtx, DecodeOutcome, IdemKey, Lsn, Nanos, PartitionId,
+    Position, Refusal, RefusalCode, Sink, SinkMode, StoreError, Timestamp,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, Core, EngineConfig, Follower, Member, Outcome,
@@ -1836,8 +1836,17 @@ impl ServedBlobs {
                     );
                     continue;
                 };
+                let codec_ctx = CodecCtx::new(
+                    PARTITION,
+                    view.key,
+                    Position {
+                        partition: PARTITION,
+                        lsn,
+                    },
+                );
                 for raw in view.facts() {
-                    let Ok(fact) = self.app.decode_fact(raw) else {
+                    let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(raw, &codec_ctx)
+                    else {
                         protocol.broke(
                             ClusterRule::Engine(Rule::Diverged),
                             format!("settled fact at {lsn} failed to decode"),

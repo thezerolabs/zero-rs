@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_core::{
-    Admit, App, ApplyCtx, CodecError, DecideCtx, Fact, KeyRange, Log, Lsn, Mark, NotLoaded,
-    PartitionId, PartitionRule, Place, Position, Promise, Publish, QueryCtx, ReadSet, Refusal,
-    RefusalCode, StateRead, StateStore, StateVersion, StoreError, TableId, TableSpec, Timer,
-    Timestamp,
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact, KeyRange, Log, Lsn,
+    Mark, NotLoaded, PartitionId, PartitionRule, Place, Position, Promise, Publish, QueryCtx,
+    ReadSet, Refusal, RefusalCode, SnapshotCtx, StateRead, StateStore, StateVersion, StoreError,
+    TableId, TableSpec, Timer, Timestamp,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -288,7 +288,7 @@ impl App for RoomApp {
         Admit::Yes
     }
 
-    fn encode_fact(&self, fact: &RoomFact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &RoomFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             RoomFact::Emit(items) => {
                 out.push(1);
@@ -345,7 +345,11 @@ impl App for RoomApp {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<RoomFact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<RoomFact>, CodecError> {
         let Some((&tag, mut rest)) = bytes.split_first() else {
             return Err(CodecError::new("empty fact"));
         };
@@ -388,12 +392,16 @@ impl App for RoomApp {
         if !rest.is_empty() {
             return Err(CodecError::new("trailing bytes"));
         }
-        Ok(fact)
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 
@@ -1355,11 +1363,11 @@ impl App for TableRoomApp {
         &self.specs
     }
 
-    fn snapshot(&self, _state: &(), _out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, _state: &(), _ctx: SnapshotCtx, _out: &mut Vec<u8>) -> bool {
         true
     }
 
-    fn restore(&self, _partition: PartitionId, _bytes: &[u8]) -> Result<(), CodecError> {
+    fn restore(&self, _bytes: &[u8], _ctx: SnapshotCtx) -> Result<(), CodecError> {
         Ok(())
     }
 
@@ -1416,7 +1424,7 @@ impl App for TableRoomApp {
         }
     }
 
-    fn encode_fact(&self, fact: &TableFact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &TableFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             TableFact::Put(who) => {
                 out.push(1);
@@ -1429,21 +1437,29 @@ impl App for TableRoomApp {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<TableFact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<TableFact>, CodecError> {
         let Some((&tag, mut rest)) = bytes.split_first() else {
             return Err(CodecError::new("empty"));
         };
         let who = take_bytes(&mut rest)?;
         match tag {
-            1 => Ok(TableFact::Put(who)),
-            2 => Ok(TableFact::Del(who)),
+            1 => Ok(DecodeOutcome::Value(TableFact::Put(who))),
+            2 => Ok(DecodeOutcome::Value(TableFact::Del(who))),
             _ => Err(CodecError::new("bad tag")),
         }
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

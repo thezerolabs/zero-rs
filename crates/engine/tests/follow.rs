@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use zr_base::Rng;
 use zr_core::{
-    Committed, Log, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SinkError,
-    SnapshotStore, StoreError, Timestamp, ViewBatch, ViewStore,
+    CodecCtx, Committed, DecodeOutcome, Log, LogError, LogReader, Lsn, PartitionId, Position,
+    Projection, Sink, SinkError, SnapshotStore, StoreError, Timestamp, ViewBatch, ViewStore,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Fact, Ledger};
@@ -613,11 +613,12 @@ fn movements_in(log: &MemLog) -> (BTreeMap<Vec<u8>, Vec<u8>>, u64) {
     handle
         .replay(handle.first(), &mut |lsn, payload| {
             let view = zr_core::record::RecordView::parse(payload).unwrap();
+            let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
             for bytes in view.facts() {
                 facts += 1;
-                let text = match zr_core::App::decode_fact(&Ledger, bytes).unwrap() {
-                    Fact::Deposited(n) => format!("+{n}"),
-                    Fact::Withdrawn(n) => format!("-{n}"),
+                let text = match zr_core::App::decode_fact(&Ledger, bytes, &cctx).unwrap() {
+                    DecodeOutcome::Value(Fact::Deposited(n)) => format!("+{n}"),
+                    DecodeOutcome::Value(Fact::Withdrawn(n)) => format!("-{n}"),
                     _ => continue,
                 };
                 let mut entry = view.key.to_vec();
@@ -635,6 +636,7 @@ fn view_follower(log: &MemLog, store: &SharedView, shown: &Arc<AtomicU64>) -> Vi
     let reader: Box<dyn LogReader> = log.reopen().reader().unwrap();
     ViewFollower::new(
         Arc::new(Ledger),
+        0,
         Box::new(Movements {
             shown: shown.clone(),
         }),
@@ -790,7 +792,13 @@ fn a_key_that_one_fact_removes_and_a_later_one_puts_back_is_kept() {
     settle(&mut e);
 
     let reader = log.reopen().reader().unwrap();
-    let mut f = ViewFollower::new(Arc::new(Ledger), Box::new(Reminders), store.clone(), reader);
+    let mut f = ViewFollower::new(
+        Arc::new(Ledger),
+        0,
+        Box::new(Reminders),
+        store.clone(),
+        reader,
+    );
     // One step reads every record, so the changes of all their facts go to
     // the store together.
     assert!(f.step().unwrap());
@@ -1014,6 +1022,7 @@ fn a_view_over_a_damaged_log_takes_every_record_before_the_damage_then_fails_the
     let shown = Arc::new(AtomicU64::new(0));
     let mut f = ViewFollower::new(
         Arc::new(Ledger),
+        0,
         Box::new(Movements { shown }),
         store.clone(),
         damaged(&log),

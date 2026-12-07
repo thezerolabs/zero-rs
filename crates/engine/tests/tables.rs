@@ -20,9 +20,10 @@ use std::time::Duration;
 
 use zr_base::Rng;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, KeyRange, Log, LogReader, Lsn, NotLoaded,
-    PartitionId, QueryCtx, ReadSet, Refusal, RefusalCode, StateStore, StateVersion, StateWrite,
-    StoreError, TableId, TableSpec, Timer, Timestamp, counter_add, counter_lanes, hash64, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, KeyRange, Log,
+    LogReader, Lsn, NotLoaded, PartitionId, QueryCtx, ReadSet, Refusal, RefusalCode, SnapshotCtx,
+    StateStore, StateVersion, StateWrite, StoreError, TableId, TableSpec, Timer, Timestamp,
+    counter_add, counter_lanes, hash64, limits,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -439,7 +440,7 @@ impl App for Shelf {
         }
     }
 
-    fn snapshot(&self, state: &Seen, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &Seen, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&(state.len() as u32).to_le_bytes());
         for (n, value) in state {
             out.extend_from_slice(&n.to_le_bytes());
@@ -455,7 +456,7 @@ impl App for Shelf {
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<Seen, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<Seen, CodecError> {
         let mut r = Cursor(bytes);
         let mut seen = Vec::new();
         for _ in 0..r.word()? {
@@ -528,7 +529,7 @@ impl App for Shelf {
         })
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             Fact::Put(key, value) => {
                 out.push(1);
@@ -589,7 +590,11 @@ impl App for Shelf {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let mut c = Cursor(bytes);
         let fact = match c.byte()? {
             1 => Fact::Put(c.bytes()?, c.bytes()?),
@@ -627,13 +632,17 @@ impl App for Shelf {
         if !c.0.is_empty() {
             return Err(CodecError::new("bytes after a fact"));
         }
-        Ok(fact)
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

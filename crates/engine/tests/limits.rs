@@ -10,8 +10,8 @@ use zr_cluster::{
     Boot, Config, DiskDone, DiskOp, Found, Message, OpenReader, Output, ReadPoint, Replica, Role,
 };
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, LogError, LogReader, Lsn, PartitionId, QueryCtx,
-    RefusalCode, TableId, TableSpec, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, LogError, LogReader, Lsn,
+    PartitionId, QueryCtx, RefusalCode, SnapshotCtx, TableId, TableSpec, limits,
 };
 use zr_wal::SuperblockState;
 use zr_wal::batch::{batch_records, check_batch, decode_batch_header};
@@ -79,12 +79,12 @@ impl App for Bins {
         *state
     }
 
-    fn snapshot(&self, state: &u64, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &u64, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&state.to_le_bytes());
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<u64, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a state of the wrong length"))?;
@@ -95,13 +95,17 @@ impl App for Bins {
         &self.tables
     }
 
-    fn encode_fact(&self, fact: &Fill, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fill, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         for word in [fact.from, fact.n, fact.len] {
             out.extend_from_slice(&word.to_le_bytes());
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fill, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fill>, CodecError> {
         let word = |i: usize| -> Result<u32, CodecError> {
             bytes
                 .get(i * 4..i * 4 + 4)
@@ -111,17 +115,21 @@ impl App for Bins {
         if bytes.len() != 12 {
             return Err(CodecError::new("a fact of the wrong length"));
         }
-        Ok(Fill {
+        Ok(DecodeOutcome::Value(Fill {
             from: word(0)?,
             n: word(1)?,
             len: word(2)?,
-        })
+        }))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

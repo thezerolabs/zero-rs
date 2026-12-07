@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use zero_rs_server::{Protocol, Server};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+};
 use zr_jmap::{API_PATH, CORE_CAPABILITY, JmapBinding, JmapConfig, WELL_KNOWN_PATH};
 use zr_runtime::Runtime;
 
@@ -78,7 +80,7 @@ impl App for Accounts {
         state.get(ctx.key).copied().unwrap_or(0)
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         let (tag, n) = match *fact {
             Fact::Deposited(n) => (0, n),
             Fact::Withdrew(n) => (1, n),
@@ -87,25 +89,34 @@ impl App for Accounts {
         out.extend_from_slice(&n.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let n = |b: &[u8]| b.try_into().map(u64::from_le_bytes);
         match bytes.split_first() {
             Some((0, rest)) => n(rest).map(Fact::Deposited),
             Some((1, rest)) => n(rest).map(Fact::Withdrew),
             _ => return Err(CodecError::new("unknown fact")),
         }
+        .map(DecodeOutcome::Value)
         .map_err(|_| CodecError::new("a fact is 9 bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         let bytes: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("a reply is 8 bytes"))?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(bytes)))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Command, CodecError> {

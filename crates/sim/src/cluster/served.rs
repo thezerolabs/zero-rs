@@ -29,9 +29,9 @@ use zr_base::crc::crc32c_append;
 use zr_cluster::{Bounded, MemberRole, OpenReader, Output, ReadPoint, Replica, Role};
 use zr_core::record::{RecordView, put_var};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Fact as MarkFact, Follow, IdemKey, LogReader, Lsn, Mark,
-    Nanos, Next, PartitionId, Place, Promise, QueryCtx, Refusal, RefusalCode, Release, Timer,
-    Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact as MarkFact, Follow,
+    IdemKey, LogReader, Lsn, Mark, Nanos, Next, PartitionId, Place, Position, Promise, QueryCtx,
+    Refusal, RefusalCode, Release, SnapshotCtx, Timer, Timestamp,
 };
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
@@ -166,28 +166,40 @@ impl App for ServedLedger {
         self.0.on_timer(state, timer)
     }
 
-    fn encode_fact(&self, fact: &LedgerFact, out: &mut Vec<u8>) {
-        self.0.encode_fact(fact, out);
+    fn encode_fact(&self, fact: &LedgerFact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.0.encode_fact(fact, ctx, out);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<LedgerFact, CodecError> {
-        self.0.decode_fact(bytes)
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<LedgerFact>, CodecError> {
+        self.0.decode_fact(bytes, ctx)
     }
 
-    fn encode_reply(&self, reply: &Balance, out: &mut Vec<u8>) {
-        self.0.encode_reply(reply, out);
+    fn encode_reply(&self, reply: &Balance, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.0.encode_reply(reply, ctx, out);
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Balance, CodecError> {
-        self.0.decode_reply(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Balance>, CodecError> {
+        self.0.decode_reply(bytes, ctx)
     }
 
-    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
-        self.0.snapshot(state, out)
+    fn snapshot(&self, state: &State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        self.0.snapshot(state, ctx, out)
     }
 
-    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
-        self.0.restore(partition, bytes)
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<State, CodecError> {
+        self.0.restore(bytes, ctx)
+    }
+
+    fn erases(&self, fact: &LedgerFact) -> Option<&[u8]> {
+        self.0.erases(fact)
     }
 }
 
@@ -1775,8 +1787,9 @@ impl Served {
                     duplicate,
                 },
             ) => {
+                let codec_ctx = CodecCtx::new(position.partition, key, *position);
                 let mut stored = Vec::new();
-                self.app.encode_reply(reply, &mut stored);
+                self.app.encode_reply(reply, &codec_ctx, &mut stored);
                 self.counts.accepted += 1;
                 if release.promise == Promise::Replicated {
                     self.counts.replicated_accepted += 1;
@@ -2598,6 +2611,7 @@ impl Served {
         // follower got every item for its account from where it first
         // subscribed to the last item it got, across every failover.
         let app = self.app.clone();
+        let partition = self.cfg.partition;
         let publishes = |p: Lsn, key: &[u8]| -> Vec<(MarkFact, Vec<u8>)> {
             let Some(raw) = at(p) else {
                 return Vec::new();
@@ -2608,12 +2622,13 @@ impl Served {
             if view.key != key {
                 return Vec::new();
             }
+            let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn: p });
             let mut items = Vec::new();
             for (idx, bytes) in view.facts().enumerate() {
                 let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
                     break;
                 };
-                let Ok(fact) = app.decode_fact(bytes) else {
+                let Ok(DecodeOutcome::Value(fact)) = app.decode_fact(bytes, &codec_ctx) else {
                     break;
                 };
                 let mut buf = zr_core::PublishBuf::new();
@@ -2813,6 +2828,7 @@ impl Served {
             let k = usize::try_from(p.0).ok()?.checked_sub(1)?;
             records.get(k).copied()
         };
+        let partition = self.cfg.partition;
         let publishes = |p: Lsn, key: &[u8]| -> Vec<(MarkFact, Vec<u8>)> {
             let Some(raw) = at(p) else {
                 return Vec::new();
@@ -2823,12 +2839,13 @@ impl Served {
             if view.key != key {
                 return Vec::new();
             }
+            let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn: p });
             let mut items = Vec::new();
             for (idx, bytes) in view.facts().enumerate() {
                 let Some(fact_id) = u32::try_from(idx).ok().and_then(MarkFact::try_index) else {
                     break;
                 };
-                let Ok(fact) = self.app.decode_fact(bytes) else {
+                let Ok(DecodeOutcome::Value(fact)) = self.app.decode_fact(bytes, &codec_ctx) else {
                     break;
                 };
                 let mut buf = zr_core::PublishBuf::new();

@@ -64,7 +64,7 @@ fn follower(
     store: &SharedView,
 ) -> ViewFollower<Ledger> {
     let reader = log.reopen().reader().unwrap();
-    ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader)
+    ViewFollower::new(Arc::new(Ledger), 0, projection, store.clone(), reader)
 }
 
 /// A follower over `store` whose log reader counts the records it gives out.
@@ -78,7 +78,7 @@ fn counted_follower(
         inner: log.reopen().reader().unwrap(),
         reads: reads.clone(),
     });
-    ViewFollower::new(Arc::new(Ledger), projection, store.clone(), reader)
+    ViewFollower::new(Arc::new(Ledger), 0, projection, store.clone(), reader)
 }
 
 /// Steps `follower` until a step does nothing.

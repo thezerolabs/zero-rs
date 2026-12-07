@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use common::{Fact, Ledger};
 use zero_rs_seal::{Algorithm, KeyRing, NONCE_LEN, OpeningSink, Sealed};
-use zr_core::{App, Committed, Lsn, PartitionId, Sink, SinkError, SinkEvent, Timestamp};
+use zr_core::{
+    App, CodecCtx, Committed, Lsn, PartitionId, Position, Sink, SinkError, SinkEvent, Timestamp,
+};
 
 const KEY_A: [u8; 32] = [0xA1; 32];
 const KEY_B: [u8; 32] = [0xB2; 32];
@@ -71,16 +73,25 @@ fn facts() -> Vec<Vec<Fact>> {
     ]
 }
 
-/// Each record's facts as `app` encodes them.
+/// Each record's facts as `app` encodes them for the positions [`batch`] gives them.
 fn encoded<A: App<Fact = Fact>>(app: &A) -> Vec<Vec<Vec<u8>>> {
     facts()
         .iter()
-        .map(|record| {
+        .enumerate()
+        .map(|(i, record)| {
+            let ctx = CodecCtx::new(
+                3,
+                b"account-9",
+                Position {
+                    partition: 3,
+                    lsn: Lsn(10 + i as u64),
+                },
+            );
             record
                 .iter()
                 .map(|fact| {
                     let mut out = Vec::new();
-                    app.encode_fact(fact, &mut out);
+                    app.encode_fact(fact, &ctx, &mut out);
                     out
                 })
                 .collect()

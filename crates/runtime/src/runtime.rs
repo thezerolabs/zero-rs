@@ -892,7 +892,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 }
                 view_stores[at].1.push(store.clone());
                 part.push_view(
-                    Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
+                    Box::new(ViewFollower::new(
+                        app.clone(),
+                        partition,
+                        projection,
+                        store,
+                        reader()?,
+                    )),
                     out_of_service,
                 );
             }
@@ -3961,16 +3967,24 @@ mod tests {
             }
         }
 
-        fn encode_fact(&self, _fact: &(), _out: &mut Vec<u8>) {}
+        fn encode_fact(&self, _fact: &(), _ctx: &zr_core::CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-        fn decode_fact(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-            Ok(())
+        fn decode_fact(
+            &self,
+            _bytes: &[u8],
+            _ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
 
-        fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+        fn encode_reply(&self, _reply: &(), _ctx: &zr_core::CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-        fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-            Ok(())
+        fn decode_reply(
+            &self,
+            _bytes: &[u8],
+            _ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
     }
 

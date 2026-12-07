@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Log, LogReader, Lsn, PartitionId, QueryCtx, ReadSet,
-    StateStore, StateVersion, TableSpec, Timestamp, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogReader, Lsn,
+    PartitionId, QueryCtx, ReadSet, StateStore, StateVersion, TableSpec, Timestamp, limits,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -785,20 +785,28 @@ impl App for Split {
         self.shelf.query(state, query, ctx)
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
-        self.shelf.encode_fact(fact, out);
+    fn encode_fact(&self, fact: &Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.shelf.encode_fact(fact, ctx, out);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
-        self.shelf.decode_fact(bytes)
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
+        self.shelf.decode_fact(bytes, ctx)
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
-        self.shelf.encode_reply(reply, out);
+    fn encode_reply(&self, reply: &u64, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.shelf.encode_reply(reply, ctx, out);
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.shelf.decode_reply(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.shelf.decode_reply(bytes, ctx)
     }
 
     fn tables(&self) -> &[TableSpec] {

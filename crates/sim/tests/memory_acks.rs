@@ -13,7 +13,7 @@ use zero_rs_sim::{
 };
 use zr_cluster::{MemberChange, MemoryAcks, MemoryQuorum, OnLoss, Role};
 use zr_core::record::RecordWriter;
-use zr_core::{App, IdemKey, Lsn, Nanos, Promise, RefusalCode, Timestamp};
+use zr_core::{App, CodecCtx, IdemKey, Lsn, Nanos, Position, Promise, RefusalCode, Timestamp};
 use zr_engine::{Caller, Outcome};
 use zr_io::Faults;
 use zr_store::segments::Shape;
@@ -165,7 +165,15 @@ fn wait_commit_mem_ahead(world: &mut ClusterWorld, primary: usize, target: Lsn, 
 fn encode_deposit_record(ts: u64, key: &[u8], amount: u64) -> Vec<u8> {
     let mut out = Vec::new();
     let mut writer = RecordWriter::begin(&mut out, Timestamp(ts), None, None, key, &[]);
-    writer.fact(|buf| Ledger.encode_fact(&LedgerFact::Deposited(amount), buf));
+    let cctx = CodecCtx::new(
+        0,
+        key,
+        Position {
+            partition: 0,
+            lsn: Lsn::ZERO,
+        },
+    );
+    writer.fact(|buf| Ledger.encode_fact(&LedgerFact::Deposited(amount), &cctx, buf));
     writer.finish();
     out
 }

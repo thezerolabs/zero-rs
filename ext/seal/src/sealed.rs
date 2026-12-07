@@ -24,7 +24,11 @@ use crate::nonce::{CounterNonces, NonceSource, SeedError};
 /// | [`encode_reply`](App::encode_reply) | [`Kind::Reply`] | [`decode_reply`](App::decode_reply) |
 /// | [`snapshot`](App::snapshot) | [`Kind::Snapshot`] | [`restore`](App::restore) |
 ///
-/// The sealed form is laid out in the [`envelope`] module. `A` writes each
+/// The sealed form is laid out in the [`envelope`] module. `Sealed` writes
+/// version-2 envelopes authenticated against the context the engine passes to
+/// each method (`(partition, position, key)` for facts and replies;
+/// `(partition, position)` for snapshots) and opens both version-1 and
+/// version-2 envelopes. `A` writes each
 /// item into an empty buffer, whatever buffer `Sealed` is handed, so that
 /// it reaches no byte outside its own item. The engine hands every buffer
 /// empty: `A` writes into that buffer itself, the header is put in front of
@@ -53,7 +57,8 @@ use crate::nonce::{CounterNonces, NonceSource, SeedError};
 /// hands to `A`: clients get replies in the clear, as `A` writes them, and
 /// so does a client that repeats a command and is answered from the log.
 /// Keeping a reply secret on its way to the client is the work of TLS.
-/// [`Sealed::open`] with [`Kind::Reply`] opens the copy in the log.
+/// [`Sealed::open_reply_with_context`] opens the copy in the log (and
+/// [`Sealed::open`] with [`Kind::Reply`] opens version-1 copies).
 ///
 /// # Keys and nonces
 ///
@@ -177,15 +182,21 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
         &self.nonces
     }
 
-    /// Seals `plain` as an item of `kind`, exactly as the application's
-    /// own bytes of that kind are sealed, and appends the sealed form to
-    /// `out`. On an error nothing is appended.
+    /// Seals `plain` as a version-1 item of `kind` and appends the sealed form
+    /// to `out`. On an error nothing is appended.
+    ///
+    /// Kept for compatibility with version-1 items; [`App`] methods seal
+    /// version-2 envelopes bound to their context.
     pub fn seal(&self, kind: Kind, plain: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
         envelope::seal(&self.keys, &self.nonces, kind, plain, out)
     }
 
-    /// Opens bytes this application sealed as an item of `kind` and returns
-    /// what the wrapped application wrote.
+    /// Opens version-1 sealed bytes of `kind` and returns what the wrapped
+    /// application wrote.
+    ///
+    /// To open version-2 items (or both versions), use
+    /// [`Sealed::open_fact_with_context`], [`Sealed::open_reply_with_context`],
+    /// or [`Sealed::open_snapshot_with_context`].
     pub fn open(&self, kind: Kind, sealed: &[u8]) -> Result<Vec<u8>, OpenError> {
         envelope::open(&self.keys, kind, sealed)
     }
@@ -249,38 +260,32 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
 
     /// Runs `encode`, which writes a plaintext into the empty buffer it is
     /// handed and says whether it wrote one, and appends to `out` what it
-    /// wrote, sealed. Returns what `encode` returned; when that is `false`,
-    /// or on an error from the cipher, `out` is as it was.
-    ///
-    /// `encode` is handed an empty buffer always, so that whatever it does
-    /// to it, it reaches no byte of `out` that was there before, nor the
-    /// header. When `out` is empty, as the engine hands every buffer, that
-    /// buffer is `out` itself: the header is put in front of the plaintext
-    /// and the plaintext sealed where it lies. Otherwise it is a buffer of
-    /// its own, whose plaintext is then sealed onto the end of `out`.
-    fn sealing(
+    /// wrote, sealed in a version-2 envelope bound to `ctx`. Returns what
+    /// `encode` returned; when that is `false`, or on an error from the cipher
+    /// or context validation, `out` is left as it was.
+    fn sealing_v2(
         &self,
-        kind: Kind,
+        ctx: AadContext<'_>,
         out: &mut Vec<u8>,
         encode: impl FnOnce(&mut Vec<u8>) -> bool,
-    ) -> Result<bool, SealError> {
+    ) -> Result<bool, SealV2Error> {
         if out.is_empty() {
-            let draft = envelope::begin_in_front(&self.keys, &self.nonces, kind)?;
+            let draft = envelope::begin_v2_in_front(&self.keys, &self.nonces, ctx)?;
             if !encode(out) {
                 out.clear();
                 return Ok(false);
             }
-            envelope::finish_in_front(draft, out)?;
+            envelope::finish_v2_in_front(draft, out)?;
             return Ok(true);
         }
-        let draft = envelope::begin(&self.keys, &self.nonces, kind, out)?;
+        let draft = envelope::begin_v2(&self.keys, &self.nonces, ctx, out)?;
         let mut plain = Vec::new();
         if !encode(&mut plain) {
-            envelope::abandon(draft, out);
+            envelope::abandon_v2(draft, out);
             return Ok(false);
         }
         out.extend_from_slice(&plain);
-        envelope::finish(draft, out)?;
+        envelope::finish_v2(draft, out)?;
         Ok(true)
     }
 }
@@ -298,7 +303,7 @@ impl<A: App + fmt::Debug, N: NonceSource> fmt::Debug for Sealed<A, N> {
 
 /// Stops because a fact or a reply could not be sealed.
 #[cold]
-fn cannot_seal(what: &str, error: SealError) -> ! {
+fn cannot_seal(what: &str, error: SealV2Error) -> ! {
     panic!("{what} could not be sealed: {error}")
 }
 
@@ -386,9 +391,9 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         self.inner.apply_timers(fact, key, timers)
     }
 
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
-        let sealed = self.sealing(Kind::Fact, out, |out| {
-            self.inner.encode_fact(fact, out);
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        let sealed = self.sealing_v2(AadContext::Fact(*ctx), out, |out| {
+            self.inner.encode_fact(fact, ctx, out);
             true
         });
         if let Err(error) = sealed {
@@ -396,14 +401,21 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError> {
-        let plain = self.open(Kind::Fact, bytes)?;
-        self.inner.decode_fact(&plain)
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        match envelope::open_with_context(&self.keys, AadContext::Fact(*ctx), bytes)? {
+            DecodeOutcome::Value(plain) => self.inner.decode_fact(&plain, ctx),
+            DecodeOutcome::Erased { by } => Ok(DecodeOutcome::Erased { by }),
+            _ => Err(CodecError::new("unsupported decode outcome")),
+        }
     }
 
-    fn encode_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
-        let sealed = self.sealing(Kind::Reply, out, |out| {
-            self.inner.encode_reply(reply, out);
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        let sealed = self.sealing_v2(AadContext::Reply(*ctx), out, |out| {
+            self.inner.encode_reply(reply, ctx, out);
             true
         });
         if let Err(error) = sealed {
@@ -411,21 +423,35 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         }
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError> {
-        let plain = self.open(Kind::Reply, bytes)?;
-        self.inner.decode_reply(&plain)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        match envelope::open_with_context(&self.keys, AadContext::Reply(*ctx), bytes)? {
+            DecodeOutcome::Value(plain) => self.inner.decode_reply(&plain, ctx),
+            DecodeOutcome::Erased { by } => Ok(DecodeOutcome::Erased { by }),
+            _ => Err(CodecError::new("unsupported decode outcome")),
+        }
     }
 
-    fn snapshot(&self, state: &Self::State, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         // The plaintext is written into a buffer that holds nothing else,
-        // so sealing fails only for want of a nonce or for its length.
-        self.sealing(Kind::Snapshot, out, |out| self.inner.snapshot(state, out))
-            .unwrap_or(false)
+        // so sealing fails only on invalid context, missing/erased key,
+        // want of a nonce, or length overflow.
+        self.sealing_v2(AadContext::Snapshot(ctx), out, |out| {
+            self.inner.snapshot(state, ctx, out)
+        })
+        .unwrap_or(false)
     }
 
-    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<Self::State, CodecError> {
-        let plain = self.open(Kind::Snapshot, bytes)?;
-        self.inner.restore(partition, &plain)
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        let plain = envelope::open_snapshot_with_context(&self.keys, ctx, bytes)?;
+        self.inner.restore(&plain, ctx)
+    }
+
+    fn erases(&self, fact: &Self::Fact) -> Option<&[u8]> {
+        self.inner.erases(fact)
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Self::Command, CodecError> {

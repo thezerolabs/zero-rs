@@ -41,8 +41,8 @@ use std::sync::Arc;
 use zr_base::Rng;
 use zr_core::record::RecordView;
 use zr_core::{
-    App, DecideCtx, Hooks, IdemKey, LogReader, Lsn, PartitionId, StateVersion, StateWrite, TableId,
-    TableKind, TableSpec, Timestamp,
+    App, CodecCtx, DecideCtx, Hooks, IdemKey, LogReader, Lsn, PartitionId, Position, StateVersion,
+    StateWrite, TableId, TableKind, TableSpec, Timestamp,
 };
 use zr_engine::{Core, Engine, LoadJob, Outcome, Replica};
 use zr_testkit::state::MapStore;
@@ -397,8 +397,16 @@ where
     fn compare(&mut self, lsn: Lsn, view: &RecordView<'_>, what: &str, ran: Ran<A>) -> bool {
         match ran {
             Ok((reply, facts)) => {
+                let codec_ctx = CodecCtx::new(
+                    self.partition,
+                    view.key,
+                    Position {
+                        partition: self.partition,
+                        lsn,
+                    },
+                );
                 let mut bytes = Vec::new();
-                self.app.encode_reply(&reply, &mut bytes);
+                self.app.encode_reply(&reply, &codec_ctx, &mut bytes);
                 if view.idem.is_some() && bytes != view.reply {
                     self.find(format!(
                         "{what} at {lsn}, run again on the reference, replies otherwise than its record"
@@ -409,7 +417,7 @@ where
                 let mut same = held.len() == facts.len();
                 for (fact, held) in facts.iter().zip(&held) {
                     bytes.clear();
-                    self.app.encode_fact(fact, &mut bytes);
+                    self.app.encode_fact(fact, &codec_ctx, &mut bytes);
                     same &= bytes.as_slice() == *held;
                 }
                 if !same {

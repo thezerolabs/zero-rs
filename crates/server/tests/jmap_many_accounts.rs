@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use zero_rs_server::{Protocol, Server};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+};
 use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict};
 use zr_jmap::{EVENT_SOURCE_PATH, JmapBinding, JmapConfig, MAX_EVENT_ACCOUNTS, SESSION_QUERY};
 use zr_runtime::Runtime;
@@ -105,25 +107,33 @@ impl App for Changes {
         out.push(key, body.to_string().as_bytes());
     }
 
-    fn encode_fact(&self, change: &Change, out: &mut Vec<u8>) {
+    fn encode_fact(&self, change: &Change, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         let fact = json!([change.account, change.kind, change.state]);
         out.extend_from_slice(fact.to_string().as_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Change, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Change>, CodecError> {
         let (account, kind, state): (String, String, String) =
             serde_json::from_slice(bytes).map_err(|e| CodecError::new(e.to_string()))?;
-        Ok(Change {
+        Ok(DecodeOutcome::Value(Change {
             account,
             kind,
             state,
-        })
+        }))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 
     fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Change, CodecError> {

@@ -3414,23 +3414,31 @@ mod tests {
             *state
         }
 
-        fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+        fn encode_fact(&self, fact: &u64, _ctx: &zr_core::CodecCtx<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&fact.to_le_bytes());
         }
 
-        fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<u64>, CodecError> {
             bytes
                 .try_into()
-                .map(u64::from_le_bytes)
+                .map(|b| zr_core::DecodeOutcome::Value(u64::from_le_bytes(b)))
                 .map_err(|_| CodecError::new("not eight bytes"))
         }
 
-        fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+        fn encode_reply(&self, reply: &u64, _ctx: &zr_core::CodecCtx<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&reply.to_le_bytes());
         }
 
-        fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-            self.decode_fact(bytes)
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            ctx: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<u64>, CodecError> {
+            self.decode_fact(bytes, ctx)
         }
     }
 

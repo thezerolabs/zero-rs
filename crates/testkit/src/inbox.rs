@@ -16,7 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use zr_core::{App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx};
+use zr_core::{
+    App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    SnapshotCtx,
+};
 
 /// The sample application.
 #[derive(Clone, Copy, Debug, Default)]
@@ -192,7 +195,7 @@ impl App for Inbox {
         }
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             Fact::Delivered(blob) => {
                 out.push(1);
@@ -201,22 +204,32 @@ impl App for Inbox {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         match bytes {
-            [1, rest @ ..] if rest.len() == 40 => Ok(Fact::Delivered(blob_at(rest, 0)?)),
+            [1, rest @ ..] if rest.len() == 40 => {
+                Ok(DecodeOutcome::Value(Fact::Delivered(blob_at(rest, 0)?)))
+            }
             _ => Err(CodecError::new("not a fact of the inbox")),
         }
     }
 
-    fn encode_reply(&self, reply: &Count, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &Count, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(reply.0.to_string().as_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Count, CodecError> {
-        number(bytes).map(Count)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Count>, CodecError> {
+        number(bytes).map(Count).map(DecodeOutcome::Value)
     }
 
-    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&(state.mailboxes.len() as u64).to_le_bytes());
         for (mailbox, blobs) in &state.mailboxes {
             out.extend_from_slice(&(mailbox.len() as u64).to_le_bytes());
@@ -229,7 +242,7 @@ impl App for Inbox {
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<State, CodecError> {
         let mut state = State::default();
         let mut at = 8;
         for _ in 0..u64_at(bytes, 0)? {
@@ -283,7 +296,28 @@ impl App for Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zr_core::{Lsn, Timer, TimerOps, Timestamp};
+    use zr_core::{Lsn, Position, Timer, TimerOps, Timestamp};
+
+    fn codec_ctx() -> CodecCtx<'static> {
+        CodecCtx::new(
+            0,
+            b"ann",
+            Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        )
+    }
+
+    fn snap_ctx() -> SnapshotCtx {
+        SnapshotCtx::new(
+            0,
+            Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        )
+    }
 
     struct NoTimers;
 
@@ -355,11 +389,16 @@ mod tests {
     #[test]
     fn facts_and_snapshots_round_trip() {
         let app = Inbox;
+        let cctx = codec_ctx();
+        let sctx = snap_ctx();
         let fact = Fact::Delivered(blob(3, u64::MAX));
         let mut bytes = Vec::new();
-        app.encode_fact(&fact, &mut bytes);
-        assert_eq!(app.decode_fact(&bytes), Ok(fact));
-        assert!(app.decode_fact(&bytes[..40]).is_err());
+        app.encode_fact(&fact, &cctx, &mut bytes);
+        assert_eq!(
+            app.decode_fact(&bytes, &cctx),
+            Ok(DecodeOutcome::Value(fact))
+        );
+        assert!(app.decode_fact(&bytes[..40], &cctx).is_err());
 
         let mut state = State::default();
         state
@@ -367,10 +406,10 @@ mod tests {
             .insert(b"ann".to_vec(), vec![blob(1, 10), blob(2, 20)]);
         state.mailboxes.insert(b"bob".to_vec(), vec![blob(3, 30)]);
         let mut bytes = Vec::new();
-        assert!(app.snapshot(&state, &mut bytes));
-        assert_eq!(app.restore(0, &bytes), Ok(state));
+        assert!(app.snapshot(&state, sctx, &mut bytes));
+        assert_eq!(app.restore(&bytes, sctx), Ok(state));
         bytes.push(0);
-        assert!(app.restore(0, &bytes).is_err());
+        assert!(app.restore(&bytes, sctx).is_err());
     }
 
     #[test]
@@ -398,10 +437,14 @@ mod tests {
         assert_eq!(app.decode_command("touch", b""), Ok(Command::Touch));
         assert!(app.decode_command("other", b"").is_err());
         assert_eq!(app.decode_query("count", b""), Ok(Query::Count));
+        let cctx = codec_ctx();
         let mut out = Vec::new();
-        app.encode_reply(&Count(3), &mut out);
+        app.encode_reply(&Count(3), &cctx, &mut out);
         assert_eq!(out, b"3");
-        assert_eq!(app.decode_reply(b"3"), Ok(Count(3)));
+        assert_eq!(
+            app.decode_reply(b"3", &cctx),
+            Ok(DecodeOutcome::Value(Count(3)))
+        );
         out.clear();
         app.encode_rejection(&Closed, &mut out);
         assert_eq!(out, b"the mailbox is closed");

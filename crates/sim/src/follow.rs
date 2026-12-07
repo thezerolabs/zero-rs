@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, LogReader, Lsn, PartitionId, Projection, Sink, SinkError, StoreError, Timestamp,
-    ViewBatch, ViewRead, ViewStore,
+    App, CodecCtx, DecodeOutcome, LogReader, Lsn, PartitionId, Position, Projection, Sink,
+    SinkError, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore,
 };
 use zr_engine::{
     EngineError, Follower, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_scan,
@@ -263,7 +263,13 @@ impl<A: App> Slot<A> {
                 let opened = open(dir, clock).map_err(|e| failed(EngineError::Store(e)))?;
                 let shared = SharedView::new(opened);
                 *store = Some(shared.clone());
-                Box::new(ViewFollower::new(app.clone(), projection(), shared, reader))
+                Box::new(ViewFollower::new(
+                    app.clone(),
+                    partition,
+                    projection(),
+                    shared,
+                    reader,
+                ))
             }
             Make::Sink { open, .. } => {
                 let sink = open(dir).map_err(|e| failed(EngineError::Sink(e.to_string())))?;
@@ -424,7 +430,15 @@ impl<A: App> Slot<A> {
                     ));
                 }
                 needs(Rule::View, name, checkpoint, first, last, bad);
-                let want = replay(app, projection().as_mut(), written, checkpoint, name, bad);
+                let want = replay(
+                    app,
+                    partition,
+                    projection().as_mut(),
+                    written,
+                    checkpoint,
+                    name,
+                    bad,
+                );
                 match (scanned, want) {
                     (Err(e), _) => {
                         bad.push((Rule::View, format!("{name} cannot be read: {e}")));
@@ -499,6 +513,7 @@ fn needs(rule: Rule, name: &str, at: Lsn, first: Lsn, last: Lsn, bad: &mut Vec<(
 /// fails, which is pushed to `bad`.
 fn replay<A: App>(
     app: &A,
+    partition: PartitionId,
     projection: &mut dyn Projection<A>,
     written: &[Vec<u8>],
     upto: Lsn,
@@ -520,9 +535,29 @@ fn replay<A: App>(
                 return None;
             }
         };
+        let codec_ctx = CodecCtx::new(partition, record.key, Position { partition, lsn });
         for bytes in record.facts() {
-            let fact = match app.decode_fact(bytes) {
-                Ok(fact) => fact,
+            let fact = match app.decode_fact(bytes, &codec_ctx) {
+                Ok(DecodeOutcome::Value(fact)) => fact,
+                Ok(DecodeOutcome::Erased { by }) => {
+                    bad.push((
+                        Rule::View,
+                        format!(
+                            "a fact at position {lsn} was erased at partition {} lsn {} while replaying {name}",
+                            by.partition, by.lsn.0
+                        ),
+                    ));
+                    return None;
+                }
+                Ok(_) => {
+                    bad.push((
+                        Rule::View,
+                        format!(
+                            "a fact at position {lsn} returned an unsupported decode outcome while replaying {name}"
+                        ),
+                    ));
+                    return None;
+                }
                 Err(e) => {
                     bad.push((
                         Rule::View,

@@ -17,7 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use zero_rs_sim::{Followers, VIEW_DIR};
-use zr_core::{App, Projection, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore};
+use zr_core::{
+    App, CodecCtx, DecodeOutcome, Position, Projection, StoreError, Timestamp, ViewBatch, ViewRead,
+    ViewStore,
+};
 use zr_engine::{EngineError, Follower, view_checkpoint, view_get, view_scan};
 use zr_io::{Dir, DirLock, File, IoBuf, Pending, SimDisk};
 use zr_store::dview::manifest::parse_manifest_name;
@@ -150,14 +153,19 @@ fn again(world: &mut World<Ledger>) -> u64 {
     let records = world.records();
     let records = ok(world, records);
     let mut found = 0;
-    for (_, payload) in records {
+    for (lsn, payload) in records {
         let record = RecordView::parse(&payload).expect("a record the log holds parses");
+        let cctx = CodecCtx::new(0, record.key, Position { partition: 0, lsn });
         let facts: Vec<Fact> = record
             .facts()
             .map(|bytes| {
-                Ledger
-                    .decode_fact(bytes)
+                match Ledger
+                    .decode_fact(bytes, &cctx)
                     .expect("a fact the log holds decodes")
+                {
+                    DecodeOutcome::Value(fact) => fact,
+                    _ => panic!("unexpected erased fact"),
+                }
             })
             .collect();
         if let [Fact::Reminded { .. }, Fact::ReminderSet { .. }] = &facts[..] {
@@ -839,8 +847,20 @@ fn replay_accounts(records: &[(Lsn, Vec<u8>)], checkpoint: Lsn) -> BTreeMap<Vec<
             break;
         }
         let record = RecordView::parse(payload).expect("record parses");
+        let cctx = CodecCtx::new(
+            0,
+            record.key,
+            Position {
+                partition: 0,
+                lsn: *lsn,
+            },
+        );
         for bytes in record.facts() {
-            let fact = Ledger.decode_fact(bytes).expect("fact decodes");
+            let DecodeOutcome::Value(fact) =
+                Ledger.decode_fact(bytes, &cctx).expect("fact decodes")
+            else {
+                panic!("unexpected erased fact");
+            };
             batch.clear();
             projection.project(*lsn, record.at, record.key, &fact, &mut batch);
             for (k, v) in batch.puts.drain(..) {

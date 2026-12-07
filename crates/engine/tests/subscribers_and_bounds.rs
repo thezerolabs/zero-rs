@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zero_rs_engine::{Caller, CaughtUp, Engine, EngineConfig, Outcome};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, Promise, QueryCtx,
-    RefusalCode, Timer, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Lsn, PartitionId,
+    Position, Promise, QueryCtx, RefusalCode, Timer, Timestamp,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Ledger};
@@ -290,23 +290,31 @@ impl App for PubApp {
         });
     }
 
-    fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&(*fact as u64).to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<usize, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
         let arr: [u8; 8] = bytes
             .try_into()
             .map_err(|_| CodecError::new("expected 8 bytes"))?;
-        Ok(u64::from_le_bytes(arr) as usize)
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr) as usize))
     }
 
-    fn encode_reply(&self, reply: &usize, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.resize(out.len() + *reply, b'r');
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<usize, CodecError> {
-        Ok(bytes.len())
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.len()))
     }
 }
 
@@ -632,24 +640,32 @@ impl App for UndeclaredTimers {
         *state
     }
 
-    fn encode_fact(&self, fact: &(u64, usize), out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &(u64, usize), _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.0.to_le_bytes());
         out.extend_from_slice(&(fact.1 as u64).to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<(u64, usize), CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<(u64, usize)>, CodecError> {
         if bytes.len() != 16 {
             return Err(CodecError::new("expected 16 bytes"));
         }
         let id = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let len = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-        Ok((id, len))
+        Ok(DecodeOutcome::Value((id, len)))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 
@@ -753,22 +769,30 @@ impl App for MultiFactApp {
 
     fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, len: &usize, out: &mut Vec<u8>) {
+    fn encode_fact(&self, len: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         self.encode_calls.fetch_add(1, Ordering::Relaxed);
         self.encoded_bytes.fetch_add(*len, Ordering::Relaxed);
         out.resize(out.len() + *len, 0xCC);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<usize, CodecError> {
-        Ok(bytes.len())
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.len()))
     }
 
-    fn encode_reply(&self, len: &usize, out: &mut Vec<u8>) {
+    fn encode_reply(&self, len: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.resize(out.len() + *len, 0xDD);
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<usize, CodecError> {
-        Ok(bytes.len())
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.len()))
     }
 }
 

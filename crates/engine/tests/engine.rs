@@ -8,8 +8,8 @@ use bytes::Bytes;
 use zr_base::Rng;
 use zr_core::record::{RecordWriter, put_var};
 use zr_core::{
-    App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Position, Records, Refusal, RefusalCode,
-    Timestamp, hash64,
+    App, CodecCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Position, Records, Refusal,
+    RefusalCode, Timestamp, hash64,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query, Rejection};
@@ -913,7 +913,15 @@ fn no_partition_reaches_the_last_position_there_is() {
     let mut core = Core::restore(Arc::new(Ledger), 0, 0, 0, Lsn(u64::MAX - 1), &short).unwrap();
     let mut record = Vec::new();
     let mut writer = RecordWriter::begin(&mut record, Timestamp(1), None, None, b"a", b"");
-    writer.fact(|out| Ledger.encode_fact(&Fact::Deposited(5), out));
+    let cctx = CodecCtx::new(
+        0,
+        b"a",
+        Position {
+            partition: 0,
+            lsn: Lsn(u64::MAX),
+        },
+    );
+    writer.fact(|out| Ledger.encode_fact(&Fact::Deposited(5), &cctx, out));
     writer.finish();
     assert!(matches!(
         core.apply_record(Lsn(u64::MAX), &record),

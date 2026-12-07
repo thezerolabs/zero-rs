@@ -488,6 +488,7 @@ fn a_view_passes_over_the_system_record_and_its_checkpoint_passes_it() {
     let store = SharedView::new(Box::new(MapView::default()));
     let mut f = ViewFollower::new(
         Arc::new(Ledger),
+        0,
         Box::new(Every),
         store.clone(),
         log.reopen().reader().unwrap(),

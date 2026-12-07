@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Hooks, IdemKey, Lsn, PartitionId, Position, QueryCtx,
-    RefusalCode, Timer, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Hooks, IdemKey, Lsn,
+    PartitionId, Position, QueryCtx, RefusalCode, Timer, Timestamp,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Balance, Command, Ledger};
@@ -164,7 +164,7 @@ impl App for Cutter {
         })
     }
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match *fact {
             CUT => {
                 out.truncate(out.len().saturating_sub(6));
@@ -183,19 +183,28 @@ impl App for Cutter {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
-        self.decode_fact(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        self.decode_fact(bytes, ctx)
     }
 }
 

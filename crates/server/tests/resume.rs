@@ -255,21 +255,30 @@ impl zr_core::App for MultiFacts {
         out.push(key, &[fact.0, fact.1]);
     }
 
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &zr_core::CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&[fact.0, fact.1]);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, zr_core::CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &zr_core::CodecCtx<'_>,
+    ) -> Result<zr_core::DecodeOutcome<Self::Fact>, zr_core::CodecError> {
         if bytes.len() != 2 {
             return Err(zr_core::CodecError::new("expected 2 bytes"));
         }
-        Ok((bytes[0], bytes[1]))
+        Ok(zr_core::DecodeOutcome::Value((bytes[0], bytes[1])))
     }
 
-    fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &Self::Reply, _ctx: &zr_core::CodecCtx<'_>, _out: &mut Vec<u8>) {
+    }
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, zr_core::CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &zr_core::CodecCtx<'_>,
+    ) -> Result<zr_core::DecodeOutcome<Self::Reply>, zr_core::CodecError> {
+        Ok(zr_core::DecodeOutcome::Value(()))
     }
 }
 

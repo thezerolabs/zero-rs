@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, DecideCtx, Hooks, KeyRange, Log, Lsn, NotLoaded, StateStore, StateVersion, StoreError,
-    TableId, Timestamp,
+    App, CodecCtx, DecideCtx, DecodeOutcome, Hooks, KeyRange, Log, Lsn, NotLoaded, Position,
+    StateStore, StateVersion, StoreError, TableId, Timestamp,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -232,10 +232,11 @@ fn hook_and_decide_see_the_records_position() {
     reader
         .read(Lsn(1), usize::MAX, &mut |lsn, payload| {
             let view = RecordView::parse(payload).expect("a record");
+            let cctx = CodecCtx::new(0, view.key, Position { partition: 0, lsn });
             for bytes in view.facts() {
-                let id = match app.decode_fact(bytes).expect("a fact") {
-                    Fact::Tag(tag, _) => tag,
-                    Fact::Item(_, value) => value,
+                let id = match app.decode_fact(bytes, &cctx).expect("a fact") {
+                    DecodeOutcome::Value(Fact::Tag(tag, _)) => tag,
+                    DecodeOutcome::Value(Fact::Item(_, value)) => value,
                     other => panic!("a fact the test did not make: {other:?}"),
                 };
                 assert_eq!(id, stamp(lsn, view.at), "the record at {lsn:?}");

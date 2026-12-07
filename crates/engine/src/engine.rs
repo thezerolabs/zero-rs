@@ -15,10 +15,10 @@ use zr_core::record::{
     GROUP_RECORD_MAX, RecordView, RecordWriter, put_group_record, put_system_record, put_var,
 };
 use zr_core::{
-    Admit, App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
-    PartitionId, PartitionRule, Place, Position, Promise, Publish, PublishBuf, QueryCtx, ReadSet,
-    Records, Refusal, RefusalCode, Release, Run, RunKind, StateRead, StateVersion, SubscriptionEnd,
-    TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
+    Admit, App, CodecCtx, DecideCtx, DecodeOutcome, Fact, Follow, Hooks, IdemKey, Log, LogError,
+    LogReader, Lsn, Mark, Next, PartitionId, PartitionRule, Place, Position, Promise, Publish,
+    PublishBuf, QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, Run, RunKind, StateRead,
+    StateVersion, SubscriptionEnd, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 
 use crate::catchup::{
@@ -2027,15 +2027,28 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return Some(token);
         };
         let lsn = entry.lsn;
-        let outcome = match self.core.app.decode_reply(&entry.reply) {
-            Ok(reply) => Outcome::Accepted {
-                position: Position {
-                    partition: self.cfg.partition,
-                    lsn,
-                },
+        let position = Position {
+            partition: self.cfg.partition,
+            lsn,
+        };
+        let codec_ctx = CodecCtx::new(self.cfg.partition, key, position);
+        let outcome = match self.core.app.decode_reply(&entry.reply, &codec_ctx) {
+            Ok(DecodeOutcome::Value(reply)) => Outcome::Accepted {
+                position,
                 reply,
                 duplicate: true,
             },
+            Ok(DecodeOutcome::Erased { by }) => Outcome::Refused(Refusal::new(
+                RefusalCode::Internal,
+                format!(
+                    "the stored reply was erased at partition {} lsn {}",
+                    by.partition, by.lsn.0
+                ),
+            )),
+            Ok(_) => Outcome::Refused(Refusal::new(
+                RefusalCode::Internal,
+                "the stored reply returned an unsupported decode outcome",
+            )),
             Err(e) => Outcome::Refused(Refusal::new(
                 RefusalCode::Internal,
                 format!("the stored reply cannot be decoded: {e}"),
@@ -2193,7 +2206,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
         self.reply.clear();
         if idem.is_some() {
-            self.core.app.encode_reply(&reply, &mut self.reply);
+            let codec_ctx = CodecCtx::new(
+                self.cfg.partition,
+                caller.key,
+                Position {
+                    partition: self.cfg.partition,
+                    lsn: self.assigned.next(),
+                },
+            );
+            self.core
+                .app
+                .encode_reply(&reply, &codec_ctx, &mut self.reply);
             self.buf_trim.note_reply(self.reply.len());
         }
         let written = self.write_record(caller.key, place, None, caller.tenant);
@@ -4412,6 +4435,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let (mut from, mut to) = (usize::MAX, 0);
         let scoped = idem.map(|place| (place.key(), &self.scope[..]));
         let (idem_scope, now, reply) = (self.cfg.idem_scope, self.now, &self.reply[..]);
+        let codec_ctx = CodecCtx::new(
+            self.cfg.partition,
+            key,
+            Position {
+                partition: self.cfg.partition,
+                lsn: self.assigned.next(),
+            },
+        );
         let (facts, app, encoded) = (&self.facts, &self.core.app, &mut self.encoded);
         let mut used = min_head - 4;
         self.building.push_with(|out| {
@@ -4437,7 +4468,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     break;
                 }
                 encoded.clear();
-                app.encode_fact(fact, encoded);
+                app.encode_fact(fact, &codec_ctx, encoded);
                 let encoded = &encoded[..];
                 if encoded.len() > peak_encoded {
                     peak_encoded = encoded.len();
@@ -7077,23 +7108,31 @@ mod tests {
 
         fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-        fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+        fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&fact.to_le_bytes());
         }
 
-        fn decode_fact(&self, bytes: &[u8]) -> Result<u64, zr_core::CodecError> {
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, zr_core::CodecError> {
             bytes
                 .try_into()
-                .map(u64::from_le_bytes)
+                .map(|b| DecodeOutcome::Value(u64::from_le_bytes(b)))
                 .map_err(|_| zr_core::CodecError::new("not eight bytes"))
         }
 
-        fn encode_reply(&self, n: &usize, out: &mut Vec<u8>) {
+        fn encode_reply(&self, n: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
             out.resize(out.len() + n, b'r');
         }
 
-        fn decode_reply(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
-            Ok(bytes.len())
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, zr_core::CodecError> {
+            Ok(DecodeOutcome::Value(bytes.len()))
         }
     }
 
@@ -7377,23 +7416,31 @@ mod tests {
             });
         }
 
-        fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {
+        fn encode_fact(&self, fact: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
             out.extend_from_slice(&(*fact as u64).to_le_bytes());
         }
 
-        fn decode_fact(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, zr_core::CodecError> {
             let arr: [u8; 8] = bytes
                 .try_into()
                 .map_err(|_| zr_core::CodecError::new("expected 8 bytes"))?;
-            Ok(u64::from_le_bytes(arr) as usize)
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(arr) as usize))
         }
 
-        fn encode_reply(&self, reply: &usize, out: &mut Vec<u8>) {
+        fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
             out.resize(out.len() + *reply, b'r');
         }
 
-        fn decode_reply(&self, bytes: &[u8]) -> Result<usize, zr_core::CodecError> {
-            Ok(bytes.len())
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, zr_core::CodecError> {
+            Ok(DecodeOutcome::Value(bytes.len()))
         }
     }
 

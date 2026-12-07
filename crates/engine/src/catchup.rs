@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use zr_core::record::RecordView;
 use zr_core::{
-    App, CodecError, Fact, LogError, LogReader, Lsn, Mark, PartitionId, PartitionRule, Place,
-    PlacementKeyError, Position, Publish, PublishBuf, Refusal,
+    App, CodecCtx, CodecError, DecodeOutcome, Fact, LogError, LogReader, Lsn, Mark, PartitionId,
+    PartitionRule, Place, PlacementKeyError, Position, Publish, PublishBuf, Refusal,
 };
 
 /// Returns whether `topic` shares the byte-for-byte placement key of `key`
@@ -959,10 +959,30 @@ impl<T> CatchUpFollower<T> {
             {
                 items.clear();
                 let mut rec_mismatches = 0u64;
+                let partition = jobs[ks[0]].partition;
+                let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
                 for (idx, bytes) in view.facts().enumerate() {
-                    let fact = app
-                        .decode_fact(bytes)
-                        .map_err(|error| EngineError::Record { lsn, error })?;
+                    let fact = match app
+                        .decode_fact(bytes, &codec_ctx)
+                        .map_err(|error| EngineError::Record { lsn, error })?
+                    {
+                        DecodeOutcome::Value(fact) => fact,
+                        DecodeOutcome::Erased { by } => {
+                            return Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new(format!(
+                                    "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
+                                    lsn.0, by.partition, by.lsn.0
+                                )),
+                            });
+                        }
+                        _ => {
+                            return Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new("unsupported decode outcome"),
+                            });
+                        }
+                    };
                     let index = u32::try_from(idx)
                         .ok()
                         .and_then(Fact::try_index)

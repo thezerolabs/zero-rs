@@ -596,16 +596,24 @@ mod tests {
 
         fn query(&self, _: &(), _: &(), _: &QueryCtx<'_>) {}
 
-        fn encode_fact(&self, _: &(), _: &mut Vec<u8>) {}
+        fn encode_fact(&self, _: &(), _: &zr_core::CodecCtx<'_>, _: &mut Vec<u8>) {}
 
-        fn decode_fact(&self, _: &[u8]) -> Result<(), zr_core::CodecError> {
-            Ok(())
+        fn decode_fact(
+            &self,
+            _: &[u8],
+            _: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
 
-        fn encode_reply(&self, _: &(), _: &mut Vec<u8>) {}
+        fn encode_reply(&self, _: &(), _: &zr_core::CodecCtx<'_>, _: &mut Vec<u8>) {}
 
-        fn decode_reply(&self, _: &[u8]) -> Result<(), zr_core::CodecError> {
-            Ok(())
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _: &zr_core::CodecCtx<'_>,
+        ) -> Result<zr_core::DecodeOutcome<()>, zr_core::CodecError> {
+            Ok(zr_core::DecodeOutcome::Value(()))
         }
     }
 

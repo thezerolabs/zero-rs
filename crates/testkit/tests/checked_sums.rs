@@ -5,7 +5,17 @@ use std::collections::BTreeMap;
 
 use zero_rs_testkit::Inbox;
 use zero_rs_testkit::ledger::State;
-use zr_core::App;
+use zr_core::{App, Lsn, Position, SnapshotCtx};
+
+fn snap_ctx() -> SnapshotCtx {
+    SnapshotCtx::new(
+        0,
+        Position {
+            partition: 0,
+            lsn: Lsn(1),
+        },
+    )
+}
 
 /// A snapshot of one mailbox whose name is announced as `len` bytes long.
 fn inbox_bytes_with_name_length(len: u64) -> Vec<u8> {
@@ -30,7 +40,7 @@ fn an_inbox_snapshot_with_a_name_length_that_overflows_an_offset_is_refused() {
     ] {
         let bytes = inbox_bytes_with_name_length(len);
         assert!(
-            Inbox.restore(0, &bytes).is_err(),
+            Inbox.restore(&bytes, snap_ctx()).is_err(),
             "a name length of {len:#x} was taken"
         );
     }
@@ -42,7 +52,7 @@ fn an_inbox_snapshot_with_a_name_length_just_past_the_end_is_refused() {
     for len in [13, 14, 100] {
         let bytes = inbox_bytes_with_name_length(len);
         assert!(
-            Inbox.restore(0, &bytes).is_err(),
+            Inbox.restore(&bytes, snap_ctx()).is_err(),
             "a name length of {len} was taken"
         );
     }
@@ -51,7 +61,7 @@ fn an_inbox_snapshot_with_a_name_length_just_past_the_end_is_refused() {
 #[test]
 fn an_inbox_snapshot_that_is_whole_is_still_taken() {
     let bytes = inbox_bytes_with_name_length(4);
-    assert!(Inbox.restore(0, &bytes).is_ok());
+    assert!(Inbox.restore(&bytes, snap_ctx()).is_ok());
 }
 
 #[test]

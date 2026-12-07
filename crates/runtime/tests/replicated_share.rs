@@ -11,7 +11,10 @@ use bytes::Bytes;
 use zero_rs_runtime::{
     Call, DirStorage, GroupConfig, Handle, Inbound, Outcome, PeerLinks, ReplicaConfig, Runtime,
 };
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode, Timer};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    RefusalCode, SnapshotCtx, Timer,
+};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Command, Ledger};
 
@@ -145,28 +148,36 @@ impl App for Held {
         self.ledger.on_timer(state, timer)
     }
 
-    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
-        self.ledger.encode_fact(fact, out);
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.ledger.encode_fact(fact, ctx, out);
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError> {
-        self.ledger.decode_fact(bytes)
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        self.ledger.decode_fact(bytes, ctx)
     }
 
-    fn encode_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
-        self.ledger.encode_reply(reply, out);
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        self.ledger.encode_reply(reply, ctx, out);
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError> {
-        self.ledger.decode_reply(bytes)
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        self.ledger.decode_reply(bytes, ctx)
     }
 
-    fn snapshot(&self, state: &Self::State, out: &mut Vec<u8>) -> bool {
-        self.ledger.snapshot(state, out)
+    fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        self.ledger.snapshot(state, ctx, out)
     }
 
-    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<Self::State, CodecError> {
-        self.ledger.restore(partition, bytes)
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        self.ledger.restore(bytes, ctx)
     }
 }
 

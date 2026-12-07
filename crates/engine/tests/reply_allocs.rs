@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome};
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Log, LogError, LogReader, Lsn, PartitionId,
-    QueryCtx, Records, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Log, LogError,
+    LogReader, Lsn, PartitionId, QueryCtx, Records, Timestamp,
 };
 use zr_seal::envelope::{HEADER_LEN, TAG_LEN};
 use zr_seal::{Algorithm, KeyRing, Sealed};
@@ -152,23 +152,32 @@ impl App for Echo {
 
     fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&fact.to_le_bytes());
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn encode_reply(&self, n: &usize, out: &mut Vec<u8>) {
+    fn encode_reply(&self, n: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.resize(out.len() + n, b'r');
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<usize, CodecError> {
-        Ok(bytes.len())
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.len()))
     }
 }
 

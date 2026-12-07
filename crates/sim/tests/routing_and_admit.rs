@@ -20,8 +20,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_core::{
-    Admit, App, ApplyCtx, CodecError, DecideCtx, Fact, Log, Lsn, Mark, PartitionId, PartitionRule,
-    Place, Position, Promise, Publish, QueryCtx, Refusal, RefusalCode, StateRead,
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Fact, Log, Lsn, Mark,
+    PartitionId, PartitionRule, Place, Position, Promise, Publish, QueryCtx, Refusal, RefusalCode,
+    StateRead,
 };
 use zr_engine::{Caller, CatchUpFollower, Delivery, Engine, EngineConfig, Outcome};
 use zr_io::{Faults, SimClock, SimDisk};
@@ -237,7 +238,7 @@ impl App for RoomApp {
         Admit::Yes
     }
 
-    fn encode_fact(&self, fact: &RoomFact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &RoomFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             RoomFact::Emit(items) => {
                 out.push(1);
@@ -275,7 +276,11 @@ impl App for RoomApp {
         }
     }
 
-    fn decode_fact(&self, mut rest: &[u8]) -> Result<RoomFact, CodecError> {
+    fn decode_fact(
+        &self,
+        mut rest: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<RoomFact>, CodecError> {
         let Some((&tag, tail)) = rest.split_first() else {
             return Err(CodecError::new("empty fact"));
         };
@@ -308,13 +313,17 @@ impl App for RoomApp {
         if !rest.is_empty() {
             return Err(CodecError::new("trailing bytes"));
         }
-        Ok(fact)
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+    fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
 
-    fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
-        Ok(())
+    fn decode_reply(
+        &self,
+        _bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<()>, CodecError> {
+        Ok(DecodeOutcome::Value(()))
     }
 }
 

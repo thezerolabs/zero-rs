@@ -12,8 +12,8 @@
 //! with the bytes missing read as zero.
 
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, KeyRange, NotLoaded, PartitionId, QueryCtx, ReadSet,
-    TableId, TableSpec, Timer, Timestamp, limits,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, KeyRange, NotLoaded,
+    PartitionId, QueryCtx, ReadSet, SnapshotCtx, TableId, TableSpec, Timer, Timestamp, limits,
 };
 
 /// Items: records, read by key, by range, and by `apply` when named.
@@ -419,7 +419,7 @@ impl App for Shelf {
         })
     }
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         match fact {
             Fact::Item(k, v) => {
                 out.push(1);
@@ -464,7 +464,11 @@ impl App for Shelf {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let Some((&tag, rest)) = bytes.split_first() else {
             return Err(CodecError::new("an empty fact of the shelf"));
         };
@@ -485,26 +489,30 @@ impl App for Shelf {
             }
         };
         c.end()?;
-        Ok(fact)
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         let mut c = Cursor(bytes);
         let reply = c.u64()?;
         c.end()?;
-        Ok(reply)
+        Ok(DecodeOutcome::Value(reply))
     }
 
-    fn snapshot(&self, state: &u64, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &u64, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         out.extend_from_slice(&state.to_le_bytes());
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<u64, CodecError> {
         let mut c = Cursor(bytes);
         let state = c.u64()?;
         c.end()?;
@@ -548,7 +556,7 @@ impl App for Shelf {
 mod tests {
     use super::*;
     use crate::state::{At, MapStore, TimerLog};
-    use zr_core::Lsn;
+    use zr_core::{Lsn, Position};
 
     fn ctx(key: &[u8]) -> DecideCtx<'_> {
         DecideCtx::new(Timestamp(100), 0, Lsn(1), key, b"", b"")
@@ -570,10 +578,21 @@ mod tests {
                 key: b"k",
             };
             store.apply(&app, state, &facts, at, timers);
+            let cctx = CodecCtx::new(
+                0,
+                b"k",
+                Position {
+                    partition: 0,
+                    lsn: Lsn(lsn),
+                },
+            );
             for fact in &facts {
                 let mut bytes = Vec::new();
-                app.encode_fact(fact, &mut bytes);
-                assert_eq!(&app.decode_fact(&bytes).unwrap(), fact);
+                app.encode_fact(fact, &cctx, &mut bytes);
+                assert_eq!(
+                    app.decode_fact(&bytes, &cctx).unwrap(),
+                    DecodeOutcome::Value(fact.clone())
+                );
             }
             reply
         };

@@ -207,31 +207,6 @@ pub(crate) fn begin<'k, N: NonceSource + ?Sized>(
     Ok(draft)
 }
 
-/// Starts a new sealed item that is to take up a buffer by itself, and
-/// writes nothing yet. The caller writes the plaintext into an empty buffer
-/// and calls [`finish_in_front`], which puts the header in front of it.
-pub(crate) fn begin_in_front<'k, N: NonceSource + ?Sized>(
-    keys: &'k KeyRing,
-    nonces: &N,
-    kind: Kind,
-) -> Result<Draft<'k>, SealError> {
-    draft(keys, nonces, kind, 0)
-}
-
-/// Puts the draft's header in front of everything in `out`, which is the
-/// plaintext, then seals the plaintext where it lies and appends the tag.
-/// On an error from the cipher `out` is emptied, so no plaintext is left in
-/// it.
-pub(crate) fn finish_in_front(draft: Draft<'_>, out: &mut Vec<u8>) -> Result<(), SealError> {
-    debug_assert_eq!(draft.start, 0);
-    let len = out.len();
-    out.reserve(HEADER_LEN + TAG_LEN);
-    out.extend_from_slice(&draft.header);
-    out.copy_within(..len, HEADER_LEN);
-    out[..HEADER_LEN].copy_from_slice(&draft.header);
-    finish(draft, out)
-}
-
 /// Seals everything in `out` after the draft's header, where it lies, and
 /// appends the tag. On an error from the cipher `out` is cut back to where
 /// the draft began, so no plaintext is left in it.
@@ -689,6 +664,108 @@ impl AadBuf {
             AadBuf::Heap(vec) => vec.as_slice(),
         }
     }
+}
+
+/// A version-2 context-bound sealed item in the making: header and AAD are
+/// validated before drawing a nonce, and the plaintext is sealed in place.
+pub(crate) struct DraftV2<'k> {
+    key: &'k aead::LessSafeKey,
+    aad: AadBuf,
+    nonce: [u8; NONCE_LEN],
+    start: usize,
+    header: [u8; HEADER_LEN],
+}
+
+fn draft_v2<'k, K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
+    keys: &'k K,
+    key_id: u32,
+    nonces: &N,
+    ctx: AadContext<'_>,
+    start: usize,
+) -> Result<DraftV2<'k>, SealV2Error> {
+    let aad = AadBuf::build(ctx, key_id)?;
+    let key = match keys.lookup(key_id) {
+        KeyLookup::Key(k) => k,
+        KeyLookup::Erased { by } => return Err(SealV2Error::KeyErased { id: key_id, by }),
+        KeyLookup::Missing => return Err(SealV2Error::UnknownKey(key_id)),
+    };
+    let nonce = nonces.next_nonce().ok_or(SealV2Error::NoNonce)?;
+    let mut header = [0u8; HEADER_LEN];
+    header[0] = VERSION_V2;
+    header[1..5].copy_from_slice(&key_id.to_be_bytes());
+    header[5..].copy_from_slice(&nonce);
+    Ok(DraftV2 {
+        key: key.0,
+        aad,
+        nonce,
+        start,
+        header,
+    })
+}
+
+/// Appends the version-2 header of a context-bound item to `out`.
+pub(crate) fn begin_v2<'k, K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
+    keys: &'k K,
+    nonces: &N,
+    ctx: AadContext<'_>,
+    out: &mut Vec<u8>,
+) -> Result<DraftV2<'k>, SealV2Error> {
+    let draft = draft_v2(keys, keys.current_id(), nonces, ctx, out.len())?;
+    out.extend_from_slice(&draft.header);
+    Ok(draft)
+}
+
+/// Starts a version-2 context-bound item for an empty buffer without writing
+/// the header yet; [`finish_v2_in_front`] puts the header in front and seals
+/// in place.
+pub(crate) fn begin_v2_in_front<'k, K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
+    keys: &'k K,
+    nonces: &N,
+    ctx: AadContext<'_>,
+) -> Result<DraftV2<'k>, SealV2Error> {
+    draft_v2(keys, keys.current_id(), nonces, ctx, 0)
+}
+
+/// Puts the version-2 header in front of the plaintext in `out`, seals in
+/// place, and appends the tag. On cipher error, `out` is cleared.
+pub(crate) fn finish_v2_in_front(draft: DraftV2<'_>, out: &mut Vec<u8>) -> Result<(), SealV2Error> {
+    debug_assert_eq!(draft.start, 0);
+    let len = out.len();
+    out.reserve(HEADER_LEN + TAG_LEN);
+    out.extend_from_slice(&draft.header);
+    out.copy_within(..len, HEADER_LEN);
+    out[..HEADER_LEN].copy_from_slice(&draft.header);
+    finish_v2(draft, out)
+}
+
+/// Seals the plaintext in `out` after the version-2 header in place and
+/// appends the tag. On cipher error, `out` is truncated back to `draft.start`.
+pub(crate) fn finish_v2(draft: DraftV2<'_>, out: &mut Vec<u8>) -> Result<(), SealV2Error> {
+    let body = draft.start + HEADER_LEN;
+    debug_assert!(
+        out.get(draft.start..body) == Some(&draft.header[..]),
+        "the header of a sealed item is not where it was put"
+    );
+    let nonce = aead::Nonce::assume_unique_for_key(draft.nonce);
+    match draft.key.seal_in_place_separate_tag(
+        nonce,
+        aead::Aad::from(draft.aad.as_slice()),
+        &mut out[body..],
+    ) {
+        Ok(tag) => {
+            out.extend_from_slice(tag.as_ref());
+            Ok(())
+        }
+        Err(_) => {
+            out.truncate(draft.start);
+            Err(SealV2Error::TooLong)
+        }
+    }
+}
+
+/// Drops a version-2 draft, truncating `out` back to where it began.
+pub(crate) fn abandon_v2(draft: DraftV2<'_>, out: &mut Vec<u8>) {
+    out.truncate(draft.start);
 }
 
 /// Seals `plain` into a version-2 envelope bound to `ctx` using the store's

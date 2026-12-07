@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use zr_base::crc32c;
 use zr_core::record::RecordView;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, QueryCtx, Timestamp,
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Lsn, PartitionId,
+    Position, QueryCtx, SnapshotCtx, Timestamp,
 };
 use zr_testkit::MemLog;
 
@@ -89,7 +90,15 @@ impl Framed {
 /// A fact as [`Framed`] encodes it into an empty buffer.
 fn encoded(fact: &Fact) -> Vec<u8> {
     let mut out = Vec::new();
-    Framed::new(Snap::Appends).encode_fact(fact, &mut out);
+    let ctx = CodecCtx::new(
+        0,
+        b"",
+        Position {
+            partition: 0,
+            lsn: Lsn::ZERO,
+        },
+    );
+    Framed::new(Snap::Appends).encode_fact(fact, &ctx, &mut out);
     out
 }
 
@@ -123,7 +132,7 @@ impl App for Framed {
 
     fn query(&self, _state: &Vec<Fact>, _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+    fn encode_fact(&self, fact: &Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         self.handed("fact", out);
         match *fact {
             Fact::Plain(v) => {
@@ -164,42 +173,52 @@ impl App for Framed {
         }
     }
 
-    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Fact>, CodecError> {
         let value = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
         let bad = || CodecError::new(format!("not a fact: {bytes:?}"));
-        match bytes.len() {
-            9 if bytes[0] == PLAIN => Ok(Fact::Plain(value(&bytes[1..]))),
-            9 if bytes[0] == OVERWRITES => Ok(Fact::Overwrites(value(&bytes[1..]))),
+        let fact = match bytes.len() {
+            9 if bytes[0] == PLAIN => Fact::Plain(value(&bytes[1..])),
+            9 if bytes[0] == OVERWRITES => Fact::Overwrites(value(&bytes[1..])),
             65 if bytes[0] == WIDE && bytes[9..].iter().all(|b| *b == 0) => {
-                Ok(Fact::Wide(value(&bytes[1..9])))
+                Fact::Wide(value(&bytes[1..9]))
             }
             17 if value(&bytes[..8]) == 9 && bytes[8] == PATCHED => {
-                Ok(Fact::Patched(value(&bytes[9..])))
+                Fact::Patched(value(&bytes[9..]))
             }
             41 if &bytes[..8] == NAME
                 && value(&bytes[8..16]) == 9
                 && value(&bytes[16..24]) == u64::from(crc32c(&bytes[32..]))
                 && bytes[32] == HEADED =>
             {
-                Ok(Fact::Headed(value(&bytes[33..])))
+                Fact::Headed(value(&bytes[33..]))
             }
-            _ => Err(bad()),
-        }
+            _ => return Err(bad()),
+        };
+        Ok(DecodeOutcome::Value(fact))
     }
 
-    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+    fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         self.handed("reply", out);
         out.extend_from_slice(&reply.to_le_bytes());
     }
 
-    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
         bytes
             .try_into()
             .map(u64::from_le_bytes)
+            .map(DecodeOutcome::Value)
             .map_err(|_| CodecError::new("not eight bytes"))
     }
 
-    fn snapshot(&self, state: &Vec<Fact>, out: &mut Vec<u8>) -> bool {
+    fn snapshot(&self, state: &Vec<Fact>, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
         self.handed("snapshot", out);
         match self.snap {
             Snap::Clears => out.clear(),
@@ -222,18 +241,22 @@ impl App for Framed {
         true
     }
 
-    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<Vec<Fact>, CodecError> {
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Vec<Fact>, CodecError> {
         let bad = || CodecError::new("not a snapshot of this application");
         let (len, mut rest) = bytes.split_first_chunk::<8>().ok_or_else(bad)?;
         if u64::from_le_bytes(*len) != bytes.len() as u64 {
             return Err(bad());
         }
+        let cctx = CodecCtx::new(ctx.partition, b"", ctx.position);
         let mut state = Vec::new();
         while let Some((len, tail)) = rest.split_first_chunk::<4>() {
             let (fact, tail) = tail
                 .split_at_checked(u32::from_le_bytes(*len) as usize)
                 .ok_or_else(bad)?;
-            state.push(self.decode_fact(fact)?);
+            match self.decode_fact(fact, &cctx)? {
+                DecodeOutcome::Value(fact) => state.push(fact),
+                _ => return Err(bad()),
+            }
             rest = tail;
         }
         if !rest.is_empty() {

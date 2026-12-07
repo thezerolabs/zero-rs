@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::CachePadded;
 use zr_core::record::RecordView;
-use zr_core::{App, BlobPin, BlobRef, BlobStore, LogError, LogReader, Lsn, PartitionId, Timestamp};
+use zr_core::{
+    App, BlobPin, BlobRef, BlobStore, CodecCtx, CodecError, DecodeOutcome, LogError, LogReader,
+    Lsn, PartitionId, Position, Timestamp,
+};
 
 use crate::error::EngineError;
 use crate::follow::{Follower, read_records};
@@ -879,6 +882,7 @@ impl<A: App> BlobPinFollower<A> {
             group.records.clear();
         }
         let app = &self.app;
+        let partition = self.partition;
         let named = &mut self.named;
         let blobs = &mut self.blobs;
         let lsns = &mut self.lsns;
@@ -893,10 +897,29 @@ impl<A: App> BlobPinFollower<A> {
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
             let start = blobs.len();
+            let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });
             for bytes in view.facts() {
-                let fact = app
-                    .decode_fact(bytes)
-                    .map_err(|error| EngineError::Record { lsn, error })?;
+                let fact = match app
+                    .decode_fact(bytes, &codec_ctx)
+                    .map_err(|error| EngineError::Record { lsn, error })?
+                {
+                    DecodeOutcome::Value(fact) => fact,
+                    DecodeOutcome::Erased { by } => {
+                        return Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new(format!(
+                                "fact at partition {partition} lsn {} was erased by partition {} lsn {}",
+                                lsn.0, by.partition, by.lsn.0
+                            )),
+                        });
+                    }
+                    _ => {
+                        return Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new("unsupported decode outcome"),
+                        });
+                    }
+                };
                 named.clear();
                 app.blob_refs(&fact, named);
                 for blob in named.drain(..) {
