@@ -199,7 +199,10 @@ fn deposit_strict(
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 },
-                RefusalCode::Overloaded if allow_overload => {
+                RefusalCode::Overloaded
+                    if allow_overload
+                        || refusal.detail == "the primary is still taking over the partition" =>
+                {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 other => panic!("unexpected refusal {other:?}: {refusal:?}"),
