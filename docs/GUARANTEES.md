@@ -767,6 +767,8 @@ and may release the log past facts whose staged blobs this version had not
 pinned yet; when this version runs on the data again, it keeps every staged
 blob for good, so none of those is lost.
 
+## Upgrades and version compatibility
+
 ### Data directories of zero-rs 0.2
 
 A data directory that zero-rs 0.2.0 wrote, with any of the stores it writes
@@ -790,6 +792,68 @@ has no checksums, a new file begun with its header. `crates/zero-rs/tests/upgrad
 left byte for byte before and after each of these refusals. An open with
 recovery or preparation to do, after a crash or with no segment prepared,
 writes before the later stores are checked.
+
+### On-disk formats and reading with the release before
+
+Every on-disk format carries a version in its header and refuses any later
+version it does not know, naming the version it saw (`crates/wal/tests/unknown_format.rs`,
+`crates/core/tests/record_scope.rs`, `crates/zero-rs/tests/upgrade_0_2.rs`,
+and `crates/wal/src/superblock.rs`). Whether zero-rs 0.2.0 can open what
+0.3.0 wrote depends on the format:
+
+| Format | What 0.3.0 reads and writes | Can 0.2.0 open what 0.3.0 wrote? |
+|---|---|---|
+| Write-ahead log (`ZRWAL`) | Reads v1, v2, v3, v5 (single-node) and v4 (replica). Leaves a 0.2.0 v1 segment as it is until the first append, which closes it and opens a padded v5 segment (D402, D501). | **No, from the first append on (D294).** Before any append, 0.2.0 opens the untouched v1 segments. After the first append (or in any new 0.3.0 log or replica log), 0.2.0 refuses the segment, naming its format version. |
+| Partition snapshots (`ZRSS` file, `ZRSNAP` payload) | Reads file v1 and payload v2 through v5; writes file v1 and payload v2 when only 0.2-compatible fields are present, or v3 through v5 for newer fields (scoped idempotency keys, kernel tables). | **Only payload v2.** 0.2.0 reads file v1 carrying payload v2; it refuses payload v3 and above, naming the version. |
+| Map views (`FileViewStore`: `ZRVB` base, `ZRVJ` journal) | Reads base v1–v2 and journal v1–v2; writes padded journal v2 (D503), base v1 for small one-step compactions, and base v2 for stepped or submitted compactions. | **No, after the first commit in 0.3.0.** Before any commit, a 0.2.0 view stays on v1. Once 0.3.0 commits (moving the view to journal v2) or writes a v2 base, 0.2.0 refuses it, naming version 2. |
+| Disk-backed views (`DiskViewStore`) | New in 0.3.0 (`ZRVD`, `ZRVB`, `ZRVI`, `ZRVC`). | **No:** 0.2.0 has no `DiskViewStore`. |
+| Blob store (`FileBlobStore`: `ZRBL`) | Reads and writes file v1; adds staging files (`staged-*.blob`, `pinned-*.lsn`, `swept.time`) only when staging is used. | **Yes for committed shared-scope blobs.** 0.2.0 ignores staging files and refuses tenant-keyed blobs as damaged (hash mismatch against filename). |
+| Partitions file (`partitions`) | Preserves an unseeded 0.2.0 `WholeKey` file byte for byte; writes seeded or `Prefix`-rule files when configured. | **Only unseeded `WholeKey` files.** 0.2.0 refuses seeded or `Prefix`-rule files as damage. |
+| JSON Lines export (`JsonlSink`) | Opens 0.2.0 exports and begins a new checksummed, unit-padded file on open (D504). | **No, once 0.3.0 has opened the export,** even with nothing appended. |
+| Replica superblock (`ZRSUP`) | Reads and writes version 4; refuses any later version naming the version. | **No:** 0.2.0 has no replication groups or superblock reader. |
+
+### Native clients across 0.2.0 and 0.3.0
+
+Both cross-version native client/server directions are supported for every
+call zero-rs 0.2.0 has (handshake, `ping`, `command`, `command_idem`,
+`query`, `signal`, `subscribe`, pushes, `unsubscribe`, pipelined `send` /
+`flush` / `recv`, `store_blob` / `load_blob`, refusals, and `finish`):
+
+- **A 0.2.0 client against a 0.3.0 server** sends no hello and no
+  `MESSAGE_BATCH`; the 0.3.0 server speaks protocol version 1 unchanged,
+  sends no `OUTBOUND_BATCH`, and maps `NotLeader` to `Stopped` (D256,
+  D360).
+- **A 0.3.0 client against a 0.2.0 server** sends its hello ping, receives a
+  plain pong from the 0.2.0 server, falls back to protocol version 1
+  (`Client::version() == 1`), and completes every 0.2.0 call without sending
+  version-2 frames (D391).
+
+`crates/zero-rs/tests/fixtures/0.2.0/make.sh` (`cross` and `against`, run by
+`scripts/nightly.sh` `upgrade`) builds both releases and exercises both
+directions over loopback.
+
+### Replication groups and rolling upgrades
+
+- **0.2.0 to 0.3.0 upgrades all at once.** Zero-rs 0.2.0 has no replication
+  groups and no peer protocol hello. Zero-rs 0.3.0 speaks only its own peer
+  protocol version (`Versions::RELEASED`, version 2), so a group cannot run
+  with a mix of 0.2.0 and 0.3.0 nodes.
+- **Rolling node-by-node upgrades from the release after 0.3.0.** Starting
+  with the release after 0.3.0, each minor release speaks both its own peer
+  protocol version and the previous minor release's version (`v - 1..=v`). A
+  running group supports a **difference of at most one consecutive minor
+  version** while upgrading one node at a time: first upgrade every replica
+  to the new release (which speaks both versions), and only once every
+  replica is on the new release may a later minor drop the older version.
+  Skipping a minor release leaves a link with no shared version; that link
+  is refused once at hello (`versions_refused`) until one end restarts with
+  an overlapping range.
+- **Unknown peer tags in mixed-version runs.** Under the simulator's
+  mixed-version mode (`ClusterConfig::mixed_versions`), a peer-protocol
+  frame whose message tag is unknown to the receiving replica's version is
+  dropped and counted in `ClusterReport::unknown_tags` instead of recording
+  `ClusterRule::Anomaly`, while malformed frames of known tags remain
+  anomalies.
 
 ## What is not promised
 
@@ -853,17 +917,17 @@ writes before the later stores are checked.
 - **Latency figures are measurements, not promises.** They depend on the
   machine, the disk and the load. `zr-bench` measures them on yours.
 - **Going back to 0.2 after this version has opened a data directory.**
-  0.2 refuses the log from the first append on, a snapshot taken while the
-  partition remembers an idempotency key with its scope, and an export once
-  this version has opened it. After an open with nothing appended and no
-  snapshot taken at the stop, the directory is as 0.2 left it but for the
-  export, and 0.2 opens the log and answers as before. With the default
-  settings, it reads
-  the partition count, the views, the blobs and the snapshots of version 2
-  as this version wrote them: the nightly run has 0.2.0 read what this
-  version writes and compare, store by store. What it does with blobs kept
-  under tenant-keyed names or staged is under "Stores written by zero-rs
-  0.2". It cannot run on a directory this version has written to.
+  0.2 refuses the log from the first append on, a view after its first commit,
+  a snapshot taken while the partition remembers an idempotency key with its
+  scope, and an export once this version has opened it. After an open with
+  nothing appended and no snapshot taken at the stop, the directory is as 0.2
+  left it but for the export, and 0.2 opens the log and answers as before.
+  With the default settings, it reads the partition count, a view before its
+  first commit, the blobs and the snapshots of version 2 as this version
+  wrote them: the nightly run has 0.2.0 read what this version writes and
+  compare, store by store. What it does with blobs kept under tenant-keyed
+  names or staged is under "Stores written by zero-rs 0.2". It cannot run on
+  a directory this version has written to.
 - **A group with a member that runs 0.2.** 0.2 has no groups: it cannot be
   a member of one, and nothing is promised of a group in which any node
   runs 0.2.
