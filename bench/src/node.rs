@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
-    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PeerLinks, Runtime, TcpLinks,
+    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PeerLinks, RdmaConfig,
+    RdmaMode, RdmaPoll, Runtime, TcpLinks,
 };
 use zr_server::{PeerTls, Protocol, Server, TlsLinks};
 use zr_testkit::Ledger;
@@ -66,6 +67,10 @@ pub const NODE_OPTIONS: &[&str] = &[
     "tls-ca",
     "tls-cert",
     "tls-key",
+    "rdma",
+    "rdma-software",
+    "rdma-trusted-fabric",
+    "rdma-poll",
 ];
 
 /// What the links of a node need to go over TLS that proves both ends: the
@@ -123,6 +128,9 @@ pub struct NodeOptions {
     /// callers of its own, if it is the primary of every partition when
     /// the group has formed. Off unless the line says on.
     pub callers: bool,
+    /// `--rdma`, `--rdma-software`, `--rdma-trusted-fabric`, and `--rdma-poll`:
+    /// RDMA peer-link settings (`auto` by default).
+    pub rdma: RdmaConfig,
 }
 
 /// The address `text` names: an IP address and a port, or a host name and
@@ -204,6 +212,23 @@ impl NodeOptions {
             );
             Duration::from_secs_f64(seconds)
         });
+        let rdma_mode = match args.get("rdma").unwrap_or("auto") {
+            "auto" => RdmaMode::Auto,
+            "on" => RdmaMode::On,
+            "off" => RdmaMode::Off,
+            other => panic!("--rdma {other}: expected auto, on, or off"),
+        };
+        let rdma_poll = match args.get("rdma-poll").unwrap_or("profile") {
+            "profile" => RdmaPoll::Profile,
+            "busy" => RdmaPoll::Busy,
+            other => panic!("--rdma-poll {other}: expected profile or busy"),
+        };
+        let rdma = RdmaConfig {
+            mode: rdma_mode,
+            trusted_fabric: args.switch("rdma-trusted-fabric", false),
+            software: args.switch("rdma-software", false),
+            poll: rdma_poll,
+        };
         NodeOptions {
             id,
             peers,
@@ -216,6 +241,7 @@ impl NodeOptions {
             tls,
             stop_after,
             callers: args.switch("callers", false),
+            rdma,
         }
     }
 
@@ -258,6 +284,7 @@ impl NodeLinks {
         // is allowed, as it is the group's.
         let cfg = LinkConfig {
             cluster_id: options.cluster_id,
+            rdma: options.rdma,
             ..LinkConfig::default()
         };
         let kind = match &options.tls {
@@ -514,6 +541,7 @@ mod tests {
                 tls: None,
                 stop_after: None,
                 callers: false,
+                rdma: RdmaConfig::default(),
             }
         );
         assert_eq!(node.links(), "plain");
@@ -598,5 +626,35 @@ mod tests {
     #[should_panic(expected = "links over TLS need all of --tls-names")]
     fn some_of_the_options_of_tls_without_the_others_are_refused() {
         options(&["node", "--id", "0", "--peers", PEERS, "--tls-ca", "ca.pem"]);
+    }
+
+    #[test]
+    fn rdma_options_are_parsed_for_node_and_link() {
+        let node = options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            PEERS,
+            "--rdma",
+            "on",
+            "--rdma-software",
+            "on",
+            "--rdma-trusted-fabric",
+            "on",
+            "--rdma-poll",
+            "busy",
+        ]);
+        assert_eq!(
+            node.rdma,
+            RdmaConfig {
+                mode: RdmaMode::On,
+                trusted_fabric: true,
+                software: true,
+                poll: RdmaPoll::Busy,
+            }
+        );
+        let off = options(&["node", "--id", "0", "--peers", PEERS, "--rdma", "off"]);
+        assert_eq!(off.rdma.mode, RdmaMode::Off);
     }
 }

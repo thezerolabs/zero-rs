@@ -768,10 +768,34 @@ fn print_link_stats(prefix: &str, s: &LinkStats) {
     } else {
         String::new()
     };
+    let rdma = if s.rdma_peers > 0
+        || s.rdma_sent > 0
+        || s.rdma_received > 0
+        || s.rdma_switches > 0
+        || s.rdma_fallbacks > 0
+        || s.rdma_resent > 0
+        || s.rdma_lost > 0
+        || s.rdma_required_unmet > 0
+    {
+        format!(
+            "; rdma {} peers, {} sent, {} received, {} switches, {} fallbacks, {} resent, {} lost, \
+             {} required unmet",
+            s.rdma_peers,
+            s.rdma_sent,
+            s.rdma_received,
+            s.rdma_switches,
+            s.rdma_fallbacks,
+            s.rdma_resent,
+            s.rdma_lost,
+            s.rdma_required_unmet,
+        )
+    } else {
+        String::new()
+    };
     println!(
         "{prefix}: {} messages sent, {} received, {} dropped; {} connections made, {} refused; \
          direct sends {}/{} ({} partial, {} fallback: {} contended, {} queued), {} reader wakes \
-         coalesced{busy_poll}",
+         coalesced{busy_poll}{rdma}",
         s.sent,
         s.received,
         s.dropped,

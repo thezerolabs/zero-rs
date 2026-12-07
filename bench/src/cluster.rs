@@ -411,6 +411,14 @@ impl LocalGroup {
             sum.reader_wakes_coalesced += s.reader_wakes_coalesced;
             sum.busy_poll_applied += s.busy_poll_applied;
             sum.busy_poll_unset += s.busy_poll_unset;
+            sum.rdma_peers += s.rdma_peers;
+            sum.rdma_sent += s.rdma_sent;
+            sum.rdma_received += s.rdma_received;
+            sum.rdma_switches += s.rdma_switches;
+            sum.rdma_fallbacks += s.rdma_fallbacks;
+            sum.rdma_resent += s.rdma_resent;
+            sum.rdma_lost += s.rdma_lost;
+            sum.rdma_required_unmet += s.rdma_required_unmet;
         }
         sum
     }

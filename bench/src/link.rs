@@ -39,6 +39,10 @@ pub const LINK_OPTIONS: &[&str] = &[
     "tls-ca",
     "tls-cert",
     "tls-key",
+    "rdma",
+    "rdma-software",
+    "rdma-trusted-fabric",
+    "rdma-poll",
 ];
 
 /// How many bytes the message that goes round has: one that says what it
