@@ -552,7 +552,7 @@ fn unix_peer_credentials_scm_rights_handoff_and_wake() {
         ShmWake::from_pipe(r, w).unwrap()
     };
 
-    let mut client = ShmMapping::attach(recv_map_fd.as_fd(), Role::Client).unwrap();
+    let client = ShmMapping::attach(recv_map_fd.as_fd(), Role::Client).unwrap();
     assert_eq!(client.owner_uid(), meta.uid());
 
     // Empty payload is rejected; excess fds over max_fds are rejected without leaking.

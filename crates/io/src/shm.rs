@@ -1392,7 +1392,7 @@ fn splitmix64(mut x: u64) -> u64 {
 
 fn create_unlinked_file(dir: &Path, total: usize) -> io::Result<File> {
     let pid = u64::from(std::process::id());
-    let stack_salt = (&raw const pid) as u64;
+    let stack_salt = (&raw const pid).addr() as u64;
     for attempt in 0u64..32 {
         let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -1764,10 +1764,19 @@ pub fn recv_fds(
         reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
     )]
     let raw_ctrl_len = msg.msg_controllen as usize;
-    if raw_ctrl_len > space {
+    let ctrl_len = if raw_ctrl_len > space {
         record_err(&mut first_err, "returned control length exceeds buffer");
-    }
-    let ctrl_len = raw_ctrl_len.min(space);
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
+        )]
+        {
+            msg.msg_controllen = space as _;
+        }
+        space
+    } else {
+        raw_ctrl_len
+    };
     if !msg.msg_control.is_null() && ctrl_len > 0 {
         let ctrl_start = (&raw const cmsg_buf.bytes) as usize;
         let ctrl_end = ctrl_start + ctrl_len;
