@@ -1852,6 +1852,10 @@ impl Replica {
         if self.log.trim(now, self.cfg.trim_after, floor, quiet) {
             self.counters.trims += 1;
         }
+        let queued_floor = self.cfg.pipeline.next_power_of_two();
+        if quiet && self.queued_at.is_empty() && self.queued_at.capacity() > queued_floor {
+            self.queued_at.shrink_to(queued_floor);
+        }
     }
 
     /// Takes a message from a peer.
@@ -3147,12 +3151,17 @@ impl Replica {
                         self.exit_crossing(now, out);
                         return;
                     }
+                    if first <= self.commit_mem {
+                        self.counters.anomalies += 1;
+                        self.exit_crossing(now, out);
+                        return;
+                    }
                     diverge_at = Some(first - 1);
                     first_need = first_need.min(idx);
                     break;
                 }
                 if first <= self.log.head() {
-                    if first <= self.commit {
+                    if first <= self.commit.max(self.commit_mem) {
                         self.counters.anomalies += 1;
                         self.exit_crossing(now, out);
                         return;
@@ -3162,8 +3171,11 @@ impl Replica {
                 first_need = first_need.min(idx);
                 break;
             }
-            if let Some(cut_pos) = diverge_at {
-                self.truncate(cut_pos, out);
+            if let Some(cut_pos) = diverge_at
+                && !self.truncate(cut_pos, out)
+            {
+                self.exit_crossing(now, out);
+                return;
             }
             if let Some(c) = self.crossing.as_mut() {
                 for mh in proved.into_iter().skip(first_need) {
@@ -3359,6 +3371,15 @@ impl Replica {
                     }
                 }
             }
+            if self
+                .crossing
+                .as_ref()
+                .is_some_and(|c| c.record.q < self.commit.max(self.commit_mem))
+            {
+                self.counters.anomalies += 1;
+                self.exit_crossing(now, out);
+                return;
+            }
             if let Some(c) = self.crossing.take() {
                 let new_role = self.role_in_record(&c.record);
                 let q = c.record.q;
@@ -3498,6 +3519,10 @@ impl Replica {
             .as_ref()
             .is_some_and(|a| a.record.epoch >= record.epoch)
         {
+            return;
+        }
+        if commit_at < self.commit.max(self.commit_mem) {
+            self.counters.anomalies += 1;
             return;
         }
         let has_above = self.log.head() > commit_at
@@ -4179,11 +4204,13 @@ impl Replica {
     /// voting backups for an immediate memory acknowledgement (`want = Q`).
     /// Otherwise `want` is `0`.
     ///
-    /// While `commit_mem` leads the durable `commit` point, appends that would
-    /// exceed `max_unsynced_bytes` or arrive after `max_unsynced_age` from the
-    /// oldest uncommitted batch are refused immediately with
-    /// [`RefusalCode::Overloaded`]. `pipeline` always counts from the durable
-    /// `commit` point.
+    /// While `commit_mem` leads the durable `commit` point,
+    /// [`Promise::Replicated`] appends that would exceed `max_unsynced_bytes`
+    /// or arrive after `max_unsynced_age` from the oldest uncommitted batch
+    /// are refused immediately with [`RefusalCode::Overloaded`].
+    /// [`Promise::Durable`] appends continue to pipeline up to `pipeline`
+    /// while the memory commit point remains capped by the backlog bound.
+    /// `pipeline` always counts from the durable `commit` point.
     pub fn submit_with_promise(
         &mut self,
         records: &Records,
@@ -4227,6 +4254,7 @@ impl Replica {
             max_unsynced_age,
             ..
         } = self.cfg.memory_acks
+            && promise == Promise::Replicated
             && self.memory_acks_active()
             && self.commit_mem > self.commit
             && self.memory_backlog_exceeded(len as u64, max_unsynced_bytes, max_unsynced_age)
@@ -4898,9 +4926,10 @@ impl Replica {
     /// Replicated-memory acknowledgements stay off while any known peer link
     /// speaks a version below 2. Entering version-1 fallback keeps
     /// [`Replica::commit_mem`] monotonic, clears pending speculative memory
-    /// tracking (`acks_mem` clamped to durable `acks`, `wanted_mem` cleared),
-    /// and emits only version-1-compatible field values on the wire until
-    /// every peer link reports version 2 or later.
+    /// tracking (`acks_mem` clamped to durable `acks`, `wanted_mem` cleared,
+    /// `sent_mem_ack` reset to durable `sent_ack`), and emits only
+    /// version-1-compatible field values on the wire until every peer link
+    /// reports version 2 or later.
     pub fn set_peer_version(&mut self, peer: u16, version: u16) {
         if peer == self.cfg.replica || peer == NO_NODE {
             return;
@@ -4911,10 +4940,9 @@ impl Replica {
             let was_empty = self.v1_peers.is_empty();
             self.v1_peers.insert(peer);
             if was_empty {
-                for (mem, &dur) in self.acks_mem.iter_mut().zip(self.acks.iter()) {
-                    *mem = dur;
-                }
+                self.acks_mem.copy_from_slice(&self.acks);
                 self.wanted_mem = 0;
+                self.sent_mem_ack = self.sent_ack;
                 self.bound_noted = None;
             }
         }
@@ -5784,17 +5812,17 @@ impl Replica {
     /// recorded commit point, entries at or past the first headerless batch or
     /// chain break, and everything in `self.past` stay on disk to be judged
     /// against the followed log's headers.
-    fn cut_after(&mut self, after: u64, out: &mut Vec<Output>) {
+    #[must_use]
+    fn cut_after(&mut self, after: u64, out: &mut Vec<Output>) -> bool {
         if self.anchored {
-            self.truncate(after, out);
-            return;
+            return self.truncate(after, out);
         }
         if self.commit_check_failed() {
-            return;
+            return false;
         }
         if after < self.commit {
             self.counters.anomalies += 1;
-            return;
+            return false;
         }
         if after < self.commit_mem {
             self.counters.anomalies += 1;
@@ -5803,14 +5831,14 @@ impl Replica {
                 "cut after {after} falls below memory commit point {}",
                 self.commit_mem
             );
-            return;
+            return false;
         }
         if self.log.head() <= after {
-            return;
+            return true;
         }
         if after < self.recorded_commit() {
             self.move_tail_to_past(after);
-            return;
+            return true;
         }
         let from = self.log.index_after(after);
         let mut prev_hash = self.log.hash_at(after);
@@ -5829,7 +5857,7 @@ impl Replica {
         }
         if cut_count == 0 {
             self.move_tail_to_past(after);
-            return;
+            return true;
         }
         let total_tail = self.log.len() - from;
         if cut_count < total_tail {
@@ -5855,14 +5883,17 @@ impl Replica {
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
         self.repairs.retain(|&first, _| first <= after);
         self.learner_named_marks.retain(|&first, _| first <= after);
+        true
     }
 
     /// Removes the batches after `after`. Never at or below the durable commit
     /// point (D316) or the volatile memory commit point within an incarnation.
-    fn truncate(&mut self, after: u64, out: &mut Vec<Output>) {
+    /// Returns `false` when refusing an illegal cut.
+    #[must_use]
+    fn truncate(&mut self, after: u64, out: &mut Vec<Output>) -> bool {
         if after < self.commit || (!self.anchored && after < self.recorded_commit()) {
             self.counters.anomalies += 1;
-            return;
+            return false;
         }
         if after < self.commit_mem {
             self.counters.anomalies += 1;
@@ -5871,10 +5902,10 @@ impl Replica {
                 "truncation after {after} cuts below memory commit point {}",
                 self.commit_mem
             );
-            return;
+            return false;
         }
         if self.log.head() <= after {
-            return;
+            return true;
         }
         let removed = self.log.truncate_after(after);
         self.truncate_queued_at(after);
@@ -5885,6 +5916,7 @@ impl Replica {
             .retain(|&first, f| f.kind == Kind::Append || first <= after);
         self.repairs.retain(|&first, _| first <= after);
         self.learner_named_marks.retain(|&first, _| first <= after);
+        true
     }
 
     /// Keeps a recent batch for peers that ask for it.
@@ -6357,7 +6389,7 @@ impl Replica {
             self.bound_noted = None;
             return false;
         }
-        let target = self.log.head().min(self.wanted_mem);
+        let target = self.control_cap(self.log.head().min(self.wanted_mem));
         let (own_mem, bounded, age_capped) = if self.mem_ready() && target > self.held {
             self.capped_memory_head(now, target)
         } else {
@@ -6772,6 +6804,10 @@ impl Replica {
         if !s.want.is_empty() || s.matched < s.goal || s.matched < self.commit {
             return;
         }
+        if s.matched < self.commit_mem {
+            self.counters.anomalies += 1;
+            return;
+        }
         // The superblock that takes the view as the log view says where the
         // log starts and the chain hash there, which a log found beside no
         // superblock it trusts may not know yet (D369).
@@ -6791,17 +6827,23 @@ impl Replica {
         if self.past.range(..=m).next().is_some() {
             return;
         }
-        if !self.past.is_empty() {
-            self.counters.truncated += self.past.len() as u64;
-            self.past.clear();
+        if m < self.commit_mem {
+            self.counters.anomalies += 1;
+            return;
         }
         if self.log.head() > m {
-            self.truncate(m, out);
+            if !self.truncate(m, out) {
+                return;
+            }
         } else {
             // Drain any parked batches at or below the matched head and remove
             // any uncompared entries past it before the superblock that
             // anchors this view.
             self.issue(DiskOp::Truncate { after: m }, Pending::Truncate, out);
+        }
+        if !self.past.is_empty() {
+            self.counters.truncated += self.past.len() as u64;
+            self.past.clear();
         }
         self.recorded = None;
         self.log_view = self.view;
@@ -6850,7 +6892,7 @@ impl Replica {
         let mem_ready = self.mem_ready();
         let point = if ready { self.held.min(matched) } else { 0 };
         let mem_target = if mem_ready && self.memory_acks_active() {
-            matched.min(self.wanted_mem)
+            self.control_cap(matched.min(self.wanted_mem))
         } else {
             point
         };
@@ -7357,12 +7399,12 @@ impl Replica {
             self.counters.anomalies += 1;
             return;
         }
-        if inst.head < self.commit {
+        if inst.head < self.commit.max(self.commit_mem) {
             self.counters.anomalies += 1;
             return;
         }
-        if self.log.head() > inst.head {
-            self.truncate(inst.head, out);
+        if self.log.head() > inst.head && !self.truncate(inst.head, out) {
+            return;
         }
         let commit = self.commit.max(inst.commit);
         if self.log.faulty().range(commit + 1..).next().is_some() {
@@ -7891,7 +7933,13 @@ impl Replica {
             if self.commit_check_failed() {
                 return false;
             }
-            self.cut_after(matched, out);
+            if matched < self.commit_mem {
+                self.counters.anomalies += 1;
+                return false;
+            }
+            if !self.cut_after(matched, out) {
+                return false;
+            }
         }
         if !self.past.is_empty() {
             let has_overlap = self.past.range(first..=last).next().is_some();
@@ -7946,6 +7994,9 @@ impl Replica {
                             written,
                             total: 0,
                         });
+                        if self.cfg.memory_acks.is_on() && written > self.done_seq {
+                            self.record_queued_at(first, last, written);
+                        }
                         self.matched_to(mh, out);
                         return true;
                     }
@@ -8090,8 +8141,12 @@ impl Replica {
         }
         if !done {
             if view == self.view {
+                if first.saturating_sub(1) < self.commit_mem {
+                    self.counters.anomalies += 1;
+                    return;
+                }
                 if self.anchored {
-                    self.truncate(first - 1, out);
+                    let _ = self.truncate(first - 1, out);
                 } else {
                     self.move_tail_to_past(first - 1);
                 }
@@ -8618,7 +8673,11 @@ impl Replica {
                 }
                 if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                     self.fetch.remove(&first);
-                    self.cut_after(first - 1, out);
+                    if first.saturating_sub(1) < self.commit_mem {
+                        self.counters.anomalies += 1;
+                        return;
+                    }
+                    let _ = self.cut_after(first - 1, out);
                     return;
                 }
                 if !self.room() {
@@ -8737,7 +8796,11 @@ impl Replica {
             }
             if self.log.hash_at(first - 1).is_some_and(|p| p != h.parent) {
                 self.repairs.remove(&first);
-                self.cut_after(first - 1, out);
+                if first.saturating_sub(1) < self.commit_mem {
+                    self.counters.anomalies += 1;
+                    continue;
+                }
+                let _ = self.cut_after(first - 1, out);
                 continue;
             }
             if !self.room() {
@@ -9636,7 +9699,10 @@ impl Replica {
     /// offered to a view change until a catch-up or a repair shows what it
     /// is. Returns whether the batches are kept.
     fn keep_after(&mut self, base: u64, hash: u64) -> bool {
-        if base <= self.log.base() || base >= self.log.head() || self.commit > base {
+        if base <= self.log.base()
+            || base >= self.log.head()
+            || self.commit.max(self.commit_mem) > base
+        {
             return false;
         }
         if let Some(i) = self.across(base) {
@@ -9683,9 +9749,9 @@ impl Replica {
         }
         let head = self.log.head();
         let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
-        if !follows && head > id.base && self.commit > id.base {
-            // A committed batch after the base whose chain does not reach
-            // it: the logs differ at a committed position.
+        if !follows && head > id.base && self.commit.max(self.commit_mem) > id.base {
+            // A committed or memory-committed batch after the base whose chain
+            // does not reach it: the logs differ at a committed position.
             self.counters.anomalies += 1;
             return;
         }
@@ -9726,7 +9792,9 @@ impl Replica {
         let gone = self.log.rebase(id.base, id.base_hash);
         if !follows {
             self.held = self.held.min(id.base);
-            self.queued_at.clear();
+            if !self.anchored || !kept {
+                self.queued_at.clear();
+            }
         }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
@@ -9818,7 +9886,7 @@ impl Replica {
             };
         let head = self.log.head();
         let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
-        if !follows && head > id.base && self.commit > id.base {
+        if ((!follows && head > id.base) || can_r4) && self.commit.max(self.commit_mem) > id.base {
             self.counters.anomalies += 1;
             return;
         }
@@ -9890,7 +9958,6 @@ impl Replica {
         // and any active mark/healing flag.
         if !follows && head > id.base {
             let _ = self.log.truncate_after(id.base);
-            self.truncate_queued_at(id.base);
             let _ = self.past.split_off(&(id.base.saturating_add(1)));
             self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
         }

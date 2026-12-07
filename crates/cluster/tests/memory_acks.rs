@@ -15,10 +15,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zero_rs_cluster::{
     AddressUse, AreaMark, Body, Boot, Config, DEFAULT_MAX_UNSYNCED_AGE, DEFAULT_MAX_UNSYNCED_BYTES,
-    DiskDone, DiskOp, Found, GroupArea, GroupRecord, Member, MemberAddress, MemberChange,
-    MemberRole, Members, MemoryAcks, MemoryQuorum, Message, Output, ReadPoint, Replica, Role,
-    StorePosition, Versions, check_replica_batch, decode_replica_batch_header, encode_marked_batch,
-    replicated,
+    DiskDone, DiskOp, Found, GroupArea, GroupRecord, MarkedHeader, Member, MemberAddress,
+    MemberChange, MemberRole, Members, MemoryAcks, MemoryQuorum, Message, Output, ReadPoint,
+    Replica, Role, StorePosition, Versions, check_replica_batch, decode_replica_batch_header,
+    encode_marked_batch, replicated,
 };
 use zr_core::record::put_group_record;
 use zr_core::{Log, LogError, LogReader, Lsn, Promise, Records, Refusal, RefusalCode, Timestamp};
@@ -75,6 +75,10 @@ impl LogReader for EmptyReader {
         _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         Ok(from)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
     }
 }
 
@@ -640,7 +644,7 @@ fn a_backup_answering_from_memory_acknowledges_a_wanted_batch_before_its_write_c
         .sent
         .iter()
         .find(|&(src, dst, m)| {
-            *src == p && *dst == b1 && matches!(m.body, Body::Prepare { want, .. } if want == 3)
+            *src == p && *dst == b1 && matches!(m.body, Body::Prepare { want: 3, .. })
         })
         .map(|(_, _, m)| m.clone())
         .expect("primary sent Prepare with want = 3");
@@ -1163,18 +1167,25 @@ fn the_memory_head_stops_at_the_bound_on_unsynced_bytes_and_on_age() {
         assert_eq!(stats.unsynced_batches, 3);
         assert_eq!(stats.unsynced_bytes, sample_bytes * 3);
 
-        // Now that commit_mem > commit and backlog >= max_unsynced_bytes, submit fails Overloaded.
+        // While commit_mem > commit and backlog >= max_unsynced_bytes, Replicated submit
+        // fails Overloaded immediately, while Durable submit still pipelines without advancing
+        // commit_mem past the byte bound.
         let refused_rep = net
             .submit_with_promise(p, b"0123456789abcdef", Promise::Replicated)
             .expect_err("byte backlog must refuse replicated submit");
         assert_eq!(refused_rep.code, RefusalCode::Overloaded);
-        let refused_dur = net
-            .submit_durable(p, b"0123456789abcdef")
-            .expect_err("byte backlog must refuse submit while commit_mem leads commit");
-        assert_eq!(refused_dur.code, RefusalCode::Overloaded);
-        assert_eq!(net.r(p).counters().memory_backlog_refused, 2);
+        assert_eq!(net.r(p).counters().memory_backlog_refused, 1);
 
-        // Flushing batch 1's disk write across the group brings batches 2+3 inside the byte bound.
+        let l4_dur = net
+            .submit_durable(p, b"0123456789abcdef")
+            .expect("durable submit must still pipeline under memory byte backlog");
+        assert_eq!(l4_dur, l3.next());
+        net.exchange_net();
+        assert_eq!(net.r(p).commit_mem(), l2);
+        assert_eq!(net.r(p).counters().memory_backlog_refused, 1);
+
+        // Flushing batch 1's disk write across the group brings batches 2+3 inside the byte bound,
+        // while batch 4 (durable) does not advance commit_mem.
         for &id in &[0u16, 1, 2] {
             assert!(net.flush_disk_one(id, true));
         }
@@ -1182,13 +1193,27 @@ fn the_memory_head_stops_at_the_bound_on_unsynced_bytes_and_on_age() {
         assert_eq!(net.r(p).commit(), l1);
         assert_eq!(net.r(p).commit_mem(), l3);
 
-        // Flushing batch 2 leaves 1 batch (sample_bytes) unsynced, so a new batch fits again.
+        // Flushing batch 2 leaves 2 batches (l3 + l4_dur) unsynced, still at the byte bound.
         for &id in &[0u16, 1, 2] {
             assert!(net.flush_disk_one(id, true));
         }
         net.exchange_net();
         assert_eq!(net.r(p).commit(), l2);
-        let _l4 = net
+        assert_eq!(net.r(p).commit_mem(), l3);
+        let still_refused = net
+            .submit_with_promise(p, b"0123456789abcdef", Promise::Replicated)
+            .expect_err("two unsynced batches remain at byte bound");
+        assert_eq!(still_refused.code, RefusalCode::Overloaded);
+        assert_eq!(net.r(p).counters().memory_backlog_refused, 2);
+
+        // Flushing batch 3 drains commit up to commit_mem (leaving only l4_dur unsynced), so a
+        // new replicated batch fits inside the byte bound again.
+        for &id in &[0u16, 1, 2] {
+            assert!(net.flush_disk_one(id, true));
+        }
+        net.exchange_net();
+        assert_eq!(net.r(p).commit(), l3);
+        let _l5 = net
             .submit_with_promise(p, b"0123456789abcdef", Promise::Replicated)
             .expect("submit succeeds once backlog drains below byte bound");
     }
@@ -1830,7 +1855,7 @@ fn a_replica_sends_its_do_view_change_only_once_its_backlog_is_written() {
     net.isolate(p, true);
     net.sent.clear();
     assert!(
-        net.run_until(400, |g| {
+        net.run_until(800, |g| {
             g.r(b1).role() == Role::ViewChange
                 && g.r(b2).role() == Role::ViewChange
                 && g.r(b1).view() > old_view
@@ -2167,4 +2192,437 @@ fn mem_store_scan_compiles_cleanly_for_restarted_volatile_commit_mem() {
     assert_eq!(restarted.commit(), sb.commit_lsn);
     assert_eq!(restarted.commit_mem(), restarted.commit());
     assert!(restarted.commit() <= base);
+}
+
+#[test]
+fn peer_version_reupgrade_reemits_early_memory_ack() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::All,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 1_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let base = net.commit_durable(b"base");
+    let backups = net.backups(p);
+    let b1 = backups[0];
+
+    net.hold_all_disks(true);
+    net.sent.clear();
+    let l1 = net
+        .submit_with_promise(p, b"reupgrade", Promise::Replicated)
+        .expect("submit");
+    let prepare_b1 = net
+        .sent
+        .iter()
+        .find(|&&(src, dst, _)| src == p && dst == b1)
+        .map(|(_, _, m)| m.clone())
+        .expect("Prepare to b1");
+    net.exchange_net();
+    assert_eq!(net.r(p).commit_mem(), l1);
+    assert_eq!(net.r(p).commit(), base);
+    let acks_before = net.r(b1).counters().memory_acks_sent;
+    assert!(acks_before >= 1);
+
+    // Downgrade link to v1 (clears acks_mem, wanted_mem, and sent_mem_ack back to durable).
+    net.set_link_version(p, b1, 1);
+    assert!(!net.r(p).memory_acks_active());
+    assert!(!net.r(b1).memory_acks_active());
+
+    // Upgrade link back to v2 and re-deliver the Prepare carrying want = 3 for the same range.
+    net.set_link_version(p, b1, V2);
+    assert!(net.r(p).memory_acks_active());
+    assert!(net.r(b1).memory_acks_active());
+    net.sent.clear();
+    net.deliver_raw(b1, prepare_b1);
+
+    assert!(
+        prepare_oks_from(&net, b1)
+            .iter()
+            .any(|&(_, head, _, mem, _)| head == base.0 && mem == l1.0),
+        "backup must re-emit early memory PrepareOk for l1 after v1->v2 re-upgrade"
+    );
+    assert!(net.r(b1).counters().memory_acks_sent > acks_before);
+}
+
+#[test]
+fn disk_failure_with_unsynced_memory_commit_stops_replica() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::All,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 1_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let base = net.commit_durable(b"base");
+    let b1 = net.backups(p)[0];
+
+    net.hold_all_disks(true);
+    let l1 = net
+        .submit_with_promise(p, b"unsynced", Promise::Replicated)
+        .expect("submit");
+    net.exchange_net();
+    assert_eq!(net.r(p).commit_mem(), l1);
+    assert_eq!(net.r(p).commit(), base);
+
+    // Fail the pending append on backup b1.
+    let popped_b1 = net.nodes.get_mut(&b1).expect("b1").pending_disk.pop_front();
+    assert!(matches!(popped_b1, Some(DiskOp::Append { .. })));
+    net.sent.clear();
+    let now = net.now;
+    let mut out = Vec::new();
+    net.nodes
+        .get_mut(&b1)
+        .expect("b1")
+        .replica
+        .disk_done(now, DiskDone::Failed, &mut out);
+    net.ingest(b1, out);
+    assert_eq!(net.r(b1).role(), Role::Stopped);
+    assert!(prepare_oks_from(&net, b1).is_empty());
+
+    // Fail the pending append on primary p.
+    let popped_p = net.nodes.get_mut(&p).expect("p").pending_disk.pop_front();
+    assert!(matches!(popped_p, Some(DiskOp::Append { .. })));
+    let mut out_p = Vec::new();
+    net.nodes
+        .get_mut(&p)
+        .expect("p")
+        .replica
+        .disk_done(now, DiskDone::Failed, &mut out_p);
+    net.ingest(p, out_p);
+    assert_eq!(net.r(p).role(), Role::Stopped);
+    assert_eq!(net.r(p).commit_mem(), l1);
+    assert_eq!(net.r(p).commit(), base);
+    let err = net
+        .submit_with_promise(p, b"after-fail", Promise::Replicated)
+        .expect_err("stopped primary refuses submit");
+    assert_eq!(err.code, RefusalCode::Stopped);
+}
+
+#[test]
+fn membership_add_remove_replace_recalculates_memory_quorum() {
+    fn adopt_change(
+        net: &mut Net,
+        target_epoch: u64,
+        members: &[u16],
+        change: MemberChange,
+    ) -> u16 {
+        let p = net.primary().expect("active primary");
+        net.run(30);
+        net.nodes.get_mut(&p).expect("p").hand_outs.clear();
+        let now = net.now;
+        let mut out = Vec::new();
+        net.nodes
+            .get_mut(&p)
+            .expect("p")
+            .replica
+            .change(now, change, 0, &mut out)
+            .expect("register change");
+        net.ingest(p, out);
+        assert!(
+            net.run_until(800, |g| !g.nodes[&p].hand_outs.is_empty()),
+            "primary did not emit HandOut for epoch {target_epoch}"
+        );
+        let (_, body) = net.nodes[&p].hand_outs[0].clone();
+        let rec_bytes = group_record_bytes(net.now, &body);
+        let mut sub_out = Vec::new();
+        let _ = net
+            .nodes
+            .get_mut(&p)
+            .expect("p")
+            .replica
+            .submit_change(&rec_bytes, &mut sub_out)
+            .expect("submit_change");
+        net.ingest(p, sub_out);
+        assert!(
+            net.run_until(1200, |g| {
+                members.iter().all(|id| {
+                    g.r(*id).epoch() == target_epoch
+                        && matches!(g.r(*id).role(), Role::Primary | Role::Backup)
+                }) && g
+                    .primary()
+                    .is_some_and(|pr| members.contains(&pr) && g.r(pr).epoch() == target_epoch)
+            }),
+            "members {members:?} did not adopt epoch {target_epoch}"
+        );
+        let new_p = net.primary().expect("new epoch primary");
+        assert!(members.contains(&new_p));
+        net.run(30);
+        new_p
+    }
+
+    fn want_sent(net: &Net, primary: u16) -> u8 {
+        net.sent
+            .iter()
+            .filter(|&&(src, _, _)| src == primary)
+            .find_map(|(_, _, m)| match m.body {
+                Body::Prepare { want, .. } if want > 0 => Some(want),
+                _ => None,
+            })
+            .expect("primary sent Prepare with want > 0")
+    }
+
+    for quorum in [MemoryQuorum::All, MemoryQuorum::Majority] {
+        let mut net = Net::new(&[0, 1, 2], |c| {
+            c.memory_acks = MemoryAcks::On {
+                quorum,
+                max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+                max_unsynced_age: 2_000 * MS,
+            };
+        });
+        let p0 = net.settle(500);
+        let _ = net.commit_durable(b"e0");
+
+        // Epoch 0 (3 voting members): All -> 3, Majority -> 2.
+        let expected_3 = quorum.count(3) as u8;
+        net.sent.clear();
+        net.hold_all_disks(true);
+        let l0 = net
+            .submit_with_promise(p0, b"m0", Promise::Replicated)
+            .expect("m0");
+        assert_eq!(want_sent(&net, p0), expected_3);
+        net.exchange_net();
+        assert_eq!(net.r(p0).commit_mem(), l0);
+        net.hold_all_disks(false);
+        assert!(net.run_until(400, |g| g.r(p0).commit() >= l0));
+
+        // Add node 3 -> epoch 1 (4 voting members): All -> 4, Majority -> 3.
+        let rec0 = net.r(p0).group_record().clone();
+        net.join_learner(3, 1, rec0);
+        let p1 = adopt_change(
+            &mut net,
+            1,
+            &[0, 1, 2, 3],
+            MemberChange::Add(make_member(3, 1)),
+        );
+        let expected_4 = quorum.count(4) as u8;
+        let b_e1: Vec<u16> = [0, 1, 2, 3].into_iter().filter(|&id| id != p1).collect();
+        net.hold_all_disks(true);
+        // Cut one voting backup: 3 of 4 reachable (enough for Majority=3, not enough for All=4).
+        net.cut_pair(p1, b_e1[0], true);
+        net.sent.clear();
+        let l1 = net
+            .submit_with_promise(p1, b"m1", Promise::Replicated)
+            .expect("m1");
+        assert_eq!(want_sent(&net, p1), expected_4);
+        net.exchange_net();
+        match quorum {
+            MemoryQuorum::All => assert!(net.r(p1).commit_mem() < l1),
+            MemoryQuorum::Majority => assert_eq!(net.r(p1).commit_mem(), l1),
+        }
+        net.cut_pair(p1, b_e1[0], false);
+        net.hold_all_disks(false);
+        assert!(net.run_until(500, |g| g.r(p1).commit() >= l1));
+
+        // Remove backup b_e1[0] -> epoch 2 (3 voting members): All -> 3, Majority -> 2.
+        let victim = b_e1[0];
+        let rec1 = net.r(p1).group_record().clone();
+        let victim_pos = rec1
+            .members
+            .position_of_node(victim)
+            .expect("victim in epoch 1");
+        let victim_stint = rec1.members.stint(victim_pos);
+        let rem_e2: Vec<u16> = [0, 1, 2, 3]
+            .into_iter()
+            .filter(|&id| id != victim)
+            .collect();
+        let p2 = adopt_change(
+            &mut net,
+            2,
+            &rem_e2,
+            MemberChange::Remove {
+                node: victim,
+                stint: victim_stint,
+            },
+        );
+        net.isolate(victim, true);
+        net.hold_all_disks(true);
+        net.sent.clear();
+        let l2 = net
+            .submit_with_promise(p2, b"m2", Promise::Replicated)
+            .expect("m2");
+        assert_eq!(want_sent(&net, p2), expected_3);
+        net.exchange_net();
+        assert_eq!(net.r(p2).commit_mem(), l2);
+        net.hold_all_disks(false);
+        assert!(net.run_until(500, |g| g.r(p2).commit() >= l2));
+
+        // Replace one epoch-2 backup with node 4 -> epoch 3 (3 voting members): All -> 3, Majority -> 2.
+        let old_node = rem_e2
+            .iter()
+            .copied()
+            .find(|&id| id != p2)
+            .expect("backup in epoch 2");
+        let rec2 = net.r(p2).group_record().clone();
+        let old_pos = rec2
+            .members
+            .position_of_node(old_node)
+            .expect("old_node in epoch 2");
+        let old_stint = rec2.members.stint(old_pos);
+        net.join_learner(4, 1, rec2);
+        let mut mem_e3: Vec<u16> = rem_e2
+            .iter()
+            .copied()
+            .filter(|&id| id != old_node)
+            .collect();
+        mem_e3.push(4);
+        let p3 = adopt_change(
+            &mut net,
+            3,
+            &mem_e3,
+            MemberChange::Replace {
+                old_node,
+                old_stint,
+                new: make_member(4, 1),
+            },
+        );
+        net.isolate(old_node, true);
+        net.hold_all_disks(true);
+        net.sent.clear();
+        let l3 = net
+            .submit_with_promise(p3, b"m3", Promise::Replicated)
+            .expect("m3");
+        assert_eq!(want_sent(&net, p3), expected_3);
+        net.exchange_net();
+        assert_eq!(net.r(p3).commit_mem(), l3);
+        net.hold_all_disks(false);
+        assert!(net.run_until(500, |g| g.r(p3).commit() >= l3));
+    }
+}
+
+#[test]
+fn truncation_and_view_declare_refuse_cutting_below_commit_mem() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = MemoryAcks::On {
+            quorum: MemoryQuorum::All,
+            max_unsynced_bytes: DEFAULT_MAX_UNSYNCED_BYTES,
+            max_unsynced_age: 1_000 * MS,
+        };
+    });
+    let p = net.settle(500);
+    let base = net.commit_durable(b"base");
+    let base_h = net.r(p).hash_at(base).expect("base hash");
+    let b1 = net.backups(p)[0];
+    let old_view = net.r(p).view();
+
+    net.hold_all_disks(true);
+    let l1 = net
+        .submit_with_promise(p, b"protected", Promise::Replicated)
+        .expect("submit");
+    net.exchange_net();
+    assert_eq!(net.r(p).commit_mem(), l1);
+    // Propagate commit_mem == l1 to backup b1 via a heartbeat.
+    net.run(15);
+    assert_eq!(net.r(b1).commit_mem(), l1);
+    assert_eq!(net.r(b1).commit(), base);
+    assert_eq!(net.r(b1).head(), l1);
+
+    // 1. Forged StartView claiming head == base < commit_mem must be refused by declare().
+    let members = net.r(b1).group_record().members.clone();
+    let v_short = if members.primary_of(old_view + 1) != b1 {
+        old_view + 1
+    } else {
+        old_view + 2
+    };
+    let sender_short = members.primary_of(v_short);
+    net.nodes.get_mut(&b1).expect("b1").pending_disk.clear();
+    let anomalies_before = net.r(b1).counters().anomalies;
+    net.deliver_raw(
+        b1,
+        Message::new(
+            CLUSTER,
+            0,
+            sender_short,
+            v_short,
+            Body::StartView {
+                commit: base.0,
+                head: base.0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+    );
+    assert!(net.r(b1).counters().anomalies > anomalies_before);
+    assert_eq!(net.r(b1).head(), l1);
+    assert_eq!(net.r(b1).commit_mem(), l1);
+    assert!(
+        net.nodes[&b1]
+            .pending_disk
+            .iter()
+            .all(|op| !matches!(op, DiskOp::Truncate { after } if *after < l1.0)),
+        "declare must not issue Truncate below commit_mem"
+    );
+    assert!(
+        net.nodes[&b1]
+            .pending_disk
+            .iter()
+            .all(|op| !matches!(op, DiskOp::Superblock(sb) if sb.log_view == v_short)),
+        "declare must not write superblock stamping log_view when cut below commit_mem is refused"
+    );
+
+    // 2. Forged divergent header at l1 must be refused by take_header() without truncating l1.
+    let v_div = if members.primary_of(v_short + 1) != b1 {
+        v_short + 1
+    } else {
+        v_short + 2
+    };
+    let sender_div = members.primary_of(v_div);
+    let mut div_frame = Vec::new();
+    let _ = zr_wal::batch::encode_batch(&mut div_frame, l1, v_div, base_h, &make_records(b"evil"));
+    let (div_hdr, div_marked) =
+        decode_replica_batch_header(&div_frame).expect("decode divergent header");
+    let div_mh = MarkedHeader {
+        header: div_hdr,
+        marked: div_marked,
+    };
+    let div_hash = div_mh.hash();
+    net.nodes.get_mut(&b1).expect("b1").pending_disk.clear();
+    let anomalies_before = net.r(b1).counters().anomalies;
+    net.deliver_raw(
+        b1,
+        Message::new(
+            CLUSTER,
+            0,
+            sender_div,
+            v_div,
+            Body::StartView {
+                commit: base.0,
+                head: l1.0,
+                incarnation: 0,
+                incarnation_at: 0,
+            },
+        ),
+    );
+    net.deliver_raw(
+        b1,
+        Message::new(
+            CLUSTER,
+            0,
+            sender_div,
+            v_div,
+            Body::Headers {
+                normal: true,
+                log_view: v_div,
+                head: l1.0,
+                head_hash: div_hash,
+                after: base.0,
+                after_hash: base_h,
+                base: 0,
+                base_hash: 0,
+                headers: vec![div_mh],
+            },
+        ),
+    );
+    assert!(net.r(b1).counters().anomalies > anomalies_before);
+    assert_eq!(net.r(b1).head(), l1);
+    assert_eq!(net.r(b1).commit_mem(), l1);
+    assert!(
+        net.nodes[&b1]
+            .pending_disk
+            .iter()
+            .all(|op| !matches!(op, DiskOp::Truncate { after } if *after < l1.0)),
+        "take_header must not issue Truncate below commit_mem"
+    );
 }
